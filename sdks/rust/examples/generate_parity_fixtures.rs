@@ -55,6 +55,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     reset_dir(&out.join("json-only"))?;
 
     let mut fixtures = runtime_fixtures();
+    fixtures.extend(grep_runtime_fixtures());
     fixtures.extend(node_permutation_fixtures());
     fixtures.extend(json_only_fixtures());
     validate_fixture_coverage(&fixtures);
@@ -320,6 +321,7 @@ struct FixtureCoverage {
     batch_queries: BTreeSet<&'static str>,
     query_param_types: BTreeSet<&'static str>,
     query_values: BTreeSet<&'static str>,
+    grep_patterns: BTreeSet<&'static str>,
 }
 
 fn validate_fixture_coverage(fixtures: &[Fixture]) {
@@ -367,6 +369,8 @@ fn assert_complete_fixture_coverage(coverage: &FixtureCoverage) {
             "VectorSearchEdgesWithin",
             "TextSearchEdges",
             "TextSearchEdgesWithin",
+            "GrepNodesWithin",
+            "GrepEdgesWithin",
             "Out",
             "In",
             "Both",
@@ -472,6 +476,7 @@ fn assert_complete_fixture_coverage(coverage: &FixtureCoverage) {
             "StartsWith",
             "EndsWith",
             "Contains",
+            "Matches",
             "IsIn",
             "And",
             "Or",
@@ -508,6 +513,11 @@ fn assert_complete_fixture_coverage(coverage: &FixtureCoverage) {
         "PropertyInput",
         &coverage.property_inputs,
         &["Value", "Expr"],
+    );
+    assert_variants(
+        "GrepPattern",
+        &coverage.grep_patterns,
+        &["Literal", "Regex"],
     );
     assert_variants(
         "NodeRef",
@@ -651,11 +661,12 @@ fn visit_batch_condition(condition: &BatchCondition, coverage: &mut FixtureCover
 }
 
 fn visit_grep_pattern(pattern: &GrepPattern, coverage: &mut FixtureCoverage) {
-    match pattern {
-        GrepPattern::Literal { text, .. } | GrepPattern::Regex { text, .. } => {
-            visit_property_input(text, coverage)
-        }
-    }
+    let (kind, text) = match pattern {
+        GrepPattern::Literal { text, .. } => ("Literal", text),
+        GrepPattern::Regex { text, .. } => ("Regex", text),
+    };
+    coverage.grep_patterns.insert(kind);
+    visit_property_input(text, coverage);
 }
 
 fn visit_ast_node(node: &AstNode, coverage: &mut FixtureCoverage) {
@@ -791,8 +802,6 @@ fn visit_ast_node(node: &AstNode, coverage: &mut FixtureCoverage) {
             visit_property_input(query_text, coverage);
             visit_stream_bound(k, coverage);
         }
-        // No parity fixture uses grep yet, so it is not in the required
-        // coverage list; add both when the other SDKs gain the step.
         AstNode::GrepNodesWithin { input, pattern, .. } => {
             coverage.ast_nodes.insert("GrepNodesWithin");
             visit_ast_node(input, coverage);
@@ -1132,8 +1141,6 @@ fn visit_predicate(predicate: &Predicate, coverage: &mut FixtureCoverage) {
         Predicate::Contains { value, substring } => {
             visit_binary_predicate("Contains", value, substring, coverage);
         }
-        // No parity fixture uses `matches` yet, so it is not in the required
-        // coverage list; add it when the other SDKs gain the predicate.
         Predicate::Matches { value, pattern } => {
             coverage.predicates.insert("Matches");
             visit_expr(value, coverage);
@@ -2600,6 +2607,388 @@ fn runtime_fixtures() -> Vec<Fixture> {
     ]
 }
 
+/// Grep and `matches` over a small paper graph, run between the core
+/// fixtures and the node permutations.
+///
+/// | var | label           | paper   | section    | text                                         |
+/// |-----|-----------------|---------|------------|----------------------------------------------|
+/// | a0  | ParityParagraph | paper_a | METHODS    | `Patients were enrolled (NCT01234567) ...`   |
+/// | a1  | ParityParagraph | paper_a | RESULTS    | `The variant c.68_69delAG was found; ...`    |
+/// | a2  | ParityParagraph | paper_a | RESULTS    | `No variants. cX68_69delAG is a decoy.`      |
+/// | a3  | ParityParagraph | paper_a | DISCUSSION | `Café 😀 NCT07654321 and nct00000001.`       |
+/// | a4  | ParityParagraph | paper_a | RESULTS    | (no text)                                    |
+/// | b0  | ParityParagraph | paper_b | METHODS    | I64 `42`                                     |
+/// | b1  | ParityParagraph | paper_b | RESULTS    | three `c.68_69delAG`                         |
+/// | b2  | ParityFigure    | paper_b | RESULTS    | `c.68_69delAG in a figure`                   |
+///
+/// `HAS_PARAGRAPH` links each paper to its rows in table order, `NEXT`
+/// chains `a0..a4` and `b0->b1`, and one `CITES` edge carries a note.
+fn grep_runtime_fixtures() -> Vec<Fixture> {
+    let paper = |pmcid: &str, title: &str| {
+        g().add_n(
+            "ParityPaper",
+            vec![
+                ("pmcid", PropertyInput::from(pmcid)),
+                ("title", PropertyInput::from(title)),
+            ],
+        )
+    };
+    let paragraph = |label: &str, section: &str, ordinal: i64, text: Option<PropertyValue>| {
+        let mut properties = vec![
+            ("section_type", PropertyInput::from(section)),
+            ("ordinal", PropertyInput::from(ordinal)),
+        ];
+        properties.extend(text.map(|text| ("text", PropertyInput::Value(text))));
+        g().add_n(label, properties)
+    };
+    let text = |text: &str| Some(PropertyValue::from(text));
+    let link = |from: &str, label: &str, to: &str| {
+        g().n(NodeRef::var(from)).add_e(
+            label,
+            NodeRef::var(to),
+            Vec::<(&str, PropertyInput)>::new(),
+        )
+    };
+    let paragraphs = || g().n_with_label("ParityPaper").out(Some("HAS_PARAGRAPH"));
+    let mut corpus = write_batch()
+        .var_as(
+            "paper_a",
+            paper("PMC100", "olaparib trial registry evidence"),
+        )
+        .var_as("paper_b", paper("PMC200", "olaparib background review"))
+        .var_as(
+            "a0",
+            paragraph(
+                "ParityParagraph",
+                "METHODS",
+                0,
+                text("Patients were enrolled (NCT01234567) between March and May."),
+            ),
+        )
+        .var_as(
+            "a1",
+            paragraph(
+                "ParityParagraph",
+                "RESULTS",
+                1,
+                text("The variant c.68_69delAG was found; also c.5266dupC."),
+            ),
+        )
+        .var_as(
+            "a2",
+            paragraph(
+                "ParityParagraph",
+                "RESULTS",
+                2,
+                text("No variants. cX68_69delAG is a decoy."),
+            ),
+        )
+        .var_as(
+            "a3",
+            paragraph(
+                "ParityParagraph",
+                "DISCUSSION",
+                3,
+                text("Café 😀 NCT07654321 and nct00000001."),
+            ),
+        )
+        .var_as("a4", paragraph("ParityParagraph", "RESULTS", 4, None))
+        .var_as(
+            "b0",
+            paragraph(
+                "ParityParagraph",
+                "METHODS",
+                0,
+                Some(PropertyValue::from(42i64)),
+            ),
+        )
+        .var_as(
+            "b1",
+            paragraph(
+                "ParityParagraph",
+                "RESULTS",
+                1,
+                text("BRCA1 c.68_69delAG c.68_69delAG c.68_69delAG"),
+            ),
+        )
+        .var_as(
+            "b2",
+            paragraph(
+                "ParityFigure",
+                "RESULTS",
+                2,
+                text("c.68_69delAG in a figure"),
+            ),
+        )
+        .var_as(
+            "cites",
+            g().n(NodeRef::var("paper_a")).add_e(
+                "CITES",
+                NodeRef::var("paper_b"),
+                vec![("note", PropertyInput::from("cites NCT01234567"))],
+            ),
+        );
+    for (paper, row) in [
+        ("paper_a", "a0"),
+        ("paper_a", "a1"),
+        ("paper_a", "a2"),
+        ("paper_a", "a3"),
+        ("paper_a", "a4"),
+        ("paper_b", "b0"),
+        ("paper_b", "b1"),
+        ("paper_b", "b2"),
+    ] {
+        corpus = corpus.var_as(&format!("{paper}_{row}"), link(paper, "HAS_PARAGRAPH", row));
+    }
+    for (from, to) in [
+        ("a0", "a1"),
+        ("a1", "a2"),
+        ("a2", "a3"),
+        ("a3", "a4"),
+        ("b0", "b1"),
+    ] {
+        corpus = corpus.var_as(&format!("{from}_{to}"), link(from, "NEXT", to));
+    }
+
+    vec![
+        runtime(
+            "033-write-grep-corpus",
+            write_request(corpus.returning(["paper_a", "paper_b", "cites"])),
+        ),
+        runtime(
+            "034-write-grep-text-index",
+            write_request(
+                write_batch()
+                    .var_as(
+                        "paper_text",
+                        g().create_text_index_nodes("ParityPaper", "title", None::<&str>),
+                    )
+                    .returning(["paper_text"]),
+            ),
+        ),
+        runtime(
+            "035-read-grep-steps",
+            with_params(
+                read_request(
+                    read_batch()
+                        .var_as(
+                            "regex",
+                            paragraphs().grep(
+                                "ParityParagraph",
+                                "text",
+                                GrepPattern::regex(r"c\.\d+_\d+del[ACGT]+"),
+                            ),
+                        )
+                        .var_as(
+                            "literal",
+                            paragraphs()
+                                .grep(
+                                    "ParityParagraph",
+                                    "text",
+                                    GrepPattern::literal("c.68_69delAG"),
+                                )
+                                .count(),
+                        )
+                        .var_as(
+                            "dot_regex",
+                            paragraphs()
+                                .grep(
+                                    "ParityParagraph",
+                                    "text",
+                                    GrepPattern::regex("c.68_69delAG"),
+                                )
+                                .count(),
+                        )
+                        .var_as(
+                            "figures",
+                            paragraphs().grep(
+                                "ParityFigure",
+                                "text",
+                                GrepPattern::literal("c.68_69delAG"),
+                            ),
+                        )
+                        .var_as(
+                            "case_insensitive",
+                            paragraphs().grep(
+                                "ParityParagraph",
+                                "text",
+                                GrepPattern::regex(r"nct\d{8}").case_insensitive(),
+                            ),
+                        )
+                        .var_as(
+                            "regex_param",
+                            paragraphs().grep(
+                                "ParityParagraph",
+                                "text",
+                                GrepPattern::regex_param("pattern"),
+                            ),
+                        )
+                        .var_as(
+                            "literal_param",
+                            paragraphs()
+                                .grep(
+                                    "ParityParagraph",
+                                    "text",
+                                    GrepPattern::literal_param("needle").case_insensitive(),
+                                )
+                                .count(),
+                        )
+                        .var_as(
+                            "busy",
+                            paragraphs()
+                                .grep(
+                                    "ParityParagraph",
+                                    "text",
+                                    GrepPattern::literal("c.68_69delAG"),
+                                )
+                                .where_(Predicate::gt("$match_count", 1i64))
+                                .count(),
+                        )
+                        .var_as(
+                            "first_two",
+                            paragraphs()
+                                .grep("ParityParagraph", "text", GrepPattern::regex(r"\d{4,}"))
+                                .limit(2usize),
+                        )
+                        .var_as(
+                            "edges",
+                            g().e_with_label("CITES").grep(
+                                "CITES",
+                                "note",
+                                GrepPattern::regex(r"NCT\d{8}"),
+                            ),
+                        )
+                        .returning([
+                            "regex",
+                            "literal",
+                            "dot_regex",
+                            "figures",
+                            "case_insensitive",
+                            "regex_param",
+                            "literal_param",
+                            "busy",
+                            "first_two",
+                            "edges",
+                        ]),
+                ),
+                vec![
+                    ("pattern", string(r"NCT\d{8}")),
+                    ("needle", string("DELAG")),
+                ],
+                vec![
+                    ("pattern", QueryParamType::String),
+                    ("needle", QueryParamType::String),
+                ],
+            ),
+        ),
+        runtime(
+            "036-read-matches-predicate",
+            with_params(
+                read_request(
+                    read_batch()
+                        .var_as(
+                            "where_regex",
+                            g().n_with_label("ParityParagraph")
+                                .where_(Predicate::matches("text", GrepPattern::regex(r"NCT\d{8}")))
+                                .value_map(Some(vec!["ordinal", "section_type"])),
+                        )
+                        .var_as(
+                            "not_matches",
+                            g().n_with_label("ParityParagraph")
+                                .where_(Predicate::not(Predicate::matches(
+                                    "text",
+                                    GrepPattern::literal("c.68_69delAG"),
+                                )))
+                                .count(),
+                        )
+                        .var_as(
+                            "or_matches",
+                            g().n_with_label("ParityParagraph")
+                                .where_(Predicate::or(vec![
+                                    Predicate::matches("text", GrepPattern::regex("dup[ACGT]")),
+                                    Predicate::matches("text", GrepPattern::literal("decoy")),
+                                ]))
+                                .count(),
+                        )
+                        .var_as(
+                            "source_matches",
+                            g().n_where(SourcePredicate::and(vec![
+                                SourcePredicate::eq("$label", "ParityParagraph"),
+                                SourcePredicate::matches(
+                                    "text",
+                                    GrepPattern::literal_param("needle").case_insensitive(),
+                                ),
+                            ]))
+                            .count(),
+                        )
+                        .var_as(
+                            "edge_matches",
+                            g().e_with_label("CITES")
+                                .where_(Predicate::matches(
+                                    "note",
+                                    GrepPattern::regex_param("pattern"),
+                                ))
+                                .count(),
+                        )
+                        .returning([
+                            "where_regex",
+                            "not_matches",
+                            "or_matches",
+                            "source_matches",
+                            "edge_matches",
+                        ]),
+                ),
+                vec![
+                    ("pattern", string(r"NCT\d{8}")),
+                    ("needle", string("DELAG")),
+                ],
+                vec![
+                    ("pattern", QueryParamType::String),
+                    ("needle", QueryParamType::String),
+                ],
+            ),
+        ),
+        // Bind after grep so the hit keeps its match annotations.
+        runtime(
+            "037-read-grep-context-recipe",
+            read_request(
+                read_batch()
+                    .var_as(
+                        "evidence",
+                        g().text_search_nodes("ParityPaper", "title", "olaparib", 5, None)
+                            .bind("paper")
+                            .out(Some("HAS_PARAGRAPH"))
+                            .where_(Predicate::is_in(
+                                "section_type",
+                                vec!["METHODS".to_string(), "RESULTS".to_string()],
+                            ))
+                            .grep(
+                                "ParityParagraph",
+                                "text",
+                                GrepPattern::regex(r"NCT\d{8}|c\.\d+_\d+del[ACGT]+"),
+                            )
+                            .limit(20usize)
+                            .bind("hit")
+                            .union(vec![
+                                sub().in_(Some("NEXT")),
+                                sub(),
+                                sub().out(Some("NEXT")),
+                            ])
+                            .project_bindings(vec![
+                                BindingProjection::binding("paper", "pmcid", "pmcid"),
+                                BindingProjection::binding("hit", "$id", "hit"),
+                                BindingProjection::binding("hit", "$match_count", "match_count"),
+                                BindingProjection::binding("hit", "$matches", "matches"),
+                                BindingProjection::current("$id", "paragraph"),
+                                BindingProjection::current("ordinal", "ordinal"),
+                            ]),
+                    )
+                    .returning(["evidence"]),
+            ),
+        ),
+    ]
+}
+
 fn node_permutation_fixtures() -> Vec<Fixture> {
     let sources = ["label", "where", "all"];
     let filters = ["none", "has", "logic", "expr"];
@@ -3232,6 +3621,7 @@ fn json_only_fixtures() -> Vec<Fixture> {
         ),
         remaining_read_contract_fixture(),
         remaining_write_contract_fixture(),
+        grep_contract_fixture(),
     ]
 }
 
@@ -3558,6 +3948,86 @@ fn remaining_write_contract_fixture() -> Fixture {
                     )),
                 )
                 .returning(["edge_equality", "node_euclidean", "edge_manhattan"]),
+        ),
+    )
+}
+
+fn grep_contract_fixture() -> Fixture {
+    json_only(
+        "915-grep-and-matches-shapes",
+        with_params(
+            read_request(
+                read_batch()
+                    .var_as(
+                        "node_regex",
+                        g().n(NodeRef::ids([1, 2])).grep(
+                            "Paragraph",
+                            "text",
+                            GrepPattern::regex(r"NCT\d{8}"),
+                        ),
+                    )
+                    .var_as(
+                        "node_literal_case_insensitive",
+                        g().n_with_label("Paragraph")
+                            .grep(
+                                "Paragraph",
+                                "text",
+                                GrepPattern::literal("brca").case_insensitive(),
+                            )
+                            .limit(5usize)
+                            .bind("hit")
+                            .project_bindings(vec![BindingProjection::binding(
+                                "hit", "$matches", "matches",
+                            )]),
+                    )
+                    .var_as(
+                        "edge_literal_param",
+                        g().e(EdgeRef::ids([7])).grep(
+                            "CITES",
+                            "note",
+                            GrepPattern::literal_param("needle").case_insensitive(),
+                        ),
+                    )
+                    .var_as(
+                        "edge_regex_param",
+                        g().e_with_label("CITES")
+                            .grep("CITES", "note", GrepPattern::regex_param("pattern"))
+                            .count(),
+                    )
+                    .var_as(
+                        "matches",
+                        g().n_with_label("Paragraph")
+                            .where_(Predicate::not(Predicate::or(vec![
+                                Predicate::matches(
+                                    "text",
+                                    GrepPattern::literal_param("needle").case_insensitive(),
+                                ),
+                                Predicate::matches("title", GrepPattern::regex(r"rs\d+")),
+                            ])))
+                            .count(),
+                    )
+                    .var_as(
+                        "source_matches",
+                        g().n_where(SourcePredicate::matches(
+                            "text",
+                            GrepPattern::regex_param("pattern").case_insensitive(),
+                        ))
+                        .exists(),
+                    )
+                    .returning([
+                        "node_regex",
+                        "node_literal_case_insensitive",
+                        "edge_literal_param",
+                        "edge_regex_param",
+                        "matches",
+                        "source_matches",
+                    ]),
+            ),
+            vec![("needle", string("BRCA1")), ("pattern", string(r"rs\d+"))],
+            vec![
+                ("needle", QueryParamType::String),
+                ("pattern", QueryParamType::String),
+            ],
         ),
     )
 }
