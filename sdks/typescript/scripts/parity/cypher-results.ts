@@ -75,7 +75,7 @@ function result(value: unknown): ResultValue {
 export function parseCypherCases(value: unknown): CypherCase[] {
   const corpus = object(value);
   assert.equal(corpus.schema_version, 1);
-  assert(Array.isArray(corpus.cases) && corpus.cases.length === 24, "missing Cypher runtime cases");
+  assert(Array.isArray(corpus.cases) && corpus.cases.length === 26, "missing Cypher runtime cases");
   const names = new Set<string>();
   const cases: CypherCase[] = corpus.cases.map((value: unknown) => {
     const entry = object(value);
@@ -140,6 +140,8 @@ export function parseCypherCases(value: unknown): CypherCase[] {
       "sql-update",
       "sql-empty-aggregate",
       "sql-subquery-error",
+      "regex-match",
+      "regex-invalid-pattern",
     ],
     "Cypher runtime case order or denominator changed",
   );
