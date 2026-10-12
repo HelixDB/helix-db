@@ -50,6 +50,7 @@ pub(crate) fn equality_atom(predicate: &Predicate) -> Result<EqualityIndexAtom, 
         | Predicate::StartsWith { .. }
         | Predicate::EndsWith { .. }
         | Predicate::Contains { .. }
+        | Predicate::Matches { .. }
         | Predicate::And { .. }
         | Predicate::Or { .. }
         | Predicate::Not { .. }

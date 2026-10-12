@@ -98,6 +98,31 @@ pub enum GrepPlanError {
     Expression(ExprPlanError),
 }
 
+impl GrepPatternKind {
+    /// The kind, text and case flag of an AST pattern.
+    ///
+    /// ```
+    /// use helix_ast::grep::GrepPattern;
+    /// use helix_planner::ir::GrepPatternKind;
+    ///
+    /// let pattern = GrepPattern::regex_param("p").case_insensitive();
+    /// let (kind, _text, case_insensitive) = GrepPatternKind::split(&pattern);
+    /// assert_eq!((kind, case_insensitive), (GrepPatternKind::Regex, true));
+    /// ```
+    pub fn split(pattern: &GrepPattern) -> (Self, &PropertyInput, bool) {
+        match pattern {
+            GrepPattern::Literal {
+                text,
+                case_insensitive,
+            } => (Self::Literal, text, *case_insensitive),
+            GrepPattern::Regex {
+                text,
+                case_insensitive,
+            } => (Self::Regex, text, *case_insensitive),
+        }
+    }
+}
+
 impl From<GrepPatternKind> for helix_grep::PatternKind {
     fn from(kind: GrepPatternKind) -> Self {
         match kind {
@@ -118,16 +143,7 @@ impl GrepPlan {
         let label = NonEmptyString::new(label).ok_or(GrepPlanError::EmptyName(NameField::Label))?;
         let property =
             NonEmptyString::new(property).ok_or(GrepPlanError::EmptyName(NameField::Property))?;
-        let (kind, text, case_insensitive) = match pattern {
-            GrepPattern::Literal {
-                text,
-                case_insensitive,
-            } => (GrepPatternKind::Literal, text, *case_insensitive),
-            GrepPattern::Regex {
-                text,
-                case_insensitive,
-            } => (GrepPatternKind::Regex, text, *case_insensitive),
-        };
+        let (kind, text, case_insensitive) = GrepPatternKind::split(pattern);
         let text = match text {
             PropertyInput::Value(PropertyValue::String(text))
             | PropertyInput::Expr(Expr::Constant(PropertyValue::String(text))) => {

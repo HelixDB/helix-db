@@ -1132,6 +1132,13 @@ fn visit_predicate(predicate: &Predicate, coverage: &mut FixtureCoverage) {
         Predicate::Contains { value, substring } => {
             visit_binary_predicate("Contains", value, substring, coverage);
         }
+        // No parity fixture uses `matches` yet, so it is not in the required
+        // coverage list; add it when the other SDKs gain the predicate.
+        Predicate::Matches { value, pattern } => {
+            coverage.predicates.insert("Matches");
+            visit_expr(value, coverage);
+            visit_grep_pattern(pattern, coverage);
+        }
         Predicate::IsIn { value, values } => {
             visit_binary_predicate("IsIn", value, values, coverage);
         }

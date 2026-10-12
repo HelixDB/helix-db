@@ -36,7 +36,7 @@ use helix_ast::value::{PropertyInput, PropertyValue};
 /// Edges: `0: CITES 0->1 note "cites NCT01234567"`, then `HAS_PARAGRAPH`
 /// from each paper to its paragraphs in ID order, then `NEXT` chains
 /// `2->3->4->5->6` and `7->8`. Paper abstracts carry an active text index.
-async fn seed_papers(db: &HelixDB) {
+pub(super) async fn seed_papers(db: &HelixDB) {
     let paper = |pmcid: &str, text: &str| {
         traversal::g().add_n(
             "Paper",
@@ -171,7 +171,7 @@ async fn seed_papers(db: &HelixDB) {
     super::await_index_operation_success(db, operation_id, "paper text index").await;
 }
 
-async fn open(name: &str) -> HelixDB {
+pub(super) async fn open(name: &str) -> HelixDB {
     HelixDB::open(HelixDbSource::InMemory {
         database: name.to_owned(),
     })
@@ -179,7 +179,7 @@ async fn open(name: &str) -> HelixDB {
     .expect("grep fixture opens")
 }
 
-async fn read(
+pub(super) async fn read(
     db: &HelixDB,
     traversal: Traversal<impl traversal::TraversalState, ReadOnly>,
 ) -> serde_json::Value {
@@ -194,7 +194,7 @@ async fn read(
     response["rows"].clone()
 }
 
-fn paragraphs() -> Traversal<OnNodes, ReadOnly> {
+pub(super) fn paragraphs() -> Traversal<OnNodes, ReadOnly> {
     traversal::g()
         .n(NodeRef::ids([0, 1]))
         .out(Some("HAS_PARAGRAPH"))

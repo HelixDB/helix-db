@@ -67,6 +67,7 @@ pub(crate) fn range_atom(predicate: &Predicate) -> Result<RangeIndexAtom, Planne
         | Predicate::StartsWith { .. }
         | Predicate::EndsWith { .. }
         | Predicate::Contains { .. }
+        | Predicate::Matches { .. }
         | Predicate::IsIn { .. }
         | Predicate::And { .. }
         | Predicate::Or { .. }

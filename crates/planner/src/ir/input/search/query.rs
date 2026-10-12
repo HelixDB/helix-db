@@ -32,7 +32,7 @@ impl std::fmt::Display for SearchQueryInputExpected {
 }
 
 /// Invalid search query input payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchQueryInputPlanError {
     /// Literal payload did not match the required search-query type.
     InvalidLiteral {

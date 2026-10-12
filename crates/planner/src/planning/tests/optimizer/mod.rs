@@ -8,6 +8,7 @@ mod empty_sources;
 mod grep;
 mod index_membership;
 mod index_served_sources;
+mod matches;
 mod mutation_ddl;
 mod parameter_specialization;
 mod predicate_limits;

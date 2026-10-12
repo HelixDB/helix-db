@@ -17,6 +17,8 @@
 use std::sync::Arc;
 
 use helix_ast::expr::{Expr, Predicate};
+use helix_ast::grep::GrepPattern;
+use helix_ast::value::PropertyInput;
 
 use super::eval::RowValueResolver;
 use super::*;
@@ -347,6 +349,17 @@ fn always_reads_element_record(predicate: &Predicate) -> bool {
             min: right,
             ..
         } => expr_always_reads_element_record(left) || expr_always_reads_element_record(right),
+        Predicate::Matches { value, pattern } => {
+            expr_always_reads_element_record(value)
+                || match pattern {
+                    GrepPattern::Literal { text, .. } | GrepPattern::Regex { text, .. } => {
+                        match text {
+                            PropertyInput::Expr(text) => expr_always_reads_element_record(text),
+                            PropertyInput::Value(_) => false,
+                        }
+                    }
+                }
+        }
         Predicate::HasKey { property }
         | Predicate::IsNull { property }
         | Predicate::IsNotNull { property } => property_reads_element_record(property),

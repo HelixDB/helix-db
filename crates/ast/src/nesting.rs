@@ -64,6 +64,14 @@ pub(crate) fn within<'a>(roots: impl IntoIterator<Item = Node<'a>>, maximum: usi
                     push(Node::Expr(left));
                     push(Node::Expr(right));
                 }
+                Predicate::Matches { value, pattern } => {
+                    push(Node::Expr(value));
+                    match pattern {
+                        GrepPattern::Literal { text, .. } | GrepPattern::Regex { text, .. } => {
+                            push(Node::Input(text))
+                        }
+                    }
+                }
                 Predicate::Between { value, min, max } => {
                     [value, min, max]
                         .into_iter()

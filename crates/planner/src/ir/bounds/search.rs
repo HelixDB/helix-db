@@ -33,7 +33,7 @@ impl std::fmt::Display for SearchLimitExpected {
 }
 
 /// Invalid search-limit plan payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchLimitPlanError {
     /// Literal result count was not positive.
     NonPositiveLiteral {
@@ -50,7 +50,7 @@ pub enum SearchLimitPlanError {
 }
 
 /// Invalid runtime search-limit expression payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchLimitExprPlanError {
     /// Static literal was supplied through the runtime expression arm.
     StaticLiteral {

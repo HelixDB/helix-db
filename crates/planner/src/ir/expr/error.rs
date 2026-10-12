@@ -74,7 +74,7 @@ impl std::fmt::Display for PredicateSetOp {
 }
 
 /// Invalid expression plan payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprPlanError {
     /// Expression name was empty.
     EmptyName {
@@ -86,6 +86,12 @@ pub enum ExprPlanError {
         /// Predicate operator.
         op: PredicateSetOp,
     },
+    /// A `matches` predicate's literal pattern is not a string or the grep
+    /// matcher rejects it.
+    InvalidGrepPattern {
+        /// What the matcher rejected.
+        message: String,
+    },
 }
 
 impl std::fmt::Display for ExprPlanError {
@@ -95,6 +101,7 @@ impl std::fmt::Display for ExprPlanError {
             Self::EmptyPredicateSet { op } => {
                 write!(f, "{op} predicate must contain at least one child")
             }
+            Self::InvalidGrepPattern { message } => write!(f, "invalid grep pattern: {message}"),
         }
     }
 }

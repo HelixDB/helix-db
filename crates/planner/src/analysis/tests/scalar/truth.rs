@@ -364,3 +364,49 @@ fn constant_membership_proofs_do_not_allocate_collection_payloads() {
         }
     }
 }
+
+#[test]
+fn constant_matches_fold_only_when_value_and_pattern_are_strings() {
+    use helix_ast::grep::GrepPattern;
+    use helix_ast::value::PropertyInput;
+
+    let matches = |value: Expr, pattern: GrepPattern| {
+        static_predicate_value(&Predicate::Matches { value, pattern })
+    };
+    assert_eq!(
+        matches(
+            constant("trial NCT01234567"),
+            GrepPattern::regex(r"NCT\d{8}")
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        matches(constant("µ"), GrepPattern::literal("Μ").case_insensitive()),
+        Some(true)
+    );
+    assert_eq!(
+        matches(constant("a.b"), GrepPattern::literal("x.y")),
+        Some(false)
+    );
+    let constant_text = GrepPattern::Regex {
+        text: PropertyInput::Expr(Expr::Constant(PropertyValue::String("b+".to_owned()))),
+        case_insensitive: false,
+    };
+    assert_eq!(matches(constant("abb"), constant_text), Some(true));
+    for (value, pattern) in [
+        (Expr::Property("text".to_owned()), GrepPattern::regex("a")),
+        (constant("a"), GrepPattern::regex_param("p")),
+        (constant(7), GrepPattern::regex("7")),
+        // Invalid patterns are left for validation to report.
+        (constant("a"), GrepPattern::regex("(")),
+    ] {
+        assert_eq!(matches(value, pattern), None);
+    }
+    assert_eq!(
+        static_predicate_value(&Predicate::not(Predicate::Matches {
+            value: constant("abc"),
+            pattern: GrepPattern::regex("z"),
+        })),
+        Some(true)
+    );
+}

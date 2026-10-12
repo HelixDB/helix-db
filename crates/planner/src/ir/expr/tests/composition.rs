@@ -131,3 +131,71 @@ fn composed_deserialization_rejects_empty_sets_and_invalid_child_names() {
         assert!(serde_json::from_str::<PredicatePlan>(&wire).is_err());
     }
 }
+
+#[test]
+fn matches_lowers_to_a_native_binary_with_its_pattern_text_operand() {
+    use helix_ast::grep::GrepPattern;
+
+    let literal = PredicatePlan::new(Predicate::matches(
+        "text",
+        GrepPattern::literal("a.b").case_insensitive(),
+    ))
+    .unwrap();
+    assert_eq!(
+        literal.resolved(),
+        &native::Expression::Binary(
+            native::Binary::Matches {
+                kind: super::super::super::GrepPatternKind::Literal,
+                case_insensitive: true,
+            },
+            Box::new(native::Expression::Property(
+                Box::new(native::Expression::Slot(native::CURRENT)),
+                "text".to_owned(),
+            )),
+            Box::new(native::Expression::Literal(value::PropertyValue::String(
+                "a.b".to_owned()
+            ))),
+        )
+    );
+
+    let param =
+        PredicatePlan::new(Predicate::matches("text", GrepPattern::regex_param("p"))).unwrap();
+    let native::Expression::Binary(native::Binary::Matches { kind, .. }, _, text) =
+        param.resolved()
+    else {
+        panic!("expected a native match: {:?}", param.resolved());
+    };
+    assert_eq!(*kind, super::super::super::GrepPatternKind::Regex);
+    assert_eq!(
+        text.as_ref(),
+        &native::Expression::Parameter("p".to_owned())
+    );
+
+    // A plan round-trips through its AST view and is re-validated.
+    let json = serde_json::to_string(&literal).unwrap();
+    assert_eq!(
+        serde_json::from_str::<PredicatePlan>(&json).unwrap(),
+        literal
+    );
+    assert!(serde_json::from_str::<PredicatePlan>(
+        r#"{"matches":{"value":{"property":"text"},"pattern":{"regex":{"text":{"value":{"string":"("}}}}}}"#
+    )
+    .is_err());
+
+    assert!(matches!(
+        PredicatePlan::new(Predicate::matches("text", GrepPattern::regex("x*"))),
+        Err(ExprPlanError::InvalidGrepPattern { .. })
+    ));
+    assert_eq!(
+        PredicatePlan::new(Predicate::matches("", GrepPattern::regex("x"))),
+        Err(ExprPlanError::EmptyName {
+            field: super::super::NameField::Property
+        })
+    );
+    assert_eq!(
+        PredicatePlan::new(Predicate::matches("text", GrepPattern::regex_param(""))),
+        Err(ExprPlanError::EmptyName {
+            field: super::super::NameField::Param
+        })
+    );
+}

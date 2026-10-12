@@ -1308,6 +1308,18 @@ fn collect_predicate_properties(
             collect_expr_properties(min, properties);
             collect_expr_properties(max, properties);
         }
+        Predicate::Matches { value, pattern } => {
+            collect_expr_properties(value, properties);
+            match pattern {
+                helix_ast::grep::GrepPattern::Literal { text, .. }
+                | helix_ast::grep::GrepPattern::Regex { text, .. } => match text {
+                    helix_ast::value::PropertyInput::Expr(text) => {
+                        collect_expr_properties(text, properties)
+                    }
+                    helix_ast::value::PropertyInput::Value(_) => {}
+                },
+            }
+        }
         Predicate::HasKey { property }
         | Predicate::IsNull { property }
         | Predicate::IsNotNull { property } => {

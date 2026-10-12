@@ -227,6 +227,26 @@ impl<'db> ExecutionContext<'db> {
                             .zip(right.as_str())
                             .is_some_and(|(a, b)| a.contains(b)),
                     ),
+                    B::Matches {
+                        kind,
+                        case_insensitive,
+                    } => {
+                        let DbPropertyValue::String(text) = right else {
+                            return Err(HelixDbError::InvalidGrepPattern(format!(
+                                "pattern text must be a string, got {right:?}"
+                            )));
+                        };
+                        // The pattern is checked even when the value cannot
+                        // match, so a bad parameter fails on every row.
+                        let matcher = self.grep_matchers.search(helix_grep::Pattern {
+                            kind: (*kind).into(),
+                            text: &text,
+                            case_insensitive: *case_insensitive,
+                        })?;
+                        DbPropertyValue::Bool(
+                            left.as_str().is_some_and(|value| matcher.is_match(value)),
+                        )
+                    }
                     B::MembershipOrScalarEquality => {
                         DbPropertyValue::Bool(property_value_is_in(&left, &right))
                     }

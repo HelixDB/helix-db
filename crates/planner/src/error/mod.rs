@@ -392,6 +392,7 @@ impl From<ExprPlanError> for PlannerError {
                 min: 1,
                 actual: 0,
             },
+            ExprPlanError::InvalidGrepPattern { message } => Self::InvalidGrepPattern { message },
         }
     }
 }

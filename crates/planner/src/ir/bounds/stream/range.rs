@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use super::bound::{StreamBoundExprPlan, StreamBoundPlan, StreamBoundPlanError};
 
 /// Invalid stream range payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamRangePlanError {
     /// Literal range starts after it ends.
     InvertedLiteralRange {

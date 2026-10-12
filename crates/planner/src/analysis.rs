@@ -67,6 +67,7 @@ pub(crate) fn predicate_is_tautological_for_label(
             | helix_ast::expr::Predicate::StartsWith { .. }
             | helix_ast::expr::Predicate::EndsWith { .. }
             | helix_ast::expr::Predicate::Contains { .. }
+            | helix_ast::expr::Predicate::Matches { .. }
             | helix_ast::expr::Predicate::IsIn { .. }
             | helix_ast::expr::Predicate::Not { .. }
             | helix_ast::expr::Predicate::Compare { .. } => false,

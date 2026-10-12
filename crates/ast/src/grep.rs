@@ -1,7 +1,8 @@
 //! Grep patterns: exact-text and regex search over one string property.
 //!
 //! A [`GrepPattern`] is used by the grep step
-//! ([`crate::traversal::AstNode::GrepNodesWithin`] and `GrepEdgesWithin`).
+//! ([`crate::traversal::AstNode::GrepNodesWithin`] and `GrepEdgesWithin`) and
+//! by the boolean [`crate::expr::Predicate::Matches`].
 //! The pattern text is a [`PropertyInput`], so it can be a literal or a request
 //! parameter; the server compiles it once per step execution and rejects an
 //! invalid pattern with the `invalid_grep_pattern` error code.
@@ -173,6 +174,38 @@ mod tests {
             edge_step
         );
         assert!(edge_step.is_read_only());
+    }
+
+    #[test]
+    fn matches_predicate_round_trips_with_the_documented_wire_shape() {
+        use crate::expr::Predicate;
+
+        let predicate =
+            Predicate::matches("text", GrepPattern::literal_param("p").case_insensitive());
+        let json = simd_json::to_string(&predicate).unwrap();
+        assert_eq!(
+            json,
+            r#"{"matches":{"value":{"property":"text"},"pattern":{"literal":{"text":{"expr":{"param":"p"}},"case_insensitive":true}}}}"#
+        );
+        let nested = Predicate::not(Predicate::or(vec![
+            predicate.clone(),
+            Predicate::matches("title", GrepPattern::regex(r"rs\d+")),
+        ]));
+        for predicate in [predicate, nested] {
+            let mut bytes = simd_json::to_string(&predicate).unwrap().into_bytes();
+            assert_eq!(
+                simd_json::from_slice::<Predicate>(&mut bytes).unwrap(),
+                predicate
+            );
+        }
+
+        let mut bytes =
+            br#"{"matches":{"value":{"property":"text"},"pattern":{"regex":{"text":{"value":{"string":"a+"}}}}}}"#
+                .to_vec();
+        assert_eq!(
+            simd_json::from_slice::<Predicate>(&mut bytes).unwrap(),
+            Predicate::matches("text", GrepPattern::regex("a+"))
+        );
     }
 
     #[test]

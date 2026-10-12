@@ -291,6 +291,9 @@ pub(in crate::execution::interpreter) struct ExecutionContext<'db> {
     /// they depend on changes. Parallel step contexts start empty and never
     /// resolve one.
     pub(in crate::execution::interpreter) prepared_memberships: super::stream::PreparedMemberships,
+    /// Grep matchers compiled in this request, shared with parallel step
+    /// contexts, so a `matches` filter compiles its pattern once.
+    pub(in crate::execution::interpreter) grep_matchers: Arc<super::stream::GrepMatchers>,
     /// Visibility of unpublished vector/text work for read-request searches.
     /// Write transactions always search strongly regardless of this value.
     pub(in crate::execution::interpreter) search_consistency: helix_ast::query::SearchConsistency,
@@ -391,6 +394,7 @@ impl<'db> ExecutionContext<'db> {
             row_mode_max_rows: row_mode::RowModeMaxRowsSetting::default(),
             execution_control,
             prepared_memberships: super::stream::PreparedMemberships::default(),
+            grep_matchers: Arc::default(),
             search_consistency: helix_ast::query::SearchConsistency::Strong,
             commit_durability: crate::transaction::CommitDurability::Durable,
             durable_wait_limit: crate::transaction::DURABLE_WAIT_LIMIT,

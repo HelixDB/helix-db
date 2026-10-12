@@ -506,6 +506,10 @@ pub fn predicates() -> Vec<Predicate> {
             value: expr(),
             substring: value(),
         },
+        Predicate::Matches {
+            value: expr(),
+            pattern: GrepPattern::regex(r"v\d+").case_insensitive(),
+        },
         Predicate::IsIn {
             value: expr(),
             values: Expr::Constant(PropertyValue::StringArray(vec![
@@ -773,6 +777,7 @@ variant_guard!(predicate_variant, PREDICATE_VARIANTS, Predicate, {
     Predicate::StartsWith { .. } => "starts_with",
     Predicate::EndsWith { .. } => "ends_with",
     Predicate::Contains { .. } => "contains",
+    Predicate::Matches { .. } => "matches",
     Predicate::IsIn { .. } => "is_in",
     Predicate::And { .. } => "and",
     Predicate::Or { .. } => "or",
