@@ -9,6 +9,7 @@ use crate::expr::{
     ArenaPredicate, ArenaSourcePredicate, ArenaStreamBound, Predicate, SourcePredicate, StreamBound,
 };
 use crate::graph::{ArenaEdgeRef, ArenaNodeRef, EdgeRef, NodeRef};
+use crate::grep::{ArenaGrepPattern, GrepPattern};
 use crate::index::{ArenaIndexSpec, IndexSpec};
 use crate::projection::{
     validate_binding_name, validate_binding_projections, ArenaBindingProjection, ArenaProjection,
@@ -217,6 +218,37 @@ pub enum AstNode {
         query_text: PropertyInput,
         /// Result count.
         k: StreamBound,
+    },
+    /// Keep the current node rows whose `property` matches `pattern`.
+    ///
+    /// A row-preserving filter: rows keep their input order, bindings and
+    /// annotations such as `$score`. A row is kept when its node has label
+    /// `label` and a String `property` with at least one match; other labels
+    /// and missing, null or non-string values are dropped. Kept rows gain
+    /// `$match_count` (I64) and `$matches` (the first 16 matches as
+    /// `{start, end, text}` objects, code-point offsets). Bind after this step
+    /// to read them through `project_bindings`.
+    GrepNodesWithin {
+        /// Input node stream; the exact scope searched.
+        input: Box<AstNode>,
+        /// Node label the matched rows must carry.
+        label: String,
+        /// String property searched.
+        property: String,
+        /// Pattern matched against the property.
+        pattern: GrepPattern,
+    },
+    /// Keep the current edge rows whose `property` matches `pattern`; see
+    /// [`AstNode::GrepNodesWithin`].
+    GrepEdgesWithin {
+        /// Input edge stream; the exact scope searched.
+        input: Box<AstNode>,
+        /// Edge label the matched rows must carry.
+        label: String,
+        /// String property searched.
+        property: String,
+        /// Pattern matched against the property.
+        pattern: GrepPattern,
     },
     /// Rank the current node stream by one vector index.
     VectorSearchNodesWithin {
@@ -694,6 +726,8 @@ impl AstNode {
             | Self::DropEdgeById { .. } => false,
             Self::TextSearchNodesWithin { input, .. }
             | Self::TextSearchEdgesWithin { input, .. }
+            | Self::GrepNodesWithin { input, .. }
+            | Self::GrepEdgesWithin { input, .. }
             | Self::VectorSearchNodesWithin { input, .. }
             | Self::VectorSearchEdgesWithin { input, .. }
             | Self::Out { input, .. }
@@ -829,6 +863,8 @@ impl ArenaAstNode<'_> {
             | Self::DropEdgeById { .. } => false,
             Self::TextSearchNodesWithin { input, .. }
             | Self::TextSearchEdgesWithin { input, .. }
+            | Self::GrepNodesWithin { input, .. }
+            | Self::GrepEdgesWithin { input, .. }
             | Self::VectorSearchNodesWithin { input, .. }
             | Self::VectorSearchEdgesWithin { input, .. }
             | Self::Out { input, .. }
@@ -941,6 +977,16 @@ enum Operation {
         tenant_value: Option<PropertyInput>,
         query_text: PropertyInput,
         k: StreamBound,
+    },
+    GrepNodesWithin {
+        label: String,
+        property: String,
+        pattern: GrepPattern,
+    },
+    GrepEdgesWithin {
+        label: String,
+        property: String,
+        pattern: GrepPattern,
     },
     VectorSearchNodesWithin {
         label: String,
@@ -1075,6 +1121,26 @@ impl Operation {
                 tenant_value,
                 query_text,
                 k,
+            },
+            Self::GrepNodesWithin {
+                label,
+                property,
+                pattern,
+            } => AstNode::GrepNodesWithin {
+                input,
+                label,
+                property,
+                pattern,
+            },
+            Self::GrepEdgesWithin {
+                label,
+                property,
+                pattern,
+            } => AstNode::GrepEdgesWithin {
+                input,
+                label,
+                property,
+                pattern,
             },
             Self::VectorSearchNodesWithin {
                 label,
@@ -2045,6 +2111,43 @@ impl<M: MutationMode> Traversal<OnNodes, M> {
         })
     }
 
+    /// Keep the node rows whose String `property` matches `pattern`, in input
+    /// order. Kept rows carry `$match_count` and `$matches`; rows of another
+    /// label, or without a String value, are dropped. See
+    /// [`AstNode::GrepNodesWithin`].
+    ///
+    /// Bind after this step to keep the match annotations: a binding made
+    /// before it snapshots the row without them.
+    ///
+    /// ```
+    /// use helix_ast::prelude::*;
+    ///
+    /// let evidence = g()
+    ///     .n_with_label("Section")
+    ///     .out(Some("HAS_PARAGRAPH"))
+    ///     .grep("Paragraph", "text", GrepPattern::regex(r"NCT\d{8}"))
+    ///     .limit(20)
+    ///     .bind("hit")
+    ///     .project_bindings(vec![
+    ///         BindingProjection::binding("hit", "$id", "paragraph"),
+    ///         BindingProjection::binding("hit", "$matches", "matches"),
+    ///     ]);
+    /// let json = simd_json::to_string(&evidence.into_ast()).unwrap();
+    /// assert!(json.contains(r#"{"grep_nodes_within":{"input":{"out""#));
+    /// ```
+    pub fn grep(
+        self,
+        label: impl Into<String>,
+        property: impl Into<String>,
+        pattern: GrepPattern,
+    ) -> Self {
+        self.push(Operation::GrepNodesWithin {
+            label: label.into(),
+            property: property.into(),
+            pattern,
+        })
+    }
+
     /// Deduplicate.
     pub fn dedup(self) -> Self {
         self.push(Operation::Dedup)
@@ -2462,6 +2565,21 @@ impl<M: MutationMode> Traversal<OnEdges, M> {
             tenant_value,
             query_text: query_text.into(),
             k: k.into(),
+        })
+    }
+
+    /// Keep the edge rows whose String `property` matches `pattern`, in input
+    /// order. See [`AstNode::GrepEdgesWithin`] and the node form's `grep`.
+    pub fn grep(
+        self,
+        label: impl Into<String>,
+        property: impl Into<String>,
+        pattern: GrepPattern,
+    ) -> Self {
+        self.push(Operation::GrepEdgesWithin {
+            label: label.into(),
+            property: property.into(),
+            pattern,
         })
     }
 

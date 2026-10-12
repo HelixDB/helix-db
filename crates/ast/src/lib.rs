@@ -9,6 +9,7 @@
 //! - [`value`] contains JSON/property values and mutation inputs.
 //! - [`expr`] contains predicates, expressions, and stream bounds.
 //! - [`traversal`] contains the operation-tree AST and traversal builders.
+//! - [`grep`] contains the patterns of the grep step.
 //! - [`batch`] and [`query`] contain batch and request wire formats.
 //!
 //! ```
@@ -37,6 +38,7 @@ pub mod batch;
 pub mod error_code;
 pub mod expr;
 pub mod graph;
+pub mod grep;
 pub mod index;
 mod nesting;
 pub mod prelude;

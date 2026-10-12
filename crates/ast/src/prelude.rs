@@ -6,6 +6,7 @@ pub use crate::batch::{
 };
 pub use crate::expr::{CompareOp, Expr, Predicate, SourcePredicate, StreamBound, WhenThen};
 pub use crate::graph::{EdgeId, EdgeRef, NodeId, NodeRef};
+pub use crate::grep::GrepPattern;
 pub use crate::index::{IndexSpec, RangeIndexDirection, VectorDistanceMetric};
 pub use crate::projection::{
     BindingProjection, BindingTarget, BindingValueRef, ExprProjection, Projection,

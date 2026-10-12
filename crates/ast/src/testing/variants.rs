@@ -11,6 +11,7 @@ use std::num::NonZeroUsize;
 use crate::batch::{BatchCondition, BatchEntry, NamedQuery, WriteBatch};
 use crate::expr::{CompareOp, Expr, Predicate, StreamBound, WhenThen};
 use crate::graph::{EdgeRef, NodeRef};
+use crate::grep::GrepPattern;
 use crate::index::{IndexSpec, RangeIndexDirection, VectorDistanceMetric};
 use crate::projection::{
     BindingProjection, BindingTarget, BindingValueRef, ExprProjection, Projection,
@@ -124,6 +125,18 @@ pub fn ast_nodes() -> Vec<AstNode> {
             tenant_value: tenant_value.clone(),
             query_text: input(),
             k: k.clone(),
+        },
+        AstNode::GrepNodesWithin {
+            input: nodes(),
+            label: label.clone(),
+            property: property.clone(),
+            pattern: GrepPattern::regex(r"NCT\d{8}"),
+        },
+        AstNode::GrepEdgesWithin {
+            input: edges(),
+            label: label.clone(),
+            property: property.clone(),
+            pattern: GrepPattern::literal_param("needle").case_insensitive(),
         },
         AstNode::VectorSearchNodesWithin {
             input: nodes(),
@@ -673,6 +686,8 @@ variant_guard!(ast_variant, AST_VARIANTS, AstNode, {
     AstNode::TextSearchEdges { .. } => "text_search_edges",
     AstNode::TextSearchNodesWithin { .. } => "text_search_nodes_within",
     AstNode::TextSearchEdgesWithin { .. } => "text_search_edges_within",
+    AstNode::GrepNodesWithin { .. } => "grep_nodes_within",
+    AstNode::GrepEdgesWithin { .. } => "grep_edges_within",
     AstNode::VectorSearchNodesWithin { .. } => "vector_search_nodes_within",
     AstNode::VectorSearchEdgesWithin { .. } => "vector_search_edges_within",
     AstNode::Out { .. } => "out",

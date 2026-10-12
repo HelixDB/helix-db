@@ -272,6 +272,7 @@ to address the failure. Each code has one HTTP status at every boundary, except
 | `invalid_search_result_count` | A search result count is zero. | 400 | After using a positive count | Yes |
 | `invalid_search_result_count_expression` | A search result-count expression has the wrong shape. | 400 | After fixing the expression | Yes |
 | `invalid_search_input` | A text or vector search input has the wrong shape. | 400 | After fixing the input | Yes |
+| `invalid_grep_pattern` | A grep pattern is malformed, over 4 KiB, not a string, or can match the empty string. | 400 | After fixing the pattern | Yes |
 | `invalid_batch_condition_min_size` | A batch condition has a zero minimum size. | 400 | After fixing the condition | Yes |
 | `invalid_initial_batch_condition` | The first batch entry depends on a previous result. | 400 | After reordering the batch | Yes |
 | `duplicate_property_assignment` | A mutation assigns the same property more than once. | 400 | After removing the duplicate | Yes |
