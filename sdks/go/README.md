@@ -182,6 +182,41 @@ index. A wrong-kind input or more than 1,000,000 unique candidates is a query
 error. For a tenant-scoped index, pass the same tenant partition used to build
 the candidate stream.
 
+## Grep
+
+`GrepNodesWithin` and `GrepEdgesWithin` keep the current node or edge rows
+whose String property matches a `GrepPattern`, and `PredMatches` (or
+`SourceMatches`) filters on the same match without annotating rows.
+
+```go
+q := helix.ReadQuery("evidence")
+q.ParamString("pattern", `NCT\d{8}`)
+request := q.
+	VarAs("evidence",
+		helix.G().
+			TextSearchNodes("Paper", "abstract", "olaparib", 10).
+			Out("HAS_PARAGRAPH").
+			GrepNodesWithin("Paragraph", "text", helix.GrepRegexParam("pattern")).
+			Limit(20).
+			Bind("hit").
+			ProjectBindings(
+				helix.ProjectNamedBinding("hit", "$id", "paragraph"),
+				helix.ProjectNamedBinding("hit", "$matches", "matches"),
+			),
+	).
+	Returning("evidence")
+```
+
+`GrepLiteral`, `GrepRegex`, `GrepLiteralParam` and `GrepRegexParam` build
+patterns, and `.CaseInsensitive()` adds Unicode simple case folding.
+Kept rows stay in input order and carry `$match_count` and `$matches` (the
+first 16 matches as `{start, end, text}`, with code-point offsets). Rows of
+another label, or whose property is missing or not a String, are dropped.
+Patterns use Rust regex syntax, search unanchored, and may come from a request
+parameter; the server rejects invalid patterns, and patterns that can match the
+empty string, with `invalid_grep_pattern`. Bind after the grep step to keep the
+match annotations: a binding made before it snapshots the row without them.
+
 ## Row Bindings
 
 Use `Bind(...)` when a multi-hop traversal needs to keep earlier elements
