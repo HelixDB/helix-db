@@ -566,7 +566,8 @@ fn query_param_bindings(
 ///
 /// Ordinary graph-element streams expose public identity objects such as
 /// `{"$id": 7}` rather than interpreter row state. Ranked search streams add
-/// their public `$distance` or `$score` field. Rows with explicitly visible
+/// their public `$distance` or `$score` field, and grep adds `$match_count`
+/// and `$matches`. Rows with explicitly visible
 /// bindings, paths, or sacks retain their annotated row envelope.
 ///
 /// The body is either the exact JSON bytes transports send (the default) or,
@@ -751,6 +752,10 @@ impl Serialize for ValueJson<'_> {
 
 static PUBLIC_DISTANCE: std::sync::LazyLock<NonEmptyString> =
     std::sync::LazyLock::new(|| NonEmptyString::from_static("$distance"));
+static PUBLIC_MATCH_COUNT: std::sync::LazyLock<NonEmptyString> =
+    std::sync::LazyLock::new(|| NonEmptyString::from_static("$match_count"));
+static PUBLIC_MATCHES: std::sync::LazyLock<NonEmptyString> =
+    std::sync::LazyLock::new(|| NonEmptyString::from_static("$matches"));
 static PUBLIC_SCORE: std::sync::LazyLock<NonEmptyString> =
     std::sync::LazyLock::new(|| NonEmptyString::from_static("$score"));
 
@@ -766,20 +771,31 @@ impl Serialize for RowJson<'_> {
                     && !row.path_visible
                     && !row.sack.is_visible() =>
             {
-                let distance = row.virtual_properties.get(&PUBLIC_DISTANCE);
-                let score = row.virtual_properties.get(&PUBLIC_SCORE);
+                // Public virtual properties in sorted key order around `$id`.
+                let virtual_entry = |name: &'static std::sync::LazyLock<NonEmptyString>| {
+                    row.virtual_properties
+                        .get(name)
+                        .map(|value| (AsRef::<str>::as_ref(&**name), value))
+                };
+                let before_id = virtual_entry(&PUBLIC_DISTANCE);
+                let after_id = [
+                    virtual_entry(&PUBLIC_MATCH_COUNT),
+                    virtual_entry(&PUBLIC_MATCHES),
+                    virtual_entry(&PUBLIC_SCORE),
+                ];
                 let mut object = serializer.serialize_map(Some(
-                    1 + usize::from(distance.is_some()) + usize::from(score.is_some()),
+                    1 + usize::from(before_id.is_some()) + after_id.iter().flatten().count(),
                 ))?;
-                distance
-                    .as_ref()
-                    .map(|value| object.serialize_entry("$distance", &PropertyJson(value)))
+                before_id
+                    .map(|(name, value)| object.serialize_entry(name, &PropertyJson(&value)))
                     .transpose()?;
                 object.serialize_entry("$id", id)?;
-                score
-                    .as_ref()
-                    .map(|value| object.serialize_entry("$score", &PropertyJson(value)))
-                    .transpose()?;
+                after_id
+                    .into_iter()
+                    .flatten()
+                    .try_for_each(|(name, value)| {
+                        object.serialize_entry(name, &PropertyJson(&value))
+                    })?;
                 object.end()
             }
             Some(_) | None => {
@@ -2749,6 +2765,49 @@ mod tests {
         assert_eq!(
             response.json()["scored_node"],
             serde_json::json!([{ "$id": 11, "$score": 1.5 }])
+        );
+    }
+
+    #[test]
+    fn execution_result_serializes_grep_annotations_on_bare_rows() {
+        let matches = PropertyValue::Array(vec![PropertyValue::Object(BTreeMap::from([
+            ("start".to_string(), PropertyValue::I64(3)),
+            ("end".to_string(), PropertyValue::I64(14)),
+            (
+                "text".to_string(),
+                PropertyValue::String("NCT01234567".to_string()),
+            ),
+        ]))]);
+        let result = ExecutionResult {
+            last: None,
+            variables: BTreeMap::new(),
+            returns: BTreeMap::from([(
+                name("hits"),
+                ReturnedValue::Present(ExecutionValue::Stream(vec![
+                    row_with_virtual_properties(
+                        ElementRef::Node(5),
+                        RowVirtualProperties::from_one(name("$matches"), matches),
+                    ),
+                    row_with_virtual_properties(
+                        ElementRef::Node(6),
+                        RowVirtualProperties::from_one(name("$match_count"), PropertyValue::I64(2)),
+                    ),
+                ])),
+            )]),
+        };
+
+        let response =
+            QueryResponse::from_execution_result(result).expect("execution result serializes");
+
+        assert_eq!(
+            response.json()["hits"],
+            serde_json::json!([
+                {
+                    "$id": 5,
+                    "$matches": [{ "start": 3, "end": 14, "text": "NCT01234567" }],
+                },
+                { "$id": 6, "$match_count": 2 },
+            ])
         );
     }
 

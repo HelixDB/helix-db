@@ -313,8 +313,9 @@ impl<'db> ExecutionContext<'db> {
 ///
 /// Only operands that evaluation never short-circuits count: both sides of a
 /// comparison, the first child of a conjunction or disjunction, and the
-/// value and lower bound of a range. Row-local values (`$id` and search
-/// scores) and edge endpoint paths never read the current record. Batching
+/// value and lower bound of a range. Row-local values (`$id`, search scores
+/// and grep annotations) and edge endpoint paths never read the current
+/// record. Batching
 /// is therefore never allowed to read a record the per-row path would skip.
 fn always_reads_element_record(predicate: &Predicate) -> bool {
     match predicate {
@@ -377,7 +378,9 @@ fn expr_always_reads_element_record(expr: &Expr) -> bool {
 }
 
 fn property_reads_element_record(property: &str) -> bool {
-    !matches!(property, "$id" | "$distance" | "$score" | "$from" | "$to")
-        && !property.starts_with("$from.")
+    !matches!(
+        property,
+        "$id" | "$distance" | "$score" | "$match_count" | "$matches" | "$from" | "$to"
+    ) && !property.starts_with("$from.")
         && !property.starts_with("$to.")
 }

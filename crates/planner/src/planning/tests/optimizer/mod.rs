@@ -5,6 +5,7 @@ mod batch_controls;
 mod chosen_plans;
 mod control_flow;
 mod empty_sources;
+mod grep;
 mod index_membership;
 mod index_served_sources;
 mod mutation_ddl;

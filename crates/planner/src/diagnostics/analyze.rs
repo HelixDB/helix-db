@@ -181,6 +181,7 @@ impl<'a> Analyzer<'a> {
             }
             exec::ExecOp::Distinct
             | exec::ExecOp::IndexMembership { .. }
+            | exec::ExecOp::Grep { .. }
             | exec::ExecOp::VectorSearch { .. }
             | exec::ExecOp::TextSearch { .. }
             | exec::ExecOp::Project { .. }
@@ -700,6 +701,7 @@ fn traversal_depth_for_op(op: &exec::ExecOp, parent_depth: usize) -> usize {
         ),
         exec::ExecOp::Filter { .. }
         | exec::ExecOp::IndexMembership { .. }
+        | exec::ExecOp::Grep { .. }
         | exec::ExecOp::Count { .. }
         | exec::ExecOp::VectorSearch { .. }
         | exec::ExecOp::TextSearch { .. }
@@ -898,6 +900,7 @@ impl<'s> StepLineages<'s> {
             ),
             exec::ExecOp::Filter { .. }
             | exec::ExecOp::IndexMembership { .. }
+            | exec::ExecOp::Grep { .. }
             | exec::ExecOp::VectorSearch { .. }
             | exec::ExecOp::TextSearch { .. }
             | exec::ExecOp::Limit { .. }
@@ -946,6 +949,7 @@ fn unbounded_scan_scope(op: &exec::ExecOp) -> Option<AccessScope> {
         | exec::ExecOp::TextSearch { .. }
         | exec::ExecOp::Filter { .. }
         | exec::ExecOp::IndexMembership { .. }
+        | exec::ExecOp::Grep { .. }
         | exec::ExecOp::Limit { .. }
         | exec::ExecOp::Skip { .. }
         | exec::ExecOp::Range { .. }

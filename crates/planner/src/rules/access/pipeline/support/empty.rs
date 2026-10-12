@@ -28,6 +28,7 @@ pub(super) fn empty_pipeline_result(
         match op {
             logical::StreamPipelineOp::Filter { .. }
             | logical::StreamPipelineOp::IndexMembership { .. }
+            | logical::StreamPipelineOp::Grep { .. }
             | logical::StreamPipelineOp::Window { .. }
             | logical::StreamPipelineOp::Limit { .. }
             | logical::StreamPipelineOp::Skip { .. }

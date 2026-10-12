@@ -68,6 +68,16 @@ pub(in crate::rules) fn stream_pipeline_op_contract(
                 storage.residual_filter(predicate.as_ref(), rows),
             )
         }
+        // One record read and one bounded scan per row, like a stored
+        // predicate; rows keep their order.
+        logical::StreamPipelineOp::Grep { .. } => {
+            let upper = delivered.cardinality.upper();
+            (
+                physical::PhysicalPipelineOp::Stream(physical::PhysicalStreamOp::Grep),
+                with_cardinality(delivered, upper),
+                storage.stored_predicate_filter(rows),
+            )
+        }
         logical::StreamPipelineOp::IndexMembership { plan } => {
             let upper = delivered.cardinality.upper();
             let (set, label_domain, matches) = membership_set_cost(plan, storage, stats);

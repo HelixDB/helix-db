@@ -73,6 +73,8 @@ impl NativeAstFamily {
             | AstNode::VectorSearchEdgesWithin { .. }
             | AstNode::TextSearchNodesWithin { .. }
             | AstNode::TextSearchEdgesWithin { .. }
+            | AstNode::GrepNodesWithin { .. }
+            | AstNode::GrepEdgesWithin { .. }
             | AstNode::Has { .. }
             | AstNode::EdgeHas { .. }
             | AstNode::HasLabel { .. }

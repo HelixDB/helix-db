@@ -29,6 +29,8 @@ use helix_ast::value::{PropertyInput, PropertyValue};
 use helix_planner::{catalog, context, cost, exec, ir, planning, properties, trace};
 use slatedb::object_store::memory::InMemory;
 
+#[path = "production_contracts/grep.rs"]
+mod grep;
 #[path = "production_contracts/pull_paths.rs"]
 mod pull_paths;
 
@@ -6807,6 +6809,7 @@ async fn ordered_multi_range_intersections_match_explicit_sort_prefixes() {
                 | exec::ExecOp::TextSearch { .. }
                 | exec::ExecOp::Filter { .. }
                 | exec::ExecOp::IndexMembership { .. }
+                | exec::ExecOp::Grep { .. }
                 | exec::ExecOp::Limit { .. }
                 | exec::ExecOp::Skip { .. }
                 | exec::ExecOp::Range { .. }

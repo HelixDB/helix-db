@@ -6,6 +6,7 @@
 mod aggregate;
 mod bounds_sets;
 mod dependencies;
+mod grep;
 mod membership;
 mod membership_retention;
 mod projection_order;

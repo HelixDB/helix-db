@@ -237,6 +237,7 @@ fn step<'b, 'a: 'b>(
                 | exec::ExecCountCursorPlan::EdgeDynamicMembership { .. }
                 | exec::ExecCountCursorPlan::Filter { .. }
                 | exec::ExecCountCursorPlan::IndexMembership { .. }
+                | exec::ExecCountCursorPlan::Grep { .. }
                 | exec::ExecCountCursorPlan::Window { .. }
                 | exec::ExecCountCursorPlan::Order { .. }
                 | exec::ExecCountCursorPlan::Expand { .. }
@@ -550,6 +551,30 @@ fn step<'b, 'a: 'b>(
                 if Box::pin(ctx.eval_predicate_plan(row, predicate)).await? {
                     return Ok(Step::Item(Some(ExecutionValue::Stream(rows))));
                 }
+                ctx.check_execution_deadline()?;
+            }
+        }),
+        Node::Grep {
+            input,
+            batches,
+            input_done,
+        } => Box::pin(async move {
+            loop {
+                if let Some(row) = batches.next_kept() {
+                    return Ok(Step::Item(Some(ExecutionValue::Stream(vec![row]))));
+                }
+                if *input_done {
+                    return Ok(Step::Item(None));
+                }
+                let mut rows = Vec::new();
+                while rows.len() < batches.batch_rows() {
+                    let Some(item) = input.next(ctx).await? else {
+                        *input_done = true;
+                        break;
+                    };
+                    rows.extend(ctx.stream_rows(item, "grep")?);
+                }
+                Box::pin(batches.verify(ctx, rows)).await?;
                 ctx.check_execution_deadline()?;
             }
         }),

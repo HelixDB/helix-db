@@ -67,6 +67,8 @@ fn validate_write_root(root: &AstNode) -> Result<(), error::PlannerError> {
         | AstNode::EdgeHasLabel { input, .. }
         | AstNode::TextSearchNodesWithin { input, .. }
         | AstNode::TextSearchEdgesWithin { input, .. }
+        | AstNode::GrepNodesWithin { input, .. }
+        | AstNode::GrepEdgesWithin { input, .. }
         | AstNode::VectorSearchNodesWithin { input, .. }
         | AstNode::VectorSearchEdgesWithin { input, .. }
         | AstNode::Limit { input, .. }

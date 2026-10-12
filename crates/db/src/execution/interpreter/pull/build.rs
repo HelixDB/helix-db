@@ -275,6 +275,14 @@ impl<'a> Cursor<'a> {
                     membership: stream::MembershipCursor::default(),
                 }
             }
+            exec::ExecOp::Grep { plan } => {
+                shape.require_rows("grep")?;
+                Node::Grep {
+                    input,
+                    batches: stream::GrepBatches::new(plan),
+                    input_done: false,
+                }
+            }
             exec::ExecOp::Project { .. } | exec::ExecOp::Noop => {
                 if let exec::ExecOp::Project { projection } = op {
                     shape = shape.projection(projection)?;
@@ -383,6 +391,7 @@ impl<'a> Cursor<'a> {
                     exec::ExecOp::Expand { .. }
                     | exec::ExecOp::Filter { .. }
                     | exec::ExecOp::IndexMembership { .. }
+                    | exec::ExecOp::Grep { .. }
                     | exec::ExecOp::Limit { .. }
                     | exec::ExecOp::Skip { .. }
                     | exec::ExecOp::Range { .. }

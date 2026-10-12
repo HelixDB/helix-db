@@ -2317,6 +2317,7 @@ impl FailureKind {
             | HelixDbError::InvalidVectorItem(_)
             | HelixDbError::Query(_)
             | HelixDbError::UnboundParameter { .. }
+            | HelixDbError::InvalidGrepPattern(_)
             | HelixDbError::Planner(_)
             | HelixDbError::InvalidQueryJson(_)
             | HelixDbError::WriterModeRequired { .. }

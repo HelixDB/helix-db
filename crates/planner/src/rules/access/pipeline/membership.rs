@@ -239,6 +239,7 @@ fn element_after(
         } => None,
         logical::StreamPipelineOp::Filter { .. }
         | logical::StreamPipelineOp::IndexMembership { .. }
+        | logical::StreamPipelineOp::Grep { .. }
         | logical::StreamPipelineOp::Window { .. }
         | logical::StreamPipelineOp::Limit { .. }
         | logical::StreamPipelineOp::Skip { .. }

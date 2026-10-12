@@ -47,6 +47,10 @@ fn selected_stream_pipeline_op_matches(
             physical::PhysicalPipelineOp::Stream(physical::PhysicalStreamOp::IndexMembership),
         )
         | (
+            logical::StreamPipelineOp::Grep { .. },
+            physical::PhysicalPipelineOp::Stream(physical::PhysicalStreamOp::Grep),
+        )
+        | (
             logical::StreamPipelineOp::Limit { .. },
             physical::PhysicalPipelineOp::Stream(physical::PhysicalStreamOp::Limit),
         )

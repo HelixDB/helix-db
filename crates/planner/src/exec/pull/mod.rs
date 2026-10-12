@@ -28,6 +28,7 @@ impl ExecPullCapability {
             | ExecOp::Merge { .. } => Self::Prepared,
             ExecOp::Filter { .. }
             | ExecOp::IndexMembership { .. }
+            | ExecOp::Grep { .. }
             | ExecOp::Limit { .. }
             | ExecOp::Skip { .. }
             | ExecOp::Range { .. }

@@ -124,6 +124,13 @@ pub enum PlannerError {
         /// Expected literal payload kind.
         expected: SearchQueryInputExpected,
     },
+    /// A grep pattern is not a string, is malformed, or can match the empty
+    /// string.
+    #[error("invalid grep pattern: {message}")]
+    InvalidGrepPattern {
+        /// What the matcher rejected.
+        message: String,
+    },
     /// Batch condition requested an invalid minimum size.
     #[error("batch condition minimum size must be positive, got {actual}")]
     InvalidBatchConditionMinSize {
@@ -315,6 +322,7 @@ impl PlannerError {
                 error_code::QueryErrorCode::InvalidSearchResultCountExpression
             }
             Self::InvalidSearchInput { .. } => error_code::QueryErrorCode::InvalidSearchInput,
+            Self::InvalidGrepPattern { .. } => error_code::QueryErrorCode::InvalidGrepPattern,
             Self::InvalidBatchConditionMinSize { .. } => {
                 error_code::QueryErrorCode::InvalidBatchConditionMinSize
             }
@@ -496,6 +504,12 @@ mod tests {
                     expected: SearchQueryInputExpected::NonEmptyString,
                 },
                 Code::InvalidSearchInput,
+            ),
+            (
+                PlannerError::InvalidGrepPattern {
+                    message: "pattern can match the empty string".to_owned(),
+                },
+                Code::InvalidGrepPattern,
             ),
             (
                 PlannerError::InvalidBatchConditionMinSize { actual: 0 },

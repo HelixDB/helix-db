@@ -7,6 +7,7 @@ mod bounds;
 mod contract;
 mod expansion;
 mod filter;
+mod grep;
 mod search;
 mod variable;
 
@@ -65,6 +66,9 @@ fn pipeline_op_family_from_ast<'a>(
         | AstNode::VectorSearchEdgesWithin { .. }
         | AstNode::TextSearchNodesWithin { .. }
         | AstNode::TextSearchEdgesWithin { .. } => search::pipeline_op_from_ast(ctx, root),
+        AstNode::GrepNodesWithin { .. } | AstNode::GrepEdgesWithin { .. } => {
+            grep::pipeline_op_from_ast(root)
+        }
         AstNode::Within { .. }
         | AstNode::Without { .. }
         | AstNode::Select { .. }

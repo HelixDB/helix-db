@@ -948,6 +948,13 @@ pub enum ExecCountCursorPlan {
         /// Membership set, label, and fallback predicate.
         plan: Box<exec::ExecNodeIndexMembershipPlan>,
     },
+    /// Row-preserving exact-text or regex filter.
+    Grep {
+        /// Input cursor.
+        input: Box<Self>,
+        /// Validated grep plan.
+        plan: Box<ir::GrepPlan>,
+    },
     /// Positioned canonical window that could not cross a semantic barrier.
     Window {
         /// Input cursor.
@@ -1246,6 +1253,7 @@ fn validate_cursor(cursor: &ExecCountCursorPlan) -> Result<(), ExecCountValidati
         }
         ExecCountCursorPlan::Filter { input, .. }
         | ExecCountCursorPlan::IndexMembership { input, .. }
+        | ExecCountCursorPlan::Grep { input, .. }
         | ExecCountCursorPlan::Order { input, .. }
         | ExecCountCursorPlan::Expand { input, .. }
         | ExecCountCursorPlan::VectorSearch { input, .. }
@@ -1314,6 +1322,7 @@ fn cursor_row_input_count(cursor: &ExecCountCursorPlan) -> Result<usize, ExecCou
         }
         ExecCountCursorPlan::Filter { input, .. }
         | ExecCountCursorPlan::IndexMembership { input, .. }
+        | ExecCountCursorPlan::Grep { input, .. }
         | ExecCountCursorPlan::Window { input, .. }
         | ExecCountCursorPlan::Order { input, .. }
         | ExecCountCursorPlan::Expand { input, .. }
