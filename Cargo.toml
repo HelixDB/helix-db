@@ -5,6 +5,7 @@ members = [
     "crates/ast-arena-derive",
     "crates/ast-bench",
     "crates/graph-algorithms",
+    "crates/grep",
     "crates/planner",
     "crates/cypher",
     "crates/server",
@@ -22,6 +23,7 @@ resolver = "3"
 [workspace.dependencies]
 helix-ast = { path = "crates/ast" }
 helix-graph-algorithms = { path = "crates/graph-algorithms" }
+helix-grep = { path = "crates/grep" }
 db = { path = "crates/db" }
 
 [workspace.lints.clippy]
