@@ -45,6 +45,40 @@
 //! use helix_db::dsl::prelude::*;
 //! ```
 //!
+//! ## Grep
+//!
+//! `grep` keeps the rows of a scoped stream whose String property matches a
+//! literal or regex [`GrepPattern`], in input order, so BM25, vector and graph
+//! scopes compose with it. Kept rows carry `$match_count` and `$matches`
+//! (`{start, end, text}`, in code points). Bind the hit after `grep` and read
+//! them with `project_bindings`:
+//!
+//! ```
+//! use helix_db::dsl::prelude::*;
+//!
+//! let evidence = read_batch()
+//!     .var_as(
+//!         "evidence",
+//!         g().n(NodeRef::ids([101, 102]))
+//!             .out(Some("HAS_PARAGRAPH"))
+//!             .grep("Paragraph", "text", GrepPattern::regex_param("pattern"))
+//!             .limit(20)
+//!             .bind("hit")
+//!             .project_bindings(vec![
+//!                 BindingProjection::binding("hit", "$id", "paragraph"),
+//!                 BindingProjection::binding("hit", "$match_count", "match_count"),
+//!                 BindingProjection::binding("hit", "$matches", "matches"),
+//!             ]),
+//!     )
+//!     .returning(["evidence"]);
+//! let request = QueryRequest::read(evidence)
+//!     .with_parameter_value("pattern", QueryValue::String(r"NCT\d{8}".to_string()));
+//! let json = request.to_json_string()?;
+//! assert!(json.contains(r#""grep_nodes_within":{"input":{"out""#));
+//! assert!(json.contains(r#""pattern":{"regex":{"text":{"expr":{"param":"pattern"}}"#));
+//! # Ok::<(), helix_db::QueryError>(())
+//! ```
+//!
 //! ## Query helpers
 //!
 //! Annotate a builder with [`query`] to get a callable function that returns

@@ -650,6 +650,14 @@ fn visit_batch_condition(condition: &BatchCondition, coverage: &mut FixtureCover
     });
 }
 
+fn visit_grep_pattern(pattern: &GrepPattern, coverage: &mut FixtureCoverage) {
+    match pattern {
+        GrepPattern::Literal { text, .. } | GrepPattern::Regex { text, .. } => {
+            visit_property_input(text, coverage)
+        }
+    }
+}
+
 fn visit_ast_node(node: &AstNode, coverage: &mut FixtureCoverage) {
     match node {
         AstNode::Context => {
@@ -782,6 +790,18 @@ fn visit_ast_node(node: &AstNode, coverage: &mut FixtureCoverage) {
             }
             visit_property_input(query_text, coverage);
             visit_stream_bound(k, coverage);
+        }
+        // No parity fixture uses grep yet, so it is not in the required
+        // coverage list; add both when the other SDKs gain the step.
+        AstNode::GrepNodesWithin { input, pattern, .. } => {
+            coverage.ast_nodes.insert("GrepNodesWithin");
+            visit_ast_node(input, coverage);
+            visit_grep_pattern(pattern, coverage);
+        }
+        AstNode::GrepEdgesWithin { input, pattern, .. } => {
+            coverage.ast_nodes.insert("GrepEdgesWithin");
+            visit_ast_node(input, coverage);
+            visit_grep_pattern(pattern, coverage);
         }
         AstNode::Out { input, .. } => visit_input("Out", input, coverage),
         AstNode::In { input, .. } => visit_input("In", input, coverage),

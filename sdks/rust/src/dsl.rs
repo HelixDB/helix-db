@@ -9,8 +9,8 @@ use std::collections::HashMap;
 pub use helix_ast::prelude::{
     g, read_batch, sub, write_batch, AggregateFunction, AstNode, BatchCondition, BatchEntry,
     BatchQuery, BindingProjection, BindingTarget, BindingValueRef, CompareOp, DateTime, EdgeId,
-    EdgeRef, EmitBehavior, Empty, Expr, ExprProjection, IndexSpec, NamedQuery, NodeId, NodeRef,
-    ObjectFields, OnEdges, OnNodes, Order, ParamObject, ParamValue, Predicate, Projection,
+    EdgeRef, EmitBehavior, Empty, Expr, ExprProjection, GrepPattern, IndexSpec, NamedQuery, NodeId,
+    NodeRef, ObjectFields, OnEdges, OnNodes, Order, ParamObject, ParamValue, Predicate, Projection,
     PropertyInput, PropertyProjection, PropertyValue, QueryError, QueryParamType, QueryRequest,
     QueryRequestType, QueryValue, RangeIndexDirection, ReadBatch, ReadOnly, RepeatConfig,
     SearchConsistency, ShortestPathDirection, SourcePredicate, StreamBound, SubTraversal, Terminal,
@@ -337,8 +337,8 @@ pub mod prelude {
     pub use crate::{
         g, query, read_batch, sub, write_batch, AggregateFunction, AstNode, BatchCondition,
         BatchEntry, BatchQuery, BindingProjection, BindingTarget, BindingValueRef, CompareOp,
-        DateTime, EdgeId, EdgeRef, EmitBehavior, Empty, Expr, ExprProjection, IndexSpec,
-        NamedQuery, NodeId, NodeRef, ObjectFields, OnEdges, OnNodes, Order, ParamObject,
+        DateTime, EdgeId, EdgeRef, EmitBehavior, Empty, Expr, ExprProjection, GrepPattern,
+        IndexSpec, NamedQuery, NodeId, NodeRef, ObjectFields, OnEdges, OnNodes, Order, ParamObject,
         ParamValue, Predicate, Projection, PropertyInput, PropertyProjection, PropertyValue,
         QueryError, QueryParamType, QueryRequest, QueryRequestType, QueryValue,
         RangeIndexDirection, ReadBatch, ReadOnly, RepeatConfig, SearchConsistency,
