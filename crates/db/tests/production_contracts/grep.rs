@@ -13,7 +13,7 @@ use helix_ast::expr::Predicate;
 use helix_ast::graph::NodeRef;
 use helix_ast::grep::GrepPattern;
 use helix_ast::index::IndexSpec;
-use helix_ast::projection::BindingProjection;
+use helix_ast::projection::{BindingProjection, PropertyProjection};
 use helix_ast::query::{QueryRequest, QueryValue};
 use helix_ast::traversal::{self, OnNodes, ReadOnly, Traversal};
 use helix_ast::value::{PropertyInput, PropertyValue};
@@ -367,6 +367,50 @@ async fn grep_preserves_search_order_and_scores() {
             assert_eq!(grepped["$match_count"], 1);
         }
     }
+    db.close().await.expect("grep fixture closes");
+}
+
+/// Ordering and terminal projections read the annotations like any other row
+/// property, straight after grep and without a binding.
+#[tokio::test]
+async fn grep_annotations_order_and_project_like_row_properties() {
+    let db = open("grep-annotations-project").await;
+    seed_papers(&db).await;
+    let hits = || paragraphs().grep("Paragraph", "text", GrepPattern::literal("c.68_69delAG"));
+    let ordered = read(&db, hits().order_by("$match_count", traversal::Order::Desc)).await;
+    assert_eq!(
+        ordered
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["$id"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![8, 3]
+    );
+    let projected = read(
+        &db,
+        hits().project(vec![
+            PropertyProjection::new("$id"),
+            PropertyProjection::renamed("$match_count", "count"),
+            PropertyProjection::renamed("$matches", "matches"),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        projected,
+        serde_json::json!([
+            { "$id": 3, "count": 1, "matches": [span(12, 24, "c.68_69delAG")] },
+            {
+                "$id": 8,
+                "count": 3,
+                "matches": [
+                    span(6, 18, "c.68_69delAG"),
+                    span(19, 31, "c.68_69delAG"),
+                    span(32, 44, "c.68_69delAG"),
+                ],
+            },
+        ])
+    );
     db.close().await.expect("grep fixture closes");
 }
 
