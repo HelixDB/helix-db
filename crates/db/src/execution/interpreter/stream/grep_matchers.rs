@@ -1,9 +1,10 @@
 //! Grep matchers compiled once per request.
 //!
-//! A `matches` filter evaluates its pattern for every row, and a predicate in
-//! a branch or `ForEach` body runs once per parent row, so the compiled
-//! matcher is kept by pattern for the rest of the request. Parallel step
-//! contexts share the parent's cache.
+//! A `matches` filter evaluates its pattern for every row, and a predicate or
+//! grep step in a branch or `ForEach` body runs once per parent row, so the
+//! compiled matcher is kept by pattern for the rest of the request. Sharing
+//! one matcher also keeps its lazy-DFA caches warm across rows and batches.
+//! Parallel step contexts share the parent's cache.
 
 use std::sync::Arc;
 

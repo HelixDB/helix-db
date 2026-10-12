@@ -213,5 +213,14 @@ async fn grep_keeps_order_duplicates_and_annotations() {
             )]))
         );
     }
+    // Running the step again, as a branch does per parent row, reuses the
+    // request's compiled matcher.
+    ctx.execute_op(
+        &grep_op(helix_ast::grep::GrepPattern::regex("a.a")),
+        ExecutionValue::Stream(vec![row(ada)]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ctx.grep_matchers.len(), 1);
     db.close().await.unwrap();
 }

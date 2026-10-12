@@ -15,9 +15,13 @@
 //!   bind after grep to project them.
 //! - A row of the other element kind, or without a current element, is an
 //!   error, as in traversal-scoped text search.
-//! - The pattern is compiled once per step execution. Text supplied by an
-//!   expression is evaluated then, and an invalid pattern fails with
-//!   `invalid_grep_pattern` even when the input is empty.
+//! - The pattern is resolved once per step execution and compiled once per
+//!   request: the request's [`GrepMatchers`](super::GrepMatchers) cache is
+//!   shared with `matches` filters, so a grep inside a branch that runs per
+//!   parent row, and every batch of one step, reuse one matcher and its warm
+//!   search caches. Text supplied by an expression is evaluated then, and an
+//!   invalid pattern fails with `invalid_grep_pattern` even when the input is
+//!   empty.
 //! - Records are read with one multi-get per batch of rows, and the regex scan
 //!   runs on the blocking pool so a long value or pathological pattern never
 //!   stalls an async worker. Dispatch scans batches of
@@ -37,7 +41,7 @@ const FIRST_PULL_BATCH_ROWS: usize = 16;
 /// the last verified batch.
 pub(in crate::execution::interpreter) struct GrepBatches<'p> {
     plan: &'p ir::GrepPlan,
-    matcher: Option<helix_grep::Matcher>,
+    matcher: Option<std::sync::Arc<helix_grep::Matcher>>,
     kept: std::vec::IntoIter<ExecutionRow>,
     batch_rows: usize,
 }
@@ -99,8 +103,11 @@ impl<'db> ExecutionContext<'db> {
         }
     }
 
-    /// Compile the plan's pattern, evaluating runtime text first.
-    async fn grep_matcher(&self, plan: &ir::GrepPlan) -> Result<helix_grep::Matcher> {
+    /// The plan's compiled pattern, evaluating runtime text first.
+    async fn grep_matcher(
+        &self,
+        plan: &ir::GrepPlan,
+    ) -> Result<std::sync::Arc<helix_grep::Matcher>> {
         let evaluated;
         let text = match &plan.pattern.text {
             ir::GrepPatternText::Text(text) => text.as_str(),
@@ -117,13 +124,10 @@ impl<'db> ExecutionContext<'db> {
                 evaluated.as_str()
             }
         };
-        helix_grep::Matcher::compile(helix_grep::Pattern {
+        self.grep_matchers.search(helix_grep::Pattern {
             kind: plan.pattern.kind.into(),
             text,
             case_insensitive: plan.pattern.case_insensitive,
-        })
-        .map_err(|helix_grep::GrepError::InvalidPattern(message)| {
-            HelixDbError::InvalidGrepPattern(message)
         })
     }
 
@@ -132,7 +136,7 @@ impl<'db> ExecutionContext<'db> {
         &self,
         rows: Vec<ExecutionRow>,
         plan: &ir::GrepPlan,
-        matcher: &helix_grep::Matcher,
+        matcher: &std::sync::Arc<helix_grep::Matcher>,
     ) -> Result<Vec<ExecutionRow>> {
         rows.iter()
             .try_for_each(|row| match (plan.element, row.current.as_ref()) {
@@ -175,7 +179,9 @@ impl<'db> ExecutionContext<'db> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        let matcher = matcher.clone();
+        // Share the matcher rather than cloning it: a cloned regex starts with
+        // empty search caches.
+        let matcher = std::sync::Arc::clone(matcher);
         let scans = access::run_blocking(&self.execution_control, move |probe| {
             texts
                 .into_iter()
