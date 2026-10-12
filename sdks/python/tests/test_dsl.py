@@ -12,6 +12,7 @@ from helixdb import (
     DateTime,
     EdgeRef,
     Expr,
+    GrepPattern,
     IndexSpec,
     NodeRef,
     ParamSchema,
@@ -1003,6 +1004,68 @@ class DslAstTests(unittest.TestCase):
 
         with self.assertRaisesRegex(TypeError, "node or edge traversal"):
             g().n(NodeRef.all()).count().text_search("Doc", "body", "graph", 5)
+
+        grep_nodes = read_batch().var_as(
+            "hits",
+            g().n(NodeRef.ids([1, 2])).grep("Paragraph", "text", GrepPattern.regex(r"NCT\d{8}")),
+        )
+        self.assertEqual(
+            stringify_json(parsed(grep_nodes)["entries"][0]["query"]["root"]),
+            r'{"grep_nodes_within":{"input":{"nodes":{"reference":{"ids":[1,2]}}},'
+            r'"label":"Paragraph","property":"text","pattern":{"regex":{"text":'
+            r'{"value":{"string":"NCT\\d{8}"}},"case_insensitive":false}}}}',
+        )
+        grep_edges_root = parsed(
+            read_batch().var_as(
+                "hits",
+                g()
+                .e(EdgeRef.ids([7]))
+                .grep("CITES", "note", GrepPattern.literal_param("p").case_insensitive()),
+            )
+        )["entries"][0]["query"]["root"]["grep_edges_within"]
+        self.assertEqual(
+            grep_edges_root["pattern"],
+            {"literal": {"text": {"expr": {"param": "p"}}, "case_insensitive": True}},
+        )
+        self.assertIn("edges", grep_edges_root["input"])
+        self.assertEqual(
+            parsed(GrepPattern.regex_param("p")),
+            {"regex": {"text": {"expr": {"param": "p"}}, "case_insensitive": False}},
+        )
+        with self.assertRaises(FrozenInstanceError):
+            GrepPattern.literal("x").case_insensitive_value = True  # type: ignore[misc]
+        with self.assertRaisesRegex(TypeError, "node or edge traversal"):
+            g().n(NodeRef.all()).count().grep("Doc", "body", GrepPattern.literal("x"))
+
+        self.assertEqual(
+            stringify_json(
+                Predicate.matches("text", GrepPattern.literal_param("p").case_insensitive())
+            ),
+            '{"matches":{"value":{"property":"text"},"pattern":{"literal":{"text":'
+            '{"expr":{"param":"p"}},"case_insensitive":true}}}}',
+        )
+        source_matches = read_batch().var_as(
+            "hits",
+            g().n_where(SourcePredicate.matches("text", GrepPattern.regex(r"rs\d+"))).count(),
+        )
+        self.assertEqual(
+            parsed(source_matches)["entries"][0]["query"]["root"]["count"]["input"],
+            {
+                "nodes_where": {
+                    "predicate": {
+                        "matches": {
+                            "value": {"property": "text"},
+                            "pattern": {
+                                "regex": {
+                                    "text": {"value": {"string": r"rs\d+"}},
+                                    "case_insensitive": False,
+                                }
+                            },
+                        }
+                    }
+                }
+            },
+        )
 
         nested = (
             write_batch()

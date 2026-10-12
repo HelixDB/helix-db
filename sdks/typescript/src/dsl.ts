@@ -709,6 +709,44 @@ export class StreamBound implements Encodable {
   }
 }
 
+/**
+ * A pattern matched against one String property by `grep` and `Predicate.matches`.
+ *
+ * Rust regex syntax, searched unanchored. A literal has no metacharacters,
+ * case-insensitive matching is Unicode simple case folding, and the server
+ * rejects patterns that can match the empty string with `invalid_grep_pattern`.
+ */
+export class GrepPattern implements Encodable {
+  private constructor(
+    readonly kind: "Literal" | "Regex",
+    readonly text: PropertyInput,
+    readonly caseInsensitiveValue: boolean,
+  ) {}
+  /** An exact-substring pattern. */
+  static literal(text: string): GrepPattern {
+    return new GrepPattern("Literal", PropertyInput.value(PropertyValue.string(text)), false);
+  }
+  /** A regex pattern. */
+  static regex(text: string): GrepPattern {
+    return new GrepPattern("Regex", PropertyInput.value(PropertyValue.string(text)), false);
+  }
+  /** An exact-substring pattern read from a request parameter. */
+  static literalParam(name: string): GrepPattern {
+    return new GrepPattern("Literal", PropertyInput.param(name), false);
+  }
+  /** A regex pattern read from a request parameter. */
+  static regexParam(name: string): GrepPattern {
+    return new GrepPattern("Regex", PropertyInput.param(name), false);
+  }
+  /** The same pattern with Unicode simple case folding. */
+  caseInsensitive(): GrepPattern {
+    return new GrepPattern(this.kind, this.text, true);
+  }
+  toJSON(): JsonValue {
+    return astTag(this.kind, { text: this.text, case_insensitive: this.caseInsensitiveValue });
+  }
+}
+
 export class Predicate implements Encodable {
   private constructor(
     readonly variant: string,
@@ -772,6 +810,10 @@ export class Predicate implements Encodable {
   }
   static containsParam(property: string, paramName: string): Predicate {
     return new Predicate("ContainsExpr", [property, Expr.param(paramName)]);
+  }
+  /** The property's String value has at least one match of `pattern`; missing, null and non-string values do not match. */
+  static matches(property: string, pattern: GrepPattern): Predicate {
+    return new Predicate("Matches", [property, pattern]);
   }
   static isIn(property: string, values: PropertyValueInput): Predicate {
     return new Predicate("IsIn", [property, PropertyValue.from(values)]);
@@ -865,6 +907,10 @@ export class Predicate implements Encodable {
       case "ContainsExpr": {
         const [property, substring] = this.payload as [string, Expr];
         return astTag("Contains", { value: propExpr(property), substring });
+      }
+      case "Matches": {
+        const [property, pattern] = this.payload as [string, GrepPattern];
+        return astTag("Matches", { value: propExpr(property), pattern });
       }
       case "IsIn": {
         const [property, values] = this.payload as unknown[];
@@ -1488,6 +1534,12 @@ export class Step implements Encodable {
   ): Step {
     return Step.struct("TextSearchEdges", { label, property, tenant_value: tenantValue ?? undefined, query_text: queryText, k });
   }
+  static grepNodesWithin(label: string, property: string, pattern: GrepPattern): Step {
+    return Step.struct("GrepNodesWithin", { label, property, pattern });
+  }
+  static grepEdgesWithin(label: string, property: string, pattern: GrepPattern): Step {
+    return Step.struct("GrepEdgesWithin", { label, property, pattern });
+  }
   static out(label?: string | null): Step {
     return Step.newtype("Out", label ?? null);
   }
@@ -1744,6 +1796,8 @@ export class Step implements Encodable {
       case "VectorSearchEdgesWithin":
       case "TextSearchNodesWithin":
       case "TextSearchEdgesWithin":
+      case "GrepNodesWithin":
+      case "GrepEdgesWithin":
         return unary(this.variant, this.payload as Record<string, unknown>);
       case "Out":
       case "In":
@@ -2158,6 +2212,18 @@ export class Traversal<S extends TraversalState = "nodes", M extends MutationMod
             StreamBound.from(k),
             tenantValue == null ? null : PropertyInput.from(tenantValue as never),
           );
+    return this.push(step, this.state, this.mode) as Traversal<T, M>;
+  }
+  /**
+   * Keep the current node/edge rows of `label` whose String `property` matches `pattern`, in input order.
+   *
+   * Kept rows carry `$match_count` and `$matches` (the first 16 matches as code-point
+   * `{start, end, text}` spans). Bind after this step to keep them: a binding made
+   * before it snapshots the row without them.
+   */
+  grep<T extends "nodes" | "edges">(this: Traversal<T, M>, label: string, property: string, pattern: GrepPattern): Traversal<T, M> {
+    if (this.state !== "nodes" && this.state !== "edges") throw new TypeError("grep requires a node or edge traversal");
+    const step = this.state === "nodes" ? Step.grepNodesWithin(label, property, pattern) : Step.grepEdgesWithin(label, property, pattern);
     return this.push(step, this.state, this.mode) as Traversal<T, M>;
   }
   textSearchEdges(

@@ -4,6 +4,7 @@ import {
   BindingProjection,
   DateTime,
   EdgeRef,
+  GrepPattern,
   QueryError,
   QueryValue,
   Expr,
@@ -21,6 +22,7 @@ import {
   ShortestPathDirection,
   SourcePredicate,
   StreamBound,
+  Traversal,
   VectorDistanceMetric,
   WhenThen,
   bytes,
@@ -377,6 +379,59 @@ assert.deepEqual(restrictedTextEdgesRoot.query_text, { expr: { param: "query" } 
 assert.deepEqual(restrictedTextEdgesRoot.k, { expr: { param: "limit" } });
 assert.deepEqual(restrictedTextEdgesRoot.tenant_value, { expr: { param: "tenant" } });
 assert.equal("edges" in restrictedTextEdgesRoot.input, true);
+
+const grepNodes = readBatch().varAs(
+  "hits",
+  g()
+    .n(NodeRef.ids([1, 2]))
+    .grep("Paragraph", "text", GrepPattern.regex("NCT\\d{8}")),
+);
+assert.equal(
+  stringifyJson(parsed(grepNodes).entries[0].query.root),
+  '{"grep_nodes_within":{"input":{"nodes":{"reference":{"ids":[1,2]}}},"label":"Paragraph","property":"text","pattern":{"regex":{"text":{"value":{"string":"NCT\\\\d{8}"}},"case_insensitive":false}}}}',
+);
+const grepEdges = readBatch().varAs(
+  "hits",
+  g()
+    .e(EdgeRef.ids([7]))
+    .grep("CITES", "note", GrepPattern.literalParam("p").caseInsensitive()),
+);
+const grepEdgesRoot = parsed(grepEdges).entries[0].query.root.grep_edges_within;
+assert.deepEqual(grepEdgesRoot.pattern, { literal: { text: { expr: { param: "p" } }, case_insensitive: true } });
+assert.equal("edges" in grepEdgesRoot.input, true);
+assert.deepEqual(
+  parsed(readBatch().varAs("hits", g().nWithLabel("Doc").grep("Doc", "body", GrepPattern.literal("a.b")))).entries[0].query.root
+    .grep_nodes_within.pattern,
+  {
+    literal: { text: { value: { string: "a.b" } }, case_insensitive: false },
+  },
+);
+assert.deepEqual(GrepPattern.regexParam("p").toJSON(), { regex: { text: { expr: { param: "p" } }, case_insensitive: false } });
+assert.throws(
+  () => (g().n(NodeRef.all()).count() as unknown as Traversal<"nodes", "read">).grep("Doc", "body", GrepPattern.literal("x")),
+  /node or edge traversal/,
+);
+assert.equal(
+  stringifyJson(Predicate.matches("text", GrepPattern.literalParam("p").caseInsensitive())),
+  '{"matches":{"value":{"property":"text"},"pattern":{"literal":{"text":{"expr":{"param":"p"}},"case_insensitive":true}}}}',
+);
+assert.deepEqual(
+  parsed(
+    readBatch().varAs(
+      "hits",
+      g()
+        .nWhere(SourcePredicate.matches("text", GrepPattern.regex("rs\\d+")))
+        .count(),
+    ),
+  ).entries[0].query.root.count.input,
+  {
+    nodes_where: {
+      predicate: {
+        matches: { value: { property: "text" }, pattern: { regex: { text: { value: { string: "rs\\d+" } }, case_insensitive: false } } },
+      },
+    },
+  },
+);
 
 const index = writeBatch().varAs("idx", g().createVectorIndexNodes("Doc", "embedding", 3, VectorDistanceMetric.Cosine, "tenant_id"));
 assert.deepEqual(parsed(index).entries[0].query.root, {

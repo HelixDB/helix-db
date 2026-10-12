@@ -124,6 +124,46 @@ func TestTraversalScopedTextSearchJSON(t *testing.T) {
 	}
 }
 
+func TestGrepStepsAndMatchesPredicateJSON(t *testing.T) {
+	cases := []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{
+			"node grep",
+			G().N(NodeIDs(1, 2)).GrepNodesWithin("Paragraph", "text", GrepRegex(`NCT\d{8}`)),
+			`{"root":{"grep_nodes_within":{"input":{"nodes":{"reference":{"ids":[1,2]}}},"label":"Paragraph","pattern":{"regex":{"case_insensitive":false,"text":{"value":{"string":"NCT\\d{8}"}}}},"property":"text"}}}`,
+		},
+		{
+			"edge grep",
+			G().E(EdgeIDs(7)).GrepEdgesWithin("CITES", "note", GrepLiteralParam("p").CaseInsensitive()),
+			`{"root":{"grep_edges_within":{"input":{"edges":{"reference":{"ids":[7]}}},"label":"CITES","pattern":{"literal":{"case_insensitive":true,"text":{"expr":{"param":"p"}}}},"property":"note"}}}`,
+		},
+		{"literal", GrepLiteral("a.b"), `{"literal":{"case_insensitive":false,"text":{"value":{"string":"a.b"}}}}`},
+		{"regex param", GrepRegexParam("p"), `{"regex":{"case_insensitive":false,"text":{"expr":{"param":"p"}}}}`},
+		{
+			"matches",
+			PredMatches("text", GrepLiteralParam("p").CaseInsensitive()),
+			`{"matches":{"pattern":{"literal":{"case_insensitive":true,"text":{"expr":{"param":"p"}}}},"value":{"property":"text"}}}`,
+		},
+		{
+			"source matches",
+			SourceMatches("text", GrepRegex(`rs\d+`)),
+			`{"matches":{"pattern":{"regex":{"case_insensitive":false,"text":{"value":{"string":"rs\\d+"}}}},"value":{"property":"text"}}}`,
+		},
+	}
+	for _, tc := range cases {
+		body, err := json.Marshal(tc.value)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if string(body) != tc.want {
+			t.Fatalf("%s JSON:\nwant %s\n got %s", tc.name, tc.want, body)
+		}
+	}
+}
+
 func TestVectorIndexSpecRequiresDimensionAndMetric(t *testing.T) {
 	spec := NodeVectorIndex("Doc", "embedding", 3, VectorDistanceCosine, "tenant_id")
 	body, err := json.Marshal(spec)
@@ -1765,6 +1805,7 @@ func TestExpressionReferenceAndPredicateConversions(t *testing.T) {
 		PredEndsWith("name", "z"),
 		PredContains("name", "li"),
 		PredContainsExpr("name", ExprParam("needle")),
+		PredMatches("name", GrepLiteralParam("needle").CaseInsensitive()),
 		PredIsIn("status", []string{"open", "closed"}),
 		PredIsIn("status", ExprParam("statuses")),
 		PredIsInExpr("status", ExprParam("statuses")),
@@ -1784,6 +1825,7 @@ func TestExpressionReferenceAndPredicateConversions(t *testing.T) {
 		SourceEndsWith("name", "z"),
 		SourceContains("name", "li"),
 		SourceContainsExpr("name", ExprParam("needle")),
+		SourceMatches("name", GrepRegex("^A")),
 		SourceIsIn("status", []string{"open"}),
 		SourceIsInExpr("status", ExprParam("statuses")),
 		SourceIsNull("deleted_at"),
@@ -1868,6 +1910,8 @@ func TestIndexAndTraversalPublicSurfaceSerializes(t *testing.T) {
 		{"text edges typed", G().TextSearchEdgesWith("MENTIONS", "body", ValueInput("query"), BoundLiteral(3), nil)},
 		{"text edges within", G().E(AllEdges()).TextSearchEdgesWithin("MENTIONS", "body", "query", 5)},
 		{"text edges within typed", G().E(AllEdges()).TextSearchEdgesWithinWith("MENTIONS", "body", ParamInput("query"), BoundExpr(ExprParam("k")), &tenant)},
+		{"grep nodes within", G().NWithLabel("Doc").GrepNodesWithin("Doc", "body", GrepRegex("a+"))},
+		{"grep edges within", G().E(AllEdges()).GrepEdgesWithin("MENTIONS", "body", GrepLiteralParam("needle").CaseInsensitive())},
 		{"in", G().N(NodeID(1)).In("FOLLOWS")},
 		{"both", G().N(NodeID(1)).Both()},
 		{"out edges", G().N(NodeID(1)).OutE("FOLLOWS")},
