@@ -244,7 +244,17 @@ fn build(hir: &hir::Hir) -> Result<Matcher, GrepError> {
         .configure(meta::Config::new().nfa_size_limit(Some(MAX_COMPILED_BYTES)))
         .build_from_hir(hir)
         .map(|regex| Matcher { regex })
-        .map_err(|error| GrepError::InvalidPattern(error.to_string()))
+        .map_err(|error| {
+            // The builder's own message is only "error building NFA".
+            GrepError::InvalidPattern(match error.size_limit() {
+                Some(limit) => format!(
+                    "pattern compiles to more than the {limit}-byte limit; Unicode classes \
+                     such as \\w are large, so prefer an ASCII class such as [A-Za-z0-9_] \
+                     or (?-u:\\w), or a smaller repetition count"
+                ),
+                None => error.to_string(),
+            })
+        })
 }
 
 #[cfg(test)]
@@ -452,6 +462,12 @@ mod tests {
         let huge = r"\w{1000}\w{1000}\w{1000}";
         let error = compile(PatternKind::Regex, huge, false).unwrap_err();
         assert!(matches!(error, GrepError::InvalidPattern(_)));
+        // Unicode `\w` is large: a short bounded repetition already exceeds
+        // the limit, and the message says why. The ASCII class does not.
+        let error = compile(PatternKind::Regex, r"\w{25}", false).unwrap_err();
+        assert!(error.to_string().contains("1048576-byte limit"), "{error}");
+        assert!(compile(PatternKind::Regex, r"(?-u:\w){25}", false).is_ok());
+        assert!(compile(PatternKind::Regex, r"\w{20}", false).is_ok());
     }
 
     #[test]
