@@ -294,6 +294,10 @@ pub(in crate::execution::interpreter) struct ExecutionContext<'db> {
     /// Grep matchers compiled in this request, shared with parallel step
     /// contexts, so a `matches` filter compiles its pattern once.
     pub(in crate::execution::interpreter) grep_matchers: Arc<super::stream::GrepMatchers>,
+    /// Cypher `=~` patterns compiled in this request, so each compiles once
+    /// however many rows evaluate it.
+    pub(in crate::execution::interpreter) cypher_regexes:
+        Arc<helix_planner::relational::RegexCache>,
     /// Visibility of unpublished vector/text work for read-request searches.
     /// Write transactions always search strongly regardless of this value.
     pub(in crate::execution::interpreter) search_consistency: helix_ast::query::SearchConsistency,
@@ -395,6 +399,7 @@ impl<'db> ExecutionContext<'db> {
             execution_control,
             prepared_memberships: super::stream::PreparedMemberships::default(),
             grep_matchers: Arc::default(),
+            cypher_regexes: Arc::default(),
             search_consistency: helix_ast::query::SearchConsistency::Strong,
             commit_durability: crate::transaction::CommitDurability::Durable,
             durable_wait_limit: crate::transaction::DURABLE_WAIT_LIMIT,

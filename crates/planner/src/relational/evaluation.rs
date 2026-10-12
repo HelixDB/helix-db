@@ -10,6 +10,8 @@ mod formatting;
 mod integer;
 mod memory;
 pub use memory::Memory as EvaluationMemory;
+mod regex;
+pub use regex::RegexCache;
 
 pub type Row = Vec<Value>;
 
@@ -26,6 +28,9 @@ pub struct Evaluation<'a> {
     /// statement starts, so every `datetime()` and `timestamp()` in one
     /// statement returns the same instant, as openCypher's statement clock does.
     pub statement_time: i64,
+    /// `=~` patterns compiled so far. Share one cache across every row of a
+    /// query execution so each pattern compiles once.
+    pub regexes: &'a RegexCache,
 }
 
 impl Evaluation<'_> {
@@ -236,10 +241,10 @@ impl Evaluation<'_> {
                     .allocated_bytes()
                     .saturating_add(right.allocated_bytes());
                 let remaining = self.remaining(input_bytes)?;
-                if *op == Binary::Add {
-                    remaining.add(left, right)?
-                } else {
-                    binary(*op, left, right)?
+                match op {
+                    Binary::Add => remaining.add(left, right)?,
+                    Binary::RegexMatch => self.regexes.full_match(&left, &right)?,
+                    op => binary(*op, left, right)?,
                 }
             }
             E::Connective(op, operands) => self.connective(*op, operands)?,
@@ -986,6 +991,10 @@ pub(super) fn overflow() -> QueryError {
 }
 pub(super) fn binary(op: Binary, a: Value, b: Value) -> Result<Value> {
     use Binary as B;
+    assert!(
+        op != B::RegexMatch,
+        "`=~` is evaluated through the evaluation's compiled patterns"
+    );
     if op == B::In {
         if b == Value::Null {
             return Ok(Value::Null);

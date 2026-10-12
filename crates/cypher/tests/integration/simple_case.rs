@@ -23,6 +23,7 @@ fn simple_case_preserves_equality_and_branch_laziness() {
         max_collection_items: usize::MAX,
         memory: r::EvaluationMemory::new(usize::MAX),
         statement_time: 0,
+        regexes: &r::RegexCache::default(),
     };
     for (text, expected) in [
         (

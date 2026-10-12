@@ -48,6 +48,9 @@ mod with_where;
 #[path = "cypher/ranges.rs"]
 mod ranges;
 
+#[path = "cypher/regex.rs"]
+mod regex;
+
 #[path = "cypher/index_limits.rs"]
 mod index_limits;
 

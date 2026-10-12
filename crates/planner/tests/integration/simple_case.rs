@@ -34,6 +34,7 @@ fn operand_is_evaluated_once_even_when_every_alternative_misses() {
         max_collection_items: usize::MAX,
         memory: r::EvaluationMemory::new(usize::MAX),
         statement_time: 0,
+        regexes: &r::RegexCache::default(),
     };
     for count in [1, 4, 16, 64] {
         let expression = r::Expression::SimpleCase(Box::new(r::SimpleCase {
@@ -84,6 +85,7 @@ fn live_operand_is_charged_during_comparison_and_released_before_results() {
             max_collection_items: usize::MAX,
             memory: r::EvaluationMemory::new(2000),
             statement_time: 0,
+            regexes: &r::RegexCache::default(),
         };
         assert_eq!(
             evaluation.eval(&expression).unwrap(),

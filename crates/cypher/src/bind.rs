@@ -971,7 +971,25 @@ impl Binder {
                 }),
             ),
             E::Binary(op, a, b) => {
-                r::Expression::Binary(*op, Box::new(resolve(a)?), Box::new(resolve(b)?))
+                let (left, right) = (resolve(a)?, resolve(b)?);
+                // A literal `=~` pattern is checked here, so an invalid one
+                // fails the statement even when no row reaches it.
+                if *op == r::Binary::RegexMatch
+                    && let r::Expression::Literal(r::Value::String(pattern)) = &right
+                    && let Err(helix_grep::GrepError::InvalidPattern(message)) =
+                        helix_grep::Matcher::compile_full_match(helix_grep::Pattern {
+                            kind: helix_grep::PatternKind::Regex,
+                            text: pattern,
+                            case_insensitive: false,
+                        })
+                {
+                    return Err(semantic(
+                        detail::INVALID_REGEX,
+                        format!("invalid regular expression: {message}"),
+                    )
+                    .at(b.span));
+                }
+                r::Expression::Binary(*op, Box::new(left), Box::new(right))
             }
             E::Connective(op, operands) => {
                 let operand = |e: &s::Expr| self.boolean_expression(e, scope, allow_aggregate);

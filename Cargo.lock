@@ -2183,6 +2183,7 @@ name = "helix-cypher"
 version = "0.1.0"
 dependencies = [
  "helix-ast",
+ "helix-grep",
  "helix-planner",
  "proptest",
  "serde",

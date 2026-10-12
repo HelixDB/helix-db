@@ -601,7 +601,8 @@ impl Translator<'_> {
             | B::In
             | B::StartsWith
             | B::EndsWith
-            | B::Contains => Err(unsupported("arithmetic on row values", span)),
+            | B::Contains
+            | B::RegexMatch => Err(unsupported("arithmetic on row values", span)),
         }
     }
 
