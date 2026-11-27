@@ -618,11 +618,7 @@ export enum FoldFn {
  * What `aggregateFold` groups rows by. A row whose key is absent (missing, null
  * or NaN) belongs to no group and is counted as skipped.
  */
-export type GroupKey =
-  | { element_prop: string }
-  | { binding_prop: { binding: string; prop: string } }
-  | "element_id"
-  | { expr: Expr };
+export type GroupKey = { element_prop: string } | { binding_prop: { binding: string; prop: string } } | "element_id" | { expr: Expr };
 
 export const GroupKey = {
   /** A property of the current element. */

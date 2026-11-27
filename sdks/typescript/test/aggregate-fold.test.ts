@@ -53,7 +53,11 @@ for (const [group, measure, groupJson, measureJson] of [
   [GroupKey.expr(day), FoldMeasure.expr(day), { expr: { epoch_millis: { property: "d" } } }, { expr: { epoch_millis: { property: "d" } } }],
   [null, FoldMeasure.distinct(BindingTarget.current()), undefined, { distinct: { at: "current" } }],
 ] as const) {
-  const node = foldNode(g().n(NodeRef.all()).aggregateFold({ group, measure, functions: [FoldFn.Count] }));
+  const node = foldNode(
+    g()
+      .n(NodeRef.all())
+      .aggregateFold({ group, measure, functions: [FoldFn.Count] }),
+  );
   assert.deepEqual(node.group, groupJson);
   assert.deepEqual(node.measure, measureJson);
   for (const omitted of ["distinct_on", "top", "limits"]) assert.ok(!(omitted in node), omitted);
@@ -66,8 +70,17 @@ const bucket = Expr.case([[Predicate.compare(day, CompareOp.Gte, Expr.val(1_767_
 assert.ok("case" in (JSON.parse(stringifyJson(GroupKey.expr(bucket))) as { expr: object }).expr);
 
 // Invalid folds are rejected when built.
-assert.throws(() => g().n(NodeRef.all()).aggregateFold({ measure: FoldMeasure.prop("v"), functions: [] }), /at least one function/);
 assert.throws(
-  () => g().n(NodeRef.all()).aggregateFold({ measure: FoldMeasure.prop("v"), functions: [FoldFn.Sum], top: { by: 1, desc: true, limit: 1 } }),
+  () =>
+    g()
+      .n(NodeRef.all())
+      .aggregateFold({ measure: FoldMeasure.prop("v"), functions: [] }),
+  /at least one function/,
+);
+assert.throws(
+  () =>
+    g()
+      .n(NodeRef.all())
+      .aggregateFold({ measure: FoldMeasure.prop("v"), functions: [FoldFn.Sum], top: { by: 1, desc: true, limit: 1 } }),
   /top\.by/,
 );
