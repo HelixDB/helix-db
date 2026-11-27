@@ -4483,7 +4483,7 @@ The SDKs build the same JSON operation tree that `helix query` sends to
 SDK:
 
 ```bash Rust
-cargo add helix-db@3.0.0 tokio serde_json
+cargo add helix-db@3.1.0 tokio serde_json
 ```
 
 ```bash TypeScript
@@ -5335,7 +5335,7 @@ filtering, projections, parameters, and search in every language.
 
 Page type: Guide
 
-The published `helix-db` 3.0.0 crate provides the query DSL, request types, async
+The published `helix-db` 3.1.0 crate provides the query DSL, request types, async
 HTTP client, and native graph helpers. The embedded client is not part of the
 crates.io release; see [Embedded runtime](#embedded-runtime).
 
@@ -5344,14 +5344,14 @@ The package is published as `helix-db` and imported as `helix_db`.
 ## Install
 
 ```bash
-cargo add helix-db@3.0.0
+cargo add helix-db@3.1.0
 ```
 
 Or add the dependency directly:
 
 ```toml Cargo.toml
 [dependencies]
-helix-db = "3.0.0"
+helix-db = "3.1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -10420,6 +10420,7 @@ needs. They are terminal: no step can follow a projection.
 | Count or existence | `count`, `exists` |
 | Groups | `group`, `groupCount` / `group_count` |
 | Sum, minimum, maximum, mean | `aggregateBy` / `aggregate_by` with `AggregateFunction` |
+| Several functions per group, top groups, calendar buckets | `aggregateFold` / `aggregate_fold` |
 
 ## Rename fields
 
@@ -11158,6 +11159,332 @@ and `"revenue": [{"total_Sum": 1840.5}]`.
   `count()` to count rows.
 - `Min` and `Max` with no numeric values return `0.0`, like a real zero. Check `count()`
   when that matters.
+
+## Fold
+
+`aggregateFold` / `aggregate_fold` computes several functions per group in one streaming
+pass. It holds one accumulator per group, never the rows, and stops at hard limits.
+
+```rust Rust
+read_batch()
+    .var_as(
+        "by_status",
+        g().n_with_label("Order").aggregate_fold(
+            Some(GroupKey::ElementProp("status".to_string())),
+            Measure::Prop("total".to_string()),
+            vec![FoldFn::Count, FoldFn::Mean, FoldFn::VarSamp],
+            Vec::new(),
+            Some(Top { by: 0, desc: true, limit: 10 }),
+            FoldLimits::default(),
+        ),
+    )
+    .returning(["by_status"]);
+```
+
+```ts TypeScript
+readBatch()
+  .varAs(
+    "by_status",
+    g().nWithLabel("Order").aggregateFold({
+      group: GroupKey.prop("status"),
+      measure: FoldMeasure.prop("total"),
+      functions: [FoldFn.Count, FoldFn.Mean, FoldFn.VarSamp],
+      top: { by: 0, desc: true, limit: 10 },
+    }),
+  )
+  .returning(["by_status"]);
+```
+
+```go Go
+group := helix.GroupKeyProp("status")
+helix.ReadQuery("order_folds").
+	VarAs("by_status", helix.G().NWithLabel("Order").AggregateFold(helix.FoldSpec{
+		Group:     &group,
+		Measure:   helix.MeasureProp("total"),
+		Functions: []helix.FoldFn{helix.FoldCount, helix.FoldMean, helix.FoldVarSamp},
+		Top:       &helix.FoldTop{By: 0, Desc: true, Limit: 10},
+	})).
+	Returning("by_status")
+```
+
+```python Python
+(
+    read_batch()
+    .var_as(
+        "by_status",
+        g().n_with_label("Order").aggregate_fold(
+            GroupKey.prop("status"),
+            FoldMeasure.prop("total"),
+            [FoldFn.COUNT, FoldFn.MEAN, FoldFn.VAR_SAMP],
+            top=FoldTop(by=0, desc=True, limit=10),
+        ),
+    )
+    .returning(["by_status"])
+)
+```
+
+```json JSON
+{
+  "request_type": "read",
+  "query_name": "order_folds",
+  "query": {
+    "read": {
+      "entries": [
+        {
+          "query": {
+            "name": "by_status",
+            "root": {
+              "aggregate_fold": {
+                "input": {
+                  "nodes_where": {
+                    "predicate": {
+                      "eq": {
+                        "left": {
+                          "property": "$label"
+                        },
+                        "right": {
+                          "constant": {
+                            "string": "Order"
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "group": {
+                  "element_prop": "status"
+                },
+                "measure": {
+                  "prop": "total"
+                },
+                "functions": [
+                  "count",
+                  "mean",
+                  "var_samp"
+                ],
+                "top": {
+                  "by": 0,
+                  "desc": true,
+                  "limit": 10
+                }
+              }
+            }
+          }
+        }
+      ],
+      "returns": [
+        "by_status"
+      ]
+    }
+  }
+}
+```
+
+The answer is one object:
+
+```json
+{
+  "groups": [{ "key": "paid", "values": [12, 153.4, 801.2], "count": 12, "skipped": 0 }],
+  "total_groups": 2,
+  "total": { "values": [14, 131.5, 1220.8], "count": 15, "skipped": 1 }
+}
+```
+
+- `values` follows `functions`: `count`, `sum`, `mean`, `min`, `max`, `var_samp` (unbiased
+  sample variance). Only `count` is an integer; the rest are `f64`. An undefined value is `null`
+  (the mean of no rows, the variance of fewer than two), and `sum` of no rows is `0`.
+- `count` is the rows in the group and `skipped` those among them the functions did not read.
+  A measure is read only if it is a finite number (every function but `count`) or present
+  (`count` alone); numeric strings are not numbers here. Rows whose group key is absent, null
+  or NaN join no group; they add to `total.skipped` and `total.count`. Without `group` the
+  answer is `total` alone.
+- Group keys are `ElementProp`, `BindingProp` (a property of an element bound with `bind`; `$id`
+  is its id), `ElementId` and `Expr`. Measures are `Prop`, `BindingProp`, `Expr` and
+  `Distinct`, which folds the id of one element and counts it once per group.
+- `distinct_on` names bindings: rows reaching a group through the same elements at all of them
+  count once, however many paths lead there.
+- `top` keeps the best `limit` groups by `functions[by]`, best first, with undefined values
+  last and ties by key. `total_groups` and `total` still cover every group.
+- Limits default to 100,000 groups, 2,000,000 deduplication pairs and 64 MiB, and a request
+  that leaves them at the defaults omits them. Past one, the answer is
+  `{"too_broad": {"groups": n}}` or `{"too_broad": {"pairs": n}}`, where `n` is how many the
+  fold held when it stopped. The byte figure is an estimate that excludes the transient of a
+  growing hash table. Raise a limit only with headroom for concurrent folds.
+- A sum or running figure that leaves the `f64` range fails the query instead of answering
+  infinity. A zero `top.limit` or limit, or a `top.by` past `functions`, fails with
+  `invalid_aggregate_fold`.
+
+### Calendar buckets
+
+`epochMillis()` / `epoch_millis()` turns a typed datetime, or text that is exactly `YYYY-MM-DD`,
+into UTC epoch milliseconds, and anything else (a month, a year, malformed text) into absent.
+A `Case` over it is a group key, so a monthly series is one request; rows with no date are
+skipped. Arithmetic on an absent value fails, so guard it with `Case` before subtracting dates.
+
+```rust Rust
+let issued = Expr::prop("issued_on").epoch_millis();
+let bucket = Expr::case(
+    vec![(
+        Predicate::Compare { left: issued, op: CompareOp::Gte, right: Expr::val(1_767_225_600_000_i64) },
+        Expr::val("2026-01"),
+    )],
+    Some(Expr::val("before")),
+);
+read_batch()
+    .var_as(
+        "monthly",
+        g().n_with_label("Order").aggregate_fold(
+            Some(GroupKey::Expr(bucket)),
+            Measure::Prop("total".to_string()),
+            vec![FoldFn::Count, FoldFn::Sum],
+            Vec::new(),
+            None,
+            FoldLimits::default(),
+        ),
+    )
+    .returning(["monthly"]);
+```
+
+```ts TypeScript
+const issued = Expr.prop("issued_on").epochMillis();
+const bucket = Expr.case(
+  [[Predicate.compare(issued, CompareOp.Gte, Expr.val(1_767_225_600_000n)), Expr.val("2026-01")]],
+  Expr.val("before"),
+);
+readBatch()
+  .varAs(
+    "monthly",
+    g().nWithLabel("Order").aggregateFold({
+      group: GroupKey.expr(bucket),
+      measure: FoldMeasure.prop("total"),
+      functions: [FoldFn.Count, FoldFn.Sum],
+    }),
+  )
+  .returning(["monthly"]);
+```
+
+```go Go
+issued := helix.ExprProp("issued_on").EpochMillis()
+fallback := helix.ExprVal("before")
+bucket := helix.ExprCase([]helix.WhenThen{{
+	When: helix.PredCompare(issued, helix.CompareGte, helix.ExprVal(int64(1_767_225_600_000))),
+	Then: helix.ExprVal("2026-01"),
+}}, &fallback)
+group := helix.GroupKeyExpr(bucket)
+helix.ReadQuery("order_months").
+	VarAs("monthly", helix.G().NWithLabel("Order").AggregateFold(helix.FoldSpec{
+		Group:     &group,
+		Measure:   helix.MeasureProp("total"),
+		Functions: []helix.FoldFn{helix.FoldCount, helix.FoldSum},
+	})).
+	Returning("monthly")
+```
+
+```python Python
+issued = Expr.prop("issued_on").epoch_millis()
+bucket = Expr.case(
+    [(Predicate.compare(issued, CompareOp.GTE, Expr.val(1_767_225_600_000)), Expr.val("2026-01"))],
+    Expr.val("before"),
+)
+(
+    read_batch()
+    .var_as(
+        "monthly",
+        g().n_with_label("Order").aggregate_fold(
+            GroupKey.expr(bucket),
+            FoldMeasure.prop("total"),
+            [FoldFn.COUNT, FoldFn.SUM],
+        ),
+    )
+    .returning(["monthly"])
+)
+```
+
+```json JSON
+{
+  "request_type": "read",
+  "query_name": "order_months",
+  "query": {
+    "read": {
+      "entries": [
+        {
+          "query": {
+            "name": "monthly",
+            "root": {
+              "aggregate_fold": {
+                "input": {
+                  "nodes_where": {
+                    "predicate": {
+                      "eq": {
+                        "left": {
+                          "property": "$label"
+                        },
+                        "right": {
+                          "constant": {
+                            "string": "Order"
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "group": {
+                  "expr": {
+                    "case": {
+                      "when_then": [
+                        {
+                          "when": {
+                            "compare": {
+                              "left": {
+                                "epoch_millis": {
+                                  "property": "issued_on"
+                                }
+                              },
+                              "op": "gte",
+                              "right": {
+                                "constant": {
+                                  "i64": 1767225600000
+                                }
+                              }
+                            }
+                          },
+                          "then": {
+                            "constant": {
+                              "string": "2026-01"
+                            }
+                          }
+                        }
+                      ],
+                      "else_expr": {
+                        "constant": {
+                          "string": "before"
+                        }
+                      }
+                    }
+                  }
+                },
+                "measure": {
+                  "prop": "total"
+                },
+                "functions": [
+                  "count",
+                  "sum"
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "returns": [
+        "monthly"
+      ]
+    }
+  }
+}
+```
+
+For many buckets, nest the `Case` as a balanced tree of `Gte` tests so each row evaluates
+about log₂(buckets) comparisons. A date before the first bucket falls to a `"before"` leaf.
 
 ## Keep responses small
 
