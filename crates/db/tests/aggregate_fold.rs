@@ -355,6 +355,7 @@ async fn measures_that_are_not_finite_numbers_are_skipped_not_summed() {
         PropertyValue::Bool(true),
         PropertyValue::Null,
         PropertyValue::F64(f64::INFINITY),
+        PropertyValue::F64(f64::NAN),
         PropertyValue::DateTime(5),
     ] {
         node(&db, "Mixed", vec![("v", value)]).await;
@@ -373,7 +374,7 @@ async fn measures_that_are_not_finite_numbers_are_skipped_not_summed() {
     .await;
     assert_eq!(
         numeric,
-        json!({ "total": { "values": [3, 4.0, 2.5], "count": 9, "skipped": 6 } })
+        json!({ "total": { "values": [3, 4.0, 2.5], "count": 10, "skipped": 7 } })
     );
 
     // A count-only fold counts any present, non-null value of any type.
@@ -389,7 +390,7 @@ async fn measures_that_are_not_finite_numbers_are_skipped_not_summed() {
     .await;
     assert_eq!(
         counted,
-        json!({ "total": { "values": [7], "count": 9, "skipped": 2 } })
+        json!({ "total": { "values": [8], "count": 10, "skipped": 2 } })
     );
 }
 
@@ -851,4 +852,67 @@ async fn invalid_folds_are_rejected_at_planning() {
             "{error}"
         );
     }
+}
+
+#[tokio::test]
+async fn numeric_group_keys_of_different_widths_share_one_group() {
+    let db = open("key-identity").await;
+    for key in [
+        PropertyValue::I64(1),
+        PropertyValue::F64(1.0),
+        PropertyValue::F32(1.0),
+        PropertyValue::I64(2),
+        PropertyValue::String("1".into()),
+        PropertyValue::Bool(true),
+    ] {
+        node(&db, "Row", vec![("k", key), ("v", 1_i64.into())]).await;
+    }
+    let result = answer(
+        &db,
+        fold(
+            traversal::g().n_with_label("Row"),
+            Some(GroupKey::ElementProp("k".into())),
+            Measure::Prop("v".into()),
+            &[FoldFn::Count],
+        ),
+    )
+    .await;
+    // Storage total order: booleans, numbers, then strings.
+    assert_eq!(
+        result["groups"],
+        json!([
+            { "key": true, "values": [1], "count": 1, "skipped": 0 },
+            { "key": 1, "values": [3], "count": 3, "skipped": 0 },
+            { "key": 2, "values": [1], "count": 1, "skipped": 0 },
+            { "key": "1", "values": [1], "count": 1, "skipped": 0 },
+        ])
+    );
+}
+
+#[tokio::test]
+async fn a_top_k_of_one_and_a_fold_over_no_rows_are_well_formed() {
+    let db = open("top-one").await;
+    for (kind, v) in [("a", 5_i64), ("b", 9)] {
+        node(&db, "Item", vec![("kind", kind.into()), ("v", v.into())]).await;
+    }
+    let top = |label: &'static str| {
+        traversal::g().n_with_label(label).aggregate_fold(
+            Some(GroupKey::ElementProp("kind".into())),
+            Measure::Prop("v".into()),
+            vec![FoldFn::Sum],
+            Vec::new(),
+            Some(Top {
+                by: 0,
+                desc: true,
+                limit: 1,
+            }),
+            FoldLimits::default(),
+        )
+    };
+    let best = answer(&db, top("Item")).await;
+    assert_eq!(keys(&best), ["b"]);
+    assert_eq!(best["total_groups"], 2);
+    let none = answer(&db, top("Nothing")).await;
+    assert_eq!(none["groups"], json!([]));
+    assert_eq!(none["total_groups"], 0);
 }
