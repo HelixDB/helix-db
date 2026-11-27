@@ -15,7 +15,7 @@ pub use self::search::SearchTenantValueExpected;
 use crate::catalog::{ElementKind, SearchIndexKind};
 use crate::exec;
 use crate::ir::{
-    ExprPlanError, NameField, NonEmptyString, PredicateSetOp, SearchLimitExpected,
+    ExprPlanError, FoldPlanError, NameField, NonEmptyString, PredicateSetOp, SearchLimitExpected,
     SearchQueryInputExpected, StreamBoundExpected,
 };
 use crate::memo;
@@ -135,6 +135,12 @@ pub enum PlannerError {
     InvalidInitialBatchCondition {
         /// Invalid condition name.
         condition: InitialBatchCondition,
+    },
+    /// A fold's top-k or limits cannot be satisfied.
+    #[error("invalid aggregate fold: {error:?}")]
+    InvalidAggregateFold {
+        /// Why the fold was rejected.
+        error: FoldPlanError,
     },
     /// Mutation property assignments included the same property more than once.
     #[error("duplicate property assignment `{property}`")]
@@ -360,6 +366,7 @@ impl PlannerError {
             Self::InvalidStreamBoundExpression { .. } => {
                 error_code::QueryErrorCode::InvalidStreamBoundExpression
             }
+            Self::InvalidAggregateFold { .. } => error_code::QueryErrorCode::InvalidAggregateFold,
             Self::InvalidEmptyName { .. } => error_code::QueryErrorCode::InvalidEmptyName,
             Self::InvalidPredicateArity { .. } => error_code::QueryErrorCode::InvalidPredicateArity,
         }
@@ -597,6 +604,12 @@ mod tests {
                     actual: 0,
                 },
                 Code::InvalidProjectionArity,
+            ),
+            (
+                PlannerError::InvalidAggregateFold {
+                    error: FoldPlanError::TopLimitZero,
+                },
+                Code::InvalidAggregateFold,
             ),
             (
                 PlannerError::InvalidStreamRange { start: 2, end: 1 },

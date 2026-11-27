@@ -12,7 +12,7 @@ mod plan;
 mod property;
 
 pub use self::{
-    aggregate::AggregatePlan,
+    aggregate::{AggregatePlan, FoldGroupKey, FoldMeasure, FoldPlan, FoldPlanError},
     binding::{
         BindingProjectionItems, BindingProjectionPlan, BindingTargetPlan, BindingValueRefPlan,
     },

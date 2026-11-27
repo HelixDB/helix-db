@@ -191,6 +191,8 @@ impl std::fmt::Display for BatchOp {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProjectionOp {
+    /// Fold function list.
+    AggregateFold,
     /// Binding coalesce projection input references.
     Coalesce,
     /// Plain projection list.
@@ -204,6 +206,7 @@ pub enum ProjectionOp {
 impl std::fmt::Display for ProjectionOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::AggregateFold => f.write_str("aggregate_fold"),
             Self::Coalesce => f.write_str("coalesce"),
             Self::Project => f.write_str("project"),
             Self::ProjectBindings => f.write_str("project_bindings"),

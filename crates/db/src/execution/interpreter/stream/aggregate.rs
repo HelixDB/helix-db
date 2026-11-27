@@ -142,6 +142,9 @@ impl<'db> ExecutionContext<'db> {
             ir::AggregatePlan::AggregateBy { function, property } => {
                 self.aggregate_by(rows, *function, property).await
             }
+            ir::AggregatePlan::Fold(_) => Err(HelixDbError::Query(
+                "aggregate fold is not executable yet".to_string(),
+            )),
         }
     }
 
@@ -223,7 +226,8 @@ fn aggregate_scalar_items(
         } => Ok(ExecutionValue::Count(values.len())),
         ir::AggregatePlan::Group(_)
         | ir::AggregatePlan::GroupCount(_)
-        | ir::AggregatePlan::AggregateBy { .. } => Err(HelixDbError::Query(format!(
+        | ir::AggregatePlan::AggregateBy { .. }
+        | ir::AggregatePlan::Fold(_) => Err(HelixDbError::Query(format!(
             "aggregate {aggregate:?} expected element stream input, got scalar terminal input"
         ))),
     }
