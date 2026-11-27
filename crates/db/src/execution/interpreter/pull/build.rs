@@ -316,6 +316,16 @@ impl<'a> Cursor<'a> {
                     distinct: None,
                 }
             }
+            exec::ExecOp::Aggregate {
+                aggregate: ir::AggregatePlan::Fold(plan),
+            } => {
+                shape.require_rows("aggregate fold")?;
+                shape = Shape::Scalars;
+                Node::Fold {
+                    plan,
+                    input: Some(input),
+                }
+            }
             exec::ExecOp::Count { .. }
             | exec::ExecOp::VectorSearch { .. }
             | exec::ExecOp::TextSearch { .. }

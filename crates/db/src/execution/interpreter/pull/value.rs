@@ -225,6 +225,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fold_terminal_matches_the_materialized_fold_and_rejects_non_row_input() {
+        use helix_ast::expr::Expr;
+
+        let db = test_support::open_db("pull-fold").await;
+        let mut ctx = ExecutionContext::new(&db, context::ParamBindings::default());
+        let plan = ir::FoldPlan::new(
+            Some(ir::FoldGroupKey::Expr(
+                ir::ExprPlan::new(Expr::Id.modulo(Expr::val(4_i64))).unwrap(),
+            )),
+            ir::FoldMeasure::Expr(ir::ExprPlan::new(Expr::Id).unwrap()),
+            ir::AtLeast::try_from_vec(vec![
+                helix_ast::traversal::FoldFn::Count,
+                helix_ast::traversal::FoldFn::Mean,
+            ])
+            .unwrap(),
+            Vec::new(),
+            None,
+            helix_ast::traversal::FoldLimits::default(),
+        )
+        .unwrap();
+        let op = exec::ExecOp::Aggregate {
+            aggregate: ir::AggregatePlan::Fold(plan.clone()),
+        };
+        let rows: Vec<_> = (0..50)
+            .map(|id| ExecutionRow::current(ElementRef::Node(id)))
+            .collect();
+        let eager = ctx.fold_rows(rows.clone(), &plan).await.unwrap();
+        let pulled = Cursor::materialized(ExecutionValue::Stream(rows))
+            .unwrap()
+            .wrap(&ctx, &op)
+            .unwrap()
+            .drain(&mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(pulled, eager);
+
+        for input in [
+            ExecutionValue::Scalars(Vec::new()),
+            ExecutionValue::Count(1),
+            ExecutionValue::Bool(true),
+            ExecutionValue::FoldedStream(FoldedStream::new(Vec::new())),
+        ] {
+            assert!(Cursor::materialized(input)
+                .unwrap()
+                .wrap(&ctx, &op)
+                .is_err());
+        }
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn empty_non_row_merge_inputs_are_rejected_before_polling() {
         for mode in [
             exec::ExecMergeMode::Concat,

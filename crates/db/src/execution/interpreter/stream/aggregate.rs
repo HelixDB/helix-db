@@ -142,9 +142,7 @@ impl<'db> ExecutionContext<'db> {
             ir::AggregatePlan::AggregateBy { function, property } => {
                 self.aggregate_by(rows, *function, property).await
             }
-            ir::AggregatePlan::Fold(_) => Err(HelixDbError::Query(
-                "aggregate fold is not executable yet".to_string(),
-            )),
+            ir::AggregatePlan::Fold(plan) => self.fold_rows(rows, plan).await,
         }
     }
 

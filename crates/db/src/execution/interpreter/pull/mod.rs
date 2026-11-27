@@ -126,6 +126,12 @@ enum Node<'a> {
         /// element-free rows never resolve it.
         membership: stream::MembershipCursor,
     },
+    /// An `AggregateFold` terminal: reads its input row by row into one
+    /// accumulator, so no input row outlives its fold.
+    Fold {
+        plan: &'a ir::FoldPlan,
+        input: Option<Box<Cursor<'a>>>,
+    },
     Full {
         op: &'a exec::ExecOp,
         input: Option<Box<Cursor<'a>>>,

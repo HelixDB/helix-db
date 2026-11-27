@@ -586,6 +586,31 @@ fn step<'b, 'a: 'b>(
                 None => ExecutionValue::Bool(false),
             })))
         }),
+        Node::Fold { plan, input } => Box::pin(async move {
+            let Some(mut input) = input.take() else {
+                return Ok(Step::Item(None));
+            };
+            let mut fold = stream::Fold::new(plan);
+            let mut too_broad = None;
+            // The input is dropped unread past a limit, which also stops its sources.
+            'rows: while let Some(item) = input.next(ctx).await? {
+                for row in ctx.stream_rows(item, "aggregate fold")? {
+                    if row.current.is_none() {
+                        return Err(HelixDbError::Query(
+                            "aggregate fold expected element stream input, got empty row".into(),
+                        ));
+                    }
+                    too_broad = fold.add(ctx, &row).await?;
+                    if too_broad.is_some() {
+                        break 'rows;
+                    }
+                }
+                ctx.check_execution_deadline()?;
+            }
+            Ok(Step::Item(Some(ExecutionValue::Scalars(vec![
+                fold.finish(too_broad)
+            ]))))
+        }),
         Node::Full { op, input } => Box::pin(async move {
             let Some(mut input) = input.take() else {
                 return Ok(Step::Item(None));
