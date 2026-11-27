@@ -3,12 +3,16 @@ import { join } from "node:path";
 import {
   AggregateFunction,
   BatchCondition,
+  BindingTarget,
   CompareOp,
   DateTime,
   QueryRequest,
   QueryValue,
   EdgeRef,
   Expr,
+  FoldFn,
+  FoldMeasure,
+  GroupKey,
   IndexSpec,
   NodeRef,
   Order,
@@ -1174,6 +1178,7 @@ function jsonOnlyFixtures(): Fixture[] {
     ),
     remainingReadContractFixture(),
     remainingWriteContractFixture(),
+    aggregateFoldFixture(),
   ];
 }
 
@@ -1320,6 +1325,74 @@ function remainingWriteContractFixture(): Fixture {
           g().createIndexIfNotExists(IndexSpec.edgeVector("FOLLOWS", "manhattan_embedding", 4, VectorDistanceMetric.Manhattan)),
         )
         .returning(["edge_equality", "node_euclidean", "edge_manhattan"]),
+    ),
+  );
+}
+
+function aggregateFoldFixture(): Fixture {
+  const joined = Expr.prop("joined").epochMillis();
+  const bucket = Expr.case(
+    [[Predicate.compare(joined, CompareOp.Gte, Expr.val(1_767_225_600_000n)), Expr.val("2026-01")]],
+    Expr.val("before"),
+  );
+  return jsonOnly(
+    "915-aggregate-fold",
+    QueryRequest.read(
+      readBatch()
+        .varAs(
+          "by_status",
+          g()
+            .nWithLabel("ParityUser")
+            .aggregateFold({
+              group: GroupKey.prop("status"),
+              measure: FoldMeasure.prop("age"),
+              functions: [FoldFn.Count, FoldFn.Sum, FoldFn.Mean, FoldFn.Min, FoldFn.Max, FoldFn.VarSamp],
+              top: { by: 0, desc: true, limit: 3 },
+            }),
+        )
+        .varAs(
+          "bucketed",
+          g()
+            .nWithLabel("ParityUser")
+            .aggregateFold({
+              group: GroupKey.expr(bucket),
+              measure: FoldMeasure.expr(joined),
+              functions: [FoldFn.Count, FoldFn.Min, FoldFn.Max],
+              limits: { max_groups: 100, max_distinct: 200, max_bytes: 300 },
+            }),
+        )
+        .varAs(
+          "bound",
+          g()
+            .nWithLabel("ParityUser")
+            .bind("owner")
+            .out("FOLLOWS")
+            .aggregateFold({
+              group: GroupKey.bindingProp("owner", "$id"),
+              measure: FoldMeasure.bindingProp("owner", "age"),
+              functions: [FoldFn.Mean],
+              distinctOn: ["owner"],
+            }),
+        )
+        .varAs(
+          "distinct",
+          g()
+            .n(NodeRef.all())
+            .out("FOLLOWS")
+            .aggregateFold({
+              group: GroupKey.elementId(),
+              measure: FoldMeasure.distinct(BindingTarget.current()),
+              functions: [FoldFn.Count],
+            }),
+        )
+        .varAs(
+          "total",
+          g()
+            .n(NodeRef.all())
+            .bind("owner")
+            .aggregateFold({ measure: FoldMeasure.distinct(BindingTarget.binding("owner")), functions: [FoldFn.Count] }),
+        )
+        .returning(["by_status", "bucketed", "bound", "distinct", "total"]),
     ),
   );
 }

@@ -14,11 +14,17 @@ from helixdb import (  # noqa: E402
     AggregateFunction,
     BatchCondition,
     BindingProjection,
+    BindingTarget,
     CompareOp,
     QueryRequest as QueryRequest,
     QueryValue,
     EdgeRef,
     Expr,
+    FoldFn,
+    FoldLimits,
+    FoldMeasure,
+    FoldTop,
+    GroupKey,
     IndexSpec,
     NodeRef,
     Order,
@@ -956,6 +962,88 @@ def remaining_write_contract() -> Fixture:
     return json_only("914-remaining-write-contract", request)
 
 
+def aggregate_fold() -> Fixture:
+    joined = Expr.prop("joined").epoch_millis()
+    bucket = Expr.case(
+        [
+            (
+                Predicate.compare(joined, CompareOp.GTE, Expr.val(1_767_225_600_000)),
+                Expr.val("2026-01"),
+            )
+        ],
+        Expr.val("before"),
+    )
+    request = QueryRequest.read(
+        read_batch()
+        .var_as(
+            "by_status",
+            g()
+            .n_with_label("ParityUser")
+            .aggregate_fold(
+                GroupKey.prop("status"),
+                FoldMeasure.prop("age"),
+                [
+                    FoldFn.COUNT,
+                    FoldFn.SUM,
+                    FoldFn.MEAN,
+                    FoldFn.MIN,
+                    FoldFn.MAX,
+                    FoldFn.VAR_SAMP,
+                ],
+                top=FoldTop(by=0, desc=True, limit=3),
+            ),
+        )
+        .var_as(
+            "bucketed",
+            g()
+            .n_with_label("ParityUser")
+            .aggregate_fold(
+                GroupKey.expr(bucket),
+                FoldMeasure.expr(joined),
+                [FoldFn.COUNT, FoldFn.MIN, FoldFn.MAX],
+                limits=FoldLimits(max_groups=100, max_distinct=200, max_bytes=300),
+            ),
+        )
+        .var_as(
+            "bound",
+            g()
+            .n_with_label("ParityUser")
+            .bind("owner")
+            .out("FOLLOWS")
+            .aggregate_fold(
+                GroupKey.binding_prop("owner", "$id"),
+                FoldMeasure.binding_prop("owner", "age"),
+                [FoldFn.MEAN],
+                distinct_on=["owner"],
+            ),
+        )
+        .var_as(
+            "distinct",
+            g()
+            .n(NodeRef.all())
+            .out("FOLLOWS")
+            .aggregate_fold(
+                GroupKey.element_id(),
+                FoldMeasure.distinct(BindingTarget.current()),
+                [FoldFn.COUNT],
+            ),
+        )
+        .var_as(
+            "total",
+            g()
+            .n(NodeRef.all())
+            .bind("owner")
+            .aggregate_fold(
+                None,
+                FoldMeasure.distinct(BindingTarget.binding("owner")),
+                [FoldFn.COUNT],
+            ),
+        )
+        .returning(["by_status", "bucketed", "bound", "distinct", "total"])
+    )
+    return json_only("915-aggregate-fold", request)
+
+
 def main() -> None:
     runtime_fixtures = [*base_runtime_fixtures(), *node_permutation_fixtures()]
     json_only_fixtures = [
@@ -974,14 +1062,15 @@ def main() -> None:
         shortest_path(),
         remaining_read_contract(),
         remaining_write_contract(),
+        aggregate_fold(),
     ]
     if len(runtime_fixtures) != 234:
         raise RuntimeError(
             f"generated {len(runtime_fixtures)} runtime fixtures, expected 234"
         )
-    if len(json_only_fixtures) != 15:
+    if len(json_only_fixtures) != 16:
         raise RuntimeError(
-            f"generated {len(json_only_fixtures)} JSON-only fixtures, expected 15"
+            f"generated {len(json_only_fixtures)} JSON-only fixtures, expected 16"
         )
     names = [name for name, _ in runtime_fixtures]
     names.extend(fixture.name for fixture in json_only_fixtures)

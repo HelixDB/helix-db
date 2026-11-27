@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "helix-db"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "chrono",
  "helix-ast",

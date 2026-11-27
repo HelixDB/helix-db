@@ -673,6 +673,17 @@ AggregateFunction.Max = AggregateFunction.MAX  # type: ignore[attr-defined]
 AggregateFunction.Mean = AggregateFunction.MEAN  # type: ignore[attr-defined]
 
 
+class FoldFn(str, Enum):
+    """A function computed by ``aggregate_fold`` over each group's measure."""
+
+    COUNT = "count"
+    SUM = "sum"
+    MEAN = "mean"
+    MIN = "min"
+    MAX = "max"
+    VAR_SAMP = "var_samp"
+
+
 @dataclass(frozen=True)
 class WhenThen:
     when: "Predicate"
@@ -730,6 +741,14 @@ class Expr:
     def neg(self) -> "Expr":
         return Expr("Neg", self)
 
+    def epoch_millis(self) -> "Expr":
+        """UTC epoch milliseconds of a typed datetime or of ``YYYY-MM-DD`` text.
+
+        Anything else (month precision, malformed text, other types) is absent.
+        """
+
+        return Expr("EpochMillis", self)
+
     def __add__(self, other: "Expr") -> "Expr":
         return self.add(other)
 
@@ -782,6 +801,106 @@ class Expr:
                 },
             )
         return _ast_newtype(self.variant, self.payload)
+
+
+@dataclass(frozen=True)
+class GroupKey:
+    """What ``aggregate_fold`` groups rows by.
+
+    A row whose key is absent (missing, null or NaN) belongs to no group and is
+    counted as skipped.
+    """
+
+    variant: str
+    payload: Any = None
+
+    @classmethod
+    def prop(cls, name: str) -> "GroupKey":
+        """A property of the current element."""
+
+        return cls("ElementProp", name)
+
+    @classmethod
+    def binding_prop(cls, binding: str, prop: str) -> "GroupKey":
+        """A property of an element bound with ``bind``; ``$id`` is its id."""
+
+        return cls("BindingProp", {"binding": binding, "prop": prop})
+
+    @classmethod
+    def element_id(cls) -> "GroupKey":
+        """The current element's id."""
+
+        return cls("ElementId")
+
+    @classmethod
+    def expr(cls, expr: "Expr") -> "GroupKey":
+        """An expression, for example a calendar bucket built from ``epoch_millis``."""
+
+        return cls("Expr", expr)
+
+    def to_json(self) -> JsonValue:
+        if self.variant == "ElementId":
+            return _ast_unit(self.variant)
+        return _ast_newtype(self.variant, self.payload)
+
+
+@dataclass(frozen=True)
+class FoldMeasure:
+    """The value ``aggregate_fold`` folds for each row."""
+
+    variant: str
+    payload: Any
+
+    @classmethod
+    def prop(cls, name: str) -> "FoldMeasure":
+        return cls("Prop", name)
+
+    @classmethod
+    def binding_prop(cls, binding: str, prop: str) -> "FoldMeasure":
+        return cls("BindingProp", {"binding": binding, "prop": prop})
+
+    @classmethod
+    def expr(cls, expr: "Expr") -> "FoldMeasure":
+        """Arithmetic on an absent operand fails, so guard it with ``Expr.case``."""
+
+        return cls("Expr", expr)
+
+    @classmethod
+    def distinct(cls, at: "BindingTarget") -> "FoldMeasure":
+        """The id of the element at ``at``; each element counts once per group."""
+
+        return cls("Distinct", {"at": at})
+
+    def to_json(self) -> JsonValue:
+        return _ast_newtype(self.variant, self.payload)
+
+
+@dataclass(frozen=True)
+class FoldTop:
+    """Keep the best ``limit`` groups ranked by ``functions[by]``."""
+
+    by: int
+    desc: bool
+    limit: int
+
+    def to_json(self) -> JsonValue:
+        return {"by": self.by, "desc": self.desc, "limit": self.limit}
+
+
+@dataclass(frozen=True)
+class FoldLimits:
+    """Resource bounds of one fold; it answers ``too_broad`` at a limit."""
+
+    max_groups: int = 100_000
+    max_distinct: int = 2_000_000
+    max_bytes: int = 64 * 1024 * 1024
+
+    def to_json(self) -> JsonValue:
+        return {
+            "max_groups": self.max_groups,
+            "max_distinct": self.max_distinct,
+            "max_bytes": self.max_bytes,
+        }
 
 
 @dataclass(frozen=True)
@@ -2307,6 +2426,33 @@ class Step:
         return cls.tuple("AggregateBy", [fn, property])
 
     @classmethod
+    def aggregate_fold(
+        cls,
+        group: GroupKey | None,
+        measure: FoldMeasure,
+        functions: Sequence[FoldFn],
+        distinct_on: Sequence[str] = (),
+        top: FoldTop | None = None,
+        limits: FoldLimits | None = None,
+    ) -> "Step":
+        functions = tuple(functions)
+        if not functions:
+            raise ValueError("aggregate fold requires at least one function")
+        if top is not None and not 0 <= top.by < len(functions):
+            raise ValueError("aggregate fold top.by must index functions")
+        return cls.newtype(
+            "AggregateFold",
+            {
+                "group": group,
+                "measure": measure,
+                "functions": functions,
+                "distinct_on": tuple(distinct_on),
+                "top": top,
+                "limits": limits,
+            },
+        )
+
+    @classmethod
     def fold(cls) -> "Step":
         return cls.unit("Fold")
 
@@ -2490,6 +2636,17 @@ class Step:
         if self.variant == "AggregateBy":
             fn, property = self.payload
             return unary("AggregateBy", function=fn, property=property)
+        if self.variant == "AggregateFold":
+            fold = self.payload
+            return unary(
+                "AggregateFold",
+                group=fold["group"] if fold["group"] is not None else _OMIT,
+                measure=fold["measure"],
+                functions=fold["functions"],
+                distinct_on=fold["distinct_on"] if fold["distinct_on"] else _OMIT,
+                top=fold["top"] if fold["top"] is not None else _OMIT,
+                limits=fold["limits"] if fold["limits"] is not None else _OMIT,
+            )
         if self.variant == "WithSack":
             return unary("WithSack", initial=self.payload)
         if self.variant in {"SackSet", "SackAdd"}:
@@ -3033,6 +3190,28 @@ class Traversal:
 
     def aggregate_by(self, fn: AggregateFunction, property: str) -> "Traversal":
         return self._push(Step.aggregate_by(fn, property), "terminal")
+
+    def aggregate_fold(
+        self,
+        group: GroupKey | None,
+        measure: FoldMeasure,
+        functions: Sequence[FoldFn],
+        distinct_on: Sequence[str] = (),
+        top: FoldTop | None = None,
+        limits: FoldLimits | None = None,
+    ) -> "Traversal":
+        """Streaming multi-function fold terminal.
+
+        Answers ``{groups, total_groups, total}`` (``total`` only when
+        ungrouped), or ``{too_broad: {groups | pairs: n}}`` at a limit.
+        ``distinct_on`` names bindings; rows reaching a group through the same
+        elements at all of them count once.
+        """
+
+        return self._push(
+            Step.aggregate_fold(group, measure, functions, distinct_on, top, limits),
+            "terminal",
+        )
 
     def fold(self) -> "Traversal":
         return self._push(Step.fold())
@@ -4534,6 +4713,11 @@ prelude = {
 
 __all__ = [
     "AggregateFunction",
+    "FoldFn",
+    "FoldLimits",
+    "FoldMeasure",
+    "FoldTop",
+    "GroupKey",
     "BatchCondition",
     "BatchEntry",
     "BatchQuery",

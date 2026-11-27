@@ -3226,7 +3226,113 @@ fn json_only_fixtures() -> Vec<Fixture> {
         ),
         remaining_read_contract_fixture(),
         remaining_write_contract_fixture(),
+        aggregate_fold_fixture(),
     ]
+}
+
+fn aggregate_fold_fixture() -> Fixture {
+    let joined = Expr::prop("joined").epoch_millis();
+    let bucket = Expr::case(
+        vec![(
+            Predicate::Compare {
+                left: joined.clone(),
+                op: CompareOp::Gte,
+                right: Expr::val(1_767_225_600_000_i64),
+            },
+            Expr::val("2026-01"),
+        )],
+        Some(Expr::val("before")),
+    );
+    json_only(
+        "915-aggregate-fold",
+        read_request(
+            read_batch()
+                .var_as(
+                    "by_status",
+                    g().n_with_label("ParityUser").aggregate_fold(
+                        Some(GroupKey::ElementProp("status".to_string())),
+                        Measure::Prop("age".to_string()),
+                        vec![
+                            FoldFn::Count,
+                            FoldFn::Sum,
+                            FoldFn::Mean,
+                            FoldFn::Min,
+                            FoldFn::Max,
+                            FoldFn::VarSamp,
+                        ],
+                        Vec::new(),
+                        Some(Top {
+                            by: 0,
+                            desc: true,
+                            limit: 3,
+                        }),
+                        FoldLimits::default(),
+                    ),
+                )
+                .var_as(
+                    "bucketed",
+                    g().n_with_label("ParityUser").aggregate_fold(
+                        Some(GroupKey::Expr(bucket)),
+                        Measure::Expr(joined),
+                        vec![FoldFn::Count, FoldFn::Min, FoldFn::Max],
+                        Vec::new(),
+                        None,
+                        FoldLimits {
+                            max_groups: 100,
+                            max_distinct: 200,
+                            max_bytes: 300,
+                        },
+                    ),
+                )
+                .var_as(
+                    "bound",
+                    g().n_with_label("ParityUser")
+                        .bind("owner")
+                        .out(Some("FOLLOWS"))
+                        .aggregate_fold(
+                            Some(GroupKey::BindingProp {
+                                binding: "owner".to_string(),
+                                prop: "$id".to_string(),
+                            }),
+                            Measure::BindingProp {
+                                binding: "owner".to_string(),
+                                prop: "age".to_string(),
+                            },
+                            vec![FoldFn::Mean],
+                            vec!["owner".to_string()],
+                            None,
+                            FoldLimits::default(),
+                        ),
+                )
+                .var_as(
+                    "distinct",
+                    g().n(NodeRef::all()).out(Some("FOLLOWS")).aggregate_fold(
+                        Some(GroupKey::ElementId),
+                        Measure::Distinct {
+                            at: BindingTarget::Current,
+                        },
+                        vec![FoldFn::Count],
+                        Vec::new(),
+                        None,
+                        FoldLimits::default(),
+                    ),
+                )
+                .var_as(
+                    "total",
+                    g().n(NodeRef::all()).bind("owner").aggregate_fold(
+                        None,
+                        Measure::Distinct {
+                            at: BindingTarget::Binding("owner".to_string()),
+                        },
+                        vec![FoldFn::Count],
+                        Vec::new(),
+                        None,
+                        FoldLimits::default(),
+                    ),
+                )
+                .returning(["by_status", "bucketed", "bound", "distinct", "total"]),
+        ),
+    )
 }
 
 fn remaining_read_contract_fixture() -> Fixture {

@@ -82,8 +82,8 @@ func run() error {
 	if runtimeCount != 234 {
 		return fmt.Errorf("generated %d runtime fixtures, expected 234", runtimeCount)
 	}
-	if jsonOnlyCount != 15 {
-		return fmt.Errorf("generated %d json-only fixtures, expected 15", jsonOnlyCount)
+	if jsonOnlyCount != 16 {
+		return fmt.Errorf("generated %d json-only fixtures, expected 16", jsonOnlyCount)
 	}
 	if results := os.Getenv("HELIX_EMBEDDED_PARITY_RESULTS"); results != "" {
 		if err := executeEmbeddedFixtures(fixtures, results); err != nil {
@@ -891,7 +891,50 @@ func jsonOnlyFixtures() []fixture {
 		fixtureShortestPathTerminal(),
 		fixtureRemainingReadContract(),
 		fixtureRemainingWriteContract(),
+		fixtureAggregateFold(),
 	}
+}
+
+func fixtureAggregateFold() fixture {
+	joined := helix.ExprProp("joined").EpochMillis()
+	bucket := helix.ExprCase([]helix.WhenThen{{
+		When: helix.PredCompare(joined, helix.CompareGte, helix.ExprVal(int64(1_767_225_600_000))),
+		Then: helix.ExprVal("2026-01"),
+	}}, exprPtr(helix.ExprVal("before")))
+	group := func(key helix.GroupKey) *helix.GroupKey { return &key }
+	limits := helix.FoldLimits{MaxGroups: 100, MaxDistinct: 200, MaxBytes: 300}
+	return jsonOnly(
+		"915-aggregate-fold",
+		read().
+			VarAs("by_status", helix.G().NWithLabel("ParityUser").AggregateFold(helix.FoldSpec{
+				Group:     group(helix.GroupKeyProp("status")),
+				Measure:   helix.MeasureProp("age"),
+				Functions: []helix.FoldFn{helix.FoldCount, helix.FoldSum, helix.FoldMean, helix.FoldMin, helix.FoldMax, helix.FoldVarSamp},
+				Top:       &helix.FoldTop{By: 0, Desc: true, Limit: 3},
+			})).
+			VarAs("bucketed", helix.G().NWithLabel("ParityUser").AggregateFold(helix.FoldSpec{
+				Group:     group(helix.GroupKeyExpr(bucket)),
+				Measure:   helix.MeasureExpr(joined),
+				Functions: []helix.FoldFn{helix.FoldCount, helix.FoldMin, helix.FoldMax},
+				Limits:    &limits,
+			})).
+			VarAs("bound", helix.G().NWithLabel("ParityUser").Bind("owner").Out("FOLLOWS").AggregateFold(helix.FoldSpec{
+				Group:      group(helix.GroupKeyBindingProp("owner", "$id")),
+				Measure:    helix.MeasureBindingProp("owner", "age"),
+				Functions:  []helix.FoldFn{helix.FoldMean},
+				DistinctOn: []string{"owner"},
+			})).
+			VarAs("distinct", helix.G().N(helix.AllNodes()).Out("FOLLOWS").AggregateFold(helix.FoldSpec{
+				Group:     group(helix.GroupKeyID()),
+				Measure:   helix.MeasureDistinct(helix.CurrentBinding()),
+				Functions: []helix.FoldFn{helix.FoldCount},
+			})).
+			VarAs("total", helix.G().N(helix.AllNodes()).Bind("owner").AggregateFold(helix.FoldSpec{
+				Measure:   helix.MeasureDistinct(helix.Binding("owner")),
+				Functions: []helix.FoldFn{helix.FoldCount},
+			})).
+			Returning("by_status", "bucketed", "bound", "distinct", "total"),
+	)
 }
 
 func fixtureRawReadSteps() fixture {

@@ -485,6 +485,10 @@ func (e Expr) Div(other Expr) Expr { return Expr{kind: "Div", value: []Expr{e, o
 func (e Expr) Mod(other Expr) Expr { return Expr{kind: "Mod", value: []Expr{e, other}} }
 func (e Expr) Neg() Expr           { return Expr{kind: "Neg", value: e} }
 
+// EpochMillis is the UTC epoch milliseconds of a typed datetime, or of text
+// that is exactly a calendar day (YYYY-MM-DD). Anything else is absent (null).
+func (e Expr) EpochMillis() Expr { return Expr{kind: "EpochMillis", value: e} }
+
 type WhenThen struct {
 	When Predicate
 	Then Expr
@@ -919,6 +923,111 @@ const (
 	AggregateMax   AggregateFunction = "max"
 	AggregateMean  AggregateFunction = "mean"
 )
+
+// FoldFn is a function computed by AggregateFold.
+type FoldFn string
+
+const (
+	FoldCount   FoldFn = "count"
+	FoldSum     FoldFn = "sum"
+	FoldMean    FoldFn = "mean"
+	FoldMin     FoldFn = "min"
+	FoldMax     FoldFn = "max"
+	FoldVarSamp FoldFn = "var_samp"
+)
+
+// GroupKey is what AggregateFold groups rows by. A row whose key is absent
+// (missing, null or NaN) belongs to no group and is counted as skipped.
+type GroupKey struct {
+	kind  string
+	value any
+}
+
+// GroupKeyProp groups by a property of the current element.
+func GroupKeyProp(property string) GroupKey { return GroupKey{kind: "ElementProp", value: property} }
+
+// GroupKeyBindingProp groups by a property of an element bound with Bind.
+// The property "$id" is the bound element's id.
+func GroupKeyBindingProp(binding, property string) GroupKey {
+	return GroupKey{kind: "BindingProp", value: map[string]any{"binding": binding, "prop": property}}
+}
+
+// GroupKeyID groups by the current element's id.
+func GroupKeyID() GroupKey { return GroupKey{kind: "ElementId"} }
+
+// GroupKeyExpr groups by an expression evaluated against the current element,
+// for example a calendar bucket built from Expr.EpochMillis.
+func GroupKeyExpr(expr Expr) GroupKey { return GroupKey{kind: "Expr", value: expr} }
+
+func (k GroupKey) MarshalJSON() ([]byte, error) {
+	if k.kind == "ElementId" {
+		return json.Marshal(astUnit(k.kind))
+	}
+	return json.Marshal(astNewtype(k.kind, k.value))
+}
+
+// FoldMeasure is the value AggregateFold folds for each row.
+type FoldMeasure struct {
+	kind  string
+	value any
+}
+
+// MeasureProp folds a property of the current element.
+func MeasureProp(property string) FoldMeasure { return FoldMeasure{kind: "Prop", value: property} }
+
+// MeasureBindingProp folds a property of an element bound with Bind.
+func MeasureBindingProp(binding, property string) FoldMeasure {
+	return FoldMeasure{kind: "BindingProp", value: map[string]any{"binding": binding, "prop": property}}
+}
+
+// MeasureExpr folds an expression evaluated against the current element.
+// Arithmetic on an absent operand fails, so guard it with ExprCase.
+func MeasureExpr(expr Expr) FoldMeasure { return FoldMeasure{kind: "Expr", value: expr} }
+
+// MeasureDistinct folds the id of the element at target; rows reaching a group
+// through the same element count once.
+func MeasureDistinct(target BindingTarget) FoldMeasure {
+	return FoldMeasure{kind: "Distinct", value: map[string]any{"at": target}}
+}
+
+func (m FoldMeasure) MarshalJSON() ([]byte, error) { return json.Marshal(astNewtype(m.kind, m.value)) }
+
+// FoldTop keeps the best Limit groups ranked by Functions[By].
+type FoldTop struct {
+	By    uint8  `json:"by"`
+	Desc  bool   `json:"desc"`
+	Limit uint32 `json:"limit"`
+}
+
+// FoldLimits bounds one fold; it stops with a too_broad answer at a limit.
+type FoldLimits struct {
+	MaxGroups   uint32 `json:"max_groups"`
+	MaxDistinct uint64 `json:"max_distinct"`
+	MaxBytes    uint64 `json:"max_bytes"`
+}
+
+// DefaultFoldLimits is the server default: 100,000 groups, 2,000,000
+// deduplication pairs and 64 MiB.
+func DefaultFoldLimits() FoldLimits {
+	return FoldLimits{MaxGroups: 100_000, MaxDistinct: 2_000_000, MaxBytes: 64 * 1024 * 1024}
+}
+
+// FoldSpec describes an AggregateFold terminal.
+type FoldSpec struct {
+	// Group is the group key; nil folds everything into one total.
+	Group *GroupKey
+	// Measure is the folded value.
+	Measure FoldMeasure
+	// Functions to compute, at least one, in answer order.
+	Functions []FoldFn
+	// DistinctOn names bindings; rows reaching a group through the same
+	// elements at all of them count once.
+	DistinctOn []string
+	// Top keeps only the best groups.
+	Top *FoldTop
+	// Limits override the server defaults.
+	Limits *FoldLimits
+}
 
 type EmitBehavior string
 
@@ -1632,6 +1741,22 @@ func (s Step) ToAST(input any) (any, error) {
 	case "AggregateBy":
 		values := s.value.([]any)
 		return unary("AggregateBy", map[string]any{"function": values[0], "property": values[1]})
+	case "AggregateFold":
+		spec := s.value.(FoldSpec)
+		fields := map[string]any{"measure": spec.Measure, "functions": spec.Functions}
+		if spec.Group != nil {
+			fields["group"] = *spec.Group
+		}
+		if len(spec.DistinctOn) > 0 {
+			fields["distinct_on"] = spec.DistinctOn
+		}
+		if spec.Top != nil {
+			fields["top"] = *spec.Top
+		}
+		if spec.Limits != nil {
+			fields["limits"] = *spec.Limits
+		}
+		return unary("AggregateFold", fields)
 	case "WithSack":
 		return unary("WithSack", map[string]any{"initial": s.value})
 	case "SackSet", "SackAdd":
@@ -1973,6 +2098,18 @@ func (t *Traversal) GroupCount(property string) *Traversal {
 }
 func (t *Traversal) AggregateBy(fn AggregateFunction, property string) *Traversal {
 	return t.addTerminal(step("AggregateBy", []any{fn, property}))
+}
+
+// AggregateFold is a streaming, multi-function, grouped fold in one pass; see
+// FoldSpec. It answers {groups, total_groups, total}, or {too_broad} at a limit.
+func (t *Traversal) AggregateFold(spec FoldSpec) *Traversal {
+	if len(spec.Functions) == 0 {
+		return t.record(errors.New("helix: aggregate fold requires at least one function"))
+	}
+	if spec.Top != nil && int(spec.Top.By) >= len(spec.Functions) {
+		return t.record(errors.New("helix: aggregate fold top.by must index functions"))
+	}
+	return t.addTerminal(step("AggregateFold", spec))
 }
 func (t *Traversal) CreateIndexIfNotExists(spec IndexSpec) *Traversal {
 	return t.addWrite(step("CreateIndex", struct {

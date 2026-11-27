@@ -604,6 +604,102 @@ export enum AggregateFunction {
   Mean = "mean",
 }
 
+/** A function `aggregateFold` computes over each group's measure. */
+export enum FoldFn {
+  Count = "count",
+  Sum = "sum",
+  Mean = "mean",
+  Min = "min",
+  Max = "max",
+  VarSamp = "var_samp",
+}
+
+/**
+ * What `aggregateFold` groups rows by. A row whose key is absent (missing, null
+ * or NaN) belongs to no group and is counted as skipped.
+ */
+export type GroupKey =
+  | { element_prop: string }
+  | { binding_prop: { binding: string; prop: string } }
+  | "element_id"
+  | { expr: Expr };
+
+export const GroupKey = {
+  /** A property of the current element. */
+  prop(name: string): GroupKey {
+    return { element_prop: name };
+  },
+  /** A property of an element bound with `bind`; `$id` is the element id. */
+  bindingProp(binding: string, prop: string): GroupKey {
+    return { binding_prop: { binding, prop } };
+  },
+  /** The current element's id. */
+  elementId(): GroupKey {
+    return "element_id";
+  },
+  /** An expression, for example a calendar bucket built from `epochMillis`. */
+  expr(expr: Expr): GroupKey {
+    return { expr };
+  },
+};
+
+/** The value `aggregateFold` folds for each row. */
+export type FoldMeasure =
+  | { prop: string }
+  | { binding_prop: { binding: string; prop: string } }
+  | { expr: Expr }
+  | { distinct: { at: BindingTarget } };
+
+export const FoldMeasure = {
+  prop(name: string): FoldMeasure {
+    return { prop: name };
+  },
+  bindingProp(binding: string, prop: string): FoldMeasure {
+    return { binding_prop: { binding, prop } };
+  },
+  /** Arithmetic on an absent operand fails, so guard it with `Expr.case`. */
+  expr(expr: Expr): FoldMeasure {
+    return { expr };
+  },
+  /** The id of the element at `at`; each element counts once per group. */
+  distinct(at: BindingTarget): FoldMeasure {
+    return { distinct: { at } };
+  },
+};
+
+/** Keep the best `limit` groups ranked by `functions[by]`. */
+export interface FoldTop {
+  by: number;
+  desc: boolean;
+  limit: number;
+}
+
+/** Resource bounds of one fold; it answers `too_broad` at a limit. */
+export interface FoldLimits {
+  max_groups: number;
+  max_distinct: number;
+  max_bytes: number;
+}
+
+/** The server defaults: 100,000 groups, 2,000,000 pairs and 64 MiB. */
+export const DEFAULT_FOLD_LIMITS: FoldLimits = {
+  max_groups: 100_000,
+  max_distinct: 2_000_000,
+  max_bytes: 64 * 1024 * 1024,
+};
+
+export interface FoldSpec {
+  /** Group key; one total when absent. */
+  group?: GroupKey | null;
+  measure: FoldMeasure;
+  /** Functions in answer order, at least one. */
+  functions: readonly FoldFn[];
+  /** Binding names; rows reaching a group through the same elements count once. */
+  distinctOn?: readonly string[];
+  top?: FoldTop | null;
+  limits?: FoldLimits | null;
+}
+
 export interface WhenThen {
   when: Predicate;
   then: Expr;
@@ -653,6 +749,13 @@ export class Expr implements Encodable {
   }
   neg(): Expr {
     return new Expr("Neg", this);
+  }
+  /**
+   * UTC epoch milliseconds of a typed datetime or of text that is exactly a
+   * calendar day (`YYYY-MM-DD`). Anything else is absent (null).
+   */
+  epochMillis(): Expr {
+    return new Expr("EpochMillis", this);
   }
   static case(whenThen: readonly WhenThenInput[], elseExpr?: Expr | null): Expr {
     return new Expr("Case", {
@@ -1688,6 +1791,13 @@ export class Step implements Encodable {
   static aggregateBy(fn: AggregateFunction, property: string): Step {
     return Step.tuple("AggregateBy", [fn, property]);
   }
+  static aggregateFold(spec: FoldSpec): Step {
+    if (spec.functions.length === 0) throw new Error("aggregate fold requires at least one function");
+    if (spec.top != null && !(spec.top.by >= 0 && spec.top.by < spec.functions.length)) {
+      throw new Error("aggregate fold top.by must index functions");
+    }
+    return Step.newtype("AggregateFold", spec);
+  }
   static fold(): Step {
     return Step.unit("Fold");
   }
@@ -1865,6 +1975,17 @@ export class Step implements Encodable {
       case "AggregateBy": {
         const [fn, property] = this.payload as [AggregateFunction, string];
         return unary("AggregateBy", { function: fn, property });
+      }
+      case "AggregateFold": {
+        const spec = this.payload as FoldSpec;
+        return unary("AggregateFold", {
+          group: spec.group ?? undefined,
+          measure: spec.measure,
+          functions: spec.functions,
+          distinct_on: spec.distinctOn && spec.distinctOn.length > 0 ? spec.distinctOn : undefined,
+          top: spec.top ?? undefined,
+          limits: spec.limits ?? undefined,
+        });
       }
       case "WithSack":
         return unary("WithSack", { initial: this.payload });
@@ -2367,6 +2488,13 @@ export class Traversal<S extends TraversalState = "nodes", M extends MutationMod
   }
   aggregateBy(fn: AggregateFunction, property: string): Traversal<"terminal", M> {
     return this.push(Step.aggregateBy(fn, property), "terminal", this.mode) as Traversal<"terminal", M>;
+  }
+  /**
+   * Streaming multi-function fold terminal. Answers `{groups, total_groups, total}`
+   * (only `total` when ungrouped), or `{too_broad: {groups | pairs: n}}` at a limit.
+   */
+  aggregateFold(spec: FoldSpec): Traversal<"terminal", M> {
+    return this.push(Step.aggregateFold(spec), "terminal", this.mode) as Traversal<"terminal", M>;
   }
   fold(): Traversal<S, M> {
     return this.push(Step.fold(), this.state, this.mode) as Traversal<S, M>;
@@ -3412,6 +3540,10 @@ export const prelude = {
   ShortestPathDirection,
   EmitBehavior,
   AggregateFunction,
+  FoldFn,
+  GroupKey,
+  FoldMeasure,
+  DEFAULT_FOLD_LIMITS,
   RepeatConfig,
   IndexSpec,
   RangeIndexDirection,
