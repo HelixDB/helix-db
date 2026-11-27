@@ -472,6 +472,14 @@ scenarios use a digest-pinned VersityGW gateway.
 Pull requests and main-branch pushes build and run this suite natively for both amd64 and arm64. Automatic CI runs do not log in to GHCR or publish an image.
 
 
+AggregateFold and calendar-bucket contracts run against a fresh container with
+native storage; `verify` repeats them after a restart:
+
+```bash
+python3 docker-image/tests/aggregate_fold_contracts.py seed PORT
+python3 docker-image/tests/aggregate_fold_contracts.py verify PORT
+```
+
 ## Indexed equality benchmark
 
 Build and load the baseline and candidate images, then compare them locally:
