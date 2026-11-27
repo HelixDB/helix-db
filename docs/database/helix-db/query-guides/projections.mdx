@@ -945,8 +945,11 @@ The answer is one object:
 
 `epochMillis()` / `epoch_millis()` turns a typed datetime, or text that is exactly `YYYY-MM-DD`,
 into UTC epoch milliseconds, and anything else (a month, a year, malformed text) into absent.
-A `Case` over it is a group key, so a monthly series is one request; rows with no date are
-skipped. Arithmetic on an absent value fails, so guard it with `Case` before subtracting dates.
+A `Case` over it is a group key, so a monthly series is one request. A comparison with an
+absent date is false, so such a row falls to the `Case`'s last `else`, here `"before"`. To skip
+rows with no date instead, wrap the buckets in an outer `Case` that tests the date against a
+very small number and has no `else`: its key is absent, so the row joins no group. Arithmetic on
+an absent value fails, so guard it the same way before subtracting dates.
 
 <CodeGroup>
 
@@ -1115,7 +1118,7 @@ bucket = Expr.case(
 </CodeGroup>
 
 For many buckets, nest the `Case` as a balanced tree of `Gte` tests so each row evaluates
-about log₂(buckets) comparisons. A date before the first bucket falls to a `"before"` leaf.
+about log₂(buckets) comparisons. A date before the first bucket, or none, falls to a `"before"` leaf.
 
 ## Keep responses small
 
