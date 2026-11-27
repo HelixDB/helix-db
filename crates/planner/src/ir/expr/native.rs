@@ -37,6 +37,8 @@ pub enum Function {
     SaturatingId,
     Timestamp,
     DateTimeNow,
+    /// UTC epoch milliseconds of a typed datetime or `YYYY-MM-DD` text; null otherwise.
+    EpochMillis,
     HasProperty(String),
     /// Evaluate value once; evaluate the upper bound only if the lower bound passes.
     Between,
@@ -57,6 +59,9 @@ pub(super) fn expression(input: &expr::Expr) -> Expression {
         }
         expr::Expr::Timestamp => Expression::Function(Function::Timestamp, Vec::new()),
         expr::Expr::DateTimeNow => Expression::Function(Function::DateTimeNow, Vec::new()),
+        expr::Expr::EpochMillis(inner) => {
+            Expression::Function(Function::EpochMillis, vec![expression(inner)])
+        }
         expr::Expr::Constant(value) => Expression::Literal(value.clone()),
         expr::Expr::Param(name) => Expression::Parameter(name.clone()),
         expr::Expr::Add { left, right } => binary(Binary::FloatAdd, left, right),

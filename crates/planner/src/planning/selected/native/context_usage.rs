@@ -104,6 +104,7 @@ fn validate_ast_context(root: &AstNode, scope: NativeAstScope) -> Result<(), err
         | AstNode::Group { input, .. }
         | AstNode::GroupCount { input, .. }
         | AstNode::AggregateBy { input, .. }
+        | AstNode::AggregateFold { input, .. }
         | AstNode::Fold { input }
         | AstNode::Unfold { input }
         | AstNode::Path { input }
@@ -352,6 +353,7 @@ fn validate_after_bind_with_context(
         | AstNode::Group { input, .. }
         | AstNode::GroupCount { input, .. }
         | AstNode::AggregateBy { input, .. }
+        | AstNode::AggregateFold { input, .. }
         | AstNode::Fold { input }
         | AstNode::Unfold { input }
         | AstNode::Path { input }

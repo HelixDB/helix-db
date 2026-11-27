@@ -18,8 +18,8 @@ use crate::projection::{
 };
 use crate::query::{ObjectFields, QueryParamType, QueryRequest, QueryValue};
 use crate::traversal::{
-    AggregateFunction, AstNode, EmitBehavior, Order, RepeatConfig, ShortestPathDirection,
-    SubTraversal,
+    AggregateFunction, AstNode, EmitBehavior, FoldFn, FoldLimits, GroupKey, Measure, Order,
+    RepeatConfig, ShortestPathDirection, SubTraversal, Top,
 };
 use crate::value::{PropertyInput, PropertyValue};
 
@@ -397,6 +397,39 @@ pub fn ast_nodes() -> Vec<AstNode> {
             function: AggregateFunction::Mean,
             property: String::from("age"),
         },
+        AstNode::AggregateFold {
+            input: nodes(),
+            group: Some(GroupKey::Expr(Expr::EpochMillis(Box::new(Expr::Property(
+                String::from("issued_on"),
+            ))))),
+            measure: Measure::BindingProp {
+                binding: String::from("owner"),
+                prop: String::from("age"),
+            },
+            functions: vec![FoldFn::Count, FoldFn::Mean, FoldFn::VarSamp],
+            distinct_on: vec![String::from("owner")],
+            top: Some(Top {
+                by: 1,
+                desc: true,
+                limit: 10,
+            }),
+            limits: FoldLimits::default(),
+        },
+        AstNode::AggregateFold {
+            input: nodes(),
+            group: None,
+            measure: Measure::Distinct {
+                at: BindingTarget::Current,
+            },
+            functions: vec![FoldFn::Count],
+            distinct_on: Vec::new(),
+            top: None,
+            limits: FoldLimits {
+                max_groups: 1,
+                max_distinct: 2,
+                max_bytes: 3,
+            },
+        },
         AstNode::Fold { input: nodes() },
         AstNode::Unfold { input: nodes() },
         AstNode::Path { input: nodes() },
@@ -546,6 +579,7 @@ pub fn exprs() -> Vec<Expr> {
             right: leaf(),
         },
         Expr::Neg { expr: leaf() },
+        Expr::EpochMillis(leaf()),
         Expr::Case {
             when_then: vec![WhenThen {
                 when: predicate(),
@@ -733,6 +767,7 @@ variant_guard!(ast_variant, AST_VARIANTS, AstNode, {
     AstNode::Group { .. } => "group",
     AstNode::GroupCount { .. } => "group_count",
     AstNode::AggregateBy { .. } => "aggregate_by",
+    AstNode::AggregateFold { .. } => "aggregate_fold",
     AstNode::Fold { .. } => "fold",
     AstNode::Unfold { .. } => "unfold",
     AstNode::Path { .. } => "path",
@@ -778,6 +813,7 @@ variant_guard!(expr_variant, EXPR_VARIANTS, Expr, {
     Expr::Div { .. } => "div",
     Expr::Mod { .. } => "mod",
     Expr::Neg { .. } => "neg",
+    Expr::EpochMillis(_) => "epoch_millis",
     Expr::Case { .. } => "case",
 });
 

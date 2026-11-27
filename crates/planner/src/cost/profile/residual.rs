@@ -52,7 +52,7 @@ impl Evaluation {
                 self.expr(left);
                 self.expr(right);
             }
-            Expr::Neg { expr } => self.expr(expr),
+            Expr::Neg { expr } | Expr::EpochMillis(expr) => self.expr(expr),
             Expr::Case {
                 when_then,
                 else_expr,

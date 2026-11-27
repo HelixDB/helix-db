@@ -252,6 +252,13 @@ impl<'db> ExecutionContext<'db> {
                 // one request reads the same instant.
                 F::Timestamp => Ok(DbPropertyValue::I64(self.statement_time)),
                 F::DateTimeNow => Ok(DbPropertyValue::DateTime(self.statement_time)),
+                F::EpochMillis => {
+                    let [value] = arguments.as_slice() else {
+                        unreachable!("epoch millis has one operand")
+                    };
+                    let value = Box::pin(self.eval_resolved(row, value, resolver)).await?;
+                    Ok(epoch_millis(&value).map_or(DbPropertyValue::Null, DbPropertyValue::I64))
+                }
                 F::HasProperty(key) => {
                     assert_eq!(
                         arguments.as_slice(),
@@ -324,6 +331,110 @@ impl<'db> ExecutionContext<'db> {
             }
             // Native conjunctions use `All` and `Any`; its connective is uninhabited.
             E::Connective(never, _) => match *never {},
+        }
+    }
+}
+
+/// UTC epoch milliseconds of a typed datetime, or of text that is exactly a
+/// calendar day `YYYY-MM-DD` (that day's UTC midnight). Everything else,
+/// including year or month precision, is not a date.
+///
+/// Matches the typed query layer's day arithmetic, which counts only values
+/// that are datetimes or whole days.
+pub(in crate::execution::interpreter) fn epoch_millis(value: &DbPropertyValue) -> Option<i64> {
+    let text = match value {
+        DbPropertyValue::DateTime(millis) => return Some(*millis),
+        DbPropertyValue::String(text) => text.as_bytes(),
+        DbPropertyValue::Null
+        | DbPropertyValue::Bool(_)
+        | DbPropertyValue::I64(_)
+        | DbPropertyValue::F64(_)
+        | DbPropertyValue::F32(_)
+        | DbPropertyValue::Bytes(_)
+        | DbPropertyValue::I64Array(_)
+        | DbPropertyValue::F64Array(_)
+        | DbPropertyValue::F32Array(_)
+        | DbPropertyValue::StringArray(_)
+        | DbPropertyValue::Array(_)
+        | DbPropertyValue::Object(_)
+        | DbPropertyValue::DateTimeArray(_) => return None,
+    };
+    let [y0, y1, y2, y3, b'-', m0, m1, b'-', d0, d1] = *text else {
+        return None;
+    };
+    let digits = |digits: &[u8]| {
+        digits.iter().try_fold(0_u32, |value, digit| match digit {
+            b'0'..=b'9' => Some(value * 10 + u32::from(digit - b'0')),
+            _ => None,
+        })
+    };
+    let year = i32::try_from(digits(&[y0, y1, y2, y3])?).ok()?;
+    chrono::NaiveDate::from_ymd_opt(year, digits(&[m0, m1])?, digits(&[d0, d1])?)?
+        .and_hms_opt(0, 0, 0)
+        .map(|midnight| midnight.and_utc().timestamp_millis())
+}
+
+#[cfg(test)]
+mod epoch_millis_tests {
+    use super::*;
+
+    fn text(value: &str) -> DbPropertyValue {
+        DbPropertyValue::String(value.to_owned())
+    }
+
+    #[test]
+    fn typed_datetimes_pass_through() {
+        for millis in [i64::MIN, -1, 0, 1_788_000_000_123, i64::MAX] {
+            assert_eq!(
+                epoch_millis(&DbPropertyValue::DateTime(millis)),
+                Some(millis)
+            );
+        }
+    }
+
+    #[test]
+    fn whole_days_are_utc_midnight() {
+        assert_eq!(epoch_millis(&text("1970-01-01")), Some(0));
+        assert_eq!(epoch_millis(&text("1969-12-31")), Some(-86_400_000));
+        assert_eq!(epoch_millis(&text("2026-01-01")), Some(1_767_225_600_000));
+        assert_eq!(epoch_millis(&text("2024-02-29")), Some(1_709_164_800_000));
+        assert_eq!(epoch_millis(&text("0001-01-01")), Some(-62_135_596_800_000));
+    }
+
+    #[test]
+    fn anything_else_is_not_a_date() {
+        for garbage in [
+            "",
+            "2026",
+            "2026-03",
+            "2026-3-01",
+            "2026-03-1",
+            "2026-13-01",
+            "2026-02-30",
+            "2025-02-29",
+            "2026-00-10",
+            "2026-03-00",
+            "2026/03/01",
+            "+026-03-01",
+            "-026-03-01",
+            "2026-03-01T00:00:00Z",
+            " 2026-03-01",
+            "2026-03-01 ",
+            "٢٠٢٦-٠٣-٠١",
+            "not a date",
+        ] {
+            assert_eq!(epoch_millis(&text(garbage)), None, "{garbage:?}");
+        }
+        for value in [
+            DbPropertyValue::Null,
+            DbPropertyValue::Bool(true),
+            DbPropertyValue::I64(1_767_225_600_000),
+            DbPropertyValue::F64(1.5),
+            DbPropertyValue::Bytes(b"2026-03-01".to_vec()),
+            DbPropertyValue::StringArray(vec!["2026-03-01".into()]),
+            DbPropertyValue::DateTimeArray(vec![0]),
+        ] {
+            assert_eq!(epoch_millis(&value), None, "{value:?}");
         }
     }
 }

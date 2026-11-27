@@ -8,7 +8,7 @@
 use crate::batch::BatchEntry;
 use crate::expr::{Expr, Predicate, StreamBound};
 use crate::projection::Projection;
-use crate::traversal::{AstNode, RepeatConfig};
+use crate::traversal::{AstNode, GroupKey, Measure, RepeatConfig};
 use crate::value::{PropertyInput, PropertyValue};
 
 /// One nested part of a request.
@@ -87,7 +87,7 @@ pub(crate) fn within<'a>(roots: impl IntoIterator<Item = Node<'a>>, maximum: usi
                     push(Node::Expr(left));
                     push(Node::Expr(right));
                 }
-                Expr::Neg { expr } => push(Node::Expr(expr)),
+                Expr::Neg { expr } | Expr::EpochMillis(expr) => push(Node::Expr(expr)),
                 Expr::Case {
                     when_then,
                     else_expr,
@@ -294,6 +294,20 @@ fn ast_children<'a>(node: &'a AstNode, push: &mut impl FnMut(Node<'a>)) {
                     Projection::Expr(projection) => push(Node::Expr(&projection.expr)),
                     Projection::Property(_) => {}
                 }
+            }
+        }
+        AstNode::AggregateFold {
+            input,
+            group,
+            measure,
+            ..
+        } => {
+            push(Node::Ast(input));
+            if let Some(GroupKey::Expr(expr)) = group {
+                push(Node::Expr(expr));
+            }
+            if let Measure::Expr(expr) = measure {
+                push(Node::Expr(expr));
             }
         }
         AstNode::AddN {

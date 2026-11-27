@@ -9,12 +9,13 @@ use std::collections::HashMap;
 pub use helix_ast::prelude::{
     g, read_batch, sub, write_batch, AggregateFunction, AstNode, BatchCondition, BatchEntry,
     BatchQuery, BindingProjection, BindingTarget, BindingValueRef, CompareOp, DateTime, EdgeId,
-    EdgeRef, EmitBehavior, Empty, Expr, ExprProjection, IndexSpec, NamedQuery, NodeId, NodeRef,
-    ObjectFields, OnEdges, OnNodes, Order, ParamObject, ParamValue, Predicate, Projection,
-    PropertyInput, PropertyProjection, PropertyValue, QueryError, QueryParamType, QueryRequest,
-    QueryRequestType, QueryValue, RangeIndexDirection, ReadBatch, ReadOnly, RepeatConfig,
-    SearchConsistency, ShortestPathDirection, SourcePredicate, StreamBound, SubTraversal, Terminal,
-    Traversal, TraversalState, VectorDistanceMetric, WhenThen, WriteBatch, WriteEnabled,
+    EdgeRef, EmitBehavior, Empty, Expr, ExprProjection, FoldFn, FoldLimits, GroupKey, IndexSpec,
+    Measure, NamedQuery, NodeId, NodeRef, ObjectFields, OnEdges, OnNodes, Order, ParamObject,
+    ParamValue, Predicate, Projection, PropertyInput, PropertyProjection, PropertyValue,
+    QueryError, QueryParamType, QueryRequest, QueryRequestType, QueryValue, RangeIndexDirection,
+    ReadBatch, ReadOnly, RepeatConfig, SearchConsistency, ShortestPathDirection, SourcePredicate,
+    StreamBound, SubTraversal, Terminal, Top, Traversal, TraversalState, VectorDistanceMetric,
+    WhenThen, WriteBatch, WriteEnabled,
 };
 pub use helix_dsl_macros::query;
 
@@ -337,13 +338,13 @@ pub mod prelude {
     pub use crate::{
         g, query, read_batch, sub, write_batch, AggregateFunction, AstNode, BatchCondition,
         BatchEntry, BatchQuery, BindingProjection, BindingTarget, BindingValueRef, CompareOp,
-        DateTime, EdgeId, EdgeRef, EmitBehavior, Empty, Expr, ExprProjection, IndexSpec,
-        NamedQuery, NodeId, NodeRef, ObjectFields, OnEdges, OnNodes, Order, ParamObject,
-        ParamValue, Predicate, Projection, PropertyInput, PropertyProjection, PropertyValue,
-        QueryError, QueryParamType, QueryRequest, QueryRequestType, QueryValue,
+        DateTime, EdgeId, EdgeRef, EmitBehavior, Empty, Expr, ExprProjection, FoldFn, FoldLimits,
+        GroupKey, IndexSpec, Measure, NamedQuery, NodeId, NodeRef, ObjectFields, OnEdges, OnNodes,
+        Order, ParamObject, ParamValue, Predicate, Projection, PropertyInput, PropertyProjection,
+        PropertyValue, QueryError, QueryParamType, QueryRequest, QueryRequestType, QueryValue,
         RangeIndexDirection, ReadBatch, ReadOnly, RepeatConfig, SearchConsistency,
-        ShortestPathDirection, SourcePredicate, StreamBound, SubTraversal, Terminal, Traversal,
-        TraversalState, VectorDistanceMetric, WhenThen, WriteBatch, WriteEnabled,
+        ShortestPathDirection, SourcePredicate, StreamBound, SubTraversal, Terminal, Top,
+        Traversal, TraversalState, VectorDistanceMetric, WhenThen, WriteBatch, WriteEnabled,
     };
 }
 
@@ -439,5 +440,87 @@ mod tests {
             QueryError::InvalidDateTimeParameter { path, millis }
                 if path == "parameter.created_at" && millis == i64::MAX
         ));
+    }
+
+    #[test]
+    fn aggregate_fold_serializes_the_wire_shape_and_round_trips() {
+        let fold = g()
+            .n(NodeRef::all())
+            .bind("item")
+            .aggregate_fold(
+                Some(GroupKey::Expr(Expr::prop("issued_on").epoch_millis())),
+                Measure::Distinct {
+                    at: BindingTarget::Binding("item".to_string()),
+                },
+                vec![FoldFn::Count, FoldFn::VarSamp],
+                vec!["item".to_string()],
+                Some(Top {
+                    by: 1,
+                    desc: true,
+                    limit: 3,
+                }),
+                FoldLimits::default(),
+            )
+            .into_ast();
+        let mut wire = serde_json::to_value(&fold).unwrap();
+        let node = wire["aggregate_fold"].as_object_mut().unwrap();
+        node.remove("input");
+        assert_eq!(
+            serde_json::Value::Object(node.clone()),
+            serde_json::json!({
+                "group": { "expr": { "epoch_millis": { "property": "issued_on" } } },
+                "measure": { "distinct": { "at": { "binding": "item" } } },
+                "functions": ["count", "var_samp"],
+                "distinct_on": ["item"],
+                "top": { "by": 1, "desc": true, "limit": 3 },
+                "limits": {
+                    "max_groups": 100_000,
+                    "max_distinct": 2_000_000,
+                    "max_bytes": 67_108_864,
+                },
+            })
+        );
+        let wire = serde_json::to_value(&fold).unwrap();
+        assert_eq!(serde_json::from_value::<AstNode>(wire).unwrap(), fold);
+    }
+
+    #[test]
+    fn aggregate_fold_defaults_are_omitted_and_deserialize_back() {
+        let fold = g()
+            .n(NodeRef::all())
+            .aggregate_fold(
+                None,
+                Measure::Prop("amount".to_string()),
+                vec![FoldFn::Sum],
+                Vec::new(),
+                None,
+                FoldLimits::default(),
+            )
+            .into_ast();
+        let wire = serde_json::to_value(&fold).unwrap();
+        let node = wire["aggregate_fold"].as_object().unwrap();
+        for omitted in ["group", "distinct_on", "top"] {
+            assert!(!node.contains_key(omitted), "{omitted}");
+        }
+        // Absent limits deserialize to the defaults.
+        let mut bare = wire.clone();
+        bare["aggregate_fold"]
+            .as_object_mut()
+            .unwrap()
+            .remove("limits");
+        assert_eq!(serde_json::from_value::<AstNode>(bare).unwrap(), fold);
+    }
+
+    #[test]
+    #[should_panic(expected = "functions must not be empty")]
+    fn aggregate_fold_requires_a_function() {
+        let _ = g().n(NodeRef::all()).aggregate_fold(
+            None,
+            Measure::Prop("v".to_string()),
+            Vec::new(),
+            Vec::new(),
+            None,
+            FoldLimits::default(),
+        );
     }
 }

@@ -119,6 +119,7 @@ fn equality_set_from_operands(
         | Expr::Div { .. }
         | Expr::Mod { .. }
         | Expr::Neg { .. }
+        | Expr::EpochMillis(_)
         | Expr::Case { .. }) => {
             return Err(PlannerError::NonLiteralIndexExpression {
                 expression: format!("{expr:?}"),

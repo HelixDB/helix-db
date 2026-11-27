@@ -103,6 +103,7 @@ fn validate_write_root(root: &AstNode) -> Result<(), error::PlannerError> {
         | AstNode::Group { input, .. }
         | AstNode::GroupCount { input, .. }
         | AstNode::AggregateBy { input, .. }
+        | AstNode::AggregateFold { input, .. }
         | AstNode::Fold { input }
         | AstNode::Unfold { input }
         | AstNode::Path { input }

@@ -88,6 +88,8 @@ pub enum QueryErrorCode {
     InvalidOrderKeys,
     /// A projection has too few fields.
     InvalidProjectionArity,
+    /// A fold's top-k or limits cannot be satisfied.
+    InvalidAggregateFold,
     /// A stream range is statically inverted.
     InvalidStreamRange,
     /// A stream-bound expression has the wrong shape.
@@ -412,6 +414,7 @@ impl QueryErrorCode {
             | Self::InvalidShortestPathCount
             | Self::InvalidOrderKeys
             | Self::InvalidProjectionArity
+            | Self::InvalidAggregateFold
             | Self::InvalidStreamRange
             | Self::InvalidStreamBoundExpression
             | Self::InvalidEmptyName
@@ -492,6 +495,7 @@ impl QueryErrorCode {
         Self::InvalidShortestPathCount,
         Self::InvalidOrderKeys,
         Self::InvalidProjectionArity,
+        Self::InvalidAggregateFold,
         Self::InvalidStreamRange,
         Self::InvalidStreamBoundExpression,
         Self::InvalidEmptyName,
@@ -587,6 +591,7 @@ impl QueryErrorCode {
             Self::InvalidShortestPathCount => "invalid_shortest_path_count",
             Self::InvalidOrderKeys => "invalid_order_keys",
             Self::InvalidProjectionArity => "invalid_projection_arity",
+            Self::InvalidAggregateFold => "invalid_aggregate_fold",
             Self::InvalidStreamRange => "invalid_stream_range",
             Self::InvalidStreamBoundExpression => "invalid_stream_bound_expression",
             Self::InvalidEmptyName => "invalid_empty_name",

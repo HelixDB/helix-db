@@ -33,6 +33,7 @@ pub(super) fn expr_range_index_value(expr: &Expr) -> Result<RangeIndexValueAtom,
         | Expr::Div { .. }
         | Expr::Mod { .. }
         | Expr::Neg { .. }
+        | Expr::EpochMillis(_)
         | Expr::Case { .. } => Err(PlannerError::NonLiteralIndexExpression {
             expression: format!("{expr:?}"),
         }),

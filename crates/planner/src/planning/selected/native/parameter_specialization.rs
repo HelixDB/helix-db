@@ -121,6 +121,7 @@ fn expression(
         Expr::Neg { expr } => Expr::Neg {
             expr: Box::new(self::expression(ctx, expr)?),
         },
+        Expr::EpochMillis(expr) => Expr::EpochMillis(Box::new(self::expression(ctx, expr)?)),
         Expr::Case {
             when_then,
             else_expr,

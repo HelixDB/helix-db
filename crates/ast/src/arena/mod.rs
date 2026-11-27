@@ -169,7 +169,9 @@ plain!(
     isize,
     f32,
     f64,
-    NonZeroUsize
+    NonZeroUsize,
+    crate::traversal::Top,
+    crate::traversal::FoldLimits
 );
 
 /// Mirrors `String`: serde's `String` visitor, copying into the arena.

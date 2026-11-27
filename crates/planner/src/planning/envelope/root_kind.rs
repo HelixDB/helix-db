@@ -86,6 +86,7 @@ pub(super) fn ast_root_kind(root: &AstNode) -> &'static str {
         AstNode::Group { .. } => "group",
         AstNode::GroupCount { .. } => "group_count",
         AstNode::AggregateBy { .. } => "aggregate_by",
+        AstNode::AggregateFold { .. } => "aggregate_fold",
         AstNode::Fold { .. } => "fold",
         AstNode::Unfold { .. } => "unfold",
         AstNode::Path { .. } => "path",

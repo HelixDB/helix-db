@@ -33,6 +33,7 @@ impl NativeAstFamily {
             | AstNode::Group { .. }
             | AstNode::GroupCount { .. }
             | AstNode::AggregateBy { .. }
+            | AstNode::AggregateFold { .. }
             | AstNode::Fold { .. }
             | AstNode::Unfold { .. }
             | AstNode::Path { .. }

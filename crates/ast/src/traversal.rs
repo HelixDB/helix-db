@@ -6,13 +6,14 @@ use helix_ast_arena_derive::ArenaMirror;
 use serde::{Deserialize, Serialize};
 
 use crate::expr::{
-    ArenaPredicate, ArenaSourcePredicate, ArenaStreamBound, Predicate, SourcePredicate, StreamBound,
+    ArenaExpr, ArenaPredicate, ArenaSourcePredicate, ArenaStreamBound, Expr, Predicate,
+    SourcePredicate, StreamBound,
 };
 use crate::graph::{ArenaEdgeRef, ArenaNodeRef, EdgeRef, NodeRef};
 use crate::index::{ArenaIndexSpec, IndexSpec};
 use crate::projection::{
-    validate_binding_name, validate_binding_projections, ArenaBindingProjection, ArenaProjection,
-    BindingProjection, Projection,
+    validate_binding_name, validate_binding_projections, ArenaBindingProjection,
+    ArenaBindingTarget, ArenaProjection, BindingProjection, BindingTarget, Projection,
 };
 use crate::value::{ArenaPropertyInput, ArenaPropertyValue, PropertyInput, PropertyValue};
 /// Marker trait for traversal states.
@@ -115,6 +116,120 @@ pub enum AggregateFunction {
     Max,
     /// Mean.
     Mean,
+}
+
+/// Function evaluated by [`AstNode::AggregateFold`] over each group's measure
+/// values.
+///
+/// A row is *skipped* when its measure is not eligible: absent or null for
+/// every function, and, when any function other than [`FoldFn::Count`] is
+/// requested, anything but a finite number. Skipped rows still count toward
+/// their group's `count`; no function reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ArenaMirror)]
+#[serde(rename_all = "snake_case")]
+pub enum FoldFn {
+    /// Number of rows with an eligible measure.
+    Count,
+    /// Sum of the measure, accumulated as `f64`; `0` over no rows.
+    Sum,
+    /// Arithmetic mean; null over no rows.
+    Mean,
+    /// Smallest measure; null over no rows.
+    Min,
+    /// Largest measure; null over no rows.
+    Max,
+    /// Unbiased sample variance; null over fewer than two rows.
+    VarSamp,
+}
+
+/// What [`AstNode::AggregateFold`] groups rows by. A row whose key is absent
+/// (missing, null or NaN) belongs to no group and is counted as skipped.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ArenaMirror)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupKey {
+    /// A property of the current element.
+    ElementProp(String),
+    /// A property of a row-local binding made by `bind`. `$id` is the
+    /// binding's element id.
+    BindingProp {
+        /// Binding name.
+        binding: String,
+        /// Property or virtual field.
+        prop: String,
+    },
+    /// The current element's id.
+    ElementId,
+    /// An expression evaluated against the current element.
+    Expr(Expr),
+}
+
+/// The value [`AstNode::AggregateFold`] folds for each row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ArenaMirror)]
+#[serde(rename_all = "snake_case")]
+pub enum Measure {
+    /// A property of the current element.
+    Prop(String),
+    /// A property of a row-local binding made by `bind`.
+    BindingProp {
+        /// Binding name.
+        binding: String,
+        /// Property or virtual field.
+        prop: String,
+    },
+    /// An expression evaluated against the current element.
+    Expr(Expr),
+    /// The id of the element at `at`. Rows are first deduplicated on
+    /// `(group, element)`, so a group's `count` is its number of distinct
+    /// elements however many paths reach them.
+    Distinct {
+        /// The current element or a named binding.
+        at: BindingTarget,
+    },
+}
+
+/// Keeps the groups with the largest (or smallest) value of one function.
+///
+/// Groups whose value is null sort last in either direction; ties break by
+/// ascending group key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Top {
+    /// Index into `functions` of the value to rank by.
+    pub by: u8,
+    /// Largest first when true, smallest first otherwise.
+    pub desc: bool,
+    /// Number of groups to keep.
+    pub limit: u32,
+}
+
+/// Resource bounds of one [`AstNode::AggregateFold`]. The fold answers
+/// `too_broad` as soon as one would be exceeded, never past it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoldLimits {
+    /// Most groups held at once.
+    pub max_groups: u32,
+    /// Most `(group, element)` pairs held for deduplication.
+    pub max_distinct: u64,
+    /// Most bytes held by accumulators and the pair set together.
+    pub max_bytes: u64,
+}
+
+impl FoldLimits {
+    /// Default `max_groups`.
+    pub const DEFAULT_MAX_GROUPS: u32 = 100_000;
+    /// Default `max_distinct`.
+    pub const DEFAULT_MAX_DISTINCT: u64 = 2_000_000;
+    /// Default `max_bytes`: 64 MiB.
+    pub const DEFAULT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+}
+
+impl Default for FoldLimits {
+    fn default() -> Self {
+        Self {
+            max_groups: Self::DEFAULT_MAX_GROUPS,
+            max_distinct: Self::DEFAULT_MAX_DISTINCT,
+            max_bytes: Self::DEFAULT_MAX_BYTES,
+        }
+    }
 }
 /// Query AST node.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ArenaMirror)]
@@ -615,6 +730,39 @@ pub enum AstNode {
         /// Property.
         property: String,
     },
+    /// Streaming multi-function fold terminal. See [`FoldFn`] for how rows are
+    /// skipped and [`FoldLimits`] for its bounds.
+    ///
+    /// Answers `{groups: [{key, values, count, skipped}], total_groups,
+    /// total: {values, count, skipped}}`, or `{too_broad: {groups | pairs: n}}`
+    /// when a limit is reached. `values` follows `functions`. `count` is the
+    /// rows in the group and `skipped` those among them with an ineligible
+    /// measure; in `total`, `count` is every row seen and `skipped` also
+    /// includes rows without a group key. Without `group` the answer has one
+    /// group-less `total` and no `groups`.
+    AggregateFold {
+        /// Input stream.
+        input: Box<AstNode>,
+        /// Group key; one total when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<GroupKey>,
+        /// Folded value.
+        measure: Measure,
+        /// Functions to compute, at least one.
+        functions: Vec<FoldFn>,
+        /// Row-local binding names; rows reaching the same group through the
+        /// same elements at all of them count once.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        distinct_on: Vec<String>,
+        /// Keep only the top groups.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[arena(copy)]
+        top: Option<Top>,
+        /// Resource bounds.
+        #[serde(default)]
+        #[arena(copy)]
+        limits: FoldLimits,
+    },
     /// Fold barrier.
     Fold { input: Box<AstNode> },
     /// Unfold barrier.
@@ -735,6 +883,7 @@ impl AstNode {
             | Self::Group { input, .. }
             | Self::GroupCount { input, .. }
             | Self::AggregateBy { input, .. }
+            | Self::AggregateFold { input, .. }
             | Self::Fold { input }
             | Self::Unfold { input }
             | Self::Path { input }
@@ -793,6 +942,7 @@ impl AstNode {
                 | Self::Group { .. }
                 | Self::GroupCount { .. }
                 | Self::AggregateBy { .. }
+                | Self::AggregateFold { .. }
                 | Self::ShortestPath { .. }
         )
     }
@@ -870,6 +1020,7 @@ impl ArenaAstNode<'_> {
             | Self::Group { input, .. }
             | Self::GroupCount { input, .. }
             | Self::AggregateBy { input, .. }
+            | Self::AggregateFold { input, .. }
             | Self::Fold { input }
             | Self::Unfold { input }
             | Self::Path { input }
@@ -1008,6 +1159,14 @@ enum Operation {
     Group(String),
     GroupCount(String),
     AggregateBy(AggregateFunction, String),
+    AggregateFold {
+        group: Option<GroupKey>,
+        measure: Measure,
+        functions: Vec<FoldFn>,
+        distinct_on: Vec<String>,
+        top: Option<Top>,
+        limits: FoldLimits,
+    },
     Fold,
     Unfold,
     Path,
@@ -1181,6 +1340,22 @@ impl Operation {
                 input,
                 function,
                 property,
+            },
+            Self::AggregateFold {
+                group,
+                measure,
+                functions,
+                distinct_on,
+                top,
+                limits,
+            } => AstNode::AggregateFold {
+                input,
+                group,
+                measure,
+                functions,
+                distinct_on,
+                top,
+                limits,
             },
             Self::Fold => AstNode::Fold { input },
             Self::Unfold => AstNode::Unfold { input },
@@ -2229,6 +2404,57 @@ impl<M: MutationMode> Traversal<OnNodes, M> {
         property: impl Into<String>,
     ) -> Traversal<Terminal, M> {
         self.push(Operation::AggregateBy(function, property.into()))
+    }
+
+    /// Streaming multi-function fold terminal; see [`AstNode::AggregateFold`].
+    ///
+    /// ```
+    /// use helix_ast::graph::NodeRef;
+    /// use helix_ast::traversal::{g, AstNode, FoldFn, FoldLimits, GroupKey, Measure, Top};
+    ///
+    /// let fold = g()
+    ///     .n(NodeRef::all())
+    ///     .aggregate_fold(
+    ///         Some(GroupKey::ElementProp("status".into())),
+    ///         Measure::Prop("amount".into()),
+    ///         vec![FoldFn::Count, FoldFn::Mean],
+    ///         Vec::new(),
+    ///         Some(Top { by: 0, desc: true, limit: 5 }),
+    ///         FoldLimits::default(),
+    ///     )
+    ///     .into_ast();
+    /// assert!(fold.is_terminal() && fold.is_read_only());
+    /// assert!(matches!(fold, AstNode::AggregateFold { .. }));
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If `functions` is empty or `top.by` does not index `functions`.
+    pub fn aggregate_fold(
+        self,
+        group: Option<GroupKey>,
+        measure: Measure,
+        functions: Vec<FoldFn>,
+        distinct_on: Vec<String>,
+        top: Option<Top>,
+        limits: FoldLimits,
+    ) -> Traversal<Terminal, M> {
+        assert!(
+            !functions.is_empty(),
+            "aggregate fold functions must not be empty"
+        );
+        assert!(
+            top.is_none_or(|top| usize::from(top.by) < functions.len()),
+            "aggregate fold top.by must index functions"
+        );
+        self.push(Operation::AggregateFold {
+            group,
+            measure,
+            functions,
+            distinct_on,
+            top,
+            limits,
+        })
     }
 
     /// Fold barrier.

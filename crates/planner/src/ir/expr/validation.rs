@@ -17,7 +17,7 @@ pub(super) fn validate_expr(expr: &Expr) -> Result<(), ExprPlanError> {
             validate_expr(left)?;
             validate_expr(right)
         }
-        Expr::Neg { expr } => validate_expr(expr),
+        Expr::Neg { expr } | Expr::EpochMillis(expr) => validate_expr(expr),
         Expr::Case {
             when_then,
             else_expr,
@@ -88,5 +88,30 @@ fn validate_expr_name(value: &str, field: NameField) -> Result<(), ExprPlanError
         Err(ExprPlanError::EmptyName { field })
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod epoch_millis_tests {
+    use super::super::native::{expression, Expression, Function};
+    use super::*;
+
+    #[test]
+    fn epoch_millis_validates_and_lowers_its_operand() {
+        assert_eq!(
+            validate_expr(&Expr::prop("").epoch_millis()),
+            Err(ExprPlanError::EmptyName {
+                field: NameField::Property
+            })
+        );
+        assert_eq!(
+            validate_expr(&Expr::prop("issued_on").epoch_millis()),
+            Ok(())
+        );
+        let lowered = expression(&Expr::prop("issued_on").epoch_millis());
+        let Expression::Function(Function::EpochMillis, operands) = lowered else {
+            panic!("epoch millis lowers to its native function")
+        };
+        assert_eq!(operands.len(), 1);
     }
 }

@@ -366,7 +366,7 @@ fn expr_always_reads_element_record(expr: &Expr) -> bool {
         | Expr::Mod { left, right } => {
             expr_always_reads_element_record(left) || expr_always_reads_element_record(right)
         }
-        Expr::Neg { expr } => expr_always_reads_element_record(expr),
+        Expr::Neg { expr } | Expr::EpochMillis(expr) => expr_always_reads_element_record(expr),
         Expr::Case { .. }
         | Expr::Id
         | Expr::Timestamp

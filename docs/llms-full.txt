@@ -13964,6 +13964,7 @@ to address the failure. Each code has one HTTP status at every boundary, except
 | `invalid_shortest_path_count` | A shortest-path count or depth is zero. | 400 | After using a positive count | Yes |
 | `invalid_order_keys` | An order operation has no sort keys. | 400 | After adding a key | Yes |
 | `invalid_projection_arity` | A projection has too few fields. | 400 | After adding a field | Yes |
+| `invalid_aggregate_fold` | A fold's top-k or limits cannot be satisfied. | 400 | After fixing the fold | Yes |
 | `invalid_stream_range` | A stream range is statically inverted. | 400 | After fixing the range | Yes |
 | `invalid_stream_bound_expression` | A stream-bound expression has the wrong shape. | 400 | After fixing the expression | Yes |
 | `invalid_empty_name` | A required query name is empty. | 400 | After supplying a name | Yes |

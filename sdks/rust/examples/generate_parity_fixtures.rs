@@ -425,6 +425,7 @@ fn assert_complete_fixture_coverage(coverage: &FixtureCoverage) {
             "Group",
             "GroupCount",
             "AggregateBy",
+            "AggregateFold",
             "Fold",
             "Unfold",
             "Path",
@@ -452,6 +453,7 @@ fn assert_complete_fixture_coverage(coverage: &FixtureCoverage) {
             "Div",
             "Mod",
             "Neg",
+            "EpochMillis",
             "Case",
         ],
     );
@@ -992,6 +994,21 @@ fn visit_ast_node(node: &AstNode, coverage: &mut FixtureCoverage) {
             visit_ast_node(input, coverage);
             visit_aggregate_function(function, coverage);
         }
+        AstNode::AggregateFold {
+            input,
+            group,
+            measure,
+            ..
+        } => {
+            coverage.ast_nodes.insert("AggregateFold");
+            visit_ast_node(input, coverage);
+            if let Some(GroupKey::Expr(expr)) = group {
+                visit_expr(expr, coverage);
+            }
+            if let Measure::Expr(expr) = measure {
+                visit_expr(expr, coverage);
+            }
+        }
         AstNode::Fold { input } => visit_input("Fold", input, coverage),
         AstNode::Unfold { input } => visit_input("Unfold", input, coverage),
         AstNode::Path { input } => visit_input("Path", input, coverage),
@@ -1051,6 +1068,10 @@ fn visit_expr(expr: &Expr, coverage: &mut FixtureCoverage) {
         Expr::Mod { left, right } => visit_binary_expr("Mod", left, right, coverage),
         Expr::Neg { expr } => {
             coverage.expressions.insert("Neg");
+            visit_expr(expr, coverage);
+        }
+        Expr::EpochMillis(expr) => {
+            coverage.expressions.insert("EpochMillis");
             visit_expr(expr, coverage);
         }
         Expr::Case {

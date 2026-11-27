@@ -16,9 +16,9 @@ pub use crate::query::{
     SearchConsistency,
 };
 pub use crate::traversal::{
-    g, sub, AggregateFunction, AstNode, EmitBehavior, Empty, OnEdges, OnNodes, Order, ReadOnly,
-    RepeatConfig, ShortestPathDirection, SubTraversal, Terminal, Traversal, TraversalState,
-    WriteEnabled,
+    g, sub, AggregateFunction, AstNode, EmitBehavior, Empty, FoldFn, FoldLimits, GroupKey, Measure,
+    OnEdges, OnNodes, Order, ReadOnly, RepeatConfig, ShortestPathDirection, SubTraversal, Terminal,
+    Top, Traversal, TraversalState, WriteEnabled,
 };
 pub use crate::value::{
     DateTime, ParamObject, ParamValue, PropertyInput, PropertyMap, PropertyValue,

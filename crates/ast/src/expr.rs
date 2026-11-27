@@ -30,6 +30,11 @@ pub enum Expr {
     Mod { left: Box<Expr>, right: Box<Expr> },
     /// Numeric negation.
     Neg { expr: Box<Expr> },
+    /// UTC epoch milliseconds of a date: a typed datetime gives its
+    /// milliseconds, text exactly `YYYY-MM-DD` gives that day's UTC midnight,
+    /// and anything else (year or month precision, malformed text, other
+    /// types) is absent (null).
+    EpochMillis(Box<Expr>),
     /// Conditional expression.
     Case {
         /// Ordered predicate/expression branches.
@@ -125,6 +130,28 @@ impl Expr {
         Self::Neg {
             expr: Box::new(self),
         }
+    }
+
+    /// UTC epoch milliseconds of a date; see [`Expr::EpochMillis`].
+    ///
+    /// ```
+    /// use helix_ast::expr::{Expr, Predicate};
+    ///
+    /// // Calendar bucketing is a `Case` over the date's milliseconds.
+    /// let bucket = Expr::case(
+    ///     vec![(
+    ///         Predicate::Gte {
+    ///             left: Expr::prop("issued_on").epoch_millis(),
+    ///             right: Expr::val(1_767_225_600_000_i64),
+    ///         },
+    ///         Expr::val("2026"),
+    ///     )],
+    ///     None,
+    /// );
+    /// assert!(matches!(bucket, Expr::Case { .. }));
+    /// ```
+    pub fn epoch_millis(self) -> Self {
+        Self::EpochMillis(Box::new(self))
     }
 
     /// Backwards-compatible addition builder.

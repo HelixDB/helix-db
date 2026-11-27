@@ -183,6 +183,7 @@ fn property_literal_string<'a>(left: &'a Expr, right: &'a Expr) -> Option<(&'a s
         | (Expr::Property(_), Expr::Div { .. })
         | (Expr::Property(_), Expr::Mod { .. })
         | (Expr::Property(_), Expr::Neg { .. })
+        | (Expr::Property(_), Expr::EpochMillis(_))
         | (Expr::Property(_), Expr::Case { .. })
         | (Expr::Constant(_), _)
         | (Expr::Param(_), _)
@@ -195,6 +196,7 @@ fn property_literal_string<'a>(left: &'a Expr, right: &'a Expr) -> Option<(&'a s
         | (Expr::Div { .. }, _)
         | (Expr::Mod { .. }, _)
         | (Expr::Neg { .. }, _)
+        | (Expr::EpochMillis(_), _)
         | (Expr::Case { .. }, _) => None,
     }
 }

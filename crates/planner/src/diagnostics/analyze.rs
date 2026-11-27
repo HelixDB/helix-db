@@ -1332,7 +1332,7 @@ fn collect_expr_properties(
             collect_expr_properties(left, properties);
             collect_expr_properties(right, properties);
         }
-        Expr::Neg { expr } => collect_expr_properties(expr, properties),
+        Expr::Neg { expr } | Expr::EpochMillis(expr) => collect_expr_properties(expr, properties),
         Expr::Case {
             when_then,
             else_expr,
