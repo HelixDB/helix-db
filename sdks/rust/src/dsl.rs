@@ -459,7 +459,11 @@ mod tests {
                     desc: true,
                     limit: 3,
                 }),
-                FoldLimits::default(),
+                FoldLimits {
+                    max_groups: 5,
+                    max_distinct: 6,
+                    max_bytes: 7,
+                },
             )
             .into_ast();
         let mut wire = serde_json::to_value(&fold).unwrap();
@@ -473,11 +477,7 @@ mod tests {
                 "functions": ["count", "var_samp"],
                 "distinct_on": ["item"],
                 "top": { "by": 1, "desc": true, "limit": 3 },
-                "limits": {
-                    "max_groups": 100_000,
-                    "max_distinct": 2_000_000,
-                    "max_bytes": 67_108_864,
-                },
+                "limits": { "max_groups": 5, "max_distinct": 6, "max_bytes": 7 },
             })
         );
         let wire = serde_json::to_value(&fold).unwrap();
@@ -499,16 +499,11 @@ mod tests {
             .into_ast();
         let wire = serde_json::to_value(&fold).unwrap();
         let node = wire["aggregate_fold"].as_object().unwrap();
-        for omitted in ["group", "distinct_on", "top"] {
+        for omitted in ["group", "distinct_on", "top", "limits"] {
             assert!(!node.contains_key(omitted), "{omitted}");
         }
         // Absent limits deserialize to the defaults.
-        let mut bare = wire.clone();
-        bare["aggregate_fold"]
-            .as_object_mut()
-            .unwrap()
-            .remove("limits");
-        assert_eq!(serde_json::from_value::<AstNode>(bare).unwrap(), fold);
+        assert_eq!(serde_json::from_value::<AstNode>(wire).unwrap(), fold);
     }
 
     #[test]

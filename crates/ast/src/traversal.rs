@@ -220,6 +220,11 @@ impl FoldLimits {
     pub const DEFAULT_MAX_DISTINCT: u64 = 2_000_000;
     /// Default `max_bytes`: 64 MiB.
     pub const DEFAULT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+    /// Whether these are the default bounds, which requests leave out.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl Default for FoldLimits {
@@ -758,8 +763,8 @@ pub enum AstNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[arena(copy)]
         top: Option<Top>,
-        /// Resource bounds.
-        #[serde(default)]
+        /// Resource bounds; the defaults are not serialized.
+        #[serde(default, skip_serializing_if = "FoldLimits::is_default")]
         #[arena(copy)]
         limits: FoldLimits,
     },
