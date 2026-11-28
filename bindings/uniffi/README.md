@@ -2,8 +2,8 @@
 
 Native embedded runtime for the `helix-db` Python SDK.
 
-> **Release hold: explicit approval is required before publishing this candidate.**
-> Its engine writes storage version 8 on first open, which older embedded 0.3.3
+> **Upgrade warning:** embedded 0.3.4 writes storage version 8 on first open,
+> which older embedded 0.3.3
 > cannot reopen. It can also convert existing RFC 3339 string properties to
 > datetime values in the background. Back up data before upgrading; do not
 > downgrade after opening with this release. See the [engine release notes](../../docs/database/helix-db/start-here/release-notes.mdx).
