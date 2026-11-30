@@ -6,7 +6,7 @@
 //!
 //! - A document is indexed under two gram fields by [`index_grams`]: every
 //!   window of three Unicode scalars of the raw text ([`GramField::Exact`]),
-//!   and the same windows over [`fold_v1`] of each scalar
+//!   and the same windows over [`fold_v1()`] of each scalar
 //!   ([`GramField::Folded`]). Grams are distinct per document per field.
 //! - A gram packs its three scalars as `a << 42 | b << 21 | c` ([`pack`]).
 //! - A [`GramQuery`] built here is a necessary condition: every document whose
@@ -15,7 +15,7 @@
 //!   candidate. It never rejects one the pattern matches.
 //! - [`GramQuery::literal`] plans a literal (`Contains`, a grep literal,
 //!   `StartsWith`, `EndsWith`, each with or without `(?i)`) without parsing
-//!   it; [`plan`] plans any pattern from its [`crate::parse_pattern`] HIR, for
+//!   it; [`plan()`] plans any pattern from its [`crate::parse_pattern`] HIR, for
 //!   unanchored search and for full matches (`=~`) alike. The grams record no
 //!   position, so a prefix or suffix test plans as the literal it contains.
 //! - The fold and the packing are frozen. A different fold or packing is a new
@@ -71,7 +71,7 @@ const SCALAR_MASK: u64 = (1 << SCALAR_BITS) - 1;
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Scheme {
-    /// [`fold_v1`], [`pack`] and [`index_grams`].
+    /// [`fold_v1()`], [`pack`] and [`index_grams`].
     V1,
 }
 
@@ -97,7 +97,7 @@ impl Scheme {
 pub enum GramField {
     /// Windows of the raw text.
     Exact,
-    /// Windows of [`fold_v1`] of each scalar.
+    /// Windows of [`fold_v1()`] of each scalar.
     Folded,
 }
 
@@ -130,7 +130,7 @@ impl Gram {
         }
     }
 
-    /// The folded-field gram of three scalars, folding each with [`fold_v1`].
+    /// The folded-field gram of three scalars, folding each with [`fold_v1()`].
     pub fn folded(chars: [char; 3]) -> Self {
         let [a, b, c] = chars.map(fold_v1);
         Self {

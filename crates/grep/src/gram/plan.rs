@@ -5,7 +5,7 @@
 //! # Contract
 //!
 //! For every text `t` and pattern HIR `h`: if `h` matches a substring of `t`,
-//! then [`plan`]`(h)` holds on [`super::index_grams`]`(t)`. A full match
+//! then [`plan()`]`(h)` holds on [`super::index_grams`]`(t)`. A full match
 //! (`=~`, [`crate::Matcher::compile_full_match_hir`]) matches `t` itself, which
 //! is a substring of `t`, so the same plan serves both anchorings. Look
 //! assertions (`^`, `$`, `\b`, `\A`, `\z`) consume nothing and plan as the
@@ -14,7 +14,7 @@
 //! # Why there are no false negatives
 //!
 //! Each field `F` reads the text through a per-scalar fold `f_F`: the
-//! identity for [`GramField::Exact`] and [`super::fold_v1`] for
+//! identity for [`GramField::Exact`] and [`super::fold_v1()`] for
 //! [`GramField::Folded`]. Because the fold is per scalar, `f(m)` is a substring
 //! of `f(t)` whenever `m` is a substring of `t`, so every gram of `f(m)` is a
 //! gram of `f(t)` in that field. It is therefore enough to show that the plan
@@ -77,7 +77,7 @@
 //! dropped.
 //!
 //! **N3 (fold consistency).** The index and the plan use the same frozen
-//! [`super::fold_v1`]. `(?i)` is expanded by regex-syntax into classes, and the
+//! [`super::fold_v1()`]. `(?i)` is expanded by regex-syntax into classes, and the
 //! folded field folds each class member separately, so if regex-syntax's case
 //! folding ever drifts from `fold_v1` the class only gains folded members (an
 //! extra `Or` branch); none is lost. The exact field does not fold at all.

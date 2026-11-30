@@ -69,7 +69,7 @@ impl GramQuery {
     ///   folded grams. Rule R-b keeps the one folded gram when every preimage
     ///   folds to it, so a window with a cased scalar also folds its digits
     ///   (`brca1` reads `CA0`). R-a keeps the exact gram of a window without
-    ///   cased scalars. If regex-syntax and [`super::fold_v1`] ever disagree on
+    ///   cased scalars. If regex-syntax and [`super::fold_v1()`] ever disagree on
     ///   a case pair, the preimages fold to several grams and the window keeps
     ///   an `Or` over all of them instead of losing a preimage.
     ///
