@@ -91,48 +91,49 @@ impl GramQuery {
     /// assert_eq!(GramQuery::literal("ab", false), GramQuery::All);
     /// ```
     pub fn literal(text: &str, case_insensitive: bool) -> Self {
-        let query = if case_insensitive {
-            let classes = text
-                .chars()
-                .map(|c| {
-                    let mut class = hir::ClassUnicode::new([hir::ClassUnicodeRange::new(c, c)]);
-                    class.case_fold_simple();
-                    class
-                        .iter()
-                        .flat_map(|range| range.start()..=range.end())
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
-            let windows = classes
-                .iter()
-                .zip(classes.iter().skip(1))
-                .zip(classes.iter().skip(2));
-            and(windows.flat_map(|((first, second), third)| {
-                let preimages = first
-                    .iter()
-                    .flat_map(|&a| {
-                        second
-                            .iter()
-                            .flat_map(move |&b| third.iter().map(move |&c| [a, b, c]))
-                    })
-                    .collect::<Vec<_>>();
-                [
-                    or(preimages
-                        .iter()
-                        .map(|&chars| Self::Gram(Gram::exact(chars)))),
-                    or(preimages
-                        .iter()
-                        .map(|&chars| Self::Gram(Gram::folded(chars)))),
-                ]
-            }))
-        } else {
-            and(super::index_grams(text).exact.into_iter().map(|code| {
+        if !case_insensitive {
+            // Already final: `simplify` and `cap` keep every exact gram, and
+            // skipping them keeps a long literal linear in its length.
+            return and(super::index_grams(text).exact.into_iter().map(|code| {
                 Self::Gram(Gram {
                     field: GramField::Exact,
                     code,
                 })
-            }))
-        };
+            }));
+        }
+        let classes = text
+            .chars()
+            .map(|c| {
+                let mut class = hir::ClassUnicode::new([hir::ClassUnicodeRange::new(c, c)]);
+                class.case_fold_simple();
+                class
+                    .iter()
+                    .flat_map(|range| range.start()..=range.end())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let windows = classes
+            .iter()
+            .zip(classes.iter().skip(1))
+            .zip(classes.iter().skip(2));
+        let query = and(windows.flat_map(|((first, second), third)| {
+            let preimages = first
+                .iter()
+                .flat_map(|&a| {
+                    second
+                        .iter()
+                        .flat_map(move |&b| third.iter().map(move |&c| [a, b, c]))
+                })
+                .collect::<Vec<_>>();
+            [
+                or(preimages
+                    .iter()
+                    .map(|&chars| Self::Gram(Gram::exact(chars)))),
+                or(preimages
+                    .iter()
+                    .map(|&chars| Self::Gram(Gram::folded(chars)))),
+            ]
+        }));
         simplify::cap(simplify::simplify(query), super::MAX_LEAVES)
     }
 
