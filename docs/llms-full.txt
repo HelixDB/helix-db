@@ -5335,7 +5335,7 @@ filtering, projections, parameters, and search in every language.
 
 Page type: Guide
 
-The published `helix-db` 3.0.0 crate provides the query DSL, request types, async
+The published `helix-db` 4.0.0 crate provides the query DSL, request types, async
 HTTP client, and native graph helpers. The embedded client is not part of the
 crates.io release; see [Embedded runtime](#embedded-runtime).
 
@@ -5390,9 +5390,10 @@ let request = find_users("acme".to_string(), 25)?;
 let response: serde_json::Value = client.query(request).send().await?;
 ```
 
-For Helix Cloud, add `.with_api_key(Some("<cluster-api-key>"))` and use a
-database-specific gateway URL: the 3.0.0 crate cannot send the `X-Helix-Database-Id`
-header a shared gateway requires. See
+For Helix Cloud, add `.with_api_key(Some("<cluster-api-key>"))`. On a shared gateway, also
+add `.with_database_id(Some("<database-id>"))`, which sends the `X-Helix-Database-Id`
+header the gateway requires (3.0.0 cannot send it; use a database-specific gateway URL
+with that release). See
 [Authentication](/database/helix-db/query-guides/http-api#authentication).
 Request-builder options can require the writer, require a warm read, or control
 durability waiting.
@@ -5530,7 +5531,7 @@ Page type: Guide
 The Go SDK builds the shared operation-tree AST and executes requests through a
 typed HTTP client.
 
-Version `v0.3.1` ships the server query builder and HTTP client. It does not
+Version `v0.4.0` ships the server query builder and HTTP client. It does not
 distribute the native bindings required by embedded execution or native graph
 algorithms.
 
@@ -5590,7 +5591,7 @@ crash before its WAL upload loses it. The client does not retry conflicts automa
 
 ## Release scope
 
-Use `v0.3.1` with a local or remote Helix server through `/v2/query`. Its native
+Use `v0.4.0` with a local or remote Helix server through `/v2/query`. Its native
 bindings are not published, so `NewEmbeddedClient` and `NewEmbeddedReaderClient`
 return `ErrNativeBindingsUnavailable`, and `Client.Graph` returns
 `ErrNativeGraphUnavailable`. See

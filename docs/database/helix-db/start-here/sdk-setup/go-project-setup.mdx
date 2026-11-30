@@ -12,7 +12,7 @@ The Go SDK builds the shared operation-tree AST and executes requests through a
 typed HTTP client.
 
 <Note>
-Version `v0.3.1` ships the server query builder and HTTP client. It does not
+Version `v0.4.0` ships the server query builder and HTTP client. It does not
 distribute the native bindings required by embedded execution or native graph
 algorithms.
 
@@ -73,7 +73,7 @@ crash before its WAL upload loses it. The client does not retry conflicts automa
 
 ## Release scope
 
-Use `v0.3.1` with a local or remote Helix server through `/v2/query`. Its native
+Use `v0.4.0` with a local or remote Helix server through `/v2/query`. Its native
 bindings are not published, so `NewEmbeddedClient` and `NewEmbeddedReaderClient`
 return `ErrNativeBindingsUnavailable`, and `Client.Graph` returns
 `ErrNativeGraphUnavailable`. See
