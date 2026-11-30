@@ -276,9 +276,9 @@ mod tests {
             ('I', 1),
             ('L', 1),
         ] {
-            let ulid = format!("0000000000000000000000000{character}");
+            let ulid = format!("1000000000000000000000000{character}");
             let tenant = TenantId::from_ulid_str(&ulid).expect("valid Crockford character");
-            assert_eq!(tenant.as_u128(), value);
+            assert_eq!(tenant.as_u128() & 0x1F, value);
         }
     }
 
