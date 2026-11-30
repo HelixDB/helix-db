@@ -50,7 +50,7 @@ later with `helix update`.
     `PATH`; open a new PowerShell afterwards. To pass options, run it as a script block:
 
     ```powershell
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/HelixDB/helix-db/main/crates/cli/install.ps1))) -Version v3.7.0 -NoPathUpdate
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/HelixDB/helix-db/main/crates/cli/install.ps1))) -Version v3.8.0 -NoPathUpdate
     ```
 
     | Option | Effect |
@@ -67,7 +67,7 @@ later with `helix update`.
     `-Version`.
 
     ```bash
-    version=v3.7.0
+    version=v3.8.0
     target=x86_64-unknown-linux-gnu
     mkdir -p "$HOME/.local/bin"
     curl -fsSL -o "$HOME/.local/bin/helix" \

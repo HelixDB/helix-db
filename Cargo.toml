@@ -20,8 +20,8 @@ exclude = ["bindings/uniffi-bindgen"]
 resolver = "3"
 
 [workspace.dependencies]
-helix-ast = { path = "crates/ast" }
-helix-graph-algorithms = { path = "crates/graph-algorithms" }
+helix-ast = { path = "crates/ast", version = "0.2.0" }
+helix-graph-algorithms = { path = "crates/graph-algorithms", version = "0.2.0" }
 db = { path = "crates/db" }
 
 [workspace.lints.clippy]

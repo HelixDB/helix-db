@@ -32,10 +32,9 @@ Cypher covers.
 ## Request eventual search
 
 <Note>
-The SDK options on this page ship in the SDK releases after Rust `helix-db` 3.0.0,
-TypeScript `@helix-db/helix-db` 3.2.0, Go v0.3.1, and Python `helix-db` 0.3.4. Those
-versions cannot set search consistency; send `search_consistency` in a direct HTTP
-request instead.
+The SDK options on this page need Rust `helix-db` 4.0.0, TypeScript `@helix-db/helix-db`
+4.0.0, Go v0.4.0 or Python `helix-db` 0.4.0. Earlier versions cannot set search
+consistency; send `search_consistency` in a direct HTTP request instead.
 </Note>
 
 This read returns the ten `Doc` nodes closest to the query vector and bounds the
