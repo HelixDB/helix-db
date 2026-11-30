@@ -141,6 +141,37 @@ impl ExecutableDagBuilder<'_> {
                     )
                 })
             }
+            // One access step returns exactly the scope rows the residual
+            // accepts, in the scope's order, as `ScanThenFilter` does.
+            ir::EdgeAccessPlan::SubstringFilter(filter) => {
+                let scope = match filter.scope().as_ref() {
+                    ir::EdgeAccessPlan::LabelScan { label } => {
+                        exec::ExecEdgeSubstringScope::Label(label.clone())
+                    }
+                    scope => exec::ExecEdgeSubstringScope::Set(
+                        exec::edge_secondary_set(scope)
+                            .expect("a substring scope is a label scan or an index-only set"),
+                    ),
+                };
+                let exec_access = read_limit.apply_to(exec::ExecAccessPlan::Edge(
+                    exec::ExecEdgeAccessPlan::Substring {
+                        scope,
+                        query: filter.query().clone(),
+                        residual: filter.residual().clone(),
+                    },
+                ));
+                self.push_step(StepDraft {
+                    dependencies,
+                    output,
+                    condition,
+                    op: ExecOp::Access {
+                        plan: Box::new(exec_access),
+                    },
+                    schedule: ExecSchedule::Pipeline,
+                    delivered: edge_access_delivered_properties(plan),
+                    cost: edge_access_cost(plan, self.profile),
+                })
+            }
             // Each branch reads its index set, and a residual branch filters
             // exactly its own rows, as `ScanThenFilter` does. The ordered
             // union deduplicates rows several branches accept and emits them

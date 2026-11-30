@@ -391,6 +391,7 @@ impl<'db> ExecutionContext<'db> {
             return Ok(crate::query_resources::CommitTimings {
                 commit,
                 durable: None,
+                substring: None,
             });
         }
         let crate::HelixStorage::Writer(writer) = self.db.storage() else {
@@ -417,6 +418,7 @@ impl<'db> ExecutionContext<'db> {
         Ok(crate::query_resources::CommitTimings {
             commit,
             durable: Some(durable_started.elapsed()),
+            substring: None,
         })
     }
 }

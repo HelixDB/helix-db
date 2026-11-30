@@ -68,7 +68,10 @@ pub(super) fn selected_node_access_match(
         (
             ir::NodeAccessPlan::BranchResidualUnion(_),
             physical::PhysicalAccess::BranchResidualUnion,
-        ) => SelectedAccessShapeMatch::Matched,
+        )
+        | (ir::NodeAccessPlan::SubstringFilter(_), physical::PhysicalAccess::SubstringFilter) => {
+            SelectedAccessShapeMatch::Matched
+        }
         (ir::NodeAccessPlan::ScanThenFilter { .. }, _) => SelectedAccessShapeMatch::NotMatched(
             SelectedAccessShapeMismatch::ResidualFilterRequiresPipeline,
         ),
@@ -85,7 +88,8 @@ pub(super) fn selected_node_access_match(
             | ir::NodeAccessPlan::TextSearch { .. }
             | ir::NodeAccessPlan::Intersect(_)
             | ir::NodeAccessPlan::Union(_)
-            | ir::NodeAccessPlan::BranchResidualUnion(_),
+            | ir::NodeAccessPlan::BranchResidualUnion(_)
+            | ir::NodeAccessPlan::SubstringFilter(_),
             _,
         ) => SelectedAccessShapeMatch::NotMatched(
             SelectedAccessShapeMismatch::PhysicalAccessFamilyMismatch,

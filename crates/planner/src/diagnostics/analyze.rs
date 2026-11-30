@@ -338,8 +338,20 @@ impl<'a> Analyzer<'a> {
                             .range_index_scans
                             .saturating_add(1);
                     }
-                    exec::ExecNodeAccessPlan::SecondarySet { set } => {
+                    exec::ExecNodeAccessPlan::SecondarySet { set }
+                    | exec::ExecNodeAccessPlan::Substring {
+                        scope: exec::ExecNodeSubstringScope::Set(set),
+                        ..
+                    } => {
                         self.analyze_node_secondary_set(set);
+                    }
+                    // Without its index the filter reads its scope.
+                    exec::ExecNodeAccessPlan::Substring {
+                        scope: exec::ExecNodeSubstringScope::Label(_),
+                        ..
+                    } => {
+                        self.statistics.node_accesses.label_scans =
+                            self.statistics.node_accesses.label_scans.saturating_add(1);
                     }
                     exec::ExecNodeAccessPlan::VectorSearch { .. } => {
                         self.statistics.node_accesses.vector_searches = self
@@ -408,8 +420,20 @@ impl<'a> Analyzer<'a> {
                             .range_index_scans
                             .saturating_add(1);
                     }
-                    exec::ExecEdgeAccessPlan::SecondarySet { set } => {
+                    exec::ExecEdgeAccessPlan::SecondarySet { set }
+                    | exec::ExecEdgeAccessPlan::Substring {
+                        scope: exec::ExecEdgeSubstringScope::Set(set),
+                        ..
+                    } => {
                         self.analyze_edge_secondary_set(set);
+                    }
+                    // Without its index the filter reads its scope.
+                    exec::ExecEdgeAccessPlan::Substring {
+                        scope: exec::ExecEdgeSubstringScope::Label(_),
+                        ..
+                    } => {
+                        self.statistics.edge_accesses.label_scans =
+                            self.statistics.edge_accesses.label_scans.saturating_add(1);
                     }
                     exec::ExecEdgeAccessPlan::VectorSearch { .. } => {
                         self.statistics.edge_accesses.vector_searches = self
@@ -1004,6 +1028,7 @@ fn unbounded_access_scope(access: &exec::ExecAccessPlan) -> Option<AccessScope> 
             | exec::ExecNodeAccessPlan::DynamicMembership { .. }
             | exec::ExecNodeAccessPlan::RangeIndex { .. }
             | exec::ExecNodeAccessPlan::SecondarySet { .. }
+            | exec::ExecNodeAccessPlan::Substring { .. }
             | exec::ExecNodeAccessPlan::VectorSearch { .. }
             | exec::ExecNodeAccessPlan::TextSearch { .. },
         )
@@ -1017,6 +1042,7 @@ fn unbounded_access_scope(access: &exec::ExecAccessPlan) -> Option<AccessScope> 
             | exec::ExecEdgeAccessPlan::DynamicMembership { .. }
             | exec::ExecEdgeAccessPlan::RangeIndex { .. }
             | exec::ExecEdgeAccessPlan::SecondarySet { .. }
+            | exec::ExecEdgeAccessPlan::Substring { .. }
             | exec::ExecEdgeAccessPlan::VectorSearch { .. }
             | exec::ExecEdgeAccessPlan::TextSearch { .. },
         )
@@ -1054,7 +1080,8 @@ fn scope_for_access(access: &exec::ExecAccessPlan) -> Option<AccessScope> {
             | exec::ExecNodeAccessPlan::DynamicEquality { .. }
             | exec::ExecNodeAccessPlan::DynamicMembership { .. }
             | exec::ExecNodeAccessPlan::RangeIndex { .. }
-            | exec::ExecNodeAccessPlan::SecondarySet { .. },
+            | exec::ExecNodeAccessPlan::SecondarySet { .. }
+            | exec::ExecNodeAccessPlan::Substring { .. },
         ) => Some(AccessScope {
             element: catalog::ElementKind::Node,
             label: node_access_label(access).cloned(),
@@ -1067,7 +1094,8 @@ fn scope_for_access(access: &exec::ExecAccessPlan) -> Option<AccessScope> {
             | exec::ExecEdgeAccessPlan::DynamicEquality { .. }
             | exec::ExecEdgeAccessPlan::DynamicMembership { .. }
             | exec::ExecEdgeAccessPlan::RangeIndex { .. }
-            | exec::ExecEdgeAccessPlan::SecondarySet { .. },
+            | exec::ExecEdgeAccessPlan::SecondarySet { .. }
+            | exec::ExecEdgeAccessPlan::Substring { .. },
         ) => Some(AccessScope {
             element: catalog::ElementKind::Edge,
             label: edge_access_label(access).cloned(),
@@ -1104,7 +1132,15 @@ fn node_access_label(access: &exec::ExecAccessPlan) -> Option<&ir::NonEmptyStrin
         exec::ExecNodeAccessPlan::DynamicEquality { key, .. }
         | exec::ExecNodeAccessPlan::DynamicMembership { key, .. } => Some(&key.label),
         exec::ExecNodeAccessPlan::RangeIndex { key, .. } => Some(&key.label),
-        exec::ExecNodeAccessPlan::SecondarySet { set } => node_secondary_set_label(set),
+        exec::ExecNodeAccessPlan::SecondarySet { set }
+        | exec::ExecNodeAccessPlan::Substring {
+            scope: exec::ExecNodeSubstringScope::Set(set),
+            ..
+        } => node_secondary_set_label(set),
+        exec::ExecNodeAccessPlan::Substring {
+            scope: exec::ExecNodeSubstringScope::Label(label),
+            ..
+        } => Some(label),
         exec::ExecNodeAccessPlan::Empty
         | exec::ExecNodeAccessPlan::FromParam { .. }
         | exec::ExecNodeAccessPlan::FromVar { .. }
@@ -1128,7 +1164,15 @@ fn edge_access_label(access: &exec::ExecAccessPlan) -> Option<&ir::NonEmptyStrin
         exec::ExecEdgeAccessPlan::DynamicEquality { key, .. }
         | exec::ExecEdgeAccessPlan::DynamicMembership { key, .. } => Some(&key.label),
         exec::ExecEdgeAccessPlan::RangeIndex { key, .. } => Some(&key.label),
-        exec::ExecEdgeAccessPlan::SecondarySet { set } => edge_secondary_set_label(set),
+        exec::ExecEdgeAccessPlan::SecondarySet { set }
+        | exec::ExecEdgeAccessPlan::Substring {
+            scope: exec::ExecEdgeSubstringScope::Set(set),
+            ..
+        } => edge_secondary_set_label(set),
+        exec::ExecEdgeAccessPlan::Substring {
+            scope: exec::ExecEdgeSubstringScope::Label(label),
+            ..
+        } => Some(label),
         exec::ExecEdgeAccessPlan::Empty
         | exec::ExecEdgeAccessPlan::FromParam { .. }
         | exec::ExecEdgeAccessPlan::FromVar { .. }

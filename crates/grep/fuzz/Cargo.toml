@@ -1,0 +1,21 @@
+[package]
+name = "helix-grep-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+helix-grep = { path = ".." }
+
+[[bin]]
+name = "gram_plan"
+path = "fuzz_targets/gram_plan.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

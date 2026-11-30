@@ -89,6 +89,7 @@ impl<'a> TryFrom<&'a ir::NodeAccessPlan> for SimpleNodeAccessLeaf<'a> {
             | ir::NodeAccessPlan::Intersect(_)
             | ir::NodeAccessPlan::Union(_)
             | ir::NodeAccessPlan::ScanThenFilter { .. }
+            | ir::NodeAccessPlan::SubstringFilter(_)
             | ir::NodeAccessPlan::BranchResidualUnion(_) => {
                 Err(ExecPlanError::UnsupportedSimpleAccessLeaf {
                     element: properties::ElementKind::Node,

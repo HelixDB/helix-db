@@ -68,7 +68,10 @@ pub(super) fn selected_edge_access_match(
         (
             ir::EdgeAccessPlan::BranchResidualUnion(_),
             physical::PhysicalAccess::BranchResidualUnion,
-        ) => SelectedAccessShapeMatch::Matched,
+        )
+        | (ir::EdgeAccessPlan::SubstringFilter(_), physical::PhysicalAccess::SubstringFilter) => {
+            SelectedAccessShapeMatch::Matched
+        }
         (ir::EdgeAccessPlan::ScanThenFilter { .. }, _) => SelectedAccessShapeMatch::NotMatched(
             SelectedAccessShapeMismatch::ResidualFilterRequiresPipeline,
         ),
@@ -85,7 +88,8 @@ pub(super) fn selected_edge_access_match(
             | ir::EdgeAccessPlan::TextSearch { .. }
             | ir::EdgeAccessPlan::Intersect(_)
             | ir::EdgeAccessPlan::Union(_)
-            | ir::EdgeAccessPlan::BranchResidualUnion(_),
+            | ir::EdgeAccessPlan::BranchResidualUnion(_)
+            | ir::EdgeAccessPlan::SubstringFilter(_),
             _,
         ) => SelectedAccessShapeMatch::NotMatched(
             SelectedAccessShapeMismatch::PhysicalAccessFamilyMismatch,

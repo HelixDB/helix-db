@@ -177,6 +177,28 @@ pub enum ExecNodeAccessPlan {
         /// Result count.
         k: ir::SearchLimitPlan,
     },
+    /// The rows of `scope` that `residual` accepts, in ascending ID order,
+    /// as `ScanThenFilter` over the scope returns them. The database reads
+    /// substring-index candidates for `query` when that costs less than
+    /// verifying the scope, and verifies every row it returns either way.
+    Substring {
+        /// Rows considered.
+        scope: ExecNodeSubstringScope,
+        /// Substring-index query every accepted row satisfies.
+        query: ir::SubstringQueryPlan,
+        /// Predicate every returned row satisfies.
+        residual: ir::PredicatePlan,
+    },
+}
+
+/// Rows a node substring filter draws its candidates from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecNodeSubstringScope {
+    /// Every node with the label.
+    Label(ir::NonEmptyString),
+    /// An unordered index-only set of one label.
+    Set(ExecNodeSecondarySetPlan),
 }
 
 impl ExecNodeAccessPlan {

@@ -19,6 +19,7 @@ mod order;
 mod projection;
 mod shortest_path;
 mod stream;
+mod substring;
 
 pub use access::*;
 pub use batch::*;
@@ -36,3 +37,4 @@ pub use order::*;
 pub use projection::*;
 pub use shortest_path::*;
 pub use stream::*;
+pub use substring::*;

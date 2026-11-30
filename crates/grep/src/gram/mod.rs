@@ -6,13 +6,18 @@
 //!
 //! - A document is indexed under two gram fields by [`index_grams`]: every
 //!   window of three Unicode scalars of the raw text ([`GramField::Exact`]),
-//!   and the same windows over [`fold_v1`] of each scalar
+//!   and the same windows over [`fold_v1()`] of each scalar
 //!   ([`GramField::Folded`]). Grams are distinct per document per field.
 //! - A gram packs its three scalars as `a << 42 | b << 21 | c` ([`pack`]).
 //! - A [`GramQuery`] built here is a necessary condition: every document whose
 //!   text the pattern matches satisfies it ([`GramQuery::eval`]). It may also
 //!   admit documents the pattern does not match, so the caller verifies every
 //!   candidate. It never rejects one the pattern matches.
+//! - [`GramQuery::literal`] plans a literal (`Contains`, a grep literal,
+//!   `StartsWith`, `EndsWith`, each with or without `(?i)`) without parsing
+//!   it; [`plan()`] plans any pattern from its [`crate::parse_pattern`] HIR, for
+//!   unanchored search and for full matches (`=~`) alike. The grams record no
+//!   position, so a prefix or suffix test plans as the literal it contains.
 //! - The fold and the packing are frozen. A different fold or packing is a new
 //!   scheme byte and a rebuild, never an edit of V1.
 //!
@@ -23,9 +28,18 @@
 //! assert!(GramQuery::literal("NCT0123", false).eval(&document));
 //! assert!(GramQuery::literal("nct0123", true).eval(&document));
 //! assert!(!GramQuery::literal("NCT9", false).eval(&document));
+//!
+//! let hir = helix_grep::parse_pattern(helix_grep::Pattern {
+//!     kind: helix_grep::PatternKind::Regex,
+//!     text: r"(?i)nct\d{8}",
+//!     case_insensitive: false,
+//! })
+//! .unwrap();
+//! assert!(gram::plan(&hir).eval(&document));
 //! ```
 
 mod fold_v1;
+mod plan;
 mod query;
 mod simplify;
 #[cfg(test)]
@@ -34,7 +48,39 @@ mod tests;
 use std::fmt;
 
 pub use fold_v1::fold_v1;
+pub use plan::plan;
 pub use query::{GramQuery, Operands};
+
+/// The gram plan of one grep pattern: [`GramQuery::literal`] for a literal,
+/// which needs no parse and so has no pattern size limit, and [`plan()`] of
+/// the [`crate::parse_pattern`] HIR for a regex.
+///
+/// A regex the parser rejects is an error; the caller then has no plan and
+/// leaves the pattern to the verifier, which reports the same error.
+///
+/// ```
+/// use helix_grep::gram::{self, GramQuery};
+/// use helix_grep::{Pattern, PatternKind};
+///
+/// let pattern = |kind, text| Pattern { kind, text, case_insensitive: false };
+/// assert_eq!(
+///     gram::plan_pattern(pattern(PatternKind::Literal, "a.c")).unwrap(),
+///     GramQuery::literal("a.c", false)
+/// );
+/// assert_eq!(
+///     gram::plan_pattern(pattern(PatternKind::Regex, r"NCT\d{8}")).unwrap().to_string(),
+///     r#"AND("NCT", f"000", f"CT0", f"T00")"#
+/// );
+/// assert!(gram::plan_pattern(pattern(PatternKind::Regex, "(")).is_err());
+/// ```
+pub fn plan_pattern(pattern: crate::Pattern<'_>) -> Result<GramQuery, crate::GrepError> {
+    match pattern.kind {
+        crate::PatternKind::Literal => {
+            Ok(GramQuery::literal(pattern.text, pattern.case_insensitive))
+        }
+        crate::PatternKind::Regex => crate::parse_pattern(pattern).map(|hir| plan(&hir)),
+    }
+}
 
 /// Leaves a finished plan may spend on `Or` operands. Gram operands of the
 /// top-level `And` are not counted: the executor looks each one up and
@@ -60,7 +106,7 @@ const SCALAR_MASK: u64 = (1 << SCALAR_BITS) - 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scheme {
-    /// [`fold_v1`], [`pack`] and [`index_grams`].
+    /// [`fold_v1()`], [`pack`] and [`index_grams`].
     V1,
 }
 
@@ -86,7 +132,7 @@ impl Scheme {
 pub enum GramField {
     /// Windows of the raw text.
     Exact,
-    /// Windows of [`fold_v1`] of each scalar.
+    /// Windows of [`fold_v1()`] of each scalar.
     Folded,
 }
 
@@ -119,7 +165,7 @@ impl Gram {
         }
     }
 
-    /// The folded-field gram of three scalars, folding each with [`fold_v1`].
+    /// The folded-field gram of three scalars, folding each with [`fold_v1()`].
     pub fn folded(chars: [char; 3]) -> Self {
         let [a, b, c] = chars.map(fold_v1);
         Self {

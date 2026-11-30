@@ -114,6 +114,27 @@ impl NodeAccessSourcePlan {
     }
 }
 
+impl ir::SubstringScope for NodeAccessSourcePlan {
+    const ELEMENT: crate::catalog::ElementKind = crate::catalog::ElementKind::Node;
+
+    /// A label scan, or an index-only set of one label that no range scan
+    /// orders: either delivers its rows in ascending ID order without
+    /// reading a record.
+    fn substring_scope_label(&self) -> Option<&ir::NonEmptyString> {
+        match self.as_ref() {
+            NodeAccessPlan::LabelScan { label } => Some(label),
+            NodeAccessPlan::Empty => None,
+            plan if plan.is_secondary_set_eligible()
+                && crate::exec::node_range_ordering(plan)
+                    == crate::properties::DeliveredOrdering::Unordered =>
+            {
+                self.common_label()
+            }
+            _ => None,
+        }
+    }
+}
+
 impl AsRef<NodeAccessPlan> for NodeAccessSourcePlan {
     fn as_ref(&self) -> &NodeAccessPlan {
         self.plan.as_ref()

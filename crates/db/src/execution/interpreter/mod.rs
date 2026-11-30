@@ -98,6 +98,7 @@ mod text_fixtures;
 ))]
 pub(crate) mod text_transaction_benchmark;
 
+pub(crate) use access::SubstringCandidateSource;
 pub use types::{
     ElementRef, ExecutionResult, ExecutionRow, ExecutionScalar, ExecutionValue, FoldedStream,
     ReturnedValue, ReturnedValues, RowPath, RowSack, RowVirtualProperties,
@@ -287,6 +288,7 @@ impl<'db> Interpreter<'db> {
                     .add(crate::query_resources::CommitTimings {
                         commit: None,
                         durable: Some(durable_started.elapsed()),
+                        substring: None,
                     });
                 result.and_then(|value| durable.map(|()| value))
             }
@@ -322,7 +324,7 @@ impl<'db> Interpreter<'db> {
         {
             self.ctx.close_request_read_view()?;
         }
-        result.map(|value| (value, self.ctx.commit_timings))
+        result.map(|value| (value, self.ctx.request_timings()))
     }
 }
 

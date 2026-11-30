@@ -112,6 +112,27 @@ impl EdgeAccessSourcePlan {
     }
 }
 
+impl ir::SubstringScope for EdgeAccessSourcePlan {
+    const ELEMENT: crate::catalog::ElementKind = crate::catalog::ElementKind::Edge;
+
+    /// A label scan, or an index-only set of one label that no range scan
+    /// orders: either delivers its rows in ascending ID order without
+    /// reading a record.
+    fn substring_scope_label(&self) -> Option<&ir::NonEmptyString> {
+        match self.as_ref() {
+            EdgeAccessPlan::LabelScan { label } => Some(label),
+            EdgeAccessPlan::Empty => None,
+            plan if plan.is_secondary_set_eligible()
+                && crate::exec::edge_range_ordering(plan)
+                    == crate::properties::DeliveredOrdering::Unordered =>
+            {
+                self.common_label()
+            }
+            _ => None,
+        }
+    }
+}
+
 impl AsRef<EdgeAccessPlan> for EdgeAccessSourcePlan {
     fn as_ref(&self) -> &EdgeAccessPlan {
         self.plan.as_ref()

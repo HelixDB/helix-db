@@ -223,6 +223,9 @@ fn required_for_access(plan: &exec::ExecAccessPlan) -> RequiredMutationVisibilit
             exec::ExecNodeAccessPlan::DynamicEquality { .. }
             | exec::ExecNodeAccessPlan::DynamicMembership { .. }
             | exec::ExecNodeAccessPlan::SecondarySet { .. }
+            // Its scope is a label or secondary set; inside a write it
+            // verifies the scope and reads no substring index.
+            | exec::ExecNodeAccessPlan::Substring { .. }
             | exec::ExecNodeAccessPlan::AuthoritativeScan {
                 predicate: exec::ExecNodeAuthoritativeScanPredicate::NullEquality { .. },
             } => RequiredMutationVisibility::SECONDARY_WITH_LABELS,
@@ -247,6 +250,9 @@ fn required_for_access(plan: &exec::ExecAccessPlan) -> RequiredMutationVisibilit
             exec::ExecEdgeAccessPlan::DynamicEquality { .. }
             | exec::ExecEdgeAccessPlan::DynamicMembership { .. }
             | exec::ExecEdgeAccessPlan::SecondarySet { .. }
+            // Its scope is a label or secondary set; inside a write it
+            // verifies the scope and reads no substring index.
+            | exec::ExecEdgeAccessPlan::Substring { .. }
             | exec::ExecEdgeAccessPlan::AuthoritativeScan {
                 predicate: exec::ExecEdgeAuthoritativeScanPredicate::NullEquality { .. },
             } => RequiredMutationVisibility::SECONDARY_WITH_LABELS,
