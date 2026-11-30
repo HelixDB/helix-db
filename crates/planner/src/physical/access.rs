@@ -35,6 +35,8 @@ pub enum PhysicalAccess {
     SetUnion,
     /// Union of index-only sets, each filtered by its own residual.
     BranchResidualUnion,
+    /// A scope's rows a residual accepts, with substring-index candidates.
+    SubstringFilter,
     /// Graph expansion.
     Expand,
 }

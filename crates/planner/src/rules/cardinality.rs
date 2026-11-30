@@ -512,6 +512,17 @@ fn node_count_plans(
                 window,
             })
         }
+        // Counted as the scan of its scope it is equal to: count cursors
+        // have no substring candidate leaf.
+        ir::NodeAccessPlan::SubstringFilter(filter) => {
+            exec::ExecCountPlan::Stream(exec::ExecCountStreamPlan {
+                cursor: exec::ExecCountCursorPlan::Filter {
+                    input: Box::new(node_cursor(filter.scope().as_ref(), rule)?),
+                    predicate: filter.residual().clone(),
+                },
+                window,
+            })
+        }
         // Each branch counts its own index set, filtered by its residual;
         // the union counts a row several branches accept once.
         ir::NodeAccessPlan::BranchResidualUnion(branches) => {
@@ -624,6 +635,17 @@ fn edge_count_plans(
                 cursor: exec::ExecCountCursorPlan::Filter {
                     input: Box::new(edge_cursor(source.as_ref(), rule)?),
                     predicate: residual.clone(),
+                },
+                window,
+            })
+        }
+        // Counted as the scan of its scope it is equal to: count cursors
+        // have no substring candidate leaf.
+        ir::EdgeAccessPlan::SubstringFilter(filter) => {
+            exec::ExecCountPlan::Stream(exec::ExecCountStreamPlan {
+                cursor: exec::ExecCountCursorPlan::Filter {
+                    input: Box::new(edge_cursor(filter.scope().as_ref(), rule)?),
+                    predicate: filter.residual().clone(),
                 },
                 window,
             })
@@ -1311,6 +1333,7 @@ fn node_bitmap_expr(
         | ir::NodeAccessPlan::VectorSearch { .. }
         | ir::NodeAccessPlan::TextSearch { .. }
         | ir::NodeAccessPlan::ScanThenFilter { .. }
+        | ir::NodeAccessPlan::SubstringFilter(_)
         | ir::NodeAccessPlan::BranchResidualUnion(_) => Ok(None),
     }
 }
@@ -1363,6 +1386,7 @@ fn edge_bitmap_expr(
         | ir::EdgeAccessPlan::VectorSearch { .. }
         | ir::EdgeAccessPlan::TextSearch { .. }
         | ir::EdgeAccessPlan::ScanThenFilter { .. }
+        | ir::EdgeAccessPlan::SubstringFilter(_)
         | ir::EdgeAccessPlan::BranchResidualUnion(_) => Ok(None),
     }
 }

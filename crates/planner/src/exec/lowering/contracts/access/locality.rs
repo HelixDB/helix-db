@@ -19,6 +19,7 @@ pub(super) fn access_key_locality_from_node_access(
         | ir::NodeAccessPlan::Intersect(_)
         | ir::NodeAccessPlan::Union(_)
         | ir::NodeAccessPlan::ScanThenFilter { .. }
+        | ir::NodeAccessPlan::SubstringFilter(_)
         | ir::NodeAccessPlan::BranchResidualUnion(_) => properties::KeyLocality::Unknown,
     }
 }
@@ -40,6 +41,7 @@ pub(super) fn access_key_locality_from_edge_access(
         | ir::EdgeAccessPlan::Intersect(_)
         | ir::EdgeAccessPlan::Union(_)
         | ir::EdgeAccessPlan::ScanThenFilter { .. }
+        | ir::EdgeAccessPlan::SubstringFilter(_)
         | ir::EdgeAccessPlan::BranchResidualUnion(_) => properties::KeyLocality::Unknown,
     }
 }

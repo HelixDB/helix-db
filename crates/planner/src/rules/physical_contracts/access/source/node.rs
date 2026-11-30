@@ -27,6 +27,7 @@ pub(in crate::rules) fn node_access_contract(
         | ir::NodeAccessPlan::VectorSearch { .. }
         | ir::NodeAccessPlan::TextSearch { .. }
         | ir::NodeAccessPlan::ScanThenFilter { .. }
+        | ir::NodeAccessPlan::SubstringFilter(_)
         | ir::NodeAccessPlan::BranchResidualUnion(_) => None,
     };
     match exact {
@@ -114,6 +115,12 @@ impl shared::AccessSourceFamily for NodeAccessFamily {
                 shared::AccessSourceParts::ScanThenFilter {
                     source: source.as_ref(),
                     residual,
+                }
+            }
+            ir::NodeAccessPlan::SubstringFilter(filter) => {
+                shared::AccessSourceParts::SubstringFilter {
+                    scope: filter.scope().as_ref(),
+                    residual: filter.residual(),
                 }
             }
             ir::NodeAccessPlan::BranchResidualUnion(branches) => {

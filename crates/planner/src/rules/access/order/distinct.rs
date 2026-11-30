@@ -41,6 +41,7 @@ fn node_source_is_duplicate_free(source: &ir::NodeAccessPlan) -> bool {
         | ir::NodeAccessPlan::TextSearch { .. }
         | ir::NodeAccessPlan::Union(_)
         | ir::NodeAccessPlan::ScanThenFilter { .. }
+        | ir::NodeAccessPlan::SubstringFilter(_)
         | ir::NodeAccessPlan::BranchResidualUnion(_) => false,
     }
 }
