@@ -1,4 +1,8 @@
 //! Restart-safe compaction for immutable splits on Active manifest pages.
+//!
+//! A ranked generation merges same-size tiers while holding its publication
+//! permit. A substring generation follows its size-targeted policy and holds
+//! the permit only to commit (see [`substring`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -56,6 +60,18 @@ pub(crate) async fn compact_once(
             "text compaction pointer key contains another metadata value kind",
         ));
     };
+    if target.identity().family() == index_lifecycle::IndexIdentityFamily::Substring {
+        return substring::compact_page(
+            db,
+            scope_gates,
+            object_store,
+            db_path,
+            limits.max_manifest_bytes(),
+            (pointer.key, pointer.value),
+            target,
+        )
+        .await;
+    }
     // Compaction rewrites the same manifest rows queued publication appends
     // to, so it shares the generation's exclusive publication ownership.
     let _ownership = scope_gates
@@ -179,18 +195,10 @@ pub(crate) async fn compact_once(
         .copied()
         .map(runtime_split)
         .collect::<Vec<_>>();
-    let runtime_definition = selected.definition.to_runtime();
-    let physical_name = format!(
-        "v3-active-text-{}-{}-{}",
-        selected.target.index_id().get(),
-        selected.target.generation().get(),
-        selected.target.page(),
-    );
     let prepared = crate::search::text::compaction::prepare_text_build_compaction(
         object_store,
         db_path,
-        &runtime_definition,
-        &physical_name,
+        crate::search::text::compaction::SplitSchema::Ranked(selected.definition.analyzer()),
         &runtime_refs,
         pruning,
         limits,
@@ -471,6 +479,8 @@ fn compaction_error(
 fn corruption(message: impl Into<String>) -> HelixDbError {
     HelixDbError::IndexCatalogCorruption(message.into())
 }
+
+mod substring;
 
 #[cfg(test)]
 mod tests {

@@ -52,6 +52,44 @@ pub(crate) async fn publish_active_text_epoch(
     Ok(PublishedActiveTextEpoch { prepared })
 }
 
+/// A substring epoch whose every split reached its content-addressed path.
+///
+/// Construction is private to publication, so an epoch whose splits were
+/// not uploaded cannot reach the database staging boundary.
+pub(crate) struct PublishedSubstringEpoch {
+    prepared: super::active_batch::substring::PreparedSubstringEpoch,
+}
+
+impl PublishedSubstringEpoch {
+    pub(super) const fn prepared(&self) -> &super::active_batch::substring::PreparedSubstringEpoch {
+        &self.prepared
+    }
+}
+
+/// Uploads every split of a substring epoch before any row references it.
+pub(crate) async fn publish_substring_epoch(
+    object_store: &Arc<dyn ObjectStore>,
+    database: &str,
+    mut prepared: super::active_batch::substring::PreparedSubstringEpoch,
+    limits: ActiveTextMutationLimits,
+) -> Result<PublishedSubstringEpoch> {
+    let uploads = prepared.take_uploads();
+    let upload_count = uploads.len();
+    let published = publish_uploads(
+        object_store,
+        database,
+        uploads,
+        limits.max_input_bytes().get(),
+    )
+    .await?;
+    if published.len() != upload_count {
+        return Err(HelixDbError::InvariantViolation(
+            "substring epoch publication returned an incomplete upload set".to_string(),
+        ));
+    }
+    Ok(PublishedSubstringEpoch { prepared })
+}
+
 async fn publish_uploads(
     object_store: &Arc<dyn ObjectStore>,
     database: &str,

@@ -1506,6 +1506,8 @@ mod tests {
     }
 }
 
+pub(crate) mod substring;
+
 #[cfg(test)]
 #[path = "../../../tests/unit/index_lifecycle_text_active_batch.rs"]
 mod external_contracts;
