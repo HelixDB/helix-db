@@ -22,6 +22,10 @@
 //!   errors with [`GrepError::InvalidPattern`].
 //! - [`Matcher::scan`] enumerates leftmost-first, non-overlapping matches and
 //!   reports half-open offsets in Unicode code points.
+//! - [`parse_pattern`] is the one parse: [`Matcher::compile_hir`],
+//!   [`Matcher::compile_full_match_hir`] and the substring index's
+//!   [`gram::plan`] all read the HIR it returns, so the verifier and the gram
+//!   plan cannot disagree about a pattern.
 //!
 //! ```
 //! use helix_grep::{Matcher, Pattern, PatternKind};
@@ -46,6 +50,8 @@ pub mod gram;
 
 use regex_automata::meta;
 use regex_syntax::hir;
+
+pub use regex_syntax::hir::Hir;
 
 /// Longest accepted pattern text, in bytes of the raw text.
 pub const MAX_PATTERN_BYTES: usize = 4 * 1024;
@@ -143,17 +149,33 @@ impl Matcher {
     /// assert!(matches!(empty, Err(GrepError::InvalidPattern(_))));
     /// ```
     pub fn compile(pattern: Pattern<'_>) -> Result<Self, GrepError> {
-        let hir = parse(pattern)?;
+        Self::compile_hir(&parse_pattern(pattern)?)
+    }
+
+    /// [`Matcher::compile`] from an already parsed pattern.
+    ///
+    /// ```
+    /// use helix_grep::{Matcher, Pattern, PatternKind};
+    ///
+    /// let hir = helix_grep::parse_pattern(Pattern {
+    ///     kind: PatternKind::Regex,
+    ///     text: r"NCT\d{8}",
+    ///     case_insensitive: false,
+    /// })
+    /// .unwrap();
+    /// assert!(Matcher::compile_hir(&hir).unwrap().is_match("id NCT01234567"));
+    /// ```
+    pub fn compile_hir(hir: &Hir) -> Result<Self, GrepError> {
         let Some(minimum) = hir.properties().minimum_len() else {
             // No match is possible (an empty class): valid, it keeps nothing.
-            return build(&hir);
+            return build(hir);
         };
         if minimum == 0 {
             return Err(GrepError::InvalidPattern(
                 "pattern can match the empty string".to_owned(),
             ));
         }
-        build(&hir)
+        build(hir)
     }
 
     /// Compile a pattern that must match the whole value, as openCypher's
@@ -172,14 +194,32 @@ impl Matcher {
     /// assert!(!matcher.is_match("abc"));
     /// ```
     pub fn compile_full_match(pattern: Pattern<'_>) -> Result<Self, GrepError> {
+        Self::compile_full_match_hir(&parse_pattern(pattern)?)
+    }
+
+    /// [`Matcher::compile_full_match`] from an already parsed pattern.
+    ///
+    /// ```
+    /// use helix_grep::{Matcher, Pattern, PatternKind};
+    ///
+    /// let hir = helix_grep::parse_pattern(Pattern {
+    ///     kind: PatternKind::Regex,
+    ///     text: "a|ab",
+    ///     case_insensitive: false,
+    /// })
+    /// .unwrap();
+    /// let matcher = Matcher::compile_full_match_hir(&hir).unwrap();
+    /// assert!(matcher.is_match("ab"));
+    /// assert!(!matcher.is_match("abc"));
+    /// ```
+    pub fn compile_full_match_hir(hir: &Hir) -> Result<Self, GrepError> {
         // Anchoring wraps the parsed HIR, not the text, so a pattern such as
         // `a)|(b` or a `(?x)` trailing comment cannot escape the anchors.
-        let hir = hir::Hir::concat(vec![
-            hir::Hir::look(hir::Look::Start),
-            parse(pattern)?,
-            hir::Hir::look(hir::Look::End),
-        ]);
-        build(&hir)
+        build(&Hir::concat(vec![
+            Hir::look(hir::Look::Start),
+            hir.clone(),
+            Hir::look(hir::Look::End),
+        ]))
     }
 
     /// Whether the value contains at least one match.
@@ -217,8 +257,34 @@ impl Matcher {
     }
 }
 
-/// Parse pattern text into HIR under the shared limits.
-fn parse(pattern: Pattern<'_>) -> Result<hir::Hir, GrepError> {
+/// Parse pattern text into HIR under the shared limits: the one parse the
+/// verifier ([`Matcher::compile_hir`], [`Matcher::compile_full_match_hir`])
+/// and the gram planner ([`gram::plan`]) read.
+///
+/// Rejects pattern text over [`MAX_PATTERN_BYTES`], nesting deeper than
+/// [`MAX_NEST_DEPTH`] and syntax errors. A literal is escaped first, and
+/// `case_insensitive` is `(?i)`, so the HIR spells out every case variant.
+///
+/// ```
+/// use helix_grep::{GrepError, Pattern, PatternKind};
+///
+/// let hir = helix_grep::parse_pattern(Pattern {
+///     kind: PatternKind::Literal,
+///     text: "a+b",
+///     case_insensitive: false,
+/// })
+/// .unwrap();
+/// assert_eq!(hir.properties().minimum_len(), Some(3));
+/// assert!(matches!(
+///     helix_grep::parse_pattern(Pattern {
+///         kind: PatternKind::Regex,
+///         text: "(",
+///         case_insensitive: false,
+///     }),
+///     Err(GrepError::InvalidPattern(_))
+/// ));
+/// ```
+pub fn parse_pattern(pattern: Pattern<'_>) -> Result<Hir, GrepError> {
     if pattern.text.len() > MAX_PATTERN_BYTES {
         return Err(GrepError::InvalidPattern(format!(
             "pattern is {} bytes, over the {MAX_PATTERN_BYTES}-byte limit",
@@ -241,7 +307,7 @@ fn parse(pattern: Pattern<'_>) -> Result<hir::Hir, GrepError> {
         .map_err(|error| GrepError::InvalidPattern(error.to_string()))
 }
 
-fn build(hir: &hir::Hir) -> Result<Matcher, GrepError> {
+fn build(hir: &Hir) -> Result<Matcher, GrepError> {
     meta::Builder::new()
         .configure(meta::Config::new().nfa_size_limit(Some(MAX_COMPILED_BYTES)))
         .build_from_hir(hir)

@@ -9,18 +9,22 @@ use super::{Gram, GramField};
 
 /// Apply the redundancy rules at every `And`, bottom up, in this order:
 ///
-/// - **R-b** drops an `Or` of exact grams that all fold to one folded gram
-///   `h` when `h` is itself an operand. Under `(?i)` that `Or` is the case
-///   preimage of `h`, so the only precision lost is the other `White_Space`
-///   or `Nd` preimages of `h`.
+/// - **R-b** drops an operand that holds an exact gram when its folded image
+///   (every gram replaced by its folded gram) has fewer leaves and the
+///   folded-only operands imply that image. Under `(?i)` the operand is the
+///   case preimage of its image, such as an `Or` of exact grams that all fold
+///   to one folded operand `h`, so the only precision lost is the other
+///   `White_Space` or `Nd` preimages; a case-sensitive alternation such as
+///   `cat|CAT|dog` trades its case precision for fewer lookups. An operand no
+///   cheaper than its image stays, for R-a.
 /// - **R-a** drops a folded-only operand that the other operands imply. A
 ///   document holding an exact gram holds its folded image, so this loses
 ///   nothing, and a case-sensitive literal plans as exact grams only.
 ///
-/// R-a only reads operands that hold an exact gram and only drops operands
-/// that hold none, so it never drops an operand that justified dropping
-/// another. R-b runs first so that R-a never drops `h` because of an `Or`
-/// that R-b then drops.
+/// R-b only reads folded-only operands and only drops the others; R-a only
+/// reads operands that hold an exact gram and only drops folded-only ones. So
+/// neither drops an operand that justified its own drops, and R-b runs first
+/// so that R-a never drops `h` because of an operand that R-b then drops.
 pub(crate) fn simplify(query: GramQuery) -> GramQuery {
     let operands = match query {
         GramQuery::None | GramQuery::All | GramQuery::Gram(_) => return query,
@@ -34,41 +38,83 @@ pub(crate) fn simplify(query: GramQuery) -> GramQuery {
         return normalized;
     };
     let mut operands = operands.into_vec();
-    let folded = operands
-        .iter()
-        .filter_map(|operand| {
-            let GramQuery::Gram(gram) = operand else {
-                return None;
-            };
-            (gram.field() == GramField::Folded).then_some(*gram)
-        })
-        .collect::<BTreeSet<_>>();
-    operands.retain(|operand| !is_case_preimage(operand, &folded));
     let is_folded_only = |operand: &GramQuery| {
         operand
             .grams()
             .iter()
             .all(|gram| gram.field() == GramField::Folded)
     };
-    let (implied, compounds) = operands
-        .iter()
-        .filter(|operand| !is_folded_only(operand))
-        .fold(
-            (BTreeSet::new(), Vec::new()),
-            |(mut implied, mut compounds), operand| {
-                implied.extend(implied_grams(operand));
-                if !matches!(operand, GramQuery::Gram(_)) {
-                    compounds.push(operand.clone());
-                }
-                (implied, compounds)
-            },
-        );
+    let folded = Implications::of(operands.iter().filter(|operand| is_folded_only(operand)));
     operands.retain(|operand| {
-        !(is_folded_only(operand)
-            && (implied_by(operand, &implied)
-                || compounds.iter().any(|compound| implies(compound, operand))))
+        if is_folded_only(operand) {
+            return true;
+        }
+        let image = folded_image(operand);
+        !(image.leaves() < operand.leaves() && folded.imply(&image))
     });
+    let exact = Implications::of(operands.iter().filter(|operand| !is_folded_only(operand)));
+    operands.retain(|operand| !(is_folded_only(operand) && exact.imply(operand)));
     query::and(operands)
+}
+
+/// What a set of `And` operands implies, for the redundancy rules.
+struct Implications {
+    /// Grams every document satisfying the operands holds.
+    grams: BTreeSet<Gram>,
+    /// The operands that are not single grams.
+    compounds: Vec<GramQuery>,
+}
+
+impl Implications {
+    fn of<'a>(operands: impl Iterator<Item = &'a GramQuery>) -> Self {
+        operands.fold(
+            Self {
+                grams: BTreeSet::new(),
+                compounds: Vec::new(),
+            },
+            |mut implications, operand| {
+                implications.grams.extend(implied_grams(operand));
+                if !matches!(operand, GramQuery::Gram(_)) {
+                    implications.compounds.push(operand.clone());
+                }
+                implications
+            },
+        )
+    }
+
+    /// Whether every document satisfying the operands satisfies `query`.
+    /// Sound, not complete.
+    fn imply(&self, query: &GramQuery) -> bool {
+        implied_by(query, &self.grams)
+            || self
+                .compounds
+                .iter()
+                .any(|compound| implies(compound, query))
+    }
+}
+
+/// The query with every gram replaced by its folded gram. A document that
+/// satisfies the query satisfies its image.
+fn folded_image(query: &GramQuery) -> GramQuery {
+    match query {
+        GramQuery::None | GramQuery::All => query.clone(),
+        GramQuery::Gram(gram) => GramQuery::Gram(gram.to_folded()),
+        // Collected so the recursive call does not nest iterator types.
+        GramQuery::And(operands) => query::and(
+            operands
+                .as_slice()
+                .iter()
+                .map(folded_image)
+                .collect::<Vec<_>>(),
+        ),
+        GramQuery::Or(branches) => query::or(
+            branches
+                .as_slice()
+                .iter()
+                .map(folded_image)
+                .collect::<Vec<_>>(),
+        ),
+    }
 }
 
 /// Bound the leaves a plan spends on `Or` operands to `max_leaves`.
@@ -103,24 +149,6 @@ pub(crate) fn cap(query: GramQuery, max_leaves: usize) -> GramQuery {
         }
         GramQuery::None | GramQuery::All | GramQuery::Gram(_) => query,
     }
-}
-
-/// Whether `operand` is an `Or` of exact grams that all fold to one gram of
-/// `folded` (rule R-b).
-fn is_case_preimage(operand: &GramQuery, folded: &BTreeSet<Gram>) -> bool {
-    let GramQuery::Or(members) = operand else {
-        return false;
-    };
-    let mut images = members.as_slice().iter().map(|member| {
-        let GramQuery::Gram(gram) = member else {
-            return None;
-        };
-        (gram.field() == GramField::Exact).then(|| gram.to_folded())
-    });
-    let Some(Some(image)) = images.next() else {
-        return false;
-    };
-    folded.contains(&image) && images.all(|other| other == Some(image))
 }
 
 /// Grams every document that satisfies `query` holds: a gram and its folded
@@ -214,13 +242,16 @@ mod tests {
             r#"AND(f"QQQ", OR("abc", "xyz"))"#
         );
         // An exact `Or` whose branches share an image implies that image.
-        let query = and([
-            or([exact("abc"), and([exact("aBc"), exact("xyz")])]),
-            folded("ABC"),
+        let shared = or([
+            and([exact("abc"), exact("x1y")]),
+            and([exact("aBc"), exact("x2y")]),
         ]);
+        assert_eq!(simplify(and([shared.clone(), folded("ABC")])), shared);
+        let query = and([or([exact("abc"), exact("xyz")]), folded("XYZ")]);
         assert_eq!(
-            simplify(query).to_string(),
-            r#"OR("abc", AND("aBc", "xyz"))"#
+            simplify(query.clone()),
+            query,
+            "an image no cheaper than its operand leaves the operand to R-a"
         );
         // A mixed operand implies too, and R-a never drops it.
         let mixed = or([exact("abc"), folded("XYZ")]);
@@ -250,6 +281,46 @@ mod tests {
         // Neither is an `Or` of folded grams.
         let query = and([or([folded("abc"), folded("xyz")]), folded("QQQ")]);
         assert_eq!(simplify(query.clone()), query);
+        // A regex's exact field crosses case variants into an `Or` of `And`s;
+        // its image is the `And` of the folded grams.
+        let variants = or([
+            and([exact("haz"), exact("aza")]),
+            and([exact("Haz"), exact("aza")]),
+            and([exact("hAz"), exact("Aza")]),
+            and([exact("HAZ"), exact("AZA")]),
+        ]);
+        let query = and([
+            variants.clone(),
+            folded("HAZ"),
+            folded("AZA"),
+            folded("ZAR"),
+        ]);
+        assert_eq!(
+            simplify(query).to_string(),
+            r#"AND(f"AZA", f"HAZ", f"ZAR")"#
+        );
+        // An image the folded operands imply through an `Or`.
+        let cased = or([exact("cat"), exact("CAT"), exact("dog"), exact("DOG")]);
+        let query = and([cased.clone(), or([folded("cat"), folded("dog")])]);
+        assert_eq!(simplify(query).to_string(), r#"OR(f"CAT", f"DOG")"#);
+        // Without an implying folded operand, nothing is dropped.
+        let query = and([variants, cased, folded("QQQ")]);
+        assert_eq!(simplify(query.clone()), query);
+    }
+
+    #[test]
+    fn folded_image_folds_every_gram() {
+        assert_eq!(folded_image(&GramQuery::None), GramQuery::None);
+        assert_eq!(folded_image(&GramQuery::All), GramQuery::All);
+        assert_eq!(folded_image(&exact("abc")), folded("ABC"));
+        assert_eq!(
+            folded_image(&or([exact("abc"), and([exact("ABC"), exact("x1y")])])),
+            folded("ABC")
+        );
+        assert_eq!(
+            folded_image(&and([exact("abc"), or([exact("x1y"), exact("x2y")])])),
+            and([folded("ABC"), folded("X0Y")])
+        );
     }
 
     #[test]
@@ -355,6 +426,7 @@ mod tests {
                 (and([a.clone(), b.clone()]), a.clone()),
                 (a.clone(), or([a.clone(), b.clone()])),
                 (a.clone(), simplify(a.clone())),
+                (a.clone(), folded_image(&a)),
             ] {
                 prop_assert!(
                     !(implies(&left, &right) && left.eval(&document)) || right.eval(&document),
