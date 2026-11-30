@@ -2,7 +2,7 @@
 //! the runtime catalog conversion, the canonical record, the lazy move to
 //! storage version 9 and the public operation status.
 //!
-//! No substring build runs yet, so every index here stays `Building`.
+//! Builds run on the database's own index worker.
 
 use helix_ast::batch;
 use helix_ast::error_code::QueryErrorCode;
@@ -142,9 +142,9 @@ async fn substring_create_writes_its_record_and_version_nine_in_one_commit() {
     let record = canonical(&db, &node).await.expect("the record committed");
     assert_eq!(record.definition(), &node);
     assert_eq!(record.identity().family(), IndexIdentityFamily::Substring);
-    assert!(matches!(record.state(), IndexStateV2::Building { .. }));
 
-    // Its operation is a text operation the public status names substring.
+    // Its operation is a text operation the public status names substring,
+    // and the build activates the index.
     let operation_id = index_lifecycle::IndexOperationId::new(
         uuid::Uuid::parse_str(receipt["operation_id"].as_str().unwrap()).unwrap(),
     )
@@ -158,12 +158,37 @@ async fn substring_create_writes_its_record_and_version_nine_in_one_commit() {
         serde_json::to_value(status.common()).unwrap()["family"],
         "substring"
     );
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            match db
+                .get_index_operation(DataScope::LegacyUnscoped, operation_id)
+                .await
+                .expect("the build status reads")
+            {
+                index_lifecycle::IndexOperationStatus::Succeeded { .. } => break,
+                index_lifecycle::IndexOperationStatus::Queued { .. }
+                | index_lifecycle::IndexOperationStatus::Running { .. } => {
+                    tokio::task::yield_now().await;
+                }
+                other @ (index_lifecycle::IndexOperationStatus::Blocked { .. }
+                | index_lifecycle::IndexOperationStatus::Aborted { .. }) => {
+                    panic!("the substring build did not succeed: {other:?}")
+                }
+            }
+        }
+    })
+    .await
+    .expect("the substring build finishes");
+    assert!(matches!(
+        canonical(&db, &node).await.unwrap().state(),
+        IndexStateV2::Active { .. }
+    ));
 
     // Duplicate creates converge or fail without touching the marker.
     let again = write(&db, IndexSpec::node_substring("Resource", "payload"), true)
         .await
-        .expect("IF NOT EXISTS converges on the building index");
-    assert_eq!(again["kind"], "existing_operation", "{again}");
+        .expect("IF NOT EXISTS converges on the active index");
+    assert_eq!(again["kind"], "already_active", "{again}");
     let duplicate = write(&db, IndexSpec::node_substring("Resource", "payload"), false)
         .await
         .expect_err("a plain duplicate create fails");
@@ -186,7 +211,7 @@ async fn substring_create_writes_its_record_and_version_nine_in_one_commit() {
     // A drop never lowers the version.
     drop_index(&db, IndexSpec::edge_substring("CALLS", "body"))
         .await
-        .expect("the building edge index aborts");
+        .expect("the edge index drops, building or active");
     assert_eq!(
         storage_version(&db).await,
         IndexStorageVersion::SUBSTRING_INDEXES
