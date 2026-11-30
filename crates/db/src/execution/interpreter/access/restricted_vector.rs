@@ -242,7 +242,8 @@ impl<'a> IdSetVectorSearch<'a> {
             | exec::ExecNodeAccessPlan::DynamicMembership { .. }
             | exec::ExecNodeAccessPlan::RangeIndex { .. }
             | exec::ExecNodeAccessPlan::VectorSearch { .. }
-            | exec::ExecNodeAccessPlan::TextSearch { .. } => return None,
+            | exec::ExecNodeAccessPlan::TextSearch { .. }
+            | exec::ExecNodeAccessPlan::Substring { .. } => return None,
         };
         Some(Self {
             set,

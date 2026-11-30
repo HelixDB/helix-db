@@ -507,6 +507,16 @@ impl<'db> ExecutionContext<'db> {
             .into_bitmap(self.row_memory.as_ref())
     }
 
+    /// Resolve an edge secondary set to one ID bitmap.
+    pub(in crate::execution::interpreter) async fn edge_secondary_bitmap(
+        &self,
+        set: &exec::ExecEdgeSecondarySetPlan,
+    ) -> Result<bitmap::Bitmap> {
+        self.edge_secondary_ids(set, None, PARALLEL_INDEX_READS)
+            .await?
+            .into_bitmap(self.row_memory.as_ref())
+    }
+
     fn node_secondary_ids<'a>(
         &'a self,
         set: &'a exec::ExecNodeSecondarySetPlan,

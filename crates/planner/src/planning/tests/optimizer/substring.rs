@@ -31,11 +31,18 @@ fn indexes() -> IndexCatalogSnapshot {
         .with_node_eq(ScopedPropertyKey::try_new("Resource", "app").unwrap())
 }
 
+fn unlimited(access: &ExecAccessPlan) -> &ExecAccessPlan {
+    match access {
+        ExecAccessPlan::Limited(limited) => unlimited(limited.source()),
+        access => access,
+    }
+}
+
 fn substring_accesses(plan: &ExecutablePlan) -> Vec<&ExecAccessPlan> {
     plan.steps()
         .iter()
         .filter_map(|step| match &step.op {
-            ExecOp::Access { plan } => Some(plan.as_ref()),
+            ExecOp::Access { plan } => Some(unlimited(plan)),
             _ => None,
         })
         .filter(|access| {
@@ -104,7 +111,7 @@ fn prefilters_narrow_the_scope_and_every_conjunct_stays_in_the_residual() {
         panic!("one substring access over an index set: {:?}", plan.steps());
     };
     assert!(
-        matches!(set, crate::exec::ExecNodeSecondarySetPlan::Bitmap(_)),
+        matches!(set, crate::exec::ExecNodeSecondarySetPlan::Intersect { .. }),
         "{set:?}"
     );
     // The equalities the scope decides are dropped; the rest is verified.
@@ -180,8 +187,8 @@ fn without_an_indexable_conjunct_or_index_nothing_changes() {
             indexes(),
         ),
         (g().n_with_label("Other").where_(contains()), indexes()),
-        // Repeated IDs are kept per row, never narrowed by a set.
-        (g().n(NodeRef::ids([1, 1, 2])).where_(contains()), indexes()),
+        // Point reads are no scope a substring filter narrows.
+        (g().n(NodeRef::ids([1, 2])).where_(contains()), indexes()),
     ] {
         let plan = executable_traversal(traversal, ctx(indexes));
         assert!(substring_accesses(&plan).is_empty(), "{:?}", plan.steps());

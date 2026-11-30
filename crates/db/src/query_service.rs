@@ -23,7 +23,7 @@ use crate::execution::interpreter::{
     ElementRef, ExecutionResult, ExecutionScalar, ExecutionValue, ReturnedValue, ReturnedValues,
 };
 use crate::execution_control::ExecutionControl;
-pub use crate::query_resources::CommitTimings;
+pub use crate::query_resources::{CommitTimings, SubstringTimings};
 use crate::HelixDB;
 
 pub mod insight_tally;
@@ -2605,6 +2605,7 @@ mod tests {
             commit_timings: CommitTimings {
                 commit: Some(std::time::Duration::from_millis(3)),
                 durable: Some(std::time::Duration::from_millis(40)),
+                substring: None,
             },
             ..untimed.clone()
         };

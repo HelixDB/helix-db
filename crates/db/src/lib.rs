@@ -1208,6 +1208,13 @@ struct HelixDBInner {
     /// Serializes manual secondary steps. Shared so a step that outlives its
     /// cancelled caller keeps holding it until its commit resolves.
     secondary_lifecycle_step: Arc<Mutex<()>>,
+    /// Where substring filters read index candidates. Without one, every
+    /// substring filter verifies its whole scope.
+    substring_candidates:
+        parking_lot::RwLock<Option<Arc<dyn execution::interpreter::SubstringCandidateSource>>>,
+    /// Substring indexes tests make visible to the planner, as if Active.
+    #[cfg(test)]
+    substring_test_indexes: parking_lot::RwLock<Vec<helix_planner::catalog::SubstringIndexKey>>,
     #[cfg(feature = "index-lifecycle-testing")]
     lifecycle_test_scheduling: IndexLifecycleScheduling,
     #[cfg(feature = "index-lifecycle-testing")]
@@ -2346,6 +2353,9 @@ impl HelixDB {
                 strong_text_search_rejections: std::sync::atomic::AtomicU64::new(0),
                 strong_text_search_warned: parking_lot::Mutex::new(None),
                 secondary_lifecycle_step: Arc::new(Mutex::new(())),
+                substring_candidates: parking_lot::RwLock::new(None),
+                #[cfg(test)]
+                substring_test_indexes: parking_lot::RwLock::new(Vec::new()),
                 #[cfg(feature = "index-lifecycle-testing")]
                 lifecycle_test_scheduling: index_scheduling,
                 #[cfg(feature = "index-lifecycle-testing")]
@@ -2365,6 +2375,26 @@ impl HelixDB {
                 config,
             }),
         }
+    }
+
+    /// Where this handle's substring filters read index candidates, if
+    /// anywhere.
+    pub(crate) fn substring_candidate_source(
+        &self,
+    ) -> Option<Arc<dyn execution::interpreter::SubstringCandidateSource>> {
+        self.inner.substring_candidates.read().clone()
+    }
+
+    /// Serve substring candidates from `source`, and plan with `keys` as
+    /// Active substring indexes.
+    #[cfg(test)]
+    pub(crate) fn install_substring_test_indexes(
+        &self,
+        source: Arc<dyn execution::interpreter::SubstringCandidateSource>,
+        keys: impl IntoIterator<Item = helix_planner::catalog::SubstringIndexKey>,
+    ) {
+        *self.inner.substring_candidates.write() = Some(source);
+        *self.inner.substring_test_indexes.write() = keys.into_iter().collect();
     }
 
     /// Return the handle mode.
@@ -3429,6 +3459,14 @@ impl HelixDB {
             .planning_catalog(tenant_scope, observation, &read_view)
             .await?;
         let indexes = catalog.runtime().planner_snapshot();
+        #[cfg(test)]
+        let indexes = self
+            .inner
+            .substring_test_indexes
+            .read()
+            .iter()
+            .cloned()
+            .fold(indexes, IndexCatalogSnapshot::with_substring);
         Ok(PreparedPlannerContext {
             context: PlannerContext {
                 params: params.into(),

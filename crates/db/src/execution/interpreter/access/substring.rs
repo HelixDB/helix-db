@@ -1,0 +1,812 @@
+//! Substring filters: the rows of a scope that a residual accepts, read
+//! through substring-index candidates when that is cheaper than verifying the
+//! whole scope.
+//!
+//! Contract:
+//!
+//! - The rows are exactly those `ScanThenFilter { scope, residual }` returns,
+//!   in ascending ID order: every row is decided by the scan path's
+//!   evaluator on its record at the request snapshot. The index only decides
+//!   which scope rows are not worth reading.
+//! - Candidates of one leaf are every entity some published split document
+//!   matches, plus every entity with unpublished work in the generation's
+//!   queue (read strongly, unbounded). A document is never checked against
+//!   live entity state: a stale document only adds a candidate the residual
+//!   rejects. Candidates are intersected with the scope, which holds only
+//!   live elements of its label, so deleted and relabelled entities drop out
+//!   there.
+//! - The index is read only when the [`SubstringCandidateSource`] serves an
+//!   Active generation of every leaf it needs with exactly the leaf's
+//!   definition. Otherwise, inside a write transaction (whose staged writes
+//!   no queue read covers), for a parameter that is not a valid pattern, or
+//!   when a leaf plans to no grams, the scope is verified instead: the same
+//!   rows, read the long way.
+//! - The cost rule compares verifying every scope row, at [`ROW_COST`], with
+//!   reading the index: [`LOOKUP_COST`] per gram per split, spread over
+//!   [`SPLIT_FANOUT`] splits at once, [`OPEN_COST`] per split, and verifying
+//!   the pending entities of the scope. After the term pass, a plan whose
+//!   estimated candidates cover [`DENSE_SCOPE`] of the scope is not worth its
+//!   postings either, and the rest of the scope is verified instead.
+//! - Demand-driven prefix: when the index wins, the first `index cost /
+//!   ROW_COST` scope rows are verified before the index is read, and only
+//!   the candidates past them afterwards. A consumer that stops within the
+//!   prefix (a small limit over a common pattern) never reads the index; one
+//!   that does not pays at most one index read of extra verification.
+//! - Failures are errors, never fewer rows: a split whose schema is not the
+//!   scheme's, a split document without an entity, or any read error.
+
+mod collect;
+#[cfg(test)]
+pub(in crate::execution::interpreter) mod memory;
+#[cfg(test)]
+mod tests;
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures::{FutureExt, StreamExt, TryStreamExt};
+use helix_planner::{catalog, exec, ir};
+use roaring::RoaringTreemap;
+
+use super::super::{stream, ExecutionContext, ExecutionRow};
+use crate::encoding::v2::values::property::property_value::PropertyValue as DbPropertyValue;
+use crate::error::{HelixDbError, Result};
+use crate::search::substring::split::SubstringSplitFields;
+use collect::{GramTree, LeafGrams};
+
+/// Verifying one scope row: reading its record and evaluating the residual,
+/// warm (design sec. 6, measured on EC2).
+pub(in crate::execution::interpreter) const ROW_COST: Duration = Duration::from_micros(6);
+/// Looking up one gram in one split and reading its postings.
+pub(in crate::execution::interpreter) const LOOKUP_COST: Duration = Duration::from_micros(35);
+/// Opening one split through the split cache.
+pub(in crate::execution::interpreter) const OPEN_COST: Duration = Duration::from_micros(500);
+/// Splits one leaf reads at once.
+pub(in crate::execution::interpreter) const SPLIT_FANOUT: usize = 8;
+/// Share of the scope, as a numerator over 10, that estimated candidates
+/// may reach before the postings are not worth reading.
+pub(in crate::execution::interpreter) const DENSE_SCOPE: u64 = 9;
+/// Most rows one verification batch reads.
+const VERIFY_BATCH_ROWS: usize = helix_planner::cost::RECORD_BATCH_ROWS as usize;
+/// Factor by which each verification batch grows while demand is unknown.
+const VERIFY_BATCH_GROWTH: usize = 8;
+
+/// The request a [`SubstringCandidateSource`] reads for: its snapshot or
+/// write transaction, tenant scope and Active catalog.
+pub(crate) struct SubstringRequest<'a, 'db> {
+    #[expect(
+        dead_code,
+        reason = "the lifecycle-backed source reads the request; the in-memory one does not"
+    )]
+    pub(in crate::execution::interpreter) context: &'a ExecutionContext<'db>,
+}
+
+/// Where substring candidates come from: the published splits and the
+/// queued entities of an Active substring generation.
+///
+/// The lifecycle implements it over the text physical lifecycle (manifest
+/// roots and pages, split blobs through the split cache, the generation's
+/// family-`0x03` queue); tests implement it in memory.
+#[async_trait::async_trait]
+pub(crate) trait SubstringCandidateSource: Send + Sync {
+    /// The generation of the substring index `key` that is Active at the
+    /// request's snapshot, if its Active definition is exactly `index` (index
+    /// id, element kind, label, source and gram scheme). `None` makes the
+    /// filter verify its scope; it is never an empty candidate set.
+    async fn generation(
+        &self,
+        request: SubstringRequest<'_, '_>,
+        key: &catalog::SubstringIndexKey,
+        index: &catalog::SubstringIndexMeta,
+    ) -> Result<Option<Arc<dyn SubstringGeneration>>>;
+}
+
+/// One Active substring generation as one request sees it.
+#[async_trait::async_trait]
+pub(crate) trait SubstringGeneration: Send + Sync {
+    /// Published splits, from the generation's manifest root, without
+    /// reading any split.
+    fn split_count(&self) -> usize;
+
+    /// Entities with work in the generation's queue at the request
+    /// snapshot, published or not: unbounded and strong. A queued entity may
+    /// have no published document matching its current text.
+    async fn pending(&self) -> Result<RoaringTreemap>;
+
+    /// Every published split, opened.
+    async fn open_splits(&self) -> Result<Vec<Arc<dyn SubstringSplit>>>;
+}
+
+/// One opened substring split (stored format S8).
+#[async_trait::async_trait]
+pub(crate) trait SubstringSplit: Send + Sync {
+    /// The split's searcher. Its schema is checked against the generation's
+    /// gram scheme before any read.
+    fn searcher(&self) -> tantivy::Searcher;
+
+    /// Make the term dictionary entries of `terms`, their postings and the
+    /// `entity_id` fast field readable without blocking on storage.
+    async fn warm(&self, terms: &[tantivy::Term]) -> Result<()>;
+}
+
+/// Server-Timing totals of a request's substring filters (`sub_*`).
+#[derive(Debug, Default)]
+pub(in crate::execution::interpreter) struct SubstringTimingCells {
+    open: AtomicU64,
+    terms: AtomicU64,
+    postings: AtomicU64,
+    verify: AtomicU64,
+    index: AtomicU64,
+    scan: AtomicU64,
+    prefix: AtomicU64,
+    candidates: AtomicU64,
+    pending: AtomicU64,
+}
+
+impl SubstringTimingCells {
+    fn add_time(cell: &AtomicU64, started: Instant) {
+        let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        cell.fetch_add(nanos, Ordering::Relaxed);
+    }
+
+    /// The totals, or `None` when no substring filter ran.
+    pub(in crate::execution::interpreter) fn snapshot(
+        &self,
+    ) -> Option<crate::query_resources::SubstringTimings> {
+        let load = |cell: &AtomicU64| cell.load(Ordering::Relaxed);
+        let time = |cell: &AtomicU64| Duration::from_nanos(load(cell));
+        let timings = crate::query_resources::SubstringTimings {
+            open: time(&self.open),
+            terms: time(&self.terms),
+            postings: time(&self.postings),
+            verify: time(&self.verify),
+            index: load(&self.index),
+            scan: load(&self.scan),
+            prefix: load(&self.prefix),
+            candidates: load(&self.candidates),
+            pending: load(&self.pending),
+        };
+        (timings.index + timings.scan > 0).then_some(timings)
+    }
+}
+
+/// How a filter reads its scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::execution::interpreter) enum SubstringChoice {
+    /// Verify every scope row.
+    Scan,
+    /// Verify the first `prefix` scope rows, then the candidates past them.
+    Index { prefix: u64 },
+}
+
+/// The substring leaves of a filter, resolved for one request.
+enum Resolved {
+    /// Every scope row is a candidate.
+    All,
+    Leaf(Box<ResolvedLeaf>),
+    And(Vec<Resolved>),
+    Or(Vec<Resolved>),
+}
+
+struct ResolvedLeaf {
+    generation: Arc<dyn SubstringGeneration>,
+    scheme: helix_grep::gram::Scheme,
+    grams: LeafGrams,
+    pending: RoaringTreemap,
+}
+
+impl Resolved {
+    fn and(operands: Vec<Self>) -> Self {
+        let mut operands = operands
+            .into_iter()
+            .filter(|operand| !matches!(operand, Self::All))
+            .collect::<Vec<_>>();
+        match operands.len() {
+            0 => Self::All,
+            1 => operands.pop().expect("one operand"),
+            _ => Self::And(operands),
+        }
+    }
+
+    fn or(operands: Vec<Self>) -> Self {
+        match operands.iter().any(|operand| matches!(operand, Self::All)) {
+            true => Self::All,
+            false => Self::Or(operands),
+        }
+    }
+
+    fn leaves(&self) -> Vec<&ResolvedLeaf> {
+        match self {
+            Self::All => Vec::new(),
+            Self::Leaf(leaf) => vec![leaf],
+            Self::And(operands) | Self::Or(operands) => {
+                operands.iter().flat_map(Self::leaves).collect()
+            }
+        }
+    }
+
+    /// Reading the index, before verifying its candidates: the term and
+    /// postings reads and split opens of every leaf, and verifying the
+    /// pending entities in the scope.
+    fn index_cost(&self, scope: &RoaringTreemap) -> Duration {
+        let parallel = u32::try_from(SPLIT_FANOUT.min(available_cpus())).unwrap_or(1);
+        self.leaves()
+            .into_iter()
+            .map(|leaf| {
+                let splits = u32::try_from(leaf.generation.split_count()).unwrap_or(u32::MAX);
+                let lookups = u32::try_from(leaf.grams.lookups()).unwrap_or(u32::MAX);
+                let pending =
+                    u32::try_from(leaf.pending.intersection_len(scope)).unwrap_or(u32::MAX);
+                LOOKUP_COST
+                    .saturating_mul(splits.saturating_mul(lookups))
+                    .checked_div(parallel)
+                    .unwrap_or(Duration::MAX)
+                    .saturating_add(OPEN_COST.saturating_mul(splits))
+                    .saturating_add(ROW_COST.saturating_mul(pending))
+            })
+            .fold(Duration::ZERO, Duration::saturating_add)
+    }
+}
+
+fn available_cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+}
+
+/// The choice for `scope_rows` rows given the index cost: the index wins only
+/// when verifying the scope costs more, and then verifies a prefix as long as
+/// the index read first.
+pub(in crate::execution::interpreter) fn choose(
+    scope_rows: u64,
+    index_cost: Duration,
+) -> SubstringChoice {
+    let scan_cost = ROW_COST.saturating_mul(u32::try_from(scope_rows).unwrap_or(u32::MAX));
+    if scan_cost <= index_cost {
+        return SubstringChoice::Scan;
+    }
+    let prefix = index_cost.as_nanos().div_ceil(ROW_COST.as_nanos());
+    SubstringChoice::Index {
+        prefix: u64::try_from(prefix).unwrap_or(u64::MAX),
+    }
+}
+
+/// Rows of one substring filter, produced on demand.
+pub(in crate::execution::interpreter) struct SubstringRows {
+    keyspace: exec::ElementKeyspace,
+    residual: ir::PredicatePlan,
+    timings: Arc<SubstringTimingCells>,
+    phase: Phase,
+    /// Verified rows not yet returned, in order.
+    ready: VecDeque<ExecutionRow>,
+    /// IDs the next unbounded verification batch reads.
+    batch: usize,
+    /// The index was chosen and not read yet.
+    index_unread: bool,
+    /// The request's memory reservation for the scope, held as long as the
+    /// scope is.
+    _scope_memory: Option<crate::query_resources::Reservation>,
+}
+
+enum Phase {
+    /// Verify scope IDs in order. With `index`, at most `remaining` more
+    /// before the index is read for the IDs past `last`.
+    Scope {
+        ids: ScopeIds,
+        index: Option<Box<Deferred>>,
+        remaining: u64,
+        last: Option<u64>,
+    },
+    /// Verify these candidates.
+    Candidates(roaring::treemap::IntoIter),
+    Done,
+}
+
+/// Scope IDs a phase verifies: the whole scope, or the prefix of an index
+/// read, copied out so the scope itself stays with the deferred read.
+enum ScopeIds {
+    All(roaring::treemap::IntoIter),
+    Prefix(std::vec::IntoIter<u64>),
+}
+
+impl Iterator for ScopeIds {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        match self {
+            Self::All(ids) => ids.next(),
+            Self::Prefix(ids) => ids.next(),
+        }
+    }
+}
+
+/// The index read a prefix defers.
+struct Deferred {
+    resolved: Resolved,
+    scope: RoaringTreemap,
+}
+
+impl SubstringRows {
+    /// Resolve `query`'s leaves and the scope, and choose how to read it.
+    pub(in crate::execution::interpreter) async fn open(
+        ctx: &ExecutionContext<'_>,
+        keyspace: exec::ElementKeyspace,
+        scope: crate::query_resources::bitmap::Bitmap,
+        query: &ir::SubstringQueryPlan,
+        residual: &ir::PredicatePlan,
+    ) -> Result<SubstringRows> {
+        let (scope, scope_memory) = scope.into_parts();
+        let timings = Arc::clone(&ctx.substring_timings);
+        let resolved = match ctx.active_write_tx() {
+            // Staged writes are in no queue a request reads.
+            Some(_) => Resolved::All,
+            None if scope.is_empty() => Resolved::All,
+            None => resolve(ctx, query).await?,
+        };
+        let choice = match &resolved {
+            Resolved::All => SubstringChoice::Scan,
+            resolved => choose(scope.len(), resolved.index_cost(&scope)),
+        };
+        let phase = match choice {
+            SubstringChoice::Scan => {
+                timings.scan.fetch_add(1, Ordering::Relaxed);
+                Phase::Scope {
+                    ids: ScopeIds::All(scope.into_iter()),
+                    index: None,
+                    remaining: u64::MAX,
+                    last: None,
+                }
+            }
+            SubstringChoice::Index { prefix } => {
+                timings.index.fetch_add(1, Ordering::Relaxed);
+                Phase::Scope {
+                    ids: ScopeIds::Prefix(
+                        scope
+                            .iter()
+                            .take(usize::try_from(prefix).unwrap_or(usize::MAX))
+                            .collect::<Vec<_>>()
+                            .into_iter(),
+                    ),
+                    index: Some(Box::new(Deferred { resolved, scope })),
+                    remaining: prefix,
+                    last: None,
+                }
+            }
+        };
+        Ok(Self {
+            keyspace,
+            residual: residual.clone(),
+            timings,
+            index_unread: matches!(choice, SubstringChoice::Index { .. }),
+            _scope_memory: scope_memory,
+            phase,
+            ready: VecDeque::new(),
+            batch: VERIFY_BATCH_GROWTH,
+        })
+    }
+
+    /// The next accepted row, verifying at most `demand` more rows' worth
+    /// of IDs per batch when the consumer's demand is known.
+    pub(in crate::execution::interpreter) async fn next(
+        &mut self,
+        ctx: &ExecutionContext<'_>,
+        demand: Option<usize>,
+    ) -> Result<Option<ExecutionRow>> {
+        loop {
+            if let Some(row) = self.ready.pop_front() {
+                return Ok(Some(row));
+            }
+            ctx.check_execution_deadline()?;
+            let wanted = match demand {
+                Some(demand) => demand.clamp(1, VERIFY_BATCH_ROWS),
+                None => {
+                    let wanted = self.batch;
+                    self.batch = wanted
+                        .saturating_mul(VERIFY_BATCH_GROWTH)
+                        .min(VERIFY_BATCH_ROWS);
+                    wanted
+                }
+            };
+            let ids = match &mut self.phase {
+                Phase::Done => return Ok(None),
+                Phase::Candidates(ids) => ids.by_ref().take(wanted).collect::<Vec<_>>(),
+                Phase::Scope {
+                    ids,
+                    index,
+                    remaining,
+                    last,
+                } => {
+                    let take = u64::try_from(wanted).unwrap_or(u64::MAX).min(*remaining);
+                    let batch = ids
+                        .by_ref()
+                        .take(usize::try_from(take).unwrap_or(usize::MAX))
+                        .collect::<Vec<_>>();
+                    let Some(&batch_last) = batch.last() else {
+                        // The prefix is verified, or the scope ran out: the
+                        // index, if chosen, reads the scope past the prefix.
+                        let after = *last;
+                        self.phase = match index.take() {
+                            Some(deferred) => {
+                                self.index_unread = false;
+                                Self::past_prefix(ctx, *deferred, after, &self.timings).await?
+                            }
+                            None => Phase::Done,
+                        };
+                        continue;
+                    };
+                    *remaining -= u64::try_from(batch.len()).unwrap_or(u64::MAX);
+                    *last = Some(batch_last);
+                    batch
+                }
+            };
+            if ids.is_empty() {
+                self.phase = Phase::Done;
+                continue;
+            }
+            let started = Instant::now();
+            let rows = ids
+                .into_iter()
+                .map(|id| ExecutionRow::current(super::kv::element_ref(self.keyspace, id)))
+                .collect::<Vec<_>>();
+            let kept = ctx
+                .retain_rows(rows, |_| stream::RowDecision::Evaluate(&self.residual))
+                .await?;
+            SubstringTimingCells::add_time(&self.timings.verify, started);
+            self.ready.extend(kept);
+        }
+    }
+
+    /// The phase after the prefix: the candidates past `after`, or the rest
+    /// of the scope when the plan turns out too dense for its postings.
+    async fn past_prefix(
+        ctx: &ExecutionContext<'_>,
+        deferred: Deferred,
+        after: Option<u64>,
+        timings: &SubstringTimingCells,
+    ) -> Result<Phase> {
+        let mut rest = deferred.scope;
+        if let Some(after) = after {
+            rest.remove_range(..=after);
+        }
+        if rest.is_empty() {
+            return Ok(Phase::Done);
+        }
+        Ok(
+            match candidates(ctx, &deferred.resolved, &rest, timings).await? {
+                Some(candidates) => {
+                    timings
+                        .candidates
+                        .fetch_add(candidates.len(), Ordering::Relaxed);
+                    Phase::Candidates(candidates.into_iter())
+                }
+                None => Phase::Scope {
+                    ids: ScopeIds::All(rest.into_iter()),
+                    index: None,
+                    remaining: u64::MAX,
+                    last: None,
+                },
+            },
+        )
+    }
+}
+
+impl Drop for SubstringRows {
+    /// A filter that chose the index and never read it was served by its
+    /// prefix alone.
+    fn drop(&mut self) {
+        if self.index_unread {
+            self.timings.prefix.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Resolve every leaf of `query` for this request.
+async fn resolve(ctx: &ExecutionContext<'_>, query: &ir::SubstringQueryPlan) -> Result<Resolved> {
+    let Some(source) = ctx.db.substring_candidate_source() else {
+        return Ok(Resolved::All);
+    };
+    resolve_with(ctx, source.as_ref(), query).await
+}
+
+fn resolve_with<'a>(
+    ctx: &'a ExecutionContext<'_>,
+    source: &'a dyn SubstringCandidateSource,
+    query: &'a ir::SubstringQueryPlan,
+) -> futures::future::BoxFuture<'a, Result<Resolved>> {
+    Box::pin(async move {
+        match query {
+            ir::SubstringQueryPlan::Leaf(leaf) => resolve_leaf(ctx, source, leaf).await,
+            ir::SubstringQueryPlan::And(operands) => {
+                let mut resolved = Vec::new();
+                for operand in operands.iter() {
+                    resolved.push(resolve_with(ctx, source, operand).await?);
+                }
+                Ok(Resolved::and(resolved))
+            }
+            ir::SubstringQueryPlan::Or(operands) => {
+                let mut resolved = Vec::new();
+                for operand in operands.iter() {
+                    match resolve_with(ctx, source, operand).await? {
+                        Resolved::All => return Ok(Resolved::All),
+                        operand => resolved.push(operand),
+                    }
+                }
+                Ok(Resolved::or(resolved))
+            }
+        }
+    })
+}
+
+async fn resolve_leaf(
+    ctx: &ExecutionContext<'_>,
+    source: &dyn SubstringCandidateSource,
+    leaf: &ir::SubstringLeafPlan,
+) -> Result<Resolved> {
+    let text = match &leaf.pattern.text {
+        ir::SubstringPatternText::Text(text) => text.clone(),
+        ir::SubstringPatternText::Param(name) => match ctx.param_value(name) {
+            Ok(DbPropertyValue::String(text)) => text,
+            // A missing parameter, or one that is not text, is the
+            // evaluator's to report or to reject on every row.
+            Ok(_) | Err(_) => return Ok(Resolved::All),
+        },
+    };
+    let Some(query) = leaf.pattern.gram_query(&text) else {
+        return Ok(Resolved::All);
+    };
+    let grams = LeafGrams::new(&query);
+    if grams == LeafGrams::Everything {
+        return Ok(Resolved::All);
+    }
+    let request = SubstringRequest { context: ctx };
+    let Some(generation) = source.generation(request, &leaf.key, &leaf.index).await? else {
+        return Ok(Resolved::All);
+    };
+    let pending = generation.pending().await?;
+    Ok(Resolved::Leaf(Box::new(ResolvedLeaf {
+        generation,
+        scheme: leaf.index.scheme,
+        grams,
+        pending,
+    })))
+}
+
+/// The scope rows that may satisfy `resolved`, or `None` when the estimated
+/// candidates are too dense for the postings to pay off.
+async fn candidates(
+    ctx: &ExecutionContext<'_>,
+    resolved: &Resolved,
+    scope: &RoaringTreemap,
+    timings: &SubstringTimingCells,
+) -> Result<Option<RoaringTreemap>> {
+    let mut leaves = Vec::new();
+    for leaf in resolved.leaves() {
+        leaves.push(read_terms(ctx, leaf, timings).await?);
+    }
+    let label_docs = leaves
+        .iter()
+        .map(|leaf| leaf.docs)
+        .max()
+        .unwrap_or(0)
+        .max(scope.len());
+    let mut estimates = leaves.iter().map(|leaf| leaf.estimate);
+    let estimate = estimate(resolved, &mut estimates);
+    // Spread over the label's documents, the scope's share of the estimate.
+    let in_scope = u128::from(estimate) * u128::from(scope.len()) / u128::from(label_docs.max(1));
+    if in_scope * 10 >= u128::from(scope.len()) * u128::from(DENSE_SCOPE) {
+        return Ok(None);
+    }
+    let mut sets = Vec::new();
+    for (leaf, terms) in resolved.leaves().into_iter().zip(leaves) {
+        timings
+            .pending
+            .fetch_add(leaf.pending.intersection_len(scope), Ordering::Relaxed);
+        let mut set = read_postings(ctx, terms, timings).await?;
+        set |= &leaf.pending;
+        sets.push(set);
+    }
+    let mut sets = sets.into_iter();
+    let mut candidates = combine(resolved, &mut sets);
+    candidates &= scope;
+    Ok(Some(candidates))
+}
+
+/// The estimate of `resolved` from its leaves' estimates, in leaf order.
+fn estimate(resolved: &Resolved, leaves: &mut impl Iterator<Item = u64>) -> u64 {
+    match resolved {
+        Resolved::All => u64::MAX,
+        Resolved::Leaf(_) => leaves.next().expect("one estimate per leaf"),
+        Resolved::And(operands) => operands
+            .iter()
+            .map(|operand| estimate(operand, leaves))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .min()
+            .unwrap_or(u64::MAX),
+        Resolved::Or(operands) => operands
+            .iter()
+            .map(|operand| estimate(operand, leaves))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .fold(0, u64::saturating_add),
+    }
+}
+
+/// The candidates of `resolved` from its leaves' sets, in leaf order.
+fn combine(
+    resolved: &Resolved,
+    leaves: &mut impl Iterator<Item = RoaringTreemap>,
+) -> RoaringTreemap {
+    match resolved {
+        Resolved::All => unreachable!("an All query is verified by scanning"),
+        Resolved::Leaf(_) => leaves.next().expect("one set per leaf"),
+        Resolved::And(operands) => operands
+            .iter()
+            .map(|operand| combine(operand, leaves))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .reduce(|left, right| left & right)
+            .unwrap_or_default(),
+        Resolved::Or(operands) => operands
+            .iter()
+            .map(|operand| combine(operand, leaves))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .fold(RoaringTreemap::new(), |left, right| left | right),
+    }
+}
+
+/// One leaf after its term pass: per split, what to read postings for.
+struct LeafTerms {
+    splits: Vec<(
+        Arc<dyn SubstringSplit>,
+        SubstringSplitFields,
+        Option<GramTree>,
+    )>,
+    docs: u64,
+    estimate: u64,
+}
+
+async fn read_terms(
+    ctx: &ExecutionContext<'_>,
+    leaf: &ResolvedLeaf,
+    timings: &SubstringTimingCells,
+) -> Result<LeafTerms> {
+    let LeafGrams::Tree(tree) = &leaf.grams else {
+        // A pattern that matches nothing has only its pending candidates.
+        return Ok(LeafTerms {
+            splits: Vec::new(),
+            docs: 0,
+            estimate: 0,
+        });
+    };
+    let started = Instant::now();
+    let splits = leaf.generation.open_splits().await?;
+    SubstringTimingCells::add_time(&timings.open, started);
+    let started = Instant::now();
+    let scheme = leaf.scheme;
+    let reads = splits
+        .into_iter()
+        .map(|split| {
+            let tree = tree.clone();
+            let control = ctx.execution_control.clone();
+            async move {
+                let searcher = split.searcher();
+                let fields = SubstringSplitFields::of(&searcher.schema(), scheme)?;
+                split.warm(&collect::terms(fields, &tree)).await?;
+                let terms = super::run_blocking(&control, move |probe| {
+                    probe.check()?;
+                    collect::term_pass(&searcher, fields, &tree)
+                })
+                .await?;
+                Ok::<_, HelixDbError>((split, fields, terms))
+            }
+            .boxed()
+        })
+        .collect::<Vec<_>>();
+    let read = futures::stream::iter(reads)
+        .buffer_unordered(SPLIT_FANOUT)
+        .try_collect::<Vec<_>>()
+        .await?;
+    SubstringTimingCells::add_time(&timings.terms, started);
+    Ok(LeafTerms {
+        docs: read.iter().map(|(_, _, terms)| terms.docs).sum(),
+        estimate: read
+            .iter()
+            .map(|(_, _, terms)| terms.estimate)
+            .fold(0, u64::saturating_add),
+        splits: read
+            .into_iter()
+            .map(|(split, fields, terms)| (split, fields, terms.cut))
+            .collect(),
+    })
+}
+
+async fn read_postings(
+    ctx: &ExecutionContext<'_>,
+    terms: LeafTerms,
+    timings: &SubstringTimingCells,
+) -> Result<RoaringTreemap> {
+    let started = Instant::now();
+    let reads = terms
+        .splits
+        .into_iter()
+        .filter_map(|(split, fields, cut)| {
+            let cut = cut?;
+            let control = ctx.execution_control.clone();
+            Some(
+                async move {
+                    super::run_blocking(&control, move |probe| {
+                        probe.check()?;
+                        collect::postings_pass(&split.searcher(), fields, &cut)
+                    })
+                    .await
+                }
+                .boxed(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let sets = futures::stream::iter(reads)
+        .buffer_unordered(SPLIT_FANOUT)
+        .try_collect::<Vec<_>>()
+        .await?;
+    SubstringTimingCells::add_time(&timings.postings, started);
+    Ok(sets
+        .into_iter()
+        .fold(RoaringTreemap::new(), |left, right| left | right))
+}
+
+impl ExecutionContext<'_> {
+    /// Open the rows of one substring filter.
+    pub(in crate::execution::interpreter) async fn open_substring_rows(
+        &self,
+        plan: &exec::ExecAccessPlan,
+    ) -> Result<SubstringRows> {
+        let (keyspace, scope, query, residual) = match plan {
+            exec::ExecAccessPlan::Node(exec::ExecNodeAccessPlan::Substring {
+                scope,
+                query,
+                residual,
+            }) => (
+                exec::ElementKeyspace::NodeProperty,
+                match scope {
+                    exec::ExecNodeSubstringScope::Label(label) => {
+                        self.lookup_equality_index_set(
+                            "$label",
+                            &DbPropertyValue::String(label.to_string()),
+                        )
+                        .await?
+                    }
+                    exec::ExecNodeSubstringScope::Set(set) => {
+                        self.node_secondary_bitmap(set).await?
+                    }
+                },
+                query,
+                residual,
+            ),
+            exec::ExecAccessPlan::Edge(exec::ExecEdgeAccessPlan::Substring {
+                scope,
+                query,
+                residual,
+            }) => (
+                exec::ElementKeyspace::EdgeEndpoints,
+                match scope {
+                    exec::ExecEdgeSubstringScope::Label(label) => {
+                        self.lookup_global_edge_label_index(label.as_ref()).await?
+                    }
+                    exec::ExecEdgeSubstringScope::Set(set) => {
+                        self.edge_secondary_bitmap(set).await?
+                    }
+                },
+                query,
+                residual,
+            ),
+            _ => {
+                return Err(HelixDbError::InvariantViolation(
+                    "substring rows opened for another access".into(),
+                ))
+            }
+        };
+        SubstringRows::open(self, keyspace, scope, query, residual).await
+    }
+}

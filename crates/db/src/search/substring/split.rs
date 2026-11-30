@@ -45,7 +45,7 @@ use tantivy::{Index, IndexSettings, SingleSegmentIndexWriter, TantivyDocument};
 use crate::error::HelixDbError;
 use crate::search::text::{build_split_bundle_from_directory, BuiltTextSplit};
 
-const ENTITY_ID_FIELD: &str = "entity_id";
+pub(crate) const ENTITY_ID_FIELD: &str = "entity_id";
 const LOGICAL_VERSION_FIELD: &str = "logical_version";
 const GRAM_EXACT_FIELD: &str = "gram_exact";
 const GRAM_FOLDED_FIELD: &str = "gram_folded";

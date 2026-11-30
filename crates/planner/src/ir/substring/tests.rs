@@ -133,8 +133,6 @@ fn nothing_indexable_derives_no_filter() {
         // Fewer than three scalars: no gram.
         Predicate::contains("payload", "ab"),
         Predicate::matches("payload", GrepPattern::regex(r"\w+")),
-        // A regex the parser rejects is the evaluator's to report.
-        Predicate::matches("payload", GrepPattern::regex("(")),
         // No index on the property, or a row-local value.
         Predicate::contains("body", "timeout"),
         Predicate::contains("$id", "timeout"),
