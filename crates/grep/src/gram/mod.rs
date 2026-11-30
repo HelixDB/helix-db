@@ -13,6 +13,11 @@
 //!   text the pattern matches satisfies it ([`GramQuery::eval`]). It may also
 //!   admit documents the pattern does not match, so the caller verifies every
 //!   candidate. It never rejects one the pattern matches.
+//! - [`GramQuery::literal`] plans a literal (`Contains`, a grep literal,
+//!   `StartsWith`, `EndsWith`, each with or without `(?i)`) without parsing
+//!   it; [`plan`] plans any pattern from its [`crate::parse_pattern`] HIR, for
+//!   unanchored search and for full matches (`=~`) alike. The grams record no
+//!   position, so a prefix or suffix test plans as the literal it contains.
 //! - The fold and the packing are frozen. A different fold or packing is a new
 //!   scheme byte and a rebuild, never an edit of V1.
 //!
@@ -23,9 +28,18 @@
 //! assert!(GramQuery::literal("NCT0123", false).eval(&document));
 //! assert!(GramQuery::literal("nct0123", true).eval(&document));
 //! assert!(!GramQuery::literal("NCT9", false).eval(&document));
+//!
+//! let hir = helix_grep::parse_pattern(helix_grep::Pattern {
+//!     kind: helix_grep::PatternKind::Regex,
+//!     text: r"(?i)nct\d{8}",
+//!     case_insensitive: false,
+//! })
+//! .unwrap();
+//! assert!(gram::plan(&hir).eval(&document));
 //! ```
 
 mod fold_v1;
+mod plan;
 mod query;
 mod simplify;
 #[cfg(test)]
@@ -34,6 +48,7 @@ mod tests;
 use std::fmt;
 
 pub use fold_v1::fold_v1;
+pub use plan::plan;
 pub use query::{GramQuery, Operands};
 
 /// Leaves a finished plan may spend on `Or` operands. Gram operands of the

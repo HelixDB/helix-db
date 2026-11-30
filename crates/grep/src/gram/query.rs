@@ -71,7 +71,7 @@ impl GramQuery {
     ///   (`brca1` reads `CA0`). R-a keeps the exact gram of a window without
     ///   cased scalars. If regex-syntax and [`super::fold_v1`] ever disagree on
     ///   a case pair, the preimages fold to several grams and the window keeps
-    ///   its exact `Or` instead of losing a preimage.
+    ///   an `Or` over all of them instead of losing a preimage.
     ///
     /// ```
     /// use helix_grep::gram::GramQuery;
@@ -261,6 +261,13 @@ pub(crate) fn and(items: impl IntoIterator<Item = GramQuery>) -> GramQuery {
     };
     operands.sort();
     operands.dedup();
+    if !operands
+        .iter()
+        .any(|operand| matches!(operand, GramQuery::Or(_)))
+    {
+        // Nothing to absorb, and a long literal stays linear to normalise.
+        return collapse(operands, GramQuery::All, GramQuery::And);
+    }
     let grams = operands
         .iter()
         .filter(|operand| matches!(operand, GramQuery::Gram(_)))
