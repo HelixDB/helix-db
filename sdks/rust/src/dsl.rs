@@ -133,23 +133,22 @@ pub mod __private {
             Field(&'v str),
         }
         /// The declaration a shape needs, or `None` when it holds no datetime.
-        fn lower(shape: &Shape<'_>) -> Option<crate::QueryParamType> {
+        fn lower(shape: &Shape<'_>) -> Result<Option<crate::QueryParamType>, crate::QueryError> {
             match shape {
-                Shape::Unconstrained | Shape::Null | Shape::Plain => None,
-                Shape::DateTime => Some(crate::QueryParamType::DateTime),
+                Shape::Unconstrained | Shape::Null | Shape::Plain => Ok(None),
+                Shape::DateTime => Ok(Some(crate::QueryParamType::DateTime)),
                 Shape::Array(element) => {
-                    lower(element).map(|ty| crate::QueryParamType::Array(Box::new(ty)))
+                    lower(element).map(|ty| ty.map(|ty| crate::QueryParamType::Array(Box::new(ty))))
                 }
-                Shape::Nullable(inner) => {
-                    lower(inner).map(|ty| crate::QueryParamType::Nullable(Box::new(ty)))
-                }
+                Shape::Nullable(inner) => lower(inner)
+                    .map(|ty| ty.map(|ty| crate::QueryParamType::Nullable(Box::new(ty)))),
                 Shape::Object(fields) => {
-                    let types = fields
-                        .iter()
-                        .map(|(field, shape)| (*field, shape, lower(shape)))
-                        .collect::<Vec<_>>();
+                    let mut types = Vec::with_capacity(fields.len());
+                    for (field, shape) in fields {
+                        types.push((*field, shape, lower(shape)?));
+                    }
                     if types.iter().all(|(_, _, ty)| ty.is_none()) {
-                        return None;
+                        return Ok(None);
                     }
                     // A field `null` or omitted in some rows is declared
                     // nullable, so the server accepts it omitted too.
@@ -164,9 +163,8 @@ pub mod __private {
                                 ),
                                 _ => (field, ty.unwrap_or(crate::QueryParamType::Value)),
                             }
-                        }))
-                        .expect("an object's field names are distinct and at least one is typed");
-                    Some(crate::QueryParamType::Record(fields))
+                        }))?;
+                    Ok(Some(crate::QueryParamType::Record(fields)))
                 }
             }
         }
@@ -205,7 +203,7 @@ pub mod __private {
                     let earlier = Shape::Array(joined.clone());
                     join(*joined, *next)
                         .map(|element| Shape::Array(Box::new(element)))
-                        .map_err(|_| match lower(&earlier) {
+                        .map_err(|_| match lower(&earlier).ok().flatten() {
                             Some(expected) => Conflict {
                                 fields: Vec::new(),
                                 expected,
@@ -242,27 +240,29 @@ pub mod __private {
                     .map(Shape::Object),
                 // Differing shapes fit `value` together unless one needs a
                 // datetime declared.
-                (joined, next) => match (lower(&joined), lower(&next)) {
-                    (None, None) => Ok(Shape::Plain),
-                    (Some(expected), _) => Err(Conflict {
-                        fields: Vec::new(),
-                        expected,
-                        actual: match next {
-                            Shape::DateTime => "date_time",
-                            Shape::Array(_) => "array",
-                            Shape::Object(_) => "object",
-                            Shape::Unconstrained
-                            | Shape::Null
-                            | Shape::Plain
-                            | Shape::Nullable(_) => "a value without datetimes",
-                        },
-                    }),
-                    (None, Some(_)) => Err(Conflict {
-                        fields: Vec::new(),
-                        expected: crate::QueryParamType::Value,
-                        actual: "a datetime where earlier elements hold none",
-                    }),
-                },
+                (joined, next) => {
+                    match (lower(&joined).ok().flatten(), lower(&next).ok().flatten()) {
+                        (None, None) => Ok(Shape::Plain),
+                        (Some(expected), _) => Err(Conflict {
+                            fields: Vec::new(),
+                            expected,
+                            actual: match next {
+                                Shape::DateTime => "date_time",
+                                Shape::Array(_) => "array",
+                                Shape::Object(_) => "object",
+                                Shape::Unconstrained
+                                | Shape::Null
+                                | Shape::Plain
+                                | Shape::Nullable(_) => "a value without datetimes",
+                            },
+                        }),
+                        (None, Some(_)) => Err(Conflict {
+                            fields: Vec::new(),
+                            expected: crate::QueryParamType::Value,
+                            actual: "a datetime where earlier elements hold none",
+                        }),
+                    }
+                }
             }
         }
         fn shape<'v>(
@@ -323,7 +323,7 @@ pub mod __private {
                     .map(|element| Shape::Array(Box::new(element))),
             }
         }
-        Ok(lower(&shape(value, name, &mut Vec::new())?).unwrap_or(declared))
+        Ok(lower(&shape(value, name, &mut Vec::new())?)?.unwrap_or(declared))
     }
 }
 
