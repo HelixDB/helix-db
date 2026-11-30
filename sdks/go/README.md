@@ -6,7 +6,7 @@ ships the operation-tree query builder and HTTP client.
 ## Install
 
 ```sh
-go get github.com/helixdb/helix-db/sdks/go@v0.3.1
+go get github.com/helixdb/helix-db/sdks/go@v0.4.0
 ```
 
 ```go

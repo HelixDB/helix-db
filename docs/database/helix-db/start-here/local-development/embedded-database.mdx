@@ -18,8 +18,8 @@ Install the SDK and its embedded runtime.
 <CodeGroup>
 
 ```bash Rust
-# crates.io helix-db 3.0.0 has no `embedded` feature, so build it from the repository.
-cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.7.0 --features embedded
+# The crates.io helix-db crate has no `embedded` feature, so build it from the repository.
+cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.8.0 --features embedded
 ```
 
 ```bash TypeScript
@@ -27,7 +27,7 @@ npm install @helix-db/helix-db @helix-db/helix-db-embedded
 ```
 
 ```bash Go
-# Not available: Go v0.3.1 ships no embedded runtime. See below.
+# Not available: Go v0.4.0 ships no embedded runtime. See below.
 ```
 
 ```bash Python
@@ -36,11 +36,11 @@ python -m pip install helix-db helix-db-embedded
 
 </CodeGroup>
 
-- **Rust** compiles the engine from source; use a current stable toolchain. `v3.7.0` is
-  the CLI release that defaults to image v0.0.16. Its SDK is newer than the crates.io
-  3.0.0 release the [Rust SDK guide](/database/helix-db/start-here/sdk-setup/rust-project-setup)
-  describes.
-- **Go** v0.3.1 publishes no native bindings: `NewEmbeddedClient` and
+- **Rust** compiles the engine from source; use a current stable toolchain. `v3.8.0` is
+  the CLI release that defaults to image v0.0.19. Its SDK matches the crates.io 4.0.0
+  release the [Rust SDK guide](/database/helix-db/start-here/sdk-setup/rust-project-setup)
+  describes, plus the `embedded` feature.
+- **Go** v0.4.0 publishes no native bindings: `NewEmbeddedClient` and
   `NewEmbeddedReaderClient` return `ErrNativeBindingsUnavailable`. Use the Go HTTP
   client with a [local server](/database/helix-db/start-here/local-development/local-server).
 
@@ -68,7 +68,7 @@ const client = await Client.embedded({
 ```
 
 ```go Go
-// Go v0.3.1 returns ErrNativeBindingsUnavailable; see Install.
+// Go v0.4.0 returns ErrNativeBindingsUnavailable; see Install.
 client, err := helix.NewEmbeddedClient(
 	helix.DiskSource{Root: "/data/helix", Database: "app"},
 )
@@ -236,7 +236,7 @@ const reader = await Client.embeddedReader({
 ```
 
 ```go Go
-// Go v0.3.1 returns ErrNativeBindingsUnavailable; see Install.
+// Go v0.4.0 returns ErrNativeBindingsUnavailable; see Install.
 reader, err := helix.NewEmbeddedReaderClient(
 	helix.DiskSource{Root: "/data/helix", Database: "app"},
 )

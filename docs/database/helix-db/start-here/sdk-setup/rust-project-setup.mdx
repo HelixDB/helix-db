@@ -19,14 +19,14 @@ The package is published as `helix-db` and imported as `helix_db`.
 ## Install
 
 ```bash
-cargo add helix-db@3.0.0
+cargo add helix-db@4.0.0
 ```
 
 Or add the dependency directly:
 
 ```toml Cargo.toml
 [dependencies]
-helix-db = "3.0.0"
+helix-db = "4.0.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -89,10 +89,10 @@ The crates.io release has no `embedded` feature. Depend on the repository instea
 replacing any crates.io `helix-db` dependency:
 
 ```bash
-cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.7.0 --features embedded
+cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.8.0 --features embedded
 ```
 
-This builds the engine from source, and its SDK is newer than 3.0.0. See
+This builds the engine from source; its SDK matches 4.0.0 plus the `embedded` feature. See
 [Embedded database](/database/helix-db/start-here/local-development/embedded-database)
 for storage, cache, and handle configuration.
 

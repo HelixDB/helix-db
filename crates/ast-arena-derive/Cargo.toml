@@ -3,6 +3,8 @@ name = "helix-ast-arena-derive"
 version = "0.1.0"
 edition = "2024"
 description = "Generates helix-ast's arena-backed mirrors of its owned request types"
+license = "Apache-2.0"
+repository = "https://github.com/helixdb/helix-db/tree/main/crates/ast-arena-derive"
 
 [lib]
 proc-macro = true
