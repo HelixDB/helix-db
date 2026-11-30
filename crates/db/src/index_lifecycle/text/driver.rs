@@ -783,26 +783,42 @@ impl IndexOperationDriver for TextIndexDriver {
         limits: SearchIndexBatchLimits,
     ) -> Result<IndexOperationStepExecution> {
         let record = load_operation_index(transaction, scope, operation).await?;
-        let ValidatedDynamicIndexDefinition::Text(_) = record.definition() else {
-            return Err(corruption("text operation loaded another family"));
-        };
+        let definition = super::TextLifecycleDefinition::of(record.definition())
+            .ok_or_else(|| corruption("text operation loaded another family"))?;
         let result = match operation.progress() {
             IndexOperationProgress::TextBuild(TextBuildProgress::Constructing(
                 TextBuildStage::ScanSource(progress),
             )) => {
                 let source = db.begin(IsolationLevel::Snapshot).await?;
-                scan_source(
-                    &source,
-                    transaction,
-                    scope,
-                    operation,
-                    &record,
-                    progress,
-                    limits,
-                    self.document_limits,
-                    self.scan_tuning,
-                )
-                .await
+                match definition {
+                    super::TextLifecycleDefinition::Ranked(_) => {
+                        scan_source(
+                            &source,
+                            transaction,
+                            scope,
+                            operation,
+                            &record,
+                            progress,
+                            limits,
+                            self.document_limits,
+                            self.scan_tuning,
+                        )
+                        .await
+                    }
+                    super::TextLifecycleDefinition::Substring(definition) => {
+                        substring::scan_source(
+                            &source,
+                            transaction,
+                            scope,
+                            operation,
+                            definition,
+                            progress,
+                            limits,
+                            self.scan_tuning,
+                        )
+                        .await
+                    }
+                }
             }
             IndexOperationProgress::TextBuild(TextBuildProgress::Constructing(
                 TextBuildStage::CatchUp(progress),
@@ -932,11 +948,8 @@ async fn prepare_partition_step_with_scan_tuning(
     };
     let snapshot = db.begin(IsolationLevel::Snapshot).await?;
     let record = load_operation_index(&snapshot, scope, operation).await?;
-    let ValidatedDynamicIndexDefinition::Text(definition) = record.definition() else {
-        return Err(corruption(
-            "text partition preparation loaded another family",
-        ));
-    };
+    let definition = super::TextLifecycleDefinition::of(record.definition())
+        .ok_or_else(|| corruption("text partition preparation loaded another family"))?;
     let prepared = scan_partition_documents(
         &snapshot,
         scope,
@@ -1017,7 +1030,7 @@ async fn prepare_partition_step_with_scan_tuning(
 async fn prepare_build_upload(
     operation: &IndexOperationRecord,
     scope: DataScope,
-    definition: &ValidatedTextIndexDefinition,
+    definition: super::TextLifecycleDefinition<'_>,
     limits: SearchIndexBatchLimits,
     runtime: &TextStorageRuntime,
     input: PreparedTextSplitInput,
@@ -1027,17 +1040,52 @@ async fn prepare_build_upload(
             "text split preparation requires an exact claimed operation",
         ));
     };
-    let runtime_definition = definition.to_runtime();
     let documents = input.documents;
-    let unpublished = tokio::task::spawn_blocking(move || {
-        crate::search::text::build_documents_as_split(&runtime_definition, &documents)
-    })
-    .await
-    .map_err(|error| corruption(format!("text split construction task failed: {error}")))??
-    .ok_or_else(|| corruption("non-empty text build batch produced no split"))?;
-    let (payload, runtime_split, pruning) = unpublished.into_parts();
+    // A ranked split is bounded by the build transaction's output; a
+    // substring split, which no transaction carries, by its own ceiling.
+    let ((payload, split), payload_limit) = match definition {
+        super::TextLifecycleDefinition::Ranked(definition) => {
+            let runtime_definition = definition.to_runtime();
+            let unpublished = tokio::task::spawn_blocking(move || {
+                crate::search::text::build_documents_as_split(&runtime_definition, &documents)
+            })
+            .await
+            .map_err(|error| corruption(format!("text split construction task failed: {error}")))??
+            .ok_or_else(|| corruption("non-empty text build batch produced no split"))?;
+            let (payload, runtime_split, pruning) = unpublished.into_parts();
+            let split = work::SplitRef::try_new(
+                work::BlobRef::new(runtime_split.blob.sha256, runtime_split.blob.size_bytes),
+                runtime_split.footer_offset,
+                runtime_split.footer_len,
+                runtime_split.hotcache_len,
+                runtime_split.total_size_bytes,
+                pruning,
+            )
+            .map_err(work_error)?;
+            ((payload, split), limits.max_output_bytes().get())
+        }
+        super::TextLifecycleDefinition::Substring(definition) => {
+            let mut built = super::substring::build_splits(
+                definition.scheme(),
+                documents,
+                std::num::NonZeroUsize::MIN,
+            )
+            .await?;
+            let (Some(built), None) = (built.pop(), built.pop()) else {
+                return Err(corruption(
+                    "a substring build batch did not produce exactly one split",
+                ));
+            };
+            (
+                (built.payload, built.split),
+                super::substring::compaction_limits(runtime.compaction_limits.max_manifest_bytes())
+                    .max_output_blob_bytes()
+                    .get(),
+            )
+        }
+    };
     let payload_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
-    if payload_bytes > limits.max_output_bytes().get() {
+    if payload_bytes > payload_limit {
         return Ok(PreparedTextOperationStep::Repository(Box::new(
             PreparedTextRepositoryStep {
                 source_operation: operation.clone(),
@@ -1046,21 +1094,12 @@ async fn prepare_build_upload(
                 result: IndexOperationStepResult::Blocked(IndexOperationBlocker::ManifestLimit {
                     partition: input.partition,
                     observed: payload_bytes,
-                    limit: limits.max_output_bytes().get(),
+                    limit: payload_limit,
                 }),
             },
         )));
     }
 
-    let split = work::SplitRef::try_new(
-        work::BlobRef::new(runtime_split.blob.sha256, runtime_split.blob.size_bytes),
-        runtime_split.footer_offset,
-        runtime_split.footer_len,
-        runtime_split.hotcache_len,
-        runtime_split.total_size_bytes,
-        pruning,
-    )
-    .map_err(work_error)?;
     let artifact_ordinal = match u32::try_from(input.completed_counters.output_operations) {
         Ok(ordinal) => ordinal,
         Err(_) => {
@@ -1199,19 +1238,29 @@ async fn prepare_compaction_step(
     };
     let snapshot = db.begin(IsolationLevel::Snapshot).await?;
     let record = load_operation_index(&snapshot, scope, operation).await?;
-    let ValidatedDynamicIndexDefinition::Text(definition) = record.definition() else {
-        return Err(corruption(
-            "text compaction preparation loaded another family",
-        ));
+    let definition = record.definition().clone();
+    let (schema, compaction_limits) = match super::TextLifecycleDefinition::of(&definition) {
+        Some(super::TextLifecycleDefinition::Ranked(definition)) => (
+            crate::search::text::compaction::SplitSchema::Ranked(definition.analyzer()),
+            runtime.compaction_limits,
+        ),
+        Some(super::TextLifecycleDefinition::Substring(definition)) => (
+            crate::search::text::compaction::SplitSchema::Substring(definition.scheme()),
+            super::substring::compaction_limits(runtime.compaction_limits.max_manifest_bytes()),
+        ),
+        None => {
+            return Err(corruption(
+                "text compaction preparation loaded another family",
+            ));
+        }
     };
-    let definition = definition.clone();
     let selection = super::compaction::select_artifacts(
         &snapshot,
         scope,
         operation,
         progress,
         batch_limits,
-        runtime.compaction_limits,
+        compaction_limits,
     )
     .await?;
     drop(snapshot);
@@ -1254,20 +1303,13 @@ async fn prepare_compaction_step(
         super::compaction::ArtifactSelection::Compact(selected) => selected,
     };
 
-    let physical_index_name = format!(
-        "v2-text-{}-{}-{:02x?}",
-        operation.index_id().get(),
-        operation.generation().get(),
-        selected.partition.fingerprint().as_bytes(),
-    );
     let prepared = crate::search::text::compaction::prepare_text_build_compaction(
         &runtime.object_store,
         &runtime.db_path,
-        &definition.to_runtime(),
-        &physical_index_name,
+        schema,
         &selected.split_refs,
         selected.pruning,
-        runtime.compaction_limits,
+        compaction_limits,
     )
     .await
     .map_err(compaction_error)?;
@@ -1279,7 +1321,7 @@ async fn prepare_compaction_step(
 
     let snapshot = db.begin(IsolationLevel::Snapshot).await?;
     let current_record = load_operation_index(&snapshot, scope, operation).await?;
-    if current_record.definition() != &ValidatedDynamicIndexDefinition::Text(definition.clone()) {
+    if current_record.definition() != &definition {
         return Err(corruption(
             "text compaction definition changed within one operation revision",
         ));
@@ -1586,11 +1628,8 @@ async fn prepare_validation_step(
 ) -> Result<PreparedTextOperationStep> {
     let snapshot = db.begin(IsolationLevel::Snapshot).await?;
     let record = load_operation_index(&snapshot, scope, operation).await?;
-    let ValidatedDynamicIndexDefinition::Text(definition) = record.definition() else {
-        return Err(corruption(
-            "text manifest validation loaded another definition family",
-        ));
-    };
+    let definition = super::TextLifecycleDefinition::of(record.definition())
+        .ok_or_else(|| corruption("text manifest validation loaded another definition family"))?;
     let selection =
         super::validation::select(&snapshot, scope, operation, definition, progress, limits)
             .await?;
@@ -1740,7 +1779,7 @@ async fn scan_partition_documents(
     transaction: &DbTransaction,
     scope: DataScope,
     operation: &IndexOperationRecord,
-    definition: &ValidatedTextIndexDefinition,
+    definition: super::TextLifecycleDefinition<'_>,
     progress: &SourceScanProgress,
     batch: SearchIndexBatchLimits,
     document_limits: ActiveTextMutationLimits,
@@ -1886,10 +1925,14 @@ async fn scan_partition_documents(
         }
 
         let graph_key = authoritative_property_key(scope, key.entity);
-        // A live state's statistics marker is read concurrently with its graph row.
+        // A live ranked state's statistics marker is read concurrently with
+        // its graph row; a substring generation has no markers.
         let (graph_value, marker) = futures::try_join!(
             async { Ok::<_, HelixDbError>(transaction.get(&graph_key).await?) },
             async {
+                let super::TextLifecycleDefinition::Ranked(_) = definition else {
+                    return Ok(None);
+                };
                 if !state.live {
                     return Ok(None);
                 }
@@ -1947,10 +1990,29 @@ async fn scan_partition_documents(
         };
         let document = match &graph_read.value {
             Some(value) if state.live => {
-                let Some(document) = decode_source(definition, value, &mut scratch)
-                    .ok()
-                    .and_then(|properties| text_document(definition, &properties, &state).ok())
-                else {
+                let document = match definition {
+                    super::TextLifecycleDefinition::Ranked(definition) => {
+                        decode_source(definition, value, &mut scratch)
+                            .ok()
+                            .and_then(|properties| {
+                                text_document(definition, &properties, &state).ok()
+                            })
+                    }
+                    super::TextLifecycleDefinition::Substring(definition) => {
+                        super::substring::decode_source(definition, value, &mut scratch)
+                            .ok()
+                            .map(|properties| {
+                                super::substring::project(definition, &properties).map(|text| {
+                                    crate::search::text::TextDocumentInput::new(
+                                        state.entity_id.get(),
+                                        text,
+                                    )
+                                    .with_logical_version(state.logical_version.get())
+                                })
+                            })
+                    }
+                };
+                let Some(document) = document else {
                     return Ok(PartitionScanSelection::Blocked(
                         invalid_source,
                         Some(graph_read),
@@ -1960,9 +2022,30 @@ async fn scan_partition_documents(
             }
             Some(_) | None => None,
         };
+        // Writes refuse substring text over the document limit, so only a
+        // row that predates the index can hold one; it blocks the build as
+        // its source scan does.
+        let substring_text_bytes = match (definition, &document) {
+            (super::TextLifecycleDefinition::Substring(_), Some(document)) => {
+                u64::try_from(document.text.len()).unwrap_or(u64::MAX)
+            }
+            (super::TextLifecycleDefinition::Ranked(_), _)
+            | (super::TextLifecycleDefinition::Substring(_), None) => 0,
+        };
+        if substring_text_bytes > super::substring::MAX_DOCUMENT_BYTES {
+            return Ok(PartitionScanSelection::Blocked(
+                IndexOperationBlocker::OversizedEntity {
+                    entity_kind: key.entity.kind,
+                    entity_id: key.entity.id,
+                    observed: substring_text_bytes,
+                    limit: super::substring::MAX_DOCUMENT_BYTES,
+                },
+                Some(graph_read),
+            ));
+        }
         // Dead states come only from builds that predate queued operations.
-        let reconciliation = if state.live {
-            Some(
+        let reconciliation = match definition {
+            super::TextLifecycleDefinition::Ranked(definition) if state.live => Some(
                 reconcile_scanned_entity(
                     transaction,
                     &statistics,
@@ -1974,9 +2057,14 @@ async fn scan_partition_documents(
                     document.as_ref(),
                 )
                 .await?,
-            )
-        } else {
-            None
+            ),
+            // A live substring document is built at its staged version and
+            // changes no row; one that is no longer indexed is retired.
+            super::TextLifecycleDefinition::Substring(_) if state.live && document.is_none() => {
+                Some(retire_unindexed_entity((&row.key, &row.value), &state))
+            }
+            super::TextLifecycleDefinition::Ranked(_)
+            | super::TextLifecycleDefinition::Substring(_) => None,
         };
         let (entity_input_bytes, entity_output_operations, entity_output_bytes) =
             reconciliation.as_ref().map_or((0, 0, 0), |reconciliation| {
@@ -2048,6 +2136,7 @@ async fn scan_partition_documents(
                 statistics.push(transition)?;
                 retirements.push(retirement);
             }
+            Some(EntityReconciliation::Unindexed(retirement)) => retirements.push(retirement),
         }
         artifact_reservation = artifact;
         batch_entities = batch_entities
@@ -2063,7 +2152,7 @@ async fn scan_partition_documents(
         exhausted = false;
     }
 
-    if partition.is_none() && definition.tenant_property().is_none() {
+    if partition.is_none() && definition.partition_property().is_none() {
         let root = prepare_empty_manifest_root(
             transaction,
             scope,
@@ -2240,6 +2329,9 @@ enum EntityReconciliation {
         super::statistics::PreparedTextStatisticsTransition,
         (PreparedTextExpectedRead, PreparedTextWrite),
     ),
+    /// No substring document is built, and the row marks the entity state
+    /// dead. A substring generation keeps no statistics to retire.
+    Unindexed((PreparedTextExpectedRead, PreparedTextWrite)),
 }
 
 /// One live scanned entity's reconciliation and the rows it reads and writes.
@@ -2368,6 +2460,8 @@ async fn reconcile_scanned_entity(
             transition.rows(),
             Some(retirement),
         ),
+        // Measured like a ranked retirement whose statistics rows are empty.
+        EntityReconciliation::Unindexed((_, retirement)) => (0, &[][..], Some(retirement)),
     };
     let (output_operations, output_bytes) = statistics_rows
         .iter()
@@ -2383,6 +2477,42 @@ async fn reconcile_scanned_entity(
         output_operations,
         output_bytes,
     })
+}
+
+/// Retires one live substring entity whose current row is not a document.
+///
+/// The caller measured the entity-state row it reads; the retirement writes
+/// that row once, dead at the version it was staged with.
+fn retire_unindexed_entity(
+    (state_key, state_value): (&Bytes, &Bytes),
+    state: &TextEntityStateValue,
+) -> ScannedEntityReconciliation {
+    let write = PreparedTextWrite {
+        key: state_key.clone(),
+        value: Some(encode_text_entity_state(&TextEntityStateValue {
+            live: false,
+            ..state.clone()
+        })),
+    };
+    let output_bytes = u64::try_from(
+        write
+            .key
+            .len()
+            .saturating_add(write.value.as_ref().map_or(0, Bytes::len)),
+    )
+    .unwrap_or(u64::MAX);
+    ScannedEntityReconciliation {
+        change: EntityReconciliation::Unindexed((
+            PreparedTextExpectedRead {
+                key: state_key.clone(),
+                value: Some(state_value.clone()),
+            },
+            write,
+        )),
+        input_bytes: 0,
+        output_operations: 1,
+        output_bytes,
+    }
 }
 
 /// Decodes and cross-checks one generation-qualified text entity-state row.
@@ -3130,6 +3260,8 @@ mod tests {
         assert_eq!(existing.output_bytes(), 0);
     }
 }
+
+mod substring;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/index_lifecycle_text_driver_prepared.rs"]

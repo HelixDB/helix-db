@@ -13,15 +13,15 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use helix_grep::gram;
 use slatedb::object_store::ObjectStore;
 use tantivy::directory::MmapDirectory;
 use tantivy::merge_policy::NoMergePolicy;
 use tantivy::query::{BooleanQuery, Occur, TermQuery};
-use tantivy::schema::IndexRecordOption;
+use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{Directory, Index, TantivyDocument, Term};
-use uuid::Uuid;
 
-use crate::config::{TextBackfillCompactionLimits, TextIndexDefinition};
+use crate::config::{TextAnalyzerKind, TextBackfillCompactionLimits};
 use crate::error::HelixDbError;
 use crate::index_lifecycle::work::SplitPruning;
 
@@ -29,11 +29,29 @@ use super::materialize_split_ref_to_file;
 use super::overlay_directory::OverlayDirectory;
 use super::split::{build_split_bundle, open_split_directory_from_file};
 use super::{
-    lookup_schema_fields, register_analyzers, TextBlobRef, TextIndexGenerationManifest,
-    TextSchemaFields, TextSplitRef, UnpublishedTextSplit, META_JSON_FILE,
+    lookup_schema_fields, register_analyzers, TextSplitRef, UnpublishedTextSplit, META_JSON_FILE,
 };
 
 const MANAGED_JSON_FILE: &str = ".managed.json";
+
+/// The schema of the splits one compaction merges.
+///
+/// Every input must have exactly this schema: a substring split given to a
+/// ranked compaction, or the reverse, is corruption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SplitSchema {
+    /// BM25 splits analyzed by one analyzer.
+    Ranked(TextAnalyzerKind),
+    /// Substring splits of one gram scheme.
+    Substring(gram::Scheme),
+}
+
+/// The fields that identify a document version in either split schema.
+#[derive(Debug, Clone, Copy)]
+struct DocumentIdentityFields {
+    entity_id: Field,
+    logical_version: Field,
+}
 
 /// Materialized bounded build splits awaiting applied-state pruning and merge.
 ///
@@ -48,7 +66,7 @@ pub(crate) struct PreparedTextBuildCompaction {
     _temporary_directory: tempfile::TempDir,
     split_paths: Vec<PathBuf>,
     output_dir: PathBuf,
-    manifest: TextIndexGenerationManifest,
+    schema: SplitSchema,
     document_versions: Vec<(u64, u64)>,
     input_bytes: NonZeroU64,
     max_output_blob_bytes: NonZeroU64,
@@ -76,18 +94,11 @@ impl PreparedTextBuildCompaction {
         self,
         live_versions: HashMap<u64, u64>,
     ) -> Result<Option<UnpublishedTextSplit>, TextBuildCompactionError> {
-        let (merged_split, _) = tokio::task::spawn_blocking({
+        let merged_split = tokio::task::spawn_blocking({
             let split_paths = self.split_paths.clone();
             let output_dir = self.output_dir.clone();
-            let manifest = self.manifest.clone();
-            move || {
-                merge_local_splits_into_manifest(
-                    split_paths,
-                    &output_dir,
-                    &manifest,
-                    &live_versions,
-                )
-            }
+            let schema = self.schema;
+            move || merge_local_splits(split_paths, &output_dir, schema, &live_versions)
         })
         .await
         .map_err(|error| {
@@ -124,8 +135,7 @@ impl PreparedTextBuildCompaction {
 pub(crate) async fn prepare_text_build_compaction(
     store: &Arc<dyn ObjectStore>,
     db_path: &str,
-    definition: &TextIndexDefinition,
-    physical_index_name: &str,
+    schema: SplitSchema,
     split_refs: &[TextSplitRef],
     pruning: SplitPruning,
     limits: TextBackfillCompactionLimits,
@@ -200,27 +210,13 @@ pub(crate) async fn prepare_text_build_compaction(
         materialize_split_ref_to_file(store, db_path, split_ref, &split_path).await?;
         split_paths.push(split_path);
     }
-    let first = split_refs
-        .first()
-        .expect("a useful compaction has at least two splits")
-        .clone();
-    let mut manifest = TextIndexGenerationManifest::new_split(
-        physical_index_name.to_string(),
-        "hidden-build-compaction".to_string(),
-        definition.analyzer(),
-        definition.positions_enabled(),
-        first.clone(),
-    );
-    manifest.split = first;
-    manifest.splits = split_refs.to_vec();
     let split_paths_for_inspection = split_paths.clone();
     let output_for_inspection = output_dir.clone();
-    let analyzer = definition.analyzer();
     let document_versions = tokio::task::spawn_blocking(move || {
         inspect_local_split_document_versions(
             &split_paths_for_inspection,
             &output_for_inspection,
-            analyzer,
+            schema,
         )
     })
     .await
@@ -233,7 +229,7 @@ pub(crate) async fn prepare_text_build_compaction(
         _temporary_directory: temporary_directory,
         split_paths,
         output_dir,
-        manifest,
+        schema,
         document_versions,
         input_bytes,
         max_output_blob_bytes: limits.max_output_blob_bytes(),
@@ -245,7 +241,7 @@ pub(crate) async fn prepare_text_build_compaction(
 fn inspect_local_split_document_versions(
     split_paths: &[PathBuf],
     output_dir: &Path,
-    analyzer: crate::config::TextAnalyzerKind,
+    schema: SplitSchema,
 ) -> Result<Vec<(u64, u64)>, TextBuildCompactionError> {
     let mut input_directories: Vec<Box<dyn Directory>> = Vec::with_capacity(split_paths.len());
     for split_path in split_paths {
@@ -269,9 +265,7 @@ fn inspect_local_split_document_versions(
     let mut overlay_stack: Vec<Box<dyn Directory>> = vec![Box::new(output_directory)];
     overlay_stack.extend(input_directories);
     let overlay = OverlayDirectory::union_of(overlay_stack);
-    let index = open_overlay_index(&overlay, analyzer)?;
-    let fields = lookup_schema_fields(&index.schema())?;
-    let logical_version_field = fields.logical_version;
+    let (index, _) = open_overlay_index(&overlay, schema)?;
     let reader = super::build_reader(&index)?;
     let mut versions = HashSet::new();
     for segment_reader in reader.searcher().segment_readers() {
@@ -317,7 +311,6 @@ fn inspect_local_split_document_versions(
             }
         }
     }
-    let _ = logical_version_field;
     let mut versions = versions.into_iter().collect::<Vec<_>>();
     versions.sort_unstable();
     Ok(versions)
@@ -383,18 +376,15 @@ pub(crate) enum TextBuildCompactionError {
     Database(#[from] HelixDbError),
 }
 
-fn merge_local_splits_into_manifest(
+/// Merges local splits of one schema into one single-segment split, without
+/// the documents whose version `live_versions` does not name, or `None` when
+/// none is left.
+fn merge_local_splits(
     split_paths: Vec<std::path::PathBuf>,
     output_dir: &Path,
-    manifest: &TextIndexGenerationManifest,
+    schema: SplitSchema,
     live_versions: &HashMap<u64, u64>,
-) -> Result<
-    (
-        Option<super::split::BuiltTextSplit>,
-        Option<TextIndexGenerationManifest>,
-    ),
-    HelixDbError,
-> {
+) -> Result<Option<super::split::BuiltTextSplit>, HelixDbError> {
     let mut input_directories: Vec<Box<dyn Directory>> = Vec::with_capacity(split_paths.len());
     for split_path in &split_paths {
         input_directories.push(Box::new(open_split_directory_from_file(split_path)?));
@@ -420,17 +410,16 @@ fn merge_local_splits_into_manifest(
     overlay_stack.extend(input_directories);
     let overlay = OverlayDirectory::union_of(overlay_stack);
 
-    let mut index = open_overlay_index(&overlay, manifest.analyzer)?;
-    let fields = lookup_schema_fields(&index.schema())?;
+    let (mut index, fields) = open_overlay_index(&overlay, schema)?;
     let stale_documents = collect_stale_documents(&index, fields, live_versions)?;
     if !stale_documents.is_empty() {
         apply_stale_document_deletes(&index, fields, &stale_documents)?;
-        index = open_overlay_index(&overlay, manifest.analyzer)?;
+        index = open_overlay_index(&overlay, schema)?.0;
     }
 
     let reader = super::build_reader(&index)?;
     if reader.searcher().num_docs() == 0 {
-        return Ok((None, None));
+        return Ok(None);
     }
 
     let segment_ids = index
@@ -453,43 +442,45 @@ fn merge_local_splits_into_manifest(
     })?;
     drop(writer);
 
-    let merged_index = open_overlay_index(&overlay, manifest.analyzer)?;
+    let (merged_index, _) = open_overlay_index(&overlay, schema)?;
     prune_unreferenced_output_files(output_dir, &merged_index)?;
-
-    let built = build_split_bundle(output_dir)?;
-    let new_manifest = TextIndexGenerationManifest::new_split(
-        manifest.physical_index_name.clone(),
-        Uuid::new_v4().to_string(),
-        manifest.analyzer,
-        manifest.positions_enabled,
-        TextSplitRef {
-            blob: TextBlobRef {
-                sha256: [0u8; 32],
-                size_bytes: built.total_size_bytes,
-            },
-            footer_offset: built.footer_offset,
-            footer_len: built.footer_len,
-            hotcache_len: built.hotcache_len,
-            total_size_bytes: built.total_size_bytes,
-        },
-    );
-    Ok((Some(built), Some(new_manifest)))
+    build_split_bundle(output_dir).map(Some)
 }
 
+/// Opens merged inputs as one index and resolves its document identity
+/// fields. The schema must be exactly `schema`'s: anything else is
+/// corruption.
 fn open_overlay_index(
     overlay: &OverlayDirectory,
-    analyzer: crate::config::TextAnalyzerKind,
-) -> Result<Index, HelixDbError> {
+    schema: SplitSchema,
+) -> Result<(Index, DocumentIdentityFields), HelixDbError> {
     let index = Index::open(overlay.clone()).map_err(|err| {
         HelixDbError::Config(format!("failed to open text compaction index: {err}"))
     })?;
-    register_analyzers(&index, analyzer);
-    Ok(index)
+    let fields = match schema {
+        SplitSchema::Ranked(analyzer) => {
+            register_analyzers(&index, analyzer);
+            let fields = lookup_schema_fields(&index.schema())?;
+            DocumentIdentityFields {
+                entity_id: fields.entity_id,
+                logical_version: fields.logical_version,
+            }
+        }
+        SplitSchema::Substring(scheme) => {
+            let fields =
+                crate::search::substring::split::SubstringSplitFields::of(&index.schema(), scheme)?;
+            DocumentIdentityFields {
+                entity_id: fields.entity_id,
+                logical_version: fields.logical_version,
+            }
+        }
+    };
+    Ok((index, fields))
 }
 
 fn collect_stale_documents(
     index: &Index,
-    fields: TextSchemaFields,
+    fields: DocumentIdentityFields,
     live_versions: &HashMap<u64, u64>,
 ) -> Result<Vec<(u64, u64)>, HelixDbError> {
     let logical_version_field = fields.logical_version;
@@ -548,7 +539,7 @@ fn collect_stale_documents(
 
 fn apply_stale_document_deletes(
     index: &Index,
-    fields: TextSchemaFields,
+    fields: DocumentIdentityFields,
     stale_documents: &[(u64, u64)],
 ) -> Result<(), HelixDbError> {
     if stale_documents.is_empty() {
@@ -721,31 +712,12 @@ mod tests {
         fs::write(split_path, built.bytes).expect("write split bundle");
     }
 
-    fn dummy_manifest(definition: &TextIndexDefinition) -> TextIndexGenerationManifest {
-        TextIndexGenerationManifest::new_split(
-            "fts:n:test:body",
-            "gen-test",
-            definition.analyzer(),
-            definition.positions_enabled(),
-            TextSplitRef {
-                blob: TextBlobRef {
-                    sha256: [0u8; 32],
-                    size_bytes: 0,
-                },
-                footer_offset: 0,
-                footer_len: 0,
-                hotcache_len: 0,
-                total_size_bytes: 0,
-            },
-        )
-    }
-
     fn index_with_fast_field_contract(
         entity_fast: bool,
         logical_version_fast: bool,
         include_entity: bool,
         include_logical_version: bool,
-    ) -> (Index, TextSchemaFields) {
+    ) -> (Index, DocumentIdentityFields) {
         let mut schema_builder = Schema::builder();
         let mut entity_options = NumericOptions::default().set_indexed();
         if entity_fast {
@@ -761,7 +733,7 @@ mod tests {
             super::super::LOGICAL_VERSION_FIELD_NAME,
             logical_version_options,
         );
-        let body = schema_builder.add_text_field("body", TextOptions::default());
+        schema_builder.add_text_field("body", TextOptions::default());
         let index = Index::create_in_ram(schema_builder.build());
         let mut document = TantivyDocument::default();
         if include_entity {
@@ -776,10 +748,9 @@ mod tests {
         drop(writer);
         (
             index,
-            TextSchemaFields {
+            DocumentIdentityFields {
                 entity_id,
                 logical_version,
-                body,
             },
         )
     }
@@ -819,8 +790,7 @@ mod tests {
         let prepared = prepare_text_build_compaction(
             &store,
             "db",
-            &definition,
-            "fts:n:Doc:body",
+            SplitSchema::Ranked(definition.analyzer()),
             &[old.clone(), current.clone()],
             SplitPruning::Unavailable,
             limits,
@@ -859,7 +829,7 @@ mod tests {
             inspect_local_split_document_versions(
                 &[split_path],
                 &output_dir,
-                definition.analyzer(),
+                SplitSchema::Ranked(definition.analyzer()),
             )
             .unwrap(),
             vec![(1, 2)]
@@ -868,8 +838,7 @@ mod tests {
         let stale = prepare_text_build_compaction(
             &store,
             "db",
-            &definition,
-            "fts:n:Doc:body",
+            SplitSchema::Ranked(definition.analyzer()),
             &[old.clone(), current.clone()],
             SplitPruning::Unavailable,
             limits,
@@ -888,8 +857,7 @@ mod tests {
         let oversized = prepare_text_build_compaction(
             &store,
             "db",
-            &definition,
-            "fts:n:Doc:body",
+            SplitSchema::Ranked(definition.analyzer()),
             &[old, current],
             SplitPruning::Unavailable,
             tiny_output_limits,
@@ -906,6 +874,10 @@ mod tests {
     fn stale_document_helpers_accept_empty_deletes_and_reject_invalid_overlays() {
         let definition = TextIndexDefinition::new_node("Doc", "body").unwrap();
         let (index, fields) = super::super::create_ram_index(&definition).unwrap();
+        let fields = DocumentIdentityFields {
+            entity_id: fields.entity_id,
+            logical_version: fields.logical_version,
+        };
 
         assert!(collect_stale_documents(&index, fields, &HashMap::new())
             .unwrap()
@@ -913,10 +885,12 @@ mod tests {
         assert!(apply_stale_document_deletes(&index, fields, &[]).is_ok());
 
         let invalid_overlay = OverlayDirectory::union_of(vec![Box::new(RamDirectory::default())]);
-        assert!(open_overlay_index(&invalid_overlay, definition.analyzer())
-            .unwrap_err()
-            .to_string()
-            .contains("failed to open text compaction index"));
+        assert!(
+            open_overlay_index(&invalid_overlay, SplitSchema::Ranked(definition.analyzer()))
+                .unwrap_err()
+                .to_string()
+                .contains("failed to open text compaction index")
+        );
     }
 
     #[test]
@@ -1045,15 +1019,14 @@ mod tests {
         );
 
         let live_versions = HashMap::from([(1u64, 2u64)]);
-        let (built, manifest) = merge_local_splits_into_manifest(
+        let built = merge_local_splits(
             vec![split_one_path, split_two_path],
             &output_dir,
-            &dummy_manifest(&definition),
+            SplitSchema::Ranked(definition.analyzer()),
             &live_versions,
         )
-        .expect("merge local splits");
-        let built = built.expect("replacement split should exist");
-        let manifest = manifest.expect("replacement manifest should exist");
+        .expect("merge local splits")
+        .expect("replacement split should exist");
         let merged_split_path = tempdir.path().join("merged.split");
         fs::write(&merged_split_path, built.bytes).expect("write merged split");
 
@@ -1061,7 +1034,7 @@ mod tests {
             open_split_directory_from_file(&merged_split_path).expect("open merged split"),
         )
         .expect("open merged index");
-        register_analyzers(&index, manifest.analyzer);
+        register_analyzers(&index, definition.analyzer());
         let fields = lookup_schema_fields(&index.schema()).expect("resolve merged schema");
         let reader = super::super::build_reader(&index).expect("build merged reader");
         assert_eq!(reader.searcher().num_docs(), 1);
@@ -1104,15 +1077,130 @@ mod tests {
             &split_two_path,
         );
 
-        let (built, manifest) = merge_local_splits_into_manifest(
+        let built = merge_local_splits(
             vec![split_one_path, split_two_path],
             &output_dir,
-            &dummy_manifest(&definition),
+            SplitSchema::Ranked(definition.analyzer()),
             &HashMap::new(),
         )
         .expect("merge local stale-only splits");
 
         assert!(built.is_none());
-        assert!(manifest.is_none());
+    }
+
+    fn substring_split(documents: &[(u64, u64, &str)], path: &Path) {
+        let built = crate::search::substring::split::build_split(
+            gram::Scheme::V1,
+            documents.iter().map(|(entity_id, logical_version, text)| {
+                crate::search::substring::split::SubstringSplitDocument {
+                    entity_id: *entity_id,
+                    logical_version: *logical_version,
+                    grams: gram::index_grams(text),
+                }
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        fs::write(path, built.bytes).unwrap();
+    }
+
+    /// Substring splits merge into one segment of the substring schema,
+    /// keep exactly the live versions and every gram of them, and a schema
+    /// that is not the compaction's own is corruption, never an empty merge.
+    #[test]
+    fn substring_merges_keep_live_versions_in_one_segment_and_refuse_other_schemas() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let first = tempdir.path().join("first.split");
+        let second = tempdir.path().join("second.split");
+        substring_split(
+            &[(1, 1, "trial NCT01234567"), (2, 1, "dead document")],
+            &first,
+        );
+        substring_split(
+            &[(1, 2, "updated hazard ratio"), (3, 2, "third doc")],
+            &second,
+        );
+        let output_dir = tempdir.path().join("output");
+        fs::create_dir_all(&output_dir).unwrap();
+        let built = merge_local_splits(
+            vec![first.clone(), second.clone()],
+            &output_dir,
+            SplitSchema::Substring(gram::Scheme::V1),
+            &HashMap::from([(1, 2), (3, 2)]),
+        )
+        .unwrap()
+        .unwrap();
+        let merged = tempdir.path().join("merged.split");
+        fs::write(&merged, built.bytes).unwrap();
+        let index = Index::open(open_split_directory_from_file(&merged).unwrap()).unwrap();
+        let fields = crate::search::substring::split::SubstringSplitFields::of(
+            &index.schema(),
+            gram::Scheme::V1,
+        )
+        .unwrap();
+        assert_eq!(index.searchable_segment_ids().unwrap().len(), 1);
+        let reader = super::super::build_reader(&index).unwrap();
+        let searcher = reader.searcher();
+        assert_eq!(searcher.num_docs(), 2);
+        let holders = |code: u64| {
+            let query = TermQuery::new(
+                Term::from_field_u64(fields.gram_exact, code),
+                IndexRecordOption::Basic,
+            );
+            let mut entities = searcher
+                .search(&query, &tantivy::collector::DocSetCollector)
+                .unwrap()
+                .into_iter()
+                .map(|address| {
+                    searcher
+                        .segment_reader(address.segment_ord)
+                        .fast_fields()
+                        .u64(super::super::ENTITY_ID_FIELD_NAME)
+                        .unwrap()
+                        .first(address.doc_id)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            entities.sort_unstable();
+            entities
+        };
+        assert_eq!(holders(gram::Gram::exact(['h', 'a', 'z']).code()), vec![1]);
+        assert_eq!(holders(gram::Gram::exact(['t', 'h', 'i']).code()), vec![3]);
+        // The stale version of 1 and the dead 2 are gone.
+        assert!(holders(gram::Gram::exact(['N', 'C', 'T']).code()).is_empty());
+        assert!(holders(gram::Gram::exact(['d', 'e', 'a']).code()).is_empty());
+
+        let ranked = tempfile::tempdir().unwrap();
+        fs::create_dir_all(ranked.path().join("output")).unwrap();
+        assert!(matches!(
+            merge_local_splits(
+                vec![first.clone(), second.clone()],
+                &ranked.path().join("output"),
+                SplitSchema::Ranked(TextAnalyzerKind::Standard),
+                &HashMap::new(),
+            ),
+            Err(HelixDbError::InvariantViolation(_))
+        ));
+        let definition = TextIndexDefinition::new_node("Doc", "body").unwrap();
+        let texts = [1_u64, 2].map(|entity_id| {
+            let path = tempdir.path().join(format!("text-{entity_id}.split"));
+            write_split_bundle(
+                &definition,
+                &[super::super::TextDocumentInput::new(entity_id, "ranked")],
+                &path,
+            );
+            path
+        });
+        let substring = tempfile::tempdir().unwrap();
+        fs::create_dir_all(substring.path().join("output")).unwrap();
+        assert!(matches!(
+            merge_local_splits(
+                texts.to_vec(),
+                &substring.path().join("output"),
+                SplitSchema::Substring(gram::Scheme::V1),
+                &HashMap::new(),
+            ),
+            Err(HelixDbError::IndexCatalogCorruption(_))
+        ));
     }
 }

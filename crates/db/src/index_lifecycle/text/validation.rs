@@ -26,7 +26,7 @@ use crate::index_lifecycle::{
     IndexCursor, IndexOperationBlocker, IndexOperationProgress, IndexOperationRecord,
     OperationCounters, PrefixScanProgress, TextBuildProgress, TextBuildStage,
     TextManifestPageValidationProgress, TextManifestPartitionValidation,
-    TextManifestValidationProgress, TextPartition, ValidatedTextIndexDefinition,
+    TextManifestValidationProgress, TextPartition,
 };
 
 /// One prepared validation decision that needs no external blob authority.
@@ -198,11 +198,16 @@ struct RowObservation {
 }
 
 /// Selects one bounded validation checkpoint from the current closed lane.
+///
+/// A ranked generation's roots and entity states are checked against their
+/// statistics rows. A substring generation must hold none (stored format
+/// S6): its activation prerequisites prove the three statistics prefixes
+/// empty, which covers every root's corpus row and every entity's marker.
 pub(super) async fn select(
     transaction: &impl crate::transaction::Mutation,
     scope: DataScope,
     operation: &IndexOperationRecord,
-    definition: &ValidatedTextIndexDefinition,
+    definition: super::TextLifecycleDefinition<'_>,
     progress: &TextManifestValidationProgress,
     limits: SearchIndexBatchLimits,
 ) -> Result<ValidationSelection> {
@@ -225,7 +230,7 @@ pub(super) async fn select(
             select_root(transaction, scope, operation, definition, progress, limits).await
         }
         TextManifestValidationProgress::EntityStates(progress) => {
-            select_entity_state(transaction, scope, operation, progress, limits).await
+            select_entity_state(transaction, scope, operation, definition, progress, limits).await
         }
     }?;
     match &mut selection {
@@ -499,7 +504,7 @@ async fn select_root(
     transaction: &impl crate::transaction::Mutation,
     scope: DataScope,
     operation: &IndexOperationRecord,
-    definition: &ValidatedTextIndexDefinition,
+    definition: super::TextLifecycleDefinition<'_>,
     progress: &PrefixScanProgress,
     limits: SearchIndexBatchLimits,
 ) -> Result<ValidationSelection> {
@@ -553,7 +558,7 @@ async fn select_root(
                 observations,
             ));
         };
-        let partition_mode_is_valid = match (definition.tenant_property(), root.partition()) {
+        let partition_mode_is_valid = match (definition.partition_property(), root.partition()) {
             (None, TextPartition::Unpartitioned) | (Some(_), TextPartition::TenantValue(_)) => true,
             (None, TextPartition::TenantValue(_)) | (Some(_), TextPartition::Unpartitioned) => {
                 false
@@ -581,33 +586,41 @@ async fn select_root(
             ));
         }
 
-        let corpus_key = super::statistics::corpus_key(
-            scope,
-            operation.index_id(),
-            operation.generation(),
-            root.partition(),
-        );
-        let corpus_value = transaction.get(&corpus_key).await?;
-        let mut row_observations = vec![RowObservation {
-            key: corpus_key,
-            value: corpus_value.clone(),
-        }];
-        if super::statistics::validate_manifest_corpus(
-            corpus_value.as_deref(),
-            operation.index_id(),
-            operation.generation(),
-            root.partition(),
-            root.split_count(),
-        )
-        .is_err()
-        {
-            observations.extend(row_observations);
-            return Ok(blocked_database(
-                operation,
-                "root_corpus_statistics",
-                range(),
-                observations,
-            ));
+        let mut row_observations = Vec::new();
+        // A substring root has no corpus row; the activation prerequisites
+        // prove the generation's corpus prefix empty.
+        'corpus: {
+            let super::TextLifecycleDefinition::Ranked(_) = definition else {
+                break 'corpus;
+            };
+            let corpus_key = super::statistics::corpus_key(
+                scope,
+                operation.index_id(),
+                operation.generation(),
+                root.partition(),
+            );
+            let corpus_value = transaction.get(&corpus_key).await?;
+            row_observations.push(RowObservation {
+                key: corpus_key,
+                value: corpus_value.clone(),
+            });
+            if super::statistics::validate_manifest_corpus(
+                corpus_value.as_deref(),
+                operation.index_id(),
+                operation.generation(),
+                root.partition(),
+                root.split_count(),
+            )
+            .is_err()
+            {
+                observations.extend(row_observations);
+                return Ok(blocked_database(
+                    operation,
+                    "root_corpus_statistics",
+                    range(),
+                    observations,
+                ));
+            }
         }
         if root.page_count() != 0 {
             let page_key = scoped_key(
@@ -694,6 +707,7 @@ async fn select_entity_state(
     transaction: &impl crate::transaction::Mutation,
     scope: DataScope,
     operation: &IndexOperationRecord,
+    definition: super::TextLifecycleDefinition<'_>,
     progress: &PrefixScanProgress,
     limits: SearchIndexBatchLimits,
 ) -> Result<ValidationSelection> {
@@ -711,6 +725,7 @@ async fn select_entity_state(
             transaction,
             scope,
             operation,
+            definition,
             progress.counters,
             scan.range_through(0),
         )
@@ -792,97 +807,104 @@ async fn select_entity_state(
                 observations,
             ));
         }
-        let marker_key = scoped_key(
-            scope,
-            index_keys::ScopedKey::TextStatisticsEntity(index_keys::TextStatisticsEntityKey {
-                index_id: operation.index_id(),
-                generation: operation.generation(),
-                entity: state_key.entity,
-            }),
-        );
-        let marker_value = transaction.get(&marker_key).await?;
-        row_observations.push(RowObservation {
-            key: marker_key,
-            value: marker_value.clone(),
-        });
-        let Some(marker_value) = marker_value.as_ref() else {
-            observations.extend(row_observations);
-            return Ok(blocked_database(
-                operation,
-                "entity_statistics_missing",
-                range(),
-                observations,
-            ));
-        };
-        let Ok(marker) = index_values::decode_statistics_entity(marker_value) else {
-            observations.extend(row_observations);
-            return Ok(blocked_database(
-                operation,
-                "entity_statistics_encoding",
-                range(),
-                observations,
-            ));
-        };
-        if marker.index_id != operation.index_id()
-            || marker.generation != operation.generation()
-            || marker.entity_kind != state_key.entity.kind
-            || marker.entity_id != state_key.entity.id
-        {
-            observations.extend(row_observations);
-            return Ok(blocked_database(
-                operation,
-                "entity_statistics_identity",
-                range(),
-                observations,
-            ));
-        }
-        let marker_matches = match (&marker.contribution, state.live) {
-            (work::TextStatisticsContribution::Present { partition, .. }, true) => {
-                partition == &state.partition
-            }
-            (work::TextStatisticsContribution::Absent, false) => true,
-            (work::TextStatisticsContribution::Present { partition, .. }, false)
-                if partition != &state.partition =>
+        // A substring state has no marker; the activation prerequisites
+        // prove the generation's marker prefix empty.
+        'marker: {
+            let super::TextLifecycleDefinition::Ranked(_) = definition else {
+                break 'marker;
+            };
+            let marker_key = scoped_key(
+                scope,
+                index_keys::ScopedKey::TextStatisticsEntity(index_keys::TextStatisticsEntityKey {
+                    index_id: operation.index_id(),
+                    generation: operation.generation(),
+                    entity: state_key.entity,
+                }),
+            );
+            let marker_value = transaction.get(&marker_key).await?;
+            row_observations.push(RowObservation {
+                key: marker_key,
+                value: marker_value.clone(),
+            });
+            let Some(marker_value) = marker_value.as_ref() else {
+                observations.extend(row_observations);
+                return Ok(blocked_database(
+                    operation,
+                    "entity_statistics_missing",
+                    range(),
+                    observations,
+                ));
+            };
+            let Ok(marker) = index_values::decode_statistics_entity(marker_value) else {
+                observations.extend(row_observations);
+                return Ok(blocked_database(
+                    operation,
+                    "entity_statistics_encoding",
+                    range(),
+                    observations,
+                ));
+            };
+            if marker.index_id != operation.index_id()
+                || marker.generation != operation.generation()
+                || marker.entity_kind != state_key.entity.kind
+                || marker.entity_id != state_key.entity.id
             {
-                let live_key = scoped_key(
-                    scope,
-                    index_keys::ScopedKey::TextEntityState(index_keys::TextEntityStateKey {
-                        root: index_keys::TextManifestRootKey {
-                            index_id: operation.index_id(),
-                            generation: operation.generation(),
-                            partition: partition.fingerprint(),
-                        },
-                        entity: state_key.entity,
-                    }),
-                );
-                let live_value = transaction.get(&live_key).await?;
-                let exact_live_state = live_value.as_ref().is_some_and(|value| {
-                    index_values::decode_text_entity_state(value).is_ok_and(|live| {
-                        live.index_id == operation.index_id()
-                            && live.generation == operation.generation()
-                            && live.partition == *partition
-                            && live.entity_kind == state_key.entity.kind
-                            && live.entity_id == state_key.entity.id
-                            && live.live
-                    })
-                });
-                row_observations.push(RowObservation {
-                    key: live_key,
-                    value: live_value,
-                });
-                exact_live_state
+                observations.extend(row_observations);
+                return Ok(blocked_database(
+                    operation,
+                    "entity_statistics_identity",
+                    range(),
+                    observations,
+                ));
             }
-            (work::TextStatisticsContribution::Absent, true)
-            | (work::TextStatisticsContribution::Present { .. }, false) => false,
-        };
-        if !marker_matches {
-            observations.extend(row_observations);
-            return Ok(blocked_database(
-                operation,
-                "entity_statistics_contribution",
-                range(),
-                observations,
-            ));
+            let marker_matches = match (&marker.contribution, state.live) {
+                (work::TextStatisticsContribution::Present { partition, .. }, true) => {
+                    partition == &state.partition
+                }
+                (work::TextStatisticsContribution::Absent, false) => true,
+                (work::TextStatisticsContribution::Present { partition, .. }, false)
+                    if partition != &state.partition =>
+                {
+                    let live_key = scoped_key(
+                        scope,
+                        index_keys::ScopedKey::TextEntityState(index_keys::TextEntityStateKey {
+                            root: index_keys::TextManifestRootKey {
+                                index_id: operation.index_id(),
+                                generation: operation.generation(),
+                                partition: partition.fingerprint(),
+                            },
+                            entity: state_key.entity,
+                        }),
+                    );
+                    let live_value = transaction.get(&live_key).await?;
+                    let exact_live_state = live_value.as_ref().is_some_and(|value| {
+                        index_values::decode_text_entity_state(value).is_ok_and(|live| {
+                            live.index_id == operation.index_id()
+                                && live.generation == operation.generation()
+                                && live.partition == *partition
+                                && live.entity_kind == state_key.entity.kind
+                                && live.entity_id == state_key.entity.id
+                                && live.live
+                        })
+                    });
+                    row_observations.push(RowObservation {
+                        key: live_key,
+                        value: live_value,
+                    });
+                    exact_live_state
+                }
+                (work::TextStatisticsContribution::Absent, true)
+                | (work::TextStatisticsContribution::Present { .. }, false) => false,
+            };
+            if !marker_matches {
+                observations.extend(row_observations);
+                return Ok(blocked_database(
+                    operation,
+                    "entity_statistics_contribution",
+                    range(),
+                    observations,
+                ));
+            }
         }
         let row_input_bytes = row_bytes(row_key, Some(row_value)).saturating_add(
             row_observations.iter().fold(0_u64, |bytes, observation| {
@@ -938,11 +960,13 @@ async fn select_entity_state(
     }))
 }
 
-/// Proves no late delta or artifact can cross activation.
+/// Proves no late delta or artifact can cross activation, and that a
+/// substring generation holds no statistics row.
 async fn select_activation_prerequisites(
     transaction: &impl crate::transaction::Mutation,
     scope: DataScope,
     operation: &IndexOperationRecord,
+    definition: super::TextLifecycleDefinition<'_>,
     counters: OperationCounters,
     entity_state_range: PreparedValidationRange,
 ) -> Result<ValidationSelection> {
@@ -951,6 +975,28 @@ async fn select_activation_prerequisites(
     let artifact_prefix =
         generation_prefix(scope, index_keys::RecordKind::TextBuildArtifact, operation);
     let (artifact_range, artifact) = select_one(transaction, artifact_prefix, None).await?;
+    let statistics_kinds = match definition {
+        super::TextLifecycleDefinition::Ranked(_) => &[][..],
+        super::TextLifecycleDefinition::Substring(_) => &[
+            index_keys::RecordKind::TextCorpusStatistics,
+            index_keys::RecordKind::TextTermStatistics,
+            index_keys::RecordKind::TextStatisticsEntity,
+        ][..],
+    };
+    let mut statistics_ranges = Vec::with_capacity(statistics_kinds.len());
+    for kind in statistics_kinds.iter().copied() {
+        let (range, row) =
+            select_one(transaction, generation_prefix(scope, kind, operation), None).await?;
+        if row.is_some() {
+            return Ok(blocked_database(
+                operation,
+                "substring_statistics_present",
+                vec![entity_state_range, delta_range, artifact_range, range],
+                Vec::new(),
+            ));
+        }
+        statistics_ranges.push(range);
+    }
     let result = if delta.is_some() || artifact.is_some() {
         IndexOperationStepResult::Blocked(IndexOperationBlocker::InvariantViolation)
     } else {
@@ -963,7 +1009,10 @@ async fn select_activation_prerequisites(
             check: Some("build_artifact_remaining"),
             ..ValidationDiagnostic::new(operation)
         },
-        ranges: vec![entity_state_range, delta_range, artifact_range],
+        ranges: [entity_state_range, delta_range, artifact_range]
+            .into_iter()
+            .chain(statistics_ranges)
+            .collect(),
         observations: Vec::new(),
         result,
     }))
@@ -1116,7 +1165,9 @@ mod tests {
 
     use super::*;
     use crate::index_lifecycle::text::test_support;
-    use crate::index_lifecycle::{IndexElementKind, IndexEntityId, TextManifestRevision};
+    use crate::index_lifecycle::{
+        IndexElementKind, IndexEntityId, TextManifestRevision, ValidatedTextIndexDefinition,
+    };
 
     async fn stage_database(
         selection: ValidationSelection,
@@ -1147,7 +1198,7 @@ mod tests {
             &transaction,
             scope,
             &operation,
-            &definition,
+            crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
             &TextManifestValidationProgress::Pages(TextManifestPageValidationProgress::initial(
                 counters,
             )),
@@ -1168,7 +1219,7 @@ mod tests {
             &transaction,
             scope,
             &operation,
-            &definition,
+            crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
             &TextManifestValidationProgress::Roots(PrefixScanProgress {
                 cursor: None,
                 counters,
@@ -1196,7 +1247,7 @@ mod tests {
                     &transaction,
                     scope,
                     &operation,
-                    &definition,
+                    crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
                     &entity_progress,
                     limits,
                 )
@@ -1230,7 +1281,7 @@ mod tests {
                     &transaction,
                     scope,
                     &operation,
-                    &definition,
+                    crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
                     &entity_progress,
                     limits,
                 )
@@ -1253,7 +1304,7 @@ mod tests {
                     &transaction,
                     scope,
                     &operation,
-                    &definition,
+                    crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
                     &entity_progress,
                     limits,
                 )
@@ -1330,7 +1381,7 @@ mod tests {
             &transaction,
             scope,
             &operation,
-            &definition,
+            crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
             &progress,
             test_support::batch_limits(1, u64::MAX, u64::MAX),
         )
@@ -1345,7 +1396,7 @@ mod tests {
             &transaction,
             scope,
             &operation,
-            &definition,
+            crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
             &progress,
             test_support::batch_limits(u64::MAX, u64::MAX, u64::MAX),
         )
@@ -1381,7 +1432,7 @@ mod tests {
             &transaction,
             scope,
             &operation,
-            &definition,
+            crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
             &progress,
             test_support::batch_limits(u64::MAX, u64::MAX, u64::MAX),
         )
