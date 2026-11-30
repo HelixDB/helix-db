@@ -298,14 +298,14 @@ enum Phase {
         last: Option<u64>,
     },
     /// Verify these candidates.
-    Candidates(roaring::treemap::IntoIter),
+    Candidates(Box<roaring::treemap::IntoIter>),
     Done,
 }
 
 /// Scope IDs a phase verifies: the whole scope, or the prefix of an index
 /// read, copied out so the scope itself stays with the deferred read.
 enum ScopeIds {
-    All(roaring::treemap::IntoIter),
+    All(Box<roaring::treemap::IntoIter>),
     Prefix(std::vec::IntoIter<u64>),
 }
 
@@ -345,13 +345,15 @@ impl SubstringRows {
         };
         let choice = match &resolved {
             Resolved::All => SubstringChoice::Scan,
-            resolved => choose(scope.len(), resolved.index_cost(&scope)),
+            resolved @ (Resolved::Leaf(_) | Resolved::And(_) | Resolved::Or(_)) => {
+                choose(scope.len(), resolved.index_cost(&scope))
+            }
         };
         let phase = match choice {
             SubstringChoice::Scan => {
                 timings.scan.fetch_add(1, Ordering::Relaxed);
                 Phase::Scope {
-                    ids: ScopeIds::All(scope.into_iter()),
+                    ids: ScopeIds::All(Box::new(scope.into_iter())),
                     index: None,
                     remaining: u64::MAX,
                     last: None,
@@ -477,10 +479,10 @@ impl SubstringRows {
                     timings
                         .candidates
                         .fetch_add(candidates.len(), Ordering::Relaxed);
-                    Phase::Candidates(candidates.into_iter())
+                    Phase::Candidates(Box::new(candidates.into_iter()))
                 }
                 None => Phase::Scope {
-                    ids: ScopeIds::All(rest.into_iter()),
+                    ids: ScopeIds::All(Box::new(rest.into_iter())),
                     index: None,
                     remaining: u64::MAX,
                     last: None,
@@ -528,7 +530,9 @@ fn resolve_with<'a>(
                 for operand in operands.iter() {
                     match resolve_with(ctx, source, operand).await? {
                         Resolved::All => return Ok(Resolved::All),
-                        operand => resolved.push(operand),
+                        operand @ (Resolved::Leaf(_) | Resolved::And(_) | Resolved::Or(_)) => {
+                            resolved.push(operand)
+                        }
                     }
                 }
                 Ok(Resolved::or(resolved))
@@ -692,7 +696,7 @@ async fn read_terms(
             let control = ctx.execution_control.clone();
             async move {
                 let searcher = split.searcher();
-                let fields = SubstringSplitFields::of(&searcher.schema(), scheme)?;
+                let fields = SubstringSplitFields::of(searcher.schema(), scheme)?;
                 split.warm(&collect::terms(fields, &tree)).await?;
                 let terms = super::run_blocking(&control, move |probe| {
                     probe.check()?;
@@ -801,7 +805,9 @@ impl ExecutionContext<'_> {
                 query,
                 residual,
             ),
-            _ => {
+            exec::ExecAccessPlan::Node(_)
+            | exec::ExecAccessPlan::Edge(_)
+            | exec::ExecAccessPlan::Limited(_) => {
                 return Err(HelixDbError::InvariantViolation(
                     "substring rows opened for another access".into(),
                 ))

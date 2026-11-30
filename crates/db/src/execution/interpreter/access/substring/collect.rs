@@ -60,7 +60,9 @@ impl LeafGrams {
         match query {
             gram::GramQuery::None => Self::Nothing,
             gram::GramQuery::All => Self::Everything,
-            query => Self::Tree(GramTree::bounded(query)),
+            query @ (gram::GramQuery::Gram(_)
+            | gram::GramQuery::And(_)
+            | gram::GramQuery::Or(_)) => Self::Tree(GramTree::bounded(query)),
         }
     }
 

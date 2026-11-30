@@ -60,10 +60,10 @@ fn payload(index: u64) -> Option<PropertyValue> {
 }
 
 fn text(value: &PropertyValue) -> Option<String> {
-    match value {
-        PropertyValue::String(text) => Some(text.clone()),
-        _ => None,
-    }
+    let PropertyValue::String(text) = value else {
+        return None;
+    };
+    Some(text.clone())
 }
 
 /// A database of `Resource` nodes with tenant and app equality indexes, and
@@ -775,7 +775,7 @@ fn splits_collect_every_document_a_plan_matches_and_prune_by_frequency() {
     ]);
     let searcher = split.searcher();
     let fields = crate::search::substring::split::SubstringSplitFields::of(
-        &searcher.schema(),
+        searcher.schema(),
         gram::Scheme::V1,
     )
     .unwrap();
@@ -826,7 +826,7 @@ fn conjunctions_keep_only_their_rarest_operands() {
     let split = split(&documents);
     let searcher = split.searcher();
     let fields = crate::search::substring::split::SubstringSplitFields::of(
-        &searcher.schema(),
+        searcher.schema(),
         gram::Scheme::V1,
     )
     .unwrap();
@@ -900,4 +900,138 @@ async fn cypher_string_predicates_return_the_rows_of_a_scan() {
         .expect("the request reports its substring filters");
     assert_eq!(timings.index + timings.scan, 1);
     fixture.db.close().await.unwrap();
+}
+
+mod soundness {
+    //! Every document a pattern matches is a candidate of the splits that
+    //! hold it, whatever the cuts drop, for random text over case orbits,
+    //! digits of several scripts and white space.
+
+    use proptest::prelude::*;
+
+    use super::*;
+
+    const ALPHABET: &[&str] = &[
+        "a", "b", "k", "s", "A", "B", "K", "S", "\u{212A}", "ſ", "é", "É", "1", "2", "٣", " ",
+        "\t", "-", "x", "y",
+    ];
+
+    fn text() -> impl Strategy<Value = String> {
+        proptest::collection::vec(proptest::sample::select(ALPHABET), 0..80)
+            .prop_map(|pieces| pieces.concat())
+    }
+
+    /// A regex piece: a literal run, a class, a repetition or an
+    /// alternation.
+    fn piece() -> impl Strategy<Value = String> {
+        prop_oneof![
+            // No member of the alphabet is a regex metacharacter.
+            proptest::collection::vec(proptest::sample::select(ALPHABET), 1..6)
+                .prop_map(|pieces| pieces.concat()),
+            Just(r"\d".to_owned()),
+            Just(r"\s".to_owned()),
+            Just("[ab]".to_owned()),
+            Just("[a-z]".to_owned()),
+            Just(".".to_owned()),
+            Just("(ab|ks|xy)".to_owned()),
+            Just("k?".to_owned()),
+            Just("s+".to_owned()),
+            Just(r"\d{2,3}".to_owned()),
+        ]
+    }
+
+    #[derive(Debug, Clone)]
+    enum Needle {
+        /// A slice of one document, so many cases match.
+        Slice {
+            doc: usize,
+            start: usize,
+            len: usize,
+        },
+        Regex(Vec<String>),
+    }
+
+    fn needle() -> impl Strategy<Value = (Needle, bool)> {
+        (
+            prop_oneof![
+                (0..40_usize, 0..80_usize, 1..70_usize)
+                    .prop_map(|(doc, start, len)| Needle::Slice { doc, start, len }),
+                proptest::collection::vec(piece(), 1..6).prop_map(Needle::Regex),
+            ],
+            any::<bool>(),
+        )
+    }
+
+    fn pattern(needle: &Needle, docs: &[String]) -> (helix_grep::PatternKind, String) {
+        match needle {
+            Needle::Slice { doc, start, len } => {
+                let chars = docs[doc % docs.len()].chars().collect::<Vec<_>>();
+                let start = start % chars.len().max(1);
+                let text = chars.iter().skip(start).take(*len).collect::<String>();
+                (helix_grep::PatternKind::Literal, text)
+            }
+            Needle::Regex(pieces) => (helix_grep::PatternKind::Regex, pieces.concat()),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn split_candidates_hold_every_matching_document(
+            docs in proptest::collection::vec(text(), 1..40),
+            (needle, case_insensitive) in needle(),
+            split_count in 1_usize..4,
+        ) {
+            let (kind, text) = pattern(&needle, &docs);
+            let pattern = helix_grep::Pattern { kind, text: &text, case_insensitive };
+            let Ok(matcher) = helix_grep::Matcher::compile(pattern) else {
+                // The evaluator rejects it; the filter never reads the index.
+                return Ok(());
+            };
+            let grams = LeafGrams::new(&gram::plan_pattern(pattern).unwrap());
+            let matching = docs
+                .iter()
+                .enumerate()
+                .filter(|(_, doc)| matcher.is_match(doc))
+                .map(|(entity, _)| entity as u64)
+                .collect::<Vec<_>>();
+            let tree = match grams {
+                LeafGrams::Everything => return Ok(()),
+                LeafGrams::Nothing => {
+                    prop_assert!(matching.is_empty());
+                    return Ok(());
+                }
+                LeafGrams::Tree(tree) => tree,
+            };
+            let mut candidates = roaring::RoaringTreemap::new();
+            let documents = docs
+                .iter()
+                .enumerate()
+                .map(|(entity, doc)| (entity as u64, doc.as_str()))
+                .collect::<Vec<_>>();
+            for chunk in documents.chunks(documents.len().div_ceil(split_count)) {
+                use super::super::SubstringSplit;
+                let split = split(chunk);
+                let searcher = split.searcher();
+                let fields = crate::search::substring::split::SubstringSplitFields::of(
+                    searcher.schema(),
+                    gram::Scheme::V1,
+                )
+                .unwrap();
+                let terms = collect::term_pass(&searcher, fields, &tree).unwrap();
+                if let Some(cut) = &terms.cut {
+                    candidates |= collect::postings_pass(&searcher, fields, cut).unwrap();
+                }
+            }
+            for entity in matching {
+                prop_assert!(
+                    candidates.contains(entity),
+                    "document {entity} {:?} matches {text:?} (case-insensitive: \
+                     {case_insensitive}) but is no candidate of {tree:?}",
+                    docs[entity as usize]
+                );
+            }
+        }
+    }
 }

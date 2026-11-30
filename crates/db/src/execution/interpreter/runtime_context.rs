@@ -488,6 +488,18 @@ impl<'db> ExecutionContext<'db> {
     }
 }
 
+impl ExecutionContext<'_> {
+    /// The request's commit phases and the parts of its substring filters.
+    pub(in crate::execution::interpreter) fn request_timings(
+        &self,
+    ) -> crate::query_resources::CommitTimings {
+        crate::query_resources::CommitTimings {
+            substring: self.substring_timings.snapshot(),
+            ..self.commit_timings
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use helix_planner::context;
@@ -550,17 +562,5 @@ mod tests {
             ctx.row_mode_max_rows,
             row_mode::RowModeMaxRowsSetting::Unread
         );
-    }
-}
-
-impl ExecutionContext<'_> {
-    /// The request's commit phases and the parts of its substring filters.
-    pub(in crate::execution::interpreter) fn request_timings(
-        &self,
-    ) -> crate::query_resources::CommitTimings {
-        crate::query_resources::CommitTimings {
-            substring: self.substring_timings.snapshot(),
-            ..self.commit_timings
-        }
     }
 }
