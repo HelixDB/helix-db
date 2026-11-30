@@ -1313,7 +1313,7 @@ func validateIndexOperationStatusCommon(common *IndexOperationStatusCommon) erro
 	if common.OperationKind != "build" && common.OperationKind != "drop" {
 		return fmt.Errorf("helix: unknown index operation kind %q", common.OperationKind)
 	}
-	if common.Family != "secondary" && common.Family != "vector" && common.Family != "text" {
+	if common.Family != "secondary" && common.Family != "vector" && common.Family != "text" && common.Family != "substring" {
 		return fmt.Errorf("helix: unknown index family %q", common.Family)
 	}
 	if _, ok := indexOperationStages[common.Stage]; !ok {
@@ -1434,6 +1434,18 @@ func EdgeVectorIndex(label, property string, dimension uint, metric VectorDistan
 }
 func EdgeTextIndex(label, property string, tenantProperty ...string) IndexSpec {
 	return tenantIndex("EdgeText", label, property, tenantProperty...)
+}
+
+// NodeSubstringIndex is a substring index over one String property of a node
+// label: it supplies candidates for contains, grep and regex filters.
+func NodeSubstringIndex(label, property string) IndexSpec {
+	return IndexSpec{kind: "NodeSubstring", value: map[string]any{"label": label, "source": map[string]any{"property": property}}}
+}
+
+// EdgeSubstringIndex is a substring index over one String property of an edge
+// label: it supplies candidates for contains, grep and regex filters.
+func EdgeSubstringIndex(label, property string) IndexSpec {
+	return IndexSpec{kind: "EdgeSubstring", value: map[string]any{"label": label, "source": map[string]any{"property": property}}}
 }
 
 func rangeIndexFields(label, property string, direction RangeIndexDirection) map[string]any {

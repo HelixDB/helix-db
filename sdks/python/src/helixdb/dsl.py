@@ -1471,6 +1471,22 @@ class IndexSpec:
         )
 
     @classmethod
+    def node_substring(cls, label: str, property: str) -> "IndexSpec":
+        """Substring index over one String property of a node label.
+
+        It supplies candidates for contains, grep and regex filters.
+        """
+        return cls("NodeSubstring", {"label": label, "source": {"property": property}})
+
+    @classmethod
+    def edge_substring(cls, label: str, property: str) -> "IndexSpec":
+        """Substring index over one String property of an edge label.
+
+        It supplies candidates for contains, grep and regex filters.
+        """
+        return cls("EdgeSubstring", {"label": label, "source": {"property": property}})
+
+    @classmethod
     def edge_vector(
         cls,
         label: str,
@@ -1605,7 +1621,7 @@ class IndexOperationStatusCommon:
     index_id: str
     generation: str
     operation_kind: Literal["build", "drop"]
-    family: Literal["secondary", "vector", "text"]
+    family: Literal["secondary", "vector", "text", "substring"]
     stage: str
     attempt: int
     progress: IndexOperationProgress
@@ -1663,7 +1679,7 @@ IndexOperationStatus: TypeAlias = (
 
 
 _INDEX_OPERATION_KINDS = frozenset(("build", "drop"))
-_INDEX_FAMILIES = frozenset(("secondary", "vector", "text"))
+_INDEX_FAMILIES = frozenset(("secondary", "vector", "text", "substring"))
 _INDEX_OPERATION_BLOCKERS = frozenset(
     (
         "invalid_source_data",
@@ -4542,6 +4558,8 @@ def _install_aliases() -> None:
             "nodeText": "node_text",
             "edgeVector": "edge_vector",
             "edgeText": "edge_text",
+            "nodeSubstring": "node_substring",
+            "edgeSubstring": "edge_substring",
         },
         QueryParamType: {
             "dateTime": "date_time",

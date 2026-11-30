@@ -958,6 +958,26 @@ def remaining_write_contract() -> Fixture:
     return json_only("914-remaining-write-contract", request)
 
 
+def substring_index_contract() -> Fixture:
+    request = QueryRequest.write(
+        write_batch()
+        .var_as(
+            "node_substring",
+            g().create_index_if_not_exists(IndexSpec.node_substring("ParityUser", "bio")),
+        )
+        .var_as(
+            "edge_substring",
+            g().create_index_if_not_exists(IndexSpec.edge_substring("FOLLOWS", "note")),
+        )
+        .var_as(
+            "drop_node_substring",
+            g().drop_index(IndexSpec.node_substring("ParityUser", "bio")),
+        )
+        .returning(["node_substring", "edge_substring", "drop_node_substring"])
+    )
+    return json_only("916-substring-index-shapes", request)
+
+
 def grep_contract() -> Fixture:
     request = with_params(
         QueryRequest.read(
@@ -1054,14 +1074,15 @@ def main() -> None:
         remaining_read_contract(),
         remaining_write_contract(),
         grep_contract(),
+        substring_index_contract(),
     ]
     if len(runtime_fixtures) != 239:
         raise RuntimeError(
             f"generated {len(runtime_fixtures)} runtime fixtures, expected 239"
         )
-    if len(json_only_fixtures) != 16:
+    if len(json_only_fixtures) != 17:
         raise RuntimeError(
-            f"generated {len(json_only_fixtures)} JSON-only fixtures, expected 16"
+            f"generated {len(json_only_fixtures)} JSON-only fixtures, expected 17"
         )
     names = [name for name, _ in runtime_fixtures]
     names.extend(fixture.name for fixture in json_only_fixtures)

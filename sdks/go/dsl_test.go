@@ -1528,6 +1528,7 @@ func TestIndexLifecycleResponseDecoders(t *testing.T) {
 	}{
 		{family: "vector", stage: "validate_legacy_physical"},
 		{family: "text", stage: "validate_manifests"},
+		{family: "substring", stage: "scan_partitions"},
 	} {
 		status, err := UnmarshalIndexOperationStatus([]byte(`{"status":"queued","operation_id":"` + operationID + `","index_id":"42","generation":"3","operation_kind":"build","family":"` + testCase.family + `","stage":"` + testCase.stage + `","attempt":0,"progress":{"entities":"0","input_bytes":"0","output_operations":"0","output_bytes":"0"}}`))
 		if err != nil {
@@ -1859,10 +1860,24 @@ func TestIndexAndTraversalPublicSurfaceSerializes(t *testing.T) {
 		NodeTextIndex("Doc", "body", "tenant_id"),
 		EdgeVectorIndex("SIMILAR", "embedding", 3, VectorDistanceEuclidean, "tenant_id"),
 		EdgeTextIndex("MENTIONS", "body", "tenant_id"),
+		NodeSubstringIndex("Resource", "payload"),
+		EdgeSubstringIndex("CALLS", "body"),
 	}
 	for i, index := range indexes {
 		if _, err := json.Marshal(index); err != nil {
 			t.Fatalf("index %d failed serialization: %v", i, err)
+		}
+	}
+	for _, substring := range []struct {
+		index IndexSpec
+		want  string
+	}{
+		{NodeSubstringIndex("Resource", "payload"), `{"node_substring":{"label":"Resource","source":{"property":"payload"}}}`},
+		{EdgeSubstringIndex("CALLS", "body"), `{"edge_substring":{"label":"CALLS","source":{"property":"body"}}}`},
+	} {
+		body, err := json.Marshal(substring.index)
+		if err != nil || string(body) != substring.want {
+			t.Fatalf("substring index serialized to %s (%v), want %s", body, err, substring.want)
 		}
 	}
 	steps := []Step{

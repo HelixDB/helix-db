@@ -25,6 +25,19 @@ pub enum VectorDistanceMetric {
     Manhattan,
 }
 
+/// Text a substring index covers.
+///
+/// Serialized as `{"property": "<name>"}` or `"all_strings"`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, ArenaMirror)]
+#[serde(rename_all = "snake_case")]
+pub enum SubstringIndexSource {
+    /// The String value of one property.
+    Property(String),
+    /// Every String property, joined with newlines. Not yet accepted by
+    /// index DDL.
+    AllStrings,
+}
+
 /// Dynamic index declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ArenaMirror)]
 #[serde(rename_all = "snake_case")]
@@ -113,6 +126,20 @@ pub enum IndexSpec {
         /// Optional tenant property.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tenant_property: Option<String>,
+    },
+    /// Node substring index: exact substring, grep and regex candidates.
+    NodeSubstring {
+        /// Label scope.
+        label: String,
+        /// Indexed text.
+        source: SubstringIndexSource,
+    },
+    /// Edge substring index: exact substring, grep and regex candidates.
+    EdgeSubstring {
+        /// Label scope.
+        label: String,
+        /// Indexed text.
+        source: SubstringIndexSource,
     },
 }
 
@@ -233,6 +260,34 @@ impl IndexSpec {
             dimension,
             metric,
             tenant_property: tenant_property.map(Into::into),
+        }
+    }
+
+    /// Node substring index over one String property.
+    ///
+    /// ```
+    /// use helix_ast::index::IndexSpec;
+    ///
+    /// let spec = IndexSpec::node_substring("Resource", "payload");
+    /// assert_eq!(
+    ///     serde_json::to_value(&spec).unwrap(),
+    ///     serde_json::json!({
+    ///         "node_substring": {"label": "Resource", "source": {"property": "payload"}}
+    ///     })
+    /// );
+    /// ```
+    pub fn node_substring(label: impl Into<String>, property: impl Into<String>) -> Self {
+        Self::NodeSubstring {
+            label: label.into(),
+            source: SubstringIndexSource::Property(property.into()),
+        }
+    }
+
+    /// Edge substring index over one String property.
+    pub fn edge_substring(label: impl Into<String>, property: impl Into<String>) -> Self {
+        Self::EdgeSubstring {
+            label: label.into(),
+            source: SubstringIndexSource::Property(property.into()),
         }
     }
 
