@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+# The full-match required-literal check; already in the tree through regex-automata.
+memchr = "2.8.3"
 # The verifier is built from the validated HIR (`meta::Builder::build_from_hir`),
 # so validation and execution share one parse. The features are the ones the
 # `regex` crate enables by default: tantivy depends on `regex` without its
