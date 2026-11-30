@@ -1,12 +1,15 @@
 //! Transaction-local construction of immutable queued index operations.
 //!
-//! A graph transaction records every routed vector/text transition here
-//! instead of mutating physical index rows. Repeated changes to one entity
-//! inside the uncommitted transaction collapse to one final operation whose
-//! `previous` routing comes from the entity's state before the transaction's
-//! first change; the collector keeps the latest state for transaction-local
-//! searches. Nothing collapses across committed transactions: every commit
-//! contributes fresh immutable operations.
+//! A graph transaction records every routed vector/text/substring transition
+//! here instead of mutating physical index rows. Repeated changes to one
+//! entity inside the uncommitted transaction collapse to one final operation
+//! whose `previous` routing comes from the entity's state before the
+//! transaction's first change; the collector keeps the latest state for
+//! transaction-local searches. A substring operation names only its entity:
+//! it is recorded when a transition changes the entity's projected text, and
+//! the write fails when that text exceeds the per-document limit. Nothing
+//! collapses across committed transactions: every commit contributes fresh
+//! immutable operations.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -52,6 +55,9 @@ pub(crate) enum PendingEntityState {
         first: Option<QueuedTextDocument>,
         current: Option<QueuedTextDocument>,
     },
+    /// A change to the entity's substring-indexed text: its operation names
+    /// only the entity, and whoever applies or overlays it reads the record.
+    Substring,
 }
 
 #[derive(Debug, Default)]
@@ -308,6 +314,36 @@ impl QueuedMutationCollector {
                         },
                     )?;
                 }
+                MutationRouteTarget::SubstringBuilding(_)
+                | MutationRouteTarget::SubstringActive(_) => {
+                    let target = text.queued_substring_target(route)?;
+                    if target.definition.element_kind() != entity.kind {
+                        continue;
+                    }
+                    // Only a change of the projected text can change the
+                    // document, so an equal projection queues nothing; a
+                    // String turning into any other value projects to none
+                    // and retires the document.
+                    let after_text =
+                        crate::index_lifecycle::text::substring::project(target.definition, after);
+                    if crate::index_lifecycle::text::substring::project(target.definition, before)
+                        == after_text
+                    {
+                        continue;
+                    }
+                    after_text
+                        .as_deref()
+                        .map(crate::index_lifecycle::text::substring::admit_document)
+                        .transpose()?;
+                    let queue_target =
+                        QueueTarget::new(self.scope, target.index_id, target.generation);
+                    self.builds.extend(
+                        target
+                            .build_operation
+                            .map(|operation_id| (queue_target, operation_id)),
+                    );
+                    self.record(queue_target, entity, PendingEntityState::Substring)?;
+                }
                 MutationRouteTarget::Secondary(_) => {}
             }
         }
@@ -326,6 +362,8 @@ impl QueuedMutationCollector {
             let unchanged = match &transition {
                 PendingEntityState::Vector { first, current } => first == current,
                 PendingEntityState::Text { first, current } => first == current,
+                // Recorded only for a changed projection.
+                PendingEntityState::Substring => false,
             };
             if !unchanged {
                 generation.order.push(entity);
@@ -358,8 +396,20 @@ impl QueuedMutationCollector {
                 }
                 *current = after;
             }
-            (PendingEntityState::Vector { .. }, PendingEntityState::Text { .. })
-            | (PendingEntityState::Text { .. }, PendingEntityState::Vector { .. }) => {
+            // The entity stays changed: its one operation names only it.
+            (PendingEntityState::Substring, PendingEntityState::Substring) => {}
+            (
+                PendingEntityState::Vector { .. },
+                PendingEntityState::Text { .. } | PendingEntityState::Substring,
+            )
+            | (
+                PendingEntityState::Text { .. },
+                PendingEntityState::Vector { .. } | PendingEntityState::Substring,
+            )
+            | (
+                PendingEntityState::Substring,
+                PendingEntityState::Vector { .. } | PendingEntityState::Text { .. },
+            ) => {
                 return Err(HelixDbError::InvariantViolation(
                     "one queue generation received two index families".to_string(),
                 ));
@@ -453,6 +503,7 @@ impl QueuedMutationCollector {
                             }),
                         })
                     }
+                    PendingEntityState::Substring => QueuedPayload::Substring,
                     PendingEntityState::Vector { .. } | PendingEntityState::Text { .. } => {
                         continue;
                     }

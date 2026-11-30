@@ -512,7 +512,9 @@ impl SecondaryMutationRuntime {
             super::mutation_catalog::MutationRouteTarget::Secondary(ordinal) => Some(ordinal),
             super::mutation_catalog::MutationRouteTarget::Vector(_)
             | super::mutation_catalog::MutationRouteTarget::TextBuilding(_)
-            | super::mutation_catalog::MutationRouteTarget::TextActive(_) => None,
+            | super::mutation_catalog::MutationRouteTarget::TextActive(_)
+            | super::mutation_catalog::MutationRouteTarget::SubstringBuilding(_)
+            | super::mutation_catalog::MutationRouteTarget::SubstringActive(_) => None,
         }) {
             let target = mutations.targets.get(ordinal).ok_or_else(|| {
                 corruption("secondary mutation route named a target outside its catalog")

@@ -181,6 +181,8 @@ pub enum ActiveTextMutationResource {
     RetainedSplitBytes,
     /// Encoded V2 manifest-page value bytes after the append.
     ManifestPageBytes,
+    /// UTF-8 bytes of one document's substring-indexed text.
+    SubstringDocumentBytes,
 }
 
 impl core::fmt::Display for ActiveTextMutationResource {
@@ -194,6 +196,7 @@ impl core::fmt::Display for ActiveTextMutationResource {
             Self::SplitBytes => "split_bytes",
             Self::RetainedSplitBytes => "retained_split_bytes",
             Self::ManifestPageBytes => "manifest_page_bytes",
+            Self::SubstringDocumentBytes => "substring_document_bytes",
         })
     }
 }

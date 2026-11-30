@@ -121,12 +121,17 @@ pub(crate) enum MutationRouteTarget {
     TextBuilding(usize),
     /// Index into the transaction-local Active text handle set.
     TextActive(usize),
+    /// Index into the transaction-local hidden substring-build target set.
+    SubstringBuilding(usize),
+    /// Index into the transaction-local Active substring target set.
+    SubstringActive(usize),
 }
 
 /// Runtime-only target router derived from the same serializable catalog scan.
 ///
-/// Whole-row changes use `by_label`; replacements use `by_property` unless
-/// `$label` changed, in which case both old and new label routes are selected.
+/// Whole-row changes use `by_label`; replacements use `by_property`, plus
+/// the label's `any_property` lane, unless `$label` changed, in which case
+/// both old and new label routes are selected.
 /// Target ordinals point into the family sets returned with this catalog, so a
 /// route cannot name a generation from another transaction snapshot.
 #[derive(Debug, Default)]
@@ -138,6 +143,9 @@ pub(crate) struct MutationRouteCatalog {
 struct MutationLabelRoutes {
     all: Vec<MutationRouteTarget>,
     by_property: BTreeMap<Box<str>, Vec<MutationRouteTarget>>,
+    /// Targets whose source reads every property of the label (an
+    /// all-strings substring index): any replacement may change them.
+    any_property: Vec<MutationRouteTarget>,
 }
 
 /// Borrowed target selection for one authoritative graph transition.
@@ -181,12 +189,7 @@ impl MutationRouteCatalog {
         properties: impl IntoIterator<Item = &'a str>,
         target: MutationRouteTarget,
     ) {
-        let label_routes = self
-            .by_element_kind
-            .entry(element_kind)
-            .or_default()
-            .entry(label.into())
-            .or_default();
+        let label_routes = self.label_routes(element_kind, label);
         label_routes.all.push(target);
         for property in properties {
             let targets = label_routes.by_property.entry(property.into()).or_default();
@@ -194,6 +197,31 @@ impl MutationRouteCatalog {
                 targets.push(target);
             }
         }
+    }
+
+    /// Registers a target every replacement of `label` reaches, whichever
+    /// property it changes.
+    fn register_any_property(
+        &mut self,
+        element_kind: super::IndexElementKind,
+        label: &str,
+        target: MutationRouteTarget,
+    ) {
+        let label_routes = self.label_routes(element_kind, label);
+        label_routes.all.push(target);
+        label_routes.any_property.push(target);
+    }
+
+    fn label_routes(
+        &mut self,
+        element_kind: super::IndexElementKind,
+        label: &str,
+    ) -> &mut MutationLabelRoutes {
+        self.by_element_kind
+            .entry(element_kind)
+            .or_default()
+            .entry(label.into())
+            .or_default()
     }
 
     #[cfg(test)]
@@ -243,7 +271,8 @@ impl MutationRouteCatalog {
                 };
                 let mut routes = changed
                     .iter()
-                    .filter_map(|property| self.property_targets(element_kind, label, property));
+                    .filter_map(|property| self.property_targets(element_kind, label, property))
+                    .chain(self.any_property_targets(element_kind, label));
                 let Some(first) = routes.next() else {
                     return Ok(RoutedMutationTargets::None);
                 };
@@ -299,6 +328,18 @@ impl MutationRouteCatalog {
             .get(&element_kind)?
             .get(label?)
             .map(|routes| routes.all.as_slice())
+    }
+
+    fn any_property_targets(
+        &self,
+        element_kind: super::IndexElementKind,
+        label: &str,
+    ) -> Option<&[MutationRouteTarget]> {
+        self.by_element_kind
+            .get(&element_kind)?
+            .get(label)
+            .map(|routes| routes.any_property.as_slice())
+            .filter(|targets| !targets.is_empty())
     }
 
     fn property_targets(
@@ -407,6 +448,12 @@ impl MutationIndexCatalog {
                         text::mutation::TextMutationTargetOrdinal::Active(ordinal) => {
                             MutationRouteTarget::TextActive(ordinal)
                         }
+                        text::mutation::TextMutationTargetOrdinal::SubstringBuilding(_)
+                        | text::mutation::TextMutationTargetOrdinal::SubstringActive(_) => {
+                            return Err(corruption(
+                                "a text record was classified as a substring target",
+                            ));
+                        }
                     };
                     routes.register(
                         definition.element_kind(),
@@ -419,11 +466,35 @@ impl MutationIndexCatalog {
                         target,
                     );
                 }
-                // No write is routed to a substring generation yet: its
-                // id-only operands (queue family 0x03) and their routes land
-                // with the substring publisher, and until then its BUILD
-                // never activates.
-                ValidatedDynamicIndexDefinition::Substring(_) => {}
+                ValidatedDynamicIndexDefinition::Substring(definition) => {
+                    let target = match text.include_catalog_entry(entry)? {
+                        text::mutation::TextMutationTargetOrdinal::SubstringBuilding(ordinal) => {
+                            MutationRouteTarget::SubstringBuilding(ordinal)
+                        }
+                        text::mutation::TextMutationTargetOrdinal::SubstringActive(ordinal) => {
+                            MutationRouteTarget::SubstringActive(ordinal)
+                        }
+                        text::mutation::TextMutationTargetOrdinal::Building(_)
+                        | text::mutation::TextMutationTargetOrdinal::Active(_) => {
+                            return Err(corruption(
+                                "a substring record was classified as a text target",
+                            ));
+                        }
+                    };
+                    match definition.source() {
+                        super::SubstringSource::Property(property) => routes.register(
+                            definition.element_kind(),
+                            definition.label().as_str(),
+                            std::iter::once(property.as_str()),
+                            target,
+                        ),
+                        super::SubstringSource::AllStrings => routes.register_any_property(
+                            definition.element_kind(),
+                            definition.label().as_str(),
+                            target,
+                        ),
+                    }
+                }
             }
             if let Some(active_handle) = active_handle {
                 active.insert(active_handle)?;
@@ -448,8 +519,9 @@ impl MutationIndexCatalog {
     /// strings and string lists, a vector numeric arrays), so the write fails
     /// with `invalid_index_source_data` or a query error. Aborting, Dropping
     /// and Dropped generations receive no mutation work. A text or vector
-    /// tenant property partitions by any non-null value, and secondary
-    /// indexes order and compare datetimes, so neither refuses one.
+    /// tenant property partitions by any non-null value, secondary indexes
+    /// order and compare datetimes, and a substring index indexes only
+    /// strings and leaves every other value unindexed, so none refuses one.
     pub(crate) fn datetime_refusal(
         &self,
         element_kind: super::IndexElementKind,
@@ -463,7 +535,9 @@ impl MutationIndexCatalog {
             .iter()
             .map(|&target| {
                 let (indexed, index) = match target {
-                    MutationRouteTarget::Secondary(_) => return Ok(None),
+                    MutationRouteTarget::Secondary(_)
+                    | MutationRouteTarget::SubstringBuilding(_)
+                    | MutationRouteTarget::SubstringActive(_) => return Ok(None),
                     MutationRouteTarget::Vector(ordinal) => (
                         self.vector.queued_target(ordinal)?.definition.property(),
                         DatetimeRefusingIndex::Vector,

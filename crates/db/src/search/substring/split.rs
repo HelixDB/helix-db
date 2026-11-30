@@ -27,16 +27,6 @@
 //!                                  -> gram_folded {"TRI", ..., "NCT", "CT0", "T00", ...}
 //! ```
 
-// The substring publisher and executor are the only callers; until they land
-// only the format's own tests build and open splits.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the substring publisher and executor build and open these splits"
-    )
-)]
-
 use helix_grep::gram;
 use tantivy::directory::RamDirectory;
 use tantivy::schema::{Field, NumericOptions, Schema};
@@ -45,7 +35,8 @@ use tantivy::{Index, IndexSettings, SingleSegmentIndexWriter, TantivyDocument};
 use crate::error::HelixDbError;
 use crate::search::text::{build_split_bundle_from_directory, BuiltTextSplit};
 
-const ENTITY_ID_FIELD: &str = "entity_id";
+/// The fast field every substring collector reads.
+pub(crate) const ENTITY_ID_FIELD: &str = "entity_id";
 const LOGICAL_VERSION_FIELD: &str = "logical_version";
 const GRAM_EXACT_FIELD: &str = "gram_exact";
 const GRAM_FOLDED_FIELD: &str = "gram_folded";

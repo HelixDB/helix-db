@@ -47,6 +47,16 @@ pub(crate) enum ActiveIndexHandle {
         record_revision: IndexRevision,
         definition: Box<super::ValidatedTextIndexDefinition>,
     },
+    /// Substring grams on the text physical lifecycle: one unpartitioned
+    /// manifest root and kind-`0x0C` entity state, no statistics rows.
+    Substring {
+        scope: DataScope,
+        identity: IndexIdentity,
+        index_id: IndexId,
+        generation: IndexGenerationId,
+        record_revision: IndexRevision,
+        definition: Box<super::ValidatedSubstringIndexDefinition>,
+    },
 }
 
 impl ActiveIndexHandle {
@@ -95,19 +105,26 @@ impl ActiveIndexHandle {
                     descriptor: *descriptor,
                 }
             }
-            PhysicalGeneration::Text { .. } => {
-                let ValidatedDynamicIndexDefinition::Text(definition) = record.definition() else {
-                    return None;
-                };
-                Self::Text {
+            PhysicalGeneration::Text { .. } => match record.definition() {
+                ValidatedDynamicIndexDefinition::Text(definition) => Self::Text {
                     scope: common.0,
                     identity: common.1,
                     index_id: common.2,
                     generation: common.3,
                     record_revision: common.4,
                     definition: Box::new(definition.clone()),
-                }
-            }
+                },
+                ValidatedDynamicIndexDefinition::Substring(definition) => Self::Substring {
+                    scope: common.0,
+                    identity: common.1,
+                    index_id: common.2,
+                    generation: common.3,
+                    record_revision: common.4,
+                    definition: Box::new(definition.clone()),
+                },
+                ValidatedDynamicIndexDefinition::Secondary(_)
+                | ValidatedDynamicIndexDefinition::Vector(_) => return None,
+            },
         })
     }
 
@@ -116,7 +133,8 @@ impl ActiveIndexHandle {
         match self {
             Self::Secondary { scope, .. }
             | Self::Vector { scope, .. }
-            | Self::Text { scope, .. } => *scope,
+            | Self::Text { scope, .. }
+            | Self::Substring { scope, .. } => *scope,
         }
     }
 
@@ -125,7 +143,8 @@ impl ActiveIndexHandle {
         match self {
             Self::Secondary { index_id, .. }
             | Self::Vector { index_id, .. }
-            | Self::Text { index_id, .. } => *index_id,
+            | Self::Text { index_id, .. }
+            | Self::Substring { index_id, .. } => *index_id,
         }
     }
 
@@ -134,7 +153,8 @@ impl ActiveIndexHandle {
         match self {
             Self::Secondary { generation, .. }
             | Self::Vector { generation, .. }
-            | Self::Text { generation, .. } => *generation,
+            | Self::Text { generation, .. }
+            | Self::Substring { generation, .. } => *generation,
         }
     }
 
@@ -149,6 +169,9 @@ impl ActiveIndexHandle {
             }
             | Self::Text {
                 record_revision, ..
+            }
+            | Self::Substring {
+                record_revision, ..
             } => *record_revision,
         }
     }
@@ -158,7 +181,8 @@ impl ActiveIndexHandle {
         match self {
             Self::Secondary { identity, .. }
             | Self::Vector { identity, .. }
-            | Self::Text { identity, .. } => identity,
+            | Self::Text { identity, .. }
+            | Self::Substring { identity, .. } => identity,
         }
     }
 
@@ -170,7 +194,21 @@ impl ActiveIndexHandle {
     pub(crate) const fn text_definition(&self) -> Option<&super::ValidatedTextIndexDefinition> {
         match self {
             Self::Text { definition, .. } => Some(definition),
-            Self::Secondary { .. } | Self::Vector { .. } => None,
+            Self::Secondary { .. } | Self::Vector { .. } | Self::Substring { .. } => None,
+        }
+    }
+
+    /// Returns the validated definition carried by an Active substring handle.
+    ///
+    /// A substring generation shares the text physical lifecycle but never
+    /// its BM25 analysis, statistics or scoring, so it is never a
+    /// [`Self::text_definition`].
+    pub(crate) const fn substring_definition(
+        &self,
+    ) -> Option<&super::ValidatedSubstringIndexDefinition> {
+        match self {
+            Self::Substring { definition, .. } => Some(definition),
+            Self::Secondary { .. } | Self::Vector { .. } | Self::Text { .. } => None,
         }
     }
 
@@ -183,7 +221,7 @@ impl ActiveIndexHandle {
     ) -> Option<&super::ValidatedSecondaryIndexDefinition> {
         match self {
             Self::Secondary { definition, .. } => Some(definition),
-            Self::Vector { .. } | Self::Text { .. } => None,
+            Self::Vector { .. } | Self::Text { .. } | Self::Substring { .. } => None,
         }
     }
 
@@ -198,7 +236,7 @@ impl ActiveIndexHandle {
         match self {
             Self::Secondary { .. } => crate::error::IndexFamily::Secondary,
             Self::Vector { .. } => crate::error::IndexFamily::Vector,
-            Self::Text { .. } => crate::error::IndexFamily::Text,
+            Self::Text { .. } | Self::Substring { .. } => crate::error::IndexFamily::Text,
         }
     }
 }
