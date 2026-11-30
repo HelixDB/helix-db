@@ -18,11 +18,12 @@ use crate::index_lifecycle::{
     ActiveVectorCodecV2, ClaimSequence, CosineNormPolicyV2, IndexComponent, IndexCursor,
     IndexElementKind, IndexEntityId, IndexGenerationId, IndexId, IndexIdentity,
     IndexIdentityFamily, IndexOperationBlocker, IndexOperationId, IndexOperationRevision,
-    IndexRevision, OperationClaim, OperationCounters, PhysicalGeneration, TextLogicalVersion,
-    TextManifestRevision, TextPartition, ValidatedDynamicIndexDefinition,
-    ValidatedSecondaryIndexDefinition, ValidatedTextIndexDefinition,
-    ValidatedVectorIndexDefinition, VectorGenerationDescriptor, VectorPhysicalIndexId,
-    VectorPhysicalLayout, VectorRoutingLayoutV2, VectorScoreSemanticV2, WriterEpoch,
+    IndexRevision, OperationClaim, OperationCounters, PhysicalGeneration, SubstringSource,
+    TextLogicalVersion, TextManifestRevision, TextPartition, ValidatedDynamicIndexDefinition,
+    ValidatedSecondaryIndexDefinition, ValidatedSubstringIndexDefinition,
+    ValidatedTextIndexDefinition, ValidatedVectorIndexDefinition, VectorGenerationDescriptor,
+    VectorPhysicalIndexId, VectorPhysicalLayout, VectorRoutingLayoutV2, VectorScoreSemanticV2,
+    WriterEpoch,
 };
 use crate::search::vector::VectorDistanceMetric;
 
@@ -316,6 +317,7 @@ pub(super) fn take_identity(
         0x02 => IndexIdentityFamily::SecondaryRange,
         0x03 => IndexIdentityFamily::Vector,
         0x04 => IndexIdentityFamily::Text,
+        0x05 => IndexIdentityFamily::Substring,
         unknown => return Err(unknown_discriminant("identity family", unknown)),
     };
     let element_kind = take_element_kind(decoder)?;
@@ -416,6 +418,19 @@ pub(super) fn put_definition(
             });
             encoder.put_bool(definition.positions_enabled());
         }
+        ValidatedDynamicIndexDefinition::Substring(definition) => {
+            encoder.put_u8(0x04);
+            put_element_kind(encoder, definition.element_kind());
+            encoder.put_bytes(definition.label().as_str().as_bytes());
+            match definition.source() {
+                SubstringSource::Property(property) => {
+                    encoder.put_u8(0x01);
+                    encoder.put_bytes(property.as_str().as_bytes());
+                }
+                SubstringSource::AllStrings => encoder.put_u8(0x02),
+            }
+            encoder.put_u8(definition.scheme().byte());
+        }
     }
 }
 
@@ -504,6 +519,23 @@ pub(super) fn take_definition(
                     decoder.take_bool()?,
                 )
                 .map_err(model_error)?,
+            ))
+        }
+        0x04 => {
+            let element_kind = take_element_kind(decoder)?;
+            let label = decoder.take_string(crate::index_lifecycle::INDEX_COMPONENT_MAX_LEN)?;
+            let source = match decoder.take_u8()? {
+                0x01 => SubstringSource::Property(take_component(decoder, "property")?),
+                0x02 => SubstringSource::AllStrings,
+                unknown => return Err(unknown_discriminant("substring source", unknown)),
+            };
+            let scheme = decoder.take_u8()?;
+            let Some(scheme) = helix_grep::gram::Scheme::from_byte(scheme) else {
+                return Err(unknown_discriminant("substring gram scheme", scheme));
+            };
+            Ok(ValidatedDynamicIndexDefinition::Substring(
+                ValidatedSubstringIndexDefinition::try_new(element_kind, label, source, scheme)
+                    .map_err(model_error)?,
             ))
         }
         unknown => Err(unknown_discriminant("definition", unknown)),
@@ -1157,13 +1189,107 @@ mod tests {
 
     #[test]
     fn identity_decoder_accepts_every_persisted_family() {
-        for family in [0x01, 0x02, 0x03, 0x04] {
+        let identity = |family| {
             let mut bytes = vec![family, 0x01];
             bytes.extend_from_slice(&1_u32.to_be_bytes());
             bytes.push(b'L');
             bytes.extend_from_slice(&1_u32.to_be_bytes());
             bytes.push(b'p');
-            assert!(take_identity(&mut decoder(&bytes)).is_ok());
+            bytes
+        };
+        for family in [0x01, 0x02, 0x03, 0x04, 0x05] {
+            assert!(take_identity(&mut decoder(&identity(family))).is_ok());
+        }
+        assert_eq!(
+            take_identity(&mut decoder(&identity(0x05)))
+                .unwrap()
+                .family(),
+            IndexIdentityFamily::Substring
+        );
+        assert!(take_identity(&mut decoder(&identity(0x06))).is_err());
+    }
+
+    /// S3: definition tag `0x04`, then `elem label source scheme`, where
+    /// `source := 0x01 property | 0x02` and `scheme := 0x01`.
+    #[test]
+    fn substring_definitions_have_frozen_bytes_and_round_trip() {
+        let property = ValidatedSubstringIndexDefinition::property(
+            IndexElementKind::Node,
+            "L",
+            "p",
+            helix_grep::gram::Scheme::V1,
+        )
+        .unwrap();
+        let all_strings = ValidatedSubstringIndexDefinition::try_new(
+            IndexElementKind::Edge,
+            "L",
+            SubstringSource::AllStrings,
+            helix_grep::gram::Scheme::V1,
+        )
+        .unwrap();
+        for (definition, frozen) in [
+            (
+                property,
+                [0x04, 0x01, 0, 0, 0, 1, b'L', 0x01, 0, 0, 0, 1, b'p', 0x01].as_slice(),
+            ),
+            (
+                all_strings,
+                [0x04, 0x02, 0, 0, 0, 1, b'L', 0x02, 0x01].as_slice(),
+            ),
+        ] {
+            let definition = ValidatedDynamicIndexDefinition::Substring(definition);
+            let mut encoder = ValueEncoder::with_header(0x01);
+            put_definition(&mut encoder, &definition);
+            let encoded = encoder.finish();
+            assert_eq!(&encoded[U8_LEN + U8_LEN..], frozen);
+            let mut decoded = decoder(frozen);
+            assert_eq!(take_definition(&mut decoded).unwrap(), definition);
+            decoded.finish().unwrap();
+        }
+    }
+
+    #[test]
+    fn substring_definitions_reject_unknown_and_reserved_bytes() {
+        let definition = |source: &[u8], scheme: u8| {
+            let mut bytes = vec![0x04, 0x01, 0, 0, 0, 1, b'L'];
+            bytes.extend_from_slice(source);
+            bytes.push(scheme);
+            bytes
+        };
+        let reserved = {
+            let mut source = vec![0x01];
+            source.extend_from_slice(&8_u32.to_be_bytes());
+            source.extend_from_slice(b"$strings");
+            source
+        };
+        for bytes in [
+            // Unknown source tags.
+            definition(&[0x00], 0x01),
+            definition(&[0x03], 0x01),
+            // Unknown gram schemes.
+            definition(&[0x02], 0x00),
+            definition(&[0x02], 0x02),
+            // A property source never names the all-strings identity.
+            definition(&reserved, 0x01),
+            // An empty property or label.
+            definition(&[0x01, 0, 0, 0, 0], 0x01),
+            vec![0x04, 0x01, 0, 0, 0, 0, 0x02, 0x01],
+            // Unknown element kind.
+            vec![0x04, 0x03, 0, 0, 0, 1, b'L', 0x02, 0x01],
+        ] {
+            assert!(
+                take_definition(&mut decoder(&bytes)).is_err(),
+                "{bytes:02x?}"
+            );
+        }
+        // Every proper prefix of a valid definition is truncated.
+        let valid = definition(&[0x01, 0, 0, 0, 1, b'p'], 0x01);
+        assert!(take_definition(&mut decoder(&valid)).is_ok());
+        for len in 0..valid.len() {
+            assert!(
+                take_definition(&mut decoder(&valid[..len])).is_err(),
+                "{len}"
+            );
         }
     }
 

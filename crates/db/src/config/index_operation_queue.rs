@@ -49,7 +49,7 @@
 //! // A smaller retained-byte ceiling could not admit even the smallest
 //! // operation, so every queued write would fail.
 //! let smallest = IndexOperationQueueTuning::MIN_RETAINED_BYTES;
-//! assert_eq!(smallest, overhead + 21);
+//! assert_eq!(smallest, overhead + 20);
 //! assert!(IndexOperationQueueTuning::default()
 //!     .with_max_retained_bytes(NonZeroU64::new(smallest).unwrap())
 //!     .is_ok());

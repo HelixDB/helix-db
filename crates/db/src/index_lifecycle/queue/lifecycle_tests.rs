@@ -3261,6 +3261,7 @@ async fn blocked_build_at_member_cap_still_admits_its_repair() {
                 PropertyInput::from(7_i64),
                 PropertyInput::from("repaired words".to_string()),
             ),
+            QueueFamily::Substring => unreachable!("vector and text builds only"),
         };
         let invalid = add_raw(
             &db,
@@ -3366,6 +3367,7 @@ async fn blocked_build_at_member_cap_still_admits_its_repair() {
                     );
                 }
             }
+            QueueFamily::Substring => unreachable!("vector and text builds only"),
         }
         db.close().await.unwrap();
     }

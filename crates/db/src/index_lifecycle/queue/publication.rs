@@ -954,6 +954,7 @@ impl QueuePublisher {
             let outcome = match stored.family() {
                 QueueFamily::Vector => self.publish_vector(&ownership, stored).await?,
                 QueueFamily::Text => self.publish_text(target, stored).await?,
+                QueueFamily::Substring => return Err(unpublished_substring_queue()),
             };
             if outcome != PublicationOutcome::Stalled {
                 return Ok(outcome);
@@ -965,6 +966,7 @@ impl QueuePublisher {
         match stored.family() {
             QueueFamily::Vector => self.publish_vector(&ownership, stored).await,
             QueueFamily::Text => self.publish_text(target, stored).await,
+            QueueFamily::Substring => Err(unpublished_substring_queue()),
         }
     }
 
@@ -2153,15 +2155,26 @@ pub(crate) fn select_batch<'a>(
     selected
 }
 
+/// No write enqueues substring operations before the substring publisher
+/// exists, so a substring queue reaching publication is an invariant
+/// violation, never work to skip.
+fn unpublished_substring_queue() -> HelixDbError {
+    HelixDbError::InvariantViolation(
+        "a substring operation queue has no publisher in this build".to_string(),
+    )
+}
+
 /// Collapses one entity's ordered vector prefix into its physical effect.
 fn collapse_vector(selected: &SelectedEntity<'_>) -> Result<QueuedVectorEffect> {
     let payloads = selected
         .taken()
         .map(|operation| match operation.payload() {
             QueuedPayload::Vector(payload) => Ok(payload),
-            QueuedPayload::Text(_) => Err(HelixDbError::IndexCatalogCorruption(
-                "vector queue contains a text operation".to_string(),
-            )),
+            QueuedPayload::Text(_) | QueuedPayload::Substring => {
+                Err(HelixDbError::IndexCatalogCorruption(
+                    "vector queue contains a text or substring operation".to_string(),
+                ))
+            }
         })
         .collect::<Result<Vec<_>>>()?;
     let Some(last) = payloads.last() else {

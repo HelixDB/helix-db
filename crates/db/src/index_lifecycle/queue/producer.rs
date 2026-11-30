@@ -177,9 +177,11 @@ impl StagedQueueWrites {
                     | QueuedPayload::Text(QueuedTextPayload { replacement: None }) => {
                         BlockerRepair::Remove(entity)
                     }
-                    QueuedPayload::Vector(_) | QueuedPayload::Text(_) => {
-                        BlockerRepair::Replace(entity)
-                    }
+                    // A substring operation names no replacement, so it
+                    // counts as one that leaves the entity indexed.
+                    QueuedPayload::Vector(_)
+                    | QueuedPayload::Text(_)
+                    | QueuedPayload::Substring => BlockerRepair::Replace(entity),
                 })
             });
             blocked.push(BlockedBuild {

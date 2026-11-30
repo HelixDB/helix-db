@@ -543,7 +543,7 @@ async fn multi_level_compaction_preserves_order_resets_and_acknowledgements() {
             QueuedPayload::Text(payload) => {
                 payload.replacement.as_ref().unwrap().text().to_string()
             }
-            QueuedPayload::Vector(_) => unreachable!("text queue"),
+            QueuedPayload::Vector(_) | QueuedPayload::Substring => unreachable!("text queue"),
         })
         .collect::<Vec<_>>();
     assert_eq!(bodies, ["e1-second", "e2-reset", "e1-third"]);

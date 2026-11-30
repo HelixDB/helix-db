@@ -584,7 +584,8 @@ mod additional_tests {
                     ValidatedDynamicIndexDefinition::Text(_) => {
                         PhysicalGeneration::Text { generation }
                     }
-                    ValidatedDynamicIndexDefinition::Secondary(_) => {
+                    ValidatedDynamicIndexDefinition::Secondary(_)
+                    | ValidatedDynamicIndexDefinition::Substring(_) => {
                         panic!("fixture only builds vector and text records")
                     }
                 };

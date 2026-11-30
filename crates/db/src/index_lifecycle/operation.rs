@@ -861,7 +861,10 @@ impl IndexOperationFamily {
                 Self::Secondary,
                 IndexIdentityFamily::SecondaryEquality | IndexIdentityFamily::SecondaryRange
             ) | (Self::Vector, IndexIdentityFamily::Vector)
-                | (Self::Text, IndexIdentityFamily::Text)
+                | (
+                    Self::Text,
+                    IndexIdentityFamily::Text | IndexIdentityFamily::Substring
+                )
         )
     }
 }

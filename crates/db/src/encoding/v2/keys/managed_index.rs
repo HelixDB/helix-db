@@ -585,6 +585,7 @@ pub(crate) fn decode_identity(
         0x02 => IndexIdentityFamily::SecondaryRange,
         0x03 => IndexIdentityFamily::Vector,
         0x04 => IndexIdentityFamily::Text,
+        0x05 => IndexIdentityFamily::Substring,
         unknown => {
             return Err(EncodingError::InvalidKey(format!(
                 "unknown V2 identity family {unknown:#04x}"
@@ -867,6 +868,23 @@ pub(crate) mod wire_fixtures {
                 ScopedKey::index_record(identity(IndexIdentityFamily::SecondaryEquality)),
             ),
             (
+                "substring.index_record_property",
+                ScopedKey::index_record(identity(IndexIdentityFamily::Substring)),
+            ),
+            (
+                "substring.index_record_all_strings",
+                ScopedKey::index_record(IndexIdentity::new(
+                    IndexIdentityFamily::Substring,
+                    IndexElementKind::Edge,
+                    IndexComponent::try_new("label", "L").unwrap(),
+                    IndexComponent::try_new(
+                        "property",
+                        crate::index_lifecycle::ALL_STRINGS_PROPERTY,
+                    )
+                    .unwrap(),
+                )),
+            ),
+            (
                 "lifecycle.operation",
                 ScopedKey::operation(IndexOperationId::from_bytes([0x11; UUID_LEN]).unwrap()),
             ),
@@ -1085,6 +1103,8 @@ pub(crate) mod wire_fixtures {
         }
         insta::assert_snapshot!(rendered, @"
 lifecycle.index_record=06010101000000014c0000000170
+substring.index_record_property=06010501000000014c0000000170
+substring.index_record_all_strings=06010502000000014c0000000824737472696e6773
 lifecycle.operation=060211111111111111111111111111111111
 lifecycle.build_delta=060300000000000000010000000000000002010000000000000003
 lifecycle.applied_state=060400000000000000010000000000000002020000000000000003
@@ -1224,6 +1244,30 @@ tenant=fd0102030405060708111213141516171806050000000000000001000000000000000201e
             4,
         )
         .unwrap();
+        let substring_target = TextCompactionTarget::try_new(
+            DataScope::Tenant(TenantId::from_u128(7)),
+            identity(IndexIdentityFamily::Substring),
+            index_id(),
+            generation(),
+            PartitionFingerprint::new([0x22; HASH_LEN]),
+            4,
+        )
+        .unwrap();
+        for family in [
+            IndexIdentityFamily::SecondaryEquality,
+            IndexIdentityFamily::SecondaryRange,
+            IndexIdentityFamily::Vector,
+        ] {
+            assert!(TextCompactionTarget::try_new(
+                DataScope::LegacyUnscoped,
+                identity(family),
+                index_id(),
+                generation(),
+                PartitionFingerprint::new([0x22; HASH_LEN]),
+                4,
+            )
+            .is_err());
+        }
         let fixtures = [
             ("storage_version", GlobalKey::StorageVersion),
             (
@@ -1249,6 +1293,10 @@ tenant=fd0102030405060708111213141516171806050000000000000001000000000000000201e
                 GlobalKey::TextCompactionPointer(target),
             ),
             (
+                "substring_compaction_pointer",
+                GlobalKey::TextCompactionPointer(substring_target),
+            ),
+            (
                 "dropped_generation",
                 GlobalKey::DroppedGeneration {
                     index_id: index_id(),
@@ -1269,6 +1317,7 @@ vector_physical_watermark=fefefefefefefefefefefefefefefefefe03
 operation_pointer=fefefefefefefefefefefefefefefefefe0411111111111111111111111111111111
 legacy_vector_reservation=fefefefefefefefefefefefefefefefefe0a0000000000000009
 text_compaction_pointer=fefefefefefefefefefefefefefefefefe0b01000000000000000000000000000000070401000000014c000000017000000000000000010000000000000002222222222222222222222222222222222222222222222222222222222222222200000004
+substring_compaction_pointer=fefefefefefefefefefefefefefefefefe0b01000000000000000000000000000000070501000000014c000000017000000000000000010000000000000002222222222222222222222222222222222222222222222222222222222222222200000004
 dropped_generation=fefefefefefefefefefefefefefefefefe0d00000000000000010000000000000002
 ");
     }

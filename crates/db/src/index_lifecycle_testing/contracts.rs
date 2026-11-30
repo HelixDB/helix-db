@@ -2356,7 +2356,8 @@ impl PublicBoundaryShape {
                 Some(Self::Secondary(definition))
             }
             ValidatedDynamicIndexDefinition::Vector(definition) => Some(Self::Vector(definition)),
-            ValidatedDynamicIndexDefinition::Text(_) => None,
+            ValidatedDynamicIndexDefinition::Text(_)
+            | ValidatedDynamicIndexDefinition::Substring(_) => None,
         }
     }
 
@@ -3040,7 +3041,9 @@ async fn assert_late_work_at_least(
         ValidatedDynamicIndexDefinition::Secondary(_) => {
             assert_build_delta_count_at_least(db, scope, definition, minimum).await;
         }
-        ValidatedDynamicIndexDefinition::Vector(_) | ValidatedDynamicIndexDefinition::Text(_) => {
+        ValidatedDynamicIndexDefinition::Vector(_)
+        | ValidatedDynamicIndexDefinition::Text(_)
+        | ValidatedDynamicIndexDefinition::Substring(_) => {
             assert_queued_operations_at_least(db, scope, definition, minimum).await;
         }
     }

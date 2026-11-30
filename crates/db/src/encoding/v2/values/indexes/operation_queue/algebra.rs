@@ -267,6 +267,7 @@ pub(super) fn validate_body(family: QueueFamily, body: &[u8]) -> Result<(), Enco
             }
             unknown => return Err(super::noncanonical_option(unknown)),
         },
+        QueueFamily::Substring => {}
     }
     cursor.finish("queued operation body")
 }

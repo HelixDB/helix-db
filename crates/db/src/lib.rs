@@ -3156,7 +3156,8 @@ impl HelixDB {
             index_lifecycle::IndexIdentityFamily::SecondaryEquality
             | index_lifecycle::IndexIdentityFamily::SecondaryRange => error::IndexFamily::Secondary,
             index_lifecycle::IndexIdentityFamily::Vector => error::IndexFamily::Vector,
-            index_lifecycle::IndexIdentityFamily::Text => error::IndexFamily::Text,
+            index_lifecycle::IndexIdentityFamily::Text
+            | index_lifecycle::IndexIdentityFamily::Substring => error::IndexFamily::Text,
         };
         if let Some(reason) = self.index_lifecycle_unavailable_reason(family) {
             return Err(HelixDbError::IndexLifecycleUnavailable { family, reason });
@@ -6343,8 +6344,8 @@ mod tests {
                     matches!(
                         error,
                         HelixDbError::UnsupportedIndexStorageVersion {
-                            found: 9,
-                            supported: 8,
+                            found: 10,
+                            supported: 9,
                         }
                     ),
                     "{role}: {error}"

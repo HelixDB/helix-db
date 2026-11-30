@@ -3,6 +3,7 @@
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 
+use helix_grep::gram;
 use uuid::Uuid;
 
 use crate::config::{
@@ -77,6 +78,9 @@ pub enum IndexV2ModelError {
     /// A vector physical layout does not match its tenant-partition setting.
     #[error("vector physical layout does not match its validated definition")]
     VectorLayoutMismatch,
+    /// A substring index names the property its all-strings identity uses.
+    #[error("substring index property must not be `{ALL_STRINGS_PROPERTY}`")]
+    ReservedSubstringProperty,
     /// The requested state transition is illegal.
     #[error("illegal index state transition from {from} using {transition}")]
     IllegalStateTransition {
@@ -261,6 +265,8 @@ pub enum IndexIdentityFamily {
     Vector = 0x03,
     /// Text lane.
     Text = 0x04,
+    /// Substring lane.
+    Substring = 0x05,
 }
 
 /// Scoped logical identity used by the canonical index-record key and value.
@@ -958,6 +964,131 @@ impl ValidatedTextIndexDefinition {
     }
 }
 
+/// Property component of the identity of an [`SubstringSource::AllStrings`]
+/// substring index. A [`SubstringSource::Property`] source never names it,
+/// so the two sources never share an identity.
+pub const ALL_STRINGS_PROPERTY: &str = "$strings";
+
+/// Text a substring index covers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SubstringSource {
+    /// The String value of one property.
+    Property(IndexComponent),
+    /// Every String user property, in stored order, joined with `\n`.
+    AllStrings,
+}
+
+/// Canonical V2 substring-index definition.
+///
+/// A substring index is a logical kind carried on the text physical lifecycle:
+/// its generations are [`PhysicalGeneration::Text`] and its operations are
+/// text operations, while its identity lane is
+/// [`IndexIdentityFamily::Substring`].
+///
+/// ```
+/// use db::index_lifecycle::{
+///     IndexElementKind, IndexIdentityFamily, IndexV2ModelError, SubstringSource,
+///     ValidatedSubstringIndexDefinition, ALL_STRINGS_PROPERTY,
+/// };
+/// use helix_grep::gram::Scheme;
+///
+/// let all = ValidatedSubstringIndexDefinition::try_new(
+///     IndexElementKind::Node,
+///     "Resource",
+///     SubstringSource::AllStrings,
+///     Scheme::V1,
+/// )
+/// .unwrap();
+/// assert_eq!(all.identity().family(), IndexIdentityFamily::Substring);
+/// assert_eq!(all.identity().property().as_str(), ALL_STRINGS_PROPERTY);
+///
+/// let reserved = ValidatedSubstringIndexDefinition::property(
+///     IndexElementKind::Node,
+///     "Resource",
+///     ALL_STRINGS_PROPERTY,
+///     Scheme::V1,
+/// );
+/// assert_eq!(reserved, Err(IndexV2ModelError::ReservedSubstringProperty));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ValidatedSubstringIndexDefinition {
+    element_kind: IndexElementKind,
+    label: IndexComponent,
+    source: SubstringSource,
+    scheme: gram::Scheme,
+}
+
+impl ValidatedSubstringIndexDefinition {
+    /// Constructs a strict V2 substring definition. A property source must
+    /// not name [`ALL_STRINGS_PROPERTY`].
+    pub fn try_new(
+        element_kind: IndexElementKind,
+        label: impl Into<String>,
+        source: SubstringSource,
+        scheme: gram::Scheme,
+    ) -> Result<Self, IndexV2ModelError> {
+        if matches!(&source, SubstringSource::Property(property) if property.as_str() == ALL_STRINGS_PROPERTY)
+        {
+            return Err(IndexV2ModelError::ReservedSubstringProperty);
+        }
+        Ok(Self {
+            element_kind,
+            label: IndexComponent::try_new("label", label)?,
+            source,
+            scheme,
+        })
+    }
+
+    /// Constructs a strict V2 substring definition over one property.
+    pub fn property(
+        element_kind: IndexElementKind,
+        label: impl Into<String>,
+        property: impl Into<String>,
+        scheme: gram::Scheme,
+    ) -> Result<Self, IndexV2ModelError> {
+        Self::try_new(
+            element_kind,
+            label,
+            SubstringSource::Property(IndexComponent::try_new("property", property)?),
+            scheme,
+        )
+    }
+
+    /// Returns the canonical logical identity: the property, or
+    /// [`ALL_STRINGS_PROPERTY`] for an all-strings source.
+    pub fn identity(&self) -> IndexIdentity {
+        IndexIdentity::new(
+            IndexIdentityFamily::Substring,
+            self.element_kind,
+            self.label.clone(),
+            match &self.source {
+                SubstringSource::Property(property) => property.clone(),
+                SubstringSource::AllStrings => IndexComponent(ALL_STRINGS_PROPERTY.to_owned()),
+            },
+        )
+    }
+
+    /// Returns the node/edge kind.
+    pub const fn element_kind(&self) -> IndexElementKind {
+        self.element_kind
+    }
+
+    /// Returns the validated label.
+    pub const fn label(&self) -> &IndexComponent {
+        &self.label
+    }
+
+    /// Returns the indexed text source.
+    pub const fn source(&self) -> &SubstringSource {
+        &self.source
+    }
+
+    /// Returns the frozen gram scheme.
+    pub const fn scheme(&self) -> gram::Scheme {
+        self.scheme
+    }
+}
+
 /// Only definitions accepted by canonical V2 persistence.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValidatedDynamicIndexDefinition {
@@ -967,6 +1098,8 @@ pub enum ValidatedDynamicIndexDefinition {
     Vector(ValidatedVectorIndexDefinition),
     /// Text definition.
     Text(ValidatedTextIndexDefinition),
+    /// Substring definition, carried on the text physical lifecycle.
+    Substring(ValidatedSubstringIndexDefinition),
 }
 
 impl ValidatedDynamicIndexDefinition {
@@ -976,6 +1109,7 @@ impl ValidatedDynamicIndexDefinition {
             Self::Secondary(definition) => definition.identity(),
             Self::Vector(definition) => definition.identity(),
             Self::Text(definition) => definition.identity(),
+            Self::Substring(definition) => definition.identity(),
         }
     }
 
@@ -984,7 +1118,7 @@ impl ValidatedDynamicIndexDefinition {
         match self {
             Self::Secondary(_) => IndexDefinitionFamily::Secondary,
             Self::Vector(_) => IndexDefinitionFamily::Vector,
-            Self::Text(_) => IndexDefinitionFamily::Text,
+            Self::Text(_) | Self::Substring(_) => IndexDefinitionFamily::Text,
         }
     }
 }
@@ -2014,6 +2148,89 @@ mod tests {
             };
             assert_eq!(physical.generation().get(), generation);
         }
+    }
+
+    #[test]
+    fn substring_definitions_ride_the_text_physical_lifecycle() {
+        let property = ValidatedSubstringIndexDefinition::property(
+            IndexElementKind::Edge,
+            "CALLS",
+            "body",
+            gram::Scheme::V1,
+        )
+        .unwrap();
+        assert_eq!(
+            property.identity(),
+            IndexIdentity::new(
+                IndexIdentityFamily::Substring,
+                IndexElementKind::Edge,
+                IndexComponent::try_new("label", "CALLS").unwrap(),
+                IndexComponent::try_new("property", "body").unwrap(),
+            )
+        );
+        assert_eq!(
+            property.source(),
+            &SubstringSource::Property(IndexComponent::try_new("property", "body").unwrap())
+        );
+        assert_eq!(property.scheme(), gram::Scheme::V1);
+        assert_eq!(property.label().as_str(), "CALLS");
+        assert_eq!(property.element_kind(), IndexElementKind::Edge);
+        assert!(matches!(
+            ValidatedSubstringIndexDefinition::property(
+                IndexElementKind::Node,
+                "",
+                "body",
+                gram::Scheme::V1
+            ),
+            Err(IndexV2ModelError::EmptyComponent { kind: "label" })
+        ));
+        assert!(matches!(
+            ValidatedSubstringIndexDefinition::property(
+                IndexElementKind::Node,
+                "Doc",
+                "",
+                gram::Scheme::V1
+            ),
+            Err(IndexV2ModelError::EmptyComponent { kind: "property" })
+        ));
+        assert_eq!(
+            ValidatedSubstringIndexDefinition::try_new(
+                IndexElementKind::Node,
+                "Doc",
+                SubstringSource::Property(
+                    IndexComponent::try_new("property", ALL_STRINGS_PROPERTY).unwrap()
+                ),
+                gram::Scheme::V1,
+            ),
+            Err(IndexV2ModelError::ReservedSubstringProperty)
+        );
+
+        let dynamic = ValidatedDynamicIndexDefinition::Substring(property);
+        assert_eq!(dynamic.family(), IndexDefinitionFamily::Text);
+        let operation_id = IndexOperationId::from_bytes([4; 16]).unwrap();
+        assert!(IndexRecordV2::building(
+            IndexId::initial(),
+            dynamic.clone(),
+            IndexRevision::initial(),
+            PhysicalGeneration::Text {
+                generation: IndexGenerationId::initial(),
+            },
+            operation_id,
+        )
+        .is_ok());
+        assert_eq!(
+            IndexRecordV2::building(
+                IndexId::initial(),
+                dynamic,
+                IndexRevision::initial(),
+                PhysicalGeneration::Secondary {
+                    generation: IndexGenerationId::initial(),
+                },
+                operation_id,
+            )
+            .unwrap_err(),
+            IndexV2ModelError::PhysicalDefinitionMismatch
+        );
     }
 
     #[test]

@@ -1413,6 +1413,31 @@ mod tests {
                 .expect("storage with V4 equality encoding is accepted"),
             ReaderStorageCompatibility::Current
         );
+        // Version 9 is never written at bootstrap, but every reader of this
+        // binary serves it; version 10 is refused.
+        assert_eq!(IndexStorageVersion::SUBSTRING_INDEXES.get(), 0x0009);
+        assert_eq!(
+            IndexStorageVersion::MAX_SUPPORTED,
+            IndexStorageVersion::SUBSTRING_INDEXES
+        );
+        let substring = encode_metadata_value(&IndexV2MetadataValue::StorageVersion(
+            IndexStorageVersion::SUBSTRING_INDEXES,
+        ));
+        assert_eq!(
+            validate_bootstrap_values(&substring, Some(&logical), Some(&vector))
+                .expect("a store with substring indexes is accepted"),
+            ReaderStorageCompatibility::Current
+        );
+        let newer = encode_metadata_value(&IndexV2MetadataValue::StorageVersion(
+            IndexStorageVersion::new(0x000A).unwrap(),
+        ));
+        assert!(matches!(
+            validate_bootstrap_values(&newer, Some(&logical), Some(&vector)),
+            Err(HelixDbError::UnsupportedIndexStorageVersion {
+                found: 0x000A,
+                supported: 0x0009,
+            })
+        ));
         // A writer that has not yet published the label identity copy leaves
         // version-4 to version-6 stores readable through hash label rows.
         for pre_label in [
@@ -1516,8 +1541,8 @@ mod tests {
         assert!(matches!(
             validate_bootstrap_values(&marker, None, None),
             Err(HelixDbError::UnsupportedIndexStorageVersion {
-                found: 0x0009,
-                supported: 0x0008,
+                found: 0x000A,
+                supported: 0x0009,
             })
         ));
     }

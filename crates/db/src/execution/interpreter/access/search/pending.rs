@@ -854,7 +854,7 @@ impl<'db> ExecutionContext<'db> {
             (SearchConsistency::Strong, QueueFamily::Vector) => {
                 tuning.strong_vector_search_max_pending_bytes().get()
             }
-            (SearchConsistency::Strong, QueueFamily::Text) => u64::MAX,
+            (SearchConsistency::Strong, QueueFamily::Text | QueueFamily::Substring) => u64::MAX,
         };
         let load = async move {
             let read_at = self.db.pending_text_analyses().now();
@@ -905,7 +905,11 @@ impl<'db> ExecutionContext<'db> {
                             limit: budget,
                         });
                     }
-                    (SearchConsistency::Strong, QueueFamily::Text, Some(_)) => {
+                    (
+                        SearchConsistency::Strong,
+                        QueueFamily::Text | QueueFamily::Substring,
+                        Some(_),
+                    ) => {
                         return Err(HelixDbError::InvariantViolation(
                             "an unbounded strong text overlay left pending work out".to_string(),
                         ));
@@ -955,6 +959,10 @@ fn latest_value(payload: &QueuedPayload) -> Option<(TextPartition, PendingValue)
                 PendingValue::Text(replacement.shared_text()),
             )
         }),
+        // A substring operation names only its entity; whoever overlays it
+        // re-reads the record. No vector or text search reads its queue: the
+        // family check above refuses one that does.
+        QueuedPayload::Substring => None,
     }
 }
 
@@ -2204,6 +2212,7 @@ mod tests {
         match family {
             QueueFamily::Vector => ("embedding", PropertyInput::from(vec![position, 0.0])),
             QueueFamily::Text => ("body", PropertyInput::from(format!("shared {position}"))),
+            QueueFamily::Substring => unreachable!("vector and text searches only"),
         }
     }
 
@@ -2214,6 +2223,7 @@ mod tests {
                 traversal::g().vector_search_nodes("Doc", "embedding", vec![position, 0.0], 2, None)
             }
             QueueFamily::Text => traversal::g().text_search_nodes("Doc", "body", "shared", 2, None),
+            QueueFamily::Substring => unreachable!("vector and text searches only"),
         };
         insert(vec![indexed(family, position)]).var_as("nearest", ranked)
     }

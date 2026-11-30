@@ -397,6 +397,11 @@ pub fn migration_parity_legacy_catalog_row(
                 positions_enabled: definition.positions_enabled(),
             })
         }
+        ValidatedDynamicIndexDefinition::Substring(_) => {
+            return Err(HelixDbError::InvariantViolation(
+                "substring indexes have no legacy catalog form".to_string(),
+            ));
+        }
     };
     let identity = legacy.key();
     let entry = if tombstone {
@@ -2520,7 +2525,8 @@ async fn enqueue_legacy_definition(
         }
         crate::index_lifecycle::ValidatedDynamicIndexDefinition::Secondary(_)
         | crate::index_lifecycle::ValidatedDynamicIndexDefinition::Vector(_)
-        | crate::index_lifecycle::ValidatedDynamicIndexDefinition::Text(_) => None,
+        | crate::index_lifecycle::ValidatedDynamicIndexDefinition::Text(_)
+        | crate::index_lifecycle::ValidatedDynamicIndexDefinition::Substring(_) => None,
     };
     let receipt = match adoption_physical_id {
         Some(physical_id) => {
@@ -2871,6 +2877,11 @@ async fn retire_legacy_physical_rows(
         }
         crate::index_lifecycle::ValidatedDynamicIndexDefinition::Text(definition) => {
             retire_legacy_text_rows(transaction, scope, &definition.to_runtime()).await?;
+        }
+        crate::index_lifecycle::ValidatedDynamicIndexDefinition::Substring(_) => {
+            return Err(HelixDbError::InvariantViolation(
+                "substring indexes have no legacy physical rows to retire".to_string(),
+            ));
         }
     }
     Ok(())

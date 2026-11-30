@@ -419,6 +419,11 @@ impl MutationIndexCatalog {
                         target,
                     );
                 }
+                // No write is routed to a substring generation yet: its
+                // id-only operands (queue family 0x03) and their routes land
+                // with the substring publisher, and until then its BUILD
+                // never activates.
+                ValidatedDynamicIndexDefinition::Substring(_) => {}
             }
             if let Some(active_handle) = active_handle {
                 active.insert(active_handle)?;
@@ -582,7 +587,8 @@ mod tests {
                 },
                 descriptor: VectorGenerationDescriptor::for_definition(definition),
             },
-            ValidatedDynamicIndexDefinition::Text(_) => PhysicalGeneration::Text {
+            ValidatedDynamicIndexDefinition::Text(_)
+            | ValidatedDynamicIndexDefinition::Substring(_) => PhysicalGeneration::Text {
                 generation: IndexGenerationId::initial(),
             },
         };

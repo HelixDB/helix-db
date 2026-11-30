@@ -84,9 +84,12 @@ impl TextCompactionTarget {
         partition: PartitionFingerprint,
         page: u32,
     ) -> Result<Self, EncodingError> {
-        if identity.family() != IndexIdentityFamily::Text {
+        if !matches!(
+            identity.family(),
+            IndexIdentityFamily::Text | IndexIdentityFamily::Substring
+        ) {
             return Err(EncodingError::InvalidKey(
-                "text compaction target requires a text identity".to_string(),
+                "text compaction target requires a text or substring identity".to_string(),
             ));
         }
         Ok(Self {

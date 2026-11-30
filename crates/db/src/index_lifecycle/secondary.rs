@@ -806,7 +806,8 @@ pub(crate) async fn load_mutation_set(
         match record.definition() {
             ValidatedDynamicIndexDefinition::Secondary(_) => {}
             ValidatedDynamicIndexDefinition::Vector(_)
-            | ValidatedDynamicIndexDefinition::Text(_) => {
+            | ValidatedDynamicIndexDefinition::Text(_)
+            | ValidatedDynamicIndexDefinition::Substring(_) => {
                 continue;
             }
         }

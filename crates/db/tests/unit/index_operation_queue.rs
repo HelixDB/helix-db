@@ -1166,7 +1166,8 @@ async fn scoped_targets(db: &HelixDB, scope: DataScope) -> [QueueTarget; 2] {
         match record.definition() {
             ValidatedDynamicIndexDefinition::Vector(_) => vector = Some(target),
             ValidatedDynamicIndexDefinition::Text(_) => text = Some(target),
-            ValidatedDynamicIndexDefinition::Secondary(_) => {}
+            ValidatedDynamicIndexDefinition::Secondary(_)
+            | ValidatedDynamicIndexDefinition::Substring(_) => {}
         }
     }
     [
