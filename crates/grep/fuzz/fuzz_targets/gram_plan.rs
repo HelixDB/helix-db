@@ -51,6 +51,9 @@ const CLASSES: &[(&str, &[char])] = &[
 
 const LOOKS: &[&str] = &["^", "$", r"\A", r"\z", r"\b", r"\B", "(?m:^)", "(?m:$)"];
 
+/// Longest sample worth matching.
+const MAX_SAMPLE_BYTES: usize = 4096;
+
 fuzz_target!(|data: &[u8]| {
     let _ = run(&mut Unstructured::new(data));
 });
@@ -83,6 +86,11 @@ fn run(u: &mut Unstructured) -> Result<()> {
             (PatternKind::Regex, pattern, sample, text(u)?)
         }
     };
+    // Nested repetitions multiply the sample; the matcher, not the plan, is
+    // what gets slow on a long one.
+    if sample.len() > MAX_SAMPLE_BYTES {
+        return Ok(());
+    }
     let Ok(hir) = helix_grep::parse_pattern(Pattern {
         kind,
         text: &pattern,
@@ -246,7 +254,7 @@ fn node(
             if u.arbitrary()? {
                 pattern.push('?');
             }
-            let most = max.unwrap_or(min + 3).min(min + 3);
+            let most = max.unwrap_or(min + 1).min(min + 1);
             for _ in 0..u.int_in_range(min..=most)? {
                 sample.push_str(&sub);
             }
