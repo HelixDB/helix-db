@@ -89,10 +89,12 @@ pub use prefilter_benchmark::{
 pub(crate) use restricted::{
     RestrictedTextCandidates, RestrictedTextCandidatesBuilder, TextSearchScope,
 };
+#[cfg(test)]
+pub(crate) use split::open_split_directory_from_bytes;
 pub(crate) use split::{
     build_split_bundle, build_split_bundle_from_directory, decode_footer_cache_entry_bytes,
     open_split_directory_from_file, read_footer_cache_entry_from_file,
-    split_reference_layout_is_exact, validate_split_bundle_file,
+    split_reference_layout_is_exact, validate_split_bundle_file, BuiltTextSplit,
 };
 use storage_directory::StorageDirectory;
 use warmup::{FastFieldWarmupInfo, WarmupInfo};
