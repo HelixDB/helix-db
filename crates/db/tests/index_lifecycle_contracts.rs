@@ -124,6 +124,18 @@ async fn index_lifecycle_text_builds_reconcile_entities_changed_between_source_r
     db::index_lifecycle_testing::run_deterministic_text_build_reconciliation_contracts().await;
 }
 
+/// Proves substring node and edge indexes hold exactly their source rows'
+/// documents after a build reopened at every step, publication, Active
+/// compaction and a reopen, write no statistics rows, and drop.
+#[tokio::test(flavor = "multi_thread")]
+async fn index_lifecycle_substring_generations_stay_exact_through_their_lifecycle() {
+    let _permit = CONTRACT_SUITE
+        .acquire()
+        .await
+        .expect("lifecycle contract semaphore remains open");
+    db::index_lifecycle_testing::run_deterministic_substring_lifecycle_contracts().await;
+}
+
 /// Proves simultaneous CREATE requests converge after retryable serialization.
 #[tokio::test(flavor = "multi_thread")]
 async fn index_lifecycle_concurrent_create_converges_for_every_family() {

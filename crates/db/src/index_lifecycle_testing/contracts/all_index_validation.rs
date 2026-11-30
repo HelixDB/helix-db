@@ -142,7 +142,12 @@ pub(super) async fn run() {
     let mut secondary_cases = 0usize;
     let mut vector_cases = 0usize;
     let mut text_cases = 0usize;
-    for definition in family_shapes() {
+    // Substring late writes at every build stage run in the substring
+    // lifecycle contract, which checks the generation's exact documents.
+    for definition in family_shapes()
+        .into_iter()
+        .filter(|definition| !matches!(definition, ValidatedDynamicIndexDefinition::Substring(_)))
+    {
         match definition.family() {
             IndexDefinitionFamily::Secondary => {
                 for point in SecondaryLatePoint::ALL {

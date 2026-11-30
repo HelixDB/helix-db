@@ -51,6 +51,7 @@ use super::{
 };
 
 mod all_index_validation;
+mod substring_lifecycle;
 mod sustained_secondary_writes;
 mod text_build_reconciliation;
 
@@ -1699,6 +1700,10 @@ pub(super) async fn run_text_build_reconciliation() {
 }
 
 /// Runs secondary builds that must activate while public writes never stop.
+pub(super) async fn run_substring_lifecycle() {
+    substring_lifecycle::run().await;
+}
+
 pub(super) async fn run_secondary_sustained_writes() {
     sustained_secondary_writes::run().await;
 }
@@ -4672,6 +4677,19 @@ fn family_shapes() -> Vec<ValidatedDynamicIndexDefinition> {
             }
         }
     }
+    definitions.extend(
+        [IndexElementKind::Node, IndexElementKind::Edge].map(|element_kind| {
+            ValidatedDynamicIndexDefinition::Substring(
+                crate::index_lifecycle::ValidatedSubstringIndexDefinition::property(
+                    element_kind,
+                    format!("ShapeSubstring{element_kind:?}"),
+                    "value",
+                    helix_grep::gram::Scheme::V1,
+                )
+                .expect("substring shape validates"),
+            )
+        }),
+    );
     definitions
 }
 
