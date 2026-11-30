@@ -2257,6 +2257,7 @@ dependencies = [
  "proptest",
  "regex-automata",
  "regex-syntax",
+ "serde",
 ]
 
 [[package]]

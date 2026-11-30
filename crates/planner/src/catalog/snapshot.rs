@@ -10,6 +10,7 @@ use super::metadata::{
 };
 use super::property::{ScopedPropertyDirectionKey, ScopedPropertyKey};
 use super::search::{SearchIndexKey, SearchIndexScope};
+use super::substring::{SubstringIndexKey, SubstringIndexMeta};
 
 /// Snapshot of known indexes.
 ///
@@ -54,6 +55,9 @@ pub struct IndexCatalogSnapshot {
     /// Text indexes.
     #[serde(with = "super::serde_hash_map")]
     pub text: HashMap<SearchIndexKey, TextIndexMeta>,
+    /// Substring indexes. A separate map, so text search never binds one.
+    #[serde(with = "super::serde_hash_map")]
+    pub substring: HashMap<SubstringIndexKey, SubstringIndexMeta>,
 }
 
 impl IndexCatalogSnapshot {
@@ -107,6 +111,30 @@ impl IndexCatalogSnapshot {
         self.text.insert(
             key.clone(),
             TextIndexMeta::new(NonEmptyString::from_prefixed_display("text:", key), scope),
+        );
+        self
+    }
+
+    /// Add a substring index built with gram scheme V1.
+    ///
+    /// ```
+    /// use helix_planner::catalog::{ElementKind, IndexCatalogSnapshot, SubstringIndexKey};
+    ///
+    /// let key = SubstringIndexKey::property(ElementKind::Node, "Resource", "payload").unwrap();
+    /// let catalog = IndexCatalogSnapshot::default().with_substring(key.clone());
+    /// assert_eq!(
+    ///     catalog.substring[&key].index_id.as_ref(),
+    ///     "substring:node:Resource:payload"
+    /// );
+    /// assert!(catalog.text.is_empty());
+    /// ```
+    pub fn with_substring(mut self, key: SubstringIndexKey) -> Self {
+        self.substring.insert(
+            key.clone(),
+            SubstringIndexMeta::new(
+                NonEmptyString::from_prefixed_display("substring:", key),
+                helix_grep::gram::Scheme::V1,
+            ),
         );
         self
     }

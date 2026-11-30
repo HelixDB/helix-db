@@ -47,6 +47,9 @@ const SCALAR_MASK: u64 = (1 << SCALAR_BITS) - 1;
 
 /// A frozen gram scheme: the fold, the packing and the two gram fields.
 ///
+/// It serializes as its lowercase name (`"v1"`) in planner catalogs; the
+/// stored form is [`Scheme::byte`].
+///
 /// ```
 /// use helix_grep::gram::Scheme;
 ///
@@ -54,7 +57,8 @@ const SCALAR_MASK: u64 = (1 << SCALAR_BITS) - 1;
 /// assert_eq!(Scheme::from_byte(0x01), Some(Scheme::V1));
 /// assert_eq!(Scheme::from_byte(0x02), None);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Scheme {
     /// [`fold_v1`], [`pack`] and [`index_grams`].
     V1,

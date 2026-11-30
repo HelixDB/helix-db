@@ -135,6 +135,7 @@ fn snapshot_json_rejects_duplicate_typed_map_keys() {
         "edge_range": [],
         "vector": [],
         "text": [],
+        "substring": [],
     });
 
     let error = serde_json::from_value::<IndexCatalogSnapshot>(duplicate).unwrap_err();
