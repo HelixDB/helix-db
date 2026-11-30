@@ -352,6 +352,8 @@ impl PendingSelection {
                             PendingValue::Text(Arc::clone(&document.text)),
                         )
                     }),
+                    // Ids only: a substring overlay reads the record.
+                    PendingEntityState::Substring => None,
                 },
             })
             .collect::<Vec<_>>();
@@ -831,6 +833,57 @@ impl<'db> ExecutionContext<'db> {
             None => PendingSelection::new(target, consistency, committed),
         };
         Ok((!selection.entities.is_empty()).then_some(selection))
+    }
+
+    /// Every entity of the substring generation `target` whose queued work
+    /// is not yet published in the request's stable view, together with the
+    /// entities the request's own write transaction changed.
+    ///
+    /// Always strong and unbounded (design D6): substring operations name
+    /// only their entity, so the overlay is ids. A request outside any view
+    /// fails rather than answer without its pending work.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the substring access node unions these ids")
+    )]
+    pub(super) async fn substring_pending_ids(
+        &self,
+        target: QueueTarget,
+    ) -> Result<Arc<RoaringTreemap>> {
+        let (source, active) = if let Some(active) = self.active_write_tx() {
+            (QueueSource::Transaction(&active.txn), Some(active))
+        } else if let Some(view) = self.request_read_view() {
+            (QueueSource::View(view), None)
+        } else {
+            return Err(HelixDbError::InvariantViolation(
+                "substring pending read escaped its request read view".to_string(),
+            ));
+        };
+        let CommittedRead::Selected(committed) = self
+            .committed_pending(
+                source,
+                target,
+                QueueFamily::Substring,
+                SearchConsistency::Strong,
+            )
+            .await?
+        else {
+            return Err(HelixDbError::InvariantViolation(
+                "an unbounded substring overlay reported a vector bound".to_string(),
+            ));
+        };
+        let selection = match active {
+            Some(active) => PendingSelection::overlaid(
+                target,
+                committed,
+                active
+                    .index_context
+                    .queued_mutations()
+                    .pending_entities(target),
+            ),
+            None => PendingSelection::new(target, SearchConsistency::Strong, committed),
+        };
+        Ok(selection.superseded)
     }
 
     /// The committed pending entities of `target` a search under

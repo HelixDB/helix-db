@@ -22,8 +22,11 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
+use helix_grep::gram;
+
 use crate::config::{self, TextAnalyzerKind};
 use crate::error::HelixDbError;
+use crate::search::substring::split::SubstringSplitFields;
 
 use super::bundle_storage::{CachedSplitStorage, ObjectStoreSplitBundleStorage};
 use super::caching_directory::CachingDirectory;
@@ -111,10 +114,53 @@ impl From<&TextSplitRef> for TextSplitCacheKey {
     }
 }
 
+/// The schema a caller expects of a split: the kind of the generation that
+/// references it. A cached split of another kind is corruption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SplitKind {
+    /// A BM25 split.
+    Ranked,
+    /// A substring split of one gram scheme.
+    Substring(gram::Scheme),
+}
+
+/// Range-cache bytes one open substring split holds at most. A substring
+/// split is up to 256 MiB, so it is charged its hotcache plus this bound,
+/// never its whole size, and stays resident in the memory tier.
+const SUBSTRING_RANGE_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+
+impl SplitKind {
+    /// The range-cache bytes an open split of `total_size_bytes` holds at
+    /// most.
+    fn range_cache_bytes(self, total_size_bytes: u64) -> u64 {
+        match self {
+            Self::Ranked => total_size_bytes,
+            Self::Substring(_) => total_size_bytes.min(SUBSTRING_RANGE_CACHE_BYTES),
+        }
+    }
+
+    /// The memory-tier charge of an open split: a ranked split's whole size,
+    /// a substring split's hotcache plus its bounded range cache.
+    fn memory_charge(self, split: &TextSplitRef) -> u64 {
+        match self {
+            Self::Ranked => split.total_size_bytes,
+            Self::Substring(_) => u64::from(split.hotcache_len)
+                .saturating_add(self.range_cache_bytes(split.total_size_bytes)),
+        }
+    }
+}
+
+/// The fields of an opened split, resolved for its kind.
+#[derive(Clone, Copy)]
+enum OpenedSplitFields {
+    Ranked(TextSchemaFields),
+    Substring(gram::Scheme, SubstringSplitFields),
+}
+
 pub(crate) struct OpenedTextSplit {
     index: Index,
     reader: IndexReader,
-    fields: TextSchemaFields,
+    fields: OpenedSplitFields,
     size_bytes: u64,
     backing: SplitBacking,
 }
@@ -130,13 +176,48 @@ enum SplitBacking {
 }
 
 impl OpenedTextSplit {
+    /// The kind of generation the split belongs to.
+    const fn kind(&self) -> SplitKind {
+        match self.fields {
+            OpenedSplitFields::Ranked(_) => SplitKind::Ranked,
+            OpenedSplitFields::Substring(scheme, _) => SplitKind::Substring(scheme),
+        }
+    }
+
+    /// The BM25 fields; a substring split has none.
+    fn ranked_fields(&self) -> Result<TextSchemaFields, HelixDbError> {
+        match self.fields {
+            OpenedSplitFields::Ranked(fields) => Ok(fields),
+            OpenedSplitFields::Substring(..) => Err(HelixDbError::IndexCatalogCorruption(
+                "a BM25 search opened a substring split".to_string(),
+            )),
+        }
+    }
+
+    /// The reader and fields of a substring split; a BM25 split has none.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the substring access node opens substring splits")
+    )]
+    pub(crate) fn substring_reader(
+        &self,
+    ) -> Result<(&IndexReader, SubstringSplitFields), HelixDbError> {
+        match self.fields {
+            OpenedSplitFields::Substring(_, fields) => Ok((&self.reader, fields)),
+            OpenedSplitFields::Ranked(_) => Err(HelixDbError::IndexCatalogCorruption(
+                "a substring search opened a BM25 split".to_string(),
+            )),
+        }
+    }
+
     pub(crate) async fn warm(
         &self,
         analyzer: TextAnalyzerKind,
         query: &str,
     ) -> Result<(), HelixDbError> {
+        let fields = self.ranked_fields()?;
         register_analyzers(&self.index, analyzer);
-        warm_searcher(&self.reader, self.fields, analyzer, query).await
+        warm_searcher(&self.reader, fields, analyzer, query).await
     }
 
     pub(crate) fn total_docs(&self) -> usize {
@@ -151,10 +232,11 @@ impl OpenedTextSplit {
         statistics: Option<&crate::index_lifecycle::text::statistics::TextBm25Statistics>,
         scope: &super::TextSearchScope,
     ) -> Result<Vec<TextSearchCandidate>, HelixDbError> {
+        let fields = self.ranked_fields()?;
         register_analyzers(&self.index, analyzer);
         search_reader_candidates_with_statistics(
             &self.reader,
-            self.fields,
+            fields,
             analyzer,
             query,
             limit,
@@ -431,9 +513,50 @@ impl FtsCache {
         })
     }
 
+    /// Opens a BM25 split, or returns the open one.
     pub(crate) async fn get_or_open_split(
         self: &Arc<Self>,
         split: &TextSplitRef,
+    ) -> Result<Arc<OpenedTextSplit>, HelixDbError> {
+        self.get_or_open(split, SplitKind::Ranked).await
+    }
+
+    /// Opens a substring split of `scheme`, or returns the open one. Its
+    /// schema must be exactly the scheme's: anything else is corruption.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the substring access node opens substring splits")
+    )]
+    pub(crate) async fn get_or_open_substring_split(
+        self: &Arc<Self>,
+        split: &TextSplitRef,
+        scheme: gram::Scheme,
+    ) -> Result<Arc<OpenedTextSplit>, HelixDbError> {
+        self.get_or_open(split, SplitKind::Substring(scheme)).await
+    }
+
+    /// Opens `split` as `kind`, or returns the open one when it is of that
+    /// kind. Blobs are content-addressed, so one open as another kind is
+    /// corruption, never a reason to open it again.
+    async fn get_or_open(
+        self: &Arc<Self>,
+        split: &TextSplitRef,
+        kind: SplitKind,
+    ) -> Result<Arc<OpenedTextSplit>, HelixDbError> {
+        let opened = self.get_or_open_any(split, kind).await?;
+        if opened.kind() != kind {
+            return Err(HelixDbError::IndexCatalogCorruption(format!(
+                "split cache holds a {:?} split where a {kind:?} split was expected",
+                opened.kind()
+            )));
+        }
+        Ok(opened)
+    }
+
+    async fn get_or_open_any(
+        self: &Arc<Self>,
+        split: &TextSplitRef,
+        kind: SplitKind,
     ) -> Result<Arc<OpenedTextSplit>, HelixDbError> {
         let key = TextSplitCacheKey::from(split);
         if let Some(entry) = self.memory_hit(&key) {
@@ -459,16 +582,16 @@ impl FtsCache {
             return Ok(entry);
         }
 
-        let disk = self.try_open_disk(split, &key).await;
+        let disk = self.try_open_disk(split, &key, kind).await;
         let missed_disk = matches!(disk, Ok(None));
         let opened = match disk {
             Ok(Some(opened)) => Ok(opened),
-            Ok(None) => self.open_remote(split).await,
+            Ok(None) => self.open_remote(split, kind).await,
             Err(error) => {
                 self.stats.disk_corruptions.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(%error, "discarding invalid FTS disk artifact");
                 self.remove_artifact(key.sha256).await;
-                self.open_remote(split).await
+                self.open_remote(split, kind).await
             }
         };
         let opened = match opened {
@@ -733,7 +856,11 @@ impl FtsCache {
             .expect("retained bytes include every retained split");
     }
 
-    async fn open_remote(&self, split: &TextSplitRef) -> Result<OpenedTextSplit, HelixDbError> {
+    async fn open_remote(
+        &self,
+        split: &TextSplitRef,
+        kind: SplitKind,
+    ) -> Result<OpenedTextSplit, HelixDbError> {
         self.stats.remote_opens.fetch_add(1, Ordering::Relaxed);
         let result = async {
             let blob_path = blob_object_store_path(&self.db_path, split.blob.sha256);
@@ -744,7 +871,7 @@ impl FtsCache {
                     .await?,
                 split,
             )?);
-            let range_cache = split_range_cache(split.total_size_bytes)?;
+            let range_cache = split_range_cache(kind.range_cache_bytes(split.total_size_bytes))?;
             let storage: Arc<dyn super::bundle_storage::SplitStorage> =
                 Arc::new(ObjectStoreSplitBundleStorage::new(
                     Arc::clone(&self.object_store),
@@ -758,7 +885,8 @@ impl FtsCache {
             open_entry_from_directory(
                 directory,
                 footer.hotcache_bytes.as_ref(),
-                split.total_size_bytes,
+                kind,
+                kind.memory_charge(split),
                 range_cache,
                 SplitBacking::Remote,
             )
@@ -774,6 +902,7 @@ impl FtsCache {
         &self,
         split: &TextSplitRef,
         key: &TextSplitCacheKey,
+        kind: SplitKind,
     ) -> Result<Option<OpenedTextSplit>, HelixDbError> {
         let Some(path) = self.artifact_path(split.blob.sha256) else {
             return Ok(None);
@@ -792,11 +921,13 @@ impl FtsCache {
         let opened = tokio::task::spawn_blocking(move || {
             let footer = read_footer_cache_entry_from_file(&path_for_open, &split_for_open)?;
             let directory = open_split_directory_from_file(&path_for_open)?;
-            let range_cache = split_range_cache(split_for_open.total_size_bytes)?;
+            let range_cache =
+                split_range_cache(kind.range_cache_bytes(split_for_open.total_size_bytes))?;
             open_entry_from_directory(
                 directory,
                 footer.hotcache_bytes.as_ref(),
-                split_for_open.total_size_bytes,
+                kind,
+                kind.memory_charge(&split_for_open),
                 range_cache,
                 SplitBacking::Local { _lease: lease },
             )
@@ -1148,9 +1279,12 @@ impl FtsCache {
     }
 }
 
+/// Opens one split of `kind`, charged `size_bytes` in the memory tier. Its
+/// schema must be the kind's.
 fn open_entry_from_directory(
     directory: impl tantivy::Directory + 'static,
     hotcache: &[u8],
+    kind: SplitKind,
     size_bytes: u64,
     range_cache: RangeCache<PathBuf>,
     backing: SplitBacking,
@@ -1163,7 +1297,12 @@ fn open_entry_from_directory(
             "failed to open split-backed Tantivy index: {error}"
         ))
     })?;
-    let fields = lookup_schema_fields(&index.schema())?;
+    let fields = match kind {
+        SplitKind::Ranked => OpenedSplitFields::Ranked(lookup_schema_fields(&index.schema())?),
+        SplitKind::Substring(scheme) => {
+            OpenedSplitFields::Substring(scheme, SubstringSplitFields::of(&index.schema(), scheme)?)
+        }
+    };
     let reader = build_reader(&index)?;
     Ok(OpenedTextSplit {
         index,
