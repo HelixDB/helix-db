@@ -11,11 +11,12 @@ use super::{Gram, GramField};
 ///
 /// - **R-b** drops an operand that holds an exact gram when its folded image
 ///   (every gram replaced by its folded gram) has fewer leaves and the
-///   folded-only operands imply that image. Under `(?i)` such an operand is
-///   the case preimage of its image, such as an `Or` of exact grams that all
-///   fold to one folded operand `h`, so the only precision lost is the other
-///   `White_Space` or `Nd` preimages. An operand no cheaper than its image
-///   stays, for R-a.
+///   folded-only operands imply that image. Under `(?i)` the operand is the
+///   case preimage of its image, such as an `Or` of exact grams that all fold
+///   to one folded operand `h`, so the only precision lost is the other
+///   `White_Space` or `Nd` preimages; a case-sensitive alternation such as
+///   `cat|CAT|dog` trades its case precision for fewer lookups. An operand no
+///   cheaper than its image stays, for R-a.
 /// - **R-a** drops a folded-only operand that the other operands imply. A
 ///   document holding an exact gram holds its folded image, so this loses
 ///   nothing, and a case-sensitive literal plans as exact grams only.
