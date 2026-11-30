@@ -55,6 +55,12 @@ impl TenantId {
             }
         }
 
+        if decoded == 0 {
+            return Err(EncodingError::InvalidTenantId(
+                "tenant ULID must be non-zero".to_string(),
+            ));
+        }
+
         Ok(Self(decoded))
     }
 
@@ -189,6 +195,14 @@ mod tests {
             TenantId::from_ulid_str("00000000000000000000000001").expect("valid minimal ulid");
 
         assert_eq!(tenant.as_u128(), 1);
+    }
+
+    #[test]
+    fn ulid_rejects_zero_value() {
+        let err = TenantId::from_ulid_str("00000000000000000000000000")
+            .expect_err("zero tenant ULID is rejected");
+
+        assert!(err.to_string().contains("must be non-zero"));
     }
 
     #[test]
