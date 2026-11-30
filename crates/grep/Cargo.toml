@@ -22,5 +22,8 @@ regex-automata = { version = "0.4.16", default-features = false, features = [
 ] }
 regex-syntax = "0.8.11"
 
+[dev-dependencies]
+proptest = "1"
+
 [lints]
 workspace = true

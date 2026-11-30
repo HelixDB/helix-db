@@ -1,5 +1,6 @@
 //! Character trigrams for the substring index: the frozen scheme V1 fold, gram
-//! packing, and the grams a document is indexed under.
+//! packing, the grams a document is indexed under, and the boolean gram query
+//! a pattern needs.
 //!
 //! Contract (scheme [`Scheme::V1`], stored as byte `0x01`):
 //!
@@ -8,23 +9,37 @@
 //!   and the same windows over [`fold_v1`] of each scalar
 //!   ([`GramField::Folded`]). Grams are distinct per document per field.
 //! - A gram packs its three scalars as `a << 42 | b << 21 | c` ([`pack`]).
+//! - A [`GramQuery`] built here is a necessary condition: every document whose
+//!   text the pattern matches satisfies it ([`GramQuery::eval`]). It may also
+//!   admit documents the pattern does not match, so the caller verifies every
+//!   candidate. It never rejects one the pattern matches.
 //! - The fold and the packing are frozen. A different fold or packing is a new
 //!   scheme byte and a rebuild, never an edit of V1.
 //!
 //! ```
-//! use helix_grep::gram::{self, Gram};
+//! use helix_grep::gram::{self, GramQuery};
 //!
 //! let document = gram::index_grams("trial NCT01234567 registered");
-//! assert!(document.contains(Gram::exact(['N', 'C', 'T'])));
-//! assert!(document.contains(Gram::folded(['n', 'c', 't'])));
-//! assert!(!document.contains(Gram::exact(['n', 'c', 't'])));
+//! assert!(GramQuery::literal("NCT0123", false).eval(&document));
+//! assert!(GramQuery::literal("nct0123", true).eval(&document));
+//! assert!(!GramQuery::literal("NCT9", false).eval(&document));
 //! ```
 
 mod fold_v1;
+mod query;
+mod simplify;
+#[cfg(test)]
+mod tests;
 
 use std::fmt;
 
 pub use fold_v1::fold_v1;
+pub use query::{GramQuery, Operands};
+
+/// Leaves a finished plan may spend on `Or` operands. Gram operands of the
+/// top-level `And` are not counted: the executor looks each one up and
+/// intersects only the rarest.
+pub const MAX_LEAVES: usize = 64;
 
 /// Bits of one packed scalar. Every scalar value is below `1 << 21`.
 const SCALAR_BITS: u32 = 21;
