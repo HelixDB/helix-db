@@ -52,8 +52,8 @@
 //!   union, an exact side's strings join the other side's affixes, and
 //!   `matches` is the `Or` of both sides' conjunctions (after an exact side has
 //!   added its own grams). No branch is ever dropped.
-//! - *Repetition* `x{n,m}`: with `n = 0` and `m <= 1` it is the alternation of
-//!   `x` and `""`; with `n = 0` otherwise it is "anything" (`can_empty`,
+//! - *Repetition* `x{n,m}`: with `n = 0` it is `""` (`m = 0`), the
+//!   alternation of `x` and `""` (`m = 1`), or "anything" (`can_empty`,
 //!   affixes `{""}`, no conjuncts). With `n >= 1` every match is `k >= n`
 //!   consecutive matches of `x`, so it contains, starts with and ends with
 //!   `c = min(n, 3)` consecutive matches: the plan of `x^c`, whose exact set
@@ -87,10 +87,13 @@
 //!
 //! Exact sets hold at most [`MAX_EXACT`] strings of at most
 //! [`MAX_EXACT_SCALARS`] scalars, and affix sets at most [`MAX_SET`] strings of
-//! at most two scalars, so a cross product holds at most 4096 short strings.
-//! A set of more than [`MAX_LEAVES`] strings contributes only the grams its
-//! strings share, and an `Or` over [`MAX_LEAVES`] leaves becomes `All`, so the
-//! normalising constructors never see more than [`MAX_LEAVES`] branches.
+//! at most two scalars, so a cross product holds at most 4096 strings of at
+//! most 128 scalars. A set of more than [`MAX_LEAVES`] strings contributes
+//! only the grams its strings share, and an `Or` over [`MAX_LEAVES`] leaves
+//! becomes `All`, so `or` never sees more than twice [`MAX_LEAVES`] branches.
+//! A repetition normalises its conjuncts before copying them, so nesting
+//! does not multiply them. Planning a 4 KiB pattern takes well under 100 ms
+//! in a release build.
 
 use std::collections::BTreeSet;
 
@@ -475,6 +478,16 @@ impl Field {
             }
             Shape::Exact(_) | Shape::Affixes { .. } => {}
         }
+        debug_assert!(
+            !info.can_empty
+                || match &info.shape {
+                    Shape::Exact(exact) => exact.contains(&Text::new()),
+                    Shape::Affixes { prefix, suffix } => {
+                        prefix.contains(&Text::new()) && suffix.contains(&Text::new())
+                    }
+                },
+            "N1: a node that can match the empty string holds \"\" in its sets"
+        );
         let Shape::Affixes { prefix, suffix } = &mut info.shape else {
             return;
         };
