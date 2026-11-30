@@ -115,12 +115,13 @@ fn queue_tuning_lag_histogram_and_merge_counters_are_public_contracts() {
             largest + 1
         )
     );
-    // Every operation is charged at least the smallest one's charge, so a
-    // lower ceiling could admit nothing.
+    // Every operation is charged at least the smallest one's charge (an
+    // id-only substring operation retains 20 bytes), so a lower ceiling could
+    // admit nothing.
     let smallest = IndexOperationQueueTuning::MIN_RETAINED_BYTES;
     assert_eq!(
         smallest,
-        IndexOperationQueueTuning::OPERATION_OVERHEAD_BYTES + 21
+        IndexOperationQueueTuning::OPERATION_OVERHEAD_BYTES + 20
     );
     assert_eq!(
         tuning
