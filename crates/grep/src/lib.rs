@@ -16,7 +16,10 @@
 //!   match the empty string, because such a pattern matches every value and its
 //!   spans are meaningless.
 //! - [`Matcher::compile_full_match`] matches the whole value (`\A(?:p)\z`, the
-//!   openCypher `=~` semantics) and allows the empty pattern.
+//!   openCypher `=~` semantics) and allows the empty pattern. A start-anchored
+//!   regex has no prefilter, so its lazy DFA would read every value in full;
+//!   the longest literal every match must contain is checked with `memmem`
+//!   first, so a value without it is rejected at memchr speed.
 //! - Both reject pattern text over [`MAX_PATTERN_BYTES`], nesting deeper than
 //!   [`MAX_NEST_DEPTH`], a compiled NFA over [`MAX_COMPILED_BYTES`] and syntax
 //!   errors with [`GrepError::InvalidPattern`].
@@ -124,6 +127,10 @@ pub struct Scan {
 #[derive(Debug, Clone)]
 pub struct Matcher {
     regex: meta::Regex,
+    /// A literal every match contains, checked before `regex` runs. Only full
+    /// matches carry one: unanchored search already has the meta regex's
+    /// prefilters.
+    required: Option<memchr::memmem::Finder<'static>>,
 }
 
 impl Matcher {
@@ -146,14 +153,14 @@ impl Matcher {
         let hir = parse(pattern)?;
         let Some(minimum) = hir.properties().minimum_len() else {
             // No match is possible (an empty class): valid, it keeps nothing.
-            return build(&hir);
+            return build(&hir, None);
         };
         if minimum == 0 {
             return Err(GrepError::InvalidPattern(
                 "pattern can match the empty string".to_owned(),
             ));
         }
-        build(&hir)
+        build(&hir, None)
     }
 
     /// Compile a pattern that must match the whole value, as openCypher's
@@ -174,17 +181,48 @@ impl Matcher {
     pub fn compile_full_match(pattern: Pattern<'_>) -> Result<Self, GrepError> {
         // Anchoring wraps the parsed HIR, not the text, so a pattern such as
         // `a)|(b` or a `(?x)` trailing comment cannot escape the anchors.
+        let inner = parse(pattern)?;
+        // The longest literal among the pattern's top-level concatenation (or
+        // the pattern itself, when it is one) occurs in every match. An HIR
+        // literal is exact bytes whatever the flags: `(?i)` turns letters into
+        // classes, never into literals.
+        let required = match inner.kind() {
+            hir::HirKind::Concat(children) => children.as_slice(),
+            hir::HirKind::Empty
+            | hir::HirKind::Literal(_)
+            | hir::HirKind::Class(_)
+            | hir::HirKind::Look(_)
+            | hir::HirKind::Repetition(_)
+            | hir::HirKind::Capture(_)
+            | hir::HirKind::Alternation(_) => std::slice::from_ref(&inner),
+        }
+        .iter()
+        .filter_map(|child| {
+            let hir::HirKind::Literal(hir::Literal(bytes)) = child.kind() else {
+                return None;
+            };
+            Some(bytes)
+        })
+        .max_by_key(|bytes| bytes.len())
+        .map(|bytes| memchr::memmem::Finder::new(bytes).into_owned());
         let hir = hir::Hir::concat(vec![
             hir::Hir::look(hir::Look::Start),
-            parse(pattern)?,
+            inner,
             hir::Hir::look(hir::Look::End),
         ]);
-        build(&hir)
+        build(&hir, required)
+    }
+
+    /// Whether `haystack` contains the required literal, if there is one.
+    fn has_required(&self, haystack: &str) -> bool {
+        self.required
+            .as_ref()
+            .is_none_or(|required| required.find(haystack.as_bytes()).is_some())
     }
 
     /// Whether the value contains at least one match.
     pub fn is_match(&self, haystack: &str) -> bool {
-        self.regex.is_match(haystack)
+        self.has_required(haystack) && self.regex.is_match(haystack)
     }
 
     /// Count matches up to `max_count` and report the first `max_spans` with
@@ -192,6 +230,9 @@ impl Matcher {
     /// conversion is linear in the value however many spans are kept.
     pub fn scan(&self, haystack: &str, max_spans: usize, max_count: usize) -> Scan {
         let mut scan = Scan::default();
+        if !self.has_required(haystack) {
+            return scan;
+        }
         // The byte and code-point position of the last converted boundary.
         let mut byte = 0usize;
         let mut codepoint = 0u64;
@@ -241,11 +282,14 @@ fn parse(pattern: Pattern<'_>) -> Result<hir::Hir, GrepError> {
         .map_err(|error| GrepError::InvalidPattern(error.to_string()))
 }
 
-fn build(hir: &hir::Hir) -> Result<Matcher, GrepError> {
+fn build(
+    hir: &hir::Hir,
+    required: Option<memchr::memmem::Finder<'static>>,
+) -> Result<Matcher, GrepError> {
     meta::Builder::new()
         .configure(meta::Config::new().nfa_size_limit(Some(MAX_COMPILED_BYTES)))
         .build_from_hir(hir)
-        .map(|regex| Matcher { regex })
+        .map(|regex| Matcher { regex, required })
         .map_err(|error| {
             // The builder's own message is only "error building NFA".
             GrepError::InvalidPattern(match error.size_limit() {
@@ -540,6 +584,52 @@ mod tests {
         .unwrap();
         assert!(insensitive.is_match("a.b"));
         assert!(!insensitive.is_match("axb"));
+    }
+
+    #[test]
+    fn full_match_checks_the_longest_required_literal_first() {
+        let full = |text: &str, case_insensitive: bool| {
+            Matcher::compile_full_match(Pattern {
+                kind: PatternKind::Regex,
+                text,
+                case_insensitive,
+            })
+            .expect("valid pattern")
+        };
+        let required = |matcher: &Matcher| {
+            matcher
+                .required
+                .as_ref()
+                .map(|finder| finder.needle().to_vec())
+        };
+
+        let contains = full(".*authoriz.*", false);
+        assert_eq!(required(&contains), Some(b"authoriz".to_vec()));
+        assert!(contains.is_match(r#"{"authorizer":"TOKEN"}"#));
+        assert!(!contains.is_match(r#"{"customAuthorizerArn":"x"}"#));
+        // The literal alone is not enough: the regex still decides.
+        assert!(!contains.is_match("authoriz\n"));
+        assert_eq!(contains.scan("x authoriz", 16, 100).count, 1);
+        assert_eq!(contains.scan("x Authoriz", 16, 100).count, 0);
+
+        assert_eq!(
+            required(&full(r"ab\d+wxyz.*c", false)),
+            Some(b"wxyz".to_vec())
+        );
+        assert_eq!(required(&full("exact", false)), Some(b"exact".to_vec()));
+        // Patterns without a top-level literal run the regex alone.
+        assert_eq!(required(&full(r"\d+|x", false)), None);
+        assert_eq!(required(&full("", false)), None);
+
+        // Case folding turns letters into classes, never into a literal that
+        // would reject other cases; case-invariant runs may still be required.
+        let folded = full(".*XV81KQ.*", true);
+        assert_ne!(required(&folded), Some(b"XV81KQ".to_vec()));
+        assert!(folded.is_match("svc-xv81kq@corp.example"));
+        assert!(!folded.is_match("svc-xv82kq@corp.example"));
+        let inline = full("(?i).*Authoriz.*", false);
+        assert!(inline.is_match("AUTHORIZATION REVIEW"));
+        assert!(inline.is_match("customAuthorizerArn"));
     }
 
     #[test]
