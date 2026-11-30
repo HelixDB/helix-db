@@ -27,9 +27,12 @@
 //! - if `s` is empty, `can_empty` is set (it may also be set otherwise);
 //! - [`Shape::Exact`]: `f(s)` is one of the set's strings;
 //! - [`Shape::Affixes`]: `f(s)` starts with one of `prefix` and ends with one
-//!   of `suffix`. Both sets hold `""` when `can_empty` is set, because only
-//!   `""` is a prefix of the empty string;
+//!   of `suffix`;
 //! - every conjunct of `matches` holds on the grams of `f(s)`.
+//!
+//! When `can_empty` is set, the exact set, or both affix sets, hold `""`: only
+//! `""` is a prefix of the empty string, and crossing a set with the next
+//! node's relies on it. `simplify` asserts this at every node.
 //!
 //! Each constructor keeps N1:
 //!
@@ -54,10 +57,10 @@
 //!   added its own grams). No branch is ever dropped.
 //! - *Repetition* `x{n,m}`: with `n = 0` it is the alternation of `x` and
 //!   `""` (`m <= 1`) or "anything" (`can_empty`, affixes `{""}`, no
-//!   conjuncts). With `n >= 1` every match is `k >= n`
-//!   consecutive matches of `x`, so it contains, starts with and ends with
-//!   `c = min(n, 3)` consecutive matches: the plan of `x^c`, whose exact set
-//!   becomes both the prefix and the suffix set unless `m = n = c`.
+//!   conjuncts). With `n >= 1` every match is `k >= n` consecutive matches of
+//!   `x`, so it contains, starts with and ends with `c = min(n, 3)`
+//!   consecutive matches: the plan of `x^c`, whose exact set becomes both the
+//!   prefix and the suffix set unless `m = n = c`.
 //! - *Capture*: its sub-expression.
 //!
 //! Turning knowledge into conjuncts (`simplify`) is sound by N1: when every
