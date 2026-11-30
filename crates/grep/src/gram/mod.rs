@@ -51,6 +51,37 @@ pub use fold_v1::fold_v1;
 pub use plan::plan;
 pub use query::{GramQuery, Operands};
 
+/// The gram plan of one grep pattern: [`GramQuery::literal`] for a literal,
+/// which needs no parse and so has no pattern size limit, and [`plan()`] of
+/// the [`crate::parse_pattern`] HIR for a regex.
+///
+/// A regex the parser rejects is an error; the caller then has no plan and
+/// leaves the pattern to the verifier, which reports the same error.
+///
+/// ```
+/// use helix_grep::gram::{self, GramQuery};
+/// use helix_grep::{Pattern, PatternKind};
+///
+/// let pattern = |kind, text| Pattern { kind, text, case_insensitive: false };
+/// assert_eq!(
+///     gram::plan_pattern(pattern(PatternKind::Literal, "a.c")).unwrap(),
+///     GramQuery::literal("a.c", false)
+/// );
+/// assert_eq!(
+///     gram::plan_pattern(pattern(PatternKind::Regex, r"NCT\d{8}")).unwrap().to_string(),
+///     r#"AND("NCT", f"000", f"CT0", f"T00")"#
+/// );
+/// assert!(gram::plan_pattern(pattern(PatternKind::Regex, "(")).is_err());
+/// ```
+pub fn plan_pattern(pattern: crate::Pattern<'_>) -> Result<GramQuery, crate::GrepError> {
+    match pattern.kind {
+        crate::PatternKind::Literal => {
+            Ok(GramQuery::literal(pattern.text, pattern.case_insensitive))
+        }
+        crate::PatternKind::Regex => crate::parse_pattern(pattern).map(|hir| plan(&hir)),
+    }
+}
+
 /// Leaves a finished plan may spend on `Or` operands. Gram operands of the
 /// top-level `And` are not counted: the executor looks each one up and
 /// intersects only the rarest.
