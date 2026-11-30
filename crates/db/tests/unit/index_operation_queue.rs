@@ -364,7 +364,7 @@ async fn queue_codec_and_merge_algebra_fail_closed() {
         ),
         (vec![0x01, 0x13, VECTOR, 0, 0], "Unexpected V2 value kind"),
         (
-            vec![0x01, 0x14, 0x03, 0, 0],
+            vec![0x01, 0x14, 0x04, 0, 0],
             "unknown queued operation family",
         ),
         (

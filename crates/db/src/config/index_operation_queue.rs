@@ -97,7 +97,7 @@
 //! // A larger retained-byte ceiling could let one queue value outgrow the
 //! // longest value storage can encode.
 //! let largest = IndexOperationQueueTuning::MAX_RETAINED_BYTES;
-//! assert_eq!(largest, 2_437_684_127);
+//! assert_eq!(largest, 2_386_092_928);
 //! assert!(IndexOperationQueueTuning::default()
 //!     .with_max_retained_bytes(NonZeroU64::new(largest).unwrap())
 //!     .is_ok());
