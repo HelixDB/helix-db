@@ -104,6 +104,11 @@ pub(crate) trait SubstringCandidateSource: Send + Sync {
 }
 
 /// One Active substring generation as one request sees it.
+///
+/// Every read is at the request's snapshot, the one its scope and records
+/// are read at: a manifest root read later could already lack a document
+/// compaction dropped for a write the request does not see, and a queue read
+/// later could miss an operation published since. Both would lose rows.
 #[async_trait::async_trait]
 pub(crate) trait SubstringGeneration: Send + Sync {
     /// Published splits, from the generation's manifest root, without
