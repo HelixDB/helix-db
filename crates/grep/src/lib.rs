@@ -42,6 +42,8 @@
 
 #![deny(unsafe_code)]
 
+pub mod gram;
+
 use regex_automata::meta;
 use regex_syntax::hir;
 
