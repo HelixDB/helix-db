@@ -1,9 +1,9 @@
 //! Substring generations through build, publication, compaction, restart
 //! and drop, for nodes and edges.
 //!
-//! Each case seeds rows of every value shape, creates the index, lands
-//! writes while the build is at partition construction, and finishes the
-//! build reopening the writer after every committed step. Queued writes
+//! Each case seeds rows of every value shape, creates the index, lands one
+//! write at every build stage, and finishes the build reopening the writer
+//! after every committed step. Queued writes
 //! then publish, more writes publish in many small epochs, the Active
 //! compactor merges their splits, and the writer reopens once more. After
 //! every phase the generation must hold exactly the documents its source
@@ -164,39 +164,51 @@ async fn run_case(element_kind: IndexElementKind) {
         panic!("a fresh substring CREATE enqueues one build");
     };
 
-    // Writes while partitions are built: they queue and publish after
+    // One write lands at every build stage: each queues and publishes after
     // activation, and the partition scan reconciles what it reads again.
-    drive_until_stage(
-        &db,
-        &controller,
-        SCOPE,
-        operation_id,
-        IndexOperationStage::ScanPartitions,
-    )
-    .await;
     let mut set = |entity_id: u64, after: Vec<Property>| {
         let before = rows.insert(entity_id, after.clone()).unwrap_or_default();
         (entity_id, before, after)
     };
     let late = [
         // Re-texted, String turned into a number, deleted, a number turned
-        // into a String, and a fresh insert.
-        set(
-            ids[0],
-            row(PropertyValue::String("trial NCT07654321 amended".into())),
+        // into a String, and fresh inserts.
+        (
+            IndexOperationStage::Scan,
+            set(
+                ids[0],
+                row(PropertyValue::String("trial NCT07654321 amended".into())),
+            ),
         ),
-        set(ids[2], row(PropertyValue::I64(5))),
-        set(ids[9], Vec::new()),
-        set(
-            ids[3],
-            row(PropertyValue::String("now indexed text".into())),
+        (
+            IndexOperationStage::ScanPartitions,
+            set(ids[2], row(PropertyValue::I64(5))),
         ),
-        set(
-            ids[12],
-            row(PropertyValue::String("inserted during build".into())),
+        (IndexOperationStage::Compact, set(ids[9], Vec::new())),
+        (
+            IndexOperationStage::PrepareManifests,
+            set(
+                ids[3],
+                row(PropertyValue::String("now indexed text".into())),
+            ),
+        ),
+        (
+            IndexOperationStage::ValidateManifests,
+            set(
+                ids[12],
+                row(PropertyValue::String("inserted during build".into())),
+            ),
+        ),
+        (
+            IndexOperationStage::Activate,
+            set(
+                ids[13],
+                row(PropertyValue::String("inserted at activation".into())),
+            ),
         ),
     ];
-    for (entity_id, before, after) in &late {
+    for (stage, (entity_id, before, after)) in &late {
+        drive_until_stage(&db, &controller, SCOPE, operation_id, *stage).await;
         write(&db, element_kind, *entity_id, before, after).await;
     }
 
@@ -234,6 +246,29 @@ async fn run_case(element_kind: IndexElementKind) {
             .await
             .expect("an epoch publishes");
     }
+    // Text over the per-document limit fails the write and queues nothing.
+    let limit = usize::try_from(crate::index_lifecycle::text::substring::MAX_DOCUMENT_BYTES)
+        .expect("the document limit fits usize");
+    let pending = db.index_operation_queue_stats().pending_operations;
+    assert!(matches!(
+        enqueue_search_mutation(
+            &db,
+            SCOPE,
+            element_kind,
+            ids[1],
+            &row(PropertyValue::String(String::new())),
+            &row(PropertyValue::String("x".repeat(limit + 1))),
+        )
+        .await,
+        Err(
+            crate::error::HelixDbError::ActiveTextMutationLimitExceeded {
+                resource: crate::error::ActiveTextMutationResource::SubstringDocumentBytes,
+                ..
+            }
+        )
+    ));
+    assert_eq!(db.index_operation_queue_stats().pending_operations, pending);
+
     // A routed write that leaves the projected text unchanged (one number
     // replacing another) queues nothing.
     let pending = db.index_operation_queue_stats().pending_operations;

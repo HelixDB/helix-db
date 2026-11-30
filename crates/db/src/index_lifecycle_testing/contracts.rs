@@ -4573,6 +4573,16 @@ fn representative_families() -> Vec<ValidatedDynamicIndexDefinition> {
             .expect("text matrix definition validates")
             .try_into()
             .expect("text matrix definition converts"),
+        // A substring index on the same rows, on the text lifecycle.
+        ValidatedDynamicIndexDefinition::Substring(
+            crate::index_lifecycle::ValidatedSubstringIndexDefinition::property(
+                IndexElementKind::Node,
+                "MatrixText",
+                "value",
+                helix_grep::gram::Scheme::V1,
+            )
+            .expect("substring matrix definition validates"),
+        ),
     ]
 }
 

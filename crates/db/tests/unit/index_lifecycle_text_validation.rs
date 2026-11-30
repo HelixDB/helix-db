@@ -1698,3 +1698,133 @@ async fn selection_rejects_a_cursor_from_another_validation_lane() {
         Err(HelixDbError::IndexCatalogCorruption(_))
     ));
 }
+
+/// A substring generation validates without corpus rows or statistics
+/// markers, and activation is refused while any 0x10, 0x11 or 0x12 row
+/// exists under it (stored format S6): never served as an empty index.
+#[tokio::test]
+async fn substring_validation_needs_no_statistics_and_refuses_any_statistics_row() {
+    let db = Db::open(
+        "text-validation-substring-statistics",
+        Arc::new(InMemory::new()),
+    )
+    .await
+    .unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let operation = test_support::operation();
+    let ranked = definition();
+    let substring = crate::index_lifecycle::ValidatedSubstringIndexDefinition::property(
+        IndexElementKind::Node,
+        "Document",
+        "body",
+        helix_grep::gram::Scheme::V1,
+    )
+    .unwrap();
+    let substring = crate::index_lifecycle::text::TextLifecycleDefinition::Substring(&substring);
+    let scope = DataScope::LegacyUnscoped;
+    let partition = TextPartition::Unpartitioned;
+    let (root_typed, root_key) = root_key(scope, &operation, &partition);
+    transaction
+        .put(root_key, root_value(&operation, partition.clone(), 0, 0))
+        .unwrap();
+    let entity = index_keys::IndexEntity {
+        kind: IndexElementKind::Node,
+        id: IndexEntityId::new(23),
+    };
+    transaction
+        .put(
+            scoped_key(
+                scope,
+                index_keys::ScopedKey::TextEntityState(index_keys::TextEntityStateKey {
+                    root: root_typed,
+                    entity,
+                }),
+            ),
+            index_values::encode_text_entity_state(&work::TextEntityStateValue {
+                index_id: operation.index_id(),
+                generation: operation.generation(),
+                partition,
+                entity_kind: entity.kind,
+                entity_id: entity.id,
+                logical_version: TextLogicalVersion::initial(),
+                live: true,
+            }),
+        )
+        .unwrap();
+    let limits = test_support::batch_limits(u64::MAX, u64::MAX, u64::MAX);
+    let validate = |definition, progress| {
+        let transaction = &transaction;
+        let operation = &operation;
+        async move {
+            let ValidationSelection::Database(selected) =
+                select(transaction, scope, operation, definition, &progress, limits)
+                    .await
+                    .unwrap()
+            else {
+                panic!("root and entity-state validation is database-only")
+            };
+            let result = selected.stage(transaction).await.unwrap();
+            (selected.diagnostic.check, result)
+        }
+    };
+
+    let (_, result) = validate(substring, root_progress(OperationCounters::default())).await;
+    assert!(
+        matches!(result, IndexOperationStepResult::Progressed(_)),
+        "{result:?}"
+    );
+
+    // A live ranked state needs its statistics marker; a live substring
+    // state has none, and the exhausted lane then finds no statistics row.
+    // A live state needs a non-empty manifest.
+    let (_, root_key) = self::root_key(scope, &operation, &TextPartition::Unpartitioned);
+    transaction
+        .put(
+            root_key,
+            root_value(&operation, TextPartition::Unpartitioned, 1, 1),
+        )
+        .unwrap();
+    let (check, result) = validate(
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&ranked),
+        entity_progress(OperationCounters::default()),
+    )
+    .await;
+    assert_eq!(check, Some("entity_statistics_missing"));
+    assert!(matches!(result, IndexOperationStepResult::Blocked(_)));
+    let (_, result) = validate(substring, entity_progress(OperationCounters::default())).await;
+    let progress = entity_state_progress(result);
+    let (check, result) = validate(
+        substring,
+        TextManifestValidationProgress::EntityStates(progress.clone()),
+    )
+    .await;
+    assert_eq!(check, Some("build_artifact_remaining"));
+    assert!(
+        !matches!(result, IndexOperationStepResult::Blocked(_)),
+        "{result:?}"
+    );
+
+    for kind in [
+        index_keys::RecordKind::TextCorpusStatistics,
+        index_keys::RecordKind::TextTermStatistics,
+        index_keys::RecordKind::TextStatisticsEntity,
+    ] {
+        let mut key = generation_prefix(scope, kind, &operation).to_vec();
+        key.extend_from_slice(&[0x5a; 8]);
+        transaction.put(&key, b"statistics").unwrap();
+        let (check, result) = validate(
+            substring,
+            TextManifestValidationProgress::EntityStates(progress.clone()),
+        )
+        .await;
+        assert_eq!(check, Some("substring_statistics_present"), "{kind:?}");
+        assert!(
+            matches!(
+                result,
+                IndexOperationStepResult::Blocked(IndexOperationBlocker::InvariantViolation)
+            ),
+            "{kind:?}: {result:?}"
+        );
+        transaction.delete(&key).unwrap();
+    }
+}

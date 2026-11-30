@@ -307,6 +307,7 @@ mod tests {
     /// A read view resolves the Active generation with its splits and its
     /// pending ids; a write transaction adds its own changes; a published
     /// split serves its documents' grams; another definition is unserved.
+    /// Publication that fails or loses its commit leaves the work pending.
     #[tokio::test]
     async fn a_request_serves_the_active_generation_splits_and_pending_ids() {
         let db = HelixDB::open_with_object_store_and_config(
@@ -333,6 +334,41 @@ mod tests {
         )
         .await;
         writes.commit_request_write_scope().await.unwrap();
+        let publisher = db.index_queue_publisher().unwrap();
+        let target = {
+            let mut read = ExecutionContext::new(&db, ParamBindings::default());
+            read.enable_request_read_view().await.unwrap();
+            let generation = read
+                .active_substring_generation(&definition("body"))
+                .await
+                .unwrap()
+                .expect("the index is Active");
+            read.close_request_read_view().unwrap();
+            QueueTarget::new(
+                crate::encoding::v2::keys::DataScope::LegacyUnscoped,
+                generation.index_id(),
+                generation.generation(),
+            )
+        };
+        // A crash after the upload and before the commit, and a commit
+        // whose write was lost, leave only unreachable blobs: nothing is
+        // published and every document stays pending.
+        publisher
+            .hooks()
+            .fail_before_commit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            publisher.publish_once(target).await.unwrap(),
+            PublicationOutcome::Retry
+        );
+        publisher
+            .hooks()
+            .uncertain_without_commit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            publisher.publish_once(target).await.unwrap(),
+            PublicationOutcome::Retry
+        );
 
         // Committed and unpublished: no split yet, two pending documents
         // (the number never changes the projected text).
@@ -361,19 +397,23 @@ mod tests {
         ));
         read.close_request_read_view().unwrap();
 
-        let published = db
-            .index_queue_publisher()
-            .unwrap()
-            .publish_once(QueueTarget::new(
-                crate::encoding::v2::keys::DataScope::LegacyUnscoped,
-                generation.index_id(),
-                generation.generation(),
-            ))
-            .await
-            .unwrap();
-        assert!(
-            matches!(published, PublicationOutcome::Published { .. }),
-            "{published:?}"
+        assert_eq!(
+            (generation.index_id(), generation.generation()),
+            (target.index_id, target.generation)
+        );
+        // A commit whose response was lost publishes; reconciliation then
+        // finds nothing left.
+        publisher
+            .hooks()
+            .uncertain_after_commit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            publisher.publish_once(target).await.unwrap(),
+            PublicationOutcome::Retry
+        );
+        assert_eq!(
+            publisher.publish_once(target).await.unwrap(),
+            PublicationOutcome::Empty
         );
 
         // Published: one split holds both documents, nothing is pending.

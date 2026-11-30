@@ -381,4 +381,48 @@ mod tests {
         assert!(handle.secondary_definition().is_none());
         assert_eq!(handle.identity(), &definition.identity());
     }
+
+    /// An Active substring record projects a substring handle, never a
+    /// ranked text one, and reaches the planner's substring catalog; a
+    /// Building one stays invisible.
+    #[test]
+    fn active_substring_records_reach_the_handle_set_and_planner_catalog() {
+        let definition = crate::index_lifecycle::ValidatedSubstringIndexDefinition::property(
+            IndexElementKind::Edge,
+            "Request",
+            "payload",
+            helix_grep::gram::Scheme::V1,
+        )
+        .unwrap();
+        let building = IndexRecordV2::building(
+            IndexId::initial(),
+            ValidatedDynamicIndexDefinition::Substring(definition.clone()),
+            IndexRevision::initial(),
+            PhysicalGeneration::Text {
+                generation: IndexGenerationId::initial(),
+            },
+            IndexOperationId::new_v4(),
+        )
+        .unwrap();
+        let active = building
+            .transition(crate::index_lifecycle::IndexStateTransition::Activate)
+            .unwrap();
+        let mut catalog = LoadedV2ScopeCatalog::new(DataScope::LegacyUnscoped);
+        catalog.insert_active(&building).unwrap();
+        assert!(catalog.handle(building.identity()).is_none());
+        assert!(catalog.runtime().planner_snapshot().substring.is_empty());
+
+        catalog.insert_active(&active).unwrap();
+        let handle = catalog.handle(active.identity()).unwrap();
+        assert_eq!(handle.substring_definition(), Some(&definition));
+        assert!(handle.text_definition().is_none());
+        assert!(handle.secondary_definition().is_none());
+        assert_eq!(handle.family(), crate::error::IndexFamily::Text);
+        assert_eq!(handle.identity(), &definition.identity());
+        let planner = catalog.runtime().planner_snapshot();
+        let (key, meta) = planner.substring.iter().next().unwrap();
+        assert_eq!(planner.substring.len(), 1);
+        assert_eq!(key.label, "Request");
+        assert_eq!(meta.scheme, helix_grep::gram::Scheme::V1);
+    }
 }

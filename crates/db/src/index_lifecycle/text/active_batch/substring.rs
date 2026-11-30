@@ -471,6 +471,43 @@ pub(crate) fn admitted_prefix(records: &[Option<Bytes>], max_input_bytes: u64) -
 mod tests {
     use super::*;
 
+    /// Records are read at the publication transaction's own snapshot (N5)
+    /// and add no conflict dependency: a write committed after the snapshot
+    /// is invisible to the epoch and never aborts its commit; it queued an
+    /// operation of its own, which a later epoch publishes.
+    #[tokio::test]
+    async fn records_are_read_at_the_publication_snapshot_without_a_dependency() {
+        let db = slatedb::Db::open(
+            "substring-publication-snapshot",
+            std::sync::Arc::new(slatedb::object_store::memory::InMemory::new()),
+        )
+        .await
+        .unwrap();
+        let scope = DataScope::LegacyUnscoped;
+        let entities = [7, 8].map(|id| index_keys::IndexEntity {
+            kind: index_lifecycle::IndexElementKind::Node,
+            id: index_lifecycle::IndexEntityId::new(id),
+        });
+        let keys = record_keys(scope, &entities);
+        db.put(&keys[0], b"before").await.unwrap();
+        let transaction = db
+            .begin(slatedb::IsolationLevel::SerializableSnapshot)
+            .await
+            .unwrap();
+        db.put(&keys[0], b"after").await.unwrap();
+        db.put(&keys[1], b"created").await.unwrap();
+        assert_eq!(
+            read_records(&transaction, scope, &entities).await.unwrap(),
+            vec![Some(Bytes::from_static(b"before")), None]
+        );
+        transaction.put(b"unrelated", b"row").unwrap();
+        transaction
+            .commit()
+            .await
+            .expect("an untracked record read never conflicts");
+        db.close().await.unwrap();
+    }
+
     #[test]
     fn admitted_prefixes_fit_the_input_budget_and_always_take_one_record() {
         let record = |len: usize| Some(Bytes::from(vec![0; len]));
