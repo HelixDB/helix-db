@@ -558,23 +558,28 @@ fn check_regex(hir: &Hir, haystacks: &[String], seed: u64) -> TestCaseResult {
         simplify(cap(raw.clone(), MAX_LEAVES)),
         raw,
     ];
-    if let Ok(matcher) = Matcher::compile_hir(hir) {
-        for haystack in haystacks
+    let unanchored = Matcher::compile_hir(hir).into_iter().flat_map(|matcher| {
+        haystacks
             .iter()
             .filter(|haystack| matcher.is_match(haystack))
-        {
-            admits(&plans, haystack)?;
-            for span in matcher.scan(haystack, crate::MAX_SPANS_PER_VALUE, 64).spans {
-                admits(&plans, &span.text)?;
-            }
-        }
-    }
-    if let Ok(full) = Matcher::compile_full_match_hir(hir) {
-        for haystack in haystacks.iter().filter(|haystack| full.is_match(haystack)) {
-            admits(&plans, haystack)?;
-        }
-    }
-    Ok(())
+            .flat_map(|haystack| {
+                let spans = matcher.scan(haystack, crate::MAX_SPANS_PER_VALUE, 64).spans;
+                std::iter::once(haystack.clone()).chain(spans.into_iter().map(|span| span.text))
+            })
+            .collect::<Vec<_>>()
+    });
+    let full = Matcher::compile_full_match_hir(hir)
+        .into_iter()
+        .flat_map(|full| {
+            haystacks
+                .iter()
+                .filter(|haystack| full.is_match(haystack))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+    unanchored
+        .chain(full)
+        .try_for_each(|text| admits(&plans, &text))
 }
 
 /// Render a node, sample it and parse it: the pattern, the sample, and the
@@ -695,8 +700,6 @@ fn real_patterns_admit_their_matches() {
             .scan(&texts.concat(), 16, 64)
             .count;
         assert!(matched > 0, "{pattern} matches none of the texts");
-        if let Err(error) = check_regex(&hir, &haystacks, 7) {
-            panic!("{pattern}: {error}");
-        }
+        check_regex(&hir, &haystacks, 7).unwrap_or_else(|error| panic!("{pattern}: {error}"));
     }
 }
