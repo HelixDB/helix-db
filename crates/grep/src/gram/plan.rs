@@ -52,9 +52,9 @@
 //!   union, an exact side's strings join the other side's affixes, and
 //!   `matches` is the `Or` of both sides' conjunctions (after an exact side has
 //!   added its own grams). No branch is ever dropped.
-//! - *Repetition* `x{n,m}`: with `n = 0` it is `""` (`m = 0`), the
-//!   alternation of `x` and `""` (`m = 1`), or "anything" (`can_empty`,
-//!   affixes `{""}`, no conjuncts). With `n >= 1` every match is `k >= n`
+//! - *Repetition* `x{n,m}`: with `n = 0` it is the alternation of `x` and
+//!   `""` (`m <= 1`) or "anything" (`can_empty`, affixes `{""}`, no
+//!   conjuncts). With `n >= 1` every match is `k >= n`
 //!   consecutive matches of `x`, so it contains, starts with and ends with
 //!   `c = min(n, 3)` consecutive matches: the plan of `x^c`, whose exact set
 //!   becomes both the prefix and the suffix set unless `m = n = c`.
@@ -320,8 +320,9 @@ impl Field {
 
     fn repetition(self, repetition: &hir::Repetition) -> Info {
         match (repetition.min, repetition.max) {
-            (0, Some(0)) => Info::empty_string(),
-            (0, Some(1)) => self.alternate(self.analyze(&repetition.sub), Info::empty_string()),
+            // regex-syntax already turns `x{0}` into the empty string; as the
+            // alternation of `x` and `""` it would only be wider.
+            (0, Some(0 | 1)) => self.alternate(self.analyze(&repetition.sub), Info::empty_string()),
             (0, _) => Info::any_match(),
             (min, max) => {
                 // Every match is `k >= min` consecutive matches of the sub, so
@@ -478,7 +479,7 @@ impl Field {
             }
             Shape::Exact(_) | Shape::Affixes { .. } => {}
         }
-        debug_assert!(
+        assert!(
             !info.can_empty
                 || match &info.shape {
                     Shape::Exact(exact) => exact.contains(&Text::new()),
@@ -792,6 +793,14 @@ mod tests {
             exact.analyze(&Hir::literal(vec![0xFF_u8])).can_empty,
             "invalid UTF-8 is anything"
         );
+        // A byte class reaching past ASCII could match part of a scalar.
+        let high = Hir::class(hir::Class::Bytes(hir::ClassBytes::new([
+            hir::ClassBytesRange::new(b'a', 0x80),
+        ])));
+        assert!(
+            exact.analyze(&high).can_empty,
+            "a non-ASCII byte class is anything"
+        );
         // An empty class matches nothing; any scalar is a superset.
         assert_eq!(regex(r"[^\s\S]abc"), regex(".abc"));
         assert!(!exact.analyze(&Hir::alternation(Vec::new())).can_empty);
@@ -826,11 +835,7 @@ mod tests {
             let plan = plan(&hir);
             let elapsed = started.elapsed();
             println!("{elapsed:?} {} leaves", plan.leaves());
-            assert!(
-                elapsed < std::time::Duration::from_secs(5),
-                "{elapsed:?} for {}: {plan}",
-                &pattern[..pattern.len().min(40)]
-            );
+            assert!(elapsed < std::time::Duration::from_secs(5), "{plan}");
         }
     }
 }
