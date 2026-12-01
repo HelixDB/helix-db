@@ -2333,19 +2333,20 @@ mod tests {
     }
 
     /// A turn of the large compaction lane, which takes seconds, never holds
-    /// the small lane back: the small lane's turns run while one is in
-    /// progress. A lane whose turn found nothing is not scheduled again while
-    /// its driver says it would find nothing, so an idle lane never spins.
+    /// the small lane back: work the small lane gets while one is in progress
+    /// runs at once. A lane whose driver says it may find nothing is not
+    /// scheduled, so an idle lane never spins.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_compaction_lanes_run_at_once_and_an_idle_lane_waits() {
         #[derive(Default)]
         struct Lanes {
             /// Turns each lane ran, small then large.
             turns: [AtomicU64; 2],
-            /// Whether each lane's last turn found nothing.
-            idle: [std::sync::atomic::AtomicBool; 2],
-            /// Ends the large lane's first turn.
+            /// Turns with work each lane has left.
+            work: [AtomicU64; 2],
+            /// Ends the large lane's turn.
             release_large: Notify,
+            large_done: std::sync::atomic::AtomicBool,
         }
         const fn slot(lane: CompactionLane) -> usize {
             match lane {
@@ -2360,7 +2361,7 @@ mod tests {
                 _db: &Db,
                 lane: CompactionLane,
             ) -> Result<bool> {
-                Ok(!self.idle[slot(lane)].load(Ordering::SeqCst))
+                Ok(self.work[slot(lane)].load(Ordering::SeqCst) > 0)
             }
 
             async fn compact_active_text_once(
@@ -2368,19 +2369,16 @@ mod tests {
                 _db: &Db,
                 lane: CompactionLane,
             ) -> Result<bool> {
-                let turn = self.turns[slot(lane)].fetch_add(1, Ordering::SeqCst) + 1;
-                // The small lane works three turns, the large lane one long
-                // turn; then each finds nothing.
-                let worked = match lane {
-                    CompactionLane::Small => turn <= 3,
-                    CompactionLane::Large if turn == 1 => {
-                        self.release_large.notified().await;
-                        true
-                    }
-                    CompactionLane::Large => false,
-                };
-                self.idle[slot(lane)].store(!worked, Ordering::SeqCst);
-                Ok(worked)
+                self.turns[slot(lane)].fetch_add(1, Ordering::SeqCst);
+                if lane == CompactionLane::Large {
+                    self.release_large.notified().await;
+                    self.large_done.store(true, Ordering::SeqCst);
+                }
+                Ok(self.work[slot(lane)]
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok())
             }
         }
         let db = Arc::new(
@@ -2390,11 +2388,13 @@ mod tests {
                 .unwrap(),
         );
         let lanes = Arc::new(Lanes::default());
+        lanes.work[slot(CompactionLane::Large)].store(1, Ordering::SeqCst);
         let capability = IndexFamilyCapability::new(
             Arc::new(NeverSteps),
             SearchIndexBackfillLimits::default().batch(),
             IndexDriverScheduling::Automatic,
         );
+        let wake = IndexWorkerWakeHandle::default();
         let supervisor = IndexWorkerSupervisor::start(
             Arc::clone(&db),
             IndexFamilyCapabilities::new(
@@ -2408,7 +2408,7 @@ mod tests {
             Duration::from_secs(3_600),
             IndexLifecycleConcurrency::default(),
             Arc::new(ClaimSequenceAllocator::new()),
-            IndexWorkerWakeHandle::default(),
+            wake.clone(),
             #[cfg(feature = "index-lifecycle-testing")]
             Arc::new(crate::index_lifecycle_testing::AutomaticLifecycleMetrics::new()),
         );
@@ -2423,20 +2423,23 @@ mod tests {
             .expect("the compactor runs its lanes");
         };
 
-        until(&|| turns(CompactionLane::Small) == 4 && turns(CompactionLane::Large) == 1).await;
+        // The large lane's turn is in progress; the idle small lane waits.
+        until(&|| turns(CompactionLane::Large) == 1).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(
-            turns(CompactionLane::Small),
-            4,
-            "an idle lane is not rescheduled"
-        );
-        assert_eq!(turns(CompactionLane::Large), 1);
+        assert_eq!(turns(CompactionLane::Small), 0);
 
+        // Work for the small lane runs while the large turn goes on.
+        lanes.work[slot(CompactionLane::Small)].store(3, Ordering::SeqCst);
+        wake.wake();
+        until(&|| turns(CompactionLane::Small) == 3).await;
+        assert!(!lanes.large_done.load(Ordering::SeqCst));
+
+        // Both lanes out of work: neither runs again.
         lanes.release_large.notify_one();
-        until(&|| turns(CompactionLane::Large) == 2).await;
+        until(&|| lanes.large_done.load(Ordering::SeqCst)).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(turns(CompactionLane::Small), 4);
-        assert_eq!(turns(CompactionLane::Large), 2);
+        assert_eq!(turns(CompactionLane::Small), 3);
+        assert_eq!(turns(CompactionLane::Large), 1);
         supervisor.stop().await;
     }
 }
