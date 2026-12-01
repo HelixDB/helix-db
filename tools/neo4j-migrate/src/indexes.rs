@@ -221,10 +221,18 @@ pub async fn finalize(sink: &Sink, indexes: &[SourceIndex]) -> anyhow::Result<()
             property: property.clone(),
             unique: false,
         };
-        let response = sink.send(&requests::drop_index(plain), true).await?;
-        if let Some(op) = find_str(&response, "operation_id") {
-            wait(sink, op).await?;
+        // Rerunnable: after a crash between the drop and the build, the plain
+        // index is already gone.
+        match sink.send(&requests::drop_index(plain), true).await {
+            Ok(response) => {
+                if let Some(op) = find_str(&response, "operation_id") {
+                    wait(sink, op).await?;
+                }
+            }
+            Err(err) if err.code() == Some("index_not_found") => {}
+            Err(err) => return Err(err.into()),
         }
+
         let unique = IndexSpec::NodeEquality {
             label: label.clone(),
             property,

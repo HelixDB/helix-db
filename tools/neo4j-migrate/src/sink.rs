@@ -128,6 +128,8 @@ pub struct Sink {
     http: reqwest::Client,
     config: SinkConfig,
     endpoint: String,
+    /// Once set, every write first checks this run still holds the lease.
+    lease: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::lease::Lease>>>,
 }
 
 impl Sink {
@@ -142,11 +144,28 @@ impl Sink {
             http,
             config,
             endpoint,
+            lease: std::sync::Arc::default(),
         })
     }
 
     pub fn config(&self) -> &SinkConfig {
         &self.config
+    }
+
+    /// Fence every later write (on this sink and its clones) with `lease`.
+    pub fn set_lease(&self, lease: std::sync::Arc<crate::lease::Lease>) {
+        let _ = self.lease.set(lease);
+    }
+
+    async fn fence(&self) -> Result<(), SendError> {
+        let Some(lease) = self.lease.get() else {
+            return Ok(());
+        };
+        lease.ensure().await.map_err(|err| SendError::Rejected {
+            status: 0,
+            code: "lease_lost".to_string(),
+            message: err.to_string(),
+        })
     }
 
     /// Serialize a request to the JSON wire format.
@@ -161,10 +180,22 @@ impl Sink {
     /// `durable: false` acks once applied in memory (self-hosted only; a crash
     /// may lose the newest acked writes, never a gap).
     pub async fn send(&self, request: &QueryRequest, durable: bool) -> Result<Value, SendError> {
+        if matches!(request.query(), helix_ast::prelude::BatchQuery::Write(_)) {
+            self.fence().await?;
+        }
+        self.send_unfenced(request, durable).await
+    }
+
+    /// [`Sink::send`] without the lease check (the lease's own requests).
+    pub async fn send_unfenced(
+        &self,
+        request: &QueryRequest,
+        durable: bool,
+    ) -> Result<Value, SendError> {
         let body = Self::encode(request);
         let started = std::time::Instant::now();
         loop {
-            match self.send_bytes(body.clone(), durable).await {
+            match self.send_raw(body.clone(), durable).await {
                 Err(SendError::OutcomeUnknown(detail))
                     if started.elapsed() < self.config.retry_budget =>
                 {
@@ -179,6 +210,11 @@ impl Sink {
     /// Send an already encoded request once. Unknown outcomes are returned to
     /// the caller, which must reconcile before resending a non-idempotent write.
     pub async fn send_bytes(&self, body: Vec<u8>, durable: bool) -> Result<Value, SendError> {
+        self.fence().await?;
+        self.send_raw(body, durable).await
+    }
+
+    async fn send_raw(&self, body: Vec<u8>, durable: bool) -> Result<Value, SendError> {
         let body = match self.config.gzip {
             true => {
                 let mut encoder = flate2::write::GzEncoder::new(

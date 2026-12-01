@@ -321,6 +321,23 @@ fn step_len(step: &Step) -> usize {
     }
 }
 
+/// Rejections caused by one event's values (a value a mirrored index
+/// refuses). Only these are dead-lettered; anything else (storage errors,
+/// a full disk, a lost lease) stops replay so a restart can retry it.
+const DEAD_LETTER_CODES: [&str; 6] = [
+    "invalid_vector_dimension",
+    "invalid_vector_component",
+    "vector_component_magnitude_exceeded",
+    "zero_norm_cosine_vector",
+    "invalid_secondary_index_value",
+    "unsupported_unique_index_value_type",
+];
+
+fn dead_letterable(err: &SendError) -> bool {
+    err.code()
+        .is_some_and(|code| DEAD_LETTER_CODES.contains(&code))
+}
+
 /// What the reader hands the writer.
 enum Handover {
     Batch(Vec<Pending>),
@@ -397,7 +414,15 @@ impl Replayer<'_> {
                 self.stats.add_cdc(events.len() as u64, 0);
                 Ok(())
             }
-            Err(SendError::TooLarge(_) | SendError::Rejected { .. }) if events.len() > 1 => {
+            Err(SendError::TooLarge(_)) if events.len() > 1 => {
+                let (a, b) = events.split_at(events.len() / 2);
+                Box::pin(self.flush(a)).await?;
+                Box::pin(self.flush(b)).await
+            }
+            Err(err @ SendError::Rejected { .. }) if !dead_letterable(&err) => {
+                Err(err).context("applying cdc batch")
+            }
+            Err(SendError::Rejected { .. }) if events.len() > 1 => {
                 let (a, b) = events.split_at(events.len() / 2);
                 Box::pin(self.flush(a)).await?;
                 Box::pin(self.flush(b)).await
@@ -843,6 +868,19 @@ mod tests {
         ]);
         let err = parse_event(&event, &VectorPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("FULL"));
+    }
+
+    #[test]
+    fn only_value_errors_are_dead_lettered() {
+        let rejected = |code: &str| SendError::Rejected {
+            status: 400,
+            code: code.to_string(),
+            message: String::new(),
+        };
+        assert!(dead_letterable(&rejected("invalid_vector_dimension")));
+        assert!(!dead_letterable(&rejected("storage_error")));
+        assert!(!dead_letterable(&rejected("lease_lost")));
+        assert!(!dead_letterable(&SendError::OutcomeUnknown("x".into())));
     }
 
     #[test]

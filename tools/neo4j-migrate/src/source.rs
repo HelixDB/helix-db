@@ -459,6 +459,38 @@ impl Source {
         .collect()
     }
 
+    /// Every outgoing relationship of the nodes at these internal ids, for
+    /// full verification.
+    pub async fn all_rels_from(&self, ids: Vec<i64>) -> anyhow::Result<Vec<RelRecord>> {
+        self.rows(
+            query(
+                "UNWIND $ids AS i MATCH (s) WHERE id(s) = i MATCH (s)-[r]->(e) \
+                 RETURN elementId(r) AS eid, type(r) AS type, elementId(s) AS sid, labels(s) AS sl, \
+                 elementId(e) AS tid, labels(e) AS tl, properties(r) AS props",
+            )
+            .param("ids", ids),
+        )
+        .await?
+        .iter()
+        .map(|row| self.rel_from_row(row))
+        .collect()
+    }
+
+    /// Number of CDC events after `cursor`, counting at most `cap`.
+    pub async fn cdc_pending(&self, cursor: &str, cap: u64) -> anyhow::Result<u64> {
+        let stream = self.cdc_query(cursor).await?;
+        futures::pin_mut!(stream);
+        let mut count = 0;
+        while count < cap
+            && futures::TryStreamExt::try_next(&mut stream)
+                .await?
+                .is_some()
+        {
+            count += 1;
+        }
+        Ok(count)
+    }
+
     /// Up to two outgoing relationships of each node at these internal ids,
     /// for verification.
     pub async fn rels_from(&self, ids: Vec<i64>) -> anyhow::Result<Vec<RelRecord>> {

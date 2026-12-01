@@ -179,13 +179,16 @@ async fn settle(
     Ok(lost)
 }
 
-/// Copy one id space, resuming from `state`.
+/// Copy one id space, resuming from `state`. Returns `false` when stopped
+/// early (finished ranges are checkpointed; in-flight ones re-run in
+/// reconcile mode on the next run).
 pub async fn run(
     ctx: Arc<Ctx>,
     kind: Kind,
     state: &mut MigrationState,
     state_key: &str,
-) -> anyhow::Result<()> {
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<bool> {
     let range_size = state.range_size;
     let concurrency = ctx.tuning.concurrency;
     let window = (concurrency as u64 * 4).max(1);
@@ -236,7 +239,24 @@ pub async fn run(
                 Ok((index, probes))
             });
         }
-        let Some(joined) = running.join_next().await else {
+        let joined = tokio::select! {
+            joined = running.join_next() => joined,
+            _ = stop.changed() => None,
+        };
+        if *stop.borrow() {
+            running.abort_all();
+            while let Some(joined) = running.join_next().await {
+                if let Ok(Ok(done)) = joined {
+                    acked.push(done);
+                }
+            }
+            if !acked.is_empty() {
+                settle(&ctx, kind, state, state_key, acked).await?;
+            }
+            tracing::info!(?kind, "snapshot stopped");
+            return Ok(false);
+        }
+        let Some(joined) = joined else {
             break;
         };
         acked.push(joined??);
@@ -257,7 +277,7 @@ pub async fn run(
         progress(state, kind).complete(),
         "{kind:?} snapshot ended with ranges missing"
     );
-    Ok(())
+    Ok(true)
 }
 
 async fn node_range(ctx: &Ctx, lo: u64, hi: u64, reconcile: bool) -> anyhow::Result<Vec<Probe>> {

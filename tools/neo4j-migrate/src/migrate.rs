@@ -8,6 +8,7 @@ use anyhow::{bail, Context};
 
 use crate::cdc::{self, ReplayConfig};
 use crate::indexes::{self, Ensurer};
+use crate::lease::Lease;
 use crate::model::LabelPolicy;
 use crate::requests;
 use crate::sink::Sink;
@@ -27,6 +28,9 @@ pub struct Options {
     pub tuning: Tuning,
     pub replay: ReplayConfig,
     pub mirror_indexes: bool,
+    /// Start a new checkpoint even though Helix already holds migrated data:
+    /// every range then runs in reconcile mode (writes only missing rows).
+    pub allow_existing_data: bool,
 }
 
 /// The checkpoint and CDC cursor stored in Helix, if a migration started.
@@ -38,9 +42,10 @@ pub async fn load_state(
     let Some(row) = response["state"].as_array().and_then(|rows| rows.first()) else {
         return Ok(None);
     };
-    let text = row["state"]
-        .as_str()
-        .context("checkpoint has no state text")?;
+    // The lease can create the checkpoint node before the first checkpoint.
+    let Some(text) = row["state"].as_str() else {
+        return Ok(None);
+    };
     Ok(Some((
         MigrationState::from_json(text)?,
         row["cdc_cursor"].as_str().map(str::to_string),
@@ -70,7 +75,7 @@ async fn save(
 }
 
 pub async fn run(
-    mut source: Source,
+    source: Source,
     sink: Sink,
     policy: LabelPolicy,
     options: Options,
@@ -78,11 +83,30 @@ pub async fn run(
     phase: Arc<std::sync::Mutex<&'static str>>,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let set_phase =
-        |name: &'static str| *phase.lock().expect("phase lock is never poisoned") = name;
     wait_ready(&sink).await?;
     let mut ensurer = Ensurer::default();
     ensurer.ensure_state_index(&sink).await?;
+    let lease = Arc::new(Lease::acquire(sink.clone(), &options.state_key).await?);
+    sink.set_lease(lease.clone());
+    let renewer = lease.spawn_renewer();
+    let result = run_leased(source, sink, policy, options, stats, phase, stop, ensurer).await;
+    renewer.abort();
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_leased(
+    mut source: Source,
+    sink: Sink,
+    policy: LabelPolicy,
+    options: Options,
+    stats: Arc<Stats>,
+    phase: Arc<std::sync::Mutex<&'static str>>,
+    stop: tokio::sync::watch::Receiver<bool>,
+    mut ensurer: Ensurer,
+) -> anyhow::Result<()> {
+    let set_phase =
+        |name: &'static str| *phase.lock().expect("phase lock is never poisoned") = name;
 
     let schema = source.discover().await?;
     tracing::info!(
@@ -129,7 +153,27 @@ pub async fn run(
                 ChangeCapture::None => None,
             };
             let node_id_end = source.node_id_end().await?;
-            let state = MigrationState {
+            let mut existing = Vec::new();
+            for label in schema
+                .labels
+                .iter()
+                .chain(std::iter::once(&policy.primary(&[]).to_string()))
+            {
+                let found = sink.send(&requests::any_node(label), false).await?;
+                if found["any"].as_u64().unwrap_or(0) > 0 {
+                    existing.push(label.clone());
+                }
+            }
+            if !existing.is_empty() && !options.allow_existing_data {
+                bail!(
+                    "helix already holds data under {existing:?} but has no checkpoint `{}`. \
+                     Migrate into an empty database (safest), or pass --allow-existing-data \
+                     to reconcile every range against what is there. Neither removes \
+                     entities that no longer exist in neo4j.",
+                    options.state_key
+                );
+            }
+            let mut state = MigrationState {
                 format: FORMAT,
                 source_database_id: schema.database_id.clone(),
                 capture,
@@ -147,6 +191,15 @@ pub async fn run(
                     Some(label.clone())
                 })),
             };
+            if !existing.is_empty() {
+                // Every range may overlap rows already in Helix.
+                state.nodes.dispatched = state.nodes.total;
+                state.rels.dispatched = state.rels.total;
+                tracing::warn!(
+                    ?existing,
+                    "existing data: every range runs in reconcile mode"
+                );
+            }
             save(&sink, &options.state_key, &state, cursor.as_deref()).await?;
             tracing::info!(?cursor, node_id_end, "migration started");
             (state, cursor)
@@ -173,13 +226,33 @@ pub async fn run(
     });
     if state.phase == Phase::Nodes {
         set_phase("nodes");
-        snapshot::run(ctx.clone(), Kind::Nodes, &mut state, &options.state_key).await?;
+        if !snapshot::run(
+            ctx.clone(),
+            Kind::Nodes,
+            &mut state,
+            &options.state_key,
+            stop.clone(),
+        )
+        .await?
+        {
+            return Ok(());
+        }
         state.phase = Phase::Relationships;
         save(&sink, &options.state_key, &state, None).await?;
     }
     if state.phase == Phase::Relationships {
         set_phase("relationships");
-        snapshot::run(ctx.clone(), Kind::Rels, &mut state, &options.state_key).await?;
+        if !snapshot::run(
+            ctx.clone(),
+            Kind::Rels,
+            &mut state,
+            &options.state_key,
+            stop.clone(),
+        )
+        .await?
+        {
+            return Ok(());
+        }
         state.phase = Phase::Cdc;
         save(&sink, &options.state_key, &state, None).await?;
         tracing::info!("snapshot complete");

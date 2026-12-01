@@ -12,6 +12,7 @@
 
 pub mod cdc;
 pub mod indexes;
+pub mod lease;
 pub mod migrate;
 pub mod model;
 pub mod requests;
