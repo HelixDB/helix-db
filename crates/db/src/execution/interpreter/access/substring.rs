@@ -35,11 +35,15 @@
 //!   document does whenever its record satisfies every operand, or the
 //!   entity is pending: an AND of leaf candidates would only admit more.
 //! - The cost rule compares verifying every scope row, at [`ROW_COST`], with
-//!   reading the index: [`LOOKUP_COST`] per gram per split, spread over
-//!   [`SPLIT_FANOUT`] splits at once, [`OPEN_COST`] per split, and verifying
-//!   the pending entities of the scope. After the term pass, a plan whose
-//!   estimated candidates cover [`DENSE_SCOPE`] of the scope is not worth its
-//!   postings either, and the rest of the scope is verified instead.
+//!   reading the index: [`LOOKUP_COST`] per gram per split and [`OPEN_COST`]
+//!   per split, spread over as many splits at once as are read together (at
+//!   most [`SPLIT_FANOUT`], the CPUs, and the leaf's splits), and verifying
+//!   the pending entities of the scope. The constants are warm costs measured
+//!   on EC2 (Graviton, S3 with the hybrid cache; 2- and 64-vCPU profiles
+//!   agree): a split the cache holds, a record in the block cache. After the
+//!   term pass, a plan whose estimated candidates cover [`DENSE_SCOPE`] of the
+//!   scope is not worth its postings either, and the rest of the scope is
+//!   verified instead.
 //! - Demand-driven prefix: when the index wins, the first `index cost /
 //!   ROW_COST` scope rows are verified before the index is read, and only
 //!   the candidates past them afterwards. A consumer that stops within the
@@ -70,13 +74,20 @@ use crate::error::{HelixDbError, Result};
 use crate::search::substring::split::SubstringSplitFields;
 use collect::{GramTree, LeafGrams};
 
-/// Verifying one scope row: reading its record and evaluating the residual,
-/// warm (design sec. 6, measured on EC2).
-pub(in crate::execution::interpreter) const ROW_COST: Duration = Duration::from_micros(6);
-/// Looking up one gram in one split and reading its postings.
-pub(in crate::execution::interpreter) const LOOKUP_COST: Duration = Duration::from_micros(35);
-/// Opening one split through the split cache.
-pub(in crate::execution::interpreter) const OPEN_COST: Duration = Duration::from_micros(500);
+/// Verifying one scope row: reading its record and evaluating the residual.
+/// Measured 6.9 us per row scanning a 200K-row scope of 2-31 KB records,
+/// and 7.4 us per row verifying scattered candidates.
+pub(in crate::execution::interpreter) const ROW_COST: Duration = Duration::from_micros(7);
+/// Looking up one gram in one split and reading its postings: measured
+/// about 125 us per gram for the warm and the term pass, and 25-125 us for
+/// the postings of a rare to a 9% gram.
+pub(in crate::execution::interpreter) const LOOKUP_COST: Duration = Duration::from_micros(150);
+/// One split's share of resolving the generation (root, pages, pending
+/// entities) and opening the split from the split cache's memory tier:
+/// measured about 0.5 ms for a two-split index. A split opened from the
+/// object store costs far more (25 ms and up); the rule prices the warm
+/// steady state, and the cache keeps a split it serves.
+pub(in crate::execution::interpreter) const OPEN_COST: Duration = Duration::from_micros(250);
 /// Splits one leaf reads at once.
 pub(in crate::execution::interpreter) const SPLIT_FANOUT: usize = 8;
 /// Share of the scope, as a numerator over 10, that estimated candidates
@@ -269,20 +280,15 @@ impl Resolved {
     /// postings reads and split opens of every leaf, and verifying the
     /// pending entities in the scope.
     fn index_cost(&self, scope: &RoaringTreemap) -> Duration {
-        let parallel = u32::try_from(SPLIT_FANOUT.min(available_cpus())).unwrap_or(1);
         self.leaves()
             .into_iter()
             .map(|leaf| {
-                let splits = u32::try_from(leaf.generation.split_count()).unwrap_or(u32::MAX);
-                let lookups = u32::try_from(leaf.grams.lookups()).unwrap_or(u32::MAX);
-                let pending =
-                    u32::try_from(leaf.pending.intersection_len(scope)).unwrap_or(u32::MAX);
-                LOOKUP_COST
-                    .saturating_mul(splits.saturating_mul(lookups))
-                    .checked_div(parallel)
-                    .unwrap_or(Duration::MAX)
-                    .saturating_add(OPEN_COST.saturating_mul(splits))
-                    .saturating_add(ROW_COST.saturating_mul(pending))
+                leaf_cost(
+                    leaf.generation.split_count(),
+                    leaf.grams.lookups(),
+                    leaf.pending.intersection_len(scope),
+                    available_cpus(),
+                )
             })
             .fold(Duration::ZERO, Duration::saturating_add)
     }
@@ -334,6 +340,28 @@ fn merge(
 
 fn available_cpus() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+}
+
+/// Reading one leaf of `splits` splits and `lookups` grams on `cpus` CPUs,
+/// then verifying its `pending` scope entities. Splits are read
+/// [`SPLIT_FANOUT`] at once, so no more of them run in parallel than that,
+/// the CPUs, or the leaf has.
+pub(in crate::execution::interpreter) fn leaf_cost(
+    splits: usize,
+    lookups: usize,
+    pending: u64,
+    cpus: usize,
+) -> Duration {
+    let parallel = u32::try_from(SPLIT_FANOUT.min(cpus).min(splits).max(1)).unwrap_or(1);
+    let splits = u32::try_from(splits).unwrap_or(u32::MAX);
+    let lookups = u32::try_from(lookups).unwrap_or(u32::MAX);
+    LOOKUP_COST
+        .saturating_mul(lookups)
+        .saturating_add(OPEN_COST)
+        .saturating_mul(splits)
+        .checked_div(parallel)
+        .unwrap_or(Duration::MAX)
+        .saturating_add(ROW_COST.saturating_mul(u32::try_from(pending).unwrap_or(u32::MAX)))
 }
 
 /// The choice for `scope_rows` rows given the index cost: the index wins only

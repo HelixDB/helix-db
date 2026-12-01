@@ -18,7 +18,7 @@ use helix_planner::catalog;
 use super::super::super::test_support;
 use super::collect::{self, GramTree, LeafGrams};
 use super::memory::{MemoryGeneration, MemorySplit, MemorySubstringSource};
-use super::{choose, SubstringChoice, LOOKUP_COST, OPEN_COST, ROW_COST};
+use super::{choose, leaf_cost, SubstringChoice, LOOKUP_COST, OPEN_COST, ROW_COST, SPLIT_FANOUT};
 use crate::HelixDB;
 
 fn resource_key() -> catalog::SubstringIndexKey {
@@ -699,10 +699,31 @@ async fn edge_filters_return_the_rows_of_a_scan() {
     db.close().await.unwrap();
 }
 
+/// A leaf's splits are read at once up to the fan-out, the CPUs and the
+/// splits it has: a two-split leaf on a large box costs half its serial
+/// cost, never an eighth. Pending entities add one row each.
+#[test]
+fn a_leaf_costs_its_splits_read_in_parallel_and_its_pending_rows() {
+    let split = LOOKUP_COST * 6 + OPEN_COST;
+    assert_eq!(leaf_cost(2, 6, 0, 64), split);
+    assert_eq!(leaf_cost(2, 6, 0, 1), split * 2);
+    let many = u32::try_from(SPLIT_FANOUT * 4).unwrap();
+    assert_eq!(
+        leaf_cost(SPLIT_FANOUT * 4, 6, 0, 64),
+        split * many / u32::try_from(SPLIT_FANOUT).unwrap()
+    );
+    assert_eq!(leaf_cost(SPLIT_FANOUT * 4, 6, 0, 2), split * many / 2);
+    assert_eq!(leaf_cost(0, 6, 0, 64), std::time::Duration::ZERO);
+    assert_eq!(leaf_cost(2, 6, 3, 64), split + ROW_COST * 3);
+    // Counts past u32 saturate rather than wrap.
+    assert!(leaf_cost(usize::MAX, usize::MAX, u64::MAX, 64) > leaf_cost(1 << 20, 1 << 20, 0, 64));
+}
+
 #[test]
 fn the_cost_rule_scans_small_scopes_and_prefixes_large_ones() {
     // Three splits of a five-gram literal.
-    let index = LOOKUP_COST * 15 / 8 + OPEN_COST * 3;
+    let index = leaf_cost(3, 5, 0, 64);
+    assert_eq!(index, LOOKUP_COST * 5 + OPEN_COST);
     assert_eq!(choose(10, index), SubstringChoice::Scan);
     let SubstringChoice::Index { prefix } = choose(200_000, index) else {
         panic!("a large scope reads the index");
