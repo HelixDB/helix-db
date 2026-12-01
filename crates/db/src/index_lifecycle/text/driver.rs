@@ -1763,7 +1763,9 @@ async fn activate(
 /// plus the artifact row an upload commits, against `batch`.
 ///
 /// A step's first entity therefore blocks only when its source rows alone
-/// exceed the batch input, as they would in a fresh build of the same row.
+/// exceed the batch input, as they would in a fresh build of the same row. A
+/// substring entity never does: writes bound each value it indexes, not its
+/// row, so its step builds it alone whatever the row's size.
 /// Its reconciliation always fits: `ScanSource` admits its accounted document
 /// and the queue producer its current one, each within half of every
 /// publication allowance after a manifest page is reserved (see
@@ -1963,25 +1965,33 @@ async fn scan_partition_documents(
         .unwrap_or(u64::MAX);
         let admitted_input_bytes = batch_input_bytes.saturating_add(source_bytes);
         if admitted_input_bytes > batch.max_input_bytes().get() {
-            if batch_entities == 0 {
-                let blocker = if source_bytes > batch.max_input_bytes().get() {
-                    IndexOperationBlocker::OversizedEntity {
-                        entity_kind: key.entity.kind,
-                        entity_id: key.entity.id,
-                        observed: source_bytes,
-                        limit: batch.max_input_bytes().get(),
-                    }
-                } else {
-                    IndexOperationBlocker::ManifestLimit {
-                        partition: row_partition,
-                        observed: admitted_input_bytes,
-                        limit: batch.max_input_bytes().get(),
-                    }
-                };
-                return Ok(PartitionScanSelection::Blocked(blocker, Some(graph_read)));
+            match (batch_entities, definition) {
+                // Substring writes bound each indexed value, not the row, so
+                // a step builds its first substring row alone whatever its
+                // size.
+                (0, super::TextLifecycleDefinition::Substring(_)) => {}
+                (0, super::TextLifecycleDefinition::Ranked(_)) => {
+                    let blocker = if source_bytes > batch.max_input_bytes().get() {
+                        IndexOperationBlocker::OversizedEntity {
+                            entity_kind: key.entity.kind,
+                            entity_id: key.entity.id,
+                            observed: source_bytes,
+                            limit: batch.max_input_bytes().get(),
+                        }
+                    } else {
+                        IndexOperationBlocker::ManifestLimit {
+                            partition: row_partition,
+                            observed: admitted_input_bytes,
+                            limit: batch.max_input_bytes().get(),
+                        }
+                    };
+                    return Ok(PartitionScanSelection::Blocked(blocker, Some(graph_read)));
+                }
+                _ => {
+                    exhausted = false;
+                    break;
+                }
             }
-            exhausted = false;
-            break;
         }
 
         let invalid_source = IndexOperationBlocker::InvalidSourceData {

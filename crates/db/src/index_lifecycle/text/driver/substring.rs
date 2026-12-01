@@ -19,6 +19,10 @@ use super::*;
 /// A row is indexed when its source projects to text
 /// ([`super::super::substring::project`]); a value over the per-value limit
 /// blocks the build as an oversized entity until the row is repaired.
+///
+/// Writes bound each indexed value, not the row, so a row of any size that
+/// writes accept must build: a step admits its first row whatever its size,
+/// and ends before any later row that would take it past the batch input.
 #[allow(
     clippy::too_many_arguments,
     reason = "a source scan binds its snapshot, transaction, operation, definition, cursor, budget, and tuning"
@@ -81,15 +85,7 @@ pub(super) async fn scan_source(
         let graph_input_bytes =
             u64::try_from(row.key.len().saturating_add(row.value.len())).unwrap_or(u64::MAX);
         let admitted_input_bytes = batch_input_bytes.saturating_add(graph_input_bytes);
-        if admitted_input_bytes > limits.max_input_bytes().get() {
-            if batch_entities == 0 {
-                transaction.get(&row.key).await?;
-                return Ok(blocked(
-                    entity_id,
-                    graph_input_bytes,
-                    limits.max_input_bytes().get(),
-                ));
-            }
+        if batch_entities > 0 && admitted_input_bytes > limits.max_input_bytes().get() {
             exhausted = false;
             break;
         }
