@@ -973,7 +973,23 @@ def substring_index_contract() -> Fixture:
             "drop_node_substring",
             g().drop_index(IndexSpec.node_substring("ParityUser", "bio")),
         )
-        .returning(["node_substring", "edge_substring", "drop_node_substring"])
+        .var_as(
+            "node_substring_all",
+            g().create_index_if_not_exists(IndexSpec.node_substring_all_strings("ParityUser")),
+        )
+        .var_as(
+            "drop_edge_substring_all",
+            g().drop_index(IndexSpec.edge_substring_all_strings("FOLLOWS")),
+        )
+        .returning(
+            [
+                "node_substring",
+                "edge_substring",
+                "drop_node_substring",
+                "node_substring_all",
+                "drop_edge_substring_all",
+            ]
+        )
     )
     return json_only("916-substring-index-shapes", request)
 

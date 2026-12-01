@@ -1487,6 +1487,22 @@ class IndexSpec:
         return cls("EdgeSubstring", {"label": label, "source": {"property": property}})
 
     @classmethod
+    def node_substring_all_strings(cls, label: str) -> "IndexSpec":
+        """Substring index over every String property of a node label.
+
+        It supplies candidates for filters on any of them.
+        """
+        return cls("NodeSubstring", {"label": label, "source": "all_strings"})
+
+    @classmethod
+    def edge_substring_all_strings(cls, label: str) -> "IndexSpec":
+        """Substring index over every String property of an edge label.
+
+        It supplies candidates for filters on any of them.
+        """
+        return cls("EdgeSubstring", {"label": label, "source": "all_strings"})
+
+    @classmethod
     def edge_vector(
         cls,
         label: str,
@@ -4560,6 +4576,8 @@ def _install_aliases() -> None:
             "edgeText": "edge_text",
             "nodeSubstring": "node_substring",
             "edgeSubstring": "edge_substring",
+            "nodeSubstringAllStrings": "node_substring_all_strings",
+            "edgeSubstringAllStrings": "edge_substring_all_strings",
         },
         QueryParamType: {
             "dateTime": "date_time",

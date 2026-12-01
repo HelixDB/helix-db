@@ -448,6 +448,12 @@ assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.nodeSubstring("Resource", "p
 assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.edgeSubstring("CALLS", "body"))), {
   edge_substring: { label: "CALLS", source: { property: "body" } },
 });
+assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.nodeSubstringAllStrings("Resource"))), {
+  node_substring: { label: "Resource", source: "all_strings" },
+});
+assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.edgeSubstringAllStrings("CALLS"))), {
+  edge_substring: { label: "CALLS", source: "all_strings" },
+});
 
 const params = defineParams({
   tenant_id: param.string(),

@@ -1448,6 +1448,18 @@ func EdgeSubstringIndex(label, property string) IndexSpec {
 	return IndexSpec{kind: "EdgeSubstring", value: map[string]any{"label": label, "source": map[string]any{"property": property}}}
 }
 
+// NodeSubstringAllStringsIndex is a substring index over every String
+// property of a node label: it supplies candidates for filters on any of them.
+func NodeSubstringAllStringsIndex(label string) IndexSpec {
+	return IndexSpec{kind: "NodeSubstring", value: map[string]any{"label": label, "source": "all_strings"}}
+}
+
+// EdgeSubstringAllStringsIndex is a substring index over every String
+// property of an edge label: it supplies candidates for filters on any of them.
+func EdgeSubstringAllStringsIndex(label string) IndexSpec {
+	return IndexSpec{kind: "EdgeSubstring", value: map[string]any{"label": label, "source": "all_strings"}}
+}
+
 func rangeIndexFields(label, property string, direction RangeIndexDirection) map[string]any {
 	return map[string]any{"label": label, "property": property, "direction": direction}
 }

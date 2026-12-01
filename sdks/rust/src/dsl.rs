@@ -13,8 +13,9 @@ pub use helix_ast::prelude::{
     NodeRef, ObjectFields, OnEdges, OnNodes, Order, ParamObject, ParamValue, Predicate, Projection,
     PropertyInput, PropertyProjection, PropertyValue, QueryError, QueryParamType, QueryRequest,
     QueryRequestType, QueryValue, RangeIndexDirection, ReadBatch, ReadOnly, RepeatConfig,
-    SearchConsistency, ShortestPathDirection, SourcePredicate, StreamBound, SubTraversal, Terminal,
-    Traversal, TraversalState, VectorDistanceMetric, WhenThen, WriteBatch, WriteEnabled,
+    SearchConsistency, ShortestPathDirection, SourcePredicate, StreamBound, SubTraversal,
+    SubstringIndexSource, Terminal, Traversal, TraversalState, VectorDistanceMetric, WhenThen,
+    WriteBatch, WriteEnabled,
 };
 pub use helix_dsl_macros::query;
 
@@ -342,8 +343,9 @@ pub mod prelude {
         ParamValue, Predicate, Projection, PropertyInput, PropertyProjection, PropertyValue,
         QueryError, QueryParamType, QueryRequest, QueryRequestType, QueryValue,
         RangeIndexDirection, ReadBatch, ReadOnly, RepeatConfig, SearchConsistency,
-        ShortestPathDirection, SourcePredicate, StreamBound, SubTraversal, Terminal, Traversal,
-        TraversalState, VectorDistanceMetric, WhenThen, WriteBatch, WriteEnabled,
+        ShortestPathDirection, SourcePredicate, StreamBound, SubTraversal, SubstringIndexSource,
+        Terminal, Traversal, TraversalState, VectorDistanceMetric, WhenThen, WriteBatch,
+        WriteEnabled,
     };
 }
 

@@ -1160,6 +1160,14 @@ class DslAstTests(unittest.TestCase):
             parsed(IndexSpec.edgeSubstring("CALLS", "body")),
             {"edge_substring": {"label": "CALLS", "source": {"property": "body"}}},
         )
+        self.assertEqual(
+            parsed(IndexSpec.node_substring_all_strings("Resource")),
+            {"node_substring": {"label": "Resource", "source": "all_strings"}},
+        )
+        self.assertEqual(
+            parsed(IndexSpec.edgeSubstringAllStrings("CALLS")),
+            {"edge_substring": {"label": "CALLS", "source": "all_strings"}},
+        )
 
     def test_query_requests(self) -> None:
         params = define_params({"tenant_id": param.string(), "limit": param.i64()})

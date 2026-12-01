@@ -1187,6 +1187,14 @@ export class IndexSpec implements Encodable {
   static edgeSubstring(label: string, property: string): IndexSpec {
     return new IndexSpec("EdgeSubstring", { label, source: { property } });
   }
+  /** Substring index over every String property of a node label: candidates for filters on any of them. */
+  static nodeSubstringAllStrings(label: string): IndexSpec {
+    return new IndexSpec("NodeSubstring", { label, source: "all_strings" });
+  }
+  /** Substring index over every String property of an edge label: candidates for filters on any of them. */
+  static edgeSubstringAllStrings(label: string): IndexSpec {
+    return new IndexSpec("EdgeSubstring", { label, source: "all_strings" });
+  }
   toJSON(): JsonValue {
     return astTag(this.variant, this.fields);
   }

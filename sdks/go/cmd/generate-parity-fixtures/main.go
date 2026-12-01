@@ -1246,7 +1246,9 @@ func fixtureSubstringIndexContract() fixture {
 			VarAs("node_substring", helix.G().CreateIndexIfNotExists(helix.NodeSubstringIndex("ParityUser", "bio"))).
 			VarAs("edge_substring", helix.G().CreateIndexIfNotExists(helix.EdgeSubstringIndex("FOLLOWS", "note"))).
 			VarAs("drop_node_substring", helix.G().DropIndex(helix.NodeSubstringIndex("ParityUser", "bio"))).
-			Returning("node_substring", "edge_substring", "drop_node_substring"),
+			VarAs("node_substring_all", helix.G().CreateIndexIfNotExists(helix.NodeSubstringAllStringsIndex("ParityUser"))).
+			VarAs("drop_edge_substring_all", helix.G().DropIndex(helix.EdgeSubstringAllStringsIndex("FOLLOWS"))).
+			Returning("node_substring", "edge_substring", "drop_node_substring", "node_substring_all", "drop_edge_substring_all"),
 	)
 }
 

@@ -322,6 +322,7 @@ struct FixtureCoverage {
     query_param_types: BTreeSet<&'static str>,
     query_values: BTreeSet<&'static str>,
     grep_patterns: BTreeSet<&'static str>,
+    substring_sources: BTreeSet<&'static str>,
 }
 
 fn validate_fixture_coverage(fixtures: &[Fixture]) {
@@ -556,6 +557,11 @@ fn assert_complete_fixture_coverage(coverage: &FixtureCoverage) {
             "NodeSubstring",
             "EdgeSubstring",
         ],
+    );
+    assert_variants(
+        "SubstringIndexSource",
+        &coverage.substring_sources,
+        &["Property", "AllStrings"],
     );
     assert_variants(
         "RangeIndexDirection",
@@ -1397,15 +1403,22 @@ fn visit_index_spec(spec: &IndexSpec, coverage: &mut FixtureCoverage) {
         IndexSpec::EdgeText { .. } => {
             coverage.index_specs.insert("EdgeText");
         }
-        // The SDKs build property sources only: DDL does not accept an
-        // all-strings source yet.
-        IndexSpec::NodeSubstring { .. } => {
+        IndexSpec::NodeSubstring { source, .. } => {
             coverage.index_specs.insert("NodeSubstring");
+            visit_substring_source(source, coverage);
         }
-        IndexSpec::EdgeSubstring { .. } => {
+        IndexSpec::EdgeSubstring { source, .. } => {
             coverage.index_specs.insert("EdgeSubstring");
+            visit_substring_source(source, coverage);
         }
     }
+}
+
+fn visit_substring_source(source: &SubstringIndexSource, coverage: &mut FixtureCoverage) {
+    coverage.substring_sources.insert(match source {
+        SubstringIndexSource::Property(_) => "Property",
+        SubstringIndexSource::AllStrings => "AllStrings",
+    });
 }
 
 fn visit_range_direction(direction: &RangeIndexDirection, coverage: &mut FixtureCoverage) {
@@ -3653,7 +3666,23 @@ fn substring_index_contract_fixture() -> Fixture {
                     "drop_node_substring",
                     g().drop_index(IndexSpec::node_substring("ParityUser", "bio")),
                 )
-                .returning(["node_substring", "edge_substring", "drop_node_substring"]),
+                .var_as(
+                    "node_substring_all",
+                    g().create_index_if_not_exists(IndexSpec::node_substring_all_strings(
+                        "ParityUser",
+                    )),
+                )
+                .var_as(
+                    "drop_edge_substring_all",
+                    g().drop_index(IndexSpec::edge_substring_all_strings("FOLLOWS")),
+                )
+                .returning([
+                    "node_substring",
+                    "edge_substring",
+                    "drop_node_substring",
+                    "node_substring_all",
+                    "drop_edge_substring_all",
+                ]),
         ),
     )
 }

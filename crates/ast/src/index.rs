@@ -33,8 +33,8 @@ pub enum VectorDistanceMetric {
 pub enum SubstringIndexSource {
     /// The String value of one property.
     Property(String),
-    /// Every String property, joined with newlines. Not yet accepted by
-    /// index DDL.
+    /// Every String property, joined with newlines: one index serves
+    /// substring filters on any String property of the label.
     AllStrings,
 }
 
@@ -288,6 +288,46 @@ impl IndexSpec {
         Self::EdgeSubstring {
             label: label.into(),
             source: SubstringIndexSource::Property(property.into()),
+        }
+    }
+
+    /// Node substring index over every String property of a label.
+    ///
+    /// ```
+    /// use helix_ast::index::IndexSpec;
+    ///
+    /// let spec = IndexSpec::node_substring_all_strings("Resource");
+    /// assert_eq!(
+    ///     serde_json::to_value(&spec).unwrap(),
+    ///     serde_json::json!({
+    ///         "node_substring": {"label": "Resource", "source": "all_strings"}
+    ///     })
+    /// );
+    /// ```
+    pub fn node_substring_all_strings(label: impl Into<String>) -> Self {
+        Self::NodeSubstring {
+            label: label.into(),
+            source: SubstringIndexSource::AllStrings,
+        }
+    }
+
+    /// Edge substring index over every String property of a label.
+    ///
+    /// ```
+    /// use helix_ast::index::IndexSpec;
+    ///
+    /// let spec = IndexSpec::edge_substring_all_strings("CALLS");
+    /// assert_eq!(
+    ///     serde_json::to_value(&spec).unwrap(),
+    ///     serde_json::json!({
+    ///         "edge_substring": {"label": "CALLS", "source": "all_strings"}
+    ///     })
+    /// );
+    /// ```
+    pub fn edge_substring_all_strings(label: impl Into<String>) -> Self {
+        Self::EdgeSubstring {
+            label: label.into(),
+            source: SubstringIndexSource::AllStrings,
         }
     }
 

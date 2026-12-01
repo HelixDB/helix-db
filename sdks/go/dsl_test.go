@@ -1862,6 +1862,8 @@ func TestIndexAndTraversalPublicSurfaceSerializes(t *testing.T) {
 		EdgeTextIndex("MENTIONS", "body", "tenant_id"),
 		NodeSubstringIndex("Resource", "payload"),
 		EdgeSubstringIndex("CALLS", "body"),
+		NodeSubstringAllStringsIndex("Resource"),
+		EdgeSubstringAllStringsIndex("CALLS"),
 	}
 	for i, index := range indexes {
 		if _, err := json.Marshal(index); err != nil {
@@ -1874,6 +1876,8 @@ func TestIndexAndTraversalPublicSurfaceSerializes(t *testing.T) {
 	}{
 		{NodeSubstringIndex("Resource", "payload"), `{"node_substring":{"label":"Resource","source":{"property":"payload"}}}`},
 		{EdgeSubstringIndex("CALLS", "body"), `{"edge_substring":{"label":"CALLS","source":{"property":"body"}}}`},
+		{NodeSubstringAllStringsIndex("Resource"), `{"node_substring":{"label":"Resource","source":"all_strings"}}`},
+		{EdgeSubstringAllStringsIndex("CALLS"), `{"edge_substring":{"label":"CALLS","source":"all_strings"}}`},
 	} {
 		body, err := json.Marshal(substring.index)
 		if err != nil || string(body) != substring.want {
