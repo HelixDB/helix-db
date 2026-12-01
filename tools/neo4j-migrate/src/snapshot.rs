@@ -21,7 +21,8 @@ use helix_ast::prelude::{NodeId, PropertyValue};
 use serde_json::Value;
 use tokio::task::JoinSet;
 
-use crate::model::{LabelPolicy, NodeRecord, RelRecord, NEO4J_ID};
+use crate::model::{Endpoint, LabelPolicy, NodeRecord, RelRecord, NEO4J_ID};
+use crate::node_ids::NodeIds;
 use crate::requests::{self, Fence, IdsByLabel};
 use crate::sink::{column_strings, Idempotence, SendError, Sink};
 use crate::source::Source;
@@ -33,26 +34,27 @@ pub type Rows<T> = BoxStream<'static, anyhow::Result<T>>;
 
 /// Where snapshot ranges are read from: Neo4j, or a fake in tests.
 pub trait RangeSource: Send + Sync + 'static {
-    /// Nodes whose internal id is in `[lo, hi)`.
+    /// Nodes whose internal id is in `[lo, hi)`, each with that id.
     fn node_range(
         &self,
         lo: u64,
         hi: u64,
-    ) -> impl Future<Output = anyhow::Result<Rows<NodeRecord>>> + Send;
-    /// Relationships whose start node's internal id is in `[lo, hi)`.
+    ) -> impl Future<Output = anyhow::Result<Rows<(u64, NodeRecord)>>> + Send;
+    /// Relationships whose start node's internal id is in `[lo, hi)`, each
+    /// with the internal ids of its start and end nodes.
     fn rel_range(
         &self,
         lo: u64,
         hi: u64,
-    ) -> impl Future<Output = anyhow::Result<Rows<RelRecord>>> + Send;
+    ) -> impl Future<Output = anyhow::Result<Rows<(RelRecord, [u64; 2])>>> + Send;
 }
 
 impl RangeSource for Source {
-    async fn node_range(&self, lo: u64, hi: u64) -> anyhow::Result<Rows<NodeRecord>> {
+    async fn node_range(&self, lo: u64, hi: u64) -> anyhow::Result<Rows<(u64, NodeRecord)>> {
         Ok(Source::node_range(self, lo, hi).await?.boxed())
     }
 
-    async fn rel_range(&self, lo: u64, hi: u64) -> anyhow::Result<Rows<RelRecord>> {
+    async fn rel_range(&self, lo: u64, hi: u64) -> anyhow::Result<Rows<(RelRecord, [u64; 2])>> {
         Ok(Source::rel_range(self, lo, hi).await?.boxed())
     }
 }
@@ -81,6 +83,9 @@ pub struct Ctx<S> {
     pub policy: LabelPolicy,
     pub stats: Arc<Stats>,
     pub tuning: Tuning,
+    /// Helix ids of nodes this process created, so relationship batches
+    /// skip most endpoint lookups.
+    pub node_ids: NodeIds,
 }
 
 /// Which id space a run covers.
@@ -329,8 +334,18 @@ async fn node_range<S: RangeSource>(
     let mut batch = Vec::new();
     let mut probes = Vec::new();
     let mut size = 0usize;
-    while let Some(node) = stream.try_next().await? {
-        size += record_len(&node.properties);
+    loop {
+        let waited = Instant::now();
+        let Some(node) = stream.try_next().await? else {
+            ctx.stats
+                .source_wait_us
+                .fetch_add(waited.elapsed().as_micros() as u64, Relaxed);
+            break;
+        };
+        ctx.stats
+            .source_wait_us
+            .fetch_add(waited.elapsed().as_micros() as u64, Relaxed);
+        size += record_len(&node.1.properties);
         batch.push(node);
         if batch.len() >= ctx.tuning.batch_rows || size >= ctx.tuning.batch_bytes {
             probes.extend(write_nodes(ctx, std::mem::take(&mut batch), reconcile, 0).await?);
@@ -375,9 +390,10 @@ async fn backoff(attempt: u32, rows: usize, detail: &str) -> anyhow::Result<bool
     Ok(attempt + 1 >= SPLIT_AFTER && rows > 1)
 }
 
+/// Create `nodes` (each with its Neo4j internal id) and record their Helix ids.
 async fn write_nodes<S: RangeSource>(
     ctx: &Ctx<S>,
-    nodes: Vec<NodeRecord>,
+    nodes: Vec<(u64, NodeRecord)>,
     reconcile: bool,
     attempt: u32,
 ) -> anyhow::Result<Vec<Probe>> {
@@ -387,7 +403,7 @@ async fn write_nodes<S: RangeSource>(
             let ids = group_ids(
                 nodes
                     .iter()
-                    .map(|n| (ctx.policy.primary(&n.labels), n.element_id.as_str())),
+                    .map(|(_, n)| (ctx.policy.primary(&n.labels), n.element_id.as_str())),
             );
             let existing = match ids.is_empty() {
                 true => HashSet::new(),
@@ -398,12 +414,12 @@ async fn write_nodes<S: RangeSource>(
                     ids.len(),
                 ),
             };
-            let (present, missing): (Vec<NodeRecord>, Vec<NodeRecord>) = nodes
+            let (present, missing): (Vec<_>, Vec<_>) = nodes
                 .into_iter()
-                .partition(|n| existing.contains(&n.element_id));
+                .partition(|(_, n)| existing.contains(&n.element_id));
             // A row found here may come from a commit that is visible but not
             // yet durable, so it is probed like a fresh write.
-            probes.extend(present.iter().map(|n| Probe {
+            probes.extend(present.iter().map(|(_, n)| Probe {
                 label: ctx.policy.primary(&n.labels).to_string(),
                 element_id: n.element_id.clone(),
             }));
@@ -414,7 +430,7 @@ async fn write_nodes<S: RangeSource>(
         }
         false => nodes,
     };
-    let Some(last) = nodes.last() else {
+    let Some((_, last)) = nodes.last() else {
         return Ok(probes);
     };
     if !ctx.tuning.durable {
@@ -423,14 +439,30 @@ async fn write_nodes<S: RangeSource>(
             element_id: last.element_id.clone(),
         });
     }
-    let body = Sink::encode(&requests::create_nodes(&ctx.fence, &ctx.policy, &nodes));
+    let body = Sink::encode(&requests::create_nodes(
+        &ctx.fence,
+        &ctx.policy,
+        nodes.iter().map(|(_, n)| n),
+    ));
     let bytes = body.len() as u64;
+    let waited = Instant::now();
     let sent = ctx
         .sink
         .send_bytes(body, ctx.tuning.durable, Idempotence::ReconcileFirst)
         .await;
+    ctx.stats
+        .write_wait_us
+        .fetch_add(waited.elapsed().as_micros() as u64, Relaxed);
     let (reconcile, attempt, split) = match sent {
-        Ok(_) => {
+        Ok(response) => {
+            nodes
+                .iter()
+                .zip(requests::created_ids(&response, nodes.len()))
+                .for_each(|((internal, node), id)| {
+                    let Some(id) = id else { return };
+                    ctx.node_ids
+                        .record(*internal, ctx.policy.primary(&node.labels), id);
+                });
             ctx.stats.add_nodes(nodes.len() as u64, bytes);
             return Ok(probes);
         }
@@ -470,8 +502,18 @@ async fn rel_range<S: RangeSource>(
     let mut batch = Vec::new();
     let mut probes = Vec::new();
     let mut size = 0usize;
-    while let Some(rel) = stream.try_next().await? {
-        size += record_len(&rel.properties);
+    loop {
+        let waited = Instant::now();
+        let Some(rel) = stream.try_next().await? else {
+            ctx.stats
+                .source_wait_us
+                .fetch_add(waited.elapsed().as_micros() as u64, Relaxed);
+            break;
+        };
+        ctx.stats
+            .source_wait_us
+            .fetch_add(waited.elapsed().as_micros() as u64, Relaxed);
+        size += record_len(&rel.0.properties);
         batch.push(rel);
         if batch.len() >= ctx.tuning.batch_rows || size >= ctx.tuning.batch_bytes {
             probes.extend(write_rels(ctx, std::mem::take(&mut batch), reconcile, 0).await?);
@@ -500,9 +542,10 @@ fn resolved_ids(response: &Value, groups: usize) -> HashMap<String, NodeId> {
         .collect()
 }
 
+/// Create `rels` (each with its endpoints' Neo4j internal ids).
 async fn write_rels<S: RangeSource>(
     ctx: &Ctx<S>,
-    rels: Vec<RelRecord>,
+    rels: Vec<(RelRecord, [u64; 2])>,
     reconcile: bool,
     attempt: u32,
 ) -> anyhow::Result<Vec<Probe>> {
@@ -511,7 +554,7 @@ async fn write_rels<S: RangeSource>(
         true => {
             let ids = group_ids(
                 rels.iter()
-                    .map(|r| (r.rel_type.as_str(), r.element_id.as_str())),
+                    .map(|(r, _)| (r.rel_type.as_str(), r.element_id.as_str())),
             );
             let existing = match ids.is_empty() {
                 true => HashSet::new(),
@@ -522,10 +565,10 @@ async fn write_rels<S: RangeSource>(
                     ids.len(),
                 ),
             };
-            let (present, missing): (Vec<RelRecord>, Vec<RelRecord>) = rels
+            let (present, missing): (Vec<_>, Vec<_>) = rels
                 .into_iter()
-                .partition(|r| existing.contains(&r.element_id));
-            probes.extend(present.iter().map(|r| Probe {
+                .partition(|(r, _)| existing.contains(&r.element_id));
+            probes.extend(present.iter().map(|(r, _)| Probe {
                 label: r.rel_type.clone(),
                 element_id: r.element_id.clone(),
             }));
@@ -539,28 +582,41 @@ async fn write_rels<S: RangeSource>(
     if rels.is_empty() {
         return Ok(probes);
     }
+    // Endpoints this process created come from the id table; only the rest
+    // (created by an earlier process, or after the CDC start) are looked up.
+    let cached =
+        |e: &Endpoint, internal: u64| ctx.node_ids.get(internal, ctx.policy.primary(&e.labels));
     let endpoints = group_ids(
         rels.iter()
-            .flat_map(|r| [&r.start, &r.end])
-            .map(|e| (ctx.policy.primary(&e.labels), e.element_id.as_str()))
+            .flat_map(|(r, [s, e])| [(&r.start, *s), (&r.end, *e)])
+            .filter(|(e, internal)| cached(e, *internal).is_none())
+            .map(|(e, _)| (ctx.policy.primary(&e.labels), e.element_id.as_str()))
             .collect::<HashSet<_>>()
             .into_iter(),
     );
-    let resolved = resolved_ids(
-        &ctx.sink
-            .send(&requests::resolve_nodes(&endpoints), false)
-            .await?,
-        endpoints.len(),
+    let waited = Instant::now();
+    let resolved = match endpoints.is_empty() {
+        true => HashMap::new(),
+        false => resolved_ids(
+            &ctx.sink
+                .send(&requests::resolve_nodes(&endpoints), false)
+                .await?,
+            endpoints.len(),
+        ),
+    };
+    ctx.stats
+        .resolve_wait_us
+        .fetch_add(waited.elapsed().as_micros() as u64, Relaxed);
+    ctx.stats.endpoint_lookups.fetch_add(
+        endpoints.values().map(Vec::len).sum::<usize>() as u64,
+        Relaxed,
     );
+    let endpoint = |e: &Endpoint, internal: u64| {
+        cached(e, internal).or_else(|| resolved.get(&e.element_id).copied())
+    };
     let edges: Vec<(&RelRecord, NodeId, NodeId)> = rels
         .iter()
-        .filter_map(|r| {
-            Some((
-                r,
-                *resolved.get(&r.start.element_id)?,
-                *resolved.get(&r.end.element_id)?,
-            ))
-        })
+        .filter_map(|(r, [s, e])| Some((r, endpoint(&r.start, *s)?, endpoint(&r.end, *e)?)))
         .collect();
     // Endpoints created after the CDC start cursor arrive by replay, with this edge.
     let missing = (rels.len() - edges.len()) as u64;
@@ -579,10 +635,14 @@ async fn write_rels<S: RangeSource>(
     // it (and is retried) instead of both committing.
     let body = Sink::encode(&requests::create_edges(&ctx.fence, &edges, reconcile));
     let bytes = body.len() as u64;
+    let waited = Instant::now();
     let sent = ctx
         .sink
         .send_bytes(body, ctx.tuning.durable, Idempotence::ReconcileFirst)
         .await;
+    ctx.stats
+        .write_wait_us
+        .fetch_add(waited.elapsed().as_micros() as u64, Relaxed);
     let (reconcile, attempt, split) = match sent {
         Ok(_) => {
             ctx.stats.add_rels(edges.len() as u64, bytes);

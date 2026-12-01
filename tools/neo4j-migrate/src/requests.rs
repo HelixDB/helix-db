@@ -158,22 +158,53 @@ fn props_vec(props: &Properties) -> Vec<(String, PropertyValue)> {
 
 /// Plain creates of snapshot nodes. Fails whole on a duplicate id, which the
 /// unique `(label, _neo4j_id)` index turns into `unique_constraint_violation`.
-pub fn create_nodes(fence: &Fence, policy: &LabelPolicy, nodes: &[NodeRecord]) -> QueryRequest {
-    let entries = nodes
-        .iter()
-        .map(|node| {
+/// Response: variable `n{i}` holds the new Helix id of `nodes[i]` (see
+/// [`created_ids`]).
+pub fn create_nodes<'a>(
+    fence: &Fence,
+    policy: &LabelPolicy,
+    nodes: impl IntoIterator<Item = &'a NodeRecord>,
+) -> QueryRequest {
+    let entries: Vec<BatchEntry> = nodes
+        .into_iter()
+        .enumerate()
+        .map(|(i, node)| {
             entry(
-                None,
+                Some(format!("n{i}")),
                 None,
                 g().add_n(
                     policy.primary(&node.labels),
                     props_vec(&policy.stored_properties(node)),
                 )
+                .id()
                 .into_ast(),
             )
         })
         .collect();
-    QueryRequest::write(fenced(fence, entries, Vec::new())).with_query_name("neo4j_migrate_nodes")
+    let returns = (0..entries.len()).map(|i| format!("n{i}")).collect();
+    QueryRequest::write(fenced(fence, entries, returns)).with_query_name("neo4j_migrate_nodes")
+}
+
+/// The Helix ids a [`create_nodes`] response reports, in request order; `None`
+/// where a variable is missing or not one id.
+///
+/// ```
+/// use helix_neo4j_migrate::requests::created_ids;
+/// let response = serde_json::json!({"n0": 7, "n1": [8], "n2": "9", "n3": [1, 2]});
+/// assert_eq!(created_ids(&response, 5), vec![Some(7), Some(8), Some(9), None, None]);
+/// ```
+pub fn created_ids(response: &serde_json::Value, count: usize) -> Vec<Option<NodeId>> {
+    (0..count)
+        .map(|i| {
+            let value = &response[format!("n{i}")];
+            let one = match value.as_array() {
+                Some(items) if items.len() == 1 => &items[0],
+                Some(_) => return None,
+                None => value,
+            };
+            one.as_u64().or_else(|| one.as_str()?.parse().ok())
+        })
+        .collect()
 }
 
 /// Ids grouped by Helix label (nodes) or relationship type (edges).
