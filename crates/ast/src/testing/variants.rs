@@ -12,7 +12,7 @@ use crate::batch::{BatchCondition, BatchEntry, NamedQuery, WriteBatch};
 use crate::expr::{CompareOp, Expr, Predicate, StreamBound, WhenThen};
 use crate::graph::{EdgeRef, NodeRef};
 use crate::grep::GrepPattern;
-use crate::index::{IndexSpec, RangeIndexDirection, VectorDistanceMetric};
+use crate::index::{IndexSpec, RangeIndexDirection, SubstringIndexSource, VectorDistanceMetric};
 use crate::projection::{
     BindingProjection, BindingTarget, BindingValueRef, ExprProjection, Projection,
     PropertyProjection,
@@ -658,6 +658,14 @@ pub fn index_specs() -> Vec<IndexSpec> {
             metric: VectorDistanceMetric::Manhattan,
             tenant_property: None,
         },
+        IndexSpec::NodeSubstring {
+            label: String::from("D"),
+            source: SubstringIndexSource::Property(String::from("body")),
+        },
+        IndexSpec::EdgeSubstring {
+            label: String::from("R"),
+            source: SubstringIndexSource::AllStrings,
+        },
     ]
 }
 
@@ -827,6 +835,8 @@ variant_guard!(index_spec_variant, INDEX_SPEC_VARIANTS, IndexSpec, {
     IndexSpec::NodeText { .. } => "node_text",
     IndexSpec::EdgeVector { .. } => "edge_vector",
     IndexSpec::EdgeText { .. } => "edge_text",
+    IndexSpec::NodeSubstring { .. } => "node_substring",
+    IndexSpec::EdgeSubstring { .. } => "edge_substring",
 });
 
 fn entry(name: Option<&str>, root: AstNode, condition: Option<BatchCondition>) -> BatchEntry {

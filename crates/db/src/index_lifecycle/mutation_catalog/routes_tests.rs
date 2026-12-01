@@ -65,3 +65,51 @@ fn map_routes_borrow_single_targets_and_admit_deduplicated_unions_before_allocat
         }
     }
 }
+
+#[test]
+fn any_property_targets_see_every_replacement_of_their_label() {
+    let mut routes = MutationRouteCatalog::default();
+    let kind = super::super::IndexElementKind::Node;
+    let all_strings = MutationRouteTarget::SubstringActive(0);
+    routes.register_any_property(kind, "N", all_strings);
+    routes.register(kind, "N", ["a"], MutationRouteTarget::Secondary(1));
+    let replace = |label: &str, names: &[&str]| {
+        let mut edit = graph::map::Edit::new(graph::map::Mode::Extend);
+        for name in names {
+            edit.insert((*name).into(), Some(PropertyValue::I64(1)))
+                .unwrap();
+        }
+        let graph::PropertyEditOutcome::Changed(transition) = edit
+            .apply(
+                DataScope::LegacyUnscoped,
+                graph::GraphEntity::node(1),
+                graph::CanonicalPropertyRow::new(vec![Property::string("$label", label)]),
+                None,
+            )
+            .unwrap()
+        else {
+            panic!("addition");
+        };
+        transition
+    };
+    // A property no other index reads, one added after the index, still
+    // reaches the all-strings target alone, borrowed.
+    let transition = replace("N", &["unindexed"]);
+    let selected = routes.targets_for(&transition);
+    assert!(matches!(selected, RoutedMutationTargets::One(_)));
+    assert_eq!(selected.iter().collect::<Vec<_>>(), [all_strings]);
+    // With a property route it joins the union once, in catalog order.
+    let transition = replace("N", &["a", "unindexed"]);
+    assert_eq!(
+        routes.targets_for(&transition).iter().collect::<Vec<_>>(),
+        [MutationRouteTarget::Secondary(1), all_strings]
+    );
+    // Another label's replacements never reach it.
+    let transition = replace("M", &["a", "unindexed"]);
+    assert_eq!(routes.targets_for(&transition).iter().count(), 0);
+    // Whole-row changes of the label reach it through the label routes.
+    assert_eq!(
+        routes.label_targets(kind, Some("N")).unwrap().to_vec(),
+        [all_strings, MutationRouteTarget::Secondary(1)]
+    );
+}

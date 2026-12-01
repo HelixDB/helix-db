@@ -33,7 +33,7 @@ use crate::encoding::v2::keys::{
 };
 use crate::encoding::v2::values::indexes::operation_queue::{
     LatestOperations, OperationFrame, OperationQueue, QueueFamily, QueueOperand, QueueRow,
-    QueuedOperation, QueuedOperationId, QueuedPayload,
+    QueuedOperation, QueuedOperationId,
 };
 use crate::error::{HelixDbError, Result};
 
@@ -831,13 +831,9 @@ impl QueueStore {
             }
             QueueLayout::Rows => {
                 for operation in operations {
-                    let family = match operation.payload() {
-                        QueuedPayload::Vector(_) => QueueFamily::Vector,
-                        QueuedPayload::Text(_) => QueueFamily::Text,
-                    };
                     transaction.put(
                         row_key(target, self.next_sequence.fetch_add(1, Ordering::Relaxed)),
-                        QueueRow::encode(family, operation),
+                        QueueRow::encode(operation.payload().family(), operation),
                     )?;
                 }
             }

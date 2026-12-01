@@ -1401,7 +1401,23 @@ function jsonOnlyFixtures(): Fixture[] {
     remainingReadContractFixture(),
     remainingWriteContractFixture(),
     grepContractFixture(),
+    substringIndexContractFixture(),
   ];
+}
+
+function substringIndexContractFixture(): Fixture {
+  return jsonOnly(
+    "916-substring-index-shapes",
+    QueryRequest.write(
+      writeBatch()
+        .varAs("node_substring", g().createIndexIfNotExists(IndexSpec.nodeSubstring("ParityUser", "bio")))
+        .varAs("edge_substring", g().createIndexIfNotExists(IndexSpec.edgeSubstring("FOLLOWS", "note")))
+        .varAs("drop_node_substring", g().dropIndex(IndexSpec.nodeSubstring("ParityUser", "bio")))
+        .varAs("node_substring_all", g().createIndexIfNotExists(IndexSpec.nodeSubstringAllStrings("ParityUser")))
+        .varAs("drop_edge_substring_all", g().dropIndex(IndexSpec.edgeSubstringAllStrings("FOLLOWS")))
+        .returning(["node_substring", "edge_substring", "drop_node_substring", "node_substring_all", "drop_edge_substring_all"]),
+    ),
+  );
 }
 
 function grepContractFixture(): Fixture {

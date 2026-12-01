@@ -10,6 +10,7 @@ mod secondary;
 
 use helix_ast::index::IndexSpec;
 
+use super::shared;
 use crate::{error, ir};
 
 pub(in crate::planning) fn index_ddl_create_spec(
@@ -56,6 +57,14 @@ pub(in crate::planning) fn index_ddl_create_spec(
             property,
             tenant_property,
         } => search::edge_text(label, property, tenant_property),
+        IndexSpec::NodeSubstring { label, source } => Ok(ir::IndexDdlCreateSpec::NodeSubstring {
+            label: shared::label(label)?,
+            source: shared::substring_source(source)?,
+        }),
+        IndexSpec::EdgeSubstring { label, source } => Ok(ir::IndexDdlCreateSpec::EdgeSubstring {
+            label: shared::label(label)?,
+            source: shared::substring_source(source)?,
+        }),
     }
 }
 

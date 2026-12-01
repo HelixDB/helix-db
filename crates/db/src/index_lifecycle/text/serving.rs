@@ -20,7 +20,8 @@ use crate::error::{HelixDbError, Result};
 use crate::index_lifecycle::work;
 use crate::index_lifecycle::{
     ActiveIndexHandle, IndexElementKind, IndexEntityId, IndexGenerationId, IndexId,
-    TextLogicalVersion, TextManifestRevision, ValidatedTextIndexDefinition,
+    TextLogicalVersion, TextManifestRevision, ValidatedSubstringIndexDefinition,
+    ValidatedTextIndexDefinition,
 };
 
 /// Family-refined Active authority retained after lease acquisition.
@@ -75,6 +76,63 @@ impl ActiveTextServingAuthority {
 
     /// Borrows the canonical settings used by page-backed Tantivy reads.
     pub(crate) const fn definition(&self) -> &ValidatedTextIndexDefinition {
+        &self.definition
+    }
+}
+
+/// Family-refined Active authority of a substring generation.
+///
+/// Private fields make a ranked, secondary or vector generation impossible
+/// to pass into substring manifest serving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveSubstringServingAuthority {
+    scope: DataScope,
+    index_id: IndexId,
+    generation: IndexGenerationId,
+    definition: Box<ValidatedSubstringIndexDefinition>,
+}
+
+impl ActiveSubstringServingAuthority {
+    /// Refines the family-wide Active handle into exact substring authority.
+    pub(crate) fn try_from_active(handle: &ActiveIndexHandle) -> Result<Self> {
+        let ActiveIndexHandle::Substring {
+            scope,
+            index_id,
+            generation,
+            definition,
+            ..
+        } = handle
+        else {
+            return Err(corruption(
+                "substring serving authority received another Active family",
+            ));
+        };
+        Ok(Self {
+            scope: *scope,
+            index_id: *index_id,
+            generation: *generation,
+            definition: definition.clone(),
+        })
+    }
+
+    /// Returns the data scope containing this generation.
+    pub(crate) const fn scope(&self) -> DataScope {
+        self.scope
+    }
+
+    /// Returns the stable logical index owner.
+    pub(crate) const fn index_id(&self) -> IndexId {
+        self.index_id
+    }
+
+    /// Returns the exact physical generation owner.
+    pub(crate) const fn generation(&self) -> IndexGenerationId {
+        self.generation
+    }
+
+    /// Borrows the canonical definition whose source and scheme a plan must
+    /// equal before it reads this generation.
+    pub(crate) const fn definition(&self) -> &ValidatedSubstringIndexDefinition {
         &self.definition
     }
 }
@@ -250,6 +308,73 @@ pub(crate) async fn load_active_manifest_root(
         split_count: root.split_count(),
         element_kind: definition.element_kind(),
     }))
+}
+
+/// Loads the one unpartitioned root of an Active substring generation.
+///
+/// The root must exist, even with no splits, and the generation must hold no
+/// corpus statistics row: a statistics row under a substring generation is
+/// corruption (stored format S6), never a reason to serve an empty result.
+/// Pages then load through [`load_active_manifest_page`].
+pub(crate) async fn load_active_substring_manifest_root(
+    reader: &(impl DbReadOps + Sync),
+    authority: &ActiveSubstringServingAuthority,
+) -> Result<ValidatedActiveTextManifestRoot> {
+    let partition = work::TextPartition::Unpartitioned;
+    let typed_key = index_keys::TextManifestRootKey {
+        index_id: authority.index_id(),
+        generation: authority.generation(),
+        partition: partition.fingerprint(),
+    };
+    let key = scoped_key(
+        authority.scope(),
+        index_keys::ScopedKey::TextManifestRoot(typed_key),
+    );
+    let corpus_key = super::statistics::corpus_key(
+        authority.scope(),
+        authority.index_id(),
+        authority.generation(),
+        &partition,
+    );
+    let (value, corpus) = futures::try_join!(reader.get(key), reader.get(corpus_key))?;
+    let Some(value) = value else {
+        return Err(corruption(
+            "Active substring generation has no manifest root",
+        ));
+    };
+    if corpus.is_some() {
+        return Err(corruption(
+            "Active substring generation holds a corpus statistics row",
+        ));
+    }
+    let root = crate::index_lifecycle::expect_typed_value(
+        index_values::decode_manifest_root(&value),
+        "text manifest root key contains another typed value kind",
+    )?;
+    let revision_is_valid = if root.page_count() == 0 {
+        root.split_count() == 0
+    } else {
+        root.revision().get() >= u64::from(root.page_count()).saturating_add(1)
+            && root.split_count() != 0
+    };
+    if root.index_id() != authority.index_id()
+        || root.generation() != authority.generation()
+        || root.partition() != &partition
+        || !revision_is_valid
+    {
+        return Err(corruption(
+            "Active substring manifest root has invalid ownership, page, split, or revision state",
+        ));
+    }
+    Ok(ValidatedActiveTextManifestRoot {
+        scope: authority.scope(),
+        key: typed_key,
+        partition,
+        revision: root.revision(),
+        page_count: root.page_count(),
+        split_count: root.split_count(),
+        element_kind: authority.definition().element_kind(),
+    })
 }
 
 /// Enumerates and validates every current partition root for one exact Active
@@ -1173,6 +1298,130 @@ mod tests {
                 if reason == "text entity-state key contains another typed value kind"
         ));
 
+        db.close().await.unwrap();
+    }
+
+    /// A substring root loads unpartitioned with its exact counts; a
+    /// missing root, a corpus statistics row (S6) or a ranked handle is
+    /// corruption, never an empty generation.
+    #[tokio::test]
+    async fn substring_roots_load_unpartitioned_and_refuse_statistics_rows() {
+        let db = test_db("substring-serving-root").await;
+        let definition = crate::index_lifecycle::ValidatedSubstringIndexDefinition::property(
+            IndexElementKind::Node,
+            "Doc",
+            "body",
+            helix_grep::gram::Scheme::V1,
+        )
+        .unwrap();
+        let record = IndexRecordV2::building(
+            IndexId::initial(),
+            ValidatedDynamicIndexDefinition::Substring(definition.clone()),
+            IndexRevision::initial(),
+            PhysicalGeneration::Text {
+                generation: IndexGenerationId::initial(),
+            },
+            IndexOperationId::new_v4(),
+        )
+        .unwrap()
+        .transition(IndexStateTransition::Activate)
+        .unwrap();
+        let handle =
+            ActiveIndexHandle::try_from_record(DataScope::LegacyUnscoped, &record).unwrap();
+        assert_eq!(handle.substring_definition(), Some(&definition));
+        assert!(handle.text_definition().is_none());
+        assert!(ActiveTextServingAuthority::try_from_active(&handle).is_err());
+        let authority = ActiveSubstringServingAuthority::try_from_active(&handle).unwrap();
+        assert_eq!(authority.definition(), &definition);
+        let ranked = active_authority(
+            ValidatedTextIndexDefinition::try_new(
+                IndexElementKind::Node,
+                "Doc",
+                "body",
+                None::<&str>,
+                TextAnalyzerKind::Standard,
+                false,
+            )
+            .unwrap(),
+        );
+        let ranked_handle = IndexRecordV2::building(
+            IndexId::initial(),
+            ValidatedDynamicIndexDefinition::Text(ranked.definition().clone()),
+            IndexRevision::initial(),
+            PhysicalGeneration::Text {
+                generation: IndexGenerationId::initial(),
+            },
+            IndexOperationId::new_v4(),
+        )
+        .unwrap()
+        .transition(IndexStateTransition::Activate)
+        .unwrap();
+        assert!(ActiveSubstringServingAuthority::try_from_active(
+            &ActiveIndexHandle::try_from_record(DataScope::LegacyUnscoped, &ranked_handle).unwrap()
+        )
+        .is_err());
+
+        assert!(matches!(
+            load_active_substring_manifest_root(&db, &authority).await,
+            Err(HelixDbError::IndexCatalogCorruption(reason))
+                if reason == "Active substring generation has no manifest root"
+        ));
+        let partition = work::TextPartition::Unpartitioned;
+        let root_key = scoped_key(
+            authority.scope(),
+            index_keys::ScopedKey::TextManifestRoot(index_keys::TextManifestRootKey {
+                index_id: authority.index_id(),
+                generation: authority.generation(),
+                partition: partition.fingerprint(),
+            }),
+        );
+        db.put(
+            &root_key,
+            index_values::encode_manifest_root(
+                &work::TextManifestRootValue::try_new(
+                    authority.index_id(),
+                    authority.generation(),
+                    partition.clone(),
+                    TextManifestRevision::new(3).unwrap(),
+                    1,
+                    2,
+                )
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+        let root = load_active_substring_manifest_root(&db, &authority)
+            .await
+            .unwrap();
+        assert_eq!(root.partition(), &partition);
+        assert_eq!((root.page_count(), root.split_count()), (1, 2));
+
+        db.put(
+            super::super::statistics::corpus_key(
+                authority.scope(),
+                authority.index_id(),
+                authority.generation(),
+                &partition,
+            ),
+            index_values::encode_corpus_statistics(
+                &work::TextCorpusStatisticsValue::try_new(
+                    authority.index_id(),
+                    authority.generation(),
+                    partition.clone(),
+                    1,
+                    1,
+                )
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            load_active_substring_manifest_root(&db, &authority).await,
+            Err(HelixDbError::IndexCatalogCorruption(reason))
+                if reason == "Active substring generation holds a corpus statistics row"
+        ));
         db.close().await.unwrap();
     }
 }

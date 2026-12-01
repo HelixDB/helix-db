@@ -143,6 +143,155 @@ fn every_payload_shape_round_trips_with_exact_retained_bytes() {
     assert_eq!(queue.operations(), text.as_slice());
 }
 
+fn substring_operation(operation: u128, entity: IndexEntity) -> QueuedOperation {
+    QueuedOperation::new(id(operation), entity, QueuedPayload::Substring)
+}
+
+/// S7: family `0x03`, and a body that is the entity alone
+/// (`entity_kind:u8 entity_id:varint`) with an empty payload.
+#[test]
+fn substring_operands_have_frozen_id_only_bodies() {
+    let edge = IndexEntity {
+        kind: IndexElementKind::Edge,
+        id: IndexEntityId::new(u64::MAX),
+    };
+    let operations = vec![
+        substring_operation(1, node(0)),
+        substring_operation(2, node(300)),
+        substring_operation(3, edge),
+    ];
+    let operand = QueueOperand::enqueue(&operations).expect("substring operand encodes");
+    let mut frozen = vec![0x01, 0x14, 0x03, 0x00, 0x03];
+    for (operation, body) in [
+        (1_u128, vec![0x01, 0x00]),
+        (2, vec![0x01, 0xAC, 0x02]),
+        (
+            3,
+            vec![
+                0x02, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+            ],
+        ),
+    ] {
+        frozen.push(InsertMode::IfAbsent as u8);
+        frozen.extend_from_slice(&operation.to_be_bytes());
+        frozen.push(u8::try_from(body.len()).unwrap());
+        frozen.extend_from_slice(&body);
+    }
+    assert_eq!(operand.bytes().as_ref(), frozen.as_slice());
+    assert_eq!(
+        operand.tokens(),
+        &[
+            1,
+            entity_enqueue_token(node(0)),
+            2,
+            entity_enqueue_token(node(300)),
+            3,
+            entity_enqueue_token(edge),
+        ]
+    );
+    // The smallest substring operation is the smallest any family retains.
+    assert_eq!(
+        operations[0].retained_bytes(),
+        MIN_RETAINED_RECORD_LEN as u64
+    );
+    assert!(text_operation(9, 0, None).retained_bytes() > MIN_RETAINED_RECORD_LEN as u64);
+
+    let queue = resolve(std::slice::from_ref(operand.bytes())).expect("queue is non-empty");
+    assert_eq!(queue.family(), QueueFamily::Substring);
+    assert_eq!(queue.operations(), operations.as_slice());
+    let frames = OperationFrame::decode_queue(&frozen).expect("substring values frame");
+    assert_eq!(frames.0, QueueFamily::Substring);
+    assert_eq!(frames.1, operations.iter().map(frame).collect::<Vec<_>>());
+    for operation in &operations {
+        let row = QueueRow::encode(QueueFamily::Substring, operation);
+        assert_eq!(
+            QueueRow::decode(&row).unwrap(),
+            (QueueFamily::Substring, operation.clone())
+        );
+    }
+
+    // Acknowledgements and later enqueues use the existing algebra.
+    let acknowledge = QueueOperand::acknowledge(QueueFamily::Substring, [id(1), id(3)]).unwrap();
+    let later = QueueOperand::enqueue(&[substring_operation(4, node(0))]).unwrap();
+    let queue = resolve(&[
+        operand.bytes().clone(),
+        acknowledge.bytes().clone(),
+        later.bytes().clone(),
+    ])
+    .expect("one operation per remaining entity");
+    assert_eq!(ids_of(Some(&queue)), vec![2, 4]);
+    let drained = QueueOperand::acknowledge(QueueFamily::Substring, [id(2), id(4)]).unwrap();
+    assert!(resolve(&[
+        operand.bytes().clone(),
+        acknowledge.bytes().clone(),
+        later.bytes().clone(),
+        drained.bytes().clone(),
+    ])
+    .is_none());
+}
+
+#[test]
+fn substring_values_reject_payload_bytes_and_other_families() {
+    let valid = raw_value(
+        QueueFamily::Substring,
+        &[],
+        &[(InsertMode::IfAbsent, 1, vec![0x01, 0x05])],
+    );
+    assert!(validate_operand(&valid).is_ok());
+    for (name, body) in [
+        ("empty body", vec![]),
+        ("truncated entity", vec![0x01]),
+        ("unknown entity kind", vec![0x03, 0x05]),
+        // A text deletion body: the entity, then an absent replacement.
+        ("payload byte after the entity", vec![0x01, 0x05, 0x00]),
+        ("text body", text_body(5, "a")),
+    ] {
+        let bytes = raw_value(
+            QueueFamily::Substring,
+            &[],
+            &[(InsertMode::IfAbsent, 2, body)],
+        );
+        assert!(validate_operand(&bytes).is_err(), "{name} must be rejected");
+        assert!(
+            merge_with_base(None, std::slice::from_ref(&bytes)).is_err(),
+            "{name} must not resolve to an empty queue"
+        );
+        assert!(
+            merge_with_base(Some(&bytes), std::slice::from_ref(&valid)).is_err(),
+            "{name} must fail as a base"
+        );
+        assert!(
+            OperationQueue::decode(&bytes).is_err(),
+            "{name} must not decode"
+        );
+        assert!(
+            OperationFrame::decode_queue(&bytes).is_err(),
+            "{name} must not frame"
+        );
+    }
+    // A substring row with a payload byte, and a text row relabelled 0x03.
+    let mut row =
+        QueueRow::encode(QueueFamily::Substring, &substring_operation(9, node(5))).to_vec();
+    row.push(0x00);
+    assert!(QueueRow::decode(&row).is_err());
+    let mut text_row = QueueRow::encode(QueueFamily::Text, &text_operation(9, 5, None)).to_vec();
+    text_row[2] = QueueFamily::Substring as u8;
+    assert!(QueueRow::decode(&text_row).is_err());
+    // Substring and text operations never share an operand or a queue.
+    assert!(QueueOperand::enqueue(&[
+        substring_operation(1, node(1)),
+        text_operation(2, 2, Some("a")),
+    ])
+    .is_err());
+    let text = raw_value(
+        QueueFamily::Text,
+        &[],
+        &[(InsertMode::IfAbsent, 3, text_body(3, "a"))],
+    );
+    assert!(merge_with_base(Some(&valid), std::slice::from_ref(&text)).is_err());
+    assert!(merge_partial(Some(&text), std::slice::from_ref(&valid)).is_err());
+}
+
 #[test]
 fn enqueue_and_acknowledge_tokens_use_disjoint_namespaces() {
     let operation = text_operation(5, 9, Some("a"));
@@ -279,8 +428,12 @@ fn malformed_values_are_errors_not_empty_queues() {
         cases.push(("foreign value kind", kind));
     }
     let mut family = valid.to_vec();
-    family[2] = 0x03;
+    family[2] = 0x04;
     cases.push(("unknown family", family));
+    // A text body is invalid inside a substring queue.
+    let mut substring = valid.to_vec();
+    substring[2] = QueueFamily::Substring as u8;
+    cases.push(("text body under the substring family", substring));
     let mut trailing = valid.to_vec();
     trailing.push(0);
     cases.push(("trailing byte", trailing));
@@ -621,11 +774,13 @@ fn an_acknowledgement_cancels_its_own_enqueue_without_a_base() {
 
 #[test]
 fn the_retained_byte_ceiling_keeps_every_queue_value_within_a_u32_length() {
-    // A text deletion is the smallest operation; every other shape is larger.
+    // A substring operation is the smallest operation; every other shape,
+    // a text deletion included, is larger.
     assert_eq!(
-        text_operation(1, 0, None).retained_bytes(),
+        substring_operation(1, node(0)).retained_bytes(),
         MIN_RETAINED_RECORD_LEN as u64
     );
+    assert!(text_operation(1, 0, None).retained_bytes() > MIN_RETAINED_RECORD_LEN as u64);
     assert!(vector_operation(1, 0, None, None).retained_bytes() > MIN_RETAINED_RECORD_LEN as u64);
     // The largest value a ceiling admits: a removal for each smallest
     // operation of one full backlog, plus a second full backlog of records.
@@ -855,9 +1010,9 @@ fn latest_decodes_select_each_entity_at_its_latest_operation_within_the_budget()
 
 #[test]
 fn latest_decodes_select_as_many_minimal_entities_as_the_budget_covers() {
-    // Each distinct entity's smallest valid operation is a text deletion.
+    // Each distinct entity's smallest valid operation is a substring one.
     let operations = (0..10)
-        .map(|entity| text_operation(u128::from(entity) + 1, entity, None))
+        .map(|entity| substring_operation(u128::from(entity) + 1, node(entity)))
         .collect::<Vec<_>>();
     assert!(operations
         .iter()
@@ -887,9 +1042,9 @@ fn latest_decodes_select_as_many_minimal_entities_as_the_budget_covers() {
     }
     // An untracked entity's later operation is still walked, never selected.
     let mut late = operations.clone();
-    late.push(text_operation(99, 9, Some("late")));
+    late.push(substring_operation(99, node(9)));
     let mut bytes = Vec::new();
-    put_header(&mut bytes, QueueFamily::Text);
+    put_header(&mut bytes, QueueFamily::Substring);
     put_varint(&mut bytes, 0);
     put_varint(&mut bytes, late.len() as u64);
     for operation in &late {
@@ -1692,6 +1847,7 @@ fn map_materialization_cost_grows_with_retained_operations() {
                                 u64::try_from(*op).unwrap(),
                                 Some("a representative hundred byte document body for the text index queue diagnostic ok"),
                             ),
+                            QueueFamily::Substring => unreachable!("vector and text queues only"),
                         })
                         .collect::<Vec<_>>();
                     QueueOperand::enqueue(&operations).unwrap().bytes().clone()

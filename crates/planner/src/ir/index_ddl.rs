@@ -260,6 +260,20 @@ pub enum IndexDdlCreateSpec {
         /// Tenant scoping configuration.
         scope: catalog::SearchIndexScope,
     },
+    /// Node substring index.
+    NodeSubstring {
+        /// Label scope.
+        label: super::NonEmptyString,
+        /// Indexed text.
+        source: catalog::SubstringSource,
+    },
+    /// Edge substring index.
+    EdgeSubstring {
+        /// Label scope.
+        label: super::NonEmptyString,
+        /// Indexed text.
+        source: catalog::SubstringSource,
+    },
 }
 
 /// Index drop spec with the fields needed to identify the index variant.
@@ -320,5 +334,19 @@ pub enum IndexDdlDropSpec {
     EdgeText {
         /// Scoped indexed property.
         key: catalog::ScopedPropertyKey,
+    },
+    /// Node substring index.
+    NodeSubstring {
+        /// Label scope.
+        label: super::NonEmptyString,
+        /// Indexed text.
+        source: catalog::SubstringSource,
+    },
+    /// Edge substring index.
+    EdgeSubstring {
+        /// Label scope.
+        label: super::NonEmptyString,
+        /// Indexed text.
+        source: catalog::SubstringSource,
     },
 }

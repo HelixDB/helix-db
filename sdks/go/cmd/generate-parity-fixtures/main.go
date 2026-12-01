@@ -82,8 +82,8 @@ func run() error {
 	if runtimeCount != 240 {
 		return fmt.Errorf("generated %d runtime fixtures, expected 240", runtimeCount)
 	}
-	if jsonOnlyCount != 16 {
-		return fmt.Errorf("generated %d json-only fixtures, expected 16", jsonOnlyCount)
+	if jsonOnlyCount != 17 {
+		return fmt.Errorf("generated %d json-only fixtures, expected 17", jsonOnlyCount)
 	}
 	if results := os.Getenv("HELIX_EMBEDDED_PARITY_RESULTS"); results != "" {
 		if err := executeEmbeddedFixtures(fixtures, results); err != nil {
@@ -1019,6 +1019,7 @@ func jsonOnlyFixtures() []fixture {
 		fixtureRemainingReadContract(),
 		fixtureRemainingWriteContract(),
 		fixtureGrepContract(),
+		fixtureSubstringIndexContract(),
 	}
 }
 
@@ -1247,6 +1248,19 @@ func fixtureRemainingWriteContract() fixture {
 			VarAs("node_euclidean", helix.G().CreateIndexIfNotExists(helix.NodeVectorIndex("ParityUser", "euclidean_embedding", 4, helix.VectorDistanceEuclidean))).
 			VarAs("edge_manhattan", helix.G().CreateIndexIfNotExists(helix.EdgeVectorIndex("FOLLOWS", "manhattan_embedding", 4, helix.VectorDistanceManhattan))).
 			Returning("edge_equality", "node_euclidean", "edge_manhattan"),
+	)
+}
+
+func fixtureSubstringIndexContract() fixture {
+	return jsonOnly(
+		"916-substring-index-shapes",
+		write().
+			VarAs("node_substring", helix.G().CreateIndexIfNotExists(helix.NodeSubstringIndex("ParityUser", "bio"))).
+			VarAs("edge_substring", helix.G().CreateIndexIfNotExists(helix.EdgeSubstringIndex("FOLLOWS", "note"))).
+			VarAs("drop_node_substring", helix.G().DropIndex(helix.NodeSubstringIndex("ParityUser", "bio"))).
+			VarAs("node_substring_all", helix.G().CreateIndexIfNotExists(helix.NodeSubstringAllStringsIndex("ParityUser"))).
+			VarAs("drop_edge_substring_all", helix.G().DropIndex(helix.EdgeSubstringAllStringsIndex("FOLLOWS"))).
+			Returning("node_substring", "edge_substring", "drop_node_substring", "node_substring_all", "drop_edge_substring_all"),
 	)
 }
 

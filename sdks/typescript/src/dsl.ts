@@ -1186,6 +1186,22 @@ export class IndexSpec implements Encodable {
   static edgeText(label: string, property: string, tenantProperty?: string | null): IndexSpec {
     return new IndexSpec("EdgeText", { label, property, tenant_property: tenantProperty ?? undefined });
   }
+  /** Substring index over one String property of a node label: candidates for contains, grep and regex filters. */
+  static nodeSubstring(label: string, property: string): IndexSpec {
+    return new IndexSpec("NodeSubstring", { label, source: { property } });
+  }
+  /** Substring index over one String property of an edge label: candidates for contains, grep and regex filters. */
+  static edgeSubstring(label: string, property: string): IndexSpec {
+    return new IndexSpec("EdgeSubstring", { label, source: { property } });
+  }
+  /** Substring index over every String property of a node label: candidates for filters on any of them. */
+  static nodeSubstringAllStrings(label: string): IndexSpec {
+    return new IndexSpec("NodeSubstring", { label, source: "all_strings" });
+  }
+  /** Substring index over every String property of an edge label: candidates for filters on any of them. */
+  static edgeSubstringAllStrings(label: string): IndexSpec {
+    return new IndexSpec("EdgeSubstring", { label, source: "all_strings" });
+  }
   toJSON(): JsonValue {
     return astTag(this.variant, this.fields);
   }
@@ -1203,7 +1219,7 @@ export type IndexDdlReceipt =
 /** Durable operation kind returned by lifecycle status. */
 export type IndexOperationKind = "build" | "drop";
 /** Physical family lane returned by lifecycle status. */
-export type IndexFamily = "secondary" | "vector" | "text";
+export type IndexFamily = "secondary" | "vector" | "text" | "substring";
 /** Frozen stage returned by lifecycle status. */
 export type IndexOperationStage =
   | "scan"
@@ -1291,7 +1307,7 @@ function indexOperationId(value: string): IndexOperationId {
 }
 
 const INDEX_OPERATION_KINDS = new Set<IndexOperationKind>(["build", "drop"]);
-const INDEX_FAMILIES = new Set<IndexFamily>(["secondary", "vector", "text"]);
+const INDEX_FAMILIES = new Set<IndexFamily>(["secondary", "vector", "text", "substring"]);
 const INDEX_OPERATION_BLOCKERS = new Set<IndexOperationBlockerCode>([
   "invalid_source_data",
   "uniqueness_violation",

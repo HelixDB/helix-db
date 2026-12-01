@@ -80,7 +80,9 @@ pub(super) const fn classify_node(source: &ir::NodeAccessPlan) -> AccessSourceKi
         ir::NodeAccessPlan::Union(_) | ir::NodeAccessPlan::BranchResidualUnion(_) => {
             AccessSourceKind::Union
         }
-        ir::NodeAccessPlan::ScanThenFilter { .. } => AccessSourceKind::Scan,
+        ir::NodeAccessPlan::ScanThenFilter { .. } | ir::NodeAccessPlan::SubstringFilter(_) => {
+            AccessSourceKind::Scan
+        }
     }
 }
 
@@ -103,7 +105,9 @@ pub(super) const fn classify_edge(source: &ir::EdgeAccessPlan) -> AccessSourceKi
         ir::EdgeAccessPlan::Union(_) | ir::EdgeAccessPlan::BranchResidualUnion(_) => {
             AccessSourceKind::Union
         }
-        ir::EdgeAccessPlan::ScanThenFilter { .. } => AccessSourceKind::Scan,
+        ir::EdgeAccessPlan::ScanThenFilter { .. } | ir::EdgeAccessPlan::SubstringFilter(_) => {
+            AccessSourceKind::Scan
+        }
     }
 }
 

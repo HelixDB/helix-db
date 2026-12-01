@@ -10,7 +10,10 @@ use helix_planner::{catalog, ir};
 use serde::{Deserialize, Serialize};
 
 use super::utils::{ConfigError, ConfigResult};
-use crate::index_lifecycle::ValidatedDynamicIndexDefinition;
+use crate::index_lifecycle::{
+    IndexElementKind, SubstringSource, ValidatedDynamicIndexDefinition,
+    ValidatedSubstringIndexDefinition,
+};
 use crate::search::vector::{
     CollisionThreshold, Connections, ConstructionBeamWidth, FailureProbability, Layer0Connections,
     LayerMultiplier, UnitInterval, VectorDistanceMetric, DEFAULT_SIMHASH_COLLISION_THRESHOLD,
@@ -775,6 +778,9 @@ pub(crate) struct RuntimeIndexCatalog {
 
     /// Runtime text indexes.
     text_indexes: Vec<TextIndexDefinition>,
+
+    /// Substring indexes, one per identity.
+    substring_indexes: Vec<ValidatedSubstringIndexDefinition>,
 }
 
 impl RuntimeIndexCatalog {
@@ -787,6 +793,7 @@ impl RuntimeIndexCatalog {
             edge_range: HashSet::new(),
             vector_indexes: Vec::new(),
             text_indexes: Vec::new(),
+            substring_indexes: Vec::new(),
         }
     }
 }
@@ -882,6 +889,15 @@ impl RuntimeIndexCatalog {
             ValidatedDynamicIndexDefinition::Text(definition) => {
                 self.insert_text_definition(definition.to_runtime());
             }
+            ValidatedDynamicIndexDefinition::Substring(definition) => {
+                if self
+                    .substring_indexes
+                    .iter()
+                    .all(|existing| existing.identity() != definition.identity())
+                {
+                    self.substring_indexes.push(definition.clone());
+                }
+            }
         }
     }
 
@@ -972,6 +988,30 @@ impl RuntimeIndexCatalog {
                 ))
             }));
         snapshot
+            .substring
+            .extend(self.substring_indexes.iter().filter_map(|definition| {
+                let key = catalog::SubstringIndexKey::try_new(
+                    match definition.element_kind() {
+                        IndexElementKind::Node => catalog::ElementKind::Node,
+                        IndexElementKind::Edge => catalog::ElementKind::Edge,
+                    },
+                    definition.label().as_str(),
+                    match definition.source() {
+                        SubstringSource::Property(property) => catalog::SubstringSource::Property(
+                            ir::NonEmptyString::new(property.as_str())?,
+                        ),
+                        SubstringSource::AllStrings => catalog::SubstringSource::AllStrings,
+                    },
+                )?;
+                Some((
+                    key.clone(),
+                    catalog::SubstringIndexMeta::new(
+                        ir::NonEmptyString::from_prefixed_display("substring:", key),
+                        definition.scheme(),
+                    ),
+                ))
+            }));
+        snapshot
     }
 
     /// Iterate runtime vector index definitions.
@@ -982,6 +1022,11 @@ impl RuntimeIndexCatalog {
     /// Iterate runtime text index definitions.
     pub fn text_indexes(&self) -> impl Iterator<Item = &TextIndexDefinition> {
         self.text_indexes.iter()
+    }
+
+    /// Iterate substring index definitions.
+    pub fn substring_indexes(&self) -> impl Iterator<Item = &ValidatedSubstringIndexDefinition> {
+        self.substring_indexes.iter()
     }
 
     /// Check an already-scoped node equality key.

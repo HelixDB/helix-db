@@ -21,12 +21,12 @@
 use serde::{Serialize, Serializer};
 
 use super::{
-    BuildOperationOutcome, IndexGenerationId, IndexId, IndexOperationBlocker,
-    IndexOperationExecutionState, IndexOperationFamily, IndexOperationId, IndexOperationKind,
-    IndexOperationOutcome, IndexOperationProgress, IndexOperationRecord, NoCursorProgress,
-    OperationCounters, PrefixScanProgress, SecondaryBuildProgress, SecondaryBuildStage,
-    SecondaryCleanupProgress, SourceScanProgress, TextBuildProgress, TextBuildStage,
-    TextCleanupProgress, VectorBuildProgress, VectorBuildStage, VectorCleanupProgress,
+    BuildOperationOutcome, IndexGenerationId, IndexId, IndexIdentityFamily, IndexOperationBlocker,
+    IndexOperationExecutionState, IndexOperationId, IndexOperationKind, IndexOperationOutcome,
+    IndexOperationProgress, IndexOperationRecord, NoCursorProgress, OperationCounters,
+    PrefixScanProgress, SecondaryBuildProgress, SecondaryBuildStage, SecondaryCleanupProgress,
+    SourceScanProgress, TextBuildProgress, TextBuildStage, TextCleanupProgress,
+    VectorBuildProgress, VectorBuildStage, VectorCleanupProgress,
 };
 
 /// Result of a CREATE or DROP lifecycle request.
@@ -84,7 +84,10 @@ pub enum PublicIndexOperationKind {
     Drop,
 }
 
-/// Public physical family name.
+/// Public index family name.
+///
+/// A substring index runs on the text lifecycle and reports the text stages,
+/// but its family is `substring`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PublicIndexFamily {
@@ -94,6 +97,8 @@ pub enum PublicIndexFamily {
     Vector,
     /// Text indexes.
     Text,
+    /// Substring indexes.
+    Substring,
 }
 
 /// Stable blocker code exposed to clients.
@@ -536,10 +541,14 @@ impl IndexOperationStatus {
                 IndexOperationKind::Build => PublicIndexOperationKind::Build,
                 IndexOperationKind::Drop => PublicIndexOperationKind::Drop,
             },
-            family: match record.family() {
-                IndexOperationFamily::Secondary => PublicIndexFamily::Secondary,
-                IndexOperationFamily::Vector => PublicIndexFamily::Vector,
-                IndexOperationFamily::Text => PublicIndexFamily::Text,
+            // The record's identity lane is one its operation family owns.
+            family: match record.identity().family() {
+                IndexIdentityFamily::SecondaryEquality | IndexIdentityFamily::SecondaryRange => {
+                    PublicIndexFamily::Secondary
+                }
+                IndexIdentityFamily::Vector => PublicIndexFamily::Vector,
+                IndexIdentityFamily::Text => PublicIndexFamily::Text,
+                IndexIdentityFamily::Substring => PublicIndexFamily::Substring,
             },
             stage,
             attempt: record.attempt(),

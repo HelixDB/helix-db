@@ -83,6 +83,7 @@ assert.equal(
 for (const [family, stage] of [
   ["vector", "validate_legacy_physical"],
   ["text", "validate_manifests"],
+  ["substring", "scan_partitions"],
 ] as const) {
   const status = parseIndexOperationStatus({
     status: "queued",
@@ -441,6 +442,18 @@ assert.deepEqual(parsed(index).entries[0].query.root, {
   },
 });
 assert.throws(() => IndexSpec.nodeVector("Doc", "embedding", 0, VectorDistanceMetric.Cosine), TypeError);
+assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.nodeSubstring("Resource", "payload"))), {
+  node_substring: { label: "Resource", source: { property: "payload" } },
+});
+assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.edgeSubstring("CALLS", "body"))), {
+  edge_substring: { label: "CALLS", source: { property: "body" } },
+});
+assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.nodeSubstringAllStrings("Resource"))), {
+  node_substring: { label: "Resource", source: "all_strings" },
+});
+assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.edgeSubstringAllStrings("CALLS"))), {
+  edge_substring: { label: "CALLS", source: "all_strings" },
+});
 
 const params = defineParams({
   tenant_id: param.string(),

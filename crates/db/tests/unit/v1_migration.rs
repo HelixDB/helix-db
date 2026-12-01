@@ -402,6 +402,7 @@ fn family_name(family: IndexIdentityFamily) -> &'static str {
         IndexIdentityFamily::SecondaryRange => "secondary_range",
         IndexIdentityFamily::Vector => "vector",
         IndexIdentityFamily::Text => "text",
+        IndexIdentityFamily::Substring => "substring",
     }
 }
 

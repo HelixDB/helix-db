@@ -364,7 +364,7 @@ async fn queue_codec_and_merge_algebra_fail_closed() {
         ),
         (vec![0x01, 0x13, VECTOR, 0, 0], "Unexpected V2 value kind"),
         (
-            vec![0x01, 0x14, 0x03, 0, 0],
+            vec![0x01, 0x14, 0x04, 0, 0],
             "unknown queued operation family",
         ),
         (
@@ -1166,7 +1166,8 @@ async fn scoped_targets(db: &HelixDB, scope: DataScope) -> [QueueTarget; 2] {
         match record.definition() {
             ValidatedDynamicIndexDefinition::Vector(_) => vector = Some(target),
             ValidatedDynamicIndexDefinition::Text(_) => text = Some(target),
-            ValidatedDynamicIndexDefinition::Secondary(_) => {}
+            ValidatedDynamicIndexDefinition::Secondary(_)
+            | ValidatedDynamicIndexDefinition::Substring(_) => {}
         }
     }
     [

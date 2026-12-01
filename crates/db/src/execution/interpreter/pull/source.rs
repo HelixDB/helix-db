@@ -73,6 +73,8 @@ enum State {
         keyspace: exec::ElementKeyspace,
     },
     Rows(Items),
+    /// Verified rows of a substring filter.
+    Substring(Box<access::SubstringRows>),
     Done,
 }
 
@@ -379,6 +381,11 @@ impl<'a> Source<'a> {
                 )
                 .await
             }
+            Plan::Access(plan @ (A::Node(N::Substring { .. }) | A::Edge(E::Substring { .. }))) => {
+                Ok(State::Substring(Box::new(
+                    Box::pin(ctx.open_substring_rows(plan)).await?,
+                )))
+            }
             Plan::Access(A::Node(
                 N::SecondarySet { .. } | N::VectorSearch { .. } | N::TextSearch { .. },
             ))
@@ -534,6 +541,18 @@ impl<'a> Source<'a> {
                     let item = items.next();
                     self.remaining.consume();
                     return Ok(item);
+                }
+                State::Substring(rows) => {
+                    let demand = match self.remaining {
+                        Demand::Take(remaining) => Some(remaining.get()),
+                        Demand::All | Demand::Done => None,
+                    };
+                    let Some(row) = Box::pin(rows.next(ctx, demand)).await? else {
+                        self.state = State::Done;
+                        continue;
+                    };
+                    self.remaining.consume();
+                    return Ok(Some(ExecutionValue::Stream(vec![row])));
                 }
                 State::Ids {
                     ids,

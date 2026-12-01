@@ -2255,8 +2255,10 @@ name = "helix-grep"
 version = "0.1.0"
 dependencies = [
  "memchr",
+ "proptest",
  "regex-automata",
  "regex-syntax",
+ "serde",
 ]
 
 [[package]]

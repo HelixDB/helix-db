@@ -546,6 +546,7 @@ class DslAstTests(unittest.TestCase):
         for family, stage in (
             ("vector", "validate_legacy_physical"),
             ("text", "validate_manifests"),
+            ("substring", "scan_partitions"),
         ):
             status = parse_index_operation_status(
                 {
@@ -1220,6 +1221,22 @@ class DslAstTests(unittest.TestCase):
         self.assertEqual(
             parsed(IndexSpec.edge_range_desc("FOLLOWS", "weight")),
             {"edge_range": {"label": "FOLLOWS", "property": "weight", "direction": "desc"}},
+        )
+        self.assertEqual(
+            parsed(IndexSpec.node_substring("Resource", "payload")),
+            {"node_substring": {"label": "Resource", "source": {"property": "payload"}}},
+        )
+        self.assertEqual(
+            parsed(IndexSpec.edgeSubstring("CALLS", "body")),
+            {"edge_substring": {"label": "CALLS", "source": {"property": "body"}}},
+        )
+        self.assertEqual(
+            parsed(IndexSpec.node_substring_all_strings("Resource")),
+            {"node_substring": {"label": "Resource", "source": "all_strings"}},
+        )
+        self.assertEqual(
+            parsed(IndexSpec.edgeSubstringAllStrings("CALLS")),
+            {"edge_substring": {"label": "CALLS", "source": "all_strings"}},
         )
 
     def test_query_requests(self) -> None:

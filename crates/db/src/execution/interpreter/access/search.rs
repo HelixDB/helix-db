@@ -11,6 +11,7 @@ mod input;
 mod limits;
 mod pending;
 mod storage;
+pub(in crate::execution::interpreter) mod substring;
 mod tenant;
 
 use super::super::*;

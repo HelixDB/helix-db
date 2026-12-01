@@ -70,6 +70,8 @@ pub enum IndexFamily {
     Vector,
     /// Text indexes.
     Text,
+    /// Substring indexes.
+    Substring,
 }
 
 /// Frozen lifecycle stage returned by operation status.

@@ -270,7 +270,7 @@ impl<'db> ExecutionContext<'db> {
     /// `decide` answers with the few predicates of one plan (the whole
     /// predicate and a residual), so whether a predicate always reads the
     /// record is computed once per distinct predicate reference, not per row.
-    async fn retain_rows<'p>(
+    pub(in crate::execution::interpreter) async fn retain_rows<'p>(
         &self,
         rows: Vec<ExecutionRow>,
         decide: impl Fn(&ExecutionRow) -> RowDecision<'p>,

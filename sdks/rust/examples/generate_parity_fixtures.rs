@@ -322,6 +322,7 @@ struct FixtureCoverage {
     query_param_types: BTreeSet<&'static str>,
     query_values: BTreeSet<&'static str>,
     grep_patterns: BTreeSet<&'static str>,
+    substring_sources: BTreeSet<&'static str>,
 }
 
 fn validate_fixture_coverage(fixtures: &[Fixture]) {
@@ -553,7 +554,14 @@ fn assert_complete_fixture_coverage(coverage: &FixtureCoverage) {
             "NodeText",
             "EdgeVector",
             "EdgeText",
+            "NodeSubstring",
+            "EdgeSubstring",
         ],
+    );
+    assert_variants(
+        "SubstringIndexSource",
+        &coverage.substring_sources,
+        &["Property", "AllStrings"],
     );
     assert_variants(
         "RangeIndexDirection",
@@ -1395,7 +1403,22 @@ fn visit_index_spec(spec: &IndexSpec, coverage: &mut FixtureCoverage) {
         IndexSpec::EdgeText { .. } => {
             coverage.index_specs.insert("EdgeText");
         }
+        IndexSpec::NodeSubstring { source, .. } => {
+            coverage.index_specs.insert("NodeSubstring");
+            visit_substring_source(source, coverage);
+        }
+        IndexSpec::EdgeSubstring { source, .. } => {
+            coverage.index_specs.insert("EdgeSubstring");
+            visit_substring_source(source, coverage);
+        }
     }
+}
+
+fn visit_substring_source(source: &SubstringIndexSource, coverage: &mut FixtureCoverage) {
+    coverage.substring_sources.insert(match source {
+        SubstringIndexSource::Property(_) => "Property",
+        SubstringIndexSource::AllStrings => "AllStrings",
+    });
 }
 
 fn visit_range_direction(direction: &RangeIndexDirection, coverage: &mut FixtureCoverage) {
@@ -3685,7 +3708,46 @@ fn json_only_fixtures() -> Vec<Fixture> {
         remaining_read_contract_fixture(),
         remaining_write_contract_fixture(),
         grep_contract_fixture(),
+        substring_index_contract_fixture(),
     ]
+}
+
+fn substring_index_contract_fixture() -> Fixture {
+    json_only(
+        "916-substring-index-shapes",
+        write_request(
+            write_batch()
+                .var_as(
+                    "node_substring",
+                    g().create_index_if_not_exists(IndexSpec::node_substring("ParityUser", "bio")),
+                )
+                .var_as(
+                    "edge_substring",
+                    g().create_index_if_not_exists(IndexSpec::edge_substring("FOLLOWS", "note")),
+                )
+                .var_as(
+                    "drop_node_substring",
+                    g().drop_index(IndexSpec::node_substring("ParityUser", "bio")),
+                )
+                .var_as(
+                    "node_substring_all",
+                    g().create_index_if_not_exists(IndexSpec::node_substring_all_strings(
+                        "ParityUser",
+                    )),
+                )
+                .var_as(
+                    "drop_edge_substring_all",
+                    g().drop_index(IndexSpec::edge_substring_all_strings("FOLLOWS")),
+                )
+                .returning([
+                    "node_substring",
+                    "edge_substring",
+                    "drop_node_substring",
+                    "node_substring_all",
+                    "drop_edge_substring_all",
+                ]),
+        ),
+    )
 }
 
 fn remaining_read_contract_fixture() -> Fixture {

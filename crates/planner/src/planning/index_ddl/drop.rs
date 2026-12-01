@@ -8,6 +8,7 @@ mod secondary;
 
 use helix_ast::index::IndexSpec;
 
+use super::shared;
 use crate::{error, ir};
 
 pub(in crate::planning) fn index_ddl_drop_spec(
@@ -42,6 +43,14 @@ pub(in crate::planning) fn index_ddl_drop_spec(
         IndexSpec::EdgeText {
             label, property, ..
         } => search::edge_text(label, property),
+        IndexSpec::NodeSubstring { label, source } => Ok(ir::IndexDdlDropSpec::NodeSubstring {
+            label: shared::label(label)?,
+            source: shared::substring_source(source)?,
+        }),
+        IndexSpec::EdgeSubstring { label, source } => Ok(ir::IndexDdlDropSpec::EdgeSubstring {
+            label: shared::label(label)?,
+            source: shared::substring_source(source)?,
+        }),
     }
 }
 

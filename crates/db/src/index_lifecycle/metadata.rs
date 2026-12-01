@@ -29,6 +29,13 @@ use super::{
 /// rewriting only this marker. Binaries that support at most version 7 fail
 /// on the unknown global key kind, and would also leave a dropped
 /// generation's rows behind, so they refuse it.
+///
+/// Version 9 ([`IndexStorageVersion::SUBSTRING_INDEXES`]) marks stores that
+/// may hold substring indexes: identity family `0x05`, definition tag
+/// `0x04`, queue family `0x03` and substring split blobs. It is never written
+/// at bootstrap: the transaction that creates the first substring index
+/// writes it, so a store without one stays at version 8 and can roll back.
+/// Binaries that support at most version 8 refuse it.
 pub(crate) const CURRENT_INDEX_STORAGE_VERSION: u16 = 0x0008;
 
 /// Decoded non-zero index storage format.
@@ -36,8 +43,10 @@ pub(crate) const CURRENT_INDEX_STORAGE_VERSION: u16 = 0x0008;
 pub(crate) struct IndexStorageVersion(u16);
 
 impl IndexStorageVersion {
+    /// The version bootstrap and the automatic moves write.
     pub(crate) const CURRENT: Self = Self::DROPPED_GENERATIONS;
-    pub(crate) const MAX_SUPPORTED: Self = Self::CURRENT;
+    /// The newest version this binary reads and writes.
+    pub(crate) const MAX_SUPPORTED: Self = Self::SUBSTRING_INDEXES;
     /// First version with equality bitmaps and the V4 cleanup marker. Older
     /// stores need the equality-bitmap migration; this and later versions
     /// share one equality layout.
@@ -53,6 +62,9 @@ impl IndexStorageVersion {
     /// First version that may hold dropped-generation entries. Below it a
     /// drop deletes its rows itself and writes no entry.
     pub(crate) const DROPPED_GENERATIONS: Self = Self(CURRENT_INDEX_STORAGE_VERSION);
+    /// First version that may hold substring indexes. Only the creation of
+    /// the first substring index writes it, in that index's transaction.
+    pub(crate) const SUBSTRING_INDEXES: Self = Self(0x0009);
 
     pub(crate) fn new(value: u16) -> Result<Self, crate::encoding::error::EncodingError> {
         if value == 0 {

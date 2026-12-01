@@ -89,13 +89,15 @@ pub use prefilter_benchmark::{
 pub(crate) use restricted::{
     RestrictedTextCandidates, RestrictedTextCandidatesBuilder, TextSearchScope,
 };
+#[cfg(any(test, feature = "index-lifecycle-testing"))]
+pub(crate) use split::open_split_directory_from_bytes;
 pub(crate) use split::{
     build_split_bundle, build_split_bundle_from_directory, decode_footer_cache_entry_bytes,
     open_split_directory_from_file, read_footer_cache_entry_from_file,
-    split_reference_layout_is_exact, validate_split_bundle_file,
+    split_reference_layout_is_exact, validate_split_bundle_file, BuiltTextSplit,
 };
 use storage_directory::StorageDirectory;
-use warmup::{FastFieldWarmupInfo, WarmupInfo};
+pub(crate) use warmup::{FastFieldWarmupInfo, WarmupInfo};
 
 fn create_tempdir(context: &str) -> Result<TempDir, HelixDbError> {
     let base = std::env::temp_dir();
@@ -937,7 +939,7 @@ async fn open_manifest_index(
     Ok((index, fields, reader))
 }
 
-async fn open_remote_split_index(
+pub(crate) async fn open_remote_split_index(
     store: &Arc<dyn ObjectStore>,
     db_path: &str,
     split_ref: &TextSplitRef,
@@ -1630,7 +1632,10 @@ fn collector_warmup_info() -> WarmupInfo {
     }
 }
 
-async fn execute_warmup(reader: &IndexReader, warmup_info: WarmupInfo) -> Result<(), HelixDbError> {
+pub(crate) async fn execute_warmup(
+    reader: &IndexReader,
+    warmup_info: WarmupInfo,
+) -> Result<(), HelixDbError> {
     let searcher = reader.searcher();
     let (_, _, _, _, _) = tokio::try_join!(
         warm_up_term_dict_fields(&searcher, &warmup_info),
@@ -1944,7 +1949,7 @@ pub(crate) fn search_pending_documents(
     Ok(hits)
 }
 
-fn build_reader(index: &Index) -> Result<IndexReader, HelixDbError> {
+pub(crate) fn build_reader(index: &Index) -> Result<IndexReader, HelixDbError> {
     let reader = index
         .reader_builder()
         .reload_policy(ReloadPolicy::Manual)

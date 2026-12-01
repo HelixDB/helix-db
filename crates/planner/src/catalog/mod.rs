@@ -7,6 +7,7 @@
 //! - `element`: node/edge and search-kind enums.
 //! - `property`: typed `(label, property)` keys for equality/range indexes.
 //! - `search`: typed search-index keys and tenant scoping.
+//! - `substring`: typed substring-index keys, sources and metadata.
 //! - `metadata`: physical index metadata stored in the snapshot.
 //! - `snapshot`: the immutable index catalog seen by the optimizer.
 //!
@@ -19,6 +20,7 @@ mod property;
 mod search;
 pub(crate) mod serde_hash_map;
 mod snapshot;
+mod substring;
 
 pub use element::{ElementKind, SearchIndexKind};
 pub use metadata::{
@@ -31,6 +33,7 @@ pub use property::{
 };
 pub use search::{EdgeSearchIndexKey, NodeSearchIndexKey, SearchIndexKey, SearchIndexScope};
 pub use snapshot::IndexCatalogSnapshot;
+pub use substring::{SubstringIndexKey, SubstringIndexMeta, SubstringSource, ALL_STRINGS_PROPERTY};
 
 #[cfg(test)]
 mod tests;

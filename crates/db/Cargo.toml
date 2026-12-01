@@ -184,3 +184,7 @@ required-features = ["production-scale"]
 [[test]]
 name = "index_lifecycle_contracts"
 required-features = ["index-lifecycle-testing"]
+
+[[test]]
+name = "production_substring_differential"
+required-features = ["index-lifecycle-testing"]

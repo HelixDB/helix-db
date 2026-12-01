@@ -142,7 +142,12 @@ pub(super) async fn run() {
     let mut secondary_cases = 0usize;
     let mut vector_cases = 0usize;
     let mut text_cases = 0usize;
-    for definition in family_shapes() {
+    // Substring late writes at every build stage run in the substring
+    // lifecycle contract, which checks the generation's exact documents.
+    for definition in family_shapes()
+        .into_iter()
+        .filter(|definition| !matches!(definition, ValidatedDynamicIndexDefinition::Substring(_)))
+    {
         match definition.family() {
             IndexDefinitionFamily::Secondary => {
                 for point in SecondaryLatePoint::ALL {
@@ -428,7 +433,9 @@ async fn run_case(
             );
         }
         ValidatedDynamicIndexDefinition::Secondary(_) => {}
-        ValidatedDynamicIndexDefinition::Vector(_) | ValidatedDynamicIndexDefinition::Text(_) => {
+        ValidatedDynamicIndexDefinition::Vector(_)
+        | ValidatedDynamicIndexDefinition::Text(_)
+        | ValidatedDynamicIndexDefinition::Substring(_) => {
             assert_ne!(
                 reentered,
                 IndexOperationStage::CatchUp,
@@ -709,7 +716,8 @@ fn fixture_properties_with_tenant(
                 FixtureValue::Inserted => vec![0.2, -1.0, 0.1],
             },
         ),
-        ValidatedDynamicIndexDefinition::Text(_) => Property::string(
+        ValidatedDynamicIndexDefinition::Text(_)
+        | ValidatedDynamicIndexDefinition::Substring(_) => Property::string(
             INDEX_PROPERTY,
             match value {
                 FixtureValue::Initial(ordinal) => {
@@ -728,6 +736,7 @@ fn fixture_properties_with_tenant(
             definition.tenant_property().is_some()
         }
         ValidatedDynamicIndexDefinition::Text(definition) => definition.tenant_property().is_some(),
+        ValidatedDynamicIndexDefinition::Substring(_) => false,
     };
     if partitioned {
         properties.push(Property::string(
@@ -772,6 +781,9 @@ async fn mutate_entity(
             enqueue_search_mutation(db, scope, element_kind, entity_id, before, after)
                 .await
                 .expect("late vector/text mutation enqueues with its source row");
+        }
+        ValidatedDynamicIndexDefinition::Substring(_) => {
+            panic!("the all-index validation matrix has no substring family")
         }
     }
 }
@@ -932,6 +944,9 @@ async fn assert_active_results(
                 [stable_id],
             )
             .await;
+        }
+        ValidatedDynamicIndexDefinition::Substring(_) => {
+            panic!("the all-index validation matrix has no substring family")
         }
     }
 }
@@ -1197,6 +1212,9 @@ fn search_index_plan(
         ),
         ValidatedDynamicIndexDefinition::Secondary(_) => {
             panic!("secondary validation uses exact physical reads")
+        }
+        ValidatedDynamicIndexDefinition::Substring(_) => {
+            panic!("the all-index validation matrix has no substring family")
         }
     };
     let tenant = tenant_property.map_or(ir::SearchTenantPlan::Unscoped, |property| {

@@ -654,7 +654,8 @@ mod tests {
                 VectorGenerationDescriptor::for_definition(definition)
             }
             ValidatedDynamicIndexDefinition::Secondary(_)
-            | ValidatedDynamicIndexDefinition::Text(_) => unreachable!(),
+            | ValidatedDynamicIndexDefinition::Text(_)
+            | ValidatedDynamicIndexDefinition::Substring(_) => unreachable!(),
         };
         let physical_index_id = VectorPhysicalIndexId::new(29).unwrap();
         let operation_id = IndexOperationId::new_v4();

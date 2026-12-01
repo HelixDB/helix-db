@@ -53,6 +53,13 @@ pub(in crate::exec) fn node_access_cost(
                 profile,
                 contracts::node_access_hard_upper_bound(source).map(|rows| rows as u64),
             )),
+        // Priced as the scan it may choose at runtime: the index only ever
+        // spares rows.
+        ir::NodeAccessPlan::SubstringFilter(filter) => node_access_cost(filter.scope(), profile)
+            .serial(predicate_cost_for_rows(
+                profile,
+                contracts::node_access_hard_upper_bound(filter.scope()).map(|rows| rows as u64),
+            )),
         // Each branch reads its index set; residual branches then filter
         // their own rows. Branches run concurrently.
         ir::NodeAccessPlan::BranchResidualUnion(branches) => profile.parallel_reads(
@@ -109,6 +116,13 @@ pub(in crate::exec) fn edge_access_cost(
             .serial(predicate_cost_for_rows(
                 profile,
                 contracts::edge_access_hard_upper_bound(source).map(|rows| rows as u64),
+            )),
+        // Priced as the scan it may choose at runtime: the index only ever
+        // spares rows.
+        ir::EdgeAccessPlan::SubstringFilter(filter) => edge_access_cost(filter.scope(), profile)
+            .serial(predicate_cost_for_rows(
+                profile,
+                contracts::edge_access_hard_upper_bound(filter.scope()).map(|rows| rows as u64),
             )),
         // Each branch reads its index set; residual branches then filter
         // their own rows. Branches run concurrently.

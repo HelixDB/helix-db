@@ -107,3 +107,62 @@ fn take_index_state(decoder: &mut ValueDecoder<'_>) -> Result<IndexStateV2, Enco
         unknown => Err(unknown_discriminant("index state", unknown)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index_lifecycle::{
+        IndexElementKind, IndexGenerationId, IndexId, IndexIdentityFamily, IndexOperationId,
+        IndexRevision, IndexStateTransition, PhysicalGeneration, SubstringSource,
+        ValidatedDynamicIndexDefinition, ValidatedSubstringIndexDefinition,
+    };
+
+    fn substring_record(source: SubstringSource) -> IndexRecordV2 {
+        IndexRecordV2::building(
+            IndexId::new(7).unwrap(),
+            ValidatedDynamicIndexDefinition::Substring(
+                ValidatedSubstringIndexDefinition::try_new(
+                    IndexElementKind::Node,
+                    "Resource",
+                    source,
+                    helix_grep::gram::Scheme::V1,
+                )
+                .unwrap(),
+            ),
+            IndexRevision::initial(),
+            PhysicalGeneration::Text {
+                generation: IndexGenerationId::initial(),
+            },
+            IndexOperationId::from_bytes([3; 16]).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn substring_records_round_trip_on_the_text_physical_lifecycle() {
+        let property = SubstringSource::Property(
+            crate::index_lifecycle::IndexComponent::try_new("property", "payload").unwrap(),
+        );
+        for source in [property, SubstringSource::AllStrings] {
+            let building = substring_record(source);
+            let active = building.transition(IndexStateTransition::Activate).unwrap();
+            for record in [building, active] {
+                assert_eq!(record.identity().family(), IndexIdentityFamily::Substring);
+                let decoded = decode_index_record(&encode_index_record(&record)).unwrap();
+                assert_eq!(decoded, record);
+            }
+        }
+    }
+
+    #[test]
+    fn substring_record_with_a_text_identity_is_rejected() {
+        const IDENTITY_FAMILY_OFFSET: usize = U8_LEN + U8_LEN + U64_LEN;
+        let mut encoded =
+            encode_index_record(&substring_record(SubstringSource::AllStrings)).to_vec();
+        assert_eq!(encoded[IDENTITY_FAMILY_OFFSET], 0x05);
+        encoded[IDENTITY_FAMILY_OFFSET] = IndexIdentityFamily::Text as u8;
+        assert!(decode_index_record(&encoded).is_err());
+        encoded[IDENTITY_FAMILY_OFFSET] = 0x06;
+        assert!(decode_index_record(&encoded).is_err());
+    }
+}

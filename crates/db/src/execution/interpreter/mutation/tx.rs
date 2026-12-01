@@ -391,6 +391,7 @@ impl<'db> ExecutionContext<'db> {
             return Ok(crate::query_resources::CommitTimings {
                 commit,
                 durable: None,
+                substring: None,
             });
         }
         let crate::HelixStorage::Writer(writer) = self.db.storage() else {
@@ -417,6 +418,7 @@ impl<'db> ExecutionContext<'db> {
         Ok(crate::query_resources::CommitTimings {
             commit,
             durable: Some(durable_started.elapsed()),
+            substring: None,
         })
     }
 }
@@ -584,7 +586,8 @@ mod additional_tests {
                     ValidatedDynamicIndexDefinition::Text(_) => {
                         PhysicalGeneration::Text { generation }
                     }
-                    ValidatedDynamicIndexDefinition::Secondary(_) => {
+                    ValidatedDynamicIndexDefinition::Secondary(_)
+                    | ValidatedDynamicIndexDefinition::Substring(_) => {
                         panic!("fixture only builds vector and text records")
                     }
                 };

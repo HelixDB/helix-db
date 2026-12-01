@@ -30,11 +30,12 @@ use super::{
     IndexCursor, IndexDdlReceipt, IndexDefinitionFamily, IndexElementKind, IndexGenerationId,
     IndexOperationExecutionState, IndexOperationFamily, IndexOperationKind, IndexOperationProgress,
     IndexOperationRecord, IndexOperationRevision, IndexRecordV2, IndexRevision,
-    IndexStateTransition, IndexStateV2, IndexV2MetadataValue, NoCursorProgress, OperationCounters,
-    PhysicalGeneration, PrefixScanProgress, SecondaryBuildProgress, SecondaryBuildStage,
-    SecondaryCleanupProgress, SourceScanProgress, TextBuildProgress, TextBuildStage,
-    TextCleanupProgress, ValidatedDynamicIndexDefinition, VectorBuildProgress, VectorBuildStage,
-    VectorCleanupProgress, VectorGenerationDescriptor, VectorPhysicalIndexId,
+    IndexStateTransition, IndexStateV2, IndexStorageVersion, IndexV2MetadataValue,
+    NoCursorProgress, OperationCounters, PhysicalGeneration, PrefixScanProgress,
+    SecondaryBuildProgress, SecondaryBuildStage, SecondaryCleanupProgress, SourceScanProgress,
+    TextBuildProgress, TextBuildStage, TextCleanupProgress, ValidatedDynamicIndexDefinition,
+    VectorBuildProgress, VectorBuildStage, VectorCleanupProgress, VectorGenerationDescriptor,
+    VectorPhysicalIndexId,
 };
 
 /// Valid initial BUILD checkpoint supplied by a family source scanner.
@@ -326,6 +327,9 @@ async fn create_index_operation_in_transaction_with_physical(
         },
     };
 
+    if matches!(definition, ValidatedDynamicIndexDefinition::Substring(_)) {
+        admit_substring_indexes(&transaction).await?;
+    }
     let operation_id = super::repository::allocate_operation_id(&transaction, scope).await?;
     let physical =
         physical_generation(&transaction, &definition, generation, vector_physical).await?;
@@ -386,6 +390,40 @@ async fn create_index_operation_in_transaction_with_physical(
         index_id,
         generation,
     })
+}
+
+/// Raises the store to [`IndexStorageVersion::SUBSTRING_INDEXES`] in the
+/// transaction that writes a substring index record.
+///
+/// The marker read is conflict-tracked, so concurrent first creates
+/// serialise: the later commit conflicts, and a retry finds version 9 and
+/// writes nothing. Only stores at
+/// [`IndexStorageVersion::DROPPED_GENERATIONS`] move: version 9 includes
+/// version 8, which only a migration-authorized open admits.
+async fn admit_substring_indexes(transaction: &DbTransaction) -> Result<()> {
+    let version = crate::migrations::startup::storage_version(transaction).await?;
+    if version >= IndexStorageVersion::SUBSTRING_INDEXES {
+        return Ok(());
+    }
+    if version < IndexStorageVersion::DROPPED_GENERATIONS {
+        return Err(HelixDbError::WriterMigrationRequired {
+            requirement: crate::error::WriterMigrationRequirement::StorageVersion {
+                found: version.get(),
+                target: IndexStorageVersion::DROPPED_GENERATIONS.get(),
+            },
+        });
+    }
+    Mutation::put(
+        transaction,
+        IndexKey::Global {
+            kind: GlobalKey::StorageVersion,
+        }
+        .to_bytes(),
+        encode_metadata_value(&IndexV2MetadataValue::StorageVersion(
+            IndexStorageVersion::SUBSTRING_INDEXES,
+        )),
+    )?;
+    Ok(())
 }
 
 /// Selects the family checkpoint from one transactionally captured source cut.
@@ -676,7 +714,8 @@ async fn physical_generation(
                 },
             }
         }
-        ValidatedDynamicIndexDefinition::Text(_) => PhysicalGeneration::Text { generation },
+        ValidatedDynamicIndexDefinition::Text(_)
+        | ValidatedDynamicIndexDefinition::Substring(_) => PhysicalGeneration::Text { generation },
     })
 }
 
@@ -939,6 +978,180 @@ mod tests {
             )
             .await;
         }
+        db.close().await.expect("database closes");
+    }
+
+    fn substring(label: &str) -> ValidatedDynamicIndexDefinition {
+        ValidatedDynamicIndexDefinition::Substring(
+            crate::index_lifecycle::ValidatedSubstringIndexDefinition::property(
+                IndexElementKind::Node,
+                label,
+                "payload",
+                helix_grep::gram::Scheme::V1,
+            )
+            .expect("substring fixture definition"),
+        )
+    }
+
+    async fn storage_version(db: &Db) -> IndexStorageVersion {
+        crate::migrations::startup::storage_version(db)
+            .await
+            .expect("storage marker reads")
+    }
+
+    /// S1: version 9 is written only by the transaction that creates a
+    /// substring index, after a conflict-tracked read of the marker, and
+    /// only over version 8.
+    #[tokio::test]
+    async fn substring_creates_admit_version_nine_in_their_own_commit() {
+        let db = test_db("lifecycle-substring-version").await;
+        let scope = DataScope::LegacyUnscoped;
+        let create = |definition: ValidatedDynamicIndexDefinition| {
+            let db = &db;
+            async move {
+                let progress = initial_progress(scope, &definition);
+                create_index_operation(
+                    db,
+                    scope,
+                    definition,
+                    helix_planner::ir::IndexCreateMode::ErrorIfExists,
+                    progress,
+                )
+                .await
+            }
+        };
+
+        // A store its writer has not admitted to version 8 refuses, and the
+        // refused create writes nothing.
+        let before = storage_version(&db).await;
+        assert!(before < IndexStorageVersion::DROPPED_GENERATIONS);
+        let refused = create(substring("Early")).await.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                HelixDbError::WriterMigrationRequired {
+                    requirement: crate::error::WriterMigrationRequirement::StorageVersion {
+                        found,
+                        target,
+                    },
+                } if found == before.get() && target == IndexStorageVersion::DROPPED_GENERATIONS.get()
+            ),
+            "{refused:?}"
+        );
+        assert!(super::super::repository::load_index_record(
+            &db,
+            scope,
+            &substring("Early").identity()
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert_eq!(storage_version(&db).await, before);
+
+        crate::index_lifecycle::dropped::admit_fixture(&db).await;
+        // Other families leave version 8 alone.
+        let secondary = ValidatedDynamicIndexDefinition::try_from(
+            SecondaryIndexDefinition::node_equality("Resource", "tenant")
+                .expect("secondary definition"),
+        )
+        .expect("validated secondary definition");
+        create(secondary).await.expect("secondary create commits");
+        assert_eq!(
+            storage_version(&db).await,
+            IndexStorageVersion::DROPPED_GENERATIONS
+        );
+
+        // A create that read version 8 cannot commit over a concurrent move.
+        let stale = db
+            .begin(IsolationLevel::SerializableSnapshot)
+            .await
+            .unwrap();
+        let concurrent = db
+            .begin(IsolationLevel::SerializableSnapshot)
+            .await
+            .unwrap();
+        Mutation::put(
+            &concurrent,
+            IndexKey::Global {
+                kind: GlobalKey::StorageVersion,
+            }
+            .to_bytes(),
+            encode_metadata_value(&IndexV2MetadataValue::StorageVersion(
+                IndexStorageVersion::SUBSTRING_INDEXES,
+            )),
+        )
+        .unwrap();
+        concurrent.commit().await.unwrap();
+        let conflicted = create_index_operation_in_transaction(
+            stale,
+            scope,
+            substring("Stale"),
+            helix_planner::ir::IndexCreateMode::ErrorIfExists,
+            initial_progress(scope, &substring("Stale")),
+            &execution_control::ExecutionControl::unlimited(),
+        )
+        .await
+        .unwrap_err();
+        assert!(conflicted.is_transaction_conflict(), "{conflicted:?}");
+        crate::index_lifecycle::dropped::admit_fixture(&db).await;
+
+        // Concurrent first creates serialise: the later one conflicts, and
+        // its retry finds version 9 already written.
+        let first = db
+            .begin(IsolationLevel::SerializableSnapshot)
+            .await
+            .unwrap();
+        let second = db
+            .begin(IsolationLevel::SerializableSnapshot)
+            .await
+            .unwrap();
+        let receipt = create_index_operation_in_transaction(
+            first,
+            scope,
+            substring("First"),
+            helix_planner::ir::IndexCreateMode::ErrorIfExists,
+            initial_progress(scope, &substring("First")),
+            &execution_control::ExecutionControl::unlimited(),
+        )
+        .await
+        .expect("the first substring create commits");
+        let IndexDdlReceipt::Accepted { operation_id, .. } = receipt else {
+            panic!("a new substring index is accepted: {receipt:?}");
+        };
+        assert_eq!(
+            storage_version(&db).await,
+            IndexStorageVersion::SUBSTRING_INDEXES
+        );
+        let operation = outbox::read_operation(&db, scope, operation_id)
+            .await
+            .unwrap()
+            .expect("the build operation committed with the marker");
+        assert_eq!(operation.family(), IndexOperationFamily::Text);
+        assert_eq!(operation.identity(), &substring("First").identity());
+        assert!(matches!(
+            operation.progress(),
+            IndexOperationProgress::TextBuild(TextBuildProgress::Constructing(
+                TextBuildStage::ScanSource(_)
+            ))
+        ));
+        let conflicted = create_index_operation_in_transaction(
+            second,
+            scope,
+            substring("Second"),
+            helix_planner::ir::IndexCreateMode::ErrorIfExists,
+            initial_progress(scope, &substring("Second")),
+            &execution_control::ExecutionControl::unlimited(),
+        )
+        .await
+        .unwrap_err();
+        assert!(conflicted.is_transaction_conflict(), "{conflicted:?}");
+        create(substring("Second"))
+            .await
+            .expect("the retried create commits at version 9");
+        assert_eq!(
+            storage_version(&db).await,
+            IndexStorageVersion::SUBSTRING_INDEXES
+        );
         db.close().await.expect("database closes");
     }
 

@@ -51,6 +51,7 @@ use super::{
 };
 
 mod all_index_validation;
+mod substring_lifecycle;
 mod sustained_secondary_writes;
 mod text_build_reconciliation;
 
@@ -1699,6 +1700,10 @@ pub(super) async fn run_text_build_reconciliation() {
 }
 
 /// Runs secondary builds that must activate while public writes never stop.
+pub(super) async fn run_substring_lifecycle() {
+    substring_lifecycle::run().await;
+}
+
 pub(super) async fn run_secondary_sustained_writes() {
     sustained_secondary_writes::run().await;
 }
@@ -2356,7 +2361,8 @@ impl PublicBoundaryShape {
                 Some(Self::Secondary(definition))
             }
             ValidatedDynamicIndexDefinition::Vector(definition) => Some(Self::Vector(definition)),
-            ValidatedDynamicIndexDefinition::Text(_) => None,
+            ValidatedDynamicIndexDefinition::Text(_)
+            | ValidatedDynamicIndexDefinition::Substring(_) => None,
         }
     }
 
@@ -3040,7 +3046,9 @@ async fn assert_late_work_at_least(
         ValidatedDynamicIndexDefinition::Secondary(_) => {
             assert_build_delta_count_at_least(db, scope, definition, minimum).await;
         }
-        ValidatedDynamicIndexDefinition::Vector(_) | ValidatedDynamicIndexDefinition::Text(_) => {
+        ValidatedDynamicIndexDefinition::Vector(_)
+        | ValidatedDynamicIndexDefinition::Text(_)
+        | ValidatedDynamicIndexDefinition::Substring(_) => {
             assert_queued_operations_at_least(db, scope, definition, minimum).await;
         }
     }
@@ -4565,6 +4573,16 @@ fn representative_families() -> Vec<ValidatedDynamicIndexDefinition> {
             .expect("text matrix definition validates")
             .try_into()
             .expect("text matrix definition converts"),
+        // A substring index on the same rows, on the text lifecycle.
+        ValidatedDynamicIndexDefinition::Substring(
+            crate::index_lifecycle::ValidatedSubstringIndexDefinition::property(
+                IndexElementKind::Node,
+                "MatrixText",
+                "value",
+                helix_grep::gram::Scheme::V1,
+            )
+            .expect("substring matrix definition validates"),
+        ),
     ]
 }
 
@@ -4667,6 +4685,26 @@ fn family_shapes() -> Vec<ValidatedDynamicIndexDefinition> {
                     definitions.push(definition.try_into().expect("text shape converts to V2"));
                 }
             }
+        }
+    }
+    for element_kind in [IndexElementKind::Node, IndexElementKind::Edge] {
+        for source in [
+            crate::index_lifecycle::SubstringSource::Property(
+                crate::index_lifecycle::IndexComponent::try_new("property", "value")
+                    .expect("substring shape property validates"),
+            ),
+            crate::index_lifecycle::SubstringSource::AllStrings,
+        ] {
+            let all_strings = source == crate::index_lifecycle::SubstringSource::AllStrings;
+            definitions.push(ValidatedDynamicIndexDefinition::Substring(
+                crate::index_lifecycle::ValidatedSubstringIndexDefinition::try_new(
+                    element_kind,
+                    format!("ShapeSubstring{element_kind:?}{all_strings}"),
+                    source,
+                    helix_grep::gram::Scheme::V1,
+                )
+                .expect("substring shape validates"),
+            ));
         }
     }
     definitions
