@@ -27,4 +27,6 @@ url = "2.5"
 uuid = { version = "1.18.0", features = ["v4", "v7", "fast-rng"] }
 
 [dev-dependencies]
+helix-ast = { workspace = true, features = ["test-utils"] }
+proptest = "1"
 tokio = { version = "1.47", features = ["macros", "rt-multi-thread"] }

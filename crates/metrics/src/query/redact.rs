@@ -24,6 +24,7 @@ use serde_json::{Map, Value};
 
 /// The snake_case names of the `helix_ast::value::PropertyValue` variants
 /// that carry a literal. `null` carries nothing and serializes as a string.
+/// A test matches every variant exhaustively against this list.
 const REDACTED_KINDS: [&str; 13] = [
     "bool",
     "i64",
@@ -383,7 +384,7 @@ impl ser::SerializeStructVariant for Variant<Object> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
 
     use super::*;
 
@@ -460,6 +461,48 @@ mod tests {
             value.serialize(Redactor).expect("serialized").to_string(),
             r#"{"alpha":{"a":3,"b":2,"y":4,"z":1},"mid":[{"alpha":{},"mid":[],"zeta":2}],"zeta":1}"#
         );
+    }
+
+    /// Ties [`REDACTED_KINDS`] to `PropertyValue`: a new variant fails to
+    /// compile here until its kind is listed, and the oracle cannot catch a
+    /// missing kind because the old pipeline copied the same list.
+    #[test]
+    fn every_property_value_literal_is_redacted_to_its_kind() {
+        use helix_ast::value::PropertyValue;
+
+        let kinds = helix_ast::testing::property_values()
+            .into_iter()
+            .filter_map(|value| {
+                // No `_` arm, so every variant must be named.
+                let kind = match &value {
+                    PropertyValue::Null => None,
+                    PropertyValue::Bool(_) => Some("bool"),
+                    PropertyValue::I64(_) => Some("i64"),
+                    PropertyValue::DateTime(_) => Some("date_time"),
+                    PropertyValue::F64(_) => Some("f64"),
+                    PropertyValue::F32(_) => Some("f32"),
+                    PropertyValue::String(_) => Some("string"),
+                    PropertyValue::Bytes(_) => Some("bytes"),
+                    PropertyValue::I64Array(_) => Some("i64_array"),
+                    PropertyValue::F64Array(_) => Some("f64_array"),
+                    PropertyValue::F32Array(_) => Some("f32_array"),
+                    PropertyValue::StringArray(_) => Some("string_array"),
+                    PropertyValue::Array(_) => Some("array"),
+                    PropertyValue::Object(_) => Some("object"),
+                };
+                let expected = kind.map_or_else(
+                    || Value::from("null"),
+                    |kind| serde_json::json!({"redacted_property_value": kind}),
+                );
+                assert_eq!(
+                    value.serialize(Redactor).expect("serialized"),
+                    expected,
+                    "{value:?}"
+                );
+                kind
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(kinds, REDACTED_KINDS.into_iter().collect::<BTreeSet<_>>());
     }
 
     #[test]

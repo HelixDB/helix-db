@@ -7,6 +7,8 @@ use uuid::{Uuid, Version};
 
 use crate::{attribution, telemetry};
 
+#[cfg(test)]
+mod oracle;
 mod redact;
 pub mod transport;
 
