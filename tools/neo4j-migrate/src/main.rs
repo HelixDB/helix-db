@@ -82,7 +82,8 @@ struct Conn {
     /// Float lists at least this long are stored as f32 vectors (0 = off).
     #[arg(long, env = "VECTOR_MIN_DIMS", default_value_t = 64, global = true)]
     vector_min_dims: usize,
-    /// Properties always stored as f32 vectors.
+    /// `Label.property` pairs always stored as f32 vectors (Neo4j vector
+    /// indexes are added automatically).
     #[arg(long, env = "VECTOR_PROPERTIES", value_delimiter = ',', global = true)]
     vector_properties: Vec<String>,
     /// Emit JSON logs.
@@ -101,6 +102,9 @@ enum Command {
     },
     /// Print the stored checkpoint.
     Status,
+    /// After cutover (source read-only, replay stopped): make mirrored
+    /// uniqueness constraints unique in Helix.
+    Finalize,
 }
 
 #[derive(Args)]
@@ -149,7 +153,7 @@ async fn main() -> anyhow::Result<()> {
     let conn = &cli.conn;
     let concurrency = match &cli.command {
         Command::Run(args) => args.concurrency,
-        Command::Verify { .. } | Command::Status => 4,
+        Command::Verify { .. } | Command::Status | Command::Finalize => 4,
     };
     let sink = Sink::new(SinkConfig {
         url: conn.helix_url.clone(),
@@ -160,6 +164,16 @@ async fn main() -> anyhow::Result<()> {
         retry_budget: Duration::from_secs(600),
     })?;
     let policy = LabelPolicy::new(conn.label_priority.clone(), conn.unlabeled_label.clone());
+    let vectors = conn.vector_properties.iter().try_fold(
+        VectorPolicy::new(conn.vector_min_dims),
+        |mut policy, pair| {
+            let Some((label, property)) = pair.split_once('.') else {
+                anyhow::bail!("--vector-properties takes Label.property, got `{pair}`");
+            };
+            policy.force(label.to_string(), property.to_string());
+            Ok(policy)
+        },
+    )?;
     let source = || {
         Source::connect(
             SourceConfig {
@@ -170,7 +184,7 @@ async fn main() -> anyhow::Result<()> {
                 fetch_size: 2_000,
                 max_connections: concurrency + 4,
             },
-            VectorPolicy::new(conn.vector_min_dims, conn.vector_properties.clone()),
+            vectors.clone(),
         )
     };
     match cli.command {
@@ -220,12 +234,17 @@ async fn main() -> anyhow::Result<()> {
             result
         }
         Command::Verify { sample } => {
-            let source = source().await?;
-            let schema = source.discover().await?;
-            let report = verify::run(&source, &sink, &policy, schema.node_id_end, sample).await?;
+            let mut source = source().await?;
+            source.force_index_vectors(&source.discover().await?.indexes);
+            let node_id_end = source.node_id_end().await?;
+            let report = verify::run(&source, &sink, &policy, node_id_end, sample).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             anyhow::ensure!(report.ok(), "verification found differences");
             Ok(())
+        }
+        Command::Finalize => {
+            let source = source().await?;
+            helix_neo4j_migrate::indexes::finalize(&sink, &source.discover().await?.indexes).await
         }
         Command::Status => {
             match migrate::load_state(&sink, &conn.state_key).await? {

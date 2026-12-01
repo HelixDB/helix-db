@@ -35,7 +35,7 @@ sleep 1
 rm -rf "$OUT" && mkdir -p "$OUT/data"
 start_server
 
-/work/venv/bin/python live_writer.py --scale "$SCALE" --tps "$TPS" --duration "$DURATION" \
+/work/venv/bin/python live_writer.py --uri "bolt://${NEO4J_URI:-localhost:7687}" --scale "$SCALE" --tps "$TPS" --duration "$DURATION" \
   --json "$OUT/live.json" >"$OUT/live.log" 2>&1 &
 WRITER=$!
 sleep 3

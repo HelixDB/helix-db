@@ -171,22 +171,35 @@ pub fn resolve_nodes(ids: &IdsByLabel) -> QueryRequest {
     QueryRequest::read(batch.returning(names)).with_query_name("neo4j_migrate_resolve_nodes")
 }
 
-/// Create snapshot edges between already-resolved Helix node ids.
-pub fn create_edges(edges: &[(&RelRecord, NodeId, NodeId)]) -> QueryRequest {
+/// Create snapshot edges between already-resolved Helix node ids. `guarded`
+/// skips each edge whose id already exists, checked in the same transaction.
+pub fn create_edges(edges: &[(&RelRecord, NodeId, NodeId)], guarded: bool) -> QueryRequest {
     let entries = edges
         .iter()
-        .map(|(rel, from, to)| {
-            entry(
-                None,
-                None,
-                g().n(NodeRef::id(*from))
-                    .add_e(
-                        rel.rel_type.as_str(),
-                        NodeRef::id(*to),
-                        props_vec(&edge_properties(rel)),
-                    )
-                    .into_ast(),
-            )
+        .enumerate()
+        .flat_map(|(i, (rel, from, to))| {
+            let create = g()
+                .n(NodeRef::id(*from))
+                .add_e(
+                    rel.rel_type.as_str(),
+                    NodeRef::id(*to),
+                    props_vec(&edge_properties(rel)),
+                )
+                .into_ast();
+            match guarded {
+                false => vec![entry(None, None, create)],
+                true => {
+                    let existing = format!("e{i}");
+                    vec![
+                        entry(
+                            Some(existing.clone()),
+                            None,
+                            lookup_edge(&rel.rel_type, &rel.element_id).into_ast(),
+                        ),
+                        entry(None, Some(BatchCondition::VarEmpty(existing)), create),
+                    ]
+                }
+            }
         })
         .collect();
     QueryRequest::write(WriteBatch {
@@ -234,9 +247,11 @@ fn apply_edge_changes(
     t
 }
 
-/// One atomic CDC replay request: every step in order, then the checkpoint
-/// cursor. Committing data and cursor together makes replay exactly-once.
-pub fn replay(steps: &[Step], state_key: &str, cursor: &str) -> QueryRequest {
+/// One atomic CDC replay request: every step in order, then (if given) the
+/// checkpoint cursor. Committing data and cursor together makes replay
+/// exactly-once; requests without a cursor must only hold idempotent steps of
+/// an event whose cursor commits later.
+pub fn replay(steps: &[Step], state_key: &str, cursor: Option<&str>) -> QueryRequest {
     let mut entries = Vec::new();
     let mut var = 0usize;
     let mut fresh = || {
@@ -346,29 +361,65 @@ pub fn replay(steps: &[Step], state_key: &str, cursor: &str) -> QueryRequest {
             }
         }
     }
-    let st = fresh();
-    entries.push(entry(
-        Some(st.clone()),
+    let returns = match cursor {
+        Some(cursor) => {
+            entries.extend(cursor_entries(&fresh(), state_key, cursor));
+            vec!["cursor".to_string()]
+        }
+        None => Vec::new(),
+    };
+    QueryRequest::write(WriteBatch { entries, returns }).with_query_name("neo4j_migrate_cdc")
+}
+
+/// Entries that move the stored CDC cursor; the `cursor` variable holds the
+/// number of checkpoint nodes updated (1).
+fn cursor_entries(var: &str, state_key: &str, cursor: &str) -> [BatchEntry; 2] {
+    [
+        entry(
+            Some(var.to_string()),
+            None,
+            g().n_with_label_where(
+                STATE_LABEL,
+                Predicate::eq(STATE_KEY, PropertyValue::String(state_key.to_string())),
+            )
+            .into_ast(),
+        ),
+        entry(
+            Some("cursor".to_string()),
+            None,
+            g().n(NodeRef::var(var))
+                .set_property("cdc_cursor", PropertyValue::String(cursor.to_string()))
+                .count()
+                .into_ast(),
+        ),
+    ]
+}
+
+/// Label of dead-lettered CDC events.
+pub const REJECTED_LABEL: &str = "_HelixMigrationRejected";
+
+/// Record a CDC event Helix refused and move the cursor past it, atomically.
+pub fn reject(state_key: &str, cursor: &str, steps: &str, error: &str) -> QueryRequest {
+    let mut entries = vec![entry(
         None,
-        g().n_with_label_where(
-            STATE_LABEL,
-            Predicate::eq(STATE_KEY, PropertyValue::String(state_key.to_string())),
+        None,
+        g().add_n(
+            REJECTED_LABEL,
+            vec![
+                ("state_key", PropertyValue::String(state_key.to_string())),
+                ("cursor", PropertyValue::String(cursor.to_string())),
+                ("steps", PropertyValue::String(steps.to_string())),
+                ("error", PropertyValue::String(error.to_string())),
+            ],
         )
         .into_ast(),
-    ));
-    entries.push(entry(
-        Some("cursor".to_string()),
-        None,
-        g().n(NodeRef::var(st))
-            .set_property("cdc_cursor", PropertyValue::String(cursor.to_string()))
-            .count()
-            .into_ast(),
-    ));
+    )];
+    entries.extend(cursor_entries("state", state_key, cursor));
     QueryRequest::write(WriteBatch {
         entries,
         returns: vec!["cursor".to_string()],
     })
-    .with_query_name("neo4j_migrate_cdc")
+    .with_query_name("neo4j_migrate_reject")
 }
 
 fn apply_node_changes_from(
@@ -423,6 +474,26 @@ pub fn create_index(spec: IndexSpec) -> QueryRequest {
             .returning(["index"]),
     )
     .with_query_name("neo4j_migrate_create_index")
+}
+
+/// Drop an index. Response variable `index` holds the lifecycle receipt.
+pub fn drop_index(spec: IndexSpec) -> QueryRequest {
+    QueryRequest::write(
+        write_batch()
+            .var_as("index", g().drop_index(spec))
+            .returning(["index"]),
+    )
+    .with_query_name("neo4j_migrate_drop_index")
+}
+
+/// Abort an index build. Response variable `op`.
+pub fn abort_index_operation(operation_id: &str) -> QueryRequest {
+    QueryRequest::write(
+        write_batch()
+            .var_as("op", g().abort_index_operation(operation_id))
+            .returning(["op"]),
+    )
+    .with_query_name("neo4j_migrate_abort_index")
 }
 
 /// Read an index operation's status. Response variable `op`.
@@ -528,19 +599,23 @@ pub fn fetch_nodes(label: &str, ids: Vec<String>) -> QueryRequest {
     .with_query_name("neo4j_migrate_fetch_nodes")
 }
 
-/// Fetch every property of the edges with these ids under a type (`rows`).
+/// Fetch every property of the edges with these ids under a type (`rows`),
+/// and their endpoint node ids (`ends`: `$from`, `$to`, `_neo4j_id`).
 pub fn fetch_edges(rel_type: &str, ids: Vec<String>) -> QueryRequest {
+    let edges = || {
+        g().e_with_label_where(
+            rel_type,
+            Predicate::is_in(NEO4J_ID, PropertyValue::StringArray(ids.clone())),
+        )
+    };
     QueryRequest::read(
         read_batch()
+            .var_as("rows", edges().value_map(None::<Vec<String>>))
             .var_as(
-                "rows",
-                g().e_with_label_where(
-                    rel_type,
-                    Predicate::is_in(NEO4J_ID, PropertyValue::StringArray(ids)),
-                )
-                .value_map(None::<Vec<String>>),
+                "ends",
+                edges().value_map(Some(vec!["$from", "$to", NEO4J_ID])),
             )
-            .returning(["rows"]),
+            .returning(["rows", "ends"]),
     )
     .with_query_name("neo4j_migrate_fetch_edges")
 }
@@ -582,7 +657,7 @@ mod tests {
             label: "Doc".into(),
             element_id: "4:db:1".into(),
         }];
-        let body = json(&replay(&steps, "neo4j", "CURSOR"));
+        let body = json(&replay(&steps, "neo4j", Some("CURSOR")));
         let entries = body["query"]["write"]["entries"].as_array().unwrap();
         // lookup, guarded drop, state lookup, cursor write
         assert_eq!(entries.len(), 4);
@@ -614,7 +689,7 @@ mod tests {
             set: Properties::from([("w".to_string(), PropertyValue::I64(1))]),
             remove: vec!["old".into()],
         }];
-        let body = json(&replay(&steps, "neo4j", "C"));
+        let body = json(&replay(&steps, "neo4j", Some("C")));
         let entries = body["query"]["write"]["entries"].as_array().unwrap();
         let conditions: Vec<_> = entries
             .iter()
@@ -636,7 +711,7 @@ mod tests {
             set: Properties::new(),
             remove: vec![],
         }];
-        let body = json(&replay(&steps, "neo4j", "C"));
+        let body = json(&replay(&steps, "neo4j", Some("C")));
         // lookup, guarded create, state lookup, cursor write
         assert_eq!(
             body["query"]["write"]["entries"].as_array().unwrap().len(),
@@ -653,7 +728,7 @@ mod tests {
             set: Properties::new(),
             remove: vec!["a".into(), "b".into()],
         }];
-        let text = json(&replay(&steps, "neo4j", "C")).to_string();
+        let text = json(&replay(&steps, "neo4j", Some("C"))).to_string();
         assert_eq!(text.matches("remove_property").count(), 2, "{text}");
     }
 }

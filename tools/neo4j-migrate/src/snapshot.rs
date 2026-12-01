@@ -107,8 +107,7 @@ async fn checkpoint(sink: &Sink, state_key: &str, state: &MigrationState) -> any
     Ok(())
 }
 
-/// One row of an acknowledged batch, read back before its range is marked done
-/// when bulk writes skip the durability wait.
+/// One row whose durability is checked before its range is marked done.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probe {
     /// Helix label (nodes) or relationship type (edges).
@@ -118,12 +117,14 @@ pub struct Probe {
 
 /// Mark acknowledged ranges done with one durable checkpoint.
 ///
-/// Durable bulk writes are durable once acknowledged. Fast bulk writes are
-/// not: a Helix crash loses the newest acknowledged commits. So first a
-/// durable write makes every earlier commit durable, then one probe row per
-/// batch is read back: a range whose probes are all present is durable. A
-/// range with a missing probe lost writes to a restart and is returned to be
-/// re-run in reconcile mode.
+/// A durable write acknowledged is durable. Two kinds of rows are not known
+/// durable and come back as probes: the last row of each fast bulk write, and
+/// rows reconcile found already present (they may belong to a commit that is
+/// visible but not yet durable). A Helix crash loses only the newest commits,
+/// so a durable write first makes every earlier commit durable; then probes
+/// are read back. A range whose probes are all present is durable. A range
+/// with a missing probe lost writes to a restart and is returned to be re-run
+/// in reconcile mode.
 async fn settle(
     ctx: &Ctx,
     kind: Kind,
@@ -132,9 +133,10 @@ async fn settle(
     acked: Vec<(u64, Vec<Probe>)>,
 ) -> anyhow::Result<Vec<u64>> {
     let mut lost = Vec::new();
-    let durable_ranges: Vec<u64> = match ctx.tuning.durable {
-        true => acked.into_iter().map(|(index, _)| index).collect(),
-        false => {
+    let needs_probe = acked.iter().any(|(_, probes)| !probes.is_empty());
+    let durable_ranges: Vec<u64> = match needs_probe {
+        false => acked.into_iter().map(|(index, _)| index).collect(),
+        true => {
             checkpoint(&ctx.sink, state_key, state).await?;
             let ids = group_ids(
                 acked
@@ -268,11 +270,11 @@ async fn node_range(ctx: &Ctx, lo: u64, hi: u64, reconcile: bool) -> anyhow::Res
         size += record_len(&node.properties);
         batch.push(node);
         if batch.len() >= ctx.tuning.batch_rows || size >= ctx.tuning.batch_bytes {
-            probes.extend(write_nodes(ctx, std::mem::take(&mut batch), reconcile).await?);
+            probes.extend(write_nodes(ctx, std::mem::take(&mut batch), reconcile, 0).await?);
             size = 0;
         }
     }
-    probes.extend(write_nodes(ctx, batch, reconcile).await?);
+    probes.extend(write_nodes(ctx, batch, reconcile, 0).await?);
     Ok(probes)
 }
 
@@ -292,11 +294,31 @@ fn existing_ids(response: &Value, groups: usize) -> HashSet<String> {
         .collect()
 }
 
+/// Unknown outcomes after which a batch is split in half, and the most
+/// attempts any one row gets before the run fails.
+const SPLIT_AFTER: u32 = 2;
+const MAX_ATTEMPTS: u32 = 6;
+
+/// After a failed batch write whose outcome is unknown (or that raced an
+/// earlier copy of itself), wait, then retry in reconcile mode, splitting
+/// once retries keep failing. Errors once a batch exhausts its attempts.
+async fn backoff(attempt: u32, rows: usize, detail: &str) -> anyhow::Result<bool> {
+    anyhow::ensure!(
+        attempt < MAX_ATTEMPTS,
+        "batch of {rows} rows failed {attempt} times; last error: {detail}"
+    );
+    tracing::warn!(%detail, attempt, rows, "batch outcome unknown; reconciling");
+    tokio::time::sleep(Duration::from_secs(u64::from(attempt) + 1)).await;
+    Ok(attempt + 1 >= SPLIT_AFTER && rows > 1)
+}
+
 async fn write_nodes(
     ctx: &Ctx,
     nodes: Vec<NodeRecord>,
     reconcile: bool,
+    attempt: u32,
 ) -> anyhow::Result<Vec<Probe>> {
+    let mut probes = Vec::new();
     let nodes = match reconcile {
         true => {
             let ids = group_ids(
@@ -313,49 +335,61 @@ async fn write_nodes(
                     ids.len(),
                 ),
             };
-            let before = nodes.len();
-            let missing: Vec<NodeRecord> = nodes
+            let (present, missing): (Vec<NodeRecord>, Vec<NodeRecord>) = nodes
                 .into_iter()
-                .filter(|n| !existing.contains(&n.element_id))
-                .collect();
+                .partition(|n| existing.contains(&n.element_id));
+            // A row found here may come from a commit that is visible but not
+            // yet durable, so it is probed like a fresh write.
+            probes.extend(present.iter().map(|n| Probe {
+                label: ctx.policy.primary(&n.labels).to_string(),
+                element_id: n.element_id.clone(),
+            }));
             ctx.stats
                 .reconciled_rows_skipped
-                .fetch_add((before - missing.len()) as u64, Relaxed);
+                .fetch_add(present.len() as u64, Relaxed);
             missing
         }
         false => nodes,
     };
     let Some(last) = nodes.last() else {
-        return Ok(Vec::new());
+        return Ok(probes);
     };
-    let probe = Probe {
-        label: ctx.policy.primary(&last.labels).to_string(),
-        element_id: last.element_id.clone(),
-    };
+    if !ctx.tuning.durable {
+        probes.push(Probe {
+            label: ctx.policy.primary(&last.labels).to_string(),
+            element_id: last.element_id.clone(),
+        });
+    }
     let body = Sink::encode(&requests::create_nodes(&ctx.policy, &nodes));
     let bytes = body.len() as u64;
-    match ctx.sink.send_bytes(body, ctx.tuning.durable).await {
+    let (reconcile, attempt, split) = match ctx.sink.send_bytes(body, ctx.tuning.durable).await {
         Ok(_) => {
             ctx.stats.add_nodes(nodes.len() as u64, bytes);
-            Ok(vec![probe])
+            return Ok(probes);
         }
-        Err(SendError::TooLarge(_)) if nodes.len() > 1 => {
+        Err(SendError::TooLarge(_)) if nodes.len() > 1 => (reconcile, attempt, true),
+        Err(err @ SendError::OutcomeUnknown(_)) => (
+            true,
+            attempt + 1,
+            backoff(attempt, nodes.len(), &err.to_string()).await?,
+        ),
+        Err(err) if err.code() == Some("unique_constraint_violation") => (
+            true,
+            attempt + 1,
+            backoff(attempt, nodes.len(), &err.to_string()).await?,
+        ),
+        Err(err) => return Err(err).context("writing nodes"),
+    };
+    match split {
+        true => {
             let mut nodes = nodes;
             let second = nodes.split_off(nodes.len() / 2);
-            let mut probes = Box::pin(write_nodes(ctx, nodes, reconcile)).await?;
-            probes.extend(Box::pin(write_nodes(ctx, second, reconcile)).await?);
-            Ok(probes)
+            probes.extend(Box::pin(write_nodes(ctx, nodes, reconcile, attempt)).await?);
+            probes.extend(Box::pin(write_nodes(ctx, second, reconcile, attempt)).await?);
         }
-        Err(SendError::OutcomeUnknown(detail)) => {
-            tracing::warn!(%detail, "node batch outcome unknown; reconciling");
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            Box::pin(write_nodes(ctx, nodes, true)).await
-        }
-        Err(err) if err.code() == Some("unique_constraint_violation") && !reconcile => {
-            Box::pin(write_nodes(ctx, nodes, true)).await
-        }
-        Err(err) => Err(err).context("writing nodes"),
+        false => probes.extend(Box::pin(write_nodes(ctx, nodes, reconcile, attempt)).await?),
     }
+    Ok(probes)
 }
 
 async fn rel_range(ctx: &Ctx, lo: u64, hi: u64, reconcile: bool) -> anyhow::Result<Vec<Probe>> {
@@ -368,11 +402,11 @@ async fn rel_range(ctx: &Ctx, lo: u64, hi: u64, reconcile: bool) -> anyhow::Resu
         size += record_len(&rel.properties);
         batch.push(rel);
         if batch.len() >= ctx.tuning.batch_rows || size >= ctx.tuning.batch_bytes {
-            probes.extend(write_rels(ctx, std::mem::take(&mut batch), reconcile).await?);
+            probes.extend(write_rels(ctx, std::mem::take(&mut batch), reconcile, 0).await?);
             size = 0;
         }
     }
-    probes.extend(write_rels(ctx, batch, reconcile).await?);
+    probes.extend(write_rels(ctx, batch, reconcile, 0).await?);
     Ok(probes)
 }
 
@@ -386,11 +420,9 @@ fn resolved_ids(response: &Value, groups: usize) -> HashMap<String, NodeId> {
                 .unwrap_or_default()
         })
         .filter_map(|row| {
-            let id = match &row["$id"] {
-                Value::Number(n) => n.as_u64()?,
-                Value::String(s) => s.parse().ok()?,
-                _ => return None,
-            };
+            let id = row["$id"]
+                .as_u64()
+                .or_else(|| row["$id"].as_str()?.parse().ok())?;
             Some((row[NEO4J_ID].as_str()?.to_string(), id))
         })
         .collect()
@@ -400,7 +432,9 @@ async fn write_rels(
     ctx: &Ctx,
     rels: Vec<RelRecord>,
     reconcile: bool,
+    attempt: u32,
 ) -> anyhow::Result<Vec<Probe>> {
+    let mut probes = Vec::new();
     let rels = match reconcile {
         true => {
             let ids = group_ids(
@@ -416,20 +450,22 @@ async fn write_rels(
                     ids.len(),
                 ),
             };
-            let before = rels.len();
-            let missing: Vec<RelRecord> = rels
+            let (present, missing): (Vec<RelRecord>, Vec<RelRecord>) = rels
                 .into_iter()
-                .filter(|r| !existing.contains(&r.element_id))
-                .collect();
+                .partition(|r| existing.contains(&r.element_id));
+            probes.extend(present.iter().map(|r| Probe {
+                label: r.rel_type.clone(),
+                element_id: r.element_id.clone(),
+            }));
             ctx.stats
                 .reconciled_rows_skipped
-                .fetch_add((before - missing.len()) as u64, Relaxed);
+                .fetch_add(present.len() as u64, Relaxed);
             missing
         }
         false => rels,
     };
     if rels.is_empty() {
-        return Ok(Vec::new());
+        return Ok(probes);
     }
     let endpoints = group_ids(
         rels.iter()
@@ -458,33 +494,42 @@ async fn write_rels(
     let missing = (rels.len() - edges.len()) as u64;
     ctx.stats.rels_missing_endpoint.fetch_add(missing, Relaxed);
     let Some((last, _, _)) = edges.last() else {
-        return Ok(Vec::new());
+        return Ok(probes);
     };
-    let probe = Probe {
-        label: last.rel_type.clone(),
-        element_id: last.element_id.clone(),
-    };
-    let body = Sink::encode(&requests::create_edges(&edges));
+    if !ctx.tuning.durable {
+        probes.push(Probe {
+            label: last.rel_type.clone(),
+            element_id: last.element_id.clone(),
+        });
+    }
+    // Edges have no unique index, so a reconcile write looks each edge up in
+    // its own transaction: a still-landing earlier copy then conflicts with
+    // it (and is retried) instead of both committing.
+    let body = Sink::encode(&requests::create_edges(&edges, reconcile));
     let bytes = body.len() as u64;
-    match ctx.sink.send_bytes(body, ctx.tuning.durable).await {
+    let (reconcile, attempt, split) = match ctx.sink.send_bytes(body, ctx.tuning.durable).await {
         Ok(_) => {
             ctx.stats.add_rels(edges.len() as u64, bytes);
-            Ok(vec![probe])
+            return Ok(probes);
         }
-        Err(SendError::TooLarge(_)) if rels.len() > 1 => {
+        Err(SendError::TooLarge(_)) if rels.len() > 1 => (reconcile, attempt, true),
+        Err(err @ SendError::OutcomeUnknown(_)) => (
+            true,
+            attempt + 1,
+            backoff(attempt, rels.len(), &err.to_string()).await?,
+        ),
+        Err(err) => return Err(err).context("writing relationships"),
+    };
+    match split {
+        true => {
             let mut rels = rels;
             let second = rels.split_off(rels.len() / 2);
-            let mut probes = Box::pin(write_rels(ctx, rels, reconcile)).await?;
-            probes.extend(Box::pin(write_rels(ctx, second, reconcile)).await?);
-            Ok(probes)
+            probes.extend(Box::pin(write_rels(ctx, rels, reconcile, attempt)).await?);
+            probes.extend(Box::pin(write_rels(ctx, second, reconcile, attempt)).await?);
         }
-        Err(SendError::OutcomeUnknown(detail)) => {
-            tracing::warn!(%detail, "edge batch outcome unknown; reconciling");
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            Box::pin(write_rels(ctx, rels, true)).await
-        }
-        Err(err) => Err(err).context("writing relationships"),
+        false => probes.extend(Box::pin(write_rels(ctx, rels, reconcile, attempt)).await?),
     }
+    Ok(probes)
 }
 
 #[cfg(test)]

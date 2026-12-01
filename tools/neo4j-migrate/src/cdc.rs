@@ -39,30 +39,37 @@ fn get_str(map: &BoltMap, key: &str) -> anyhow::Result<String> {
 }
 
 fn get_map<'a>(map: &'a BoltMap, key: &str) -> Option<&'a BoltMap> {
-    match get(map, key) {
-        Some(BoltType::Map(m)) => Some(m),
-        _ => None,
-    }
+    let Some(BoltType::Map(m)) = get(map, key) else {
+        return None;
+    };
+    Some(m)
 }
 
 fn get_strings(map: &BoltMap, key: &str) -> Vec<String> {
     match get(map, key) {
         Some(BoltType::List(BoltList { value })) => value
             .iter()
-            .filter_map(|v| match v {
-                BoltType::String(s) => Some(s.value.clone()),
-                _ => None,
+            .filter_map(|v| {
+                let BoltType::String(s) = v else {
+                    return None;
+                };
+                Some(s.value.clone())
             })
             .collect(),
         _ => Vec::new(),
     }
 }
 
-fn properties(state: &BoltMap, vectors: &VectorPolicy) -> anyhow::Result<Properties> {
+fn properties(
+    labels: &[String],
+    state: &BoltMap,
+    vectors: &VectorPolicy,
+) -> anyhow::Result<Properties> {
     let Some(props) = get_map(state, "properties") else {
         return Ok(Properties::new());
     };
     Ok(convert_map(
+        labels,
         props.value.iter().map(|(k, v)| (k.value.as_str(), v)),
         vectors,
     )?)
@@ -78,10 +85,11 @@ pub fn parse_event(event: &BoltMap, vectors: &VectorPolicy) -> anyhow::Result<Ch
     match get_str(event, "eventType")?.as_str() {
         "n" => {
             let node = |s: &BoltMap| -> anyhow::Result<NodeRecord> {
+                let labels = get_strings(s, "labels");
                 Ok(NodeRecord {
                     element_id: element_id.clone(),
-                    labels: get_strings(s, "labels"),
-                    properties: properties(s, vectors)?,
+                    properties: properties(&labels, s, vectors)?,
+                    labels,
                 })
             };
             match (operation.as_str(), before, after) {
@@ -111,13 +119,13 @@ pub fn parse_event(event: &BoltMap, vectors: &VectorPolicy) -> anyhow::Result<Ch
                         })
                     };
                     Ok(Change::RelUpsert {
-                        before: before.map(|b| properties(b, vectors)).transpose()?,
+                        before: before.map(|b| properties(&[], b, vectors)).transpose()?,
                         after: RelRecord {
                             element_id,
                             rel_type,
                             start: endpoint("start")?,
                             end: endpoint("end")?,
-                            properties: properties(after, vectors)?,
+                            properties: properties(&[], after, vectors)?,
                         },
                     })
                 }
@@ -293,117 +301,189 @@ pub struct ReplayConfig {
     pub follow: bool,
 }
 
+/// Most steps in one replay request. A single event with more steps (a
+/// re-homed node with many relationships) is applied in idempotent chunks;
+/// only the last chunk moves the cursor.
+const MAX_STEPS: usize = 2_000;
+
 /// Steps of one event, kept apart so oversized batches split at event boundaries.
 struct Pending {
     cursor: String,
     steps: Vec<Step>,
 }
 
-/// Send `events` as one transaction ending at the last event's cursor,
-/// splitting in half when Helix says the batch is too large.
-async fn flush(
-    sink: &Sink,
-    config: &ReplayConfig,
-    events: &[Pending],
-    stats: &Stats,
-) -> anyhow::Result<()> {
-    let Some(last) = events.last() else {
-        return Ok(());
-    };
-    let steps: Vec<Step> = events
-        .iter()
-        .flat_map(|e| e.steps.iter().cloned())
-        .collect();
-    let request = requests::replay(&steps, &config.state_key, &last.cursor);
-    let body = Sink::encode(&request);
-    let bytes = body.len() as u64;
-    let mut attempts = 0u32;
-    loop {
-        attempts += 1;
-        match sink.send_bytes(body.clone(), true).await {
-            Ok(_) => {
-                stats.add_cdc(events.len() as u64, bytes);
-                return Ok(());
-            }
-            // Steps are idempotent and the cursor commits with them, so a
-            // resend after an unknown outcome is safe.
-            Err(SendError::OutcomeUnknown(detail)) if attempts < 20 => {
-                tracing::warn!(%detail, attempts, "cdc batch outcome unknown; resending");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            Err(SendError::TooLarge(_)) if events.len() > 1 => {
-                let (a, b) = events.split_at(events.len() / 2);
-                Box::pin(flush(sink, config, a, stats)).await?;
-                return Box::pin(flush(sink, config, b, stats)).await;
-            }
-            Err(err) => return Err(err).context("applying cdc batch"),
-        }
-    }
+/// What replay shares with every flush.
+pub struct Replayer<'a> {
+    pub source: &'a Source,
+    pub sink: &'a Sink,
+    pub policy: &'a LabelPolicy,
+    pub config: &'a ReplayConfig,
+    pub stats: &'a Stats,
 }
 
-/// Replay from `cursor` until caught up (and keep tailing with `follow`).
-/// Returns the last applied cursor.
-pub async fn replay(
-    source: &Source,
-    sink: &Sink,
-    policy: &LabelPolicy,
-    ensurer: &mut Ensurer,
-    config: &ReplayConfig,
-    mut cursor: String,
-    stats: &Stats,
-    mut stop: tokio::sync::watch::Receiver<bool>,
-) -> anyhow::Result<String> {
-    let vectors = source.vectors().clone();
-    loop {
+impl Replayer<'_> {
+    /// Send one request; resends unknown outcomes (steps are idempotent and the
+    /// cursor commits with them) until the sink's retry budget runs out.
+    async fn send(&self, steps: &[Step], cursor: Option<&str>) -> Result<(), SendError> {
+        let body = Sink::encode(&requests::replay(steps, &self.config.state_key, cursor));
+        let bytes = body.len() as u64;
         let started = Instant::now();
-        let stream = source.cdc_query(&cursor).await.with_context(|| {
-            format!("reading cdc from cursor {cursor}; if it expired (older than db.cdc.earliest()), restart the migration")
-        })?;
-        futures::pin_mut!(stream);
-        let mut pending: Vec<Pending> = Vec::new();
-        let mut steps_in_batch = 0usize;
-        let mut events = 0u64;
-        while let Some(row) = stream.try_next().await? {
-            let id: String = row.get("id")?;
-            let event: BoltMap = row.get("event")?;
-            let change = parse_event(&event, &vectors)?;
-            let rels = match needs_rehome(policy, &change) {
-                true => {
-                    let Change::NodeUpsert { after, .. } = &change else {
-                        unreachable!("only node upserts re-home");
-                    };
-                    stats.add_rehomed();
-                    source.node_relationships(&after.element_id).await?
+        loop {
+            match self.sink.send_bytes(body.clone(), true).await {
+                Ok(_) => {
+                    self.stats
+                        .bytes
+                        .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(());
                 }
-                false => Vec::new(),
-            };
-            let steps = plan_steps(policy, &change, &rels);
-            let (labels, types) = targets(&steps);
-            ensurer.ensure_targets(sink, &labels, &types).await?;
-            steps_in_batch += steps.len();
-            pending.push(Pending { cursor: id, steps });
-            events += 1;
-            if pending.len() >= config.batch_events || steps_in_batch >= config.batch_events * 4 {
-                flush(sink, config, &pending, stats).await?;
-                cursor = pending.last().map(|p| p.cursor.clone()).unwrap_or(cursor);
-                pending.clear();
-                steps_in_batch = 0;
+                Err(SendError::OutcomeUnknown(detail))
+                    if started.elapsed() < self.sink.config().retry_budget =>
+                {
+                    tracing::warn!(%detail, "cdc batch outcome unknown; resending");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(err) => return Err(err),
             }
         }
-        flush(sink, config, &pending, stats).await?;
-        if let Some(last) = pending.last() {
-            cursor = last.cursor.clone();
+    }
+
+    /// Apply `events` and move the cursor to the last one, in as few
+    /// transactions as Helix accepts. An event Helix rejects outright (a value
+    /// a mirrored index refuses) is recorded as a dead letter, so replay never
+    /// wedges on it.
+    async fn flush(&self, events: &[Pending]) -> anyhow::Result<()> {
+        let Some(last) = events.last() else {
+            return Ok(());
+        };
+        let steps: Vec<Step> = events
+            .iter()
+            .flat_map(|e| e.steps.iter().cloned())
+            .collect();
+        if events.len() == 1 && steps.len() > MAX_STEPS {
+            return self.flush_chunked(last).await;
         }
-        let caught_up = events == 0;
-        stats.set_cdc_caught_up(caught_up);
-        if caught_up && (!config.follow || *stop.borrow()) {
-            return Ok(cursor);
+        match self.send(&steps, Some(&last.cursor)).await {
+            Ok(()) => {
+                self.stats.add_cdc(events.len() as u64, 0);
+                Ok(())
+            }
+            Err(SendError::TooLarge(_) | SendError::Rejected { .. }) if events.len() > 1 => {
+                let (a, b) = events.split_at(events.len() / 2);
+                Box::pin(self.flush(a)).await?;
+                Box::pin(self.flush(b)).await
+            }
+            Err(SendError::TooLarge(_)) if last.steps.len() > 1 => self.flush_chunked(last).await,
+            Err(SendError::Rejected {
+                status,
+                code,
+                message,
+            }) => {
+                let error = format!("{status} {code}: {message}");
+                tracing::error!(cursor = %last.cursor, %error, "helix rejected a cdc event; dead-lettered");
+                let request = requests::reject(
+                    &self.config.state_key,
+                    &last.cursor,
+                    &format!("{:?}", last.steps),
+                    &error,
+                );
+                self.sink
+                    .send(&request, true)
+                    .await
+                    .context("dead-lettering a cdc event")?;
+                self.stats
+                    .cdc_rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            Err(err) => Err(err).context("applying cdc batch"),
         }
-        if caught_up {
-            let wait = config.poll_interval.saturating_sub(started.elapsed());
-            tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = stop.changed() => {}
+    }
+
+    /// Apply one event's steps in chunks; only the last chunk moves the cursor.
+    async fn flush_chunked(&self, event: &Pending) -> anyhow::Result<()> {
+        let chunks: Vec<&[Step]> = event
+            .steps
+            .chunks(MAX_STEPS.min(event.steps.len().div_ceil(2)).max(1))
+            .collect();
+        let (last, rest) = chunks.split_last().context("event without steps")?;
+        for chunk in rest {
+            self.send(chunk, None)
+                .await
+                .context("applying a cdc event chunk")?;
+        }
+        Box::pin(self.flush(&[Pending {
+            cursor: event.cursor.clone(),
+            steps: last.to_vec(),
+        }]))
+        .await
+    }
+
+    /// Replay from `cursor`. Without `follow`, returns once a pass finds less
+    /// than one batch of events (replay lag is then about one poll). With
+    /// `follow`, tails until `stop`. Returns the last applied cursor.
+    pub async fn run(
+        &self,
+        ensurer: &mut Ensurer,
+        mut cursor: String,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> anyhow::Result<String> {
+        let vectors = self.source.vectors().clone();
+        loop {
+            let started = Instant::now();
+            let stream = self.source.cdc_query(&cursor).await.with_context(|| {
+                format!("reading cdc from cursor {cursor}; if it expired (older than db.cdc.earliest()), restart the migration")
+            })?;
+            futures::pin_mut!(stream);
+            let mut pending: Vec<Pending> = Vec::new();
+            let mut steps_in_batch = 0usize;
+            let mut events = 0usize;
+            while let Some(row) = stream.try_next().await? {
+                let id: String = row.get("id")?;
+                let event: BoltMap = row.get("event")?;
+                let change =
+                    parse_event(&event, &vectors).with_context(|| format!("cdc event {id}"))?;
+                let rels = match needs_rehome(self.policy, &change) {
+                    true => {
+                        let Change::NodeUpsert { after, .. } = &change else {
+                            unreachable!("only node upserts re-home");
+                        };
+                        self.stats.add_rehomed();
+                        self.source.node_relationships(&after.element_id).await?
+                    }
+                    false => Vec::new(),
+                };
+                let steps = plan_steps(self.policy, &change, &rels);
+                let (labels, types) = targets(&steps);
+                ensurer.ensure_targets(self.sink, &labels, &types).await?;
+                steps_in_batch += steps.len();
+                pending.push(Pending { cursor: id, steps });
+                events += 1;
+                if pending.len() >= self.config.batch_events || steps_in_batch >= MAX_STEPS {
+                    self.flush(&pending).await?;
+                    cursor = pending.last().map(|p| p.cursor.clone()).unwrap_or(cursor);
+                    pending.clear();
+                    steps_in_batch = 0;
+                    // The cursor is committed: stopping here loses nothing.
+                    if *stop.borrow() {
+                        return Ok(cursor);
+                    }
+                }
+            }
+            self.flush(&pending).await?;
+            if let Some(last) = pending.last() {
+                cursor = last.cursor.clone();
+            }
+            let caught_up = events < self.config.batch_events;
+            self.stats.set_cdc_caught_up(caught_up);
+            if (caught_up && !self.config.follow) || *stop.borrow() {
+                return Ok(cursor);
+            }
+            if events == 0 {
+                let wait = self.config.poll_interval.saturating_sub(started.elapsed());
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = stop.changed() => {}
+                }
             }
         }
     }
