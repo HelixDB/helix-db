@@ -7,9 +7,9 @@ pageType: "Guide"
 <div className="flex flex-wrap gap-2"><Badge color="blue" size="sm">Guide</Badge></div>
 
 A substring index stores the three-character windows (trigrams) of one `String`
-property on the nodes or edges of a label. Filters that look for text inside a value,
-such as `contains`, `grep`, `matches` and Cypher `=~`, can then read the records that
-might match instead of scanning every record of the label.
+property, or of every `String` property, on the nodes or edges of a label. Filters that
+look for text inside a value, such as `contains`, `grep`, `matches` and Cypher `=~`, can
+then read the records that might match instead of scanning every record of the label.
 
 Results stay exact. The index only proposes candidates, and every candidate is checked
 against the original filter, so a query returns the same rows with or without the index.
@@ -87,6 +87,68 @@ Use `edge_substring` (`edgeSubstring`, `EdgeSubstringIndex`) for an edge label, 
 drop either with `drop_index` and the same spec. The index builds in the background,
 like every index; its operation status reports the family `substring`.
 
+## Index every String property
+
+One all-strings index serves text filters on any `String` property of the label,
+including properties that only appear in later writes. Use it when queries search
+several properties, or any of them.
+
+<CodeGroup>
+
+```rust Rust
+g().create_index_if_not_exists(IndexSpec::node_substring_all_strings("Resource"))
+```
+
+```ts TypeScript
+g().createIndexIfNotExists(IndexSpec.nodeSubstringAllStrings("Resource"))
+```
+
+```go Go
+helix.G().CreateIndexIfNotExists(helix.NodeSubstringAllStringsIndex("Resource"))
+```
+
+```python Python
+g().create_index_if_not_exists(IndexSpec.node_substring_all_strings("Resource"))
+```
+
+```json JSON
+{ "node_substring": { "label": "Resource", "source": "all_strings" } }
+```
+
+</CodeGroup>
+
+The edge forms are `edge_substring_all_strings`, `edgeSubstringAllStrings` and
+`EdgeSubstringAllStringsIndex`. A label can have both kinds: a property's own index
+serves filters on that property, because it holds only that property's text, and the
+all-strings index serves every other property.
+
+To search for one pattern in any `String` property, combine one condition per
+property with OR. Conditions with the same pattern read the index once:
+
+<CodeGroup>
+
+```rust Rust
+let needle = || GrepPattern::literal("timeout").case_insensitive();
+g().n_with_label("Resource").where_(Predicate::and(vec![
+    Predicate::eq("tenant", "t1"),
+    Predicate::or(vec![
+        Predicate::matches("name", needle()),
+        Predicate::matches("payload", needle()),
+        Predicate::matches("owner", needle()),
+    ]),
+]))
+```
+
+```cypher Cypher
+MATCH (r:Resource)
+WHERE r.tenant = 't1'
+  AND (r.name =~ '(?i).*timeout.*' OR r.payload =~ '(?i).*timeout.*'
+       OR r.owner =~ '(?i).*timeout.*')
+RETURN r
+```
+
+</CodeGroup>
+
 ## Index the prefilter properties too
 
 Queries usually narrow by equality before they search text, for example by tenant and
@@ -99,8 +161,12 @@ row by row, which is still exact but slower.
 
 - Only `String` values are indexed. Other values, `DateTime` included, are skipped and
   never fail a write.
-- A write that stores more than 4 MiB of text in an indexed property fails.
-- One index covers one property.
+- A write that stores more than 4 MiB of text in one indexed property fails. With an
+  all-strings index every `String` property counts on its own, so several properties
+  may hold more than 4 MiB together.
+- An all-strings index skips properties whose names start with `$`.
+- A filter on a dotted path such as `meta.title` reads a value nested in an object,
+  which no substring index holds, so it scans the records instead.
 
 ## Storage version
 
