@@ -7,10 +7,11 @@
 //! regex, `(?i)`, parameters), the grep step with its `$match_count` and
 //! `$matches` annotations, Cypher `CONTAINS` / `STARTS WITH` / `ENDS WITH` /
 //! `=~`, inside write transactions, whole (dispatch) and under windows,
-//! counts and existence checks (pull), and plans made before writes and an
-//! index drop-and-rebuild. Rows, order, annotations, counts and error codes
-//! must be identical, and audits also check rows against an independent
-//! model, so the scan path cannot agree with itself by accident.
+//! counts and existence checks (pull), plans made before writes and an
+//! index drop-and-rebuild, and a rebuild with a write after every lifecycle
+//! step. Rows, order, annotations, counts and error codes must be
+//! identical, and audits also check rows against an independent model, so
+//! the scan path cannot agree with itself by accident.
 //!
 //! Prefilter values cover String, `1` vs `1.0`, null, absent, NaN, Object
 //! and oversized; text values cover String, DateTime, Int, StringArray and

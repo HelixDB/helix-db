@@ -8,7 +8,7 @@
 
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -73,6 +73,9 @@ pub struct Pair {
     pub element: Element,
     baseline: HelixDB,
     subject: HelixDB,
+    /// Cleared while a rebuild is under way: a Building generation's queue
+    /// publishes only after it activates.
+    publishing: AtomicBool,
 }
 
 impl Pair {
@@ -83,6 +86,7 @@ impl Pair {
             element,
             baseline: open_writer("baseline").await,
             subject: open_writer("subject").await,
+            publishing: AtomicBool::new(true),
         };
         // The fixtures are far below the size at which the cost rule picks
         // the index, so the subject reads it whenever it can serve a filter.
@@ -148,6 +152,42 @@ impl Pair {
         self.publish().await;
     }
 
+    /// Drops the subject's index and creates it again without advancing
+    /// the build, in modes that build it; writes then stay unpublished until
+    /// [`Self::finish_rebuild`]. Returns the create operation.
+    pub async fn start_rebuild(&self) -> Option<String> {
+        if !self.mode.rebuilds() {
+            return None;
+        }
+        let db = &self.subject;
+        ddl(db, traversal::g().drop_index(self.substring())).await;
+        drain(db).await;
+        self.publishing.store(false, Ordering::Relaxed);
+        Some(
+            ddl(
+                db,
+                traversal::g().create_index_if_not_exists(self.substring()),
+            )
+            .await,
+        )
+    }
+
+    /// Advances each discoverable lifecycle operation of the subject one
+    /// step.
+    pub async fn advance(&self) {
+        advance(&self.subject).await;
+    }
+
+    /// Drives the rebuild [`Self::start_rebuild`] began until it is Active,
+    /// then publishes as the mode does.
+    pub async fn finish_rebuild(&self, operation_id: String) {
+        let db = &self.subject;
+        drain(db).await;
+        assert_succeeded(db, operation_id, &self.substring()).await;
+        self.publishing.store(true, Ordering::Relaxed);
+        self.publish().await;
+    }
+
     fn substring(&self) -> IndexSpec {
         let label = self.element.indexed_label();
         match self.element {
@@ -158,7 +198,7 @@ impl Pair {
 
     /// Publishes the subject's queued index work in `Active` mode.
     async fn publish(&self) {
-        if self.mode == Mode::Active {
+        if self.mode == Mode::Active && self.publishing.load(Ordering::Relaxed) {
             self.subject
                 .publish_index_queues_for_lifecycle_testing()
                 .await
@@ -328,6 +368,10 @@ async fn ddl(db: &HelixDB, statement: Traversal<Terminal, WriteEnabled>) -> Stri
 async fn build(db: &HelixDB, spec: IndexSpec) {
     let operation_id = ddl(db, traversal::g().create_index_if_not_exists(spec.clone())).await;
     drain(db).await;
+    assert_succeeded(db, operation_id, &spec).await;
+}
+
+async fn assert_succeeded(db: &HelixDB, operation_id: String, spec: &IndexSpec) {
     let status = retry(
         db,
         QueryRequest::read(
@@ -347,23 +391,30 @@ async fn build(db: &HelixDB, spec: IndexSpec) {
 
 /// Advances every discoverable lifecycle operation until none is left.
 async fn drain(db: &HelixDB) {
-    let controller = LifecycleTestController::new();
     for _ in 0..LIFECYCLE_TURNS {
-        let page = controller
-            .discover(db, NonZeroUsize::new(1_024).expect("positive"))
-            .await
-            .expect("lifecycle work is discoverable");
-        if page.targets.is_empty() {
+        if !advance(db).await {
             return;
-        }
-        for target in page.targets {
-            controller
-                .advance_at_unix_millis(db, target, logical_now())
-                .await
-                .unwrap_or_else(|error| panic!("{target:?} advances: {error}"));
         }
     }
     panic!("lifecycle work exceeded {LIFECYCLE_TURNS} turns");
+}
+
+/// Advances every discoverable lifecycle operation one step; `false` when
+/// there was none.
+async fn advance(db: &HelixDB) -> bool {
+    let controller = LifecycleTestController::new();
+    let page = controller
+        .discover(db, NonZeroUsize::new(1_024).expect("positive"))
+        .await
+        .expect("lifecycle work is discoverable");
+    let advanced = !page.targets.is_empty();
+    for target in page.targets {
+        controller
+            .advance_at_unix_millis(db, target, logical_now())
+            .await
+            .unwrap_or_else(|error| panic!("{target:?} advances: {error}"));
+    }
+    advanced
 }
 
 /// A strictly increasing logical wall clock, ten minutes a step, so any

@@ -37,6 +37,10 @@ pub enum Step {
     StalePlan(Query, Vec<Op>),
     /// Drop and rebuild the subject's index, in modes that build it.
     DropRebuild,
+    /// Drop the subject's index and rebuild it one lifecycle step at a
+    /// time, with one write and the read after each step (in modes that
+    /// build it; elsewhere only the writes and reads).
+    RebuildUnderWrites(Vec<Op>, Query),
     /// Compare text atoms on every label with the model.
     Audit,
 }
@@ -114,6 +118,22 @@ impl Runner {
                 self.pair.execute(plans, context).await;
             }
             Step::DropRebuild => self.pair.drop_and_rebuild().await,
+            Step::RebuildUnderWrites(ops, query) => {
+                // Other modes never advance their index.
+                let operation = self.pair.start_rebuild().await;
+                for op in ops {
+                    if operation.is_some() {
+                        self.pair.advance().await;
+                    }
+                    self.write(std::slice::from_ref(op), context).await;
+                    self.read(query, context).await;
+                }
+                let Some(operation) = operation else {
+                    return;
+                };
+                self.pair.finish_rebuild(operation).await;
+                self.read(query, context).await;
+            }
             Step::Audit => self.audit(context).await,
         }
     }
@@ -757,6 +777,8 @@ fn step() -> impl Strategy<Value = Step> {
         1 => (query(), prop::collection::vec(op(), 1..3))
             .prop_map(|(query, ops)| Step::StalePlan(query, ops)),
         1 => Just(Step::DropRebuild),
+        1 => (prop::collection::vec(op(), 1..6), query())
+            .prop_map(|(ops, query)| Step::RebuildUnderWrites(ops, query)),
         1 => Just(Step::Audit),
     ]
 }

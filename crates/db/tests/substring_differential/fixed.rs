@@ -328,6 +328,10 @@ pub fn corpus() -> Scenario {
     steps.extend(reads.iter().step_by(5).cloned().map(Step::Read));
     steps.push(Step::DropRebuild);
     steps.push(Step::Audit);
+    // Every build stage sees a write: an add, an update, a move out of the
+    // text, a delete, and so on.
+    steps.push(Step::RebuildUnderWrites(churn(), nct.clone()));
+    steps.push(Step::Audit);
     steps.extend(reads.iter().skip(2).step_by(5).cloned().map(Step::Read));
     Scenario {
         prefilters: Prefilters {
