@@ -72,8 +72,7 @@ struct TextStorageRuntime {
     object_store: Arc<dyn ObjectStore>,
     db_path: String,
     compaction_limits: TextBackfillCompactionLimits,
-    /// The Active-page pointer the compactor took last.
-    compaction_cursor: parking_lot::Mutex<Option<Bytes>>,
+    compaction_lanes: super::active_compaction::CompactorLanes,
 }
 
 /// Fixed upper bound for immutable manifest metadata requests.
@@ -146,7 +145,7 @@ impl TextIndexDriver {
                 object_store,
                 db_path: db_path.into(),
                 compaction_limits: limits.text_compaction(),
-                compaction_cursor: parking_lot::Mutex::new(None),
+                compaction_lanes: Default::default(),
             }),
             document_limits: limits.active_text_mutation(),
             scan_tuning: IndexLifecycleScanTuning::default(),
@@ -162,7 +161,22 @@ impl TextIndexDriver {
 
 #[async_trait]
 impl crate::index_lifecycle::worker::ActiveTextCompactionDriver for TextIndexDriver {
-    async fn compact_active_text_once(&self, db: &Db) -> Result<bool> {
+    async fn may_compact_active_text(
+        &self,
+        db: &Db,
+        lane: super::active_compaction::CompactionLane,
+    ) -> Result<bool> {
+        let Some(runtime) = &self.storage else {
+            return Ok(false);
+        };
+        super::active_compaction::may_compact(db, lane, &runtime.compaction_lanes).await
+    }
+
+    async fn compact_active_text_once(
+        &self,
+        db: &Db,
+        lane: super::active_compaction::CompactionLane,
+    ) -> Result<bool> {
         let Some(runtime) = &self.storage else {
             return Ok(false);
         };
@@ -172,7 +186,8 @@ impl crate::index_lifecycle::worker::ActiveTextCompactionDriver for TextIndexDri
             &runtime.object_store,
             &runtime.db_path,
             runtime.compaction_limits,
-            &runtime.compaction_cursor,
+            lane,
+            &runtime.compaction_lanes,
         )
         .await
     }
@@ -3224,7 +3239,16 @@ mod tests {
         let db = Db::open("text-driver-root-contracts", Arc::new(InMemory::new()))
             .await
             .expect("text driver test database opens");
-        assert!(!source_only.compact_active_text_once(&db).await.unwrap());
+        for lane in super::super::active_compaction::CompactionLane::ALL {
+            assert!(!source_only
+                .may_compact_active_text(&db, lane)
+                .await
+                .unwrap());
+            assert!(!source_only
+                .compact_active_text_once(&db, lane)
+                .await
+                .unwrap());
+        }
         let transaction = db
             .begin(IsolationLevel::Snapshot)
             .await

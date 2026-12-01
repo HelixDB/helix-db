@@ -23,6 +23,11 @@
 //! - Splits at or above [`TARGET_SPLIT_BYTES`] are never merged again; the
 //!   rest merge with splits of their own size tier, [`MIN_COMPACTION_FAN_IN`]
 //!   to [`MAX_COMPACTION_FAN_IN`] at a time ([`select_compaction_inputs`]).
+//!   There are three tiers, so once compaction keeps up a page holds at most
+//!   `3 * (MIN_COMPACTION_FAN_IN - 1)` splits that can still merge.
+//! - The bottom tier, which every publication feeds, merges in the small
+//!   compaction lane and the larger tiers in the large lane: a large merge,
+//!   which takes seconds, never holds the bottom tier back.
 
 use std::borrow::Cow;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -33,6 +38,7 @@ use helix_grep::gram;
 use crate::config::TextBackfillCompactionLimits;
 use crate::encoding::property;
 use crate::error::{HelixDbError, Result};
+use crate::index_lifecycle::text::active_compaction::CompactionLane;
 use crate::index_lifecycle::{work, SubstringSource, ValidatedSubstringIndexDefinition};
 use crate::search::text::TextDocumentInput;
 
@@ -203,21 +209,33 @@ pub(crate) fn admit_document(
     }
 }
 
+/// The smallest size tier: every split up to `TARGET / 64` (4 MiB).
+const BOTTOM_TIER: u32 = 2;
+
 /// The size tier of a split below [`TARGET_SPLIT_BYTES`]: tier `k` holds
 /// sizes in `(TARGET / 8^(k+1), TARGET / 8^k]`, so tier 0 is the largest and
-/// each further tier is [`MIN_COMPACTION_FAN_IN`] times smaller.
+/// each further tier is [`MIN_COMPACTION_FAN_IN`] times smaller, down to
+/// [`BOTTOM_TIER`], which holds every smaller split too.
 ///
 /// Merging a full tier makes a split about one tier up (a little less where
 /// the inputs share terms), so a byte is rewritten about once per tier
-/// between its first split and the target.
+/// between its first split and the target. The bottom tier is open below so
+/// that small publications never add a tier, whose outstanding splits would
+/// add to every other tier's: under a trickle of writes, or as the rest of a
+/// backlog after a full epoch, a publication is often under 512 KiB. Such
+/// splits merge into a bottom split that later merges again: a few MiB
+/// rewritten a few more times.
 fn compaction_tier(size: u64) -> u32 {
-    (TARGET_SPLIT_BYTES / size.max(1)).ilog(MIN_COMPACTION_FAN_IN as u64)
+    (TARGET_SPLIT_BYTES / size.max(1))
+        .ilog(MIN_COMPACTION_FAN_IN as u64)
+        .min(BOTTOM_TIER)
 }
 
-/// Selects the inputs of one Active compaction of a manifest page.
+/// Selects the inputs of one Active compaction of a manifest page in `lane`.
 ///
 /// Splits below [`TARGET_SPLIT_BYTES`] are candidates, grouped by
-/// [`compaction_tier`]. The tier of the smallest splits that holds at least
+/// [`compaction_tier`]: the small lane takes the bottom tier, the large lane
+/// the others. The lane's tier of the smallest splits that holds at least
 /// [`MIN_COMPACTION_FAN_IN`] candidates is merged: its smallest (ties by page
 /// position), up to [`MAX_COMPACTION_FAN_IN`], while their total stays within
 /// the input ceiling, and only when at least two fit; otherwise the next
@@ -227,15 +245,25 @@ fn compaction_tier(size: u64) -> u32 {
 /// splits many times smaller than itself, so a large split is not rewritten
 /// to absorb a few small ones, and each tier keeps fewer than
 /// [`MIN_COMPACTION_FAN_IN`] splits outstanding once compaction keeps up.
-pub(crate) fn select_compaction_inputs(entries: &[work::SplitRef]) -> Option<Vec<usize>> {
+/// The lanes' tiers are disjoint, so merges running in the two lanes at once
+/// never share an input.
+pub(crate) fn select_compaction_inputs(
+    entries: &[work::SplitRef],
+    lane: CompactionLane,
+) -> Option<Vec<usize>> {
     let mut tiers = std::collections::BTreeMap::<std::cmp::Reverse<u32>, Vec<(u64, usize)>>::new();
     entries
         .iter()
         .enumerate()
         .filter(|(_, split)| split.total_size() < TARGET_SPLIT_BYTES)
-        .for_each(|(index, split)| {
+        .map(|(index, split)| (compaction_tier(split.total_size()), index, split))
+        .filter(|(tier, _, _)| match lane {
+            CompactionLane::Small => *tier == BOTTOM_TIER,
+            CompactionLane::Large => *tier < BOTTOM_TIER,
+        })
+        .for_each(|(tier, index, split)| {
             tiers
-                .entry(std::cmp::Reverse(compaction_tier(split.total_size())))
+                .entry(std::cmp::Reverse(tier))
                 .or_default()
                 .push((split.total_size(), index));
         });
@@ -708,36 +736,57 @@ mod tests {
         assert_eq!(compaction_tier(tier + 1), 0);
         assert_eq!(compaction_tier(tier), 1);
         assert_eq!(compaction_tier(tier / 8 + 1), 1);
-        assert_eq!(compaction_tier(tier / 8), 2);
-        assert_eq!(compaction_tier(1), 9);
-        assert_eq!(compaction_tier(0), 9);
+        assert_eq!(compaction_tier(tier / 8), BOTTOM_TIER);
+        // The bottom tier is open below.
+        assert_eq!(compaction_tier(tier / 64), BOTTOM_TIER);
+        assert_eq!(compaction_tier(1), BOTTOM_TIER);
+        assert_eq!(compaction_tier(0), BOTTOM_TIER);
     }
 
     #[test]
-    fn compaction_merges_the_smallest_tier_that_fills_within_the_input_ceiling() {
+    fn compaction_merges_the_smallest_tier_of_its_lane_that_fills_within_the_input_ceiling() {
+        use CompactionLane::{Large, Small};
         let kib = 1024;
         let mib = 1024 * kib;
-        // Seven splits of one tier, one at the target and one of another
-        // tier select nothing.
+        // Seven bottom splits, one at the target and one of a larger tier
+        // select nothing.
         let mut entries = (1..=7)
             .map(|size| split(100 * kib + size))
             .collect::<Vec<_>>();
         entries.push(split(TARGET_SPLIT_BYTES));
-        entries.push(split(2 * mib));
-        assert_eq!(select_compaction_inputs(&entries), None);
+        entries.push(split(5 * mib));
+        assert_eq!(select_compaction_inputs(&entries, Small), None);
+        assert_eq!(select_compaction_inputs(&entries, Large), None);
         // An eighth of the tier selects the tier alone, in page order: the
         // larger split is never rewritten to absorb small ones.
         entries.push(split(100 * kib));
         assert_eq!(
-            select_compaction_inputs(&entries),
+            select_compaction_inputs(&entries, Small),
             Some(vec![0, 1, 2, 3, 4, 5, 6, 9])
         );
-        // Of two full tiers, the smaller splits merge first.
+        assert_eq!(select_compaction_inputs(&entries, Large), None);
+        // Small publications share the bottom tier with larger ones.
+        let bottom = (0..4)
+            .map(|_| split(40 * kib))
+            .chain((0..4).map(|_| split(3 * mib)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            select_compaction_inputs(&bottom, Small),
+            Some((0..8).collect())
+        );
+        // Each lane merges its own full tier.
         let two = (0..8)
-            .map(|_| split(3 * mib))
+            .map(|_| split(5 * mib))
             .chain((0..8).map(|_| split(300 * kib)))
             .collect::<Vec<_>>();
-        assert_eq!(select_compaction_inputs(&two), Some((8..16).collect()));
+        assert_eq!(
+            select_compaction_inputs(&two, Small),
+            Some((8..16).collect())
+        );
+        assert_eq!(
+            select_compaction_inputs(&two, Large),
+            Some((0..8).collect())
+        );
         // A full tier never takes a near-target split along, however much
         // room is left under the input ceiling.
         let near_target = (0..8)
@@ -745,23 +794,34 @@ mod tests {
             .chain(std::iter::once(split(200 * mib)))
             .collect::<Vec<_>>();
         assert_eq!(
-            select_compaction_inputs(&near_target),
+            select_compaction_inputs(&near_target, Small),
             Some((0..8).collect())
         );
+        assert_eq!(select_compaction_inputs(&near_target, Large), None);
         // At most the fan-in ceiling, smallest first.
         let many = (0..100_u64)
             .rev()
             .map(|size| split(2 * kib + size))
             .collect::<Vec<_>>();
-        let selected = select_compaction_inputs(&many).unwrap();
+        let selected = select_compaction_inputs(&many, Small).unwrap();
         assert_eq!(selected.len(), MAX_COMPACTION_FAN_IN);
         assert_eq!(selected, (36..100).collect::<Vec<_>>());
+        // The large lane takes the smaller of its full tiers first.
+        let upper = (0..8)
+            .map(|_| split(100 * mib))
+            .chain((0..8).map(|_| split(20 * mib)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            select_compaction_inputs(&upper, Large),
+            Some((8..16).collect())
+        );
         // The largest tier merges as many as fit the input ceiling, and
         // nothing when not even two fit.
         let large = (0..10).map(|_| split(100 * mib)).collect::<Vec<_>>();
-        assert_eq!(select_compaction_inputs(&large), Some(vec![0, 1]));
+        assert_eq!(select_compaction_inputs(&large, Large), Some(vec![0, 1]));
+        assert_eq!(select_compaction_inputs(&large, Small), None);
         let too_large = (0..10).map(|_| split(200 * mib)).collect::<Vec<_>>();
-        assert_eq!(select_compaction_inputs(&too_large), None);
+        assert_eq!(select_compaction_inputs(&too_large, Large), None);
         // Splits that can no longer merge leave the smaller tiers merging.
         let blocked_above = too_large
             .iter()
@@ -769,9 +829,94 @@ mod tests {
             .chain((0..8).map(|_| split(5 * mib)))
             .collect::<Vec<_>>();
         assert_eq!(
-            select_compaction_inputs(&blocked_above),
+            select_compaction_inputs(&blocked_above, Large),
             Some((10..18).collect())
         );
+    }
+
+    /// Whatever the sizes, the lanes select disjoint inputs below the
+    /// target, the small lane bottom splits only and the large lane none.
+    #[test]
+    fn the_lanes_never_select_one_split() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..500 {
+            let count = usize::try_from(next() % 80).unwrap();
+            // Sizes spread over every tier: 2^10 to 2^29 bytes.
+            let entries = (0..count)
+                .map(|_| {
+                    let size = 1_u64 << (10 + next() % 20);
+                    split(size + next() % size)
+                })
+                .collect::<Vec<_>>();
+            let small = select_compaction_inputs(&entries, CompactionLane::Small);
+            let large = select_compaction_inputs(&entries, CompactionLane::Large);
+            for (selected, bottom) in [(&small, true), (&large, false)] {
+                for index in selected.iter().flatten() {
+                    let size = entries[*index].total_size();
+                    assert!(size < TARGET_SPLIT_BYTES);
+                    assert_eq!(compaction_tier(size) == BOTTOM_TIER, bottom);
+                }
+            }
+        }
+    }
+
+    /// A page under a steady stream of publications, each lane merging until
+    /// it has nothing to merge after every publication, never holds more
+    /// than `3 * (MIN_COMPACTION_FAN_IN - 1)` splits beyond one per
+    /// [`TARGET_SPLIT_BYTES`] of index, the bound of the design's split
+    /// target (`+ 25`) with room for publications that land while a merge
+    /// runs. Merges here keep every input byte, the most a real merge keeps.
+    ///
+    /// With a tier per factor of eight down to the smallest publication,
+    /// publications under 512 KiB made a fourth tier and 28 such splits.
+    #[test]
+    fn steady_publication_keeps_a_page_within_the_split_bound() {
+        let outstanding = 3 * (MIN_COMPACTION_FAN_IN - 1);
+        let kib = 1024;
+        // A trickle (one small split per second), the rest of a backlog after
+        // full epochs, full 512-document epochs, and an epoch of large
+        // documents.
+        for publication in [20 * kib, 150 * kib, 900 * kib, 3 * 1024 * kib] {
+            let mut sizes = Vec::<u64>::new();
+            let mut most = 0;
+            while sizes.iter().sum::<u64>() < 2 * TARGET_SPLIT_BYTES {
+                sizes.push(publication);
+                // Each merge leaves fewer splits, so this ends.
+                while let Some(selected) = CompactionLane::ALL.into_iter().find_map(|lane| {
+                    select_compaction_inputs(
+                        &sizes.iter().map(|size| split(*size)).collect::<Vec<_>>(),
+                        lane,
+                    )
+                }) {
+                    let merged = selected.iter().map(|index| sizes[*index]).sum();
+                    selected.iter().rev().for_each(|index| {
+                        sizes.remove(*index);
+                    });
+                    sizes.push(merged);
+                }
+                let total = sizes.iter().sum::<u64>();
+                let excess = sizes
+                    .len()
+                    .saturating_sub(usize::try_from(total.div_ceil(TARGET_SPLIT_BYTES)).unwrap());
+                assert!(
+                    excess <= outstanding,
+                    "{publication} B publications: {} splits of {total} B",
+                    sizes.len()
+                );
+                most = most.max(sizes.len());
+            }
+            // The bound is reached: every tier fills up to the fan-in.
+            assert!(
+                most > 2 * (MIN_COMPACTION_FAN_IN - 1),
+                "{publication}: {most}"
+            );
+        }
     }
 
     #[test]

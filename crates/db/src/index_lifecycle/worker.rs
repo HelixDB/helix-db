@@ -31,6 +31,7 @@ use super::outbox::{
 };
 use super::queue::publication::{NextTarget, PublicationOutcome, QueuePublisher};
 use super::queue::QueueTarget;
+use super::text::active_compaction::CompactionLane;
 use super::{
     dropped, ClaimContinuation, ClaimSequence, IndexOperationFamily, IndexOperationId, WriterEpoch,
 };
@@ -107,10 +108,22 @@ pub(crate) struct IndexFamilyCapabilities {
 }
 
 /// Runtime-only Active text compaction service installed by the text driver.
+///
+/// Its lanes run at once, one turn each at a time.
 #[async_trait]
 pub(crate) trait ActiveTextCompactionDriver: Send + Sync {
-    /// Processes at most one durable manifest-page pointer.
-    async fn compact_active_text_once(&self, db: &slatedb::Db) -> Result<bool>;
+    /// Whether a turn of `lane` may do work. False only while a turn would
+    /// do nothing until another commit changes a compaction pointer.
+    async fn may_compact_active_text(&self, db: &slatedb::Db, lane: CompactionLane)
+        -> Result<bool>;
+
+    /// Runs one turn of `lane`, processing at most one durable manifest-page
+    /// pointer, and returns whether it did work.
+    async fn compact_active_text_once(
+        &self,
+        db: &slatedb::Db,
+        lane: CompactionLane,
+    ) -> Result<bool>;
 }
 
 impl IndexFamilyCapabilities {
@@ -225,7 +238,7 @@ const OPERATION_FAMILIES: [IndexOperationFamily; 3] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum InFlightTarget {
     Operation(IndexOperationId),
-    TextCompaction,
+    TextCompaction(CompactionLane),
     Publication(QueueTarget),
 }
 
@@ -242,6 +255,10 @@ struct WorkerPermits {
     vector: Arc<Semaphore>,
     text: Arc<Semaphore>,
     publication: Arc<Semaphore>,
+    /// One per Active text compaction lane: a lane's turns never wait for a
+    /// text operation's lane, and a running text build never stops the
+    /// compaction of Active generations.
+    compaction: Arc<Semaphore>,
 }
 
 impl WorkerPermits {
@@ -252,6 +269,7 @@ impl WorkerPermits {
             vector: Arc::new(Semaphore::new(concurrency.vector_tasks().get())),
             text: Arc::new(Semaphore::new(concurrency.text_tasks().get())),
             publication: Arc::new(Semaphore::new(concurrency.publication_tasks().get())),
+            compaction: Arc::new(Semaphore::new(CompactionLane::ALL.len())),
         }
     }
 
@@ -300,6 +318,7 @@ enum InFlightTask {
         lifecycle_metrics: Arc<crate::index_lifecycle_testing::AutomaticLifecycleMetrics>,
     },
     TextCompaction {
+        lane: CompactionLane,
         driver: Arc<dyn ActiveTextCompactionDriver>,
         _permits: InFlightPermits,
     },
@@ -314,7 +333,7 @@ impl InFlightTask {
     const fn target(&self) -> InFlightTarget {
         match self {
             Self::Operation { target, .. } => InFlightTarget::Operation(*target),
-            Self::TextCompaction { .. } => InFlightTarget::TextCompaction,
+            Self::TextCompaction { lane, .. } => InFlightTarget::TextCompaction(*lane),
             Self::Publication { target, .. } => InFlightTarget::Publication(*target),
         }
     }
@@ -432,9 +451,11 @@ impl InFlightTask {
                 }
                 true
             }
-            Self::TextCompaction { driver, _permits } => {
-                driver.compact_active_text_once(db.as_ref()).await?
-            }
+            Self::TextCompaction {
+                lane,
+                driver,
+                _permits,
+            } => driver.compact_active_text_once(db.as_ref(), lane).await?,
             Self::Publication {
                 target,
                 publisher,
@@ -966,7 +987,7 @@ fn schedule_publication_task(
         .iter()
         .filter_map(|target| match target {
             InFlightTarget::Publication(target) => Some(*target),
-            InFlightTarget::Operation(_) | InFlightTarget::TextCompaction => None,
+            InFlightTarget::Operation(_) | InFlightTarget::TextCompaction(_) => None,
         })
         .collect::<HashSet<_>>();
     let now = std::time::Instant::now();
@@ -990,34 +1011,35 @@ fn schedule_publication_task(
     }))
 }
 
+/// Schedules a turn of the first compaction lane that is not running and
+/// may do work.
 async fn schedule_text_compaction_task(
     db: &slatedb::Db,
     capabilities: &IndexFamilyCapabilities,
     permits: &WorkerPermits,
     targets: &HashSet<InFlightTarget>,
 ) -> Result<DispatchAttempt> {
-    if targets.contains(&InFlightTarget::TextCompaction) {
-        return Ok(DispatchAttempt::Idle);
-    }
     let Some(driver) = capabilities.automatic_text_compactor() else {
         return Ok(DispatchAttempt::Idle);
     };
-    let prefix = crate::encoding::v2::keys::GlobalKey::logical_prefix(
-        crate::encoding::v2::keys::GlobalKind::TextCompactionPointer,
-    );
-    let mut pointers = db.scan_prefix(prefix, ..).await?;
-    if pointers.next().await?.is_none() {
-        return Ok(DispatchAttempt::Idle);
+    for lane in CompactionLane::ALL {
+        if targets.contains(&InFlightTarget::TextCompaction(lane))
+            || !driver.may_compact_active_text(db, lane).await?
+        {
+            continue;
+        }
+        let Some(task_permits) = permits.try_pair(&permits.compaction) else {
+            return Ok(DispatchAttempt::Idle);
+        };
+        return Ok(DispatchAttempt::Scheduled(Box::new(
+            InFlightTask::TextCompaction {
+                lane,
+                driver: Arc::clone(driver),
+                _permits: task_permits,
+            },
+        )));
     }
-    let Some(task_permits) = permits.try_operation(IndexOperationFamily::Text) else {
-        return Ok(DispatchAttempt::Idle);
-    };
-    Ok(DispatchAttempt::Scheduled(Box::new(
-        InFlightTask::TextCompaction {
-            driver: Arc::clone(driver),
-            _permits: task_permits,
-        },
-    )))
+    Ok(DispatchAttempt::Idle)
 }
 
 struct JoinedInFlightTask {
@@ -1531,7 +1553,19 @@ mod tests {
         struct NoCompaction;
         #[async_trait]
         impl ActiveTextCompactionDriver for NoCompaction {
-            async fn compact_active_text_once(&self, _db: &Db) -> Result<bool> {
+            async fn may_compact_active_text(
+                &self,
+                _db: &Db,
+                _lane: CompactionLane,
+            ) -> Result<bool> {
+                Ok(false)
+            }
+
+            async fn compact_active_text_once(
+                &self,
+                _db: &Db,
+                _lane: CompactionLane,
+            ) -> Result<bool> {
                 Ok(false)
             }
         }
@@ -2150,7 +2184,19 @@ mod tests {
         struct NoCompaction;
         #[async_trait]
         impl ActiveTextCompactionDriver for NoCompaction {
-            async fn compact_active_text_once(&self, _db: &Db) -> Result<bool> {
+            async fn may_compact_active_text(
+                &self,
+                _db: &Db,
+                _lane: CompactionLane,
+            ) -> Result<bool> {
+                Ok(false)
+            }
+
+            async fn compact_active_text_once(
+                &self,
+                _db: &Db,
+                _lane: CompactionLane,
+            ) -> Result<bool> {
                 Ok(false)
             }
         }
@@ -2207,7 +2253,19 @@ mod tests {
         struct NoCompaction;
         #[async_trait]
         impl ActiveTextCompactionDriver for NoCompaction {
-            async fn compact_active_text_once(&self, _db: &Db) -> Result<bool> {
+            async fn may_compact_active_text(
+                &self,
+                _db: &Db,
+                _lane: CompactionLane,
+            ) -> Result<bool> {
+                Ok(false)
+            }
+
+            async fn compact_active_text_once(
+                &self,
+                _db: &Db,
+                _lane: CompactionLane,
+            ) -> Result<bool> {
                 Ok(false)
             }
         }
@@ -2271,6 +2329,114 @@ mod tests {
         driver.parked.lock().insert(waiting.operation_id(), soon);
         until(&|| driver.steps(&waiting) > parked_at).await;
         assert!(std::time::Instant::now() >= soon);
+        supervisor.stop().await;
+    }
+
+    /// A turn of the large compaction lane, which takes seconds, never holds
+    /// the small lane back: the small lane's turns run while one is in
+    /// progress. A lane whose turn found nothing is not scheduled again while
+    /// its driver says it would find nothing, so an idle lane never spins.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_compaction_lanes_run_at_once_and_an_idle_lane_waits() {
+        #[derive(Default)]
+        struct Lanes {
+            /// Turns each lane ran, small then large.
+            turns: [AtomicU64; 2],
+            /// Whether each lane's last turn found nothing.
+            idle: [std::sync::atomic::AtomicBool; 2],
+            /// Ends the large lane's first turn.
+            release_large: Notify,
+        }
+        const fn slot(lane: CompactionLane) -> usize {
+            match lane {
+                CompactionLane::Small => 0,
+                CompactionLane::Large => 1,
+            }
+        }
+        #[async_trait]
+        impl ActiveTextCompactionDriver for Lanes {
+            async fn may_compact_active_text(
+                &self,
+                _db: &Db,
+                lane: CompactionLane,
+            ) -> Result<bool> {
+                Ok(!self.idle[slot(lane)].load(Ordering::SeqCst))
+            }
+
+            async fn compact_active_text_once(
+                &self,
+                _db: &Db,
+                lane: CompactionLane,
+            ) -> Result<bool> {
+                let turn = self.turns[slot(lane)].fetch_add(1, Ordering::SeqCst) + 1;
+                // The small lane works three turns, the large lane one long
+                // turn; then each finds nothing.
+                let worked = match lane {
+                    CompactionLane::Small => turn <= 3,
+                    CompactionLane::Large if turn == 1 => {
+                        self.release_large.notified().await;
+                        true
+                    }
+                    CompactionLane::Large => false,
+                };
+                self.idle[slot(lane)].store(!worked, Ordering::SeqCst);
+                Ok(worked)
+            }
+        }
+        let db = Arc::new(
+            Db::builder("worker-compaction-lanes", Arc::new(InMemory::new()))
+                .build()
+                .await
+                .unwrap(),
+        );
+        let lanes = Arc::new(Lanes::default());
+        let capability = IndexFamilyCapability::new(
+            Arc::new(NeverSteps),
+            SearchIndexBackfillLimits::default().batch(),
+            IndexDriverScheduling::Automatic,
+        );
+        let supervisor = IndexWorkerSupervisor::start(
+            Arc::clone(&db),
+            IndexFamilyCapabilities::new(
+                capability.clone(),
+                capability.clone(),
+                capability,
+                Arc::clone(&lanes) as Arc<dyn ActiveTextCompactionDriver>,
+                Arc::default(),
+            ),
+            None,
+            Duration::from_secs(3_600),
+            IndexLifecycleConcurrency::default(),
+            Arc::new(ClaimSequenceAllocator::new()),
+            IndexWorkerWakeHandle::default(),
+            #[cfg(feature = "index-lifecycle-testing")]
+            Arc::new(crate::index_lifecycle_testing::AutomaticLifecycleMetrics::new()),
+        );
+        let turns = |lane| lanes.turns[slot(lane)].load(Ordering::SeqCst);
+        let until = async |reached: &dyn Fn() -> bool| {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !reached() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the compactor runs its lanes");
+        };
+
+        until(&|| turns(CompactionLane::Small) == 4 && turns(CompactionLane::Large) == 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            turns(CompactionLane::Small),
+            4,
+            "an idle lane is not rescheduled"
+        );
+        assert_eq!(turns(CompactionLane::Large), 1);
+
+        lanes.release_large.notify_one();
+        until(&|| turns(CompactionLane::Large) == 2).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(turns(CompactionLane::Small), 4);
+        assert_eq!(turns(CompactionLane::Large), 2);
         supervisor.stop().await;
     }
 }

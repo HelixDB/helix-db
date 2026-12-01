@@ -4,10 +4,21 @@
 //! permit. A substring generation follows its size-targeted policy and holds
 //! the permit only to commit (see [`substring`]).
 //!
-//! One compactor serves every generation, one page pointer per turn, taking
-//! pointers in turn: the pointer after the last one it took, wrapping around.
-//! The publisher re-arms a page's pointer on every epoch, so always taking the
-//! first pointer starved every generation sorting after one under ingest.
+//! The compactor has two lanes ([`CompactionLane`]), each serving every
+//! generation, one page per turn, and running beside the other. A lane takes
+//! pointers in turn: from the pointer after the last one it took, wrapping
+//! around, the first whose page has work for it. The publisher re-arms a
+//! page's pointer on every epoch, so always taking the first pointer starved
+//! every generation sorting after one under ingest.
+//!
+//! Contract:
+//!
+//! - A turn consumes a pointer only when its page needs no merge in either
+//!   lane, and a commit keeps the pointer while the page still needs one.
+//! - [`may_compact`] is false only while a turn of the lane would do nothing:
+//!   no pointer exists, or every pointer is as the lane's last turn without
+//!   work saw it. A page's pointer changes with each commit that changes the
+//!   page and keeps the pointer, so an unchanged pointer is an unchanged page.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -37,45 +48,136 @@ struct SelectedPage {
     selected_indices: Vec<usize>,
 }
 
-/// Compacts at most one durable Active-page pointer: the first after
-/// `cursor`, else the first, and records it in `cursor`.
+/// A lane of the Active text compactor. The lanes run at once, one turn each
+/// at a time, and never merge the same split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CompactionLane {
+    /// Merges the splits publication makes: a substring page's bottom tier,
+    /// and every ranked page.
+    Small,
+    /// Merges a substring page's larger tiers, which takes seconds: on a
+    /// 2 vCPU host a 250 MB merge ran 10 s, while each generation under
+    /// ingest gained two splits a second.
+    Large,
+}
+
+impl CompactionLane {
+    pub(crate) const ALL: [Self; 2] = [Self::Small, Self::Large];
+}
+
+/// What the compactor's lanes keep between their turns.
+#[derive(Debug, Default)]
+pub(crate) struct CompactorLanes {
+    small: parking_lot::Mutex<LaneState>,
+    large: parking_lot::Mutex<LaneState>,
+}
+
+impl CompactorLanes {
+    fn state(&self, lane: CompactionLane) -> &parking_lot::Mutex<LaneState> {
+        match lane {
+            CompactionLane::Small => &self.small,
+            CompactionLane::Large => &self.large,
+        }
+    }
+}
+
+/// What one lane of the compactor keeps between its turns.
+#[derive(Debug, Default)]
+struct LaneState {
+    /// The pointer the lane last did work for.
+    cursor: Option<Bytes>,
+    /// Every pointer, key and value, as the lane's last turn without work
+    /// saw them.
+    idle: Option<Vec<(Bytes, Bytes)>>,
+}
+
+/// Every compaction pointer, in key order. Pointers are one per page
+/// awaiting a merge: few, so a full pass is cheap.
+async fn pointers(db: &Db) -> Result<Vec<(Bytes, Bytes)>> {
+    let prefix =
+        index_keys::GlobalKey::logical_prefix(index_keys::GlobalKind::TextCompactionPointer);
+    let mut scan = db.scan_prefix(prefix, ..).await?;
+    let mut pointers = Vec::new();
+    while let Some(pointer) = scan.next().await? {
+        pointers.push((pointer.key, pointer.value));
+    }
+    Ok(pointers)
+}
+
+/// Whether a turn of `lane` may do work: false when no pointer exists, or
+/// when every pointer is as the lane's last turn without work saw them.
+pub(crate) async fn may_compact(
+    db: &Db,
+    lane: CompactionLane,
+    lanes: &CompactorLanes,
+) -> Result<bool> {
+    let pointers = pointers(db).await?;
+    Ok(!pointers.is_empty() && lanes.state(lane).lock().idle.as_ref() != Some(&pointers))
+}
+
+/// Runs one turn of `lane`: from the pointer after the last one the lane
+/// did work for, wrapping around, the first pointer whose page has work for
+/// the lane, merging it or consuming the pointer of a page that needs no
+/// merge. Returns whether it did either; a turn without work records the
+/// pointers it saw (see [`may_compact`]).
 pub(crate) async fn compact_once(
     db: &Db,
     scope_gates: &index_lifecycle::IndexScopeGates,
     object_store: &Arc<dyn ObjectStore>,
     db_path: &str,
     limits: TextBackfillCompactionLimits,
-    cursor: &parking_lot::Mutex<Option<Bytes>>,
+    lane: CompactionLane,
+    lanes: &CompactorLanes,
 ) -> Result<bool> {
-    let prefix =
-        index_keys::GlobalKey::logical_prefix(index_keys::GlobalKind::TextCompactionPointer);
-    let after = cursor.lock().clone();
-    let mut pointers = db.scan_prefix(prefix, ..).await?;
-    // Pointers are one per page awaiting a merge: few, so a full pass to
-    // find the next one is cheap.
-    let mut first = None;
-    let mut next = None;
-    while let Some(pointer) = pointers.next().await? {
-        if after.as_ref().is_some_and(|after| pointer.key > *after) {
-            next = Some(pointer);
-            break;
+    let state = lanes.state(lane);
+    let pointers = pointers(db).await?;
+    let after = state.lock().cursor.clone();
+    let start = after.map_or(0, |after| {
+        pointers.partition_point(|(key, _)| *key <= after)
+    });
+    let (before, from) = pointers.split_at(start);
+    for (key, value) in from.iter().chain(before) {
+        if compact_pointer(
+            db,
+            scope_gates,
+            object_store,
+            db_path,
+            limits,
+            lane,
+            (key.clone(), value.clone()),
+        )
+        .await?
+        {
+            let mut state = state.lock();
+            state.cursor = Some(key.clone());
+            state.idle = None;
+            return Ok(true);
         }
-        first.get_or_insert(pointer);
     }
-    drop(pointers);
-    let Some(pointer) = next.or(first) else {
-        return Ok(false);
-    };
-    *cursor.lock() = Some(pointer.key.clone());
+    state.lock().idle = Some(pointers);
+    Ok(false)
+}
+
+/// Compacts the page `pointer` names in `lane`, or consumes the pointer.
+/// Returns false, touching nothing, when only the other lane has work there.
+async fn compact_pointer(
+    db: &Db,
+    scope_gates: &index_lifecycle::IndexScopeGates,
+    object_store: &Arc<dyn ObjectStore>,
+    db_path: &str,
+    limits: TextBackfillCompactionLimits,
+    lane: CompactionLane,
+    (pointer_key, pointer_bytes): (Bytes, Bytes),
+) -> Result<bool> {
     let index_keys::GlobalKey::TextCompactionPointer(target) =
-        index_keys::GlobalKey::parse_from_slice(&pointer.key)?
+        index_keys::GlobalKey::parse_from_slice(&pointer_key)?
     else {
         return Err(corruption(
             "text compaction prefix yielded another global key kind",
         ));
     };
     let index_lifecycle::IndexV2MetadataValue::TextCompactionPointer(pointer_value) =
-        index_values::decode_metadata_value(&pointer.value)?
+        index_values::decode_metadata_value(&pointer_bytes)?
     else {
         return Err(corruption(
             "text compaction pointer key contains another metadata value kind",
@@ -88,10 +190,16 @@ pub(crate) async fn compact_once(
             object_store,
             db_path,
             limits.max_manifest_bytes(),
-            (pointer.key, pointer.value),
+            lane,
+            (pointer_key, pointer_bytes),
             target,
         )
         .await;
+    }
+    // Ranked merges are bounded by the ranked tiers and belong to the small
+    // lane.
+    if lane == CompactionLane::Large {
+        return Ok(false);
     }
     // Compaction rewrites the same manifest rows queued publication appends
     // to, so it shares the generation's exclusive publication ownership.
@@ -110,7 +218,7 @@ pub(crate) async fn compact_once(
     );
     let Some(record_bytes) = snapshot.get(&record_key).await? else {
         drop(snapshot);
-        delete_exact_pointer(db, &pointer.key, &pointer.value).await?;
+        delete_exact_pointer(db, &pointer_key, &pointer_bytes).await?;
         return Ok(true);
     };
     let record = index_values::decode_index_record(&record_bytes)?;
@@ -121,7 +229,7 @@ pub(crate) async fn compact_once(
     }
     let index_lifecycle::IndexStateV2::Active { physical, .. } = record.state() else {
         drop(snapshot);
-        delete_exact_pointer(db, &pointer.key, &pointer.value).await?;
+        delete_exact_pointer(db, &pointer_key, &pointer_bytes).await?;
         return Ok(true);
     };
     let index_lifecycle::PhysicalGeneration::Text { generation } = physical else {
@@ -137,7 +245,7 @@ pub(crate) async fn compact_once(
     };
     if record.index_id() != target.index_id() || *generation != target.generation() {
         drop(snapshot);
-        delete_exact_pointer(db, &pointer.key, &pointer.value).await?;
+        delete_exact_pointer(db, &pointer_key, &pointer_bytes).await?;
         return Ok(true);
     }
 
@@ -161,7 +269,7 @@ pub(crate) async fn compact_once(
     let page_bytes = snapshot.get(&page_key).await?;
     let (Some(root_bytes), Some(page_bytes)) = (root_bytes, page_bytes) else {
         drop(snapshot);
-        delete_exact_pointer(db, &pointer.key, &pointer.value).await?;
+        delete_exact_pointer(db, &pointer_key, &pointer_bytes).await?;
         return Ok(true);
     };
     let root = index_values::decode_manifest_root(&root_bytes)?;
@@ -177,18 +285,18 @@ pub(crate) async fn compact_once(
         || page.page() != target.page()
     {
         drop(snapshot);
-        delete_exact_pointer(db, &pointer.key, &pointer.value).await?;
+        delete_exact_pointer(db, &pointer_key, &pointer_bytes).await?;
         return Ok(true);
     }
     let Some(selected_indices) = select_tier(page.entries(), limits) else {
         drop(snapshot);
-        delete_exact_pointer(db, &pointer.key, &pointer.value).await?;
+        delete_exact_pointer(db, &pointer_key, &pointer_bytes).await?;
         return Ok(true);
     };
     let selected = SelectedPage {
-        pointer_key: pointer.key.clone(),
+        pointer_key: pointer_key.clone(),
         observations: vec![
-            (pointer.key.clone(), Some(pointer.value.clone())),
+            (pointer_key.clone(), Some(pointer_bytes.clone())),
             (record_key, Some(record_bytes)),
             (root_key, Some(root_bytes)),
             (page_key, Some(page_bytes)),
@@ -714,13 +822,33 @@ mod tests {
         let (store, db, _, page_key, pointer_key) =
             compactable_page("active-page-compaction").await;
 
+        let lanes = CompactorLanes::default();
+        // Ranked pages belong to the small lane.
+        assert!(!compact_once(
+            &db,
+            &index_lifecycle::IndexScopeGates::default(),
+            &store,
+            "db",
+            limits(2),
+            CompactionLane::Large,
+            &lanes,
+        )
+        .await
+        .unwrap());
+        assert!(!may_compact(&db, CompactionLane::Large, &lanes)
+            .await
+            .unwrap());
+        assert!(may_compact(&db, CompactionLane::Small, &lanes)
+            .await
+            .unwrap());
         assert!(compact_once(
             &db,
             &index_lifecycle::IndexScopeGates::default(),
             &store,
             "db",
             limits(2),
-            &parking_lot::Mutex::new(None),
+            CompactionLane::Small,
+            &lanes,
         )
         .await
         .unwrap());
@@ -770,22 +898,37 @@ mod tests {
                 .len()
         }
         let gates = index_lifecycle::IndexScopeGates::default();
-        let cursor = parking_lot::Mutex::new(Some(first.clone()));
-        let turn = || compact_once(&db, &gates, &store, "db", limits(2), &cursor);
+        let lanes = CompactorLanes::default();
+        lanes.state(CompactionLane::Small).lock().cursor = Some(first.clone());
+        let turn = || {
+            compact_once(
+                &db,
+                &gates,
+                &store,
+                "db",
+                limits(2),
+                CompactionLane::Small,
+                &lanes,
+            )
+        };
+        let cursor = || lanes.state(CompactionLane::Small).lock().cursor.clone();
 
         for (served, key) in later.iter().enumerate() {
             assert!(turn().await.unwrap());
-            assert_eq!(cursor.lock().as_ref(), Some(key));
+            assert_eq!(cursor().as_ref(), Some(key));
             assert!(db.get(key).await.unwrap().is_none(), "turn {served}");
             assert!(db.get(&first).await.unwrap().is_some());
             assert_eq!(entries(&db, &page_key).await, 2);
         }
         // Nothing sorts after the last pointer: the turn wraps to the first.
         assert!(turn().await.unwrap());
-        assert_eq!(cursor.lock().as_ref(), Some(&first));
+        assert_eq!(cursor().as_ref(), Some(&first));
         assert!(db.get(&first).await.unwrap().is_none());
         assert_eq!(entries(&db, &page_key).await, 1);
         assert!(!turn().await.unwrap());
+        assert!(!may_compact(&db, CompactionLane::Small, &lanes)
+            .await
+            .unwrap());
     }
 
     /// Proves a compaction that runs after its generation's drop began or
@@ -827,6 +970,7 @@ mod tests {
                 rows
             }
             let mut expected = rows(&db).await;
+            let lanes = CompactorLanes::default();
 
             assert!(compact_once(
                 &db,
@@ -834,23 +978,27 @@ mod tests {
                 &store,
                 "db",
                 limits(2),
-                &parking_lot::Mutex::new(None),
+                CompactionLane::Small,
+                &lanes,
             )
             .await
             .unwrap());
 
             assert!(expected.remove(&pointer_key).is_some());
             assert_eq!(rows(&db).await, expected, "completed: {completed}");
-            assert!(!compact_once(
-                &db,
-                &index_lifecycle::IndexScopeGates::default(),
-                &store,
-                "db",
-                limits(2),
-                &parking_lot::Mutex::new(None),
-            )
-            .await
-            .unwrap());
+            for lane in CompactionLane::ALL {
+                assert!(!compact_once(
+                    &db,
+                    &index_lifecycle::IndexScopeGates::default(),
+                    &store,
+                    "db",
+                    limits(2),
+                    lane,
+                    &lanes,
+                )
+                .await
+                .unwrap());
+            }
         }
     }
 }
