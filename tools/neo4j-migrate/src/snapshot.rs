@@ -330,6 +330,10 @@ async fn node_range<S: RangeSource>(
     hi: u64,
     reconcile: bool,
 ) -> anyhow::Result<Vec<Probe>> {
+    // Entries of a range that may have lost writes are stale (see `node_ids`).
+    if reconcile {
+        ctx.node_ids.forget(lo, hi);
+    }
     let stream = ctx.source.node_range(lo, hi).await?;
     futures::pin_mut!(stream);
     let mut batch = Vec::new();

@@ -15,9 +15,12 @@
 //!   index lookup. The table starts empty in every process, so a resumed run
 //!   behaves like a run without it.
 //! - Nothing deletes Helix nodes before the relationship snapshot ends (replay
-//!   runs after it), and a range whose creates a Helix restart lost is re-run,
-//!   overwriting its entries, before relationships start. So every entry names
-//!   a live node while relationships are copied.
+//!   runs after it). A range whose creates a Helix restart lost is re-run in
+//!   reconcile mode before relationships start, and that re-run first
+//!   [forgets](NodeIds::forget) the range: a lost node that Neo4j deleted
+//!   meanwhile is not re-created, and its stale entry could otherwise name a
+//!   Helix id reused for another node. So every entry names a live node while
+//!   relationships are copied.
 //!
 //! Memory is 8 bytes per internal id below the snapshot's id end, capped at
 //! [`MAX_IDS`] ids (512 MiB); higher ids fall back to lookups. A process that
@@ -87,6 +90,14 @@ impl NodeIds {
         }
     }
 
+    /// Drop the entries of internal ids in `[lo, hi)`.
+    pub fn forget(&self, lo: u64, hi: u64) {
+        let len = self.slots.len() as u64;
+        self.slots[lo.min(len) as usize..hi.min(len) as usize]
+            .iter()
+            .for_each(|slot| slot.store(0, Relaxed));
+    }
+
     /// The Helix id recorded for `internal_id`, if it was created under `label`.
     pub fn get(&self, internal_id: u64, label: &str) -> Option<u64> {
         let packed = self.slots.get(internal_id as usize)?.load(Relaxed);
@@ -117,6 +128,17 @@ mod tests {
         assert_eq!(ids.get(2, "A"), None);
         ids.record(3, "A", 0);
         assert_eq!(ids.get(3, "A"), Some(0));
+    }
+
+    #[test]
+    fn forgotten_ranges_miss() {
+        let ids = NodeIds::new(8, ["A".to_string()]);
+        (0..8).for_each(|i| ids.record(i, "A", i + 100));
+        ids.forget(2, 5);
+        ids.forget(6, 1000);
+        ids.forget(1000, 2000);
+        let kept: Vec<_> = (0..8).filter_map(|i| ids.get(i, "A")).collect();
+        assert_eq!(kept, vec![100, 101, 105]);
     }
 
     #[test]

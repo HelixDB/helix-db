@@ -10,9 +10,9 @@
 use std::collections::BTreeMap;
 
 use helix_ast::prelude::{
-    g, read_batch, write_batch, BatchCondition, BatchEntry, EdgeRef, IndexSpec, NamedQuery, NodeId,
-    NodeRef, ObjectFields, OnEdges, OnNodes, Predicate, PropertyInput, PropertyValue,
-    QueryParamType, QueryRequest, QueryValue, Traversal, WriteBatch, WriteEnabled,
+    g, read_batch, write_batch, BatchCondition, BatchEntry, DateTime, EdgeRef, IndexSpec,
+    NamedQuery, NodeId, NodeRef, ObjectFields, OnEdges, OnNodes, Predicate, PropertyInput,
+    PropertyValue, QueryParamType, QueryRequest, QueryValue, Traversal, WriteBatch, WriteEnabled,
 };
 
 use crate::model::{LabelPolicy, NodeRecord, Properties, RelRecord, NEO4J_ID};
@@ -273,16 +273,23 @@ pub fn resolve_nodes(ids: &IdsByLabel) -> QueryRequest {
 /// The typed `for_each_param` field a property value travels in, when that
 /// field stores it exactly as its literal would. Arrays, maps, bytes, null and
 /// non-finite floats only travel as literals: a parameter array is stored as a
-/// generic array, not as `f32_array` and the like.
+/// generic array, not as `f32_array` and the like. So do `±f32::MAX`, whose
+/// shortest JSON form reads back as an f64 just above the f32 range, and
+/// datetimes whose RFC 3339 text does not parse back (years outside 0-9999).
 fn scalar_param(value: &PropertyValue) -> Option<(QueryParamType, QueryValue)> {
     match value {
         PropertyValue::Bool(v) => Some((QueryParamType::Bool, QueryValue::Bool(*v))),
         PropertyValue::I64(v) => Some((QueryParamType::I64, QueryValue::I64(*v))),
         PropertyValue::F64(v) if v.is_finite() => Some((QueryParamType::F64, QueryValue::F64(*v))),
-        PropertyValue::F32(v) if v.is_finite() => Some((QueryParamType::F32, QueryValue::F32(*v))),
+        PropertyValue::F32(v) if v.is_finite() && v.abs() < f32::MAX => {
+            Some((QueryParamType::F32, QueryValue::F32(*v)))
+        }
         PropertyValue::String(v) => Some((QueryParamType::String, QueryValue::String(v.clone()))),
         // Typed datetime parameters travel as RFC 3339 text.
-        PropertyValue::DateTime(ms) => chrono::DateTime::from_timestamp_millis(*ms)
+        PropertyValue::DateTime(ms) => DateTime::from_millis(*ms)
+            .to_rfc3339()
+            .and_then(|text| DateTime::parse_rfc3339(&text).ok())
+            .filter(|parsed| parsed.millis() == *ms)
             .map(|_| (QueryParamType::DateTime, QueryValue::DateTime(*ms))),
         PropertyValue::Null
         | PropertyValue::F64(_)
@@ -337,6 +344,8 @@ pub fn create_edges(
 ) -> QueryRequest {
     type Signature = (String, Vec<(String, QueryParamType)>);
     let mut groups: Vec<(Signature, Vec<QueryValue>)> = Vec::new();
+    // Group index by relationship type and `name:type` field list.
+    let mut group_of: BTreeMap<(String, Vec<String>), usize> = BTreeMap::new();
     let mut entries = Vec::new();
     for (i, (rel, from, to)) in edges.iter().enumerate() {
         let props = edge_properties(rel);
@@ -392,9 +401,20 @@ pub fn create_edges(
             )
             .collect(),
         );
-        match groups.iter_mut().find(|(s, _)| *s == signature) {
-            Some((_, rows)) => rows.push(row),
-            None => groups.push((signature, vec![row])),
+        let key = (
+            signature.0.clone(),
+            signature
+                .1
+                .iter()
+                .map(|(k, ty)| format!("{k}:{ty}"))
+                .collect(),
+        );
+        match group_of.get(&key) {
+            Some(&index) => groups[index].1.push(row),
+            None => {
+                group_of.insert(key, groups.len());
+                groups.push((signature, vec![row]));
+            }
         }
     }
     let mut request_params = Vec::new();
@@ -1071,6 +1091,28 @@ mod tests {
                 "CITES",
                 vec![("at", PropertyValue::DateTime(86_400_000))],
             ),
+            rel(
+                "r5",
+                "CITES",
+                vec![("at", PropertyValue::DateTime(86_400_000))],
+            ),
+            // The last and first instants RFC 3339 text holds, and the largest
+            // f32 below the max.
+            rel(
+                "r6",
+                "SPAN",
+                vec![("at", PropertyValue::DateTime(253_402_300_799_999))],
+            ),
+            rel(
+                "r7",
+                "SPAN",
+                vec![("at", PropertyValue::DateTime(-62_167_219_200_000))],
+            ),
+            rel(
+                "r8",
+                "F32",
+                vec![("f", PropertyValue::F32(f32::MAX.next_down()))],
+            ),
         ];
         let edges: Vec<_> = rels
             .iter()
@@ -1079,7 +1121,7 @@ mod tests {
             .collect();
         let body = json(&create_edges(&fence(), &edges, false));
         let entries = &body["query"]["write"]["entries"].as_array().unwrap()[GATE..];
-        assert_eq!(entries.len(), 3, "{body}");
+        assert_eq!(entries.len(), 5, "{body}");
         assert!(
             entries.iter().all(|e| e.get("for_each").is_some()),
             "{body}"
@@ -1125,6 +1167,20 @@ mod tests {
                 "KNOWS",
                 vec![("s", PropertyValue::StringArray(vec![]))],
             ),
+            // Years 10000 and -1: their RFC 3339 text does not parse back.
+            rel(
+                "r8",
+                "KNOWS",
+                vec![("d", PropertyValue::DateTime(253_402_300_800_000))],
+            ),
+            rel(
+                "r9",
+                "KNOWS",
+                vec![("d", PropertyValue::DateTime(-62_198_755_200_000))],
+            ),
+            // Their shortest JSON reads back outside the f32 range.
+            rel("r10", "KNOWS", vec![("f", PropertyValue::F32(f32::MAX))]),
+            rel("r11", "KNOWS", vec![("f", PropertyValue::F32(f32::MIN))]),
         ];
         let edges: Vec<_> = rels.iter().map(|r| (r, 1, 2)).collect();
         let body = json(&create_edges(&fence(), &edges, false));
