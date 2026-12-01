@@ -297,10 +297,6 @@ pub struct ReplayConfig {
     pub batch_events: usize,
     /// Approximate most bytes per replay request.
     pub batch_bytes: usize,
-    /// Wait for WAL durability on each replay request. Without it a Helix
-    /// crash may drop the newest replayed batches, but always together with
-    /// their cursor, so replay resumes from the older cursor (self-hosted only).
-    pub durable: bool,
     /// Pause between polls once caught up.
     pub poll_interval: Duration,
     /// Keep tailing after catching up (until SIGTERM / ctrl-c).
@@ -310,7 +306,10 @@ pub struct ReplayConfig {
 /// Most steps in one replay request. A single event with more steps (a
 /// re-homed node with many relationships) is applied in idempotent chunks;
 /// only the last chunk moves the cursor.
-const MAX_STEPS: usize = 20_000;
+const MAX_STEPS: usize = 5_000;
+
+/// Most steps in one cursor-less chunk of a single oversized event.
+const CHUNK_STEPS: usize = 2_000;
 
 /// Approximate request bytes of a step, to bound batch sizes.
 fn step_len(step: &Step) -> usize {
@@ -320,6 +319,15 @@ fn step_len(step: &Step) -> usize {
         }
         Step::DropNode { .. } | Step::DropRel { .. } => 256,
     }
+}
+
+/// What the reader hands the writer.
+enum Handover {
+    Batch(Vec<Pending>),
+    /// A pass over the CDC log ended; everything before was handed over.
+    PassEnd {
+        caught_up: bool,
+    },
 }
 
 /// Steps of one event, kept apart so oversized batches split at event boundaries.
@@ -347,7 +355,9 @@ impl Replayer<'_> {
         loop {
             match self
                 .sink
-                .send_bytes(body.clone(), self.config.durable)
+                // Always durable: a later batch must never commit its cursor
+                // past an earlier, acknowledged batch a Helix crash dropped.
+                .send_bytes(body.clone(), true)
                 .await
             {
                 Ok(_) => {
@@ -423,19 +433,30 @@ impl Replayer<'_> {
     async fn flush_chunked(&self, event: &Pending) -> anyhow::Result<()> {
         let chunks: Vec<&[Step]> = event
             .steps
-            .chunks(MAX_STEPS.min(event.steps.len().div_ceil(2)).max(1))
+            .chunks(CHUNK_STEPS.min(event.steps.len().div_ceil(2)).max(1))
             .collect();
         let (last, rest) = chunks.split_last().context("event without steps")?;
         for chunk in rest {
-            self.send(chunk, None)
-                .await
-                .context("applying a cdc event chunk")?;
+            self.send_chunk(chunk).await?;
         }
         Box::pin(self.flush(&[Pending {
             cursor: event.cursor.clone(),
             steps: last.to_vec(),
         }]))
         .await
+    }
+
+    /// Send idempotent steps without moving the cursor, halving on TooLarge.
+    async fn send_chunk(&self, steps: &[Step]) -> anyhow::Result<()> {
+        match self.send(steps, None).await {
+            Ok(()) => Ok(()),
+            Err(SendError::TooLarge(_)) if steps.len() > 1 => {
+                let (a, b) = steps.split_at(steps.len() / 2);
+                Box::pin(self.send_chunk(a)).await?;
+                Box::pin(self.send_chunk(b)).await
+            }
+            Err(err) => Err(err).context("applying a cdc event chunk"),
+        }
     }
 
     /// Replay from `cursor`. Without `follow`, returns once a pass finds less
@@ -450,22 +471,28 @@ impl Replayer<'_> {
         cursor: String,
         stop: tokio::sync::watch::Receiver<bool>,
     ) -> anyhow::Result<String> {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<Pending>>(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Handover>(1);
         let reader = self.read(ensurer, cursor.clone(), stop, tx);
-        let writer = async {
+        let writer = async move {
             let mut applied = cursor;
-            while let Some(batch) = rx.recv().await {
-                self.flush(&batch).await?;
-                if let Some(last) = batch.last() {
-                    applied = last.cursor.clone();
+            while let Some(handover) = rx.recv().await {
+                match handover {
+                    Handover::Batch(batch) => {
+                        self.flush(&batch).await?;
+                        if let Some(last) = batch.last() {
+                            applied = last.cursor.clone();
+                        }
+                    }
+                    // Reported only once everything read before it is applied.
+                    Handover::PassEnd { caught_up } => self.stats.set_cdc_caught_up(caught_up),
                 }
             }
             anyhow::Ok(applied)
         };
-        let (read, applied) = futures::join!(reader, writer);
-        // A failed write closes the channel, which ends the reader early.
-        let applied = applied?;
-        read?;
+        // A failed write drops the reader at once (its cursor is committed
+        // with the data, so nothing is lost); a finished reader closes the
+        // channel and lets the writer drain.
+        let ((), applied) = futures::try_join!(reader, writer)?;
         Ok(applied)
     }
 
@@ -475,7 +502,7 @@ impl Replayer<'_> {
         ensurer: &mut Ensurer,
         mut cursor: String,
         mut stop: tokio::sync::watch::Receiver<bool>,
-        batches: tokio::sync::mpsc::Sender<Vec<Pending>>,
+        batches: tokio::sync::mpsc::Sender<Handover>,
     ) -> anyhow::Result<()> {
         let vectors = self.source.vectors().clone();
         loop {
@@ -515,7 +542,11 @@ impl Replayer<'_> {
                     || steps_in_batch >= MAX_STEPS
                     || bytes_in_batch >= self.config.batch_bytes
                 {
-                    if batches.send(std::mem::take(&mut pending)).await.is_err() {
+                    if batches
+                        .send(Handover::Batch(std::mem::take(&mut pending)))
+                        .await
+                        .is_err()
+                    {
                         return Ok(());
                     }
                     steps_in_batch = 0;
@@ -526,11 +557,13 @@ impl Replayer<'_> {
                     }
                 }
             }
-            if !pending.is_empty() && batches.send(pending).await.is_err() {
+            if !pending.is_empty() && batches.send(Handover::Batch(pending)).await.is_err() {
                 return Ok(());
             }
             let caught_up = events < self.config.batch_events;
-            self.stats.set_cdc_caught_up(caught_up);
+            if batches.send(Handover::PassEnd { caught_up }).await.is_err() {
+                return Ok(());
+            }
             if (caught_up && !self.config.follow) || *stop.borrow() {
                 return Ok(());
             }

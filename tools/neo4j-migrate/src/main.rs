@@ -126,8 +126,8 @@ struct RunArgs {
     /// Most rows per request.
     #[arg(long, env = "BATCH_ROWS", default_value_t = 2_000)]
     batch_rows: usize,
-    /// Skip waiting for WAL durability on snapshot and replay writes
-    /// (self-hosted only; checkpoints stay correct across Helix crashes).
+    /// Skip waiting for WAL durability on snapshot writes (self-hosted only;
+    /// checkpoints stay correct across Helix crashes). Replay is always durable.
     #[arg(long, env = "FAST_BULK")]
     fast_bulk: bool,
     /// Offline mode: no CDC; the source must not change during the run.
@@ -201,7 +201,13 @@ async fn main() -> anyhow::Result<()> {
                 stats::spawn_reporter(stats.clone(), phase.clone(), Duration::from_secs(10));
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
             tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
+                let mut term =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .expect("installing the SIGTERM handler");
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
                 tracing::info!("stop requested; finishing the current batch");
                 let _ = stop_tx.send(true);
             });
@@ -220,7 +226,6 @@ async fn main() -> anyhow::Result<()> {
                     state_key: conn.state_key.clone(),
                     batch_events: args.cdc_batch_events,
                     batch_bytes: args.batch_bytes,
-                    durable: !args.fast_bulk,
                     poll_interval: Duration::from_millis(200),
                     follow: args.follow,
                 },

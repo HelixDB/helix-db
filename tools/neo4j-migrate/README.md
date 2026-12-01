@@ -141,3 +141,27 @@ A mirrored index build that blocks on such data is aborted with an error log.
 | `--cdc-batch-events` | 500 | Maximum events per replay transaction. |
 
 Benchmarks and the e2e failure test are in [`bench/`](bench/README.md).
+
+## Benchmarks (EC2 us-east-2, 2026-12-01)
+
+The source is Neo4j 5.26 Enterprise: a 72 GB store with 8.28M nodes,
+48M relationships and 4M 1536-d embeddings. It runs on a c8gd.16xlarge
+together with the migrator. The target is one Helix server on an
+i8g.2xlarge (8 vCPU) backed by S3, with `--fast-bulk --concurrency 32`.
+
+| Run | Result |
+|---|---|
+| Quiet source: nodes | 8.28M in 9 min, about 15k/s (about 200 MiB/s while writing embeddings) |
+| Quiet source: relationships | 48M in 53 min, about 15k/s |
+| Quiet source: whole snapshot | **62 min** |
+| Live source (200 tps of creates, updates, deletes and label changes for the whole run) | snapshot in 60 min, then replay |
+| CDC replay, idle Helix | about 1.7k events/s (one Neo4j CDC cursor at 100% of a core) |
+| CDC replay, while Helix compacts or bulk-builds a vector index | about 750 events/s |
+| Migrator memory (`--fetch-size 200`) | 4 GB peak |
+
+Helix CPU sets the snapshot speed: the 8 vCPU server ran at about 90%,
+while Neo4j and the migrator stayed mostly idle. A larger Helix server
+loads faster. Replay speed is set by Neo4j, which serves CDC from one
+thread. FULL events carry both the before and the after embedding, so a
+source writing more than about 1.5k events/s of embedding changes outruns
+replay.
