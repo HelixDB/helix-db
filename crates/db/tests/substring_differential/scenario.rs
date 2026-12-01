@@ -53,7 +53,8 @@ pub struct Scenario {
 const ANCHORS: usize = 3;
 
 /// Runs one scenario on a fresh pair.
-pub async fn run_scenario(mode: Mode, element: Element, scenario: &Scenario) {
+/// Runs `scenario` and returns how many subject filters read the index.
+pub async fn run_scenario(mode: Mode, element: Element, scenario: &Scenario) -> u64 {
     let pair = Pair::open(mode, element, scenario.prefilters).await;
     let mut runner = Runner {
         pair,
@@ -72,7 +73,9 @@ pub async fn run_scenario(mode: Mode, element: Element, scenario: &Scenario) {
         runner.step(step, &format!("step {ordinal} {step:?}")).await;
     }
     runner.audit("final audit").await;
+    let index_reads = runner.pair.index_reads();
     runner.pair.close().await;
+    index_reads
 }
 
 struct Runner {

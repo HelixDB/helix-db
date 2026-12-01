@@ -842,10 +842,6 @@ impl<'db> ExecutionContext<'db> {
     /// Always strong and unbounded (design D6): substring operations name
     /// only their entity, so the overlay is ids. A request outside any view
     /// fails rather than answer without its pending work.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the substring access node unions these ids")
-    )]
     pub(super) async fn substring_pending_ids(
         &self,
         target: QueueTarget,

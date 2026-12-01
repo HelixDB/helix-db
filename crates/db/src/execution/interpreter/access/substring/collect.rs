@@ -209,14 +209,6 @@ fn term(fields: SubstringSplitFields, gram: gram::Gram) -> Term {
     Term::from_field_u64(field, gram.code())
 }
 
-/// The terms the term pass of `tree` reads.
-pub(super) fn terms(fields: SubstringSplitFields, tree: &GramTree) -> Vec<Term> {
-    tree.grams()
-        .into_iter()
-        .map(|gram| term(fields, gram))
-        .collect()
-}
-
 /// What one split's term pass found for one plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SplitTerms {

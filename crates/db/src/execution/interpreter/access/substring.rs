@@ -36,12 +36,13 @@
 //!   scheme's, a split document without an entity, or any read error.
 
 mod collect;
+mod lifecycle;
 #[cfg(test)]
 pub(in crate::execution::interpreter) mod memory;
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -75,20 +76,18 @@ const VERIFY_BATCH_GROWTH: usize = 8;
 
 /// The request a [`SubstringCandidateSource`] reads for: its snapshot or
 /// write transaction, tenant scope and Active catalog.
+#[derive(Clone, Copy)]
 pub(crate) struct SubstringRequest<'a, 'db> {
-    #[expect(
-        dead_code,
-        reason = "the lifecycle-backed source reads the request; the in-memory one does not"
-    )]
     pub(in crate::execution::interpreter) context: &'a ExecutionContext<'db>,
 }
 
 /// Where substring candidates come from: the published splits and the
 /// queued entities of an Active substring generation.
 ///
-/// The lifecycle implements it over the text physical lifecycle (manifest
-/// roots and pages, split blobs through the split cache, the generation's
-/// family-`0x03` queue); tests implement it in memory.
+/// [`lifecycle::LifecycleSubstringSource`] implements it over the text
+/// physical lifecycle (manifest roots and pages, split blobs through the
+/// split cache, the generation's family-`0x03` queue); tests may install an
+/// in-memory one.
 #[async_trait::async_trait]
 pub(crate) trait SubstringCandidateSource: Send + Sync {
     /// The generation of the substring index `key` that is Active at the
@@ -115,13 +114,16 @@ pub(crate) trait SubstringGeneration: Send + Sync {
     /// reading any split.
     fn split_count(&self) -> usize;
 
-    /// Entities with work in the generation's queue at the request
-    /// snapshot, published or not: unbounded and strong. A queued entity may
-    /// have no published document matching its current text.
-    async fn pending(&self) -> Result<RoaringTreemap>;
+    /// Entities with unpublished work in the generation's queue at the
+    /// request snapshot: unbounded and strong. A queued entity may have no
+    /// published document matching its current text.
+    async fn pending(&self, request: SubstringRequest<'_, '_>) -> Result<Arc<RoaringTreemap>>;
 
     /// Every published split, opened.
-    async fn open_splits(&self) -> Result<Vec<Arc<dyn SubstringSplit>>>;
+    async fn open_splits(
+        &self,
+        request: SubstringRequest<'_, '_>,
+    ) -> Result<Vec<Arc<dyn SubstringSplit>>>;
 }
 
 /// One opened substring split (stored format S8).
@@ -131,9 +133,9 @@ pub(crate) trait SubstringSplit: Send + Sync {
     /// gram scheme before any read.
     fn searcher(&self) -> tantivy::Searcher;
 
-    /// Make the term dictionary entries of `terms`, their postings and the
+    /// Make the term dictionary entries of `grams`, their postings and the
     /// `entity_id` fast field readable without blocking on storage.
-    async fn warm(&self, terms: &[tantivy::Term]) -> Result<()>;
+    async fn warm(&self, grams: &BTreeSet<helix_grep::gram::Gram>) -> Result<()>;
 }
 
 /// Server-Timing totals of a request's substring filters (`sub_*`).
@@ -199,7 +201,7 @@ struct ResolvedLeaf {
     generation: Arc<dyn SubstringGeneration>,
     scheme: helix_grep::gram::Scheme,
     grams: LeafGrams,
-    pending: RoaringTreemap,
+    pending: Arc<RoaringTreemap>,
 }
 
 impl Resolved {
@@ -351,7 +353,12 @@ impl SubstringRows {
         let choice = match &resolved {
             Resolved::All => SubstringChoice::Scan,
             resolved @ (Resolved::Leaf(_) | Resolved::And(_) | Resolved::Or(_)) => {
-                choose(scope.len(), resolved.index_cost(&scope))
+                match index_preferred(ctx) {
+                    true => SubstringChoice::Index {
+                        prefix: scope.len() / 3,
+                    },
+                    false => choose(scope.len(), resolved.index_cost(&scope)),
+                }
             }
         };
         let phase = match choice {
@@ -481,6 +488,8 @@ impl SubstringRows {
         Ok(
             match candidates(ctx, &deferred.resolved, &rest, timings).await? {
                 Some(candidates) => {
+                    #[cfg(any(test, feature = "index-lifecycle-testing"))]
+                    ctx.db.count_substring_index_read();
                     timings
                         .candidates
                         .fetch_add(candidates.len(), Ordering::Relaxed);
@@ -507,12 +516,30 @@ impl Drop for SubstringRows {
     }
 }
 
-/// Resolve every leaf of `query` for this request.
+/// Whether lifecycle tests made the database read the index whenever it
+/// serves a filter.
+#[cfg(any(test, feature = "index-lifecycle-testing"))]
+fn index_preferred(ctx: &ExecutionContext<'_>) -> bool {
+    ctx.db.substring_index_preferred()
+}
+
+/// Production always follows the cost rule.
+#[cfg(not(any(test, feature = "index-lifecycle-testing")))]
+const fn index_preferred(_ctx: &ExecutionContext<'_>) -> bool {
+    false
+}
+
+/// Resolve every leaf of `query` for this request, through the lifecycle
+/// unless a test installed another source.
 async fn resolve(ctx: &ExecutionContext<'_>, query: &ir::SubstringQueryPlan) -> Result<Resolved> {
-    let Some(source) = ctx.db.substring_candidate_source() else {
-        return Ok(Resolved::All);
-    };
-    resolve_with(ctx, source.as_ref(), query).await
+    #[cfg(test)]
+    let installed = ctx.db.substring_candidate_source();
+    #[cfg(not(test))]
+    let installed = None::<Arc<dyn SubstringCandidateSource>>;
+    match installed {
+        Some(source) => resolve_with(ctx, source.as_ref(), query).await,
+        None => resolve_with(ctx, &lifecycle::LifecycleSubstringSource, query).await,
+    }
 }
 
 fn resolve_with<'a>(
@@ -571,7 +598,7 @@ async fn resolve_leaf(
     let Some(generation) = source.generation(request, &leaf.key, &leaf.index).await? else {
         return Ok(Resolved::All);
     };
-    let pending = generation.pending().await?;
+    let pending = generation.pending(request).await?;
     Ok(Resolved::Leaf(Box::new(ResolvedLeaf {
         generation,
         scheme: leaf.index.scheme,
@@ -602,7 +629,7 @@ async fn candidates(
     let estimate = estimate(resolved, &mut estimates);
     // Spread over the label's documents, the scope's share of the estimate.
     let in_scope = u128::from(estimate) * u128::from(scope.len()) / u128::from(label_docs.max(1));
-    if in_scope * 10 >= u128::from(scope.len()) * u128::from(DENSE_SCOPE) {
+    if !index_preferred(ctx) && in_scope * 10 >= u128::from(scope.len()) * u128::from(DENSE_SCOPE) {
         return Ok(None);
     }
     let mut sets = Vec::new();
@@ -611,7 +638,7 @@ async fn candidates(
             .pending
             .fetch_add(leaf.pending.intersection_len(scope), Ordering::Relaxed);
         let mut set = read_postings(ctx, terms, timings).await?;
-        set |= &leaf.pending;
+        set |= leaf.pending.as_ref();
         sets.push(set);
     }
     let mut sets = sets.into_iter();
@@ -690,7 +717,10 @@ async fn read_terms(
         });
     };
     let started = Instant::now();
-    let splits = leaf.generation.open_splits().await?;
+    let splits = leaf
+        .generation
+        .open_splits(SubstringRequest { context: ctx })
+        .await?;
     SubstringTimingCells::add_time(&timings.open, started);
     let started = Instant::now();
     let scheme = leaf.scheme;
@@ -702,7 +732,7 @@ async fn read_terms(
             async move {
                 let searcher = split.searcher();
                 let fields = SubstringSplitFields::of(searcher.schema(), scheme)?;
-                split.warm(&collect::terms(fields, &tree)).await?;
+                split.warm(&tree.grams().into_iter().collect()).await?;
                 let terms = super::run_blocking(&control, move |probe| {
                     probe.check()?;
                     collect::term_pass(&searcher, fields, &tree)

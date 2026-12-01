@@ -1208,13 +1208,20 @@ struct HelixDBInner {
     /// Serializes manual secondary steps. Shared so a step that outlives its
     /// cancelled caller keeps holding it until its commit resolves.
     secondary_lifecycle_step: Arc<Mutex<()>>,
-    /// Where substring filters read index candidates. Without one, every
-    /// substring filter verifies its whole scope.
+    /// Where tests make substring filters read index candidates instead of
+    /// the lifecycle's Active generations.
+    #[cfg(test)]
     substring_candidates:
         parking_lot::RwLock<Option<Arc<dyn execution::interpreter::SubstringCandidateSource>>>,
     /// Substring indexes tests make visible to the planner, as if Active.
     #[cfg(test)]
     substring_test_indexes: parking_lot::RwLock<Vec<helix_planner::catalog::SubstringIndexKey>>,
+    /// Tests make substring filters read the index whenever it serves them.
+    #[cfg(any(test, feature = "index-lifecycle-testing"))]
+    substring_index_preferred: std::sync::atomic::AtomicBool,
+    /// Substring filters that read index candidates.
+    #[cfg(any(test, feature = "index-lifecycle-testing"))]
+    substring_index_reads: std::sync::atomic::AtomicU64,
     #[cfg(feature = "index-lifecycle-testing")]
     lifecycle_test_scheduling: IndexLifecycleScheduling,
     #[cfg(feature = "index-lifecycle-testing")]
@@ -2353,9 +2360,14 @@ impl HelixDB {
                 strong_text_search_rejections: std::sync::atomic::AtomicU64::new(0),
                 strong_text_search_warned: parking_lot::Mutex::new(None),
                 secondary_lifecycle_step: Arc::new(Mutex::new(())),
+                #[cfg(test)]
                 substring_candidates: parking_lot::RwLock::new(None),
                 #[cfg(test)]
                 substring_test_indexes: parking_lot::RwLock::new(Vec::new()),
+                #[cfg(any(test, feature = "index-lifecycle-testing"))]
+                substring_index_preferred: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(any(test, feature = "index-lifecycle-testing"))]
+                substring_index_reads: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "index-lifecycle-testing")]
                 lifecycle_test_scheduling: index_scheduling,
                 #[cfg(feature = "index-lifecycle-testing")]
@@ -2377,8 +2389,8 @@ impl HelixDB {
         }
     }
 
-    /// Where this handle's substring filters read index candidates, if
-    /// anywhere.
+    /// The substring candidate source a test installed, if any.
+    #[cfg(test)]
     pub(crate) fn substring_candidate_source(
         &self,
     ) -> Option<Arc<dyn execution::interpreter::SubstringCandidateSource>> {
@@ -2395,6 +2407,43 @@ impl HelixDB {
     ) {
         *self.inner.substring_candidates.write() = Some(source);
         *self.inner.substring_test_indexes.write() = keys.into_iter().collect();
+    }
+
+    /// Makes this handle's substring filters read an Active index whenever
+    /// one serves every leaf, whatever the cost rule says: a third of the
+    /// scope is verified first, and postings are read however dense the plan
+    /// is. Results stay exact; only the read path changes.
+    #[cfg(any(test, feature = "index-lifecycle-testing"))]
+    #[doc(hidden)]
+    pub fn prefer_substring_index_for_lifecycle_testing(&self) {
+        self.inner
+            .substring_index_preferred
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Substring filters of this handle that read index candidates.
+    #[cfg(any(test, feature = "index-lifecycle-testing"))]
+    #[doc(hidden)]
+    pub fn substring_index_reads_for_lifecycle_testing(&self) -> u64 {
+        self.inner
+            .substring_index_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether [`Self::prefer_substring_index_for_lifecycle_testing`] ran.
+    #[cfg(any(test, feature = "index-lifecycle-testing"))]
+    pub(crate) fn substring_index_preferred(&self) -> bool {
+        self.inner
+            .substring_index_preferred
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Counts one substring filter that read index candidates.
+    #[cfg(any(test, feature = "index-lifecycle-testing"))]
+    pub(crate) fn count_substring_index_read(&self) {
+        self.inner
+            .substring_index_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Return the handle mode.

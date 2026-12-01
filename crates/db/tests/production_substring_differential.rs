@@ -17,13 +17,13 @@
 //! absent. Generated scenarios (`random_*`) shrink to a minimal failing
 //! scenario; `SUBSTRING_DIFFERENTIAL_CASES` sets their case count.
 //!
-//! The `active`, `publisher_paused` and `dropping` modules, and the
-//! oversized-text rejections, need the substring lifecycle and query path;
-//! until those land they are ignored. Run every mode with:
+//! The subject reads its index whenever an Active generation can serve a
+//! filter (the fixtures are far below the size where the cost rule would
+//! pick it), and the fixed corpus asserts that it did. Run with:
 //!
 //! ```text
 //! cargo nextest run --release -p db --features index-lifecycle-testing \
-//!   --test production_substring_differential --run-ignored all
+//!   --test production_substring_differential
 //! ```
 
 #[path = "substring_differential/fixed.rs"]
@@ -42,12 +42,11 @@ use query::Element;
 
 /// The same contracts in every mode.
 macro_rules! modes {
-    ($($module:ident => $mode:expr $(, #[$attribute:meta])*;)*) => {$(
+    ($($module:ident => $mode:expr;)*) => {$(
         mod $module {
             use super::*;
 
             #[test]
-            $(#[$attribute])*
             fn fixed_node_corpus_matches_no_index() {
                 harness::run(concat!(stringify!($module), "-node-corpus"), || {
                     fixed::run_corpus($mode, Element::Node)
@@ -55,7 +54,6 @@ macro_rules! modes {
             }
 
             #[test]
-            $(#[$attribute])*
             fn fixed_edge_corpus_matches_no_index() {
                 harness::run(concat!(stringify!($module), "-edge-corpus"), || {
                     fixed::run_corpus($mode, Element::Edge)
@@ -63,19 +61,16 @@ macro_rules! modes {
             }
 
             #[test]
-            $(#[$attribute])*
             fn random_node_scenarios_match_no_index() {
                 scenario::run_random(concat!(stringify!($module), "-node-random"), $mode, Element::Node);
             }
 
             #[test]
-            $(#[$attribute])*
             fn random_edge_scenarios_match_no_index() {
                 scenario::run_random(concat!(stringify!($module), "-edge-random"), $mode, Element::Edge);
             }
 
             #[test]
-            $(#[$attribute])*
             fn large_text_batch_commits() {
                 harness::run(concat!(stringify!($module), "-large-batch"), || {
                     fixed::large_text_batch($mode)
@@ -89,9 +84,9 @@ modes! {
     no_index => Mode::NoIndex;
     building => Mode::Building;
     aborting => Mode::Aborting;
-    active => Mode::Active, #[ignore = "needs the substring lifecycle and query path"];
-    publisher_paused => Mode::PublisherPaused, #[ignore = "needs the substring lifecycle and query path"];
-    dropping => Mode::Dropping, #[ignore = "needs the substring lifecycle and query path"];
+    active => Mode::Active;
+    publisher_paused => Mode::PublisherPaused;
+    dropping => Mode::Dropping;
 }
 
 /// Indexed text over 4 MiB fails the write while the index exists.
@@ -110,7 +105,6 @@ mod oversized {
     macro_rules! rejects {
         ($($name:ident => $mode:expr;)*) => {$(
             #[test]
-            #[ignore = "needs the substring write path"]
             fn $name() {
                 for element in [Element::Node, Element::Edge] {
                     harness::run(stringify!($name), move || fixed::oversized_text($mode, element));

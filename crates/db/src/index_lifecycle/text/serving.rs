@@ -84,13 +84,6 @@ impl ActiveTextServingAuthority {
 ///
 /// Private fields make a ranked, secondary or vector generation impossible
 /// to pass into substring manifest serving.
-#[cfg_attr(
-    not(any(test, feature = "index-lifecycle-testing")),
-    expect(
-        dead_code,
-        reason = "the substring access node serves through this authority"
-    )
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ActiveSubstringServingAuthority {
     scope: DataScope,
@@ -99,13 +92,6 @@ pub(crate) struct ActiveSubstringServingAuthority {
     definition: Box<ValidatedSubstringIndexDefinition>,
 }
 
-#[cfg_attr(
-    not(any(test, feature = "index-lifecycle-testing")),
-    expect(
-        dead_code,
-        reason = "the substring access node serves through this authority"
-    )
-)]
 impl ActiveSubstringServingAuthority {
     /// Refines the family-wide Active handle into exact substring authority.
     pub(crate) fn try_from_active(handle: &ActiveIndexHandle) -> Result<Self> {
@@ -330,13 +316,6 @@ pub(crate) async fn load_active_manifest_root(
 /// corpus statistics row: a statistics row under a substring generation is
 /// corruption (stored format S6), never a reason to serve an empty result.
 /// Pages then load through [`load_active_manifest_page`].
-#[cfg_attr(
-    not(any(test, feature = "index-lifecycle-testing")),
-    expect(
-        dead_code,
-        reason = "the substring access node serves through this root"
-    )
-)]
 pub(crate) async fn load_active_substring_manifest_root(
     reader: &(impl DbReadOps + Sync),
     authority: &ActiveSubstringServingAuthority,

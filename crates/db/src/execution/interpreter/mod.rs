@@ -98,6 +98,7 @@ mod text_fixtures;
 ))]
 pub(crate) mod text_transaction_benchmark;
 
+#[cfg(test)]
 pub(crate) use access::SubstringCandidateSource;
 pub use types::{
     ElementRef, ExecutionResult, ExecutionRow, ExecutionScalar, ExecutionValue, FoldedStream,

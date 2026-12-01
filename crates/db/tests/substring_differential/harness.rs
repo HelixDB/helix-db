@@ -84,6 +84,11 @@ impl Pair {
             baseline: open_writer("baseline").await,
             subject: open_writer("subject").await,
         };
+        // The fixtures are far below the size at which the cost rule picks
+        // the index, so the subject reads it whenever it can serve a filter.
+        if mode.has_index() {
+            pair.subject.prefer_substring_index_for_lifecycle_testing();
+        }
         let label = element.indexed_label();
         for (property, indexed) in [(TENANT, prefilters.tenant), (APP, prefilters.app)] {
             if !indexed {
@@ -260,6 +265,11 @@ impl Pair {
             "{:?} {:?} stale plan differs from no-index: {context}",
             self.mode, self.element
         );
+    }
+
+    /// Substring filters of the subject that read index candidates.
+    pub fn index_reads(&self) -> u64 {
+        self.subject.substring_index_reads_for_lifecycle_testing()
     }
 
     pub async fn close(self) {

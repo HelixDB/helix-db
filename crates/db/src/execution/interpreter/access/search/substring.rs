@@ -19,15 +19,6 @@
 //! generation, a missing root or page, a page/root count mismatch, a split of
 //! another schema, or a missing or corrupt blob.
 
-// The substring access node, built on another track, is the only caller.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the substring access node serves through this module"
-    )
-)]
-
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
@@ -36,7 +27,7 @@ use roaring::RoaringTreemap;
 use super::*;
 use crate::index_lifecycle::queue::QueueTarget;
 use crate::index_lifecycle::text::serving::ActiveSubstringServingAuthority;
-use crate::index_lifecycle::{work, IndexGenerationId, IndexId, ValidatedSubstringIndexDefinition};
+use crate::index_lifecycle::{work, ValidatedSubstringIndexDefinition};
 use crate::search::substring::reader::OpenedSubstringSplit;
 #[cfg(test)]
 use crate::HelixStorage;
@@ -64,12 +55,18 @@ impl SubstringGeneration {
     }
 
     /// The logical index the generation belongs to.
-    pub(in crate::execution::interpreter) const fn index_id(&self) -> IndexId {
+    #[cfg(test)]
+    pub(in crate::execution::interpreter) const fn index_id(
+        &self,
+    ) -> crate::index_lifecycle::IndexId {
         self.authority.index_id()
     }
 
     /// The physical generation.
-    pub(in crate::execution::interpreter) const fn generation(&self) -> IndexGenerationId {
+    #[cfg(test)]
+    pub(in crate::execution::interpreter) const fn generation(
+        &self,
+    ) -> crate::index_lifecycle::IndexGenerationId {
         self.authority.generation()
     }
 
@@ -80,6 +77,7 @@ impl SubstringGeneration {
     }
 
     /// The splits' references, in manifest order.
+    #[cfg(test)]
     pub(in crate::execution::interpreter) fn splits(&self) -> &[work::SplitRef] {
         &self.splits
     }

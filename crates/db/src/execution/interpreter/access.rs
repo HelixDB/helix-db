@@ -20,6 +20,7 @@ pub(in crate::execution::interpreter) use search::{run_blocking, PendingSets, Se
 pub(in crate::execution::interpreter) use secondary_set::{
     intersection, union, LabelVerifiedLeaf, SharedIndexReads, PARALLEL_INDEX_READS,
 };
+#[cfg(test)]
 pub(crate) use substring::SubstringCandidateSource;
 pub(in crate::execution::interpreter) use substring::{SubstringRows, SubstringTimingCells};
 

@@ -14,15 +14,6 @@
 //!   .fields()         -> entity_id, logical_version, gram_exact, gram_folded
 //! ```
 
-// The substring access node, built on another track, is the only caller.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the substring access node opens splits through this module"
-    )
-)]
-
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -100,7 +91,9 @@ impl OpenedSubstringSplit {
         self.index_reader().searcher()
     }
 
-    /// The split's fields.
+    /// The split's fields. The access node derives them from the searcher's
+    /// schema, which it checks itself.
+    #[cfg(test)]
     pub(crate) const fn fields(&self) -> SubstringSplitFields {
         self.fields
     }

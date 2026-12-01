@@ -202,10 +202,6 @@ impl OpenedTextSplit {
     }
 
     /// The reader and fields of a substring split; a BM25 split has none.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the substring access node opens substring splits")
-    )]
     pub(crate) fn substring_reader(
         &self,
     ) -> Result<(&IndexReader, SubstringSplitFields), HelixDbError> {
@@ -530,10 +526,6 @@ impl FtsCache {
 
     /// Opens a substring split of `scheme`, or returns the open one. Its
     /// schema must be exactly the scheme's: anything else is corruption.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the substring access node opens substring splits")
-    )]
     pub(crate) async fn get_or_open_substring_split(
         self: &Arc<Self>,
         split: &TextSplitRef,

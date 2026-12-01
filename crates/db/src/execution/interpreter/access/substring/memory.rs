@@ -3,7 +3,7 @@
 //! ([`crate::search::substring::split::build_split`]) and opened from their
 //! bundle bytes, as the lifecycle would open them from blob storage.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -62,7 +62,7 @@ impl SubstringCandidateSource for MemorySubstringSource {
 /// One generation: published splits and queued entities.
 pub(crate) struct MemoryGeneration {
     splits: Vec<Arc<dyn SubstringSplit>>,
-    pending: RoaringTreemap,
+    pending: Arc<RoaringTreemap>,
     /// How often a request opened the splits.
     pub(crate) opens: AtomicUsize,
 }
@@ -106,7 +106,7 @@ impl MemoryGeneration {
     ) -> Arc<Self> {
         Arc::new(Self {
             splits,
-            pending: pending.into_iter().collect(),
+            pending: Arc::new(pending.into_iter().collect()),
             opens: AtomicUsize::new(0),
         })
     }
@@ -118,11 +118,14 @@ impl SubstringGeneration for MemoryGeneration {
         self.splits.len()
     }
 
-    async fn pending(&self) -> Result<RoaringTreemap> {
-        Ok(self.pending.clone())
+    async fn pending(&self, _request: SubstringRequest<'_, '_>) -> Result<Arc<RoaringTreemap>> {
+        Ok(Arc::clone(&self.pending))
     }
 
-    async fn open_splits(&self) -> Result<Vec<Arc<dyn SubstringSplit>>> {
+    async fn open_splits(
+        &self,
+        _request: SubstringRequest<'_, '_>,
+    ) -> Result<Vec<Arc<dyn SubstringSplit>>> {
         self.opens.fetch_add(1, Ordering::Relaxed);
         Ok(self.splits.clone())
     }
@@ -163,7 +166,7 @@ impl SubstringSplit for MemorySplit {
         self.searcher.clone()
     }
 
-    async fn warm(&self, _terms: &[tantivy::Term]) -> Result<()> {
+    async fn warm(&self, _grams: &BTreeSet<gram::Gram>) -> Result<()> {
         Ok(())
     }
 }

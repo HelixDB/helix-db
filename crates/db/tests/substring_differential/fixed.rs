@@ -1,6 +1,7 @@
 //! Fixed corpora: the grep and `matches` contract shapes over every pattern
 //! and prefilter value, and the write-size boundaries.
 
+use db::error::{ActiveTextMutationResource, HelixDbError};
 use helix_ast::batch;
 use helix_ast::expr::Predicate;
 use helix_ast::graph::NodeRef;
@@ -339,7 +340,18 @@ pub fn corpus() -> Scenario {
 }
 
 pub async fn run_corpus(mode: Mode, element: Element) {
-    run_scenario(mode, element, &corpus()).await;
+    let index_reads = run_scenario(mode, element, &corpus()).await;
+    // Only an Active generation serves candidates: the corpus must have
+    // read them there, or its equality checks never covered the index.
+    match mode {
+        Mode::Active | Mode::PublisherPaused => assert!(
+            index_reads > 0,
+            "{mode:?} {element:?}: no filter read the index"
+        ),
+        Mode::NoIndex | Mode::Building | Mode::Aborting | Mode::Dropping => {
+            assert_eq!(index_reads, 0, "{mode:?} {element:?}")
+        }
+    }
 }
 
 const LARGE_TEXT_BYTES: usize = 3 * 1024 * 1024;
@@ -464,7 +476,16 @@ pub async fn oversized_text(mode: Mode, element: Element) {
             .write_subject(oversized)
             .await
             .expect_err("indexed text over 4 MiB fails the write");
-        assert!(!error.is_transaction_conflict(), "{error}");
+        assert!(
+            matches!(
+                error,
+                HelixDbError::ActiveTextMutationLimitExceeded {
+                    resource: ActiveTextMutationResource::SubstringDocumentBytes,
+                    ..
+                }
+            ),
+            "{error}"
+        );
     } else {
         pair.write(oversized, "no index accepts any size")
             .await
@@ -489,7 +510,13 @@ pub async fn oversized_text(mode: Mode, element: Element) {
         QueryRequest::write(write.returning(Vec::<String>::new()))
     };
     if mode.has_index() {
-        assert!(pair.write_subject(updated(over.clone())).await.is_err());
+        assert!(matches!(
+            pair.write_subject(updated(over.clone())).await,
+            Err(HelixDbError::ActiveTextMutationLimitExceeded {
+                resource: ActiveTextMutationResource::SubstringDocumentBytes,
+                ..
+            })
+        ));
     } else {
         pair.write(updated(over.clone()), "no index accepts any update")
             .await
