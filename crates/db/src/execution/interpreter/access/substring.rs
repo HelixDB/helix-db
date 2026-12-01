@@ -18,9 +18,15 @@
 //! - The index is read only when the [`SubstringCandidateSource`] serves an
 //!   Active generation of every leaf it needs with exactly the leaf's
 //!   definition. Otherwise, inside a write transaction (whose staged writes
-//!   no queue read covers), for a parameter that is not a valid pattern, or
-//!   when a leaf plans to no grams, the scope is verified instead: the same
-//!   rows, read the long way.
+//!   no queue read covers), or when a leaf plans to no grams, the scope is
+//!   verified instead: the same rows, read the long way.
+//! - Errors are the scan's too. The planner admits only residuals that can
+//!   fail only through inputs every row reads alike, a parameter or a
+//!   `matches` pattern (`ir::SubstringFilterPlan::derive`). Those are checked
+//!   first, through the request's matcher cache. When one fails, the scope
+//!   is verified as the scan verifies it, so the same rows reach the failing
+//!   input and raise the same error, and a pattern the verifier rejects is
+//!   never planned into grams. When none fails, no row can fail.
 //! - A request resolves each index's generation and pending entities once,
 //!   however many leaves read it, and the leaves of one conjunction or
 //!   disjunction that read one index become one gram plan: one term pass and
@@ -413,6 +419,9 @@ impl SubstringRows {
             // Staged writes are in no queue a request reads.
             Some(_) => Resolved::All,
             None if scope.is_empty() => Resolved::All,
+            // An input fails: verifying the scope as the scan does raises it
+            // on the same row, where the index might skip that row.
+            None if !shared_inputs_valid(ctx, residual) => Resolved::All,
             None => resolve(ctx, query).await?,
         };
         let choice = match &resolved {
@@ -592,6 +601,56 @@ fn index_preferred(ctx: &ExecutionContext<'_>) -> bool {
 #[cfg(not(any(test, feature = "index-lifecycle-testing")))]
 const fn index_preferred(_ctx: &ExecutionContext<'_>) -> bool {
     false
+}
+
+/// Whether the inputs `residual` reads alike on every row are valid: every
+/// parameter is bound, and every `matches` pattern (a literal or a
+/// parameter: the planner derives no filter over another) is text the
+/// request's matcher cache compiles, as the evaluator will. The rest of a
+/// substring residual cannot fail, so with valid inputs it fails on no row.
+fn shared_inputs_valid(ctx: &ExecutionContext<'_>, residual: &ir::PredicatePlan) -> bool {
+    use helix_planner::ir::native::{Binary, Expression};
+    let param = |name: &String| {
+        ir::NonEmptyString::new(name.clone())
+            .ok_or(())
+            .and_then(|name| ctx.param_value(&name).map_err(drop))
+    };
+    residual
+        .resolved()
+        .try_visit(&mut |node| match node {
+            Expression::Parameter(name) => param(name).map(drop),
+            Expression::Binary(
+                Binary::Matches {
+                    kind,
+                    case_insensitive,
+                },
+                _,
+                pattern,
+            ) => {
+                let text = match pattern.as_ref() {
+                    Expression::Literal(helix_ast::value::PropertyValue::String(text)) => {
+                        text.clone()
+                    }
+                    Expression::Parameter(name) => {
+                        let DbPropertyValue::String(text) = param(name)? else {
+                            return Err(());
+                        };
+                        text
+                    }
+                    _ => return Err(()),
+                };
+                ctx.grep_matchers
+                    .search(helix_grep::Pattern {
+                        kind: (*kind).into(),
+                        text: &text,
+                        case_insensitive: *case_insensitive,
+                    })
+                    .map(drop)
+                    .map_err(drop)
+            }
+            _ => Ok(()),
+        })
+        .is_ok()
 }
 
 /// Resolve every leaf of `query` for this request, through the lifecycle
