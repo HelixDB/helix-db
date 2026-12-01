@@ -193,6 +193,14 @@ scenarios plus the new simultaneous start were rerun: 8 of 8 pass
 | `--cdc-batch-events` | 5000 | Maximum events per replay transaction; `--batch-bytes` also bounds it. |
 | `--fetch-size` | 200 | Neo4j rows per round trip. Memory is about fetch size × vector length × 56 B × concurrency. |
 
+The node snapshot also keeps each created node's Helix id, 8 bytes per Neo4j
+node id (at most 512 MiB), so relationship batches need no endpoint lookups.
+A run resumed after the node snapshot looks endpoints up instead.
+
+Progress lines report `source_busy`, `resolve_busy` and `write_busy`: the
+average number of snapshot workers waiting on Neo4j, on endpoint lookups and
+on Helix writes. Workers mostly waiting on writes mean Helix sets the pace.
+
 Benchmarks and the e2e failure test are in [`bench/`](bench/README.md).
 
 ## Benchmarks (EC2 us-east-2, 2026-12-01)
