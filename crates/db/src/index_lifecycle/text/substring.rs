@@ -269,7 +269,7 @@ pub(crate) struct BuiltSplit {
 }
 
 /// Documents per run of a split built in parallel: a batch of more is cut
-/// into runs, at most one per available core.
+/// into runs, at most one per two available cores.
 const DOCUMENTS_PER_RUN: usize = 128;
 
 /// Builds `documents` into one single-segment split on the maintenance
@@ -277,18 +277,27 @@ const DOCUMENTS_PER_RUN: usize = 128;
 /// document.
 ///
 /// A batch of more than [`DOCUMENTS_PER_RUN`] documents is cut into runs,
-/// at most one per available core, built at once and merged into the one
-/// split: a stream of publications leaves splits as large as its batches,
-/// at the rate of all cores. The split's pruning summary is
+/// at most one per two available cores, built at once and merged into the
+/// one split: a stream of publications leaves splits as large as its
+/// batches. Half the cores bound a batch so that the requests whose writes
+/// it indexes keep the other half: on a 2 vCPU bench host, two runs nearly
+/// doubled the p95 latency of edge writes made during a sustained ingest.
+/// The split's pruning summary is
 /// [`work::SplitPruning::Unavailable`]: a substring split is never skipped
 /// by term summaries.
 pub(crate) async fn build_split(
     scheme: gram::Scheme,
     documents: Vec<TextDocumentInput>,
 ) -> Result<Option<BuiltSplit>> {
-    let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    let runs = NonZeroUsize::new(documents.len().div_ceil(DOCUMENTS_PER_RUN).clamp(1, cores))
-        .expect("the run count is clamped to at least one");
+    let half_the_cores =
+        (std::thread::available_parallelism().map_or(1, NonZeroUsize::get) / 2).max(1);
+    let runs = NonZeroUsize::new(
+        documents
+            .len()
+            .div_ceil(DOCUMENTS_PER_RUN)
+            .clamp(1, half_the_cores),
+    )
+    .expect("the run count is clamped to at least one");
     build_split_in_runs(scheme, documents, runs).await
 }
 
