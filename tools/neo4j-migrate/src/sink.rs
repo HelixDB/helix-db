@@ -92,9 +92,15 @@ fn classify(status: StatusCode, body: &[u8]) -> Failure {
     let retryable = parsed["retryable"].as_bool() == Some(true);
     let detail = format!("{} {code}: {message}", status.as_u16());
     match (status.as_u16(), code.as_str()) {
+        // The planner shares one rule budget across a request's entries; a
+        // big batch can exhaust it and come back as an internal planner
+        // error. Splitting is the remedy (a one-row batch still fails).
         (
             _,
-            "query_memory_limit_exceeded" | "index_operation_batch_too_large" | "payload_too_large",
+            "query_memory_limit_exceeded"
+            | "index_operation_batch_too_large"
+            | "payload_too_large"
+            | "internal_planner_error",
         )
         | (413, _) => Failure::Final(FinalFailure::TooLarge(detail)),
         (400, "invalid_request_body") if message.contains("limit") => {
@@ -391,6 +397,13 @@ mod tests {
         ));
         assert!(matches!(
             class(413, ""),
+            Failure::Final(FinalFailure::TooLarge(_))
+        ));
+        assert!(matches!(
+            class(
+                400,
+                r#"{"error":"internal_planner_error","msg":"planner error: unsupported cascades plan: selected optimizer result root count did not match pending roots"}"#
+            ),
             Failure::Final(FinalFailure::TooLarge(_))
         ));
     }

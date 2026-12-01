@@ -306,7 +306,9 @@ pub struct ReplayConfig {
 /// Most steps in one replay request. A single event with more steps (a
 /// re-homed node with many relationships) is applied in idempotent chunks;
 /// only the last chunk moves the cursor.
-const MAX_STEPS: usize = 5_000;
+/// Kept well under the planner's per-request rule budget (250k rule fires;
+/// a document upsert with an embedding costs about 40 per entry).
+const MAX_STEPS: usize = 1_000;
 
 /// Most steps in one cursor-less chunk of a single oversized event.
 const CHUNK_STEPS: usize = 2_000;
@@ -389,7 +391,19 @@ impl Replayer<'_> {
                     tracing::warn!(%detail, "cdc batch outcome unknown; resending");
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    // Opt-in diagnostics: keep the exact body Helix refused.
+                    if let (SendError::Rejected { .. }, Ok(dir)) =
+                        (&err, std::env::var("MIGRATE_DUMP_REJECTED"))
+                    {
+                        let path = std::path::Path::new(&dir)
+                            .join(format!("rejected-{}.json", std::process::id()));
+                        if let Err(io) = std::fs::write(&path, &body) {
+                            tracing::warn!(%io, "could not dump the rejected request");
+                        }
+                    }
+                    return Err(err);
+                }
             }
         }
     }
