@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import importlib.metadata
+import subprocess
+import sys
+from pathlib import Path
 
 import helixdb_uniffi
 from helixdb import (
@@ -17,9 +20,8 @@ from helixdb import (
     write_batch,
 )
 
-
 assert importlib.metadata.version("helix-db") == "0.4.0"
-assert importlib.metadata.version("helix-db-embedded") == "0.3.3"
+assert importlib.metadata.version("helix-db-embedded") == "0.3.4"
 for name in (
     "HelixDb",
     "HelixDbSource",
@@ -60,3 +62,8 @@ try:
     assert path.node_ids == ("alice", "bob")
 finally:
     client.close()
+
+subprocess.run(
+    [sys.executable, str(Path(__file__).with_name("smoke_vector_delete.py"))],
+    check=True,
+)

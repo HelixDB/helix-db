@@ -1,7 +1,10 @@
 [package]
 name = "helix-ast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+description = "Shared Helix query AST and JSON wire contract for Helix SDKs"
+license = "Apache-2.0"
+repository = "https://github.com/helixdb/helix-db/tree/main/crates/ast"
 
 [features]
 test-utils = []
@@ -9,7 +12,7 @@ test-utils = []
 [dependencies]
 bumpalo = { version = "3.20.3", features = ["collections"] }
 chrono = "0.4"
-helix-ast-arena-derive = { path = "../ast-arena-derive" }
+helix-ast-arena-derive = { path = "../ast-arena-derive", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
 # The parser picks AVX2, SSE4.2, NEON or its portable implementation for the
 # running CPU (`runtime-detection`).
