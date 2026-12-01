@@ -295,6 +295,12 @@ pub struct ReplayConfig {
     pub state_key: String,
     /// Most events per replay request.
     pub batch_events: usize,
+    /// Approximate most bytes per replay request.
+    pub batch_bytes: usize,
+    /// Wait for WAL durability on each replay request. Without it a Helix
+    /// crash may drop the newest replayed batches, but always together with
+    /// their cursor, so replay resumes from the older cursor (self-hosted only).
+    pub durable: bool,
     /// Pause between polls once caught up.
     pub poll_interval: Duration,
     /// Keep tailing after catching up (until SIGTERM / ctrl-c).
@@ -304,7 +310,17 @@ pub struct ReplayConfig {
 /// Most steps in one replay request. A single event with more steps (a
 /// re-homed node with many relationships) is applied in idempotent chunks;
 /// only the last chunk moves the cursor.
-const MAX_STEPS: usize = 2_000;
+const MAX_STEPS: usize = 20_000;
+
+/// Approximate request bytes of a step, to bound batch sizes.
+fn step_len(step: &Step) -> usize {
+    match step {
+        Step::UpsertNode { create, set, .. } | Step::UpsertRel { create, set, .. } => {
+            crate::snapshot::record_len(create) + crate::snapshot::record_len(set)
+        }
+        Step::DropNode { .. } | Step::DropRel { .. } => 256,
+    }
+}
 
 /// Steps of one event, kept apart so oversized batches split at event boundaries.
 struct Pending {
@@ -329,7 +345,11 @@ impl Replayer<'_> {
         let bytes = body.len() as u64;
         let started = Instant::now();
         loop {
-            match self.sink.send_bytes(body.clone(), true).await {
+            match self
+                .sink
+                .send_bytes(body.clone(), self.config.durable)
+                .await
+            {
                 Ok(_) => {
                     self.stats
                         .bytes
@@ -466,6 +486,7 @@ impl Replayer<'_> {
             futures::pin_mut!(stream);
             let mut pending: Vec<Pending> = Vec::new();
             let mut steps_in_batch = 0usize;
+            let mut bytes_in_batch = 0usize;
             let mut events = 0usize;
             while let Some(row) = stream.try_next().await? {
                 let id: String = row.get("id")?;
@@ -486,14 +507,19 @@ impl Replayer<'_> {
                 let (labels, types) = targets(&steps);
                 ensurer.ensure_targets(self.sink, &labels, &types).await?;
                 steps_in_batch += steps.len();
+                bytes_in_batch += steps.iter().map(step_len).sum::<usize>();
                 cursor = id.clone();
                 pending.push(Pending { cursor: id, steps });
                 events += 1;
-                if pending.len() >= self.config.batch_events || steps_in_batch >= MAX_STEPS {
+                if pending.len() >= self.config.batch_events
+                    || steps_in_batch >= MAX_STEPS
+                    || bytes_in_batch >= self.config.batch_bytes
+                {
                     if batches.send(std::mem::take(&mut pending)).await.is_err() {
                         return Ok(());
                     }
                     steps_in_batch = 0;
+                    bytes_in_batch = 0;
                     // Everything read so far is handed over: stopping loses nothing.
                     if *stop.borrow() {
                         return Ok(());
