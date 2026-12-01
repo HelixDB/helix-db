@@ -66,17 +66,24 @@ spec:
 
 1. Wait until the progress log shows `cdc_caught_up=true`.
 2. Set Neo4j read-only: `ALTER DATABASE neo4j SET ACCESS READ ONLY`.
-3. Wait for `cdc_caught_up=true` again, then stop the migrator with SIGTERM or
-   ctrl-c. It finishes the current batch first.
-4. Run `helix-neo4j-migrate verify --sample 10000`. It checks counts per label
-   and per type, and compares the properties and endpoints of sampled nodes
-   and edges exactly. It exits non-zero on any difference.
+3. Run `helix-neo4j-migrate status` until `pending_cdc_events` is `0`, which
+   means every change has been replayed. Then stop the migrator with SIGTERM
+   or ctrl-c. It finishes the current batch first.
+4. Run `helix-neo4j-migrate verify --full`, or `--sample N` on very large
+   graphs.
+   - It checks counts per label and per type.
+   - It compares every node's and every relationship's properties and
+     endpoints exactly.
+   - It fails if any event was dead-lettered.
+   - It exits non-zero on any difference.
 5. Run `helix-neo4j-migrate finalize`. While replay runs, mirrored uniqueness
    constraints are non-unique indexes, because one Neo4j transaction can move
-   a unique value between nodes. This step makes them unique.
+   a unique value between nodes. This step makes them unique. It is safe to
+   rerun.
 6. Point the app at Helix. Keep Neo4j read-only as the rollback.
 
-`helix-neo4j-migrate status` prints the checkpoint at any time.
+At any time, `helix-neo4j-migrate status` prints the checkpoint, the lease
+owner, dead letters and pending events.
 
 ## How Neo4j maps to Helix
 
@@ -118,6 +125,29 @@ If Helix refuses a CDC event outright, the event is stored as a
 instead of wedging. This happens when a value breaks a mirrored index, such as
 a vector of the wrong length; the `cdc_rejected` counter counts these events.
 A mirrored index build that blocks on such data is aborted with an error log.
+
+## Failure modes (tested)
+
+`bench/failure_matrix.sh` injects one fault per scenario during a live
+migration: a writer changes Neo4j at 100 tps throughout, and every
+replay-phase fault runs with a backlog pending. Recovery is at most a plain
+restart of whatever died. Every scenario then has to drain fully (zero
+pending CDC events) and pass `verify --full`: every node and relationship
+compared exactly, with zero dead letters. All 28 pass (2026-12-01).
+
+| Fault | Phases | Recovery |
+|---|---|---|
+| Migrator `kill -9`; SIGTERM | nodes, relationships, replay | restart; resumes from the checkpoint |
+| Helix `kill -9` (fast-bulk and durable) | nodes, relationships, replay | none; the migrator rides through |
+| Migrator and Helix killed together; repeated kills | relationships; all | restart both |
+| Neo4j `kill -9`; graceful restart | nodes, relationships, replay | migrator exits; restart it |
+| 30 s network partition to Helix or Neo4j | relationships, replay | none |
+| TCP connection resets to Helix | relationships, replay | none |
+| Helix down 11 min (past the 10 min retry budget) | relationships | migrator exits; restart it |
+| Helix disk full | replay | none; nothing dead-lettered |
+| Paused migrator plus a second one (lease takeover, and resume before takeover) | relationships | the stale one stops writing |
+| Cutover: read-only, drain to 0 pending, `finalize` twice | after the snapshot | none |
+| New checkpoint against an already-loaded Helix | after a full run | refused; with `--allow-existing-data`, reconciles without duplicates |
 
 ## Known limits
 
