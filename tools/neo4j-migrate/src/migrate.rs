@@ -206,6 +206,12 @@ pub async fn run(
         );
         tracing::info!(?cursor, "cdc caught up");
     }
+    if *stop.borrow() {
+        // Stopped mid catch-up: mirror indexes only once replay has caught up,
+        // or their builds (vector ones especially) slow the replay down.
+        tracing::info!("stopped");
+        return Ok(());
+    }
     if options.mirror_indexes && !state.indexes_mirrored {
         set_phase("mirror-indexes");
         let started = indexes::mirror(&sink, &schema.indexes).await?;

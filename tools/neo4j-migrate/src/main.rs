@@ -126,7 +126,8 @@ struct RunArgs {
     /// Most rows per request.
     #[arg(long, env = "BATCH_ROWS", default_value_t = 2_000)]
     batch_rows: usize,
-    /// Skip waiting for WAL durability on bulk writes (self-hosted only).
+    /// Skip waiting for WAL durability on snapshot and replay writes
+    /// (self-hosted only; checkpoints stay correct across Helix crashes).
     #[arg(long, env = "FAST_BULK")]
     fast_bulk: bool,
     /// Offline mode: no CDC; the source must not change during the run.
@@ -136,7 +137,7 @@ struct RunArgs {
     #[arg(long, env = "FOLLOW")]
     follow: bool,
     /// Most CDC events per replay transaction.
-    #[arg(long, env = "CDC_BATCH_EVENTS", default_value_t = 500)]
+    #[arg(long, env = "CDC_BATCH_EVENTS", default_value_t = 5_000)]
     cdc_batch_events: usize,
     /// Do not create Helix counterparts of Neo4j's indexes and constraints.
     #[arg(long, env = "NO_MIRROR_INDEXES")]
@@ -218,6 +219,8 @@ async fn main() -> anyhow::Result<()> {
                 replay: ReplayConfig {
                     state_key: conn.state_key.clone(),
                     batch_events: args.cdc_batch_events,
+                    batch_bytes: args.batch_bytes,
+                    durable: !args.fast_bulk,
                     poll_interval: Duration::from_millis(200),
                     follow: args.follow,
                 },

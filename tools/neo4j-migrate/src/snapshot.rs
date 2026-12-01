@@ -89,7 +89,7 @@ fn approx_len(value: &PropertyValue) -> usize {
     }
 }
 
-fn record_len(properties: &crate::model::Properties) -> usize {
+pub(crate) fn record_len(properties: &crate::model::Properties) -> usize {
     properties
         .iter()
         .map(|(k, v)| k.len() + 32 + approx_len(v))
