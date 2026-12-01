@@ -562,6 +562,94 @@ pub fn write_state(state_key: &str, state_json: &str, cursor: Option<&str>) -> Q
     .with_query_name("neo4j_migrate_write_state")
 }
 
+fn state_node(state_key: &str) -> Traversal<OnNodes> {
+    g().n_with_label_where(
+        STATE_LABEL,
+        Predicate::eq(STATE_KEY, PropertyValue::String(state_key.to_string())),
+    )
+}
+
+/// Read the lease (`lease`: zero or one row with `owner`, `heartbeat_ms`).
+pub fn read_lease(state_key: &str) -> QueryRequest {
+    QueryRequest::read(
+        read_batch()
+            .var_as(
+                "lease",
+                state_node(state_key).value_map(Some(vec!["owner", "heartbeat_ms"])),
+            )
+            .returning(["lease"]),
+    )
+    .with_query_name("neo4j_migrate_read_lease")
+}
+
+/// Take the lease unconditionally, creating the checkpoint node if needed.
+pub fn take_lease(state_key: &str, owner: &str, now_ms: i64) -> QueryRequest {
+    let owner = PropertyValue::String(owner.to_string());
+    let now = PropertyValue::I64(now_ms);
+    QueryRequest::write(
+        write_batch()
+            .var_as("existing", state_node(state_key))
+            .var_as_if(
+                "created",
+                BatchCondition::VarEmpty("existing".into()),
+                g().add_n(
+                    STATE_LABEL,
+                    vec![
+                        (
+                            STATE_KEY.to_string(),
+                            PropertyValue::String(state_key.to_string()),
+                        ),
+                        ("owner".to_string(), owner.clone()),
+                        ("heartbeat_ms".to_string(), now.clone()),
+                    ],
+                ),
+            )
+            .var_as_if(
+                "updated",
+                BatchCondition::VarNotEmpty("existing".into()),
+                g().n(NodeRef::var("existing"))
+                    .set_property("owner", owner)
+                    .set_property("heartbeat_ms", now),
+            ),
+    )
+    .with_query_name("neo4j_migrate_take_lease")
+}
+
+/// Extend the lease only if `owner` still holds it (`renewed`: 1 or 0).
+pub fn renew_lease(state_key: &str, owner: &str, now_ms: i64) -> QueryRequest {
+    QueryRequest::write(
+        write_batch()
+            .var_as(
+                "mine",
+                g().n_with_label_where(
+                    STATE_LABEL,
+                    Predicate::and(vec![
+                        Predicate::eq(STATE_KEY, PropertyValue::String(state_key.to_string())),
+                        Predicate::eq("owner", PropertyValue::String(owner.to_string())),
+                    ]),
+                ),
+            )
+            .var_as(
+                "renewed",
+                g().n(NodeRef::var("mine"))
+                    .set_property("heartbeat_ms", PropertyValue::I64(now_ms))
+                    .count(),
+            )
+            .returning(["renewed"]),
+    )
+    .with_query_name("neo4j_migrate_renew_lease")
+}
+
+/// Whether any node exists under a label (`any`: 0 or 1).
+pub fn any_node(label: &str) -> QueryRequest {
+    QueryRequest::read(
+        read_batch()
+            .var_as("any", g().n_with_label(label).limit(1).count())
+            .returning(["any"]),
+    )
+    .with_query_name("neo4j_migrate_any_node")
+}
+
 /// Count nodes under a label (`count` variable).
 pub fn count_nodes(label: &str) -> QueryRequest {
     QueryRequest::read(

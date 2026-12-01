@@ -104,6 +104,9 @@ enum Command {
     Verify {
         #[arg(long, default_value_t = 1000)]
         sample: usize,
+        /// Compare every node and relationship instead of a sample.
+        #[arg(long)]
+        full: bool,
     },
     /// Print the stored checkpoint.
     Status,
@@ -139,6 +142,10 @@ struct RunArgs {
     /// Most CDC events per replay transaction.
     #[arg(long, env = "CDC_BATCH_EVENTS", default_value_t = 5_000)]
     cdc_batch_events: usize,
+    /// Start a new checkpoint into a Helix database that already holds
+    /// migrated data (every range is reconciled instead of blindly written).
+    #[arg(long, env = "ALLOW_EXISTING_DATA")]
+    allow_existing_data: bool,
     /// Do not create Helix counterparts of Neo4j's indexes and constraints.
     #[arg(long, env = "NO_MIRROR_INDEXES")]
     no_mirror_indexes: bool,
@@ -166,7 +173,7 @@ async fn main() -> anyhow::Result<()> {
         api_key: conn.helix_api_key.clone(),
         database_id: conn.helix_database_id.clone(),
         gzip: conn.gzip,
-        timeout: Duration::from_secs(300),
+        timeout: helix_neo4j_migrate::lease::REQUEST_TIMEOUT,
         retry_budget: Duration::from_secs(600),
     })?;
     let policy = LabelPolicy::new(conn.label_priority.clone(), conn.unlabeled_label.clone());
@@ -230,6 +237,7 @@ async fn main() -> anyhow::Result<()> {
                     follow: args.follow,
                 },
                 mirror_indexes: !args.no_mirror_indexes,
+                allow_existing_data: args.allow_existing_data,
             };
             let started = std::time::Instant::now();
             let result = migrate::run(
@@ -246,14 +254,18 @@ async fn main() -> anyhow::Result<()> {
             reporter.abort();
             result
         }
-        Command::Verify { sample } => {
+        Command::Verify { sample, full } => {
             let mut source = source().await?;
             source.force_index_vectors(&source.discover().await?.indexes);
             let policy = migrate::load_state(&sink, &conn.state_key)
                 .await?
                 .map_or(policy, |(state, _)| state.labels);
             let node_id_end = source.node_id_end().await?;
-            let report = verify::run(&source, &sink, &policy, node_id_end, sample).await?;
+            let scope = match full {
+                true => verify::Scope::Full,
+                false => verify::Scope::Sample(sample),
+            };
+            let report = verify::run(&source, &sink, &policy, node_id_end, scope).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             anyhow::ensure!(report.ok(), "verification found differences");
             Ok(())
@@ -263,15 +275,41 @@ async fn main() -> anyhow::Result<()> {
             helix_neo4j_migrate::indexes::finalize(&sink, &source.discover().await?.indexes).await
         }
         Command::Status => {
-            match migrate::load_state(&sink, &conn.state_key).await? {
-                Some((state, cursor)) => println!(
-                    "{}",
-                    serde_json::to_string_pretty(
-                        &serde_json::json!({"state": state, "cdc_cursor": cursor})
-                    )?
-                ),
-                None => println!("no migration checkpoint `{}`", conn.state_key),
-            }
+            let lease = sink
+                .send(
+                    &helix_neo4j_migrate::requests::read_lease(&conn.state_key),
+                    false,
+                )
+                .await?;
+            let dead_letters = sink
+                .send(
+                    &helix_neo4j_migrate::requests::count_nodes(
+                        helix_neo4j_migrate::requests::REJECTED_LABEL,
+                    ),
+                    false,
+                )
+                .await?["count"]
+                .clone();
+            let Some((state, cursor)) = migrate::load_state(&sink, &conn.state_key).await? else {
+                println!("no migration checkpoint `{}`", conn.state_key);
+                return Ok(());
+            };
+            // Exact replay lag: CDC events after the stored cursor (capped).
+            let pending = match &cursor {
+                Some(cursor) => Some(source().await?.cdc_pending(cursor, 1_000_000).await?),
+                None => None,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "state": state,
+                    "cdc_cursor": cursor,
+                    "pending_cdc_events": pending,
+                    "owner": lease["lease"][0]["owner"],
+                    "heartbeat_ms": lease["lease"][0]["heartbeat_ms"],
+                    "dead_letters": dead_letters,
+                }))?
+            );
             Ok(())
         }
     }

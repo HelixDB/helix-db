@@ -25,8 +25,10 @@ pub struct Report {
     pub rels_total: (u64, u64),
     pub sampled_nodes: usize,
     pub sampled_rels: usize,
-    /// Sampled entities missing in Helix, or with differing properties.
+    /// Compared entities missing in Helix, or with differing properties.
     pub sample_mismatches: Vec<String>,
+    /// CDC events Helix refused and the migrator dead-lettered.
+    pub dead_letters: u64,
 }
 
 impl Report {
@@ -34,6 +36,7 @@ impl Report {
         self.node_count_mismatches.is_empty()
             && self.rel_count_mismatches.is_empty()
             && self.sample_mismatches.is_empty()
+            && self.dead_letters == 0
     }
 }
 
@@ -150,12 +153,21 @@ fn sample_ids(end: u64, n: usize, seed: u64) -> Vec<i64> {
         .collect()
 }
 
+/// How much of the graph `run` compares entity by entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// About this many random nodes, and up to two relationships of as many.
+    Sample(usize),
+    /// Every node and every relationship.
+    Full,
+}
+
 pub async fn run(
     source: &Source,
     sink: &Sink,
     policy: &LabelPolicy,
     node_id_end: u64,
-    sample: usize,
+    scope: Scope,
 ) -> anyhow::Result<Report> {
     let mut report = Report::default();
 
@@ -181,12 +193,42 @@ pub async fn run(
         }
     }
 
-    let nodes = source
-        .nodes_at(sample_ids(node_id_end, sample, 0x9e37_79b9))
-        .await?;
-    report.sampled_nodes = nodes.len();
+    match scope {
+        Scope::Sample(n) => {
+            let nodes = source
+                .nodes_at(sample_ids(node_id_end, n, 0x9e37_79b9))
+                .await?;
+            compare_nodes(sink, policy, &nodes, &mut report).await?;
+            let rels = source
+                .rels_from(sample_ids(node_id_end, n, 0x85eb_ca6b))
+                .await?;
+            compare_rels(sink, policy, &rels, &mut report).await?;
+        }
+        Scope::Full => {
+            // Every node id, and every relationship by its start node.
+            let ids: Vec<i64> = (0..node_id_end as i64).collect();
+            for chunk in ids.chunks(2_000) {
+                let nodes = source.nodes_at(chunk.to_vec()).await?;
+                compare_nodes(sink, policy, &nodes, &mut report).await?;
+                let rels = source.all_rels_from(chunk.to_vec()).await?;
+                compare_rels(sink, policy, &rels, &mut report).await?;
+            }
+        }
+    }
+    report.dead_letters =
+        helix_count(sink, requests::count_nodes(requests::REJECTED_LABEL)).await?;
+    Ok(report)
+}
+
+async fn compare_nodes(
+    sink: &Sink,
+    policy: &LabelPolicy,
+    nodes: &[crate::model::NodeRecord],
+    report: &mut Report,
+) -> anyhow::Result<()> {
+    report.sampled_nodes += nodes.len();
     let mut by_label: BTreeMap<&str, Vec<_>> = BTreeMap::new();
-    for node in &nodes {
+    for node in nodes {
         by_label
             .entry(policy.primary(&node.labels))
             .or_default()
@@ -205,13 +247,18 @@ pub async fn run(
             );
         }
     }
+    Ok(())
+}
 
-    let rels = source
-        .rels_from(sample_ids(node_id_end, sample, 0x85eb_ca6b))
-        .await?;
-    report.sampled_rels = rels.len();
+async fn compare_rels(
+    sink: &Sink,
+    policy: &LabelPolicy,
+    rels: &[crate::model::RelRecord],
+    report: &mut Report,
+) -> anyhow::Result<()> {
+    report.sampled_rels += rels.len();
     let mut by_type: BTreeMap<&str, Vec<_>> = BTreeMap::new();
-    for rel in &rels {
+    for rel in rels {
         by_type.entry(rel.rel_type.as_str()).or_default().push(rel);
     }
     for (rel_type, rels) in by_type {
@@ -262,7 +309,7 @@ pub async fn run(
             }
         }
     }
-    Ok(report)
+    Ok(())
 }
 
 #[cfg(test)]
