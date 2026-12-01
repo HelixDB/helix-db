@@ -168,8 +168,7 @@ VALUES (?, ?, '2026-07-24');
   node per input row.
 - `addE(label, to, properties)` creates an edge from every current node to every target
   (two sources and three targets make six edges) and returns the new edges, so `count()`
-  counts edges. Rust, TypeScript, and Python type the result as a node stream even
-  though it holds edges.
+  counts edges and edge steps such as `outN` / `out_n` continue from them.
 - Edges are never deduplicated: running the same `addE` twice creates parallel edges
   with different IDs.
 - An empty source stream creates nothing. Otherwise, a target reference that resolves
