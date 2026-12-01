@@ -631,7 +631,9 @@ mod tests {
         let mib = 1024 * kib;
         // Seven splits of one tier, one at the target and one of another
         // tier select nothing.
-        let mut entries = (1..=7).map(|size| split(100 * kib + size)).collect::<Vec<_>>();
+        let mut entries = (1..=7)
+            .map(|size| split(100 * kib + size))
+            .collect::<Vec<_>>();
         entries.push(split(TARGET_SPLIT_BYTES));
         entries.push(split(2 * mib));
         assert_eq!(select_compaction_inputs(&entries), None);
@@ -654,7 +656,10 @@ mod tests {
             .map(|_| split(mib))
             .chain(std::iter::once(split(200 * mib)))
             .collect::<Vec<_>>();
-        assert_eq!(select_compaction_inputs(&near_target), Some((0..8).collect()));
+        assert_eq!(
+            select_compaction_inputs(&near_target),
+            Some((0..8).collect())
+        );
         // At most the fan-in ceiling, smallest first.
         let many = (0..100_u64)
             .rev()
@@ -700,8 +705,11 @@ mod tests {
             crate::search::text::open_split_directory_from_bytes(built.payload.to_vec()).unwrap(),
         )
         .unwrap();
-        crate::search::substring::split::SubstringSplitFields::of(&index.schema(), gram::Scheme::V1)
-            .unwrap();
+        crate::search::substring::split::SubstringSplitFields::of(
+            &index.schema(),
+            gram::Scheme::V1,
+        )
+        .unwrap();
         assert_eq!(index.searchable_segment_ids().unwrap().len(), 1);
         let reader = index.reader().unwrap();
         let mut entities = Vec::new();

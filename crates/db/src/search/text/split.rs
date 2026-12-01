@@ -265,9 +265,7 @@ pub(crate) fn map_split_directory_from_file(
             path.display()
         ))
     })?;
-    open_split_directory(FileSlice::new(Arc::new(OwnedBytes::new(MappedSplit(
-        map,
-    )))))
+    open_split_directory(FileSlice::new(Arc::new(OwnedBytes::new(MappedSplit(map)))))
 }
 
 pub(crate) fn read_footer_cache_entry_from_file(
@@ -892,8 +890,12 @@ mod tests {
         // A mapped bundle reads exactly the same files.
         let mapped = map_split_directory_from_file(&split_path).expect("map split dir");
         assert_eq!(
-            mapped.atomic_read(Path::new(META_JSON_FILE)).expect("read meta"),
-            split.atomic_read(Path::new(META_JSON_FILE)).expect("read meta")
+            mapped
+                .atomic_read(Path::new(META_JSON_FILE))
+                .expect("read meta"),
+            split
+                .atomic_read(Path::new(META_JSON_FILE))
+                .expect("read meta")
         );
         let index = tantivy::Index::open(mapped).expect("open mapped index");
         assert_eq!(

@@ -1070,7 +1070,9 @@ async fn prepare_build_upload(
         super::TextLifecycleDefinition::Substring(definition) => {
             let Some(built) = super::substring::build_split(definition.scheme(), documents).await?
             else {
-                return Err(corruption("a non-empty substring build batch produced no split"));
+                return Err(corruption(
+                    "a non-empty substring build batch produced no split",
+                ));
             };
             (
                 (built.payload, built.split),

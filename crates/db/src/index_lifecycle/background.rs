@@ -12,8 +12,8 @@
 //!
 //! - [`run`] returns the job's value, or an error when the job panicked; a
 //!   panic neither aborts the process nor stops the pool.
-//! - Jobs start in submission order, at most one per available core at a
-//!   time, so background work never oversubscribes the CPU.
+//! - Jobs queue first in, first out, and at most one per available core
+//!   runs at a time, so background work never oversubscribes the CPU.
 //! - Elsewhere than Linux the threads keep the default priority.
 
 use std::num::NonZeroUsize;
@@ -42,8 +42,7 @@ fn pool() -> &'static rayon::ThreadPool {
 fn lower_priority() {
     // Linux keeps the nice value per thread; `who` names this thread.
     // SAFETY: gettid has no preconditions.
-    let thread = libc::id_t::try_from(unsafe { libc::gettid() })
-        .expect("a thread id is positive");
+    let thread = libc::id_t::try_from(unsafe { libc::gettid() }).expect("a thread id is positive");
     // SAFETY: setpriority only reads its arguments.
     if unsafe { libc::setpriority(libc::PRIO_PROCESS, thread, NICE) } != 0 {
         tracing::warn!(
@@ -90,8 +89,7 @@ mod tests {
     #[tokio::test]
     async fn jobs_return_their_value_and_a_panic_is_an_error() {
         assert_eq!(run(|| 2 + 2).await.unwrap(), 4);
-        let Err(HelixDbError::InvariantViolation(message)) =
-            run(|| -> u8 { panic!("boom") }).await
+        let Err(HelixDbError::InvariantViolation(message)) = run(|| -> u8 { panic!("boom") }).await
         else {
             panic!("a panicking job is an invariant violation");
         };
