@@ -29,6 +29,7 @@ kill -INT "$WRITER"; wait "$WRITER" || true
 sleep 15
 until grep -q 'cdc_caught_up=true' <(tail -n 1 "$OUT/run.log"); do alive; sleep 5; done
 date +%s >"$OUT/drained"
-kill -INT "$MIGRATOR"; wait "$MIGRATOR"
+# $MIGRATOR is /usr/bin/time, which ignores SIGINT: signal the migrator itself.
+pkill -INT -P "$MIGRATOR"; wait "$MIGRATOR"
 echo "drained after $(( $(cat "$OUT/drained") - $(cat "$OUT/start") ))s"
 "$BIN" verify --sample "$SAMPLE" | tee "$OUT/verify.json"
