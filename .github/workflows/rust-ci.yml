@@ -171,6 +171,7 @@ jobs:
           --test production_index_operation_queue
           --test production_text_correctness_regressions
           --test production_text_queue_contracts
+          --test production_substring_differential
           -E 'kind(test) or test(/::lifecycle_testing_tests::/)'
 
   doctests:
