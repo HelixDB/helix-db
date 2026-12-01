@@ -13,12 +13,16 @@ mod restricted_vector;
 mod rows;
 mod search;
 mod secondary_set;
+mod substring;
 
 pub(in crate::execution::interpreter) use restricted_vector::IdSetVectorSearch;
-pub(in crate::execution::interpreter) use search::{PendingSets, SearchReadLimit};
+pub(in crate::execution::interpreter) use search::{run_blocking, PendingSets, SearchReadLimit};
 pub(in crate::execution::interpreter) use secondary_set::{
     intersection, union, LabelVerifiedLeaf, SharedIndexReads, PARALLEL_INDEX_READS,
 };
+#[cfg(test)]
+pub(crate) use substring::SubstringCandidateSource;
+pub(in crate::execution::interpreter) use substring::{SubstringRows, SubstringTimingCells};
 
 #[cfg(test)]
 pub(in crate::execution::interpreter) mod tests;

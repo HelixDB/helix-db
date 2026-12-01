@@ -58,7 +58,10 @@ pub use crate::expr::{
     ArenaStreamBound as StreamBound, ArenaWhenThen as WhenThen,
 };
 pub use crate::graph::{ArenaEdgeRef as EdgeRef, ArenaNodeRef as NodeRef};
-pub use crate::index::ArenaIndexSpec as IndexSpec;
+pub use crate::grep::ArenaGrepPattern as GrepPattern;
+pub use crate::index::{
+    ArenaIndexSpec as IndexSpec, ArenaSubstringIndexSource as SubstringIndexSource,
+};
 pub use crate::projection::{
     ArenaBindingProjection as BindingProjection, ArenaBindingTarget as BindingTarget,
     ArenaBindingValueRef as BindingValueRef, ArenaExprProjection as ExprProjection,

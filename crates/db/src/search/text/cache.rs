@@ -22,8 +22,11 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
+use helix_grep::gram;
+
 use crate::config::{self, TextAnalyzerKind};
 use crate::error::HelixDbError;
+use crate::search::substring::split::SubstringSplitFields;
 
 use super::bundle_storage::{CachedSplitStorage, ObjectStoreSplitBundleStorage};
 use super::caching_directory::CachingDirectory;
@@ -111,10 +114,60 @@ impl From<&TextSplitRef> for TextSplitCacheKey {
     }
 }
 
+/// The schema a caller expects of a split: the kind of the generation that
+/// references it. A cached split of another kind is corruption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SplitKind {
+    /// A BM25 split.
+    Ranked,
+    /// A substring split of one gram scheme.
+    Substring(gram::Scheme),
+}
+
+/// Range-cache bytes a substring split opened from its local artifact holds
+/// at most. A substring split is up to 256 MiB, so such a split is charged
+/// its hotcache plus this bound, never its whole size, and stays resident in
+/// the memory tier.
+const SUBSTRING_RANGE_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+
+impl SplitKind {
+    /// The range-cache bytes an open split holds at most and its memory-tier
+    /// charge.
+    ///
+    /// A split read from its local artifact serves a cache miss from the
+    /// file, so a substring split bounds its range cache and is charged its
+    /// hotcache plus that bound. A split read from the object store serves
+    /// a synchronous read only from what a search warmed into its range
+    /// cache, so evicting a warmed range mid-search would fail the search:
+    /// such a split, and every ranked split, keeps and is charged its whole
+    /// size.
+    fn residency(self, split: &TextSplitRef, local: bool) -> (u64, u64) {
+        match (self, local) {
+            (Self::Substring(_), true) => {
+                let range_cache = split.total_size_bytes.min(SUBSTRING_RANGE_CACHE_BYTES);
+                (
+                    range_cache,
+                    u64::from(split.hotcache_len).saturating_add(range_cache),
+                )
+            }
+            (Self::Ranked, _) | (Self::Substring(_), false) => {
+                (split.total_size_bytes, split.total_size_bytes)
+            }
+        }
+    }
+}
+
+/// The fields of an opened split, resolved for its kind.
+#[derive(Clone, Copy)]
+enum OpenedSplitFields {
+    Ranked(TextSchemaFields),
+    Substring(gram::Scheme, SubstringSplitFields),
+}
+
 pub(crate) struct OpenedTextSplit {
     index: Index,
     reader: IndexReader,
-    fields: TextSchemaFields,
+    fields: OpenedSplitFields,
     size_bytes: u64,
     backing: SplitBacking,
 }
@@ -130,13 +183,44 @@ enum SplitBacking {
 }
 
 impl OpenedTextSplit {
+    /// The kind of generation the split belongs to.
+    const fn kind(&self) -> SplitKind {
+        match self.fields {
+            OpenedSplitFields::Ranked(_) => SplitKind::Ranked,
+            OpenedSplitFields::Substring(scheme, _) => SplitKind::Substring(scheme),
+        }
+    }
+
+    /// The BM25 fields; a substring split has none.
+    fn ranked_fields(&self) -> Result<TextSchemaFields, HelixDbError> {
+        match self.fields {
+            OpenedSplitFields::Ranked(fields) => Ok(fields),
+            OpenedSplitFields::Substring(..) => Err(HelixDbError::IndexCatalogCorruption(
+                "a BM25 search opened a substring split".to_string(),
+            )),
+        }
+    }
+
+    /// The reader and fields of a substring split; a BM25 split has none.
+    pub(crate) fn substring_reader(
+        &self,
+    ) -> Result<(&IndexReader, SubstringSplitFields), HelixDbError> {
+        match self.fields {
+            OpenedSplitFields::Substring(_, fields) => Ok((&self.reader, fields)),
+            OpenedSplitFields::Ranked(_) => Err(HelixDbError::IndexCatalogCorruption(
+                "a substring search opened a BM25 split".to_string(),
+            )),
+        }
+    }
+
     pub(crate) async fn warm(
         &self,
         analyzer: TextAnalyzerKind,
         query: &str,
     ) -> Result<(), HelixDbError> {
+        let fields = self.ranked_fields()?;
         register_analyzers(&self.index, analyzer);
-        warm_searcher(&self.reader, self.fields, analyzer, query).await
+        warm_searcher(&self.reader, fields, analyzer, query).await
     }
 
     pub(crate) fn total_docs(&self) -> usize {
@@ -151,10 +235,11 @@ impl OpenedTextSplit {
         statistics: Option<&crate::index_lifecycle::text::statistics::TextBm25Statistics>,
         scope: &super::TextSearchScope,
     ) -> Result<Vec<TextSearchCandidate>, HelixDbError> {
+        let fields = self.ranked_fields()?;
         register_analyzers(&self.index, analyzer);
         search_reader_candidates_with_statistics(
             &self.reader,
-            self.fields,
+            fields,
             analyzer,
             query,
             limit,
@@ -431,9 +516,46 @@ impl FtsCache {
         })
     }
 
+    /// Opens a BM25 split, or returns the open one.
     pub(crate) async fn get_or_open_split(
         self: &Arc<Self>,
         split: &TextSplitRef,
+    ) -> Result<Arc<OpenedTextSplit>, HelixDbError> {
+        self.get_or_open(split, SplitKind::Ranked).await
+    }
+
+    /// Opens a substring split of `scheme`, or returns the open one. Its
+    /// schema must be exactly the scheme's: anything else is corruption.
+    pub(crate) async fn get_or_open_substring_split(
+        self: &Arc<Self>,
+        split: &TextSplitRef,
+        scheme: gram::Scheme,
+    ) -> Result<Arc<OpenedTextSplit>, HelixDbError> {
+        self.get_or_open(split, SplitKind::Substring(scheme)).await
+    }
+
+    /// Opens `split` as `kind`, or returns the open one when it is of that
+    /// kind. Blobs are content-addressed, so one open as another kind is
+    /// corruption, never a reason to open it again.
+    async fn get_or_open(
+        self: &Arc<Self>,
+        split: &TextSplitRef,
+        kind: SplitKind,
+    ) -> Result<Arc<OpenedTextSplit>, HelixDbError> {
+        let opened = self.get_or_open_any(split, kind).await?;
+        if opened.kind() != kind {
+            return Err(HelixDbError::IndexCatalogCorruption(format!(
+                "split cache holds a {:?} split where a {kind:?} split was expected",
+                opened.kind()
+            )));
+        }
+        Ok(opened)
+    }
+
+    async fn get_or_open_any(
+        self: &Arc<Self>,
+        split: &TextSplitRef,
+        kind: SplitKind,
     ) -> Result<Arc<OpenedTextSplit>, HelixDbError> {
         let key = TextSplitCacheKey::from(split);
         if let Some(entry) = self.memory_hit(&key) {
@@ -459,16 +581,16 @@ impl FtsCache {
             return Ok(entry);
         }
 
-        let disk = self.try_open_disk(split, &key).await;
+        let disk = self.try_open_disk(split, &key, kind).await;
         let missed_disk = matches!(disk, Ok(None));
         let opened = match disk {
             Ok(Some(opened)) => Ok(opened),
-            Ok(None) => self.open_remote(split).await,
+            Ok(None) => self.open_remote(split, kind).await,
             Err(error) => {
                 self.stats.disk_corruptions.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(%error, "discarding invalid FTS disk artifact");
                 self.remove_artifact(key.sha256).await;
-                self.open_remote(split).await
+                self.open_remote(split, kind).await
             }
         };
         let opened = match opened {
@@ -733,7 +855,11 @@ impl FtsCache {
             .expect("retained bytes include every retained split");
     }
 
-    async fn open_remote(&self, split: &TextSplitRef) -> Result<OpenedTextSplit, HelixDbError> {
+    async fn open_remote(
+        &self,
+        split: &TextSplitRef,
+        kind: SplitKind,
+    ) -> Result<OpenedTextSplit, HelixDbError> {
         self.stats.remote_opens.fetch_add(1, Ordering::Relaxed);
         let result = async {
             let blob_path = blob_object_store_path(&self.db_path, split.blob.sha256);
@@ -744,7 +870,8 @@ impl FtsCache {
                     .await?,
                 split,
             )?);
-            let range_cache = split_range_cache(split.total_size_bytes)?;
+            let (range_cache_bytes, charge) = kind.residency(split, false);
+            let range_cache = split_range_cache(range_cache_bytes)?;
             let storage: Arc<dyn super::bundle_storage::SplitStorage> =
                 Arc::new(ObjectStoreSplitBundleStorage::new(
                     Arc::clone(&self.object_store),
@@ -758,7 +885,8 @@ impl FtsCache {
             open_entry_from_directory(
                 directory,
                 footer.hotcache_bytes.as_ref(),
-                split.total_size_bytes,
+                kind,
+                charge,
                 range_cache,
                 SplitBacking::Remote,
             )
@@ -774,6 +902,7 @@ impl FtsCache {
         &self,
         split: &TextSplitRef,
         key: &TextSplitCacheKey,
+        kind: SplitKind,
     ) -> Result<Option<OpenedTextSplit>, HelixDbError> {
         let Some(path) = self.artifact_path(split.blob.sha256) else {
             return Ok(None);
@@ -792,11 +921,13 @@ impl FtsCache {
         let opened = tokio::task::spawn_blocking(move || {
             let footer = read_footer_cache_entry_from_file(&path_for_open, &split_for_open)?;
             let directory = open_split_directory_from_file(&path_for_open)?;
-            let range_cache = split_range_cache(split_for_open.total_size_bytes)?;
+            let (range_cache_bytes, charge) = kind.residency(&split_for_open, true);
+            let range_cache = split_range_cache(range_cache_bytes)?;
             open_entry_from_directory(
                 directory,
                 footer.hotcache_bytes.as_ref(),
-                split_for_open.total_size_bytes,
+                kind,
+                charge,
                 range_cache,
                 SplitBacking::Local { _lease: lease },
             )
@@ -1148,9 +1279,12 @@ impl FtsCache {
     }
 }
 
+/// Opens one split of `kind`, charged `size_bytes` in the memory tier. Its
+/// schema must be the kind's.
 fn open_entry_from_directory(
     directory: impl tantivy::Directory + 'static,
     hotcache: &[u8],
+    kind: SplitKind,
     size_bytes: u64,
     range_cache: RangeCache<PathBuf>,
     backing: SplitBacking,
@@ -1163,7 +1297,12 @@ fn open_entry_from_directory(
             "failed to open split-backed Tantivy index: {error}"
         ))
     })?;
-    let fields = lookup_schema_fields(&index.schema())?;
+    let fields = match kind {
+        SplitKind::Ranked => OpenedSplitFields::Ranked(lookup_schema_fields(&index.schema())?),
+        SplitKind::Substring(scheme) => {
+            OpenedSplitFields::Substring(scheme, SubstringSplitFields::of(&index.schema(), scheme)?)
+        }
+    };
     let reader = build_reader(&index)?;
     Ok(OpenedTextSplit {
         index,
@@ -1379,6 +1518,32 @@ mod tests {
             footer_len: 16,
             hotcache_len: 4,
             total_size_bytes: 128,
+        }
+    }
+
+    /// Only a substring split read from its local artifact bounds its range
+    /// cache and charge; a remote one keeps every warmed range, as a ranked
+    /// split always does.
+    #[test]
+    fn substring_splits_bound_their_range_cache_only_when_local() {
+        let substring = SplitKind::Substring(helix_grep::gram::Scheme::V1);
+        let small = split(1);
+        let mut large = split(2);
+        large.total_size_bytes = 256 * 1024 * 1024;
+        large.hotcache_len = 1024;
+        assert_eq!(substring.residency(&small, true), (128, 4 + 128));
+        assert_eq!(
+            substring.residency(&large, true),
+            (
+                SUBSTRING_RANGE_CACHE_BYTES,
+                1024 + SUBSTRING_RANGE_CACHE_BYTES
+            )
+        );
+        for split in [&small, &large] {
+            let whole = (split.total_size_bytes, split.total_size_bytes);
+            assert_eq!(substring.residency(split, false), whole);
+            assert_eq!(SplitKind::Ranked.residency(split, true), whole);
+            assert_eq!(SplitKind::Ranked.residency(split, false), whole);
         }
     }
 
@@ -1674,6 +1839,85 @@ mod tests {
         let state = cache.snapshot();
         assert_eq!(state.disk_corruptions, 1);
         assert_eq!(state.remote_opens, 1);
+    }
+
+    /// A substring split opens from its local artifact, is charged its
+    /// hotcache plus its bounded range cache, and serves an unwarmed gram
+    /// from the file; the same blob is never served as a ranked split.
+    #[tokio::test]
+    async fn local_substring_splits_serve_unwarmed_grams_from_their_artifact() {
+        use helix_grep::gram;
+        let database = "fts-cache-substring-artifact";
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let built = crate::search::substring::split::build_split(
+            gram::Scheme::V1,
+            ["trial NCT01234567", "no match here"]
+                .into_iter()
+                .zip(1_u64..)
+                .map(
+                    |(text, entity_id)| crate::search::substring::split::SubstringSplitDocument {
+                        entity_id,
+                        logical_version: 1,
+                        grams: gram::index_grams(text),
+                    },
+                ),
+        )
+        .expect("substring split builds")
+        .expect("documents build a split");
+        let split = TextSplitRef {
+            blob: TextBlobRef {
+                sha256: Sha256::digest(&built.bytes).into(),
+                size_bytes: built.total_size_bytes,
+            },
+            footer_offset: built.footer_offset,
+            footer_len: built.footer_len,
+            hotcache_len: built.hotcache_len,
+            total_size_bytes: built.total_size_bytes,
+        };
+        put_split(&store, database, built.bytes, &split).await;
+        let disk = tempfile::tempdir().expect("disk cache");
+        let cache = cache(
+            database,
+            store,
+            Some(disk.path().to_path_buf()),
+            split.total_size_bytes * 4,
+            split.total_size_bytes * 4,
+            Duration::from_secs(1),
+        );
+        cache.ensure_artifact(&split).await.expect("hydration");
+        let opened = cache
+            .get_or_open_substring_split(&split, gram::Scheme::V1)
+            .await
+            .expect("disk open");
+        assert!(matches!(opened.backing, SplitBacking::Local { .. }));
+        assert_eq!(
+            opened.size_bytes,
+            u64::from(split.hotcache_len) + split.total_size_bytes
+        );
+        assert_eq!(cache.snapshot().disk_hits, 1);
+        let (reader, fields) = opened.substring_reader().expect("a substring split");
+        let searcher = reader.searcher();
+        let hits = searcher
+            .search(
+                &tantivy::query::TermQuery::new(
+                    tantivy::Term::from_field_u64(
+                        fields.gram_exact,
+                        gram::Gram::exact(['N', 'C', 'T']).code(),
+                    ),
+                    IndexRecordOption::Basic,
+                ),
+                &tantivy::collector::Count,
+            )
+            .expect("an unwarmed gram reads from the artifact");
+        assert_eq!(hits, 1);
+        assert!(matches!(
+            cache.get_or_open_split(&split).await,
+            Err(HelixDbError::IndexCatalogCorruption(_))
+        ));
+        assert!(matches!(
+            opened.warm(TextAnalyzerKind::Standard, "trial").await,
+            Err(HelixDbError::IndexCatalogCorruption(_))
+        ));
     }
 
     #[tokio::test]

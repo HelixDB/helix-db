@@ -818,6 +818,49 @@ class StreamBound:
 
 
 @dataclass(frozen=True)
+class GrepPattern:
+    """A pattern matched against one String property by ``grep`` and ``Predicate.matches``.
+
+    Rust regex syntax, searched unanchored. A literal has no metacharacters,
+    case-insensitive matching is Unicode simple case folding, and the server
+    rejects patterns that can match the empty string with ``invalid_grep_pattern``.
+    """
+
+    kind: Literal["Literal", "Regex"]
+    text: PropertyInput
+    case_insensitive_value: bool = False
+
+    @classmethod
+    def literal(cls, text: str) -> "GrepPattern":
+        """An exact-substring pattern."""
+        return cls("Literal", PropertyInput.value(PropertyValue.string(text)))
+
+    @classmethod
+    def regex(cls, text: str) -> "GrepPattern":
+        """A regex pattern."""
+        return cls("Regex", PropertyInput.value(PropertyValue.string(text)))
+
+    @classmethod
+    def literal_param(cls, name: str) -> "GrepPattern":
+        """An exact-substring pattern read from a request parameter."""
+        return cls("Literal", PropertyInput.param(name))
+
+    @classmethod
+    def regex_param(cls, name: str) -> "GrepPattern":
+        """A regex pattern read from a request parameter."""
+        return cls("Regex", PropertyInput.param(name))
+
+    def case_insensitive(self) -> "GrepPattern":
+        """The same pattern with Unicode simple case folding."""
+        return GrepPattern(self.kind, self.text, True)
+
+    def to_json(self) -> JsonValue:
+        return _ast_struct(
+            self.kind, {"text": self.text, "case_insensitive": self.case_insensitive_value}
+        )
+
+
+@dataclass(frozen=True)
 class Predicate:
     variant: str
     payload: Any = None
@@ -901,6 +944,14 @@ class Predicate:
     @classmethod
     def contains_param(cls, property: str, param_name: str) -> "Predicate":
         return cls.contains_expr(property, Expr.param(param_name))
+
+    @classmethod
+    def matches(cls, property: str, pattern: GrepPattern) -> "Predicate":
+        """The property's String value has at least one match of ``pattern``.
+
+        Missing, null and non-string values do not match.
+        """
+        return cls("Matches", [property, pattern])
 
     @classmethod
     def is_in(cls, property: str, values: PropertyValueInput) -> "Predicate":
@@ -1021,6 +1072,9 @@ class Predicate:
         if self.variant == "ContainsExpr":
             property, substring = self.payload
             return _ast_struct("Contains", {"value": prop_expr(property), "substring": substring})
+        if self.variant == "Matches":
+            property, pattern = self.payload
+            return _ast_struct("Matches", {"value": prop_expr(property), "pattern": pattern})
         if self.variant == "IsIn":
             property, values = self.payload
             return _ast_struct("IsIn", {"value": prop_expr(property), "values": Expr.val(values)})
@@ -1420,6 +1474,38 @@ class IndexSpec:
         )
 
     @classmethod
+    def node_substring(cls, label: str, property: str) -> "IndexSpec":
+        """Substring index over one String property of a node label.
+
+        It supplies candidates for contains, grep and regex filters.
+        """
+        return cls("NodeSubstring", {"label": label, "source": {"property": property}})
+
+    @classmethod
+    def edge_substring(cls, label: str, property: str) -> "IndexSpec":
+        """Substring index over one String property of an edge label.
+
+        It supplies candidates for contains, grep and regex filters.
+        """
+        return cls("EdgeSubstring", {"label": label, "source": {"property": property}})
+
+    @classmethod
+    def node_substring_all_strings(cls, label: str) -> "IndexSpec":
+        """Substring index over every String property of a node label.
+
+        It supplies candidates for filters on any of them.
+        """
+        return cls("NodeSubstring", {"label": label, "source": "all_strings"})
+
+    @classmethod
+    def edge_substring_all_strings(cls, label: str) -> "IndexSpec":
+        """Substring index over every String property of an edge label.
+
+        It supplies candidates for filters on any of them.
+        """
+        return cls("EdgeSubstring", {"label": label, "source": "all_strings"})
+
+    @classmethod
     def edge_vector(
         cls,
         label: str,
@@ -1554,7 +1640,7 @@ class IndexOperationStatusCommon:
     index_id: str
     generation: str
     operation_kind: Literal["build", "drop"]
-    family: Literal["secondary", "vector", "text"]
+    family: Literal["secondary", "vector", "text", "substring"]
     stage: str
     attempt: int
     progress: IndexOperationProgress
@@ -1612,7 +1698,7 @@ IndexOperationStatus: TypeAlias = (
 
 
 _INDEX_OPERATION_KINDS = frozenset(("build", "drop"))
-_INDEX_FAMILIES = frozenset(("secondary", "vector", "text"))
+_INDEX_FAMILIES = frozenset(("secondary", "vector", "text", "substring"))
 _INDEX_OPERATION_BLOCKERS = frozenset(
     (
         "invalid_source_data",
@@ -1990,6 +2076,18 @@ class Step:
                 "query_text": query_text,
                 "k": k,
             },
+        )
+
+    @classmethod
+    def grep_nodes_within(cls, label: str, property: str, pattern: GrepPattern) -> "Step":
+        return cls.struct(
+            "GrepNodesWithin", {"label": label, "property": property, "pattern": pattern}
+        )
+
+    @classmethod
+    def grep_edges_within(cls, label: str, property: str, pattern: GrepPattern) -> "Step":
+        return cls.struct(
+            "GrepEdgesWithin", {"label": label, "property": property, "pattern": pattern}
         )
 
     @classmethod
@@ -2375,6 +2473,8 @@ class Step:
             "VectorSearchEdgesWithin",
             "TextSearchNodesWithin",
             "TextSearchEdgesWithin",
+            "GrepNodesWithin",
+            "GrepEdgesWithin",
         }:
             return unary(self.variant, **self.payload)
         if self.variant in {"Out", "In", "Both", "OutE", "InE", "BothE"}:
@@ -2799,6 +2899,22 @@ class Traversal:
                 None if tenant_value is None else PropertyInput.from_value(tenant_value),
             )
         )
+
+    def grep(self, label: str, property: str, pattern: GrepPattern) -> "Traversal":
+        """Keep the current rows of ``label`` whose String ``property`` matches ``pattern``.
+
+        Works on node and edge streams, and rows stay in input order. Kept rows carry
+        ``$match_count`` and ``$matches`` (the first 16 matches as code-point
+        ``{start, end, text}`` spans). Bind after this step to keep them: a binding
+        made before it snapshots the row without them.
+        """
+        if self.state == "nodes":
+            step = Step.grep_nodes_within
+        elif self.state == "edges":
+            step = Step.grep_edges_within
+        else:
+            raise TypeError("grep requires a node or edge traversal")
+        return self._push(step(label, property, pattern))
 
     def text_search_edges(
         self,
@@ -4464,6 +4580,10 @@ def _install_aliases() -> None:
             "nodeText": "node_text",
             "edgeVector": "edge_vector",
             "edgeText": "edge_text",
+            "nodeSubstring": "node_substring",
+            "edgeSubstring": "edge_substring",
+            "nodeSubstringAllStrings": "node_substring_all_strings",
+            "edgeSubstringAllStrings": "edge_substring_all_strings",
         },
         QueryParamType: {
             "dateTime": "date_time",
@@ -4504,6 +4624,7 @@ prelude = {
     "WhenThen": WhenThen,
     "StreamBound": StreamBound,
     "CompareOp": CompareOp,
+    "GrepPattern": GrepPattern,
     "Predicate": Predicate,
     "SourcePredicate": SourcePredicate,
     "PropertyProjection": PropertyProjection,
@@ -4560,6 +4681,7 @@ __all__ = [
     "EmitBehavior",
     "Expr",
     "ExprProjection",
+    "GrepPattern",
     "BytesLiteral",
     "F32Literal",
     "F64Literal",

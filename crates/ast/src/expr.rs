@@ -1,6 +1,7 @@
 use helix_ast_arena_derive::ArenaMirror;
 use serde::{Deserialize, Serialize};
 
+use crate::grep::{ArenaGrepPattern, GrepPattern};
 use crate::value::{ArenaPropertyValue, PropertyInput, PropertyValue};
 /// Computed expression.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ArenaMirror)]
@@ -288,6 +289,10 @@ pub enum Predicate {
     EndsWith { value: Expr, suffix: Expr },
     /// String contains substring.
     Contains { value: Expr, substring: Expr },
+    /// String value has at least one match of a grep pattern, searched
+    /// unanchored. Missing, null and non-string values do not match, so
+    /// `Not(Matches)` keeps them, as with `Contains`.
+    Matches { value: Expr, pattern: GrepPattern },
     /// Value is in a list.
     IsIn { value: Expr, values: Expr },
     /// Logical AND.
@@ -425,6 +430,25 @@ impl Predicate {
         Self::Contains {
             value: Expr::prop(property),
             substring: Expr::param(param_name),
+        }
+    }
+
+    /// Create a grep predicate: the property's String value has at least one
+    /// match of `pattern`.
+    ///
+    /// ```
+    /// use helix_ast::prelude::*;
+    ///
+    /// let predicate = Predicate::matches("text", GrepPattern::regex(r"NCT\d{8}"));
+    /// assert_eq!(
+    ///     simd_json::to_string(&predicate).unwrap(),
+    ///     r#"{"matches":{"value":{"property":"text"},"pattern":{"regex":{"text":{"value":{"string":"NCT\\d{8}"}},"case_insensitive":false}}}}"#
+    /// );
+    /// ```
+    pub fn matches(property: impl Into<String>, pattern: GrepPattern) -> Self {
+        Self::Matches {
+            value: Expr::prop(property),
+            pattern,
         }
     }
 

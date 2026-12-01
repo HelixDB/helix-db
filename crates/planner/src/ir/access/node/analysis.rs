@@ -42,7 +42,8 @@ pub(super) fn hard_cardinality_upper_bound(source: &NodeAccessPlan) -> Option<us
         | NodeAccessPlan::LabelScan { .. }
         | NodeAccessPlan::EqualityIndex { .. }
         | NodeAccessPlan::RangeIndex { .. }
-        | NodeAccessPlan::ScanThenFilter { .. } => None,
+        | NodeAccessPlan::ScanThenFilter { .. }
+        | NodeAccessPlan::SubstringFilter(_) => None,
     }
 }
 
@@ -57,6 +58,7 @@ pub(super) fn common_label(source: &NodeAccessPlan) -> Option<&ir::NonEmptyStrin
                 .iter()
                 .map(|branch| branch.source().common_label()),
         ),
+        NodeAccessPlan::SubstringFilter(filter) => filter.scope().common_label(),
         plan => plan.direct_label(),
     }
 }
@@ -77,6 +79,7 @@ pub(super) fn secondary_set_eligible(source: &NodeAccessPlan) -> bool {
         | NodeAccessPlan::VectorSearch { .. }
         | NodeAccessPlan::TextSearch { .. }
         | NodeAccessPlan::ScanThenFilter { .. }
+        | NodeAccessPlan::SubstringFilter(_)
         | NodeAccessPlan::BranchResidualUnion(_) => false,
     }
 }
@@ -110,6 +113,7 @@ pub(super) fn set_canonicalization_candidate(source: &NodeAccessPlan) -> bool {
         | NodeAccessPlan::VectorSearch { .. }
         | NodeAccessPlan::TextSearch { .. }
         | NodeAccessPlan::ScanThenFilter { .. }
+        | NodeAccessPlan::SubstringFilter(_)
         | NodeAccessPlan::BranchResidualUnion(_) => false,
     }
 }
@@ -139,6 +143,7 @@ pub(super) fn set_subsumption_candidate(source: &NodeAccessPlan) -> bool {
         | NodeAccessPlan::VectorSearch { .. }
         | NodeAccessPlan::TextSearch { .. }
         | NodeAccessPlan::ScanThenFilter { .. }
+        | NodeAccessPlan::SubstringFilter(_)
         | NodeAccessPlan::BranchResidualUnion(_) => false,
     }
 }

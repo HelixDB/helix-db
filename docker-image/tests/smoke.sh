@@ -410,11 +410,18 @@ run_concurrent_membership_test() {
   python3 "$script_dir/concurrent_membership.py" --url "http://127.0.0.1:${port}"
 }
 
+run_substring_test() {
+  log "Testing substring indexes against unindexed mirrors across restarts"
+  python3 "$script_dir/substring_contracts.py" --image "$image" --platform "$platform" \
+    --port "$((base_port + 16))" --nodes 800 --edges 800
+}
+
 run_memory_test
 run_native_disk_test
 run_sql_test
 run_disk_cache_test
 run_concurrent_membership_test
+run_substring_test
 run_invalid_configuration_tests
 run_signal_test
 log "Docker image runtime smoke tests passed"

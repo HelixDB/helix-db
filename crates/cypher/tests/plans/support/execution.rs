@@ -128,6 +128,7 @@ fn children(op: &exec::ExecOp) -> BTreeMap<String, Value> {
         | exec::ExecOp::TextSearch { .. }
         | exec::ExecOp::Filter { .. }
         | exec::ExecOp::IndexMembership { .. }
+        | exec::ExecOp::Grep { .. }
         | exec::ExecOp::Limit { .. }
         | exec::ExecOp::Skip { .. }
         | exec::ExecOp::Range { .. }

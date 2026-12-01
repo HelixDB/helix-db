@@ -264,6 +264,9 @@ fn plan_accesses(
     // selection.
     let mut substitution_budget = MAX_EXPRESSION_NODES;
     let mut index_predicates = BTreeMap::new();
+    // Native substring conjuncts of each labelled source, re-checked by the
+    // WHERE like every other source predicate.
+    let mut substring_conjuncts = BTreeMap::new();
     for (operator_index, operator) in query.operators().iter().enumerate() {
         let Operator::Match { pattern, .. } = operator else {
             continue;
@@ -316,6 +319,15 @@ fn plan_accesses(
                         .filter(|_| constraints_total)
                         .and_then(|predicate| conjunct_label(predicate, node.slot))
                 });
+            if let (Some(_), Some(predicate)) = (label, total_predicate)
+                && constraints_total
+            {
+                let mut conjuncts = Vec::new();
+                collect_substrings(predicate, node.slot, ctx, &mut conjuncts);
+                if !conjuncts.is_empty() {
+                    substring_conjuncts.insert((operator_index, node.slot), conjuncts);
+                }
+            }
             let mut candidates = vec![match label {
                 Some(label) => ir::NodeAccessPlan::LabelScan {
                     label: ir::NonEmptyString::new(label.clone()).expect("validated label"),
@@ -941,6 +953,13 @@ fn plan_accesses(
             return Err(planning_error("node access root changed kind"));
         };
         let estimated_rows = source_rows(root, &config);
+        let substring = substring_conjuncts
+            .get(&(operator, slot))
+            .and_then(|conjuncts| substring_source(root, conjuncts, &config));
+        let (root, alternative) = match &substring {
+            Some((root, alternative)) => (root, alternative.clone()),
+            None => (root, alternative),
+        };
         let access = exec::ExecutablePlan::from_selected_executable_alternative(
             ir::PlanKind::Read,
             ir::ReturnPlan::None,
@@ -1307,7 +1326,10 @@ pub(super) struct Totality<'a> {
 
 impl Totality<'_> {
     /// Whether `slot` holds a node, relationship or map, or null: property
-    /// access on those cannot fail.
+    /// access on those cannot fail, except on a stored binary value, which a
+    /// read rejects (`stored_value_type`). Totality does not model stored
+    /// types, so an index source (equality, range, ID or substring) may skip
+    /// a row whose binary value a scan would read and fail on.
     fn has_properties(self, slot: Slot) -> bool {
         self.pattern.nodes.iter().any(|node| node.slot == slot)
             || self
@@ -1464,6 +1486,30 @@ impl Totality<'_> {
                 left,
                 right,
             ) => self.operand(left) && self.operand(right),
+            // `=~` is null for a null or non-string operand and fails only for
+            // an invalid string pattern, so a pattern known to compile, from
+            // a literal or a bound parameter, cannot fail.
+            Expression::Binary(Binary::RegexMatch, value, pattern) => {
+                let compiles = |text: &str| {
+                    helix_grep::Matcher::compile_full_match(helix_grep::Pattern {
+                        kind: helix_grep::PatternKind::Regex,
+                        text,
+                        case_insensitive: false,
+                    })
+                    .is_ok()
+                };
+                self.operand(value)
+                    && self.operand(pattern)
+                    && match pattern.as_ref() {
+                        Expression::Literal(Value::String(text)) => compiles(text),
+                        Expression::Literal(_) => true,
+                        pattern => matches!(self.params, Parameters::Bound(params)
+                        if bound_value(pattern, params).is_some_and(|value| match value.as_ref() {
+                            helix_ast::value::PropertyValue::String(text) => compiles(text),
+                            _ => true,
+                        })),
+                    }
+            }
             _ => false,
         }
     }
@@ -1557,6 +1603,126 @@ fn collect_equalities(expression: &Expression, slot: Slot, out: &mut Vec<(String
         }
         _ => {}
     }
+}
+
+/// Native predicates implied by the substring conjuncts on properties of
+/// `slot` of a total predicate: `CONTAINS`, `STARTS WITH` and `ENDS WITH`
+/// with a text literal or bound parameter, and `=~` with a pattern that
+/// compiles both for a full match and for search. A full match is a match
+/// somewhere, so the unanchored `matches` accepts every value `=~` does; the
+/// WHERE re-checks the anchoring.
+///
+/// A disjunction whose every branch implies some of them implies the
+/// disjunction of what each branch implies: a row the WHERE keeps makes one
+/// branch true, and with it that branch's predicates.
+fn collect_substrings(
+    expression: &Expression,
+    slot: Slot,
+    ctx: &context::PlannerContext,
+    out: &mut Vec<helix_ast::expr::Predicate>,
+) {
+    let (op, value, needle) = match expression {
+        Expression::Connective(Connective::And, operands) => {
+            for operand in operands {
+                collect_substrings(operand, slot, ctx, out);
+            }
+            return;
+        }
+        Expression::Connective(Connective::Or, operands) => {
+            let branches = operands
+                .iter()
+                .map(|operand| {
+                    let mut implied = Vec::new();
+                    collect_substrings(operand, slot, ctx, &mut implied);
+                    match implied.len() {
+                        0 => None,
+                        1 => implied.pop(),
+                        _ => Some(helix_ast::expr::Predicate::and(implied)),
+                    }
+                })
+                .collect::<Option<Vec<_>>>()
+                .filter(|branches| !branches.is_empty());
+            out.extend(branches.map(helix_ast::expr::Predicate::or));
+            return;
+        }
+        Expression::Binary(
+            op @ (Binary::StartsWith | Binary::EndsWith | Binary::Contains | Binary::RegexMatch),
+            value,
+            needle,
+        ) => (op, value, needle),
+        _ => return,
+    };
+    let Expression::Property(target, property) = value.as_ref() else {
+        return;
+    };
+    if target.as_ref() != &Expression::Slot(slot) {
+        return;
+    }
+    let text = match needle.as_ref() {
+        Expression::Literal(Value::String(text)) => text.clone(),
+        needle => match bound_value(needle, ctx).as_deref() {
+            Some(helix_ast::value::PropertyValue::String(text)) => text.clone(),
+            _ => return,
+        },
+    };
+    out.push(match op {
+        Binary::StartsWith => helix_ast::expr::Predicate::starts_with(property.clone(), text),
+        Binary::EndsWith => helix_ast::expr::Predicate::ends_with(property.clone(), text),
+        Binary::Contains => helix_ast::expr::Predicate::contains(property.clone(), text),
+        _ => {
+            let pattern = helix_grep::Pattern {
+                kind: helix_grep::PatternKind::Regex,
+                text: &text,
+                case_insensitive: false,
+            };
+            if helix_grep::Matcher::compile_full_match(pattern).is_err()
+                || helix_grep::Matcher::compile(pattern).is_err()
+            {
+                return;
+            }
+            helix_ast::expr::Predicate::matches(
+                property.clone(),
+                helix_ast::grep::GrepPattern::regex(text),
+            )
+        }
+    });
+}
+
+/// `root`, a node source, wrapped in the substring filter of `conjuncts`
+/// and implemented, or `None` when no conjunct reads a substring index of
+/// its label or the source cannot scope one.
+fn substring_source(
+    root: &logical::LogicalExpr,
+    conjuncts: &[helix_ast::expr::Predicate],
+    config: &optimizer::OptimizerConfig,
+) -> Option<(logical::LogicalExpr, crate::physical::PhysicalAlternative)> {
+    use optimizer::OptimizerRule;
+    let logical::LogicalExpr::AccessPath(logical::AccessPath::Node(path)) = root else {
+        return None;
+    };
+    let residual = match conjuncts {
+        [one] => ir::PredicatePlan::new(one.clone()),
+        many => ir::PredicatePlan::new(helix_ast::expr::Predicate::and(many.to_vec())),
+    }
+    .ok()?;
+    let filter = ir::SubstringFilterPlan::derive(path.source().clone(), residual, &config.indexes)?;
+    let root =
+        logical::LogicalExpr::AccessPath(logical::AccessPath::Node(logical::NodeAccessPath::new(
+            ir::NodeAccessSourcePlan::new(ir::NodeAccessPlan::SubstringFilter(filter))?,
+        )));
+    let optimizer::RuleResult::Applied(optimizer::RuleEffect::Physical(alternatives)) =
+        rules::AccessPathImplementationRule::default().apply(optimizer::RuleInput {
+            expr: &root,
+            planner_limits: &config.planner_limits,
+            stats: &config.stats,
+            storage: &config.storage,
+            indexes: &config.indexes,
+        })
+    else {
+        return None;
+    };
+    let alternative = alternatives.iter().next()?.clone();
+    Some((root, alternative))
 }
 
 /// Range bounds on properties of `slot` from the conjuncts of a total

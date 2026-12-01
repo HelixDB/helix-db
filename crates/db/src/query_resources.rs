@@ -36,10 +36,12 @@ pub struct StorageReadUsage {
 /// timings.add(CommitTimings {
 ///     commit: Some(Duration::from_millis(2)),
 ///     durable: Some(Duration::from_millis(40)),
+///     substring: None,
 /// });
 /// timings.add(CommitTimings {
 ///     commit: Some(Duration::from_millis(1)),
 ///     durable: None,
+///     substring: None,
 /// });
 /// assert_eq!(timings.commit, Some(Duration::from_millis(3)));
 /// assert_eq!(timings.durable, Some(Duration::from_millis(40)));
@@ -52,6 +54,34 @@ pub struct CommitTimings {
     /// Waiting for the commit, or the writes the response rests on, to become
     /// durable in object storage.
     pub durable: Option<std::time::Duration>,
+    /// The request's substring filters, when any ran. Not a commit phase:
+    /// it rides along because this is the timing record a response reports.
+    pub substring: Option<SubstringTimings>,
+}
+
+/// Where a request's substring filters spent their time, and what they
+/// chose. Durations sum over filters and may overlap other work: parallel
+/// split reads and parallel steps each add their own time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct SubstringTimings {
+    /// Opening splits.
+    pub open: std::time::Duration,
+    /// Term-dictionary passes.
+    pub terms: std::time::Duration,
+    /// Postings passes.
+    pub postings: std::time::Duration,
+    /// Verifying rows with the residual.
+    pub verify: std::time::Duration,
+    /// Filters that chose the index.
+    pub index: u64,
+    /// Filters that verified their whole scope.
+    pub scan: u64,
+    /// Filters that chose the index and were served by their prefix alone.
+    pub prefix: u64,
+    /// Candidates read from the index, pending ones included.
+    pub candidates: u64,
+    /// Pending entities in the scopes of filters that read the index.
+    pub pending: u64,
 }
 
 impl CommitTimings {
@@ -63,6 +93,7 @@ impl CommitTimings {
         };
         self.commit = sum(self.commit, other.commit);
         self.durable = sum(self.durable, other.durable);
+        self.substring = self.substring.or(other.substring);
     }
 }
 

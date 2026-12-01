@@ -48,6 +48,7 @@ pub(crate) fn node_secondary_set(
         | ir::NodeAccessPlan::VectorSearch { .. }
         | ir::NodeAccessPlan::TextSearch { .. }
         | ir::NodeAccessPlan::ScanThenFilter { .. }
+        | ir::NodeAccessPlan::SubstringFilter(_)
         | ir::NodeAccessPlan::BranchResidualUnion(_) => None,
     }
 }
@@ -95,6 +96,7 @@ pub(crate) fn edge_secondary_set(
         | ir::EdgeAccessPlan::VectorSearch { .. }
         | ir::EdgeAccessPlan::TextSearch { .. }
         | ir::EdgeAccessPlan::ScanThenFilter { .. }
+        | ir::EdgeAccessPlan::SubstringFilter(_)
         | ir::EdgeAccessPlan::BranchResidualUnion(_) => None,
     }
 }

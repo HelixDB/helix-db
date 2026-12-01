@@ -3,8 +3,8 @@ import { join } from "node:path";
 import { canonicalizeJson, parseJsonStructural, structuralJsonEqual } from "../../src/index.js";
 import { goGeneratedRoot, pythonGeneratedRoot, rustGeneratedRoot, typescriptGeneratedRoot } from "./paths.js";
 
-const EXPECTED_RUNTIME = 235;
-const EXPECTED_JSON_ONLY = 15;
+const EXPECTED_RUNTIME = 240;
+const EXPECTED_JSON_ONLY = 17;
 
 type Generated = {
   label: "TypeScript" | "Go" | "Python";

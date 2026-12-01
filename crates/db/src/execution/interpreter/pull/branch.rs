@@ -140,6 +140,7 @@ impl<'a> Cursor<'a> {
                     | exec::ExecOp::TextSearch { .. }
                     | exec::ExecOp::Filter { .. }
                     | exec::ExecOp::IndexMembership { .. }
+                    | exec::ExecOp::Grep { .. }
                     | exec::ExecOp::Limit { .. }
                     | exec::ExecOp::Skip { .. }
                     | exec::ExecOp::Range { .. }

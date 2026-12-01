@@ -341,6 +341,7 @@ fn unservable_leaf(plan: &NodeAccessPlan) -> Option<NodeIndexMembershipError> {
         | NodeAccessPlan::VectorSearch { .. }
         | NodeAccessPlan::TextSearch { .. }
         | NodeAccessPlan::ScanThenFilter { .. }
+        | NodeAccessPlan::SubstringFilter(_)
         | NodeAccessPlan::BranchResidualUnion(_) => None,
     }
 }

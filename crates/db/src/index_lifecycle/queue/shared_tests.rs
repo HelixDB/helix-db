@@ -234,7 +234,7 @@ fn selections_share_payloads_and_the_view_is_charged_once() {
     assert_eq!(shared.stats().0, charged, "however many searches read it");
     let payload = |operation: &QueuedOperation| match operation.payload() {
         QueuedPayload::Vector(vector) => vector.replacement.as_ref().unwrap().shared_vector(),
-        QueuedPayload::Text(_) => unreachable!("vector operations"),
+        QueuedPayload::Text(_) | QueuedPayload::Substring => unreachable!("vector operations"),
     };
     for selection in selections {
         for (selected, original) in selection.into_operations().iter().zip(&operations) {

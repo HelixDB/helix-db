@@ -8,6 +8,7 @@ slatedb = { git = "https://github.com/HelixDB/slatedb.git", rev = "918abde5cb9f1
 slatedb-common = { git = "https://github.com/HelixDB/slatedb.git", rev = "918abde5cb9f14ff2d97423370f444016a7f5bda", optional = true }
 http-body = { version = "1", optional = true }
 helix-ast = { path = "../ast" }
+helix-grep = { path = "../grep" }
 helix-planner = { path = "../planner" }
 helix-cypher = { path = "../cypher" }
 helix-value-semantics = { path = "../value-semantics" }
@@ -182,4 +183,8 @@ required-features = ["production-scale"]
 
 [[test]]
 name = "index_lifecycle_contracts"
+required-features = ["index-lifecycle-testing"]
+
+[[test]]
+name = "production_substring_differential"
 required-features = ["index-lifecycle-testing"]

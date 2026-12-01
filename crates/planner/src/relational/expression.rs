@@ -37,6 +37,12 @@ pub enum Binary {
     StartsWith,
     EndsWith,
     Contains,
+    /// openCypher `value =~ pattern`: whether the regular expression matches
+    /// the whole string. Null when either operand is null or not a string;
+    /// an invalid pattern is an `invalid_regex` error. The dialect is
+    /// `helix_grep`'s (Rust regex syntax, Unicode-aware, `(?i)` for simple
+    /// case folding).
+    RegexMatch,
 }
 
 /// A Boolean connective over two or more operands, evaluated in written order

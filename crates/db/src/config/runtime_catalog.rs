@@ -82,7 +82,36 @@ pub(crate) fn dynamic_index_definition_from_create_spec(
         ir::IndexDdlCreateSpec::EdgeText { key, scope } => {
             Ok(text_definition(config::TextElementType::Edge, key, scope)?.try_into()?)
         }
+        ir::IndexDdlCreateSpec::NodeSubstring { label, source } => {
+            substring_definition(index_lifecycle::IndexElementKind::Node, label, source)
+        }
+        ir::IndexDdlCreateSpec::EdgeSubstring { label, source } => {
+            substring_definition(index_lifecycle::IndexElementKind::Edge, label, source)
+        }
     }
+}
+
+/// Builds the definition a substring CREATE names, one property or every
+/// String property, always with the current gram scheme.
+fn substring_definition(
+    element_kind: index_lifecycle::IndexElementKind,
+    label: &ir::NonEmptyString,
+    source: &catalog::SubstringSource,
+) -> Result<index_lifecycle::ValidatedDynamicIndexDefinition> {
+    let source = match source {
+        catalog::SubstringSource::Property(property) => index_lifecycle::SubstringSource::Property(
+            index_lifecycle::IndexComponent::try_new("property", property.as_ref())?,
+        ),
+        catalog::SubstringSource::AllStrings => index_lifecycle::SubstringSource::AllStrings,
+    };
+    Ok(index_lifecycle::ValidatedDynamicIndexDefinition::Substring(
+        index_lifecycle::ValidatedSubstringIndexDefinition::try_new(
+            element_kind,
+            label.as_ref(),
+            source,
+            helix_grep::gram::Scheme::V1,
+        )?,
+    ))
 }
 
 /// Derives the canonical V2 identity named by a DROP without inventing settings.
@@ -143,6 +172,18 @@ pub(crate) fn dynamic_index_identity_from_drop_spec(
             key.label.as_ref(),
             key.property.as_ref(),
         ),
+        ir::IndexDdlDropSpec::NodeSubstring { label, source } => (
+            index_lifecycle::IndexIdentityFamily::Substring,
+            index_lifecycle::IndexElementKind::Node,
+            label.as_ref(),
+            substring_identity_property(source),
+        ),
+        ir::IndexDdlDropSpec::EdgeSubstring { label, source } => (
+            index_lifecycle::IndexIdentityFamily::Substring,
+            index_lifecycle::IndexElementKind::Edge,
+            label.as_ref(),
+            substring_identity_property(source),
+        ),
     };
     Ok(index_lifecycle::IndexIdentity::new(
         family,
@@ -150,6 +191,14 @@ pub(crate) fn dynamic_index_identity_from_drop_spec(
         index_lifecycle::IndexComponent::try_new("label", label)?,
         index_lifecycle::IndexComponent::try_new("property", property)?,
     ))
+}
+
+/// The property component of a substring identity.
+fn substring_identity_property(source: &catalog::SubstringSource) -> &str {
+    match source {
+        catalog::SubstringSource::Property(property) => property.as_ref(),
+        catalog::SubstringSource::AllStrings => index_lifecycle::ALL_STRINGS_PROPERTY,
+    }
 }
 
 /// Resolves DROP against one point-loaded canonical definition.
@@ -213,6 +262,24 @@ pub(crate) fn dynamic_index_definition_from_drop_spec(
                     )
                 })?
                 .try_into()?
+        }
+        ir::IndexDdlDropSpec::NodeSubstring { .. } | ir::IndexDdlDropSpec::EdgeSubstring { .. } => {
+            let identity = dynamic_index_identity_from_drop_spec(spec)?;
+            let definition = indexes
+                .substring_indexes()
+                .find(|definition| definition.identity() == identity)
+                .ok_or_else(|| {
+                    HelixDbError::IndexNotFound(format!(
+                        "substring index `{}:{}:{}`",
+                        match identity.element_kind() {
+                            index_lifecycle::IndexElementKind::Node => catalog::ElementKind::Node,
+                            index_lifecycle::IndexElementKind::Edge => catalog::ElementKind::Edge,
+                        },
+                        identity.label(),
+                        identity.property()
+                    ))
+                })?;
+            index_lifecycle::ValidatedDynamicIndexDefinition::Substring(definition.clone())
         }
     };
     Ok(definition)
@@ -284,7 +351,9 @@ pub(crate) fn secondary_definition_from_drop_spec(
         ir::IndexDdlDropSpec::NodeVector { .. }
         | ir::IndexDdlDropSpec::NodeText { .. }
         | ir::IndexDdlDropSpec::EdgeVector { .. }
-        | ir::IndexDdlDropSpec::EdgeText { .. } => return Ok(None),
+        | ir::IndexDdlDropSpec::EdgeText { .. }
+        | ir::IndexDdlDropSpec::NodeSubstring { .. }
+        | ir::IndexDdlDropSpec::EdgeSubstring { .. } => return Ok(None),
     };
     Ok(Some(definition))
 }
@@ -301,7 +370,9 @@ pub(crate) fn vector_definition_from_drop_spec(
         | ir::IndexDdlDropSpec::EdgeEquality { .. }
         | ir::IndexDdlDropSpec::EdgeRange { .. }
         | ir::IndexDdlDropSpec::NodeText { .. }
-        | ir::IndexDdlDropSpec::EdgeText { .. } => return Ok(None),
+        | ir::IndexDdlDropSpec::EdgeText { .. }
+        | ir::IndexDdlDropSpec::NodeSubstring { .. }
+        | ir::IndexDdlDropSpec::EdgeSubstring { .. } => return Ok(None),
     };
     config
         .vector_indexes()
@@ -327,7 +398,9 @@ pub(crate) fn text_definition_from_drop_spec(
         | ir::IndexDdlDropSpec::EdgeEquality { .. }
         | ir::IndexDdlDropSpec::EdgeRange { .. }
         | ir::IndexDdlDropSpec::NodeVector { .. }
-        | ir::IndexDdlDropSpec::EdgeVector { .. } => return Ok(None),
+        | ir::IndexDdlDropSpec::EdgeVector { .. }
+        | ir::IndexDdlDropSpec::NodeSubstring { .. }
+        | ir::IndexDdlDropSpec::EdgeSubstring { .. } => return Ok(None),
     };
     indexes
         .text_indexes()
@@ -439,3 +512,7 @@ impl From<config::VectorElementType> for catalog::ElementKind {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/substring_index_ddl.rs"]
+mod substring_index_ddl_tests;

@@ -6,7 +6,57 @@
 
 use std::num::NonZeroUsize;
 
+use crate::index_lifecycle::{
+    IndexComponent, ValidatedDynamicIndexDefinition, ValidatedSubstringIndexDefinition,
+    ValidatedTextIndexDefinition,
+};
+
 const ACTIVE_TEXT_DESTINATION_CONCURRENCY: usize = 8;
+
+/// The definition of a generation on the text physical lifecycle, borrowed
+/// from its canonical record.
+///
+/// Both kinds share generations, build stages, manifests, artifacts, entity
+/// state, compaction pointers and drop. BM25 analysis, statistics and
+/// scoring are reachable only through [`Self::Ranked`]; a substring
+/// generation is always unpartitioned and never writes statistics rows.
+///
+/// ```text
+/// Text(def)      -> Ranked(&def)     partition_property = def.tenant_property()
+/// Substring(def) -> Substring(&def)  partition_property = None
+/// Secondary/Vector -> None (a text driver that loads one reports corruption)
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum TextLifecycleDefinition<'a> {
+    /// A BM25 text index.
+    Ranked(&'a ValidatedTextIndexDefinition),
+    /// A substring (gram) index.
+    Substring(&'a ValidatedSubstringIndexDefinition),
+}
+
+impl<'a> TextLifecycleDefinition<'a> {
+    /// Borrows a text-lifecycle definition, or `None` for a secondary or
+    /// vector definition.
+    pub(crate) const fn of(definition: &'a ValidatedDynamicIndexDefinition) -> Option<Self> {
+        match definition {
+            ValidatedDynamicIndexDefinition::Text(definition) => Some(Self::Ranked(definition)),
+            ValidatedDynamicIndexDefinition::Substring(definition) => {
+                Some(Self::Substring(definition))
+            }
+            ValidatedDynamicIndexDefinition::Secondary(_)
+            | ValidatedDynamicIndexDefinition::Vector(_) => None,
+        }
+    }
+
+    /// Returns the property whose value partitions the generation's
+    /// manifests: a ranked tenant property, never one for a substring index.
+    pub(crate) fn partition_property(self) -> Option<&'a IndexComponent> {
+        match self {
+            Self::Ranked(definition) => definition.tenant_property(),
+            Self::Substring(_) => None,
+        }
+    }
+}
 
 /// Returns a positive, request-size-independent destination work window.
 fn active_text_destination_concurrency(work_items: usize) -> NonZeroUsize {
@@ -35,6 +85,7 @@ pub(crate) mod mutation;
 mod projection;
 pub(crate) mod serving;
 pub(crate) mod statistics;
+pub(crate) mod substring;
 #[cfg(test)]
 mod test_support;
 mod validation;

@@ -954,6 +954,7 @@ impl QueuePublisher {
             let outcome = match stored.family() {
                 QueueFamily::Vector => self.publish_vector(&ownership, stored).await?,
                 QueueFamily::Text => self.publish_text(target, stored).await?,
+                QueueFamily::Substring => self.publish_substring(target, stored).await?,
             };
             if outcome != PublicationOutcome::Stalled {
                 return Ok(outcome);
@@ -965,6 +966,7 @@ impl QueuePublisher {
         match stored.family() {
             QueueFamily::Vector => self.publish_vector(&ownership, stored).await,
             QueueFamily::Text => self.publish_text(target, stored).await,
+            QueueFamily::Substring => self.publish_substring(target, stored).await,
         }
     }
 
@@ -1911,14 +1913,187 @@ impl QueuePublisher {
             &transaction,
             &published,
         )?;
+        let (outcome, retention) = self
+            .commit_epoch(
+                target,
+                transaction,
+                &stored,
+                &selection,
+                &acknowledged,
+                "text",
+            )
+            .await?;
+        retention.apply(self, target, stored, &acknowledged);
+        Ok(outcome)
+    }
+
+    /// Publishes one substring epoch of `stored`, which the attempt took or
+    /// read, and retains what is left of it (see
+    /// [`super::storage::RetainedQueues`]).
+    ///
+    /// Operations name only their entity, so the epoch reads each selected
+    /// entity's record at the publication transaction's own snapshot (see
+    /// [`crate::index_lifecycle::text::active_batch::substring`]), taking
+    /// entities while their records fit the batch input budget, and always
+    /// the first.
+    async fn publish_substring(
+        &self,
+        target: QueueTarget,
+        stored: StoredQueue,
+    ) -> Result<PublicationOutcome> {
+        let TargetSchedule {
+            cursor,
+            entity_limit,
+            operation_limit,
+            held,
+            ..
+        } = self.schedule(target);
+        let capacity = self.store.acknowledgement_capacity(
+            target,
+            OutputBudget {
+                max_operations: self.text.limits.max_output_operations().get() / 2,
+                max_bytes: self.text.limits.max_output_bytes().get() / 2,
+            },
+        );
+        let mut selection = select_batch(
+            &stored,
+            cursor,
+            &held,
+            entity_limit.min(self.text.limits.max_entities().get()),
+            operation_limit,
+            capacity,
+            self.limits.max_input_bytes().get(),
+        );
+        if selection.is_empty() {
+            return Ok(PublicationOutcome::Stalled);
+        }
+        let transaction = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        let Some(handle) = load_generation_record(&transaction, target)
+            .await?
+            .and_then(|record| ActiveIndexHandle::try_from_record(target.scope, &record))
+        else {
+            // Ownership changed after classification; classify again.
+            return Ok(PublicationOutcome::Retry);
+        };
+        // As for text, collapsing fails the same way on every attempt.
+        let entities = match selection
+            .iter()
+            .map(|selected| collapse_substring(selected).map_err(|error| (selected, error)))
+            .collect::<std::result::Result<Vec<_>, _>>()
+        {
+            Ok(entities) => entities,
+            // Nothing committed: the next selection, past the held entity,
+            // reuses the queue.
+            Err((failed, error)) => {
+                let outcome = self.isolate(target, std::slice::from_ref(failed), &error);
+                self.store.retained().retain(target, stored, &[]);
+                return Ok(outcome);
+            }
+        };
+        let mut records = crate::index_lifecycle::text::active_batch::substring::read_records(
+            &transaction,
+            target.scope,
+            &entities,
+        )
+        .await?;
+        let admitted = crate::index_lifecycle::text::active_batch::substring::admitted_prefix(
+            &records,
+            self.limits.max_input_bytes().get(),
+        )
+        .get();
+        selection.truncate(admitted);
+        records.truncate(admitted);
+        let acknowledged = selection
+            .iter()
+            .flat_map(|selected| selected.operations.iter().map(|operation| operation.id()))
+            .collect::<Vec<_>>();
+        let acknowledgement = self
+            .store
+            .acknowledgement_output(target, &stored, &acknowledged)?;
+        let prepared =
+            crate::index_lifecycle::text::active_batch::substring::prepare_queued_substring_epoch(
+                &transaction,
+                &handle,
+                entities.into_iter().zip(records).collect(),
+                self.text.limits,
+                acknowledgement,
+            )
+            .await;
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            // Writes refuse text over the per-document limit and an
+            // epoch's output grows with its entities, so one entity only
+            // fails here when the limits shrank after admission.
+            Err(error @ HelixDbError::ActiveTextMutationLimitExceeded { .. }) => {
+                let outcome = self.shrink(target, &selection, selection.len() / 2);
+                if outcome == PublicationOutcome::Blocked {
+                    tracing::error!(
+                        scope = ?target.scope,
+                        entity = ?selection.first().map(|selected| selected.entity),
+                        %error,
+                        index_id = target.index_id.get(),
+                        generation = target.generation.get(),
+                        "one queued substring operation exceeds the publication budget; its \
+                         entity is held back until a later write supersedes it"
+                    );
+                }
+                self.store.retained().retain(target, stored, &[]);
+                return Ok(outcome);
+            }
+            Err(error) if FailureKind::of(&error) == FailureKind::Deterministic => {
+                let outcome = self.isolate(target, &selection, &error);
+                self.store.retained().retain(target, stored, &[]);
+                return Ok(outcome);
+            }
+            Err(error) => return Err(error),
+        };
+        // Immutable splits become durable before any committed row
+        // references them; a later abort leaves only unreachable blobs.
+        let published = crate::index_lifecycle::text::active_publication::publish_substring_epoch(
+            &self.text.object_store,
+            &self.text.database,
+            prepared,
+            self.text.limits,
+        )
+        .await?;
+        crate::index_lifecycle::text::active_batch::substring::stage_substring_epoch(
+            &transaction,
+            &published,
+        )?;
+        let (outcome, retention) = self
+            .commit_epoch(
+                target,
+                transaction,
+                &stored,
+                &selection,
+                &acknowledged,
+                "substring",
+            )
+            .await?;
+        retention.apply(self, target, stored, &acknowledged);
+        Ok(outcome)
+    }
+
+    /// Stages the acknowledgement of `acknowledged` beside an epoch already
+    /// staged in `transaction` and commits both, reporting the outcome and
+    /// what the caller retains of `stored`.
+    async fn commit_epoch(
+        &self,
+        target: QueueTarget,
+        transaction: slatedb::DbTransaction,
+        stored: &StoredQueue,
+        selection: &[SelectedEntity<'_>],
+        acknowledged: &[QueuedOperationId],
+        family: &'static str,
+    ) -> Result<(PublicationOutcome, Retention)> {
         let mut changes = QueueChanges::default();
         let staged = self.store.stage_acknowledge(
             &transaction,
             &self.backlog,
             &mut changes,
             target,
-            &stored,
-            &acknowledged,
+            stored,
+            acknowledged,
         )?;
         #[cfg(test)]
         {
@@ -1941,8 +2116,8 @@ impl QueuePublisher {
                 // As an unknown commit outcome would, the shared view is
                 // unsettled until reconciliation.
                 self.store.shared().begin_commit(changes).uncertain();
-                self.record_uncertain_commit(target, &selection, &acknowledged, staged);
-                return Ok(PublicationOutcome::Retry);
+                self.record_uncertain_commit(target, selection, acknowledged, staged);
+                return Ok((PublicationOutcome::Retry, Retention::Dropped));
             }
         }
         let queue = self.store.shared().begin_commit(changes);
@@ -1953,17 +2128,16 @@ impl QueuePublisher {
                 self.metrics
                     .commit_conflicts
                     .fetch_add(1, Ordering::Relaxed);
-                self.store.retained().retain(target, stored, &[]);
-                return Ok(PublicationOutcome::Retry);
+                return Ok((PublicationOutcome::Retry, Retention::Unacknowledged));
             }
             Err(error) => {
                 let error = HelixDbError::from_storage_commit(error);
                 if FailureKind::of(&error) == FailureKind::Fatal {
                     return Err(error);
                 }
-                self.record_uncertain_commit(target, &selection, &acknowledged, staged);
-                tracing::warn!(%error, "queued text publication outcome is uncertain");
-                return Ok(PublicationOutcome::Retry);
+                self.record_uncertain_commit(target, selection, acknowledged, staged);
+                tracing::warn!(%error, family, "queued publication outcome is uncertain");
+                return Ok((PublicationOutcome::Retry, Retention::Dropped));
             }
         }
         #[cfg(test)]
@@ -1972,8 +2146,8 @@ impl QueuePublisher {
             .uncertain_after_commit
             .swap(false, Ordering::SeqCst)
         {
-            self.record_uncertain_commit(target, &selection, &acknowledged, staged);
-            return Ok(PublicationOutcome::Retry);
+            self.record_uncertain_commit(target, selection, acknowledged, staged);
+            return Ok((PublicationOutcome::Retry, Retention::Dropped));
         }
         self.metrics.drained_queue_deletes.fetch_add(
             u64::from(staged == StagedAcknowledgement::QueueDelete),
@@ -1982,8 +2156,7 @@ impl QueuePublisher {
         self.backlog.acknowledge(acknowledged.iter().copied());
         let operations = acknowledged.len() as u64;
         let entities = selection.len() as u64;
-        self.advance_past(target, &selection);
-        self.store.retained().retain(target, stored, &acknowledged);
+        self.advance_past(target, selection);
         self.metrics
             .published_operations
             .fetch_add(operations, Ordering::Relaxed);
@@ -1993,11 +2166,63 @@ impl QueuePublisher {
         self.metrics
             .committed_batches
             .fetch_add(1, Ordering::Relaxed);
-        Ok(PublicationOutcome::Published {
-            operations,
-            entities,
-        })
+        Ok((
+            PublicationOutcome::Published {
+                operations,
+                entities,
+            },
+            Retention::Acknowledged,
+        ))
     }
+}
+
+/// What a publication attempt retains of the queue it published from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retention {
+    /// Nothing: an uncertain commit's outcome is reconciled from storage.
+    Dropped,
+    /// The whole queue: nothing committed.
+    Unacknowledged,
+    /// The queue without the operations the commit acknowledged.
+    Acknowledged,
+}
+
+impl Retention {
+    fn apply(
+        self,
+        publisher: &QueuePublisher,
+        target: QueueTarget,
+        stored: StoredQueue,
+        acknowledged: &[QueuedOperationId],
+    ) {
+        match self {
+            Self::Dropped => {}
+            Self::Unacknowledged => publisher.store.retained().retain(target, stored, &[]),
+            Self::Acknowledged => publisher
+                .store
+                .retained()
+                .retain(target, stored, acknowledged),
+        }
+    }
+}
+
+/// Collapses one entity's ordered substring prefix into the entity, whose
+/// record publication reads again.
+fn collapse_substring(selected: &SelectedEntity<'_>) -> Result<IndexEntity> {
+    if selected.taken().next().is_none() {
+        return Err(HelixDbError::InvariantViolation(
+            "a selected entity has no operations".to_string(),
+        ));
+    }
+    if selected
+        .taken()
+        .any(|operation| !matches!(operation.payload(), QueuedPayload::Substring))
+    {
+        return Err(HelixDbError::IndexCatalogCorruption(
+            "substring queue contains a vector or text operation".to_string(),
+        ));
+    }
+    Ok(selected.entity)
 }
 
 /// Collapses one entity's ordered text prefix into its final replacement.
@@ -2159,9 +2384,11 @@ fn collapse_vector(selected: &SelectedEntity<'_>) -> Result<QueuedVectorEffect> 
         .taken()
         .map(|operation| match operation.payload() {
             QueuedPayload::Vector(payload) => Ok(payload),
-            QueuedPayload::Text(_) => Err(HelixDbError::IndexCatalogCorruption(
-                "vector queue contains a text operation".to_string(),
-            )),
+            QueuedPayload::Text(_) | QueuedPayload::Substring => {
+                Err(HelixDbError::IndexCatalogCorruption(
+                    "vector queue contains a text or substring operation".to_string(),
+                ))
+            }
         })
         .collect::<Result<Vec<_>>>()?;
     let Some(last) = payloads.last() else {
@@ -2317,6 +2544,7 @@ impl FailureKind {
             | HelixDbError::InvalidVectorItem(_)
             | HelixDbError::Query(_)
             | HelixDbError::UnboundParameter { .. }
+            | HelixDbError::InvalidGrepPattern(_)
             | HelixDbError::Planner(_)
             | HelixDbError::InvalidQueryJson(_)
             | HelixDbError::WriterModeRequired { .. }

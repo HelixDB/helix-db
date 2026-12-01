@@ -14,6 +14,7 @@ mod ordering;
 mod ordering_aliases;
 mod pattern_scopes;
 mod punctuation;
+mod regex;
 mod request;
 mod schema_storage;
 mod scopes;

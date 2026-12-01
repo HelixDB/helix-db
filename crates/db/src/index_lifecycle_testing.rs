@@ -41,8 +41,12 @@ use crate::{
 };
 
 mod contracts;
+mod substring_rows;
 mod text_generation_rows;
 
+pub use substring_rows::{
+    expected_substring_documents, substring_index_documents, SubstringDocumentGrams,
+};
 pub use text_generation_rows::{
     damage_text_build, damage_text_split_object, restore_text_split_object,
     text_compaction_pointer_count, text_manifest_row_counts, text_manifest_split_counts,
@@ -178,6 +182,13 @@ pub async fn run_deterministic_all_index_validation_contracts() {
 pub async fn run_deterministic_text_build_reconciliation_contracts() {
     let _guard = LIFECYCLE_CONTRACT_LOCK.lock().await;
     contracts::run_text_build_reconciliation().await;
+}
+
+/// Runs substring builds, publication, compaction, reopen and drop for node
+/// and edge indexes, checking the generation's exact documents after each.
+pub async fn run_deterministic_substring_lifecycle_contracts() {
+    let _guard = LIFECYCLE_CONTRACT_LOCK.lock().await;
+    contracts::run_substring_lifecycle().await;
 }
 
 /// Runs secondary builds that must activate under uninterrupted public writes.

@@ -36,6 +36,7 @@ fn definition(family: QueueFamily) -> ValidatedDynamicIndexDefinition {
             TextIndexDefinition::new_node("Doc", "body").unwrap(),
         )
         .unwrap(),
+        QueueFamily::Substring => unreachable!("vector and text searches only"),
     }
 }
 
@@ -160,7 +161,7 @@ fn budget(db: &HelixDB, family: QueueFamily, consistency: SearchConsistency) -> 
         (SearchConsistency::Strong, QueueFamily::Vector) => {
             tuning.strong_vector_search_max_pending_bytes().get()
         }
-        (SearchConsistency::Strong, QueueFamily::Text) => u64::MAX,
+        (SearchConsistency::Strong, QueueFamily::Text | QueueFamily::Substring) => u64::MAX,
     }
 }
 

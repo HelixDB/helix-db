@@ -129,6 +129,9 @@ impl<'db> ExecutionContext<'db> {
                     .run(self.index_membership(input, plan))
                     .await
             }),
+            exec::ExecOp::Grep { plan } => {
+                Box::pin(async move { execution_control.run(self.grep(input, plan)).await })
+            }
             exec::ExecOp::Limit { count } => Box::pin(std::future::ready(self.limit(input, count))),
             exec::ExecOp::Skip { count } => Box::pin(std::future::ready(self.skip(input, count))),
             exec::ExecOp::Range { range } => Box::pin(std::future::ready(self.range(input, range))),

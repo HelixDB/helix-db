@@ -9,6 +9,7 @@ import {
   QueryValue,
   EdgeRef,
   Expr,
+  GrepPattern,
   IndexSpec,
   NodeRef,
   Order,
@@ -739,6 +740,207 @@ export function runtimeFixtures(): Fixture[] {
           .returning(["added_targets", "set_sources", "ranks", "removed_targets", "set_node_targets"]),
       ),
     ),
+    ...grepRuntimeFixtures(),
+  ];
+}
+
+/** Grep and `matches` over a small paper graph; see the Rust generator for the table. */
+function grepRuntimeFixtures(): Fixture[] {
+  const paper = (pmcid: string, title: string) =>
+    g().addN("ParityPaper", [
+      ["pmcid", PropertyInput.value(pmcid)],
+      ["title", PropertyInput.value(title)],
+    ]);
+  const paragraph = (label: string, section: string, ordinal: number, text: PropertyValue | null) =>
+    g().addN(label, [
+      ["section_type", PropertyInput.value(section)],
+      ["ordinal", PropertyInput.value(ordinal)],
+      ...(text === null ? [] : [["text", PropertyInput.value(text)] as [string, PropertyInput]]),
+    ]);
+  const text = (value: string) => PropertyValue.string(value);
+  const link = (from: string, label: string, to: string) => g().n(NodeRef.var(from)).addE(label, NodeRef.var(to), []);
+  const paragraphs = () => g().nWithLabel("ParityPaper").out("HAS_PARAGRAPH");
+  let corpus = writeBatch()
+    .varAs("paper_a", paper("PMC100", "olaparib trial registry evidence"))
+    .varAs("paper_b", paper("PMC200", "olaparib background review"))
+    .varAs("a0", paragraph("ParityParagraph", "METHODS", 0, text("Patients were enrolled (NCT01234567) between March and May.")))
+    .varAs("a1", paragraph("ParityParagraph", "RESULTS", 1, text("The variant c.68_69delAG was found; also c.5266dupC.")))
+    .varAs("a2", paragraph("ParityParagraph", "RESULTS", 2, text("No variants. cX68_69delAG is a decoy.")))
+    .varAs("a3", paragraph("ParityParagraph", "DISCUSSION", 3, text("Café 😀 NCT07654321 and nct00000001.")))
+    .varAs("a4", paragraph("ParityParagraph", "RESULTS", 4, null))
+    .varAs("b0", paragraph("ParityParagraph", "METHODS", 0, PropertyValue.i64(42)))
+    .varAs("b1", paragraph("ParityParagraph", "RESULTS", 1, text("BRCA1 c.68_69delAG c.68_69delAG c.68_69delAG")))
+    .varAs("b2", paragraph("ParityFigure", "RESULTS", 2, text("c.68_69delAG in a figure")))
+    .varAs(
+      "cites",
+      g()
+        .n(NodeRef.var("paper_a"))
+        .addE("CITES", NodeRef.var("paper_b"), [["note", PropertyInput.value("cites NCT01234567")]]),
+    );
+  for (const [paperVar, row] of [
+    ["paper_a", "a0"],
+    ["paper_a", "a1"],
+    ["paper_a", "a2"],
+    ["paper_a", "a3"],
+    ["paper_a", "a4"],
+    ["paper_b", "b0"],
+    ["paper_b", "b1"],
+    ["paper_b", "b2"],
+  ] as const) {
+    corpus = corpus.varAs(`${paperVar}_${row}`, link(paperVar, "HAS_PARAGRAPH", row));
+  }
+  for (const [from, to] of [
+    ["a0", "a1"],
+    ["a1", "a2"],
+    ["a2", "a3"],
+    ["a3", "a4"],
+    ["b0", "b1"],
+  ] as const) {
+    corpus = corpus.varAs(`${from}_${to}`, link(from, "NEXT", to));
+  }
+  const grepParams: [string, QueryValue][] = [
+    ["pattern", "NCT\\d{8}"],
+    ["needle", "DELAG"],
+  ];
+  const grepParamTypes: [string, QueryParamType][] = [
+    ["pattern", QueryParamType.string()],
+    ["needle", QueryParamType.string()],
+  ];
+
+  return [
+    runtime("033-write-grep-corpus", QueryRequest.write(corpus.returning(["paper_a", "paper_b", "cites"]))),
+    runtime(
+      "034-write-grep-text-index",
+      QueryRequest.write(
+        writeBatch()
+          .varAs("paper_text", g().createTextIndexNodes("ParityPaper", "title", null))
+          .returning(["paper_text"]),
+      ),
+    ),
+    runtime(
+      "035-read-grep-steps",
+      withParams(
+        QueryRequest.read(
+          readBatch()
+            .varAs("regex", paragraphs().grep("ParityParagraph", "text", GrepPattern.regex("c\\.\\d+_\\d+del[ACGT]+")))
+            .varAs("literal", paragraphs().grep("ParityParagraph", "text", GrepPattern.literal("c.68_69delAG")).count())
+            .varAs("dot_regex", paragraphs().grep("ParityParagraph", "text", GrepPattern.regex("c.68_69delAG")).count())
+            .varAs("figures", paragraphs().grep("ParityFigure", "text", GrepPattern.literal("c.68_69delAG")))
+            .varAs("case_insensitive", paragraphs().grep("ParityParagraph", "text", GrepPattern.regex("nct\\d{8}").caseInsensitive()))
+            .varAs("regex_param", paragraphs().grep("ParityParagraph", "text", GrepPattern.regexParam("pattern")))
+            .varAs(
+              "literal_param",
+              paragraphs().grep("ParityParagraph", "text", GrepPattern.literalParam("needle").caseInsensitive()).count(),
+            )
+            .varAs(
+              "busy",
+              paragraphs()
+                .grep("ParityParagraph", "text", GrepPattern.literal("c.68_69delAG"))
+                .where(Predicate.gt("$match_count", 1))
+                .count(),
+            )
+            .varAs("first_two", paragraphs().grep("ParityParagraph", "text", GrepPattern.regex("\\d{4,}")).limit(2))
+            .varAs("edges", g().eWithLabel("CITES").grep("CITES", "note", GrepPattern.regex("NCT\\d{8}")))
+            .returning([
+              "regex",
+              "literal",
+              "dot_regex",
+              "figures",
+              "case_insensitive",
+              "regex_param",
+              "literal_param",
+              "busy",
+              "first_two",
+              "edges",
+            ]),
+        ),
+        grepParams,
+        grepParamTypes,
+      ),
+    ),
+    runtime(
+      "036-read-matches-predicate",
+      withParams(
+        QueryRequest.read(
+          readBatch()
+            .varAs(
+              "where_regex",
+              g()
+                .nWithLabel("ParityParagraph")
+                .where(Predicate.matches("text", GrepPattern.regex("NCT\\d{8}")))
+                .valueMap(["ordinal", "section_type"]),
+            )
+            .varAs(
+              "not_matches",
+              g()
+                .nWithLabel("ParityParagraph")
+                .where(Predicate.not(Predicate.matches("text", GrepPattern.literal("c.68_69delAG"))))
+                .count(),
+            )
+            .varAs(
+              "or_matches",
+              g()
+                .nWithLabel("ParityParagraph")
+                .where(
+                  Predicate.or([
+                    Predicate.matches("text", GrepPattern.regex("dup[ACGT]")),
+                    Predicate.matches("text", GrepPattern.literal("decoy")),
+                  ]),
+                )
+                .count(),
+            )
+            .varAs(
+              "source_matches",
+              g()
+                .nWhere(
+                  SourcePredicate.and([
+                    SourcePredicate.eq("$label", "ParityParagraph"),
+                    SourcePredicate.matches("text", GrepPattern.literalParam("needle").caseInsensitive()),
+                  ]),
+                )
+                .count(),
+            )
+            .varAs(
+              "edge_matches",
+              g()
+                .eWithLabel("CITES")
+                .where(Predicate.matches("note", GrepPattern.regexParam("pattern")))
+                .count(),
+            )
+            .returning(["where_regex", "not_matches", "or_matches", "source_matches", "edge_matches"]),
+        ),
+        grepParams,
+        grepParamTypes,
+      ),
+    ),
+    // Bind after grep so the hit keeps its match annotations.
+    runtime(
+      "037-read-grep-context-recipe",
+      QueryRequest.read(
+        readBatch()
+          .varAs(
+            "evidence",
+            g()
+              .textSearchNodes("ParityPaper", "title", "olaparib", 5, null)
+              .bind("paper")
+              .out("HAS_PARAGRAPH")
+              .where(Predicate.isIn("section_type", ["METHODS", "RESULTS"]))
+              .grep("ParityParagraph", "text", GrepPattern.regex("NCT\\d{8}|c\\.\\d+_\\d+del[ACGT]+"))
+              .limit(20)
+              .bind("hit")
+              .union([sub().in("NEXT"), sub(), sub().out("NEXT")])
+              .projectBindings([
+                BindingProjection.binding("paper", "pmcid", "pmcid"),
+                BindingProjection.binding("hit", "$id", "hit"),
+                BindingProjection.binding("hit", "$match_count", "match_count"),
+                BindingProjection.binding("hit", "$matches", "matches"),
+                BindingProjection.current("$id", "paragraph"),
+                BindingProjection.current("ordinal", "ordinal"),
+              ]),
+          )
+          .returning(["evidence"]),
+      ),
+    ),
   ];
 }
 
@@ -1198,7 +1400,93 @@ function jsonOnlyFixtures(): Fixture[] {
     ),
     remainingReadContractFixture(),
     remainingWriteContractFixture(),
+    grepContractFixture(),
+    substringIndexContractFixture(),
   ];
+}
+
+function substringIndexContractFixture(): Fixture {
+  return jsonOnly(
+    "916-substring-index-shapes",
+    QueryRequest.write(
+      writeBatch()
+        .varAs("node_substring", g().createIndexIfNotExists(IndexSpec.nodeSubstring("ParityUser", "bio")))
+        .varAs("edge_substring", g().createIndexIfNotExists(IndexSpec.edgeSubstring("FOLLOWS", "note")))
+        .varAs("drop_node_substring", g().dropIndex(IndexSpec.nodeSubstring("ParityUser", "bio")))
+        .varAs("node_substring_all", g().createIndexIfNotExists(IndexSpec.nodeSubstringAllStrings("ParityUser")))
+        .varAs("drop_edge_substring_all", g().dropIndex(IndexSpec.edgeSubstringAllStrings("FOLLOWS")))
+        .returning(["node_substring", "edge_substring", "drop_node_substring", "node_substring_all", "drop_edge_substring_all"]),
+    ),
+  );
+}
+
+function grepContractFixture(): Fixture {
+  return jsonOnly(
+    "915-grep-and-matches-shapes",
+    withParams(
+      QueryRequest.read(
+        readBatch()
+          .varAs(
+            "node_regex",
+            g()
+              .n(NodeRef.ids([1, 2]))
+              .grep("Paragraph", "text", GrepPattern.regex("NCT\\d{8}")),
+          )
+          .varAs(
+            "node_literal_case_insensitive",
+            g()
+              .nWithLabel("Paragraph")
+              .grep("Paragraph", "text", GrepPattern.literal("brca").caseInsensitive())
+              .limit(5)
+              .bind("hit")
+              .projectBindings([BindingProjection.binding("hit", "$matches", "matches")]),
+          )
+          .varAs(
+            "edge_literal_param",
+            g()
+              .e(EdgeRef.ids([7]))
+              .grep("CITES", "note", GrepPattern.literalParam("needle").caseInsensitive()),
+          )
+          .varAs("edge_regex_param", g().eWithLabel("CITES").grep("CITES", "note", GrepPattern.regexParam("pattern")).count())
+          .varAs(
+            "matches",
+            g()
+              .nWithLabel("Paragraph")
+              .where(
+                Predicate.not(
+                  Predicate.or([
+                    Predicate.matches("text", GrepPattern.literalParam("needle").caseInsensitive()),
+                    Predicate.matches("title", GrepPattern.regex("rs\\d+")),
+                  ]),
+                ),
+              )
+              .count(),
+          )
+          .varAs(
+            "source_matches",
+            g()
+              .nWhere(SourcePredicate.matches("text", GrepPattern.regexParam("pattern").caseInsensitive()))
+              .exists(),
+          )
+          .returning([
+            "node_regex",
+            "node_literal_case_insensitive",
+            "edge_literal_param",
+            "edge_regex_param",
+            "matches",
+            "source_matches",
+          ]),
+      ),
+      [
+        ["needle", "BRCA1"],
+        ["pattern", "rs\\d+"],
+      ],
+      [
+        ["needle", QueryParamType.string()],
+        ["pattern", QueryParamType.string()],
+      ],
+    ),
+  );
 }
 
 function remainingReadContractFixture(): Fixture {

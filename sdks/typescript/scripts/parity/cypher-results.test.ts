@@ -36,7 +36,7 @@ const scalar: CypherCase = {
 test("corpus rejects missing cases, unsafe filenames and incompatible assertions", async () => {
   const original = JSON.parse(await readFile(cypherFixturePath, "utf8"));
   const parsed = parseCypherCases(original);
-  assert.equal(parsed.length, 24);
+  assert.equal(parsed.length, 26);
   assert.deepStrictEqual(parsed[16]!.statement, {
     language: "sql",
     parameters: ["Ada", { $type: "integer", value: "9223372036854775807" }, "Grace", -1],

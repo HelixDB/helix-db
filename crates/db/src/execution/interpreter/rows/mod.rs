@@ -125,7 +125,7 @@ impl Interpreter<'_> {
                     crate::cypher::ResourceUsage {
                         peak_memory_bytes: budget.peak(),
                         reads: budget.reads(),
-                        commit: self.ctx.commit_timings,
+                        commit: self.ctx.request_timings(),
                     },
                 ))
             }
@@ -504,7 +504,7 @@ impl ExecutionContext<'_> {
                     reads: self.row_budget().reads(),
                     // Nothing has committed yet; the request boundary fills
                     // this in after its commit.
-                    commit: self.commit_timings,
+                    commit: self.request_timings(),
                 },
             },
             output_memory,
@@ -529,6 +529,7 @@ impl ExecutionContext<'_> {
             max_collection_items: limits.collection_items,
             memory: self.row_budget().evaluation_memory(),
             statement_time: self.statement_time,
+            regexes: &self.cypher_regexes,
         }
     }
 }

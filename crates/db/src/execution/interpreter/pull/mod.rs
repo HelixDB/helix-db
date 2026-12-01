@@ -119,6 +119,13 @@ enum Node<'a> {
         predicate: &'a ir::PredicatePlan,
         input: Box<Cursor<'a>>,
     },
+    /// Grep pulls input rows in growing batches so each batch costs one
+    /// multi-get, then emits the batch's kept rows one at a time.
+    Grep {
+        input: Box<Cursor<'a>>,
+        batches: stream::GrepBatches<'a>,
+        input_done: bool,
+    },
     IndexMembership {
         plan: &'a exec::ExecNodeIndexMembershipPlan,
         input: Box<Cursor<'a>>,
@@ -216,6 +223,7 @@ impl ExecutionContext<'_> {
                     | exec::ExecOp::TextSearch { .. }
                     | exec::ExecOp::Filter { .. }
                     | exec::ExecOp::IndexMembership { .. }
+                    | exec::ExecOp::Grep { .. }
                     | exec::ExecOp::Limit { .. }
                     | exec::ExecOp::Skip { .. }
                     | exec::ExecOp::Range { .. }

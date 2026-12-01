@@ -77,6 +77,10 @@ where
             let child = access_contract::<F>(source, storage, stats);
             filter::scan_then_filter_contract(child, residual, storage)
         }
+        family::AccessSourceParts::SubstringFilter { scope, residual } => {
+            let child = access_contract::<F>(scope, storage, stats);
+            filter::substring_filter_contract(child, residual, storage)
+        }
         family::AccessSourceParts::BranchResidualUnion(branches) => {
             sets::branch_residual_union_contract(
                 element,

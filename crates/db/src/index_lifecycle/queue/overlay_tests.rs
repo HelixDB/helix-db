@@ -993,10 +993,12 @@ fn change_and_search(
             "text_hits",
             traversal::g().text_search_nodes("Doc", "body", "alpha", 1, None),
         ),
+        QueueFamily::Substring => unreachable!("vector and text searches only"),
     });
     QueryRequest::write(batch.returning(families.iter().map(|family| match family {
         QueueFamily::Vector => "vector_hits",
         QueueFamily::Text => "text_hits",
+        QueueFamily::Substring => unreachable!("vector and text searches only"),
     })))
 }
 

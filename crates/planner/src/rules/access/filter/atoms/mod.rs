@@ -41,6 +41,7 @@ pub(super) fn access_filter_index_plan(
         | helix_ast::expr::Predicate::StartsWith { .. }
         | helix_ast::expr::Predicate::EndsWith { .. }
         | helix_ast::expr::Predicate::Contains { .. }
+        | helix_ast::expr::Predicate::Matches { .. }
         | helix_ast::expr::Predicate::IsIn { .. }
         | helix_ast::expr::Predicate::And { .. }
         | helix_ast::expr::Predicate::Not { .. }

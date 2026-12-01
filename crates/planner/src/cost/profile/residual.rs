@@ -23,7 +23,7 @@ struct Evaluation {
 impl Evaluation {
     fn property(&mut self, property: &str) {
         match property {
-            "$id" | "$score" | "$distance" => {}
+            "$id" | "$score" | "$distance" | "$match_count" | "$matches" => {}
             "$from" | "$to" | "$from.$id" | "$to.$id" => {
                 self.reads.insert(GraphRead::EdgeEndpoints);
             }
@@ -110,6 +110,16 @@ impl Evaluation {
                 self.expr(value);
                 self.expr(min);
                 self.expr(max);
+            }
+            Predicate::Matches { value, pattern } => {
+                self.expr(value);
+                match pattern {
+                    helix_ast::grep::GrepPattern::Literal { text, .. }
+                    | helix_ast::grep::GrepPattern::Regex { text, .. } => match text {
+                        helix_ast::value::PropertyInput::Expr(text) => self.expr(text),
+                        helix_ast::value::PropertyInput::Value(_) => {}
+                    },
+                }
             }
             Predicate::HasKey { property }
             | Predicate::IsNull { property }

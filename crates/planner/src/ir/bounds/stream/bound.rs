@@ -31,7 +31,7 @@ impl std::fmt::Display for StreamBoundExpected {
 }
 
 /// Invalid stream-bound plan payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamBoundPlanError {
     /// Static expression bound was not a non-negative integer literal.
     StaticLiteral {
@@ -43,7 +43,7 @@ pub enum StreamBoundPlanError {
 }
 
 /// Invalid runtime stream-bound expression payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamBoundExprPlanError {
     /// Static literal was supplied through the runtime expression arm.
     StaticLiteral {

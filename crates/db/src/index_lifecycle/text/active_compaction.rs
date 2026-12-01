@@ -1,4 +1,13 @@
 //! Restart-safe compaction for immutable splits on Active manifest pages.
+//!
+//! A ranked generation merges same-size tiers while holding its publication
+//! permit. A substring generation follows its size-targeted policy and holds
+//! the permit only to commit (see [`substring`]).
+//!
+//! One compactor serves every generation, one page pointer per turn, taking
+//! pointers in turn: the pointer after the last one it took, wrapping around.
+//! The publisher re-arms a page's pointer on every epoch, so always taking the
+//! first pointer starved every generation sorting after one under ingest.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -28,20 +37,36 @@ struct SelectedPage {
     selected_indices: Vec<usize>,
 }
 
-/// Compacts at most one durable Active-page pointer.
+/// Compacts at most one durable Active-page pointer: the first after
+/// `cursor`, else the first, and records it in `cursor`.
 pub(crate) async fn compact_once(
     db: &Db,
     scope_gates: &index_lifecycle::IndexScopeGates,
     object_store: &Arc<dyn ObjectStore>,
     db_path: &str,
     limits: TextBackfillCompactionLimits,
+    cursor: &parking_lot::Mutex<Option<Bytes>>,
 ) -> Result<bool> {
     let prefix =
         index_keys::GlobalKey::logical_prefix(index_keys::GlobalKind::TextCompactionPointer);
+    let after = cursor.lock().clone();
     let mut pointers = db.scan_prefix(prefix, ..).await?;
-    let Some(pointer) = pointers.next().await? else {
+    // Pointers are one per page awaiting a merge: few, so a full pass to
+    // find the next one is cheap.
+    let mut first = None;
+    let mut next = None;
+    while let Some(pointer) = pointers.next().await? {
+        if after.as_ref().is_some_and(|after| pointer.key > *after) {
+            next = Some(pointer);
+            break;
+        }
+        first.get_or_insert(pointer);
+    }
+    drop(pointers);
+    let Some(pointer) = next.or(first) else {
         return Ok(false);
     };
+    *cursor.lock() = Some(pointer.key.clone());
     let index_keys::GlobalKey::TextCompactionPointer(target) =
         index_keys::GlobalKey::parse_from_slice(&pointer.key)?
     else {
@@ -56,6 +81,18 @@ pub(crate) async fn compact_once(
             "text compaction pointer key contains another metadata value kind",
         ));
     };
+    if target.identity().family() == index_lifecycle::IndexIdentityFamily::Substring {
+        return substring::compact_page(
+            db,
+            scope_gates,
+            object_store,
+            db_path,
+            limits.max_manifest_bytes(),
+            (pointer.key, pointer.value),
+            target,
+        )
+        .await;
+    }
     // Compaction rewrites the same manifest rows queued publication appends
     // to, so it shares the generation's exclusive publication ownership.
     let _ownership = scope_gates
@@ -179,18 +216,10 @@ pub(crate) async fn compact_once(
         .copied()
         .map(runtime_split)
         .collect::<Vec<_>>();
-    let runtime_definition = selected.definition.to_runtime();
-    let physical_name = format!(
-        "v3-active-text-{}-{}-{}",
-        selected.target.index_id().get(),
-        selected.target.generation().get(),
-        selected.target.page(),
-    );
     let prepared = crate::search::text::compaction::prepare_text_build_compaction(
         object_store,
         db_path,
-        &runtime_definition,
-        &physical_name,
+        crate::search::text::compaction::SplitSchema::Ranked(selected.definition.analyzer()),
         &runtime_refs,
         pruning,
         limits,
@@ -472,6 +501,8 @@ fn corruption(message: impl Into<String>) -> HelixDbError {
     HelixDbError::IndexCatalogCorruption(message.into())
 }
 
+mod substring;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,7 +719,8 @@ mod tests {
             &index_lifecycle::IndexScopeGates::default(),
             &store,
             "db",
-            limits(2)
+            limits(2),
+            &parking_lot::Mutex::new(None),
         )
         .await
         .unwrap());
@@ -697,6 +729,63 @@ mod tests {
             index_values::decode_manifest_page(&db.get(page_key).await.unwrap().unwrap()).unwrap();
         assert_eq!(page.entries().len(), 1);
         assert!(db.get(pointer_key).await.unwrap().is_none());
+    }
+
+    /// The compactor takes pointers in turn, wrapping around: with a cursor
+    /// on the first pointer it serves the later ones (here stale pages, which
+    /// it consumes) before it comes back to the first page and merges it.
+    #[tokio::test]
+    async fn the_compactor_takes_pointers_in_turn() {
+        let (store, db, record, page_key, first) = compactable_page("active-page-turns").await;
+        let index_keys::GlobalKey::TextCompactionPointer(target) =
+            index_keys::GlobalKey::parse_from_slice(&first).unwrap()
+        else {
+            panic!("the fixture key is a compaction pointer");
+        };
+        let mut later = Vec::new();
+        for page in [1, 2] {
+            let key = ManagedIndexKey::Global {
+                kind: index_keys::GlobalKey::TextCompactionPointer(
+                    index_keys::TextCompactionTarget::try_new(
+                        target.scope(),
+                        record.identity().clone(),
+                        target.index_id(),
+                        target.generation(),
+                        target.partition(),
+                        page,
+                    )
+                    .unwrap(),
+                ),
+            }
+            .to_bytes();
+            db.put(&key, db.get(&first).await.unwrap().unwrap())
+                .await
+                .unwrap();
+            later.push(key);
+        }
+        async fn entries(db: &Db, page_key: &Bytes) -> usize {
+            index_values::decode_manifest_page(&db.get(page_key).await.unwrap().unwrap())
+                .unwrap()
+                .entries()
+                .len()
+        }
+        let gates = index_lifecycle::IndexScopeGates::default();
+        let cursor = parking_lot::Mutex::new(Some(first.clone()));
+        let turn = || compact_once(&db, &gates, &store, "db", limits(2), &cursor);
+
+        for (served, key) in later.iter().enumerate() {
+            assert!(turn().await.unwrap());
+            assert_eq!(cursor.lock().as_ref(), Some(key));
+            assert!(db.get(key).await.unwrap().is_none(), "turn {served}");
+            assert!(db.get(&first).await.unwrap().is_some());
+            assert_eq!(entries(&db, &page_key).await, 2);
+        }
+        // Nothing sorts after the last pointer: the turn wraps to the first.
+        assert!(turn().await.unwrap());
+        assert_eq!(cursor.lock().as_ref(), Some(&first));
+        assert!(db.get(&first).await.unwrap().is_none());
+        assert_eq!(entries(&db, &page_key).await, 1);
+        assert!(!turn().await.unwrap());
     }
 
     /// Proves a compaction that runs after its generation's drop began or
@@ -744,7 +833,8 @@ mod tests {
                 &index_lifecycle::IndexScopeGates::default(),
                 &store,
                 "db",
-                limits(2)
+                limits(2),
+                &parking_lot::Mutex::new(None),
             )
             .await
             .unwrap());
@@ -756,7 +846,8 @@ mod tests {
                 &index_lifecycle::IndexScopeGates::default(),
                 &store,
                 "db",
-                limits(2)
+                limits(2),
+                &parking_lot::Mutex::new(None),
             )
             .await
             .unwrap());

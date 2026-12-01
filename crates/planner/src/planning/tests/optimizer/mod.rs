@@ -5,13 +5,16 @@ mod batch_controls;
 mod chosen_plans;
 mod control_flow;
 mod empty_sources;
+mod grep;
 mod index_membership;
 mod index_served_sources;
+mod matches;
 mod mutation_ddl;
 mod parameter_specialization;
 mod predicate_limits;
 mod runtime_feedback;
 mod search_limits;
+mod substring;
 mod terminal_roots;
 
 mod ordered_range;

@@ -1,7 +1,8 @@
 //! Immutable request-parameter specialization for predicate planning.
 
 use helix_ast::expr::{Expr, Predicate, WhenThen};
-use helix_ast::value::PropertyValue;
+use helix_ast::grep::GrepPattern;
+use helix_ast::value::{PropertyInput, PropertyValue};
 
 use crate::{context, error, ir};
 
@@ -63,6 +64,35 @@ pub(super) fn predicate(
             value: expression(ctx, value)?,
             values: expression(ctx, values)?,
         },
+        // A bound pattern parameter becomes literal text, which the caller's
+        // `PredicatePlan::new` then checks with the grep matcher.
+        Predicate::Matches { value, pattern } => {
+            let text = |text: &PropertyInput| -> Result<PropertyInput, error::PlannerError> {
+                Ok(match text {
+                    PropertyInput::Value(_) => text.clone(),
+                    PropertyInput::Expr(text) => PropertyInput::Expr(expression(ctx, text)?),
+                })
+            };
+            Predicate::Matches {
+                value: expression(ctx, value)?,
+                pattern: match pattern {
+                    GrepPattern::Literal {
+                        text: pattern,
+                        case_insensitive,
+                    } => GrepPattern::Literal {
+                        text: text(pattern)?,
+                        case_insensitive: *case_insensitive,
+                    },
+                    GrepPattern::Regex {
+                        text: pattern,
+                        case_insensitive,
+                    } => GrepPattern::Regex {
+                        text: text(pattern)?,
+                        case_insensitive: *case_insensitive,
+                    },
+                },
+            }
+        }
         Predicate::And { predicates } => Predicate::And {
             predicates: predicates
                 .iter()

@@ -34,6 +34,24 @@ pub(super) fn search_scope(
     )
 }
 
+pub(super) fn label(label: &str) -> Result<ir::NonEmptyString, error::PlannerError> {
+    non_empty(label, ir::NameField::Label)
+}
+
+/// Validates the names of a substring source. Which sources index DDL
+/// accepts, and the reserved all-strings property name, are the database's
+/// contract, so both sources plan.
+pub(super) fn substring_source(
+    source: &index::SubstringIndexSource,
+) -> Result<catalog::SubstringSource, error::PlannerError> {
+    Ok(match source {
+        index::SubstringIndexSource::Property(property) => {
+            catalog::SubstringSource::Property(non_empty(property, ir::NameField::Property)?)
+        }
+        index::SubstringIndexSource::AllStrings => catalog::SubstringSource::AllStrings,
+    })
+}
+
 pub(super) fn vector_index_metric(metric: index::VectorDistanceMetric) -> ir::VectorIndexMetric {
     match metric {
         index::VectorDistanceMetric::Cosine => ir::VectorIndexMetric::Cosine,

@@ -442,6 +442,31 @@
       "expected_error_detail": "procedures_and_subqueries",
       "expected_error_category": "unsupported_feature",
       "expected_error_phase": "compile"
+    },
+    {
+      "name": "regex-match",
+      "query": "UNWIND ['NCT01234567','nct01234567','see NCT01234567','Café 😀',null,42] AS s RETURN s =~ 'NCT\\\\d{8}' AS full,s =~ '(?i)nct\\\\d{8}' AS folded,s =~ '.*NCT\\\\d{8}' AS suffix,s =~ 'Caf. .' AS unicode",
+      "expected": {
+        "columns": ["full", "folded", "suffix", "unicode"],
+        "rows": [
+          [true, true, true, false],
+          [false, true, false, false],
+          [false, false, true, false],
+          [false, false, false, true],
+          [null, null, null, null],
+          [null, null, null, null]
+        ]
+      }
+    },
+    {
+      "name": "regex-invalid-pattern",
+      "query": "RETURN 'a' =~ $pattern AS invalid",
+      "parameters": {
+        "pattern": "("
+      },
+      "expected_error_detail": "invalid_regex",
+      "expected_error_category": "argument_error",
+      "expected_error_phase": "runtime"
     }
   ]
 }

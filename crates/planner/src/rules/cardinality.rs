@@ -272,6 +272,7 @@ fn append_window(
         logical::StreamPipelineOp::Order { .. } => Ok(window),
         logical::StreamPipelineOp::Filter { .. }
         | logical::StreamPipelineOp::IndexMembership { .. }
+        | logical::StreamPipelineOp::Grep { .. }
         | logical::StreamPipelineOp::Expand { .. }
         | logical::StreamPipelineOp::VectorSearch { .. }
         | logical::StreamPipelineOp::TextSearch { .. }
@@ -311,6 +312,15 @@ fn fold_cursor(
             }
             logical::StreamPipelineOp::VariableWrite { .. } => {
                 return Err(rejection("count_cursor_crossed_variable_write_barrier"));
+            }
+            // Counting grep rows runs the step itself: there is no index to
+            // count matches from.
+            logical::StreamPipelineOp::Grep { plan } => {
+                flush_positioned_window!();
+                cursor = exec::ExecCountCursorPlan::Grep {
+                    input: Box::new(cursor),
+                    plan: plan.clone(),
+                };
             }
             logical::StreamPipelineOp::Filter { predicate } => {
                 flush_positioned_window!();
@@ -502,6 +512,17 @@ fn node_count_plans(
                 window,
             })
         }
+        // Counted as the scan of its scope it is equal to: count cursors
+        // have no substring candidate leaf.
+        ir::NodeAccessPlan::SubstringFilter(filter) => {
+            exec::ExecCountPlan::Stream(exec::ExecCountStreamPlan {
+                cursor: exec::ExecCountCursorPlan::Filter {
+                    input: Box::new(node_cursor(filter.scope().as_ref(), rule)?),
+                    predicate: filter.residual().clone(),
+                },
+                window,
+            })
+        }
         // Each branch counts its own index set, filtered by its residual;
         // the union counts a row several branches accept once.
         ir::NodeAccessPlan::BranchResidualUnion(branches) => {
@@ -614,6 +635,17 @@ fn edge_count_plans(
                 cursor: exec::ExecCountCursorPlan::Filter {
                     input: Box::new(edge_cursor(source.as_ref(), rule)?),
                     predicate: residual.clone(),
+                },
+                window,
+            })
+        }
+        // Counted as the scan of its scope it is equal to: count cursors
+        // have no substring candidate leaf.
+        ir::EdgeAccessPlan::SubstringFilter(filter) => {
+            exec::ExecCountPlan::Stream(exec::ExecCountStreamPlan {
+                cursor: exec::ExecCountCursorPlan::Filter {
+                    input: Box::new(edge_cursor(filter.scope().as_ref(), rule)?),
+                    predicate: filter.residual().clone(),
                 },
                 window,
             })
@@ -1301,6 +1333,7 @@ fn node_bitmap_expr(
         | ir::NodeAccessPlan::VectorSearch { .. }
         | ir::NodeAccessPlan::TextSearch { .. }
         | ir::NodeAccessPlan::ScanThenFilter { .. }
+        | ir::NodeAccessPlan::SubstringFilter(_)
         | ir::NodeAccessPlan::BranchResidualUnion(_) => Ok(None),
     }
 }
@@ -1353,6 +1386,7 @@ fn edge_bitmap_expr(
         | ir::EdgeAccessPlan::VectorSearch { .. }
         | ir::EdgeAccessPlan::TextSearch { .. }
         | ir::EdgeAccessPlan::ScanThenFilter { .. }
+        | ir::EdgeAccessPlan::SubstringFilter(_)
         | ir::EdgeAccessPlan::BranchResidualUnion(_) => Ok(None),
     }
 }
@@ -2087,7 +2121,8 @@ fn cursor_cost(
                         .serial(storage.secondary_set_operation(storage.default_unknown_scan_rows))
                 })
         }
-        exec::ExecCountCursorPlan::Filter { input, .. } => cursor_cost(input, stats, storage)
+        exec::ExecCountCursorPlan::Filter { input, .. }
+        | exec::ExecCountCursorPlan::Grep { input, .. } => cursor_cost(input, stats, storage)
             .serial(storage.stored_predicate_filter(storage.default_unknown_scan_rows)),
         exec::ExecCountCursorPlan::IndexMembership { input, plan } => {
             // A count cursor proves no bound on its input and prices every
@@ -2179,6 +2214,7 @@ fn count_id_set(cursor: &exec::ExecCountCursorPlan) -> bool {
             | C::EdgeAuthoritativeScan(exec::ExecEdgeAuthoritativeScanPredicate::Predicate(_))
             | C::Filter { .. }
             | C::IndexMembership { .. }
+            | C::Grep { .. }
             | C::Window { .. }
             | C::Order { .. }
             | C::Expand { .. }

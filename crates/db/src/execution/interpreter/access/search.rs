@@ -11,10 +11,12 @@ mod input;
 mod limits;
 mod pending;
 mod storage;
+pub(in crate::execution::interpreter) mod substring;
 mod tenant;
 
 use super::super::*;
 
+pub(in crate::execution::interpreter) use self::blocking::run_blocking;
 #[cfg(test)]
 pub(super) use self::input::{db_value_to_query_vector, validate_query_vector};
 #[cfg(test)]

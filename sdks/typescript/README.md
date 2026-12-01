@@ -274,6 +274,39 @@ index. More than 1,000,000 unique candidates is a query error. For a
 tenant-scoped index, pass the same tenant partition used to build the candidate
 stream.
 
+## Grep
+
+`grep(label, property, pattern)` keeps the current node or edge rows whose
+String property matches a `GrepPattern`, and `Predicate.matches(property,
+pattern)` filters on the same match without annotating rows.
+
+```ts
+import { BindingProjection, GrepPattern, g, readBatch } from "@helix-db/helix-db";
+
+const evidence = readBatch()
+  .varAs(
+    "evidence",
+    g()
+      .textSearchNodes("Paper", "abstract", "olaparib", 10)
+      .out("HAS_PARAGRAPH")
+      .grep("Paragraph", "text", GrepPattern.regexParam("pattern"))
+      .limit(20)
+      .bind("hit")
+      .projectBindings([BindingProjection.binding("hit", "$id", "paragraph"), BindingProjection.binding("hit", "$matches", "matches")]),
+  )
+  .returning(["evidence"]);
+```
+
+`GrepPattern.literal`, `regex`, `literalParam` and `regexParam` build patterns,
+and `.caseInsensitive()` adds Unicode simple case folding.
+Kept rows stay in input order and carry `$match_count` and `$matches` (the
+first 16 matches as `{start, end, text}`, with code-point offsets). Rows of
+another label, or whose property is missing or not a String, are dropped.
+Patterns use Rust regex syntax, search unanchored, and may come from a request
+parameter; the server rejects invalid patterns, and patterns that can match the
+empty string, with `invalid_grep_pattern`. Bind after the grep step to keep the
+match annotations: a binding made before it snapshots the row without them.
+
 ## Row Bindings
 
 Bindings retain correlated values across multi-hop traversals:

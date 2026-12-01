@@ -9,7 +9,8 @@ use std::fmt;
 
 use crate::index_lifecycle::{
     ValidatedDynamicIndexDefinition, ValidatedSecondaryIndexDefinition,
-    ValidatedTextIndexDefinition, ValidatedVectorIndexDefinition,
+    ValidatedSubstringIndexDefinition, ValidatedTextIndexDefinition,
+    ValidatedVectorIndexDefinition,
 };
 
 /// Canonical field names that can make two dynamic index definitions conflict.
@@ -58,6 +59,10 @@ pub enum DefinitionDifference {
     TextAnalyzer,
     /// Text position recording differs.
     TextPositionsEnabled,
+    /// Substring source (one property or all strings) differs.
+    SubstringSource,
+    /// Substring gram scheme differs.
+    SubstringScheme,
 }
 
 impl DefinitionDifference {
@@ -84,6 +89,8 @@ impl DefinitionDifference {
             Self::VectorAdaptiveFailureProbability => "vector_adaptive_failure_probability",
             Self::TextAnalyzer => "text_analyzer",
             Self::TextPositionsEnabled => "text_positions_enabled",
+            Self::SubstringSource => "substring_source",
+            Self::SubstringScheme => "substring_scheme",
         }
     }
 }
@@ -115,6 +122,10 @@ impl NonEmptyDefinitionDifferences {
                 ValidatedDynamicIndexDefinition::Text(existing),
                 ValidatedDynamicIndexDefinition::Text(requested),
             ) => compare_text(existing, requested, &mut differences),
+            (
+                ValidatedDynamicIndexDefinition::Substring(existing),
+                ValidatedDynamicIndexDefinition::Substring(requested),
+            ) => compare_substring(existing, requested, &mut differences),
             _ => {
                 differences.insert(DefinitionDifference::IndexFamily);
             }
@@ -250,6 +261,25 @@ fn compare_text(
     }
 }
 
+fn compare_substring(
+    existing: &ValidatedSubstringIndexDefinition,
+    requested: &ValidatedSubstringIndexDefinition,
+    differences: &mut BTreeSet<DefinitionDifference>,
+) {
+    if existing.element_kind() != requested.element_kind() {
+        differences.insert(DefinitionDifference::ElementType);
+    }
+    if existing.label() != requested.label() {
+        differences.insert(DefinitionDifference::Label);
+    }
+    if existing.source() != requested.source() {
+        differences.insert(DefinitionDifference::SubstringSource);
+    }
+    if existing.scheme() != requested.scheme() {
+        differences.insert(DefinitionDifference::SubstringScheme);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,6 +394,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(vector_differences.len(), 9);
+    }
+
+    #[test]
+    fn substring_definitions_compare_kind_label_and_source() {
+        use crate::index_lifecycle::{
+            IndexComponent, IndexElementKind, SubstringSource, ValidatedSubstringIndexDefinition,
+        };
+
+        let substring = |element_kind, label: &str, source| {
+            ValidatedDynamicIndexDefinition::Substring(
+                ValidatedSubstringIndexDefinition::try_new(
+                    element_kind,
+                    label,
+                    source,
+                    helix_grep::gram::Scheme::V1,
+                )
+                .unwrap(),
+            )
+        };
+        let payload =
+            || SubstringSource::Property(IndexComponent::try_new("p", "payload").unwrap());
+        let existing = substring(IndexElementKind::Node, "Resource", payload());
+        assert!(NonEmptyDefinitionDifferences::between(&existing, &existing).is_none());
+        let differences = NonEmptyDefinitionDifferences::between(
+            &existing,
+            &substring(IndexElementKind::Edge, "Call", SubstringSource::AllStrings),
+        )
+        .unwrap();
+        assert_eq!(
+            differences.to_string(),
+            "element_type, label, substring_source"
+        );
+        let text = ValidatedDynamicIndexDefinition::try_from(
+            TextIndexDefinition::new_node("Resource", "payload").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            NonEmptyDefinitionDifferences::between(&text, &existing)
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![DefinitionDifference::IndexFamily]
+        );
+        assert_eq!(
+            DefinitionDifference::SubstringScheme.as_str(),
+            "substring_scheme"
+        );
     }
 
     #[test]

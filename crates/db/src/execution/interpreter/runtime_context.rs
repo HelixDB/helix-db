@@ -291,6 +291,13 @@ pub(in crate::execution::interpreter) struct ExecutionContext<'db> {
     /// they depend on changes. Parallel step contexts start empty and never
     /// resolve one.
     pub(in crate::execution::interpreter) prepared_memberships: super::stream::PreparedMemberships,
+    /// Grep matchers compiled in this request, shared with parallel step
+    /// contexts, so a `matches` filter compiles its pattern once.
+    pub(in crate::execution::interpreter) grep_matchers: Arc<super::stream::GrepMatchers>,
+    /// Cypher `=~` patterns compiled in this request, so each compiles once
+    /// however many rows evaluate it.
+    pub(in crate::execution::interpreter) cypher_regexes:
+        Arc<helix_planner::relational::RegexCache>,
     /// Visibility of unpublished vector/text work for read-request searches.
     /// Write transactions always search strongly regardless of this value.
     pub(in crate::execution::interpreter) search_consistency: helix_ast::query::SearchConsistency,
@@ -305,6 +312,10 @@ pub(in crate::execution::interpreter) struct ExecutionContext<'db> {
     /// Concurrent secondary-set child reads shared by every step context of
     /// the request.
     pub(in crate::execution::interpreter) shared_index_reads: Arc<super::access::SharedIndexReads>,
+    /// Server-Timing totals of the request's substring filters, shared by
+    /// every step context of the request.
+    pub(in crate::execution::interpreter) substring_timings:
+        Arc<super::access::SubstringTimingCells>,
     /// Committed pending search sets read in the current request view,
     /// shared by every step context of a read request and replaced whenever
     /// a write request's transaction changes (see
@@ -391,11 +402,14 @@ impl<'db> ExecutionContext<'db> {
             row_mode_max_rows: row_mode::RowModeMaxRowsSetting::default(),
             execution_control,
             prepared_memberships: super::stream::PreparedMemberships::default(),
+            grep_matchers: Arc::default(),
+            cypher_regexes: Arc::default(),
             search_consistency: helix_ast::query::SearchConsistency::Strong,
             commit_durability: crate::transaction::CommitDurability::Durable,
             durable_wait_limit: crate::transaction::DURABLE_WAIT_LIMIT,
             commit_timings: crate::query_resources::CommitTimings::default(),
             shared_index_reads: Arc::default(),
+            substring_timings: Arc::default(),
             pending_sets: Arc::default(),
             statement_time: chrono::Utc::now().timestamp_millis(),
             #[cfg(test)]
@@ -471,6 +485,18 @@ impl<'db> ExecutionContext<'db> {
             return Err(HelixDbError::QueryDeadlineExceeded);
         }
         self.execution_control.check()
+    }
+}
+
+impl ExecutionContext<'_> {
+    /// The request's commit phases and the parts of its substring filters.
+    pub(in crate::execution::interpreter) fn request_timings(
+        &self,
+    ) -> crate::query_resources::CommitTimings {
+        crate::query_resources::CommitTimings {
+            substring: self.substring_timings.snapshot(),
+            ..self.commit_timings
+        }
     }
 }
 

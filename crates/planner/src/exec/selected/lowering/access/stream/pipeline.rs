@@ -49,6 +49,7 @@ impl ExecutableDagBuilder<'_> {
             }
             logical::StreamPipelineOp::Filter { .. }
             | logical::StreamPipelineOp::IndexMembership { .. }
+            | logical::StreamPipelineOp::Grep { .. }
             | logical::StreamPipelineOp::Limit { .. }
             | logical::StreamPipelineOp::Skip { .. }
             | logical::StreamPipelineOp::Range { .. }

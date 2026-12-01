@@ -22,6 +22,17 @@ impl ExecutableDagBuilder<'_> {
                 delivered: filtered_delivered_properties(delivered),
                 cost: self.profile.stored_predicate_filter(rows),
             },
+            // Priced like a stored-predicate filter: one record read per row.
+            // The regex scan is linear in the value and bounded per value.
+            logical::StreamPipelineOp::Grep { plan } => StepDraft {
+                dependencies: vec![input_id],
+                output,
+                condition,
+                op: ExecOp::Grep { plan: plan.clone() },
+                schedule: ExecSchedule::Pipeline,
+                delivered: filtered_delivered_properties(delivered),
+                cost: self.profile.stored_predicate_filter(rows),
+            },
             logical::StreamPipelineOp::IndexMembership { plan } => StepDraft {
                 dependencies: vec![input_id],
                 output,

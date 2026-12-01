@@ -283,11 +283,14 @@ impl<'db> ExecutionContext<'db> {
             // serially), so a shared snapshot of the parent's sets would never
             // be read.
             prepared_memberships: super::stream::PreparedMemberships::default(),
+            grep_matchers: Arc::clone(&self.grep_matchers),
+            cypher_regexes: Arc::clone(&self.cypher_regexes),
             search_consistency: self.search_consistency,
             commit_durability: self.commit_durability,
             durable_wait_limit: self.durable_wait_limit,
             commit_timings: crate::query_resources::CommitTimings::default(),
             shared_index_reads: Arc::clone(&self.shared_index_reads),
+            substring_timings: Arc::clone(&self.substring_timings),
             // Parallel contexts share the parent's immutable reader snapshot.
             pending_sets: Arc::clone(&self.pending_sets),
             statement_time: self.statement_time,

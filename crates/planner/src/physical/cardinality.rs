@@ -187,7 +187,10 @@ fn cursor_family(cursor: &exec::ExecCountCursorPlan) -> PhysicalCardinality {
         }
         exec::ExecCountCursorPlan::Union { .. } => PhysicalCardinality::SetUnion,
         exec::ExecCountCursorPlan::Intersect { .. } => PhysicalCardinality::SetIntersection,
-        exec::ExecCountCursorPlan::Filter { .. } => PhysicalCardinality::FilterStream,
+        // Grep is a record-reading filter cursor.
+        exec::ExecCountCursorPlan::Filter { .. } | exec::ExecCountCursorPlan::Grep { .. } => {
+            PhysicalCardinality::FilterStream
+        }
         exec::ExecCountCursorPlan::IndexMembership { .. } => {
             PhysicalCardinality::IndexMembershipStream
         }

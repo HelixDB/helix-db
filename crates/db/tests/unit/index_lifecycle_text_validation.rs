@@ -8,6 +8,7 @@ use super::*;
 use crate::index_lifecycle::text::test_support;
 use crate::index_lifecycle::{
     IndexElementKind, IndexEntityId, TextLogicalVersion, TextManifestRevision,
+    ValidatedTextIndexDefinition,
 };
 
 fn definition() -> ValidatedTextIndexDefinition {
@@ -168,7 +169,7 @@ async fn entity_state_validation_admits_1025_rows_in_three_default_sized_batches
             &transaction,
             scope,
             &operation,
-            &definition,
+            crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
             &TextManifestValidationProgress::EntityStates(progress),
             limits,
         )
@@ -187,7 +188,7 @@ async fn entity_state_validation_admits_1025_rows_in_three_default_sized_batches
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &TextManifestValidationProgress::EntityStates(progress),
         limits,
     )
@@ -281,7 +282,7 @@ async fn entity_state_batch_stops_before_the_first_row_exceeding_its_byte_budget
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &entity_progress(OperationCounters::default()),
         limits,
     )
@@ -297,7 +298,7 @@ async fn entity_state_batch_stops_before_the_first_row_exceeding_its_byte_budget
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &TextManifestValidationProgress::EntityStates(first),
         limits,
     )
@@ -352,7 +353,7 @@ async fn page_validation_batches_contiguous_pages_and_preserves_partition_progre
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &TextManifestValidationProgress::Pages(TextManifestPageValidationProgress::initial(
             OperationCounters::default(),
         )),
@@ -378,7 +379,7 @@ async fn page_validation_batches_contiguous_pages_and_preserves_partition_progre
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &TextManifestValidationProgress::Pages(first_progress),
         limits,
     )
@@ -452,7 +453,7 @@ async fn page_batch_defers_on_bytes_deduplicates_heads_and_fences_every_page() {
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &TextManifestValidationProgress::Pages(TextManifestPageValidationProgress::initial(
             OperationCounters::default(),
         )),
@@ -477,7 +478,7 @@ async fn page_batch_defers_on_bytes_deduplicates_heads_and_fences_every_page() {
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &TextManifestValidationProgress::Pages(TextManifestPageValidationProgress::initial(
             OperationCounters::default(),
         )),
@@ -528,7 +529,7 @@ async fn root_validation_batches_tenant_partitions_in_key_order() {
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &root_progress(OperationCounters::default()),
         limits,
     )
@@ -553,7 +554,7 @@ async fn root_validation_batches_tenant_partitions_in_key_order() {
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &TextManifestValidationProgress::Roots(first_progress),
         limits,
     )
@@ -619,7 +620,7 @@ async fn root_batch_defers_on_bytes_and_fences_every_admitted_root() {
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &root_progress(OperationCounters::default()),
         validation_batch_limits(8, one_root_bytes),
     )
@@ -645,7 +646,7 @@ async fn root_batch_defers_on_bytes_and_fences_every_admitted_root() {
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &root_progress(OperationCounters::default()),
         validation_batch_limits(8, u64::MAX),
     )
@@ -730,7 +731,7 @@ async fn pre_queue_delta_blocks_every_validation_lane() {
             &transaction,
             scope,
             &operation,
-            &definition,
+            crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
             &progress,
             test_support::batch_limits(u64::MAX, u64::MAX, u64::MAX),
         )
@@ -807,7 +808,7 @@ async fn live_state_with_absent_marker_blocks_with_or_without_a_pre_queue_delta(
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &progress,
         limits,
     )
@@ -830,7 +831,7 @@ async fn live_state_with_absent_marker_blocks_with_or_without_a_pre_queue_delta(
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &progress,
         limits,
     )
@@ -859,7 +860,7 @@ async fn delta_inserted_after_preparation_invalidates_database_selection() {
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &TextManifestValidationProgress::Pages(TextManifestPageValidationProgress::initial(
             OperationCounters::default(),
         )),
@@ -922,7 +923,7 @@ async fn delta_inserted_after_preparation_invalidates_page_selection() {
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &TextManifestValidationProgress::Pages(TextManifestPageValidationProgress::initial(
             OperationCounters::default(),
         )),
@@ -1029,7 +1030,7 @@ async fn page_validation_rejects_malformed_missing_mismatched_and_duplicate_inpu
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &progress,
         limits,
     )
@@ -1058,7 +1059,7 @@ async fn page_validation_rejects_malformed_missing_mismatched_and_duplicate_inpu
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &progress,
         limits,
     )
@@ -1079,7 +1080,7 @@ async fn page_validation_rejects_malformed_missing_mismatched_and_duplicate_inpu
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &progress,
         limits,
     )
@@ -1117,7 +1118,7 @@ async fn page_validation_rejects_malformed_missing_mismatched_and_duplicate_inpu
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &progress,
         limits,
     )
@@ -1258,7 +1259,7 @@ async fn root_validation_covers_empty_nonempty_limits_and_stale_ranges() {
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &progress,
         test_support::batch_limits(u64::MAX, u64::MAX, u64::MAX),
     )
@@ -1282,7 +1283,7 @@ async fn root_validation_covers_empty_nonempty_limits_and_stale_ranges() {
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &progress,
         test_support::batch_limits(u64::MAX, u64::MAX, u64::MAX),
     )
@@ -1316,7 +1317,7 @@ async fn root_validation_covers_empty_nonempty_limits_and_stale_ranges() {
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &progress,
         test_support::batch_limits(u64::MAX, u64::MAX, u64::MAX),
     )
@@ -1351,7 +1352,7 @@ async fn root_validation_covers_empty_nonempty_limits_and_stale_ranges() {
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &progress,
         test_support::batch_limits(1, u64::MAX, u64::MAX),
     )
@@ -1373,7 +1374,7 @@ async fn root_validation_covers_empty_nonempty_limits_and_stale_ranges() {
             &transaction,
             scope,
             &operation,
-            &definition,
+            crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
             &overflow,
             test_support::batch_limits(u64::MAX, u64::MAX, u64::MAX),
         )
@@ -1426,7 +1427,7 @@ async fn entity_state_validation_covers_authority_markers_limits_and_overflow() 
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &progress,
         limits,
     )
@@ -1454,7 +1455,7 @@ async fn entity_state_validation_covers_authority_markers_limits_and_overflow() 
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &progress,
         limits,
     )
@@ -1474,7 +1475,7 @@ async fn entity_state_validation_covers_authority_markers_limits_and_overflow() 
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &progress,
         limits,
     )
@@ -1501,7 +1502,7 @@ async fn entity_state_validation_covers_authority_markers_limits_and_overflow() 
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &progress,
         limits,
     )
@@ -1518,7 +1519,7 @@ async fn entity_state_validation_covers_authority_markers_limits_and_overflow() 
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &progress,
         test_support::batch_limits(1, u64::MAX, u64::MAX),
     )
@@ -1540,7 +1541,7 @@ async fn entity_state_validation_covers_authority_markers_limits_and_overflow() 
             &transaction,
             scope,
             &operation,
-            &definition,
+            crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
             &overflow,
             limits,
         )
@@ -1658,7 +1659,7 @@ async fn moved_non_live_entity_requires_the_exact_live_state_in_marker_partition
         &transaction,
         scope,
         &operation,
-        &definition,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
         &entity_progress(OperationCounters::default()),
         test_support::batch_limits(u64::MAX, u64::MAX, u64::MAX),
     )
@@ -1689,11 +1690,141 @@ async fn selection_rejects_a_cursor_from_another_validation_lane() {
             &transaction,
             DataScope::LegacyUnscoped,
             &operation,
-            &definition,
+            crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
             &progress,
             test_support::batch_limits(u64::MAX, u64::MAX, u64::MAX),
         )
         .await,
         Err(HelixDbError::IndexCatalogCorruption(_))
     ));
+}
+
+/// A substring generation validates without corpus rows or statistics
+/// markers, and activation is refused while any 0x10, 0x11 or 0x12 row
+/// exists under it (stored format S6): never served as an empty index.
+#[tokio::test]
+async fn substring_validation_needs_no_statistics_and_refuses_any_statistics_row() {
+    let db = Db::open(
+        "text-validation-substring-statistics",
+        Arc::new(InMemory::new()),
+    )
+    .await
+    .unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let operation = test_support::operation();
+    let ranked = definition();
+    let substring = crate::index_lifecycle::ValidatedSubstringIndexDefinition::property(
+        IndexElementKind::Node,
+        "Document",
+        "body",
+        helix_grep::gram::Scheme::V1,
+    )
+    .unwrap();
+    let substring = crate::index_lifecycle::text::TextLifecycleDefinition::Substring(&substring);
+    let scope = DataScope::LegacyUnscoped;
+    let partition = TextPartition::Unpartitioned;
+    let (root_typed, root_key) = root_key(scope, &operation, &partition);
+    transaction
+        .put(root_key, root_value(&operation, partition.clone(), 0, 0))
+        .unwrap();
+    let entity = index_keys::IndexEntity {
+        kind: IndexElementKind::Node,
+        id: IndexEntityId::new(23),
+    };
+    transaction
+        .put(
+            scoped_key(
+                scope,
+                index_keys::ScopedKey::TextEntityState(index_keys::TextEntityStateKey {
+                    root: root_typed,
+                    entity,
+                }),
+            ),
+            index_values::encode_text_entity_state(&work::TextEntityStateValue {
+                index_id: operation.index_id(),
+                generation: operation.generation(),
+                partition,
+                entity_kind: entity.kind,
+                entity_id: entity.id,
+                logical_version: TextLogicalVersion::initial(),
+                live: true,
+            }),
+        )
+        .unwrap();
+    let limits = test_support::batch_limits(u64::MAX, u64::MAX, u64::MAX);
+    let validate = |definition, progress| {
+        let transaction = &transaction;
+        let operation = &operation;
+        async move {
+            let ValidationSelection::Database(selected) =
+                select(transaction, scope, operation, definition, &progress, limits)
+                    .await
+                    .unwrap()
+            else {
+                panic!("root and entity-state validation is database-only")
+            };
+            let result = selected.stage(transaction).await.unwrap();
+            (selected.diagnostic.check, result)
+        }
+    };
+
+    let (_, result) = validate(substring, root_progress(OperationCounters::default())).await;
+    assert!(
+        matches!(result, IndexOperationStepResult::Progressed(_)),
+        "{result:?}"
+    );
+
+    // A live ranked state needs its statistics marker; a live substring
+    // state has none, and the exhausted lane then finds no statistics row.
+    // A live state needs a non-empty manifest.
+    let (_, root_key) = self::root_key(scope, &operation, &TextPartition::Unpartitioned);
+    transaction
+        .put(
+            root_key,
+            root_value(&operation, TextPartition::Unpartitioned, 1, 1),
+        )
+        .unwrap();
+    let (check, result) = validate(
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&ranked),
+        entity_progress(OperationCounters::default()),
+    )
+    .await;
+    assert_eq!(check, Some("entity_statistics_missing"));
+    assert!(matches!(result, IndexOperationStepResult::Blocked(_)));
+    let (_, result) = validate(substring, entity_progress(OperationCounters::default())).await;
+    let progress = entity_state_progress(result);
+    let (check, result) = validate(
+        substring,
+        TextManifestValidationProgress::EntityStates(progress.clone()),
+    )
+    .await;
+    assert_eq!(check, Some("build_artifact_remaining"));
+    assert!(
+        !matches!(result, IndexOperationStepResult::Blocked(_)),
+        "{result:?}"
+    );
+
+    for kind in [
+        index_keys::RecordKind::TextCorpusStatistics,
+        index_keys::RecordKind::TextTermStatistics,
+        index_keys::RecordKind::TextStatisticsEntity,
+    ] {
+        let mut key = generation_prefix(scope, kind, &operation).to_vec();
+        key.extend_from_slice(&[0x5a; 8]);
+        transaction.put(&key, b"statistics").unwrap();
+        let (check, result) = validate(
+            substring,
+            TextManifestValidationProgress::EntityStates(progress.clone()),
+        )
+        .await;
+        assert_eq!(check, Some("substring_statistics_present"), "{kind:?}");
+        assert!(
+            matches!(
+                result,
+                IndexOperationStepResult::Blocked(IndexOperationBlocker::InvariantViolation)
+            ),
+            "{kind:?}: {result:?}"
+        );
+        transaction.delete(&key).unwrap();
+    }
 }

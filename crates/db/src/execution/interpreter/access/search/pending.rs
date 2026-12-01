@@ -352,6 +352,8 @@ impl PendingSelection {
                             PendingValue::Text(Arc::clone(&document.text)),
                         )
                     }),
+                    // Ids only: a substring overlay reads the record.
+                    PendingEntityState::Substring => None,
                 },
             })
             .collect::<Vec<_>>();
@@ -833,6 +835,53 @@ impl<'db> ExecutionContext<'db> {
         Ok((!selection.entities.is_empty()).then_some(selection))
     }
 
+    /// Every entity of the substring generation `target` whose queued work
+    /// is not yet published in the request's stable view, together with the
+    /// entities the request's own write transaction changed.
+    ///
+    /// Always strong and unbounded (design D6): substring operations name
+    /// only their entity, so the overlay is ids. A request outside any view
+    /// fails rather than answer without its pending work.
+    pub(super) async fn substring_pending_ids(
+        &self,
+        target: QueueTarget,
+    ) -> Result<Arc<RoaringTreemap>> {
+        let (source, active) = if let Some(active) = self.active_write_tx() {
+            (QueueSource::Transaction(&active.txn), Some(active))
+        } else if let Some(view) = self.request_read_view() {
+            (QueueSource::View(view), None)
+        } else {
+            return Err(HelixDbError::InvariantViolation(
+                "substring pending read escaped its request read view".to_string(),
+            ));
+        };
+        let CommittedRead::Selected(committed) = self
+            .committed_pending(
+                source,
+                target,
+                QueueFamily::Substring,
+                SearchConsistency::Strong,
+            )
+            .await?
+        else {
+            return Err(HelixDbError::InvariantViolation(
+                "an unbounded substring overlay reported a vector bound".to_string(),
+            ));
+        };
+        let selection = match active {
+            Some(active) => PendingSelection::overlaid(
+                target,
+                committed,
+                active
+                    .index_context
+                    .queued_mutations()
+                    .pending_entities(target),
+            ),
+            None => PendingSelection::new(target, SearchConsistency::Strong, committed),
+        };
+        Ok(selection.superseded)
+    }
+
     /// The committed pending entities of `target` a search under
     /// `consistency` overlays, read through `read` once per request view
     /// ([`PendingSets`]) and decoded on the blocking pool.
@@ -854,7 +903,7 @@ impl<'db> ExecutionContext<'db> {
             (SearchConsistency::Strong, QueueFamily::Vector) => {
                 tuning.strong_vector_search_max_pending_bytes().get()
             }
-            (SearchConsistency::Strong, QueueFamily::Text) => u64::MAX,
+            (SearchConsistency::Strong, QueueFamily::Text | QueueFamily::Substring) => u64::MAX,
         };
         let load = async move {
             let read_at = self.db.pending_text_analyses().now();
@@ -905,7 +954,11 @@ impl<'db> ExecutionContext<'db> {
                             limit: budget,
                         });
                     }
-                    (SearchConsistency::Strong, QueueFamily::Text, Some(_)) => {
+                    (
+                        SearchConsistency::Strong,
+                        QueueFamily::Text | QueueFamily::Substring,
+                        Some(_),
+                    ) => {
                         return Err(HelixDbError::InvariantViolation(
                             "an unbounded strong text overlay left pending work out".to_string(),
                         ));
@@ -955,6 +1008,10 @@ fn latest_value(payload: &QueuedPayload) -> Option<(TextPartition, PendingValue)
                 PendingValue::Text(replacement.shared_text()),
             )
         }),
+        // A substring operation names only its entity; whoever overlays it
+        // re-reads the record. No vector or text search reads its queue: the
+        // family check above refuses one that does.
+        QueuedPayload::Substring => None,
     }
 }
 
@@ -2204,6 +2261,7 @@ mod tests {
         match family {
             QueueFamily::Vector => ("embedding", PropertyInput::from(vec![position, 0.0])),
             QueueFamily::Text => ("body", PropertyInput::from(format!("shared {position}"))),
+            QueueFamily::Substring => unreachable!("vector and text searches only"),
         }
     }
 
@@ -2214,6 +2272,7 @@ mod tests {
                 traversal::g().vector_search_nodes("Doc", "embedding", vec![position, 0.0], 2, None)
             }
             QueueFamily::Text => traversal::g().text_search_nodes("Doc", "body", "shared", 2, None),
+            QueueFamily::Substring => unreachable!("vector and text searches only"),
         };
         insert(vec![indexed(family, position)]).var_as("nearest", ranked)
     }

@@ -452,6 +452,9 @@ fn validate_owner(record: &IndexRecordV2, queue: &DiscoveredQueue) -> Result<()>
         ValidatedDynamicIndexDefinition::Text(definition) => {
             (QueueFamily::Text, definition.element_kind())
         }
+        ValidatedDynamicIndexDefinition::Substring(definition) => {
+            (QueueFamily::Substring, definition.element_kind())
+        }
         ValidatedDynamicIndexDefinition::Secondary(_) => {
             return Err(HelixDbError::IndexCatalogCorruption(format!(
                 "secondary index {} owns an operation queue",

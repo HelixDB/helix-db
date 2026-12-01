@@ -1,4 +1,4 @@
-//! Immutable vector/text index-operation queue values.
+//! Immutable vector/text/substring index-operation queue values.
 //!
 //! One SlateDB key per `(scope, logical index, generation)` holds every
 //! committed-but-unpublished operation for that generation. Producers append
@@ -44,17 +44,19 @@
 //!
 //! ```text
 //! value      := version:u8(0x01) kind:u8(0x14) family:u8 removes inserts
-//! family     := 0x01 vector | 0x02 text
+//! family     := 0x01 vector | 0x02 text | 0x03 substring
 //! removes    := count:varint operation_id{count}        (strictly ascending)
 //! inserts    := count:varint insert{count}              (storage commit order)
 //! insert     := mode:u8 operation_id body_len:varint body
 //! mode       := 0x01 insert-if-absent | 0x02 unconditional set
 //! operation_id := 16 bytes, big-endian u128 with bit 127 clear
 //! body       := entity_kind:u8 entity_id:varint payload
-//! payload    := vector_payload | text_payload           (selected by family)
+//! payload    := vector_payload | text_payload | substring_payload
+//!                                                       (selected by family)
 //! vector_payload := previous:optional_partition replacement:vector_replacement
 //! vector_replacement := 0x00 | 0x01 partition dimension:varint f32_be{dimension}
 //! text_payload := 0x00 | 0x01 partition length:varint utf8{length}
+//! substring_payload := ε    (zero bytes: consumers re-read the record)
 //! optional_partition := 0x00 | partition
 //! partition  := 0x01 unpartitioned | 0x02 length:varint tenant_bytes{length}
 //! ```
@@ -121,10 +123,10 @@ const MAX_VARINT_LEN: usize = 10;
 const MAX_PARTITION_LEN: usize = 16 * 1024 * 1024;
 const OPERATION_TOKEN_BIT: u128 = 1 << 127;
 /// Smallest record an operation retains: mode, identity, a one-byte body
-/// length, and a text deletion of an entity whose ID is one varint byte
-/// (entity kind, ID, absent replacement). A vector deletion adds an absent
-/// previous partition.
-pub(crate) const MIN_RETAINED_RECORD_LEN: usize = MODE_LEN + OPERATION_ID_LEN + 1 + 3;
+/// length, and a substring operation on an entity whose ID is one varint
+/// byte (entity kind, ID, empty payload). A text deletion adds an absent
+/// replacement, and a vector deletion an absent previous partition too.
+pub(crate) const MIN_RETAINED_RECORD_LEN: usize = MODE_LEN + OPERATION_ID_LEN + 1 + 2;
 /// Upper bound on the bytes of a value that are not records: the header and
 /// both counts.
 const MAX_VALUE_FRAMING_LEN: usize = HEADER_LEN + 2 * MAX_VARINT_LEN;
@@ -201,6 +203,8 @@ pub(crate) enum QueueFamily {
     Vector = 0x01,
     /// Text operations.
     Text = 0x02,
+    /// Substring operations: the entity only, with no payload.
+    Substring = 0x03,
 }
 
 impl QueueFamily {
@@ -208,6 +212,7 @@ impl QueueFamily {
         match value {
             0x01 => Ok(Self::Vector),
             0x02 => Ok(Self::Text),
+            0x03 => Ok(Self::Substring),
             unknown => Err(EncodingError::Custom(format!(
                 "unknown queued operation family {unknown:#04x}"
             ))),
@@ -310,6 +315,9 @@ pub(crate) enum QueuedPayload {
     Vector(QueuedVectorPayload),
     /// Text payload.
     Text(QueuedTextPayload),
+    /// Substring operation. It carries no text: every consumer re-reads the
+    /// entity's record at its own snapshot.
+    Substring,
 }
 
 impl QueuedPayload {
@@ -318,6 +326,7 @@ impl QueuedPayload {
         match self {
             Self::Vector(_) => QueueFamily::Vector,
             Self::Text(_) => QueueFamily::Text,
+            Self::Substring => QueueFamily::Substring,
         }
     }
 }
@@ -950,6 +959,7 @@ fn body_encoded_len(operation: &QueuedOperation) -> usize {
                         + replacement.text.len()
                 })
         }
+        QueuedPayload::Substring => 0,
     };
     entity + payload
 }
@@ -984,6 +994,7 @@ fn put_body(bytes: &mut Vec<u8>, operation: &QueuedOperation) {
             }
             None => bytes.put_u8(0x00),
         },
+        QueuedPayload::Substring => {}
     }
 }
 
@@ -1069,6 +1080,7 @@ fn decode_body(
             };
             QueuedPayload::Text(QueuedTextPayload { replacement })
         }
+        QueueFamily::Substring => QueuedPayload::Substring,
     };
     cursor.finish("queued operation body")?;
     Ok(QueuedOperation {

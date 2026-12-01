@@ -74,6 +74,7 @@ pub(in crate::analysis) fn has_candidate(predicate: &expr::Predicate) -> bool {
         | Predicate::StartsWith { .. }
         | Predicate::EndsWith { .. }
         | Predicate::Contains { .. }
+        | Predicate::Matches { .. }
         | Predicate::IsIn { .. }
         | Predicate::And { .. }
         | Predicate::Or { .. }

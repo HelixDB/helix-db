@@ -15,6 +15,8 @@ pub enum PhysicalStreamOp {
     Distinct,
     /// Row-preserving node secondary-index membership.
     IndexMembership,
+    /// Row-preserving exact-text or regex filter.
+    Grep,
     /// Graph expansion.
     Expand,
     /// Traversal-scoped vector ranking.

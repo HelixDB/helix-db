@@ -4,6 +4,7 @@ import {
   CypherExplanation,
   CypherResponse,
   DateTime,
+  GrepPattern,
   ParamSchema,
   QueryParamType,
   QueryRequest,
@@ -113,6 +114,12 @@ writeBatch().toQueryJson(writeParams, { values: [], rows: [{ n: 1 }], optional: 
 
 // @ts-expect-error an omittable field still rejects an undeclared one beside it
 writeBatch().toQueryJson(writeParams, { values: [], rows: [], optional: [{ extra: 1 }] });
+
+readBatch().varAs("hits", g().nWithLabel("Doc").grep("Doc", "body", GrepPattern.regex("a+")).limit(5));
+readBatch().varAs("hits", g().eWithLabel("CITES").grep("CITES", "note", GrepPattern.literalParam("needle").caseInsensitive()));
+
+// @ts-expect-error grep needs a node or edge stream
+g().grep("Doc", "body", GrepPattern.literal("x"));
 
 // @ts-expect-error write traversal is rejected by read batches
 readBatch().varAs("created", g().addN("User", {}));

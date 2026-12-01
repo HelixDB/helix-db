@@ -50,6 +50,9 @@ pub enum QueryErrorCode {
     InvalidSearchResultCountExpression,
     /// A search query input has the wrong shape.
     InvalidSearchInput,
+    /// A grep pattern is malformed, too large, not a string, or can match
+    /// the empty string.
+    InvalidGrepPattern,
     /// A batch condition minimum size is zero.
     InvalidBatchConditionMinSize,
     /// The first batch entry requires a previous result.
@@ -382,7 +385,8 @@ impl QueryErrorCode {
             | Self::InvalidVectorDimension
             | Self::InvalidVectorComponent
             | Self::VectorComponentMagnitudeExceeded
-            | Self::ZeroNormCosineVector => QueryFailureClass::InvalidRequest,
+            | Self::ZeroNormCosineVector
+            | Self::InvalidGrepPattern => QueryFailureClass::InvalidRequest,
             Self::InternalPlannerError
             | Self::UnsupportedEdgeAllTarget
             | Self::NonLiteralIndexExpression
@@ -473,6 +477,7 @@ impl QueryErrorCode {
         Self::InvalidSearchResultCount,
         Self::InvalidSearchResultCountExpression,
         Self::InvalidSearchInput,
+        Self::InvalidGrepPattern,
         Self::InvalidBatchConditionMinSize,
         Self::InvalidInitialBatchCondition,
         Self::DuplicatePropertyAssignment,
@@ -568,6 +573,7 @@ impl QueryErrorCode {
             Self::InvalidSearchResultCount => "invalid_search_result_count",
             Self::InvalidSearchResultCountExpression => "invalid_search_result_count_expression",
             Self::InvalidSearchInput => "invalid_search_input",
+            Self::InvalidGrepPattern => "invalid_grep_pattern",
             Self::InvalidBatchConditionMinSize => "invalid_batch_condition_min_size",
             Self::InvalidInitialBatchCondition => "invalid_initial_batch_condition",
             Self::DuplicatePropertyAssignment => "duplicate_property_assignment",
@@ -767,6 +773,7 @@ mod tests {
             (QueryErrorCode::NodeNotFound, Class::NotFound),
             (QueryErrorCode::IndexNotFound, Class::NotFound),
             (QueryErrorCode::UnboundParameter, Class::InvalidRequest),
+            (QueryErrorCode::InvalidGrepPattern, Class::InvalidRequest),
             (
                 QueryErrorCode::InvalidVectorDimension,
                 Class::InvalidRequest,

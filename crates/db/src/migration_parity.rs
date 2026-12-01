@@ -950,6 +950,26 @@ fn parity_definition(
                 definition.positions_enabled().to_string(),
             );
         }
+        crate::index_lifecycle::ValidatedDynamicIndexDefinition::Substring(definition) => {
+            fields.insert("family".to_string(), "substring".to_string());
+            fields.insert(
+                "element_kind".to_string(),
+                format!("{:?}", definition.element_kind()),
+            );
+            fields.insert("label".to_string(), definition.label().as_str().to_string());
+            fields.insert(
+                "source".to_string(),
+                match definition.source() {
+                    crate::index_lifecycle::SubstringSource::Property(property) => {
+                        format!("property:{property}")
+                    }
+                    crate::index_lifecycle::SubstringSource::AllStrings => {
+                        "all_strings".to_string()
+                    }
+                },
+            );
+            fields.insert("scheme".to_string(), definition.scheme().byte().to_string());
+        }
     }
     fields
 }

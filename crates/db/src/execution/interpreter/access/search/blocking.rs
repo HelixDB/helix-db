@@ -11,7 +11,7 @@ use super::*;
 
 /// Lets blocking search work stop once nobody needs its result.
 #[derive(Debug)]
-pub(super) struct BlockingProbe {
+pub(in crate::execution::interpreter) struct BlockingProbe {
     control: crate::execution_control::ExecutionControl,
     abandoned: Arc<AtomicBool>,
 }
@@ -22,7 +22,7 @@ impl BlockingProbe {
     ///
     /// An abandoned result is never observed, so the error it returns only
     /// ends the work early.
-    pub(super) fn check(&self) -> Result<()> {
+    pub(in crate::execution::interpreter) fn check(&self) -> Result<()> {
         self.control.check()?;
         if self.abandoned.load(Ordering::Relaxed) {
             return Err(HelixDbError::QueryDeadlineExceeded);
@@ -48,7 +48,7 @@ impl Drop for AbandonOnDrop {
 /// [`BlockingProbe::check`] between bounded steps; it then stops at the next
 /// one. Errors from `work` propagate unchanged, and a panic in it fails the
 /// request with an invariant violation instead of unwinding an async worker.
-pub(super) async fn run_blocking<T, Work>(
+pub(in crate::execution::interpreter) async fn run_blocking<T, Work>(
     control: &crate::execution_control::ExecutionControl,
     work: Work,
 ) -> Result<T>

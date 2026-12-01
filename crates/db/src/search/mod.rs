@@ -11,6 +11,7 @@
 //! Use those typed codecs rather than constructing keys from layout sketches.
 //! [`crate::index_lifecycle`] owns catalog and generation validity.
 
+pub(crate) mod substring;
 pub mod text;
 pub mod vector;
 

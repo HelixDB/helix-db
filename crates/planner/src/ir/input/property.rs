@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use super::super::{ExprPlan, ExprPlanError};
 
 /// Invalid runtime property-input expression payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PropertyInputExprPlanError {
     /// Static literal was supplied through the runtime expression arm.
     StaticLiteral,

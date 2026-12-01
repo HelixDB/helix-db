@@ -34,6 +34,12 @@ pub enum ExecOp {
     },
     /// Residual predicate filter.
     Filter { predicate: ir::PredicatePlan },
+    /// Row-preserving exact-text or regex filter; kept rows gain
+    /// `$match_count` and `$matches`.
+    Grep {
+        /// Validated grep plan.
+        plan: Box<ir::GrepPlan>,
+    },
     /// Row-preserving node secondary-index membership filter.
     IndexMembership {
         /// Membership set, label, and fallback predicate.

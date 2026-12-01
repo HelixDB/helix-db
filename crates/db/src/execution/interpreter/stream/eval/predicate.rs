@@ -13,6 +13,9 @@ impl ExecutionContext<'_> {
             Err(ir::ExprPlanError::EmptyPredicateSet { op }) => {
                 return Ok(op == ir::PredicateSetOp::And)
             }
+            Err(ir::ExprPlanError::InvalidGrepPattern { message }) => {
+                return Err(HelixDbError::InvalidGrepPattern(message))
+            }
             Err(error) => return Err(HelixDbError::Query(format!("predicate {error}"))),
         };
         self.eval_predicate_plan(row, &plan).await

@@ -5,10 +5,12 @@ from typing import Any
 from helixdb import (
     AggregateFunction,
     BatchCondition,
+    BindingProjection,
     CompareOp,
     DateTime,
     EdgeRef,
     Expr,
+    GrepPattern,
     IndexSpec,
     NodeRef,
     Order,
@@ -1206,6 +1208,328 @@ def base_runtime_fixtures() -> list[RuntimeFixture]:
                         "set_node_targets",
                     ]
                 )
+            ),
+        ),
+        *_grep_runtime_fixtures(),
+    ]
+
+
+def _grep_runtime_fixtures() -> list[RuntimeFixture]:
+    """Grep and ``matches`` over a small paper graph; see the Rust generator for the table."""
+
+    def paper(pmcid: str, title: str) -> Traversal:
+        return g().add_n(
+            "ParityPaper",
+            [("pmcid", PropertyInput.value(pmcid)), ("title", PropertyInput.value(title))],
+        )
+
+    def paragraph(label: str, section: str, ordinal: int, text: PropertyValue | None) -> Traversal:
+        properties = [
+            ("section_type", PropertyInput.value(section)),
+            ("ordinal", PropertyInput.value(ordinal)),
+        ]
+        if text is not None:
+            properties.append(("text", PropertyInput.value(text)))
+        return g().add_n(label, properties)
+
+    def text(value: str) -> PropertyValue:
+        return PropertyValue.string(value)
+
+    def link(source: str, label: str, target: str) -> Traversal:
+        return g().n(NodeRef.var(source)).add_e(label, NodeRef.var(target), [])
+
+    def paragraphs() -> Traversal:
+        return g().n_with_label("ParityPaper").out("HAS_PARAGRAPH")
+
+    corpus = (
+        write_batch()
+        .var_as("paper_a", paper("PMC100", "olaparib trial registry evidence"))
+        .var_as("paper_b", paper("PMC200", "olaparib background review"))
+        .var_as(
+            "a0",
+            paragraph(
+                "ParityParagraph",
+                "METHODS",
+                0,
+                text("Patients were enrolled (NCT01234567) between March and May."),
+            ),
+        )
+        .var_as(
+            "a1",
+            paragraph(
+                "ParityParagraph",
+                "RESULTS",
+                1,
+                text("The variant c.68_69delAG was found; also c.5266dupC."),
+            ),
+        )
+        .var_as(
+            "a2",
+            paragraph(
+                "ParityParagraph", "RESULTS", 2, text("No variants. cX68_69delAG is a decoy.")
+            ),
+        )
+        .var_as(
+            "a3",
+            paragraph(
+                "ParityParagraph", "DISCUSSION", 3, text("Café 😀 NCT07654321 and nct00000001.")
+            ),
+        )
+        .var_as("a4", paragraph("ParityParagraph", "RESULTS", 4, None))
+        .var_as("b0", paragraph("ParityParagraph", "METHODS", 0, PropertyValue.i64(42)))
+        .var_as(
+            "b1",
+            paragraph(
+                "ParityParagraph",
+                "RESULTS",
+                1,
+                text("BRCA1 c.68_69delAG c.68_69delAG c.68_69delAG"),
+            ),
+        )
+        .var_as("b2", paragraph("ParityFigure", "RESULTS", 2, text("c.68_69delAG in a figure")))
+        .var_as(
+            "cites",
+            g()
+            .n(NodeRef.var("paper_a"))
+            .add_e(
+                "CITES",
+                NodeRef.var("paper_b"),
+                [("note", PropertyInput.value("cites NCT01234567"))],
+            ),
+        )
+    )
+    for paper_var, row in [
+        ("paper_a", "a0"),
+        ("paper_a", "a1"),
+        ("paper_a", "a2"),
+        ("paper_a", "a3"),
+        ("paper_a", "a4"),
+        ("paper_b", "b0"),
+        ("paper_b", "b1"),
+        ("paper_b", "b2"),
+    ]:
+        corpus = corpus.var_as(f"{paper_var}_{row}", link(paper_var, "HAS_PARAGRAPH", row))
+    for source, target in [("a0", "a1"), ("a1", "a2"), ("a2", "a3"), ("a3", "a4"), ("b0", "b1")]:
+        corpus = corpus.var_as(f"{source}_{target}", link(source, "NEXT", target))
+    grep_params = [("pattern", r"NCT\d{8}"), ("needle", "DELAG")]
+    grep_param_types = [
+        ("pattern", QueryParamType.string()),
+        ("needle", QueryParamType.string()),
+    ]
+
+    return [
+        (
+            "033-write-grep-corpus",
+            QueryRequest.write(corpus.returning(["paper_a", "paper_b", "cites"])),
+        ),
+        (
+            "034-write-grep-text-index",
+            QueryRequest.write(
+                write_batch()
+                .var_as(
+                    "paper_text",
+                    g().create_text_index_nodes("ParityPaper", "title", None),
+                )
+                .returning(["paper_text"])
+            ),
+        ),
+        (
+            "035-read-grep-steps",
+            _with_params(
+                QueryRequest.read(
+                    read_batch()
+                    .var_as(
+                        "regex",
+                        paragraphs().grep(
+                            "ParityParagraph", "text", GrepPattern.regex(r"c\.\d+_\d+del[ACGT]+")
+                        ),
+                    )
+                    .var_as(
+                        "literal",
+                        paragraphs()
+                        .grep("ParityParagraph", "text", GrepPattern.literal("c.68_69delAG"))
+                        .count(),
+                    )
+                    .var_as(
+                        "dot_regex",
+                        paragraphs()
+                        .grep("ParityParagraph", "text", GrepPattern.regex("c.68_69delAG"))
+                        .count(),
+                    )
+                    .var_as(
+                        "figures",
+                        paragraphs().grep(
+                            "ParityFigure", "text", GrepPattern.literal("c.68_69delAG")
+                        ),
+                    )
+                    .var_as(
+                        "case_insensitive",
+                        paragraphs().grep(
+                            "ParityParagraph",
+                            "text",
+                            GrepPattern.regex(r"nct\d{8}").case_insensitive(),
+                        ),
+                    )
+                    .var_as(
+                        "regex_param",
+                        paragraphs().grep(
+                            "ParityParagraph", "text", GrepPattern.regex_param("pattern")
+                        ),
+                    )
+                    .var_as(
+                        "literal_param",
+                        paragraphs()
+                        .grep(
+                            "ParityParagraph",
+                            "text",
+                            GrepPattern.literal_param("needle").case_insensitive(),
+                        )
+                        .count(),
+                    )
+                    .var_as(
+                        "busy",
+                        paragraphs()
+                        .grep("ParityParagraph", "text", GrepPattern.literal("c.68_69delAG"))
+                        .where(Predicate.gt("$match_count", 1))
+                        .count(),
+                    )
+                    .var_as(
+                        "first_two",
+                        paragraphs()
+                        .grep("ParityParagraph", "text", GrepPattern.regex(r"\d{4,}"))
+                        .limit(2),
+                    )
+                    .var_as(
+                        "edges",
+                        g()
+                        .e_with_label("CITES")
+                        .grep("CITES", "note", GrepPattern.regex(r"NCT\d{8}")),
+                    )
+                    .returning(
+                        [
+                            "regex",
+                            "literal",
+                            "dot_regex",
+                            "figures",
+                            "case_insensitive",
+                            "regex_param",
+                            "literal_param",
+                            "busy",
+                            "first_two",
+                            "edges",
+                        ]
+                    )
+                ),
+                grep_params,
+                grep_param_types,
+            ),
+        ),
+        (
+            "036-read-matches-predicate",
+            _with_params(
+                QueryRequest.read(
+                    read_batch()
+                    .var_as(
+                        "where_regex",
+                        g()
+                        .n_with_label("ParityParagraph")
+                        .where(Predicate.matches("text", GrepPattern.regex(r"NCT\d{8}")))
+                        .value_map(["ordinal", "section_type"]),
+                    )
+                    .var_as(
+                        "not_matches",
+                        g()
+                        .n_with_label("ParityParagraph")
+                        .where(
+                            Predicate.not_(
+                                Predicate.matches("text", GrepPattern.literal("c.68_69delAG"))
+                            )
+                        )
+                        .count(),
+                    )
+                    .var_as(
+                        "or_matches",
+                        g()
+                        .n_with_label("ParityParagraph")
+                        .where(
+                            Predicate.or_(
+                                [
+                                    Predicate.matches("text", GrepPattern.regex("dup[ACGT]")),
+                                    Predicate.matches("text", GrepPattern.literal("decoy")),
+                                ]
+                            )
+                        )
+                        .count(),
+                    )
+                    .var_as(
+                        "source_matches",
+                        g()
+                        .n_where(
+                            SourcePredicate.and_(
+                                [
+                                    SourcePredicate.eq("$label", "ParityParagraph"),
+                                    SourcePredicate.matches(
+                                        "text",
+                                        GrepPattern.literal_param("needle").case_insensitive(),
+                                    ),
+                                ]
+                            )
+                        )
+                        .count(),
+                    )
+                    .var_as(
+                        "edge_matches",
+                        g()
+                        .e_with_label("CITES")
+                        .where(Predicate.matches("note", GrepPattern.regex_param("pattern")))
+                        .count(),
+                    )
+                    .returning(
+                        [
+                            "where_regex",
+                            "not_matches",
+                            "or_matches",
+                            "source_matches",
+                            "edge_matches",
+                        ]
+                    )
+                ),
+                grep_params,
+                grep_param_types,
+            ),
+        ),
+        # Bind after grep so the hit keeps its match annotations.
+        (
+            "037-read-grep-context-recipe",
+            QueryRequest.read(
+                read_batch()
+                .var_as(
+                    "evidence",
+                    g()
+                    .text_search_nodes("ParityPaper", "title", "olaparib", 5)
+                    .bind("paper")
+                    .out("HAS_PARAGRAPH")
+                    .where(Predicate.is_in("section_type", ["METHODS", "RESULTS"]))
+                    .grep(
+                        "ParityParagraph",
+                        "text",
+                        GrepPattern.regex(r"NCT\d{8}|c\.\d+_\d+del[ACGT]+"),
+                    )
+                    .limit(20)
+                    .bind("hit")
+                    .union([sub().in_("NEXT"), sub(), sub().out("NEXT")])
+                    .project_bindings(
+                        [
+                            BindingProjection.binding("paper", "pmcid", "pmcid"),
+                            BindingProjection.binding("hit", "$id", "hit"),
+                            BindingProjection.binding("hit", "$match_count", "match_count"),
+                            BindingProjection.binding("hit", "$matches", "matches"),
+                            BindingProjection.current("$id", "paragraph"),
+                            BindingProjection.current("ordinal", "ordinal"),
+                        ]
+                    ),
+                )
+                .returning(["evidence"])
             ),
         ),
     ]

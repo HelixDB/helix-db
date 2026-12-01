@@ -61,6 +61,7 @@ pub(crate) fn prune_borrowed(
         | Predicate::StartsWith { .. }
         | Predicate::EndsWith { .. }
         | Predicate::Contains { .. }
+        | Predicate::Matches { .. }
         | Predicate::IsIn { .. }
         | Predicate::And { .. }
         | Predicate::Or { .. }

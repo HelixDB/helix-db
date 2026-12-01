@@ -33,6 +33,7 @@ fn eval(expression: &E) -> r::Result<V> {
         max_collection_items: 100,
         memory: r::EvaluationMemory::new(16_384),
         statement_time: NOW,
+        regexes: &r::RegexCache::default(),
     }
     .eval(expression)
 }
@@ -585,6 +586,7 @@ fn or_null_conversions_are_null_where_strict_conversions_fail() {
         max_collection_items: 100,
         memory: r::EvaluationMemory::new(size_of::<V>() + 2),
         statement_time: NOW,
+        regexes: &r::RegexCache::default(),
     }
     .eval(&E::Function(
         F::ToStringOrNull,
@@ -644,6 +646,7 @@ fn to_string_renders_the_native_response_text() {
         max_collection_items: 100,
         memory: r::EvaluationMemory::new(size_of::<V>()),
         statement_time: NOW,
+        regexes: &r::RegexCache::default(),
     }
     .eval(&E::Function(
         F::ToString,

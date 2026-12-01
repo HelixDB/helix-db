@@ -332,7 +332,7 @@ pub(crate) fn validate_split_bundle_file(
     Ok(parsed.total_size_bytes)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "index-lifecycle-testing"))]
 pub(crate) fn open_split_directory_from_bytes(
     bytes: Vec<u8>,
 ) -> Result<TextSplitDirectory, HelixDbError> {

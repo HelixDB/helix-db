@@ -377,6 +377,7 @@ async fn active_text_limits_preserve_the_shared_code_message_and_input_classific
         ActiveTextMutationResource::SplitBytes,
         ActiveTextMutationResource::RetainedSplitBytes,
         ActiveTextMutationResource::ManifestPageBytes,
+        ActiveTextMutationResource::SubstringDocumentBytes,
     ] {
         let error = || {
             QueryServiceError::Db(HelixDbError::ActiveTextMutationLimitExceeded {

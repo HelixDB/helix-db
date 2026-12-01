@@ -106,6 +106,11 @@ pub enum NodeAccessPlan {
     /// matches when some branch holds and accepts it. Every branch reads an
     /// index-only set, so no branch scans.
     BranchResidualUnion(NodeResidualBranches),
+    /// The scope's rows its residual accepts, with substring-index
+    /// candidates for the residual's substring conjuncts (see
+    /// [`ir::SubstringFilterPlan`]). Exact as a whole, like
+    /// `ScanThenFilter` over the same scope and residual.
+    SubstringFilter(ir::SubstringFilterPlan<NodeAccessSourcePlan>),
 }
 
 impl AsRef<NodeAccessPlan> for NodeAccessPlan {

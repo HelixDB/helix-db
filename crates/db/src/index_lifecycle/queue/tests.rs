@@ -657,10 +657,12 @@ async fn byte_backpressure_accepts_the_limit_and_rejects_one_byte_more() {
 }
 
 /// The smallest accepted retained-byte ceiling is exactly the charge of the
-/// smallest real operation, a text deletion of a node whose ID encodes in
-/// one byte: it admits one such deletion and nothing larger.
+/// smallest operation, a substring operation on an entity whose ID encodes in
+/// one byte. A text deletion of such a node retains one byte more (its absent
+/// replacement): a ceiling of exactly its charge admits one such deletion and
+/// nothing larger.
 #[tokio::test]
-async fn smallest_ceiling_admits_exactly_one_smallest_operation() {
+async fn a_ceiling_of_one_text_deletion_admits_exactly_one() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let db = open(
         "queue-smallest-ceiling",
@@ -697,7 +699,7 @@ async fn smallest_ceiling_admits_exactly_one_smallest_operation() {
     );
     db.close().await.unwrap();
 
-    let smallest = IndexOperationQueueTuning::MIN_RETAINED_BYTES;
+    let smallest = IndexOperationQueueTuning::MIN_RETAINED_BYTES + 1;
     let tuning = IndexOperationQueueTuning::default()
         .with_max_retained_bytes(NonZeroU64::new(smallest).unwrap())
         .unwrap();
@@ -727,7 +729,7 @@ async fn smallest_ceiling_admits_exactly_one_smallest_operation() {
             traversal::g().n(NodeRef::from(ids[0])).drop(),
         )))
         .await
-        .expect("the smallest operation fills the smallest ceiling exactly");
+        .expect("the smallest text operation fills its ceiling exactly");
     let deletions = queue(&reopened, QueueFamily::Text)
         .await
         .unwrap()

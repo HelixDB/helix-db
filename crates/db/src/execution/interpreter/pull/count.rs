@@ -177,6 +177,7 @@ impl<'a> Program<'a> {
             C::IndexMembership { input, plan } => {
                 apply(input, exec::ExecOp::IndexMembership { plan: plan.clone() })
             }
+            C::Grep { input, plan } => apply(input, exec::ExecOp::Grep { plan: plan.clone() }),
             C::Expand { input, plan } => apply(input, exec::ExecOp::Expand { plan: plan.clone() }),
             C::Order { input, plan } => apply(input, exec::ExecOp::Order { plan: plan.clone() }),
             C::VectorSearch { input, plan } => {

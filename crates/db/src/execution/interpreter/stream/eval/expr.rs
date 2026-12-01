@@ -19,6 +19,9 @@ impl ExecutionContext<'_> {
             | ir::ExprPlanError::EmptyPredicateSet { .. }) => {
                 HelixDbError::Query(error.to_string())
             }
+            ir::ExprPlanError::InvalidGrepPattern { message } => {
+                HelixDbError::InvalidGrepPattern(message)
+            }
         })?;
         self.eval_expr_plan(row, &plan).await
     }
