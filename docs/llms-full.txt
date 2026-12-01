@@ -4578,7 +4578,7 @@ runtime. See [Embedded database](/database/helix-db/start-here/local-development
 
 Page type: Guide
 
-The `ghcr.io/helixdb/helixdb:v0.0.19` image runs the standalone HelixDB server.
+The `ghcr.io/helixdb/helixdb:v0.0.20` image runs the standalone HelixDB server.
 It supports Linux on amd64 and arm64.
 It exposes the same operation-tree request contract used by Helix Cloud at
 `POST /v2/query`; gateway-only Cloud features are not included.
@@ -4622,12 +4622,14 @@ helix start dev             # add --disk --persist to switch an existing project
 The standalone server accepts queries at `http://localhost:6969/v2/query`.
 
 `helix init` saves the CLI's default image tag in `helix.toml`, and a saved tag wins,
-so `helix update` alone does not upgrade an existing project. Set `tag = "v0.0.19"` in
+so `helix update` alone does not upgrade an existing project. Set `tag = "v0.0.20"` in
 its `[local.dev]` block before starting it.
 
 A newer image can upgrade a persisted database's index storage version the first time it
-opens it, and older images then refuse to open that database. v0.0.19 moves it to version 8,
-which v0.0.18 and earlier refuse, and v0.0.10 moved it past what v0.0.9 and earlier read.
+opens it, and older images then refuse to open that database. v0.0.20 moves it to version 9
+when the database's first substring index is created, which v0.0.19 and earlier refuse;
+v0.0.19 moved it to version 8, which v0.0.18 and earlier refuse, and v0.0.10 moved it past
+what v0.0.9 and earlier read.
 Back up the data before changing the tag if you may need to roll back, and when several
 servers share the storage, upgrade readers before the writer.
 ```bash
@@ -4681,7 +4683,7 @@ Memory mode is selected by leaving `HELIX_DATA_DIR`, `S3_BUCKET`, `GCS_BUCKET` a
 ```bash
 docker run --rm --name helixdb \
   -p 127.0.0.1:6969:8080 \
-  ghcr.io/helixdb/helixdb:v0.0.19
+  ghcr.io/helixdb/helixdb:v0.0.20
 ```
 
 The `127.0.0.1:` prefix publishes the port on host loopback only; see
@@ -4754,7 +4756,7 @@ docker run --rm --name helixdb \
   -p 127.0.0.1:6969:8080 \
   -e HELIX_DATA_DIR=/var/lib/helix \
   --mount type=volume,source=helixdb-data,target=/var/lib/helix \
-  ghcr.io/helixdb/helixdb:v0.0.19
+  ghcr.io/helixdb/helixdb:v0.0.20
 ```
 
 Stop the server with `docker stop helixdb`. Starting a new container with the
@@ -4813,7 +4815,7 @@ services:
       retries: 120
 
   helix:
-    image: ghcr.io/helixdb/helixdb:v0.0.19
+    image: ghcr.io/helixdb/helixdb:v0.0.20
     restart: unless-stopped
     depends_on:
       seaweedfs:
@@ -4923,7 +4925,7 @@ docker run --rm --name helixdb \
   -e HELIX_DISK_CACHE_DIR=/var/cache/helix \
   -e HELIX_DISK_CACHE_BYTES=107374182400 \
   -v /data/helix-cache:/var/cache/helix \
-  ghcr.io/helixdb/helixdb:v0.0.19
+  ghcr.io/helixdb/helixdb:v0.0.20
 ```
 
 In Compose, mount a volume at `/var/cache/helix` on the `helix` service, as the
@@ -5771,6 +5773,14 @@ Have a feature request? [Let us know on Discord](https://discord.com/invite/2stg
 # Release notes
 
 Page type: Reference
+
+- **Grep and regex matching.** The `grep` step returns rows whose String property matches a literal or regex, with match counts and spans. The `matches` predicate filters on the same patterns, and Cypher `=~` uses the same matcher. Matching is exact, case-sensitive by default, with `(?i)` for case-insensitive; see [Substring indexes](/database/helix-db/query-guides/substring-indexes).
+- **Substring indexes.** `node_substring` and `edge_substring` index one String property or every String property of a label. `contains`, `matches`, `grep` and Cypher `=~` filters read candidates from the index and verify each one, so results match a full scan. On 200K rows under an equality prefilter, a mid-selectivity substring filter went from 1.35 s to 8 ms. Indexed text above 4 MiB in one property fails the write.
+- **Faster `Values` projections.** Nested projections deserialize only the selected values, and wide projections resolve property names once.
+- **Index DDL durability errors are kept.** When a batch applies an early CREATE and a later statement fails, a failed durability wait is reported instead of being hidden by the statement error.
+- **`addE` returns an edge stream** in the Rust, TypeScript and Python SDKs, and `setProperty` / `removeProperty` keep the stream they were called on.
+- **Dependency updates:** rustls 0.23.46 and its TLS dependencies.
+- **Upgrading:** creating the first substring index publishes storage version 9, and v0.0.19 and earlier then refuse the data (`Unsupported index storage version 9`). Stores without a substring index stay at version 8 and can still roll back to v0.0.19. Take a backup before creating one, upgrade every server before the first CREATE, and keep older images out of rollbacks and standbys once it exists.
 
 - **Every SDK runs Cypher.** TypeScript, Rust, Python and Go run and explain statements; see [Cypher](/database/helix-db/query-guides/cypher).
 - **Search consistency is an SDK option** in every SDK; see [Search consistency](/database/helix-db/query-guides/search-consistency).
@@ -16087,7 +16097,7 @@ live only in the project's `helix.toml`. See
 
 Page type: Guide
 
-Local development runs the prebuilt `ghcr.io/helixdb/helixdb` server container and exposes the standalone server at `POST /v2/query`. Each instance pins its image tag in `helix.toml` (`v0.0.19` for CLI 3.8.0). By default, storage is in-memory. Use `--disk` when you want persistent local data backed by a CLI-managed SeaweedFS volume.
+Local development runs the prebuilt `ghcr.io/helixdb/helixdb` server container and exposes the standalone server at `POST /v2/query`. Each instance pins its image tag in `helix.toml` (`v0.0.20` for CLI 3.9.0). By default, storage is in-memory. Use `--disk` when you want persistent local data backed by a CLI-managed SeaweedFS volume.
 
 ## Prerequisites
 
@@ -16240,7 +16250,7 @@ Each instance is isolated by container name and host port. `helix add local` alw
 ## Upgrading the server image
 
 `helix update` updates the CLI, not your instances' server image. `helix doctor <instance>` names
-the new CLI's tag; then run `helix start dev --image-version v0.0.19 --persist` (an in-memory
+the new CLI's tag; then run `helix start dev --image-version v0.0.20 --persist` (an in-memory
 instance starts empty). See [Image pinning](/cli/configuration#image-pinning). A newer image can
 upgrade persisted data so older images can no longer open it; back up first, see
 [Start with the CLI](/database/helix-db/start-here/local-development/local-server#start-with-the-cli).
@@ -16439,12 +16449,12 @@ workspace_id = "<workspace-id>"
 [local.dev]
 port = 6969
 image = "ghcr.io/helixdb/helixdb"
-tag = "v0.0.19"
+tag = "v0.0.20"
 
 [local.staging]
 port = 7070
 image = "ghcr.io/helixdb/helixdb"
-tag = "v0.0.19"
+tag = "v0.0.20"
 storage = "s3"
 
 [local.staging.s3]
@@ -16494,7 +16504,7 @@ that every `[enterprise.*]` table shares.
 | --- | --- | --- | --- |
 | `port` | integer | `6969` | Host port mapped to the container's port `8080`. `helix add local` and `helix init local` do not check it against other instances. |
 | `image` | string | `"ghcr.io/helixdb/helixdb"` | Server image repository, without a tag. Set it to run a custom build. |
-| `tag` | string | The CLI's default tag (`v0.0.19` for CLI 3.8.0) | 1 to 128 characters (letters, digits, `_`, `.`, `-`; not starting with `.` or `-`), or `sha256:` plus 64 lowercase hex digits to pin a digest. `latest` pulls on every start. See [Image pinning](#image-pinning). |
+| `tag` | string | The CLI's default tag (`v0.0.20` for CLI 3.9.0) | 1 to 128 characters (letters, digits, `_`, `.`, `-`; not starting with `.` or `-`), or `sha256:` plus 64 lowercase hex digits to pin a digest. `latest` pulls on every start. See [Image pinning](#image-pinning). |
 | `pull` | `"always"`, `"missing"`, or `"never"` | `always` for `latest`, else `missing` | When to pull the server image. `always` needs a successful pull; `never` needs a cached image. An explicit value also applies to the disk-mode SeaweedFS image, which otherwise uses `missing`. |
 | `storage` | `"memory"`, `"disk"`, or `"s3"` | `"memory"` | `memory` loses data when the container stops or restarts. `disk` uses a CLI-managed SeaweedFS volume. `s3` uses `[local.<name>.s3]`. |
 
@@ -16562,7 +16572,7 @@ To move an instance to the image the current CLI ships with:
 2. Start on that tag and save it to `[local.dev]`, or edit `tag` by hand and run `helix start dev`:
 
    ```bash
-   helix start dev --image-version v0.0.19 --persist
+   helix start dev --image-version v0.0.20 --persist
    ```
 
    `helix start` replaces the container, so an in-memory instance starts empty. A newer image
@@ -18493,7 +18503,7 @@ helix start [INSTANCE] [OPTIONS]
 
 ## Behavior
 
-- Runs the `image` and `tag` pinned in `[local.<instance>]` (`ghcr.io/helixdb/helixdb` and `v0.0.19` for CLI 3.8.0), which stay after `helix update`; see [Image pinning](/cli/configuration#image-pinning). `--image-version` and `--pull` override the tag and pull policy for this run.
+- Runs the `image` and `tag` pinned in `[local.<instance>]` (`ghcr.io/helixdb/helixdb` and `v0.0.20` for CLI 3.9.0), which stay after `helix update`; see [Image pinning](/cli/configuration#image-pinning). `--image-version` and `--pull` override the tag and pull policy for this run.
 - `always` requires a successful pull, `missing` uses a cached image when available, and `never` fails if the image is not cached. A failed pull never silently falls back to an older cached image.
 - All required images are resolved before overrides are saved or containers are replaced, so a failed resolution leaves `helix.toml` unchanged. Helix and disk-mode dependencies start by their resolved immutable image IDs.
 - The disk-mode SeaweedFS image defaults to `missing` unless a pull policy is explicitly configured.
@@ -18535,7 +18545,7 @@ helix start dev --disk
 helix start dev --image-version latest
 
 # Move to the image this CLI ships with and save it to helix.toml
-helix start dev --image-version v0.0.19 --persist
+helix start dev --image-version v0.0.20 --persist
 
 # Start using cached images only
 helix start dev --pull never
