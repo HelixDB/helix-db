@@ -30,10 +30,12 @@ impl ExplorationRun {
     /// of the request's own input, and selection needs a root group for
     /// every seed. The returned roots pair each seed's tag with its group, in
     /// seed order, so a caller can never see fewer roots than it submitted.
-    /// The request limits are resolved for the number of seeds (see
+    /// The request limits are resolved for one root when `budget` is
+    /// shared and for every seed otherwise (see
     /// [`context::OptimizerLimits::for_request`]).
     pub(super) fn seed<T>(
         seeds: ir::AtLeast<(T, logical::LogicalExpr), 1>,
+        budget: super::RootBudget,
         config: &optimizer::OptimizerConfig,
     ) -> Result<(Self, ir::AtLeast<(T, memo::MemoGroupId), 1>), memo::MemoError> {
         let started = Instant::now();
@@ -46,9 +48,10 @@ impl ExplorationRun {
             Ok((tag, inserted.group))
         })?;
         let roots = seeded.map_ref(|(_, group)| *group);
-        let limits = config
-            .limits
-            .for_request(properties::PositiveUsize::at_least_one(roots.len()));
+        let limits = config.limits.for_request(match budget {
+            super::RootBudget::Shared => properties::PositiveUsize::at_least_one(1),
+            super::RootBudget::PerRoot => properties::PositiveUsize::at_least_one(roots.len()),
+        });
         let metrics = exec::PlannerMetrics {
             memo_groups: memo.group_count(),
             memo_exprs: memo.expression_count(),
@@ -245,9 +248,13 @@ mod tests {
         roots: ir::AtLeast<logical::LogicalExpr, 1>,
         config: &optimizer::OptimizerConfig,
     ) -> ExplorationRun {
-        ExplorationRun::seed(roots.map(|root| ((), root)), config)
-            .unwrap()
-            .0
+        ExplorationRun::seed(
+            roots.map(|root| ((), root)),
+            super::super::RootBudget::PerRoot,
+            config,
+        )
+        .unwrap()
+        .0
     }
 
     fn root_ids(run: &ExplorationRun) -> Vec<usize> {
@@ -278,6 +285,7 @@ mod tests {
                 ("node", source()),
                 vec![("edge", edge_source()), ("again", source())],
             ),
+            super::super::RootBudget::PerRoot,
             &config,
         )
         .unwrap();
@@ -302,6 +310,7 @@ mod tests {
         // A nested pipeline seeds two groups: more than one root's budget.
         let (mut run, roots) = ExplorationRun::seed(
             ir::AtLeast::<_, 1>::from_one(((), nested_variable_root_pipeline())),
+            super::super::RootBudget::PerRoot,
             &config,
         )
         .unwrap();
@@ -319,7 +328,12 @@ mod tests {
             nested_variable_root_pipeline(),
             vec![source(), edge_source(), nested_variable_root_pipeline()],
         );
-        let (run, roots) = ExplorationRun::seed(seeds.map(|root| ((), root)), &config).unwrap();
+        let (run, roots) = ExplorationRun::seed(
+            seeds.map(|root| ((), root)),
+            super::super::RootBudget::PerRoot,
+            &config,
+        )
+        .unwrap();
         assert_eq!(roots.len(), 4);
         let ids = root_ids(&run);
         assert_eq!(ids[0], ids[3]);
@@ -349,6 +363,23 @@ mod tests {
         assert_eq!(run.limits.rule_fires(), 33);
         assert_eq!(run.limits.exploration_rule_fires(), 3);
         assert_eq!(run.limits.alternatives_per_group(), 2);
+
+        // Parts of one query share that query's limits, yet every root is
+        // still seeded.
+        let (shared, roots) = ExplorationRun::seed(
+            ir::AtLeast::<_, 1>::from_one_and_rest(source(), vec![edge_source(), limit()])
+                .map(|root| ((), root)),
+            super::super::RootBudget::Shared,
+            &config,
+        )
+        .unwrap();
+        assert_eq!(roots.len(), 3);
+        assert_eq!(
+            shared.limits,
+            config
+                .limits
+                .for_request(properties::PositiveUsize::new(1).unwrap())
+        );
     }
 
     #[test]

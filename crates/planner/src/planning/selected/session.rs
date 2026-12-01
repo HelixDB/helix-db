@@ -78,7 +78,7 @@ impl<'a> SelectedCascadesPlanner<'a> {
 
         let (result, roots) = {
             let optimizer = rules::SeedRuleSet::shared_optimizer();
-            optimizer.optimize_tagged(pending, &self.config)
+            optimizer.optimize_independent(pending, &self.config)
         }
         .map_err(optimizer_error)?;
         let mut selected_roots = Vec::with_capacity(roots.len());

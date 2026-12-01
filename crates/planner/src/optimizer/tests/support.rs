@@ -52,6 +52,18 @@ pub(super) fn optimize_many(
         .expect("test optimizer memo allocation should fit")
 }
 
+/// Explore independent roots, each with its own allowance.
+pub(super) fn optimize_independent(
+    optimizer: &optimizer::CascadesOptimizer<'_>,
+    roots: ir::AtLeast<logical::LogicalExpr, 1>,
+    config: &optimizer::OptimizerConfig,
+) -> optimizer::OptimizationResult {
+    optimizer
+        .optimize_independent(roots.map(|root| ((), root)), config)
+        .expect("test optimizer memo allocation should fit")
+        .0
+}
+
 pub(super) struct RewriteNestedPipelineChildRule;
 
 impl optimizer::OptimizerRule for RewriteNestedPipelineChildRule {
