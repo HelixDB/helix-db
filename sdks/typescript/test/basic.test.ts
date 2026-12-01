@@ -694,7 +694,9 @@ assert.deepEqual(
   ).parameters,
   { a: null, b: [null, "2026-05-31T20:00:00.000Z"] },
 );
-assert.throws(() => QueryRequest.read(readBatch()).withTypedParameter("a", nullableType, 1));
+// Typed datetimes take millisecond timestamps, and so does their nullable form.
+assert.equal(parsed(QueryRequest.read(readBatch()).withTypedParameter("a", nullableType, 1)).parameters.a, "1970-01-01T00:00:00.001Z");
+assert.throws(() => QueryRequest.read(readBatch()).withTypedParameter("a", nullableType, true), TypeError);
 
 const bytesParams = defineParams({ payload: param.bytes() });
 assert.throws(() => readBatch().toQueryJson(bytesParams, { payload: new Uint8Array([1, 2, 3]) }), QueryError);
