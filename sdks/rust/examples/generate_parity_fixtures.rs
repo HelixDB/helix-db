@@ -2570,6 +2570,69 @@ fn runtime_fixtures() -> Vec<Fixture> {
                     .returning(["node_text", "edge_text"]),
             ),
         ),
+        runtime(
+            "909-write-mutation-stream-state",
+            write_request(
+                write_batch()
+                    .var_as(
+                        "source",
+                        g().add_n(
+                            "ParityStreamState",
+                            vec![("key", PropertyInput::from("source"))],
+                        ),
+                    )
+                    .var_as(
+                        "target",
+                        g().add_n(
+                            "ParityStreamState",
+                            vec![("key", PropertyInput::from("target"))],
+                        ),
+                    )
+                    .var_as(
+                        "added_targets",
+                        g().n(NodeRef::var("source"))
+                            .add_e(
+                                "STREAM_STATE",
+                                NodeRef::var("target"),
+                                vec![("rank", PropertyInput::from(1i64))],
+                            )
+                            .out_n()
+                            .values(vec!["key"]),
+                    )
+                    .var_as(
+                        "set_sources",
+                        g().e_with_label("STREAM_STATE")
+                            .set_property("rank", PropertyInput::from(2i64))
+                            .in_n()
+                            .values(vec!["key"]),
+                    )
+                    .var_as(
+                        "ranks",
+                        g().e_with_label("STREAM_STATE").values(vec!["rank"]),
+                    )
+                    .var_as(
+                        "removed_targets",
+                        g().e_with_label("STREAM_STATE")
+                            .remove_property("rank")
+                            .out_n()
+                            .values(vec!["key"]),
+                    )
+                    .var_as(
+                        "set_node_targets",
+                        g().n(NodeRef::var("source"))
+                            .set_property("seen", PropertyInput::from(true))
+                            .out(Some("STREAM_STATE"))
+                            .values(vec!["key"]),
+                    )
+                    .returning([
+                        "added_targets",
+                        "set_sources",
+                        "ranks",
+                        "removed_targets",
+                        "set_node_targets",
+                    ]),
+            ),
+        ),
     ]
 }
 
@@ -2789,16 +2852,16 @@ fn json_only_fixtures() -> Vec<Fixture> {
                     .var_as(
                         "raw_mutations",
                         g().add_n("RawNode", vec![("name", PropertyInput::from("raw"))])
-                            .add_e(
-                                "RAW_EDGE",
-                                NodeRef::Var("raw_mutations".to_string()),
-                                vec![("weight", PropertyInput::from(1i64))],
-                            )
                             .set_property("name", PropertyInput::Expr(Expr::param("name")))
                             .remove_property("old")
                             .drop_edge(NodeRef::Ids(vec![999_999]))
                             .drop_edge_labeled(NodeRef::Ids(vec![999_999]), "RAW_EDGE")
                             .drop_edge_by_id(EdgeRef::Ids(vec![999_999]))
+                            .add_e(
+                                "RAW_EDGE",
+                                NodeRef::Var("raw_mutations".to_string()),
+                                vec![("weight", PropertyInput::from(1i64))],
+                            )
                             .drop(),
                     )
                     .var_as(
