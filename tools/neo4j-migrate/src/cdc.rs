@@ -421,12 +421,42 @@ impl Replayer<'_> {
     /// Replay from `cursor`. Without `follow`, returns once a pass finds less
     /// than one batch of events (replay lag is then about one poll). With
     /// `follow`, tails until `stop`. Returns the last applied cursor.
+    ///
+    /// Reading and planning the next batch overlaps with applying the
+    /// previous one; batches still apply strictly in order.
     pub async fn run(
+        &self,
+        ensurer: &mut Ensurer,
+        cursor: String,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> anyhow::Result<String> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<Pending>>(1);
+        let reader = self.read(ensurer, cursor.clone(), stop, tx);
+        let writer = async {
+            let mut applied = cursor;
+            while let Some(batch) = rx.recv().await {
+                self.flush(&batch).await?;
+                if let Some(last) = batch.last() {
+                    applied = last.cursor.clone();
+                }
+            }
+            anyhow::Ok(applied)
+        };
+        let (read, applied) = futures::join!(reader, writer);
+        // A failed write closes the channel, which ends the reader early.
+        let applied = applied?;
+        read?;
+        Ok(applied)
+    }
+
+    /// Stream events after `cursor`, plan them and hand over batches.
+    async fn read(
         &self,
         ensurer: &mut Ensurer,
         mut cursor: String,
         mut stop: tokio::sync::watch::Receiver<bool>,
-    ) -> anyhow::Result<String> {
+        batches: tokio::sync::mpsc::Sender<Vec<Pending>>,
+    ) -> anyhow::Result<()> {
         let vectors = self.source.vectors().clone();
         loop {
             let started = Instant::now();
@@ -456,27 +486,27 @@ impl Replayer<'_> {
                 let (labels, types) = targets(&steps);
                 ensurer.ensure_targets(self.sink, &labels, &types).await?;
                 steps_in_batch += steps.len();
+                cursor = id.clone();
                 pending.push(Pending { cursor: id, steps });
                 events += 1;
                 if pending.len() >= self.config.batch_events || steps_in_batch >= MAX_STEPS {
-                    self.flush(&pending).await?;
-                    cursor = pending.last().map(|p| p.cursor.clone()).unwrap_or(cursor);
-                    pending.clear();
+                    if batches.send(std::mem::take(&mut pending)).await.is_err() {
+                        return Ok(());
+                    }
                     steps_in_batch = 0;
-                    // The cursor is committed: stopping here loses nothing.
+                    // Everything read so far is handed over: stopping loses nothing.
                     if *stop.borrow() {
-                        return Ok(cursor);
+                        return Ok(());
                     }
                 }
             }
-            self.flush(&pending).await?;
-            if let Some(last) = pending.last() {
-                cursor = last.cursor.clone();
+            if !pending.is_empty() && batches.send(pending).await.is_err() {
+                return Ok(());
             }
             let caught_up = events < self.config.batch_events;
             self.stats.set_cdc_caught_up(caught_up);
             if (caught_up && !self.config.follow) || *stop.borrow() {
-                return Ok(cursor);
+                return Ok(());
             }
             if events == 0 {
                 let wait = self.config.poll_interval.saturating_sub(started.elapsed());

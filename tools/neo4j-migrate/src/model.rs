@@ -86,7 +86,7 @@ pub enum Change {
 /// assert_eq!(policy.primary(&labels(&["Person", "Admin"])), "Admin");
 /// assert_eq!(policy.primary(&[]), "Node");
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LabelPolicy {
     priority: Vec<String>,
     unlabeled: String,
@@ -98,6 +98,21 @@ impl LabelPolicy {
             priority,
             unlabeled,
         }
+    }
+
+    pub fn priority(&self) -> &[String] {
+        &self.priority
+    }
+
+    /// This policy with `labels` appended to the priority list (skipping
+    /// labels already in it).
+    pub fn then_prefer(mut self, labels: impl IntoIterator<Item = String>) -> Self {
+        for label in labels {
+            if !self.priority.contains(&label) {
+                self.priority.push(label);
+            }
+        }
+        self
     }
 
     /// The first label of `priority` the node has, else its lexicographically
@@ -175,6 +190,16 @@ mod tests {
                 "Person".into()
             ]))
         );
+    }
+
+    #[test]
+    fn appended_preferences_rank_after_explicit_ones() {
+        let policy = LabelPolicy::new(vec!["B".into()], "Node".into())
+            .then_prefer(["C".to_string(), "B".to_string()]);
+        let labels = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(policy.primary(&labels(&["A", "C"])), "C");
+        assert_eq!(policy.primary(&labels(&["B", "C"])), "B");
+        assert_eq!(policy.primary(&labels(&["A", "D"])), "A");
     }
 
     #[test]

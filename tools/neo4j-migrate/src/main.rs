@@ -86,6 +86,11 @@ struct Conn {
     /// indexes are added automatically).
     #[arg(long, env = "VECTOR_PROPERTIES", value_delimiter = ',', global = true)]
     vector_properties: Vec<String>,
+    /// Neo4j rows pulled per round trip. Each Bolt float costs about 56 bytes
+    /// in memory, so with embeddings, memory is about fetch-size x vector
+    /// size x 56 B x concurrency.
+    #[arg(long, env = "NEO4J_FETCH_SIZE", default_value_t = 200, global = true)]
+    fetch_size: usize,
     /// Emit JSON logs.
     #[arg(long, env = "LOG_JSON", global = true)]
     log_json: bool,
@@ -181,7 +186,7 @@ async fn main() -> anyhow::Result<()> {
                 user: conn.neo4j_user.clone(),
                 password: conn.neo4j_password.clone(),
                 database: conn.neo4j_database.clone(),
-                fetch_size: 2_000,
+                fetch_size: conn.fetch_size,
                 max_connections: concurrency + 4,
             },
             vectors.clone(),
@@ -236,6 +241,9 @@ async fn main() -> anyhow::Result<()> {
         Command::Verify { sample } => {
             let mut source = source().await?;
             source.force_index_vectors(&source.discover().await?.indexes);
+            let policy = migrate::load_state(&sink, &conn.state_key)
+                .await?
+                .map_or(policy, |(state, _)| state.labels);
             let node_id_end = source.node_id_end().await?;
             let report = verify::run(&source, &sink, &policy, node_id_end, sample).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
