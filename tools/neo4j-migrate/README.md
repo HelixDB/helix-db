@@ -156,7 +156,7 @@ i8g.2xlarge (8 vCPU) backed by S3, with `--fast-bulk --concurrency 32`.
 | Quiet source: nodes | 8.28M in 9 min, about 15k/s (about 200 MiB/s while writing embeddings) |
 | Quiet source: relationships | 48M in 53 min, about 15k/s |
 | Quiet source: whole snapshot | **62 min** |
-| Live source (200 tps of creates, updates, deletes and label changes for the whole run) | snapshot in 60 min, then replay |
+| Live source: 200 tps for 2h36m (1.87M transactions: creates, updates, deletes, label changes) | snapshot in 60 min; replay drained 26 min after writes stopped; **verify exact**: 8,777,390 nodes and 49,227,156 relationships, 0 mismatches in 20k sampled nodes and 38.7k sampled relationships |
 | CDC replay, idle Helix | about 1.7k events/s (one Neo4j CDC cursor at 100% of a core) |
 | CDC replay, while Helix compacts or bulk-builds a vector index | about 750 events/s |
 | Migrator memory (`--fetch-size 200`) | 4 GB peak |
