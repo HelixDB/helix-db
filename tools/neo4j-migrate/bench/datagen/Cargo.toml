@@ -1,0 +1,25 @@
+[package]
+name = "neo4j-datagen"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Deterministic neo4j-admin import CSV generator for the Neo4j -> HelixDB migration benchmark"
+
+# Standalone: not part of any parent workspace.
+[workspace]
+
+[[bin]]
+name = "neo4j-datagen"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+itoa = "1.0"
+rand = "0.9"
+rand_chacha = "0.9"
+rayon = "1.10"
+ryu = "1.0"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

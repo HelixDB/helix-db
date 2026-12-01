@@ -1,0 +1,368 @@
+//! HTTP client for Helix `/v2/query` with the retry rules a migration needs.
+//!
+//! Contract: [`Sink::send`] either returns the response body of a committed
+//! request, or one [`SendError`] that tells the caller what is known about
+//! the commit:
+//! - [`SendError::OutcomeUnknown`]: the request may or may not have committed;
+//!   reconcile by reading before resending.
+//! - [`SendError::TooLarge`]: nothing committed; split the batch.
+//! - [`SendError::Rejected`]: nothing committed; the request is wrong as sent.
+//!
+//! Errors Helix marks retryable (`transaction_conflict`, `index_backpressure`,
+//! rate limits, a starting or failing-over writer) never commit, so `send`
+//! retries them itself with capped exponential backoff.
+
+use std::io::Write as _;
+use std::time::Duration;
+
+use helix_ast::prelude::QueryRequest;
+use reqwest::StatusCode;
+use serde_json::Value;
+
+/// Connection settings for the target Helix deployment.
+#[derive(Debug, Clone)]
+pub struct SinkConfig {
+    /// Base URL, e.g. `http://localhost:8080` or a Cloud gateway URL.
+    pub url: String,
+    /// Bearer token for Helix Cloud.
+    pub api_key: Option<String>,
+    /// `x-helix-database-id` for Helix Cloud.
+    pub database_id: Option<String>,
+    /// Gzip request bodies (Helix Cloud gateways accept and require this for
+    /// large batches; a self-hosted server does not decode gzip).
+    pub gzip: bool,
+    /// Per-request timeout.
+    pub timeout: Duration,
+    /// Give up retrying retryable errors after this long.
+    pub retry_budget: Duration,
+}
+
+/// What is known about a request that did not succeed.
+#[derive(Debug, thiserror::Error)]
+pub enum SendError {
+    #[error("commit outcome unknown: {0}")]
+    OutcomeUnknown(String),
+    #[error("batch too large: {0}")]
+    TooLarge(String),
+    #[error("rejected ({status} {code}): {message}")]
+    Rejected {
+        status: u16,
+        code: String,
+        message: String,
+    },
+}
+
+impl SendError {
+    /// The Helix error code of a rejection, e.g. `unique_constraint_violation`.
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            Self::Rejected { code, .. } => Some(code),
+            Self::OutcomeUnknown(_) | Self::TooLarge(_) => None,
+        }
+    }
+}
+
+/// How one failed attempt is handled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Failure {
+    /// Nothing committed; resend the same request after a backoff.
+    Retry(String),
+    Final(FinalFailure),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FinalFailure {
+    Unknown(String),
+    TooLarge(String),
+    Rejected {
+        status: u16,
+        code: String,
+        message: String,
+    },
+}
+
+/// Classify an HTTP error response by status and Helix error code.
+fn classify(status: StatusCode, body: &[u8]) -> Failure {
+    let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let code = parsed["error"].as_str().unwrap_or("").to_string();
+    let message = parsed["msg"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| String::from_utf8_lossy(&body[..body.len().min(512)]).into_owned());
+    let retryable = parsed["retryable"].as_bool() == Some(true);
+    let detail = format!("{} {code}: {message}", status.as_u16());
+    match (status.as_u16(), code.as_str()) {
+        (
+            _,
+            "query_memory_limit_exceeded" | "index_operation_batch_too_large" | "payload_too_large",
+        )
+        | (413, _) => Failure::Final(FinalFailure::TooLarge(detail)),
+        (400, "invalid_request_body") if message.contains("limit") => {
+            Failure::Final(FinalFailure::TooLarge(detail))
+        }
+        (409 | 429, _) if retryable => Failure::Retry(detail),
+        (429, "" | "rate_limited") => Failure::Retry(detail),
+        // A writer that is starting, moving or briefly unready never committed.
+        (503, "writer_mode_required" | "database_closed" | "not_ready" | "unavailable") => {
+            Failure::Retry(detail)
+        }
+        (408 | 500 | 502 | 503 | 504, _) => Failure::Final(FinalFailure::Unknown(detail)),
+        (status, _) => Failure::Final(FinalFailure::Rejected {
+            status,
+            code,
+            message,
+        }),
+    }
+}
+
+/// A Helix target.
+#[derive(Debug, Clone)]
+pub struct Sink {
+    http: reqwest::Client,
+    config: SinkConfig,
+    endpoint: String,
+}
+
+impl Sink {
+    pub fn new(config: SinkConfig) -> anyhow::Result<Self> {
+        let http = reqwest::Client::builder()
+            .timeout(config.timeout)
+            .pool_max_idle_per_host(256)
+            .tcp_nodelay(true)
+            .build()?;
+        let endpoint = format!("{}/v2/query", config.url.trim_end_matches('/'));
+        Ok(Self {
+            http,
+            config,
+            endpoint,
+        })
+    }
+
+    pub fn config(&self) -> &SinkConfig {
+        &self.config
+    }
+
+    /// Serialize a request to the JSON wire format.
+    pub fn encode(request: &QueryRequest) -> Vec<u8> {
+        serde_json::to_vec(request).expect("query requests always serialize")
+    }
+
+    /// Send one request. `durable: false` acks once applied in memory
+    /// (self-hosted only; a crash may lose the newest acked writes, never a gap).
+    pub async fn send(&self, request: &QueryRequest, durable: bool) -> Result<Value, SendError> {
+        self.send_bytes(Self::encode(request), durable).await
+    }
+
+    /// Send an already encoded request.
+    pub async fn send_bytes(&self, body: Vec<u8>, durable: bool) -> Result<Value, SendError> {
+        let body = match self.config.gzip {
+            true => {
+                let mut encoder = flate2::write::GzEncoder::new(
+                    Vec::with_capacity(body.len() / 4),
+                    flate2::Compression::fast(),
+                );
+                encoder
+                    .write_all(&body)
+                    .expect("writing to a Vec cannot fail");
+                encoder.finish().expect("writing to a Vec cannot fail")
+            }
+            false => body,
+        };
+        let started = std::time::Instant::now();
+        let mut backoff = Duration::from_millis(100);
+        loop {
+            let failure = match self.attempt(&body, durable).await {
+                Ok(value) => return Ok(value),
+                Err(failure) => failure,
+            };
+            match failure {
+                Failure::Retry(detail) if started.elapsed() < self.config.retry_budget => {
+                    tracing::debug!(%detail, ?backoff, "retrying helix request");
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(10));
+                }
+                Failure::Retry(detail) => {
+                    return Err(SendError::OutcomeUnknown(format!(
+                        "retry budget exhausted: {detail}"
+                    )));
+                }
+                Failure::Final(FinalFailure::Unknown(detail)) => {
+                    return Err(SendError::OutcomeUnknown(detail));
+                }
+                Failure::Final(FinalFailure::TooLarge(detail)) => {
+                    return Err(SendError::TooLarge(detail));
+                }
+                Failure::Final(FinalFailure::Rejected {
+                    status,
+                    code,
+                    message,
+                }) => {
+                    return Err(SendError::Rejected {
+                        status,
+                        code,
+                        message,
+                    });
+                }
+            }
+        }
+    }
+
+    async fn attempt(&self, body: &[u8], durable: bool) -> Result<Value, Failure> {
+        let mut request = self
+            .http
+            .post(&self.endpoint)
+            .header("content-type", "application/json")
+            .body(body.to_vec());
+        if self.config.gzip {
+            request = request.header("content-encoding", "gzip");
+        }
+        if let Some(key) = &self.config.api_key {
+            request = request.bearer_auth(key);
+        }
+        if let Some(id) = &self.config.database_id {
+            request = request.header("x-helix-database-id", id);
+        }
+        if !durable {
+            request = request.header("x-helix-await-durable", "false");
+        }
+        let response = match request.send().await {
+            Ok(response) => response,
+            // Never reached the server: nothing committed.
+            Err(err) if err.is_connect() => return Err(Failure::Retry(err.to_string())),
+            Err(err) => return Err(Failure::Final(FinalFailure::Unknown(err.to_string()))),
+        };
+        let status = response.status();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| Failure::Final(FinalFailure::Unknown(err.to_string())))?;
+        match status.is_success() {
+            true if bytes.is_empty() => Ok(Value::Null),
+            true => serde_json::from_slice(&bytes).map_err(|err| {
+                Failure::Final(FinalFailure::Unknown(format!("bad response: {err}")))
+            }),
+            false => Err(classify(status, &bytes)),
+        }
+    }
+
+    /// `GET /readyz` succeeds.
+    pub async fn ready(&self) -> bool {
+        let url = format!("{}/readyz", self.config.url.trim_end_matches('/'));
+        let mut request = self.http.get(url);
+        if let Some(key) = &self.config.api_key {
+            request = request.bearer_auth(key);
+        }
+        matches!(request.send().await, Ok(r) if r.status().is_success())
+    }
+}
+
+/// Pull the strings of one property out of `value_map` rows.
+///
+/// ```
+/// use helix_neo4j_migrate::sink::column_strings;
+/// let rows = serde_json::json!([{"_neo4j_id": "a"}, {"_neo4j_id": "b"}, {"x": 1}]);
+/// assert_eq!(column_strings(&rows, "_neo4j_id"), vec!["a", "b"]);
+/// ```
+pub fn column_strings(rows: &Value, column: &str) -> Vec<String> {
+    rows.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row.get(column)?.as_str().map(str::to_string))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn class(status: u16, body: &str) -> Failure {
+        classify(StatusCode::from_u16(status).unwrap(), body.as_bytes())
+    }
+
+    #[test]
+    fn retryable_conflicts_and_backpressure_are_retried() {
+        assert!(matches!(
+            class(
+                409,
+                r#"{"error":"transaction_conflict","msg":"x","retryable":true}"#
+            ),
+            Failure::Retry(_)
+        ));
+        assert!(matches!(
+            class(
+                429,
+                r#"{"error":"index_backpressure","msg":"x","retryable":true}"#
+            ),
+            Failure::Retry(_)
+        ));
+    }
+
+    #[test]
+    fn unique_violations_are_final_rejections() {
+        let failure = class(
+            409,
+            r#"{"error":"unique_constraint_violation","msg":"dup","retryable":false}"#,
+        );
+        assert_eq!(
+            failure,
+            Failure::Final(FinalFailure::Rejected {
+                status: 409,
+                code: "unique_constraint_violation".into(),
+                message: "dup".into()
+            })
+        );
+    }
+
+    #[test]
+    fn size_limits_ask_for_a_split() {
+        assert!(matches!(
+            class(429, r#"{"error":"query_memory_limit_exceeded","msg":"x"}"#),
+            Failure::Final(FinalFailure::TooLarge(_))
+        ));
+        assert!(matches!(
+            class(
+                400,
+                r#"{"error":"index_operation_batch_too_large","msg":"x"}"#
+            ),
+            Failure::Final(FinalFailure::TooLarge(_))
+        ));
+        assert!(matches!(
+            class(413, ""),
+            Failure::Final(FinalFailure::TooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn timeouts_and_internal_errors_have_unknown_outcomes() {
+        for status in [408, 500, 502, 504] {
+            assert!(matches!(
+                class(status, r#"{"error":"query_deadline_exceeded","msg":"x"}"#),
+                Failure::Final(FinalFailure::Unknown(_))
+            ));
+        }
+        assert!(matches!(
+            class(
+                503,
+                r#"{"error":"writer_fenced_commit_outcome_unknown","msg":"x"}"#
+            ),
+            Failure::Final(FinalFailure::Unknown(_))
+        ));
+    }
+
+    #[test]
+    fn unready_writers_are_retried() {
+        assert!(matches!(
+            class(503, r#"{"error":"writer_mode_required","msg":"x"}"#),
+            Failure::Retry(_)
+        ));
+    }
+
+    #[test]
+    fn non_json_errors_keep_a_message() {
+        let Failure::Final(FinalFailure::Rejected { message, .. }) = class(400, "plain text")
+        else {
+            panic!("400 must be a rejection");
+        };
+        assert_eq!(message, "plain text");
+    }
+}
