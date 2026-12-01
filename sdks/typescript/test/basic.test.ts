@@ -480,7 +480,9 @@ assert.throws(
 assert.throws(() => QueryRequest.read(readBatch()).withSearchConsistency("sometimes" as SearchConsistency), /unknown search consistency/);
 for (const input of [1_776_000_000_000, 1_776_000_000_000n, DateTime.fromMillis(1_776_000_000_000), "2026-04-12T15:20:00+02:00"]) {
   const typed = parsed(QueryRequest.read(readBatch()).withTypedParameter("created_after", QueryParamType.dateTime(), input));
-  const schema = parsed(readQuery(params).toQueryRequest(params, { tenant_id: "acme", limit: 1n, created_after: input, labels: {} }));
+  const schema = parsed(
+    readQuery(params).toQueryRequest(params, { tenant_id: "acme", limit: 1n, created_after: input, labels: { status: "active" } }),
+  );
   assert.equal(typed.parameters.created_after, "2026-04-12T13:20:00.000Z");
   assert.equal(typed.parameters.created_after, schema.parameters.created_after);
 }
@@ -692,7 +694,9 @@ assert.deepEqual(
   ).parameters,
   { a: null, b: [null, "2026-05-31T20:00:00.000Z"] },
 );
-assert.throws(() => QueryRequest.read(readBatch()).withTypedParameter("a", nullableType, 1));
+// Typed datetimes take millisecond timestamps, and so does their nullable form.
+assert.equal(parsed(QueryRequest.read(readBatch()).withTypedParameter("a", nullableType, 1)).parameters.a, "1970-01-01T00:00:00.001Z");
+assert.throws(() => QueryRequest.read(readBatch()).withTypedParameter("a", nullableType, true), TypeError);
 
 const bytesParams = defineParams({ payload: param.bytes() });
 assert.throws(() => readBatch().toQueryJson(bytesParams, { payload: new Uint8Array([1, 2, 3]) }), QueryError);
