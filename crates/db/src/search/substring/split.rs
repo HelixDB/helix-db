@@ -17,7 +17,9 @@
 //!
 //! Contract:
 //!
-//! - [`build_split`] writes one segment however many documents it is given.
+//! - [`build_segment`] writes one segment however many documents it is
+//!   given; so does [`SubstringSegment::merge`], however many segments it
+//!   merges. [`SubstringSegment::bundle`] makes it a split.
 //! - [`SubstringSplitFields::of`] accepts only the exact schema of the
 //!   generation's scheme. Any other schema, a BM25 text split's included, is
 //!   corruption, never an empty result.
@@ -97,11 +99,40 @@ pub(crate) struct SubstringSplitDocument {
     pub(crate) grams: gram::DocumentGrams,
 }
 
-/// Builds one single-segment substring split, or `None` for no documents.
-pub(crate) fn build_split(
+/// One single-segment substring index in memory, not yet bundled.
+pub(crate) struct SubstringSegment {
+    index: Index,
+    directory: RamDirectory,
+}
+
+impl SubstringSegment {
+    /// Merges segments built with one scheme into one segment holding every
+    /// document of each.
+    pub(crate) fn merge(segments: Vec<Self>) -> Result<Self, HelixDbError> {
+        let indices = segments
+            .into_iter()
+            .map(|segment| segment.index)
+            .collect::<Vec<_>>();
+        let directory = RamDirectory::create();
+        let index = tantivy::indexer::merge_indices(&indices, directory.clone())
+            .map_err(|error| tantivy_error("merge substring split segments", error))?;
+        Ok(Self { index, directory })
+    }
+
+    /// Bundles the segment as a split.
+    pub(crate) fn bundle(self) -> Result<BuiltTextSplit, HelixDbError> {
+        let mut file_names = self.index.directory().list_managed_files();
+        file_names.insert(META_JSON_FILE.into());
+        file_names.insert(MANAGED_JSON_FILE.into());
+        build_split_bundle_from_directory(&self.directory, file_names)
+    }
+}
+
+/// Builds one substring segment in memory, or `None` for no documents.
+pub(crate) fn build_segment(
     scheme: gram::Scheme,
     documents: impl IntoIterator<Item = SubstringSplitDocument>,
-) -> Result<Option<BuiltTextSplit>, HelixDbError> {
+) -> Result<Option<SubstringSegment>, HelixDbError> {
     let mut documents = documents.into_iter().peekable();
     if documents.peek().is_none() {
         return Ok(None);
@@ -133,10 +164,18 @@ pub(crate) fn build_split(
     let index = writer
         .finalize()
         .map_err(|error| tantivy_error("finalize the substring split segment", error))?;
-    let mut file_names = index.directory().list_managed_files();
-    file_names.insert(META_JSON_FILE.into());
-    file_names.insert(MANAGED_JSON_FILE.into());
-    build_split_bundle_from_directory(&directory, file_names).map(Some)
+    Ok(Some(SubstringSegment { index, directory }))
+}
+
+/// Builds one single-segment substring split, or `None` for no documents.
+#[cfg(test)]
+pub(crate) fn build_split(
+    scheme: gram::Scheme,
+    documents: impl IntoIterator<Item = SubstringSplitDocument>,
+) -> Result<Option<BuiltTextSplit>, HelixDbError> {
+    build_segment(scheme, documents)?
+        .map(SubstringSegment::bundle)
+        .transpose()
 }
 
 fn tantivy_error(action: &str, error: tantivy::TantivyError) -> HelixDbError {
