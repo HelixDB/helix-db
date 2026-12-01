@@ -131,7 +131,15 @@
               "foundry/start-here/introduction",
               "foundry/start-here/quickstart",
               "foundry/start-here/sample-company",
-              "foundry/start-here/workspaces-and-navigation"
+              "foundry/start-here/workspaces-and-navigation",
+              "foundry/start-here/ontology-vs-rag"
+            ]
+          },
+          {
+            "group": "Use cases",
+            "pages": [
+              "foundry/use-cases/sample-company",
+              "foundry/use-cases/run-a-pilot"
             ]
           },
           {
@@ -177,6 +185,7 @@
             "group": "Agents",
             "pages": [
               "foundry/agents/helix-mcp",
+              "foundry/agents/query-from-agents",
               "foundry/agents/agent-memory"
             ]
           },
@@ -194,6 +203,7 @@
             "group": "Reference",
             "pages": [
               "foundry/reference/limits",
+              "foundry/reference/security-and-data",
               "foundry/reference/troubleshooting"
             ]
           }
@@ -396,6 +406,16 @@
             "pages": [
               "learn/database-architecture/object-storage-databases",
               "learn/database-architecture/one-database-for-graph-vector-and-text"
+            ]
+          },
+          {
+            "group": "Ontologies and company data",
+            "pages": [
+              "learn/ontologies/what-is-an-ontology",
+              "learn/ontologies/what-is-data-provenance",
+              "learn/ontologies/what-is-entity-resolution",
+              "learn/ontologies/extract-structured-data-from-documents",
+              "learn/ontologies/what-is-a-semantic-layer"
             ]
           }
         ]
@@ -1437,6 +1457,66 @@
       "destination": "/learn/graph-databases/what-is-a-knowledge-graph"
     },
     {
+      "source": "/ontology",
+      "destination": "/learn/ontologies/what-is-an-ontology"
+    },
+    {
+      "source": "/ontologies",
+      "destination": "/learn/ontologies/what-is-an-ontology"
+    },
+    {
+      "source": "/what-is-an-ontology",
+      "destination": "/learn/ontologies/what-is-an-ontology"
+    },
+    {
+      "source": "/data-provenance",
+      "destination": "/learn/ontologies/what-is-data-provenance"
+    },
+    {
+      "source": "/provenance",
+      "destination": "/learn/ontologies/what-is-data-provenance"
+    },
+    {
+      "source": "/data-lineage",
+      "destination": "/learn/ontologies/what-is-data-provenance"
+    },
+    {
+      "source": "/entity-resolution",
+      "destination": "/learn/ontologies/what-is-entity-resolution"
+    },
+    {
+      "source": "/record-linkage",
+      "destination": "/learn/ontologies/what-is-entity-resolution"
+    },
+    {
+      "source": "/entity-matching",
+      "destination": "/learn/ontologies/what-is-entity-resolution"
+    },
+    {
+      "source": "/document-extraction",
+      "destination": "/learn/ontologies/extract-structured-data-from-documents"
+    },
+    {
+      "source": "/data-extraction",
+      "destination": "/learn/ontologies/extract-structured-data-from-documents"
+    },
+    {
+      "source": "/information-extraction",
+      "destination": "/learn/ontologies/extract-structured-data-from-documents"
+    },
+    {
+      "source": "/semantic-layer",
+      "destination": "/learn/ontologies/what-is-a-semantic-layer"
+    },
+    {
+      "source": "/metrics-layer",
+      "destination": "/learn/ontologies/what-is-a-semantic-layer"
+    },
+    {
+      "source": "/semantic-layer-vs-ontology",
+      "destination": "/learn/ontologies/what-is-a-semantic-layer"
+    },
+    {
       "source": "/property-graph",
       "destination": "/learn/graph-databases/what-is-a-property-graph"
     },
@@ -1643,6 +1723,26 @@
     {
       "source": "/foundry/source-grants",
       "destination": "/foundry/workspace/access"
+    },
+    {
+      "source": "/foundry/security",
+      "destination": "/foundry/reference/security-and-data"
+    },
+    {
+      "source": "/foundry/data-handling",
+      "destination": "/foundry/reference/security-and-data"
+    },
+    {
+      "source": "/foundry/use-cases",
+      "destination": "/foundry/use-cases/sample-company"
+    },
+    {
+      "source": "/foundry/pilot",
+      "destination": "/foundry/use-cases/run-a-pilot"
+    },
+    {
+      "source": "/foundry/why-ontology",
+      "destination": "/foundry/start-here/ontology-vs-rag"
     }
   ],
   "search": {

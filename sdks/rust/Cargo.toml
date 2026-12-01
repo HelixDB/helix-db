@@ -1,6 +1,6 @@
 [package]
 name = "helix-db"
-version = "3.0.0"
+version = "4.0.0"
 edition = "2024"
 rust-version = "1.85.0"
 description = "Library for working with HelixDB"
@@ -28,7 +28,7 @@ simd-json = { version = "0.18.1", default-features = false, features = [
 ] }
 helix-ast = { workspace = true }
 helix-graph-algorithms = { workspace = true }
-helix-dsl-macros = { version = "0.3.0", path = "helix-dsl-macros" }
+helix-dsl-macros = { version = "0.4.0", path = "helix-dsl-macros" }
 reqwest = { version = "0.13.3" }
 tokio = { version = "1", features = ["full"] }
 thiserror = "2.0.18"

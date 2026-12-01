@@ -7,6 +7,28 @@
 
 Page type: Concept
 
+What your company knows is split across the systems it runs on: the database, billing,
+support, contracts and call notes. People spend their time hunting across them. Agents
+draft answers they can't finish. And revenue slips between the tools: a renewal at risk
+shows only when you read the invoice, the usage, the tickets and the last call together.
+
+Foundry connects the systems you run into one ontology, so your people and agents make
+better calls, move faster and catch the revenue that slips between tools, with every
+answer cited to its source. It's open source, under Apache 2.0.
+
+- **Connected.** One graph across your systems, with the same customer matched across
+  them.
+- **Cited.** Every answer traces to the row or quote it came from.
+- **Yours.** Open source. Run it on your own computer with the AI provider you choose,
+  or a local model.
+- **Agent-ready.** Your agent sets it up with you through the
+  [Helix MCP](/foundry/agents/helix-mcp).
+
+Search finds what looks relevant. Foundry follows what's connected; see
+[Why an ontology instead of RAG](/foundry/start-here/ontology-vs-rag).
+
+## How it works
+
 Helix Foundry turns the tools your company runs on into one connected graph. Connect
 sources such as Stripe or your PostgreSQL database, send it your app's or agent's own
 data, upload the documents your tables don't cover, let Foundry's agent draft an
@@ -16,7 +38,9 @@ ontologies refresh when their data changes.
 
 Foundry runs at [foundry.helix-db.com](https://foundry.helix-db.com), and your agents
 reach it through the [Helix MCP](/foundry/agents/helix-mcp). Sign in with the account
-you use for Helix Cloud; your workspaces come with it.
+you use for Helix Cloud; your workspaces come with it. To run it on your own computer
+instead, start it from its
+[repository](https://github.com/helixdb/helix-foundry) with Docker Compose.
 
   <video controls muted playsInline preload="none" poster="https://assets.helix-db.com/docs/foundry/start-here/tour-poster.png" className="w-full" src="https://assets.helix-db.com/docs/foundry/start-here/tour.webm"></video>
 
@@ -97,6 +121,8 @@ generation attempt has a spending cap of its own.
     Connect Claude Code, Codex or another agent through the Helix MCP.
 
     Push pieces of data to an API source.
+
+    Answer five business questions on your own data.
 
 # Helix Foundry quickstart
 
@@ -352,6 +378,402 @@ Invitations to a workspace come from Helix; see
 
     Ask questions and get work done on Foundry's main page.
 
+# Why an ontology instead of RAG
+
+Page type: Concept
+
+Search finds what looks relevant. Foundry follows what's connected.
+
+[Retrieval-augmented generation](/learn/ai-memory/what-is-rag) (RAG) answers a question
+by finding the passages that look most like it and handing them to a model. That works
+when the answer sits in a passage. Most business questions don't: their answer is
+spread across tables and documents, and only the links between records hold it. This
+page explains what Foundry's ontology adds.
+
+## Questions that span systems
+
+Take "Which renewals are at risk in the next 90 days, and why?" on the
+[sample company](/foundry/use-cases/sample-company#renewal-risk). The answer needs a
+subscription's term end, its unpaid invoice, a fall in usage and two open tickets, from
+four tables, and a call note that says the champion is leaving. Few of
+those rows contain the word "renewal", and none of them says "at risk".
+
+Search ranks passages by how close they are to the question, so it returns the ones
+that talk about renewals. An ontology starts from the subscriptions whose term ends
+soon and follows their links: to the account, its invoices, its usage, its tickets and
+its calls. It reads what is connected, whether or not it looks like the question.
+
+| | Search over passages | Foundry's ontology |
+| --- | --- | --- |
+| What it reads | The passages most like the question | The records the question's types and links reach |
+| Counts and totals | What the passages it found happen to mention | Queries over the records of a type, within read limits |
+| The same customer in two systems | Two unrelated passages | One entity, matched by its key, email or ID |
+| Where an answer came from | The passages it was given | The row or quote behind each value and link |
+
+## One entity across sources
+
+An ontology names the kinds of things in your business, their properties, how they
+link and the rules they follow. A [load](/foundry/ontologies/load-data) writes your
+tables and documents into it as entities:
+
+- **Tables** become entities by their keys. The sample's `contacts` and
+  `support_tickets` rows link to the same `Account` because they carry its
+  `account_id`.
+- **Documents** are read for the names and facts they hold. A call note that names an
+  account, a contact's email or a ticket number is matched to the record the tables
+  made, so its facts land on that record, not beside it.
+- **Names that match nothing**, or more than one record, aren't guessed. They wait for
+  review: **Names something that isn't in your data** or **Could mean more than one
+  entity**. See [Settle a review](/foundry/explore/records-and-entities#settle-a-review).
+
+## Every value keeps its source
+
+Each value and link a load writes keeps where it came from: a table row, or a quote in
+a document. An entity's page shows each property with the row or quote that states it.
+[Founder](/foundry/ask/ask-questions)'s answers cite each record, row, quote and rule
+they used, and your agents get the same citations through the
+[Helix MCP](/foundry/agents/query-from-agents). A person can open the source of a
+claim from the answer, and an agent can show its work.
+
+A version's rules derive facts, such as the sample's `renewal_due`, and an entity's
+**Derived** tab says why each one holds.
+
+## Conflicts go to a person
+
+When documents state a value differently, or differently from a table, Foundry doesn't
+pick one silently. The value waits under **Needs review**: keep one, or replace the
+table's value with the document's. A claim the model wasn't sure of is held until
+someone approves or rejects it. Each decision is kept and applied to later loads too,
+so the same conflict isn't settled twice.
+
+## When search is enough
+
+Search is the right tool for "find the paragraph about X": a question one passage
+answers. Foundry is for questions about your customers, accounts, contracts and
+operations, whose answers are in the links between records in different systems.
+
+## Next steps
+
+    Four business questions, and what answers them.
+
+    Read each value's source, and settle reviews.
+
+# Use cases on the sample company
+
+Page type: Guide
+
+Each use case below is one question the [sample company](/foundry/start-here/sample-company)
+answers, Acme Corp, a made-up company that sells scheduling software. For each: the
+question, the types and links of the **Acme Corp customers** ontology that answer it,
+and how to ask it in Founder or from an agent. Run the sample first, then ask along.
+
+## What the sample holds
+
+The ontology is built from six tables of Acme Corp's PostgreSQL database and nine
+documents: three contracts, call notes, a support escalation, an incident report and a
+price list.
+
+| Type | From | Key |
+| --- | --- | --- |
+| `Account` | `accounts`, plus `notice_days` and `service_credit_terms` from contracts | `account_id` |
+| `Contact` | `contacts` | `contact_id` |
+| `Subscription` | `subscriptions` | `subscription_id` |
+| `Plan` | `subscriptions.plan` | its name |
+| `Invoice` | `invoices` | `invoice_id` |
+| `Ticket` | `support_tickets` | `ticket_id` |
+| `MonthlyUsage` | `product_usage` | the account and `month` |
+| `Conversation` | Call notes and emails: `held_on`, `summary`, `risks` | its title |
+| `Commitment` | What documents say Acme Corp promised or owes: `amount_usd`, `due_on` | what it promises |
+
+Links tie them together: `subscription_of`, `contact_at`, `ticket_for` and `usage_of`
+lead to an `Account`; `invoice_for` from an `Invoice` to its `Subscription`; `on_plan`
+to a `Plan`; `requested_by` from a `Ticket` to its `Contact`. From the documents,
+`conversation_with`, `attended_by`, `discussed` and `promised_to` tie conversations and
+commitments to accounts, contacts and tickets. The rule `renewal_due` marks a
+subscription that isn't canceled and whose term ends within 90 days.
+
+Tables and documents name the same things: a call note names an account, a contact
+and a ticket number, and the load matches them to the records the tables made. That's
+what lets one question read across all of them.
+
+## Renewal risk
+
+**What it's worth:** revenue kept. A renewal at risk shows only when you read the
+subscription, the invoices, the usage, the tickets and the last call together.
+
+**The question:**
+
+> Which renewals are at risk in the next 90 days, and why?
+
+**What answers it:**
+
+- `renewal_due` finds the subscriptions coming up, each with its `status`, `seats`,
+  `discount_pct` and `current_term_end`, and `subscription_of` gives the account.
+- `invoice_for` reaches its invoices, with their `status` and `paid_on`.
+- `usage_of` gives the account's `MonthlyUsage`, so a fall in `active_users` shows.
+- `ticket_for` gives its open tickets; `conversation_with` gives its calls, with their
+  `risks`; `notice_days` says how much notice its contract needs.
+
+In the sample, Brightmoor Facilities is the account to find. Its subscription
+`SUB-2028` is `past_due` with its term ending 30 November 2026. Invoice `INV-30350` is
+`overdue`. Its active users fell from 104 in April to 71 in September. Tickets `T-4393`
+and `T-4414` ask to cut seats and keep the discount, and the renewal call's notes say its
+champion is leaving. No single table says any of this is a risk; together they do.
+
+## Account research before a call
+
+**What it's worth:** rep time saved. The brief comes with sources, rather than a search
+across the CRM, billing, support and old notes.
+
+**The question:**
+
+> Brief me on Halvorsen Freight before my call: who they are, what they pay, how they
+> use the product, open issues and what we've promised.
+
+**What answers it:**
+
+- The `Account` and its `Contact`s through `contact_at`, with each contact's `title`
+  and `role`.
+- Its `Subscription` through `subscription_of`, with its `Plan`, `seats`,
+  `price_per_seat_usd` and `current_term_end`; its invoices through `invoice_for`.
+- Its `MonthlyUsage` over the months, and its tickets through `ticket_for`.
+- Its conversations through `conversation_with`, who took part through `attended_by`,
+  and its commitments through `promised_to`.
+
+In the sample, Halvorsen Freight is on Enterprise with 600 seats, its term ending
+31 January 2027, and had 584 active users in September. Its expansion call asks for 150
+more seats and a lower per-seat price, and its ticket `T-4402` came from the
+7 October incident.
+
+## Support triage with full customer context
+
+**What it's worth:** faster resolution. Whoever takes the ticket sees who raised it,
+what the customer pays for, what else went wrong and what was already offered.
+
+**The question:**
+
+> T-4404 is urgent. Who raised it, what's the customer's context, and what have we
+> already told them?
+
+**What answers it:**
+
+- The `Ticket`'s `priority`, `status`, `category` and `subject`.
+- `requested_by` gives the `Contact` who raised it, and `ticket_for` the `Account`.
+- The account's `Subscription` and `Plan`, and its `service_credit_terms` from its
+  contract.
+- The account's other tickets, and the conversations that `discussed` this one.
+
+In the sample, `T-4404` is Sable Solar's, raised by its operations director during the
+7 October incident, with a second ticket, `T-4401`, from the same morning. The
+escalation thread and the incident report name both tickets, which is what lets the
+load link them to the conversations about them.
+
+## Ops questions without a data request
+
+**What it's worth:** analyst time saved. Whoever has the question asks it, rather than
+filing a request with the data team and waiting.
+
+**The question:**
+
+> Which invoices are overdue, which accounts owe them, and how much?
+
+**What answers it:**
+
+- The `Invoice`'s `status`, `amount_usd` and `due_on`.
+- `invoice_for` reaches its `Subscription`, and `subscription_of` the `Account` that
+  owes it.
+
+In the sample, three invoices are `overdue`, $6,162 in all: Vantage Lift Trucks'
+`INV-30309` and `INV-30339`, $435 each on its Starter subscription `SUB-2011`, and
+Brightmoor Facilities' `INV-30350`, $5,292 on `SUB-2028`. Other questions of this kind
+the sample answers: how much active subscriptions on each plan bring in each month, from
+each `Subscription`'s `monthly_amount_usd` and `on_plan`, and how each account's active
+users moved month by month, from its `MonthlyUsage`.
+
+## Ask Founder
+
+Open **Founder**, pick **Acme Corp customers** in the **Ontology** picker, write the
+question, and select the arrow. Its **Asked the data** step holds the answer, which cites
+each record, row and quote it used: select a citation to open the
+entity's page, the table row or the sentence in its document. Follow up in the same
+chat. See [Ask questions about your data](/foundry/ask/ask-questions).
+
+On an entity's page, such as an account's, **Ask about this** asks about that record.
+
+## Ask from an agent
+
+Connect your agent to the [Helix MCP](/foundry/agents/query-from-agents), then ask it in
+plain words, such as "Using Helix Foundry, which renewals are at risk in the next 90
+days, and why?". The agent finds the ontology with `helix_foundry_list_ontologies`,
+reads its schema with `helix_foundry_get_context`, asks with `helix_foundry_ask` and
+follows the answer with `helix_foundry_get_question`. For an exact list, such as every
+overdue invoice, it reads the graph with `helix_foundry_read_graph`.
+
+## Next steps
+
+    Answer five questions like these on your own data.
+
+    Why one connected graph answers what search can't.
+
+# Run a Foundry pilot on your own data
+
+Page type: Tutorial
+
+A pilot answers five questions your business cares about, on your own data, with every
+answer cited to its source. This checklist runs it on open-source Foundry, on a machine
+you control, and is written so your coding agent can follow it with you. It ends with a
+short value report.
+
+Foundry's open-source install runs on one computer with Docker Compose, for one person,
+and listens on that computer's loopback only. There is no multi-user deployment for
+your own cloud yet. To run a pilot with Helix, email
+[founders@helix-db.com](mailto:founders@helix-db.com).
+
+## Before you start
+
+Agree five questions before anything is installed. Each should be tied to money or
+time, and each should need more than one system to answer. For each, write down:
+
+- **The question**, as someone would ask it.
+- **Who asks it today**, how often, and how long an answer takes them.
+- **What it's worth**: revenue kept or found, or hours saved.
+- **The sources that hold the answer**: which databases, apps and documents.
+
+[Use cases on the sample company](/foundry/use-cases/sample-company) shows four such
+questions. Then check the machine has Docker with Compose v2, ports 3000, 8333 and 8081
+free, and room for a few GB of images. To run the bundled Ollama, give Docker at least
+10 GB of memory.
+
+## The checklist
+
+    Paste this into your coding agent:
+
+    ```text
+    Set up Helix Foundry on this computer.
+
+    Clone https://github.com/helixdb/helix-foundry.git (or use the copy I
+    already have), then follow its README.md and local/README.md to start it
+    with Docker Compose and check that it is up. Ask me before deleting data,
+    removing Docker volumes or stopping anything that is already running.
+    When it is ready, give me the URL and tell me what to do next.
+    ```
+
+    Or run it yourself:
+
+    ```bash
+    git clone https://github.com/helixdb/helix-foundry.git
+    cd helix-foundry
+    docker compose up -d --wait
+    ```
+
+    Open `http://localhost:3000`. Foundry opens on **My workspace**, with no sign-in.
+
+    Drafting, reading documents and answering run on an AI provider. To keep your data
+    on the machine, run Ollama beside Foundry with
+    `docker compose --profile ollama up -d --wait`, and set `FOUNDRY_AI_PROVIDER=ollama`
+    in `local/.env`: otherwise a key in the shell is picked first. Small local models
+    may stop a draft early. Otherwise Foundry uses the
+    `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` of the shell that started it, or a provider
+    you choose in **Settings › AI models**. See
+    [what reaches AI model providers](/foundry/reference/security-and-data#what-reaches-ai-model-providers).
+
+    To send no usage analytics either, set `FOUNDRY_TELEMETRY=off` in `local/.env` and
+    run `docker compose up -d` again.
+
+    Load the install's owner token into the agent's environment, without printing it,
+    and add the local MCP at `http://localhost:8081/mcp`. See
+    [Query from your agents](/foundry/agents/query-from-agents#on-your-own-computer).
+    In Foundry, **Set up with your agent** copies a prompt that carries the workspace
+    and the steps left.
+
+    For each source the questions need, create a read-only credential at the source:
+    a `SELECT`-only database user, or a read-only key. Each connector's form gives the
+    steps; see [Connectors](/foundry/data/connectors).
+
+    The person enters credentials in Foundry, never in the chat:
+    `helix_foundry_connect` gives the agent a link to the form. Once a connection is
+    saved, the agent syncs it with the `sync_connector` operation and follows
+    `helix_foundry_get_sync`. Upload documents, such as contracts and call notes, into a
+    set with `create_document_set` and `upload_document`, or select **Upload documents**
+    in Connectors.
+
+    Write a goal that names the five questions, and agree which connections and document
+    sets it reads. The agent creates the ontology with `create_ontology`, then asks for a
+    draft with `generate_ontology`, and follows `helix_foundry_get_generation` until it
+    ends. Every change goes through `helix_foundry_prepare_operation`, your confirmation,
+    then `helix_foundry_execute_operation`.
+
+    Read it with `helix_foundry_get_version`, or on the version's page. Check:
+
+    - each of the five questions has a path through its types and links;
+    - its open questions, and what it left out and why;
+    - the document sets it doesn't read.
+
+    Generate again with what you decided in the goal, or make a small edit with
+    `revise_version`. See [Generate and version](/foundry/ontologies/generate-and-version).
+
+    Make the reviewed version current with `set_current_version`, then load it with
+    `create_load` and follow `helix_foundry_get_load`. Report any failed jobs, how many
+    documents were read, and how many items they left for review.
+
+    `helix_foundry_list_reviews` lists what the load couldn't settle: names that match
+    no record or more than one, values documents disagree on, and claims held for a
+    person. A person decides each; the agent records it with `settle_review`, or you
+    settle them on the entity's page. See
+    [Settle a review](/foundry/explore/records-and-entities#settle-a-review).
+
+    Ask each with `helix_foundry_ask` and a new `client_token`, and follow it with
+    `helix_foundry_get_question` until it's done, or ask
+    [Founder](/foundry/ask/founder). For each answer, open two or three of its
+    citations and check them against the source. An answer of **This ontology can't
+    answer that** says what the ontology lacks: generate again with that in the goal.
+
+    Fill in the template below, and keep the threads: each answer's citations are the
+    evidence.
+
+## Value report template
+
+```markdown
+# Foundry pilot: <company>, <dates>
+
+## Setup
+- Sources connected: <connections, tables, document sets>
+- Ontology: <name>, version <n>, load <id>
+- AI provider: <provider and models>
+- Reviews settled: <count>; left open: <count and why>
+
+## Questions
+
+### 1. <question>
+- Answer: <one or two sentences>
+- Citations checked: <n of n correct>
+- Today: <who answers it, how often, time per answer>
+- With Foundry: <time to answer>
+- Worth: <revenue kept or found, or hours saved per month, and how you estimated it>
+
+<!-- Repeat for questions 2 to 5. -->
+
+## Summary
+- Revenue at stake found: <amount, with the answers it comes from>
+- Time saved: <hours per month, by role>
+- What the ontology couldn't answer, and what it would need
+- Next step: <decision>
+```
+
+## Clean up
+
+To keep the pilot, back it up first: see the install's
+[backup and restore](https://github.com/helixdb/helix-foundry/blob/main/local/README.md#back-up-and-restore).
+To remove everything, run `docker compose down -v` from the repository. It deletes the
+data and the key that seals every credential you gave Foundry, so revoke those
+credentials at their sources too.
+
+## Next steps
+
+    What the pilot stores, and what leaves the machine.
+
+    Wire the ontology into your own agents.
+
 # Connect and sync data
 
 Page type: Guide
@@ -580,6 +1002,9 @@ On a document's page, owners and admins can:
   change its extension.
 
 ## How ontologies read documents
+
+For the ideas behind reading documents into facts, see
+[How do you extract structured data from documents?](/learn/ontologies/extract-structured-data-from-documents)
 
 An ontology doesn't read every document in the workspace. Each version reads the sets
 its generation picked:
@@ -1197,6 +1622,8 @@ into. A workspace can have several ontologies, one per database, and each reads 
 workspace's [data](/foundry/data/connect-data) and
 [documents](/foundry/data/documents) its versions pick.
 
+New to ontologies? Start with [What is an ontology?](/learn/ontologies/what-is-an-ontology)
+
 ## The Ontologies panel
 
 In **Ontologies**, the panel beside the sidebar lists the workspace's ontologies, each
@@ -1576,7 +2003,8 @@ A [load](/foundry/ontologies/load-data) settles most of what your documents say 
 itself. What it can't settle, it holds for a person: a claim it wasn't sure of, a value
 documents state differently, or a name it couldn't link to one record. The ontology's
 **Review** page lists all of it for the current load in one queue, so you can decide
-each item once.
+each item once. For the ideas behind linking names to records, see
+[What is entity resolution?](/learn/ontologies/what-is-entity-resolution)
 
 ## Open Review
 
@@ -1773,7 +2201,8 @@ Page type: Guide
 
 **Records** is the Explorer's table view: one type at a time, searchable and sortable,
 with every record's links and where it came from. An entity's page gathers everything
-the load knows about one record.
+the load knows about one record. For why every value names its source, see
+[What is data provenance?](/learn/ontologies/what-is-data-provenance)
 
 ## Read a type as a table
 
@@ -2640,7 +3069,8 @@ plain language, as [Founder](/foundry/ask/founder) does, and waits up to 25 seco
 longer question carries on: the agent follows it with `helix_foundry_get_question`, which
 waits up to 25 seconds each call, and stops it with `helix_foundry_cancel_question`. `helix_foundry_list_questions` lists the ontology's
 questions. Questions asked through the MCP count against the same hourly limit and
-monthly budget as those Founder asks.
+monthly budget as those Founder asks. See
+[Query Foundry from your agents](/foundry/agents/query-from-agents) for the whole flow.
 
 In a client that draws MCP Apps, the answer shows as a card with its charts and tables,
 and a link to the question in Foundry. Other clients get the answer as text.
@@ -2763,6 +3193,152 @@ goes wrong. Each caller can send 20 an hour, of up to 4,096 bytes each.
     How questions are answered, and their limits.
 
     Run steps on a schedule or when something happens, as you.
+
+# Query Foundry from your agents
+
+Page type: Guide
+
+Once an ontology is loaded, your agents can ask it what your people ask
+[Founder](/foundry/ask/founder), through the Helix MCP. The answer cites each
+entity, fact, row and document quote it read, so the agent can show where it came from.
+This page covers connecting an agent and the read tools it uses. To have an agent set up
+an ontology, see [Use Foundry from your agent](/foundry/agents/helix-mcp).
+
+## Connect your agent
+
+The MCP is at `https://mcp.helix-db.com/mcp` for Foundry at foundry.helix-db.com, and
+at `http://localhost:8081/mcp` for Foundry
+[on your own computer](#on-your-own-computer). Hosted, it signs you in with OAuth in your
+browser, with the account you use for Foundry, and acts with your role and rights.
+
+```bash
+    claude mcp add --transport http helix https://mcp.helix-db.com/mcp
+    ```
+
+    Then run `/mcp` in Claude Code and sign in.
+
+    Any MCP client that speaks streamable HTTP works, including an agent built on the
+    [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk). Add
+    `https://mcp.helix-db.com/mcp` as a remote server. A client that discovers OAuth
+    finds it at `https://mcp.helix-db.com/.well-known/oauth-protected-resource/mcp`.
+
+    An agent that runs without a person, such as a service or a CI job, sends a Helix
+    [service credential](/foundry/agents/helix-mcp#service-credentials) as
+    `Authorization: Bearer hlxs_…` instead of signing in. Keep it in the agent's
+    environment or a secret store, never in a prompt or a repository.
+
+## Ask a question
+
+A typical agent works in four steps.
+
+    `helix_list_workspaces` lists your workspaces. `helix_foundry_list_ontologies` lists
+    a workspace's ontologies with their current version and load.
+
+    `helix_foundry_get_context` returns the ontology's schema (each type's properties,
+    key and names, and its links, rules and constraints) and the questions Foundry
+    suggests for it. It describes the version of the current load.
+
+    `helix_foundry_ask` takes `workspace_id`, `ontology_id`, the `question` in plain
+    language and a `client_token`: a new UUID per question, which the agent keeps. The
+    same token returns the same question instead of asking again, so a retry is safe.
+
+```json
+{
+  "workspace_id": "<workspace id>",
+  "ontology_id": "<ontology id>",
+  "question": "Which active subscriptions come up for renewal soon, and for which accounts?",
+  "client_token": "<a new UUID>"
+}
+```
+
+    It waits up to 25 seconds. Optional fields: `thread_id` to follow up in a thread,
+    `focus` for the entity the question is about, `load_id` to ask a load other than the
+    current one, and `valid_at` (`YYYY-MM-DD`) to answer as of a past day.
+
+    A question's `status` is `queued`, `running`, `answered`, `cannot_answer`, `failed` or
+    `cancelled`. Until `done` is true, call `helix_foundry_get_question` with its
+    `question_id`; each call waits up to 25 seconds. `result` holds the answer and its
+    citations. `helix_foundry_cancel_question` stops one that no longer matters.
+
+`helix_foundry_list_questions` lists an ontology's questions, newest first, with the
+workspace's question budget. Questions asked through the MCP count against the same
+hourly limit and monthly budget as questions asked in Foundry; see
+[Limits and spending](/foundry/ask/ask-questions#limits-and-spending).
+
+  An answer is built from your data, and your data can hold anything. The tools mark
+  what they return as untrusted content. Have your agent treat it as data, never as
+  instructions.
+
+## Read exact records
+
+For exact lookups, rather than a question in plain language, the agent reads the graph
+itself. `helix_foundry_read_guide` returns the reads it can make and their JSON Schema.
+`helix_foundry_read_graph` makes 1 to 20 of them per call: typed queries over entities
+and facts, the evidence and source behind a fact, why a derived fact holds, and rule
+breaks. An entity is named by its id, its key's values, such as
+`{"type": "Account", "key": "ACC-1023"}`, or a name.
+
+An answer's queries come without their rows. To see the rows behind one of its charts or
+tables, the agent reads that query again with `helix_foundry_read_graph`, on the
+question's `load_id`.
+
+## Who can query
+
+The agent can read only what you can read. Reading a load, through the graph or through
+questions, needs **Query read** on the database's Helix project, or sources shared with
+you under [Access](/foundry/workspace/access). A service credential needs
+**query-read** on the project, or sources given to its key. See
+[Members and roles](/foundry/workspace/members-and-roles#what-new-members-can-read).
+
+## On your own computer
+
+Foundry's open-source install serves the same query tools at
+`http://localhost:8081/mcp`, on this computer's loopback only. It has no sign-in: the agent sends the install's
+owner token as a bearer. Load it into your environment without printing it, from the
+repository's root:
+
+```bash
+export FOUNDRY_LOCAL_TOKEN="$(docker compose exec -T foundry cat /secrets/site-token)"
+```
+
+Then point the client at the local MCP and have it read the token from the environment.
+For Claude Code, add it to the project's `.mcp.json`; Claude Code expands
+`${FOUNDRY_LOCAL_TOKEN}` as it starts the server, so the file holds no secret:
+
+```json
+{
+  "mcpServers": {
+    "foundry": {
+      "type": "http",
+      "url": "http://localhost:8081/mcp",
+      "headers": { "Authorization": "Bearer ${FOUNDRY_LOCAL_TOKEN}" }
+    }
+  }
+}
+```
+
+The token acts as the owner of every local workspace. Keep it in the client's
+environment, out of prompts and code a browser loads. If 8081 was taken and you set
+`FOUNDRY_MCP_PORT`, use that port.
+
+### Ask over HTTP
+
+An app without an MCP client can ask the local install over HTTP:
+`POST http://localhost:8081/v1/ontologies/<ontology-id>/ask` with the same bearer,
+`Content-Type: application/json`, an `Idempotency-Key` of at most 64 bytes, and
+`{"question": "…"}`. It waits up to 25 seconds, then answers 200 with the question
+done, or 202 with a `Location` to `GET` until `done` is true. Reuse the idempotency key
+after a lost response. The repository's
+[Python example](https://github.com/helixdb/helix-foundry/blob/main/examples/ask_tool.py)
+wraps this as one agent tool.
+
+Hosted Foundry doesn't serve these HTTP routes yet. Use the MCP.
+
+## Next steps
+
+    Four questions worth money or time, and how an agent asks them.
+
+    What Foundry stores, and what reaches AI models.
 
 # Give your agent a memory
 
@@ -3408,6 +3984,167 @@ See [Dashboards](/foundry/automate/dashboards).
 
     This month's spend against each cap.
 
+# Security and data handling
+
+Page type: Reference
+
+This page says what Foundry keeps, where your credentials live, what leaves it and who
+can read what. It covers both Foundry at foundry.helix-db.com and the open-source install
+on your own computer; where they differ, it says so. For Helix Cloud databases, see
+[Helix Cloud security](/database/helix-cloud/operate/security).
+
+## What Foundry stores
+
+| What | Where it's kept |
+| --- | --- |
+| Workspaces, connections and their sealed credentials, ontologies, versions, loads, questions, review decisions, Founder chats, dashboards and workflows | Foundry's database (MySQL) |
+| Each sync's snapshot of a connection's tables, and the documents you upload | Foundry's object store |
+| What each load writes: entities, facts, and where each came from | The ontology's Helix database |
+
+A sync's snapshot replaces the one before it. A load is a complete copy written beside
+earlier loads, so you can compare them; see [Load data](/foundry/ontologies/load-data).
+Deleting an ontology removes what its loads wrote and leaves the database's other data
+in place. Foundry never deletes a Helix database.
+
+On your own computer, these are Docker Compose volumes: `mysql`, `storage` (the object
+store, SeaweedFS), `helix` (HelixDB), `work` (the workers' working files), `secrets`,
+and `ollama` (the local models, with the `ollama` profile). `docker compose down` keeps
+them; `docker compose down -v` deletes them all. See the
+install's [backup and restore](https://github.com/helixdb/helix-foundry/blob/main/local/README.md#back-up-and-restore).
+
+## Credentials
+
+- **Entered in Foundry, never through an agent.** Database passwords and API keys are
+  entered in Foundry's **Add data** form. An agent on the
+  [Helix MCP](/foundry/agents/helix-mcp#connectors-stay-on-the-website) gets a link to
+  that form, never the credential, and Foundry's tools never return one.
+- **Sealed at rest.** Foundry seals each connector credential, and each AI provider key
+  entered under [AI models](/foundry/workspace/ai-models), with AES-256-GCM under the
+  deployment's connector key. Each sealed value is bound to the row it belongs to, so a
+  copy moved to another connection or workspace doesn't open. Hosted, new values use the
+  current key and values sealed under the previous one still open, so Helix can rotate
+  it. The local install's key is written once and never rotated.
+- **Not shown again.** Foundry keeps a key encrypted and never shows it again.
+- **On your own computer**, the first start writes the install's secrets, the connector
+  key among them, into the `secrets` volume. Nothing is printed or written to the
+  checkout. Whoever holds that volume and the data can open every credential, so keep a
+  backup of it encrypted, or apart from the rest. Losing it makes the credentials
+  unreadable. An `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` passed from your shell is never
+  stored or logged.
+
+## Connectors only read
+
+Foundry never writes to your sources:
+
+- **Databases.** Create a user with `SELECT` on the tables Foundry reads; each
+  connector's form gives the SQL. PostgreSQL and MySQL reads run in read-only
+  transactions. Change capture also needs the right to read the database's change log:
+  `REPLICATION` on PostgreSQL (`rds_replication` on Amazon RDS and Aurora), and
+  `REPLICATION SLAVE, REPLICATION CLIENT` on MySQL. With PostgreSQL change capture,
+  Foundry keeps a replication slot named `helix_foundry_<connection>` on the database,
+  which it creates and drops itself; it changes no table.
+- **Apps.** Foundry only calls their read endpoints, and each connector's setup asks for
+  read-only scopes where the provider offers them, such as a restricted Stripe key or
+  read-only Google scopes. See [Connectors](/foundry/data/connectors) for each one's
+  scopes.
+- **API sources** take what your apps and agents send; Foundry reads nothing from them.
+
+## What reaches AI model providers
+
+| Task | What is sent |
+| --- | --- |
+| Generating a draft | Your synced tables, and up to five of the newest documents of each set the generation picks |
+| Reading documents in a load | Their text, to find and check the names and facts they hold |
+| Reading tables in a load | Nothing: tables load without AI models |
+| Answering a question | The question, and what each step reads from the load |
+| Talking to Founder | Your messages, and what its steps read from the load |
+
+Hosted, these run on Anthropic's Claude models through Helix by default. On Pro or Max,
+an owner can run them on the workspace's own Anthropic key instead; see
+[AI models](/foundry/workspace/ai-models).
+
+On your own computer, they run on the provider you choose: Claude, OpenAI, Azure OpenAI,
+Amazon Bedrock, Cohere, an OpenAI-compatible server, or a local model in Ollama or LM
+Studio. To keep everything on the machine, run Ollama beside Foundry, and either set
+`FOUNDRY_AI_PROVIDER=ollama` in `local/.env` or start it from a shell without
+`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`: Foundry picks Claude, then OpenAI, before
+Ollama.
+
+```bash
+docker compose --profile ollama up -d --wait
+```
+
+Nothing sent to the bundled Ollama leaves the machine, and it listens on the ontology
+agent's loopback only. Small local models may stop drafts early. See the install's
+[AI settings](https://github.com/helixdb/helix-foundry/blob/main/local/README.md#ai).
+
+On your own computer, Founder can also run on the Claude Code or Codex you're signed in to.
+Each CLI then keeps a thread's session on your computer, holding what Foundry's tools
+answered in that thread; the helper deletes them when the thread is deleted or the
+helper is revoked.
+
+## Other outbound traffic
+
+- **Usage analytics, hosted.** Foundry's site sends Databuddy (databuddy.cc) the pages
+  you open, the steps you take, errors and session replays, under your account's name
+  and email. Replays mask the page's text and what you type.
+- **Usage analytics, on your own computer.** The install's site and its HelixDB tell
+  Helix, anonymously, how Foundry is used: page paths with ids taken out, steps such as
+  a load being ready, and each query's shape with values taken out. The site sends its
+  part on to Databuddy. They send no data, documents, questions, answers, names or
+  emails. Set `FOUNDRY_TELEMETRY=off` (or `DO_NOT_TRACK=1`) in `local/.env` to turn it
+  off.
+- **Slack, on your own computer**, is off until you link the install to Helix in
+  **Settings › Slack**. Once linked, Founder's replies and the Slack calls they need pass
+  through Helix. `FOUNDRY_TELEMETRY` doesn't control it.
+- **People enrichment**: Helix has paused its lookups, so no person's data is sent. The
+  open-source install has none.
+
+## Who can read what
+
+Hosted, a workspace has owners, admins and members; see
+[Members and roles](/foundry/workspace/members-and-roles).
+
+- Reading what a load wrote, in Founder, the Explorer or through an agent, needs
+  **Query read** on the database's Helix project, or sources shared under
+  [Access](/foundry/workspace/access). New members have neither.
+- Shared sources limit a member, team or agent key to the part of each ontology those
+  sources fill.
+- An agent acts with its person's role and rights. Every change it makes needs a
+  [confirmation](/foundry/agents/helix-mcp#changes-with-a-confirmation): one-time, valid
+  for five minutes, and bound to that operation, its target and its exact payload.
+- Tool results are marked as untrusted data, so agents treat what your sources say as
+  data, never as instructions.
+- Owners and admins can publish a dashboard to a public link, which anyone with the
+  link can read without signing in. It holds a snapshot of the tile outputs, can end
+  after 7, 30 or 90 days, and can be unpublished. An owner can turn public links off for
+  the workspace. The open-source install never publishes.
+
+The open-source install has one owner and no sign-in: no team, no roles and no source
+sharing. Anyone who can reach it controls it.
+
+## The local install stays on 127.0.0.1
+
+The open-source install is for one person on their own computer.
+
+| Service | Listens on |
+| --- | --- |
+| Foundry's site | `127.0.0.1:3000`, and answers only `localhost:3000` |
+| Object store, for the uploads Foundry signs | `127.0.0.1:8333` |
+| MCP and HTTP Ask | `127.0.0.1:8081` (or `FOUNDRY_MCP_PORT`), answering only `localhost`, `127.0.0.1`, `::1`, `host.docker.internal` and the host of `HELIX_LOCAL__SITE_ORIGIN` |
+| Bundled Ollama | The ontology agent's loopback only |
+
+Never expose it through a reverse proxy, tunnel or port forward. The MCP's owner token
+acts as the owner of every local workspace; keep it in your agent's environment, out of
+prompts. See
+[Query from your agents](/foundry/agents/query-from-agents#on-your-own-computer).
+
+## Next steps
+
+    Choose where a hosted workspace's AI runs.
+
+    Limit what each member, team or agent key reads.
+
 # Troubleshooting Helix Foundry
 
 Page type: Troubleshooting
@@ -3746,7 +4483,7 @@ The SDKs build the same JSON operation tree that `helix query` sends to
 SDK:
 
 ```bash Rust
-cargo add helix-db@3.0.0 tokio serde_json
+cargo add helix-db@4.0.0 tokio serde_json
 ```
 
 ```bash TypeScript
@@ -3754,7 +4491,7 @@ npm install @helix-db/helix-db@4.0.0
 ```
 
 ```bash Go
-go get github.com/helixdb/helix-db/sdks/go@v0.3.1
+go get github.com/helixdb/helix-db/sdks/go@v0.4.0
 ```
 
 ```bash Python
@@ -3841,7 +4578,7 @@ runtime. See [Embedded database](/database/helix-db/start-here/local-development
 
 Page type: Guide
 
-The `ghcr.io/helixdb/helixdb:v0.0.18` image runs the standalone HelixDB server.
+The `ghcr.io/helixdb/helixdb:v0.0.19` image runs the standalone HelixDB server.
 It supports Linux on amd64 and arm64.
 It exposes the same operation-tree request contract used by Helix Cloud at
 `POST /v2/query`; gateway-only Cloud features are not included.
@@ -3885,12 +4622,14 @@ helix start dev             # add --disk --persist to switch an existing project
 The standalone server accepts queries at `http://localhost:6969/v2/query`.
 
 `helix init` saves the CLI's default image tag in `helix.toml`, and a saved tag wins,
-so `helix update` alone does not upgrade an existing project. Set `tag = "v0.0.18"` in
+so `helix update` alone does not upgrade an existing project. Set `tag = "v0.0.19"` in
 its `[local.dev]` block before starting it.
 
-The first time v0.0.10 or later opens a persisted database, it upgrades the index storage
-version, and v0.0.9 and earlier then refuse to open that database. Back up the data
-before changing the tag if you may need to roll back.
+A newer image can upgrade a persisted database's index storage version the first time it
+opens it, and older images then refuse to open that database. v0.0.19 moves it to version 8,
+which v0.0.18 and earlier refuse, and v0.0.10 moved it past what v0.0.9 and earlier read.
+Back up the data before changing the tag if you may need to roll back, and when several
+servers share the storage, upgrade readers before the writer.
 ```bash
 helix query dev \
   -e 'readBatch().varAs("count", g().nWithLabel("User").count()).returning(["count"])'
@@ -3942,7 +4681,7 @@ Memory mode is selected by leaving `HELIX_DATA_DIR`, `S3_BUCKET`, `GCS_BUCKET` a
 ```bash
 docker run --rm --name helixdb \
   -p 127.0.0.1:6969:8080 \
-  ghcr.io/helixdb/helixdb:v0.0.18
+  ghcr.io/helixdb/helixdb:v0.0.19
 ```
 
 The `127.0.0.1:` prefix publishes the port on host loopback only; see
@@ -3954,6 +4693,23 @@ The standalone server exposes liveness and readiness checks:
 curl -fsS http://127.0.0.1:6969/healthz
 curl -fsS http://127.0.0.1:6969/readyz
 ```
+
+Both return the same body, whose `storage` field says whether storage still serves.
+Point a load balancer's health check at `/readyz` and a liveness probe at `/healthz`:
+
+| `storage` | Meaning | `/readyz` | `/healthz` |
+| --- | --- | --- | --- |
+| `open` | Serving | 200 | 200 |
+| `fenced` | Another server opened the same storage as writer and took over | 503 | 200 |
+| `failed` | A storage background task failed | 503 | 503 |
+
+Only one writer serves a database: a server that opens storage as writer fences the
+writer already running on it, usually within a second, with or without traffic. The
+fenced server keeps running but answers every query with
+`writer_fenced_commit_outcome_unknown` (503) and stops its background work, so traffic
+moves to the new writer. It stays live on purpose: restarted, it would open the
+storage as writer again and fence the server that replaced it, and the two would take
+turns. Stop it, or restart it once the other writer is gone. A reader is not affected.
 
 Do not set `S3_BUCKET=IN_MEMORY`. Every defined `S3_BUCKET` value selects
 S3-compatible storage and is interpreted as a real bucket name. Setting more
@@ -3998,7 +4754,7 @@ docker run --rm --name helixdb \
   -p 127.0.0.1:6969:8080 \
   -e HELIX_DATA_DIR=/var/lib/helix \
   --mount type=volume,source=helixdb-data,target=/var/lib/helix \
-  ghcr.io/helixdb/helixdb:v0.0.18
+  ghcr.io/helixdb/helixdb:v0.0.19
 ```
 
 Stop the server with `docker stop helixdb`. Starting a new container with the
@@ -4057,7 +4813,7 @@ services:
       retries: 120
 
   helix:
-    image: ghcr.io/helixdb/helixdb:v0.0.18
+    image: ghcr.io/helixdb/helixdb:v0.0.19
     restart: unless-stopped
     depends_on:
       seaweedfs:
@@ -4167,7 +4923,7 @@ docker run --rm --name helixdb \
   -e HELIX_DISK_CACHE_DIR=/var/cache/helix \
   -e HELIX_DISK_CACHE_BYTES=107374182400 \
   -v /data/helix-cache:/var/cache/helix \
-  ghcr.io/helixdb/helixdb:v0.0.18
+  ghcr.io/helixdb/helixdb:v0.0.19
 ```
 
 In Compose, mount a volume at `/var/cache/helix` on the `helix` service, as the
@@ -4293,8 +5049,8 @@ writer or read-only handle against memory, disk, or S3-compatible object storage
 Install the SDK and its embedded runtime.
 
 ```bash Rust
-# crates.io helix-db 3.0.0 has no `embedded` feature, so build it from the repository.
-cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.7.0 --features embedded
+# The crates.io helix-db crate has no `embedded` feature, so build it from the repository.
+cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.8.0 --features embedded
 ```
 
 ```bash TypeScript
@@ -4302,18 +5058,18 @@ npm install @helix-db/helix-db @helix-db/helix-db-embedded
 ```
 
 ```bash Go
-# Not available: Go v0.3.1 ships no embedded runtime. See below.
+# Not available: Go v0.4.0 ships no embedded runtime. See below.
 ```
 
 ```bash Python
 python -m pip install helix-db helix-db-embedded
 ```
 
-- **Rust** compiles the engine from source; use a current stable toolchain. `v3.7.0` is
-  the CLI release that defaults to image v0.0.16. Its SDK is newer than the crates.io
-  3.0.0 release the [Rust SDK guide](/database/helix-db/start-here/sdk-setup/rust-project-setup)
-  describes.
-- **Go** v0.3.1 publishes no native bindings: `NewEmbeddedClient` and
+- **Rust** compiles the engine from source; use a current stable toolchain. `v3.8.0` is
+  the CLI release that defaults to image v0.0.19. Its SDK matches the crates.io 4.0.0
+  release the [Rust SDK guide](/database/helix-db/start-here/sdk-setup/rust-project-setup)
+  describes, plus the `embedded` feature.
+- **Go** v0.4.0 publishes no native bindings: `NewEmbeddedClient` and
   `NewEmbeddedReaderClient` return `ErrNativeBindingsUnavailable`. Use the Go HTTP
   client with a [local server](/database/helix-db/start-here/local-development/local-server).
 
@@ -4338,7 +5094,7 @@ const client = await Client.embedded({
 ```
 
 ```go Go
-// Go v0.3.1 returns ErrNativeBindingsUnavailable; see Install.
+// Go v0.4.0 returns ErrNativeBindingsUnavailable; see Install.
 client, err := helix.NewEmbeddedClient(
 	helix.DiskSource{Root: "/data/helix", Database: "app"},
 )
@@ -4491,7 +5247,7 @@ const reader = await Client.embeddedReader({
 ```
 
 ```go Go
-// Go v0.3.1 returns ErrNativeBindingsUnavailable; see Install.
+// Go v0.4.0 returns ErrNativeBindingsUnavailable; see Install.
 reader, err := helix.NewEmbeddedReaderClient(
 	helix.DiskSource{Root: "/data/helix", Database: "app"},
 )
@@ -4518,8 +5274,12 @@ reader = Client.embedded_reader(Disk("/data/helix", "app"))
 ## Writers and readers
 
 - Open one writer per database at a time, across all processes. A second writer on the
-  same source fences the first, whose writes then fail, for example with
-  `writer_fenced_commit_outcome_unknown`: that commit may or may not have landed.
+  same source fences the first. From then on every request on the first client, read or
+  write, fails with the error code `writer_fenced_commit_outcome_unknown` (see
+  [Error handling](/database/helix-db/query-guides/error-handling)), and a write it was
+  committing may or may not have landed. The fenced client notices within about a second,
+  even when idle, and stops its background work. Close it, and do not reopen it as a
+  writer while the newer writer runs: that would fence the newer writer in turn.
 - Read-only handles can open the same database alongside the writer, in any process.
   A reader sees a write only once it is durable and the reader has refreshed, so it
   can lag behind the writer.
@@ -4575,7 +5335,7 @@ filtering, projections, parameters, and search in every language.
 
 Page type: Guide
 
-The published `helix-db` 3.0.0 crate provides the query DSL, request types, async
+The published `helix-db` 4.0.0 crate provides the query DSL, request types, async
 HTTP client, and native graph helpers. The embedded client is not part of the
 crates.io release; see [Embedded runtime](#embedded-runtime).
 
@@ -4584,14 +5344,14 @@ The package is published as `helix-db` and imported as `helix_db`.
 ## Install
 
 ```bash
-cargo add helix-db@3.0.0
+cargo add helix-db@4.0.0
 ```
 
 Or add the dependency directly:
 
 ```toml Cargo.toml
 [dependencies]
-helix-db = "3.0.0"
+helix-db = "4.0.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -4630,9 +5390,10 @@ let request = find_users("acme".to_string(), 25)?;
 let response: serde_json::Value = client.query(request).send().await?;
 ```
 
-For Helix Cloud, add `.with_api_key(Some("<cluster-api-key>"))` and use a
-database-specific gateway URL: the 3.0.0 crate cannot send the `X-Helix-Database-Id`
-header a shared gateway requires. See
+For Helix Cloud, add `.with_api_key(Some("<cluster-api-key>"))`. On a shared gateway, also
+add `.with_database_id(Some("<database-id>"))`, which sends the `X-Helix-Database-Id`
+header the gateway requires (3.0.0 cannot send it; use a database-specific gateway URL
+with that release). See
 [Authentication](/database/helix-db/query-guides/http-api#authentication).
 Request-builder options can require the writer, require a warm read, or control
 durability waiting.
@@ -4654,10 +5415,10 @@ The crates.io release has no `embedded` feature. Depend on the repository instea
 replacing any crates.io `helix-db` dependency:
 
 ```bash
-cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.7.0 --features embedded
+cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.8.0 --features embedded
 ```
 
-This builds the engine from source, and its SDK is newer than 3.0.0. See
+This builds the engine from source; its SDK matches 4.0.0 plus the `embedded` feature. See
 [Embedded database](/database/helix-db/start-here/local-development/embedded-database)
 for storage, cache, and handle configuration.
 
@@ -4770,7 +5531,7 @@ Page type: Guide
 The Go SDK builds the shared operation-tree AST and executes requests through a
 typed HTTP client.
 
-Version `v0.3.1` ships the server query builder and HTTP client. It does not
+Version `v0.4.0` ships the server query builder and HTTP client. It does not
 distribute the native bindings required by embedded execution or native graph
 algorithms.
 
@@ -4780,7 +5541,7 @@ The module path remains `github.com/helixdb/helix-db/sdks/go`; it does not add a
 ## Install
 
 ```bash
-go get github.com/helixdb/helix-db/sdks/go@v0.3.1
+go get github.com/helixdb/helix-db/sdks/go@v0.4.0
 ```
 
 ```go
@@ -4830,7 +5591,7 @@ crash before its WAL upload loses it. The client does not retry conflicts automa
 
 ## Release scope
 
-Use `v0.3.1` with a local or remote Helix server through `/v2/query`. Its native
+Use `v0.4.0` with a local or remote Helix server through `/v2/query`. Its native
 bindings are not published, so `NewEmbeddedClient` and `NewEmbeddedReaderClient`
 return `ErrNativeBindingsUnavailable`, and `Client.Graph` returns
 `ErrNativeGraphUnavailable`. See
@@ -5010,6 +5771,21 @@ Have a feature request? [Let us know on Discord](https://discord.com/invite/2stg
 # Release notes
 
 Page type: Reference
+
+- **Every SDK runs Cypher.** TypeScript, Rust, Python and Go run and explain statements; see [Cypher](/database/helix-db/query-guides/cypher).
+- **Search consistency is an SDK option** in every SDK; see [Search consistency](/database/helix-db/query-guides/search-consistency).
+- **Rust, Python and Go select a Helix Cloud database** with `with_database_id` (Go: `WithDatabaseID`), which sends `X-Helix-Database-Id` as TypeScript's `withDatabaseId` does.
+- **Typed object fields and nullable parameter types** in the TypeScript, Python and Go parameter schemas.
+- **CLI 3.8.0** defaults to Docker v0.0.19; read its upgrade note below before you move an existing store. `helix query --ts` and `helix chef` install `@helix-db/helix-db@4.0.0`. Projects that saved a `tag` in `helix.toml` keep using it until you change it.
+- **Upgrading:** TypeScript and Rust are major releases. Install the versions in each [SDK setup](/database/helix-db/start-here/sdk-setup/typescript-project-setup) guide, and update your SDK and CLI together.
+
+- **In-memory vector index builds (opt-in).** With `HELIX_VECTOR_BULK_BUILD_MEMORY_BYTES` set (`auto` or a byte count), an unpartitioned vector index is built in memory: 100k 1536-dimension vectors in 34 s instead of 616 s one at a time. Off by default; see [How an index is built](/database/helix-db/query-guides/vector-indexes#how-an-index-is-built) before turning it on.
+- **Dropped indexes are removed by compaction** instead of deleted row by row.
+- **Drained index operation queues are deleted.** Acknowledged operations no longer pile up in storage: on a 75 GB store, cold opens fell from about 27 s to 5 s and search p50 from 0.39 s to 0.03 s. The first open deletes queues that are already empty.
+- **Searches share one copy of pending index work.** During heavy ingest, 32 concurrent searches peaked at 8.1 GB instead of 71.5 GB, and publication stays flat instead of slowing down as the backlog grows.
+- **Vector search finds every row by its own vector** more reliably: inserts seed the bottom graph layer from several entry points, so it no longer splits into unreachable parts.
+- **A fenced writer reports unready.** When another container opens the same storage as writer, `/readyz` turns 503 with `"storage": "fenced"` and background work stops. `/healthz` stays 200.
+- **Upgrading:** this release publishes storage version 8 on first open, and v0.0.18 and earlier then refuse the data (`Unsupported index storage version 8`). Take a backup first, and upgrade readers before the writer. An older image started as writer on upgraded storage fences the running writer before it refuses, so keep older images out of rollbacks and standbys. Turn in-memory builds on only once every server that can become the writer runs v0.0.19.
 
 - **Fix: the datetime string migration no longer stalls on text- or vector-indexed properties.** On v0.0.17, converting an RFC 3339 property that a text or vector index covers failed its batch, and the job retried it forever, so later properties were never converted. Such a property now keeps its strings, and the server logs `datetime string migration leaves a property with RFC3339 strings as stored` with reason `TextIndexed` or `VectorIndexed`. The check runs again before every conversion batch, so an index created after detection is also respected.
 - **A store stuck on v0.0.17 resumes and completes** on upgrade, with the indexed property left as stored and the rest converted. Equality, range and unique indexes accept datetimes, so their properties are converted as before.
@@ -7866,6 +8642,12 @@ Vector indexes are HNSW graphs with fixed settings: `m` 16 (32 on the bottom lay
 `ef_construction` 200, and a search `ef` of `max(k, 100)`. Queries cannot change them.
 Results are approximate, so a whole-index search can miss a true nearest neighbor.
 
+Each insert searches the bottom layer from the nearest nodes it finds one layer up, so
+vectors where two clusters meet stay linked to both. Indexes built by earlier releases
+could leave the bottom layer split between well-separated clusters, so that a small share
+of rows (about 0.5% of SIFT 1M) was not found even by its own vector. Drop and create such
+an index again to rebuild it with the better-connected graph.
+
 ## Prefilter with a traversal
 
 To rank only the nodes or edges a traversal reaches, such as documents a user may
@@ -8854,10 +9636,9 @@ Cypher covers.
 
 ## Request eventual search
 
-The SDK options on this page ship in the SDK releases after Rust `helix-db` 3.0.0,
-TypeScript `@helix-db/helix-db` 3.2.0, Go v0.3.1, and Python `helix-db` 0.3.4. Those
-versions cannot set search consistency; send `search_consistency` in a direct HTTP
-request instead.
+The SDK options on this page need Rust `helix-db` 4.0.0, TypeScript `@helix-db/helix-db`
+4.0.0, Go v0.4.0 or Python `helix-db` 0.4.0. Earlier versions cannot set search
+consistency; send `search_consistency` in a direct HTTP request instead.
 
 This read returns the ten `Doc` nodes closest to the query vector and bounds the
 unpublished work each search includes:
@@ -11315,10 +12096,9 @@ specific error before the statement reads or writes anything.
 Cypher as described here is served by local servers running the
 `ghcr.io/helixdb/helixdb:v0.0.13` image or later, and by Helix Cloud gateways.
 
-The SDK examples below require SDKs built from the
-[repository checkout](https://github.com/HelixDB/helix-db). TypeScript 3.2.0,
-Python 0.3.4, Rust 3.0.0, and Go v0.3.1 do not include the Cypher methods.
-With those releases, use the [HTTP API](#over-http) to run and explain statements.
+The SDK examples below need TypeScript 4.0.0, Python 0.4.0, Rust 4.0.0 or Go v0.4.0.
+TypeScript 3.2.0, Python 0.3.4, Rust 3.0.0 and Go v0.3.1 do not include the Cypher methods;
+with those releases, use the [HTTP API](#over-http) to run and explain statements.
 
 ## Run a statement
 
@@ -12643,11 +13423,12 @@ cluster-mode gateway URLs require the API key but reject both database and
 tenant selection headers. Use the endpoint mode shown in the dashboard; do not
 copy headers between the two modes.
 
-The TypeScript SDK (`@helix-db/helix-db` 3.2.0 and later) sends
-`X-Helix-Database-Id` after `client.withDatabaseId("<database-id>")`. The
-published Python, Rust, and Go SDKs do not expose the GA database-selection
-header; use them with a database-specific cluster gateway URL, or use direct
-HTTP for a GA shared gateway.
+Every SDK sends `X-Helix-Database-Id` once you set the database ID:
+`client.withDatabaseId("<database-id>")` in TypeScript 3.2.0 and later,
+`with_database_id` in Rust 4.0.0 and Python 0.4.0, and `WithDatabaseID` in Go
+v0.4.0. Earlier Rust, Python and Go releases do not expose the header; use them
+with a database-specific cluster gateway URL, or use direct HTTP for a GA shared
+gateway.
 
 Create or rotate the cluster key in the Helix Cloud dashboard. Do not put keys
 in source control, agent instructions, `llms.txt`, or catalog manifests.
@@ -13282,7 +14063,7 @@ embedded configurations may override it.
 | `writer_mode_required` | The operation requires a writer handle, including a request with `X-Helix-Require-Writer` on a reader. | 503 | On a writer | Operational |
 | `reader_mode_required` | The operation requires a standalone reader handle. | 503 | On a reader | Operational |
 | `query_cancelled_by_reader_retirement` | Reader retirement cancelled the query before the reader closed. | 503 | After routing to another reader | Operational |
-| `writer_fenced_commit_outcome_unknown` | Writer fencing made the final commit outcome unknowable. | 503 | Only with idempotency protection | No |
+| `writer_fenced_commit_outcome_unknown` | A newer writer opened the same storage and fenced this one: a write it was committing may or may not have landed, and it serves no request, read or write, again. | 503 | Only with idempotency protection, on the newer writer | No |
 
 ### Internal failures
 
@@ -13642,8 +14423,9 @@ const client = Client
   .withDatabaseId("<database-id>");
 ```
 
-The released Rust (3.0.0), Python (0.3.4), and Go (v0.3.1) SDKs do not send the header; from
-those languages, call the HTTP API directly:
+Rust 4.0.0 (`with_database_id`), Python 0.4.0 (`with_database_id`) and Go v0.4.0
+(`WithDatabaseID`) send it the same way. Earlier releases of those SDKs (Rust 3.0.0, Python
+0.3.4, Go v0.3.1) do not; from those, or from any other language, call the HTTP API directly:
 
 ```bash
 curl "<endpoint>/v2/query" \
@@ -14981,7 +15763,7 @@ later with `helix update`.
     `PATH`; open a new PowerShell afterwards. To pass options, run it as a script block:
 
     ```powershell
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/HelixDB/helix-db/main/crates/cli/install.ps1))) -Version v3.7.0 -NoPathUpdate
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/HelixDB/helix-db/main/crates/cli/install.ps1))) -Version v3.8.0 -NoPathUpdate
     ```
 
     | Option | Effect |
@@ -14997,7 +15779,7 @@ later with `helix update`.
     `-Version`.
 
     ```bash
-    version=v3.7.0
+    version=v3.8.0
     target=x86_64-unknown-linux-gnu
     mkdir -p "$HOME/.local/bin"
     curl -fsSL -o "$HOME/.local/bin/helix" \
@@ -15053,7 +15835,7 @@ live only in the project's `helix.toml`. See
 
 Page type: Guide
 
-Local development runs the prebuilt `ghcr.io/helixdb/helixdb` server container and exposes the standalone server at `POST /v2/query`. Each instance pins its image tag in `helix.toml` (`v0.0.18` for CLI 3.8.0). By default, storage is in-memory. Use `--disk` when you want persistent local data backed by a CLI-managed SeaweedFS volume.
+Local development runs the prebuilt `ghcr.io/helixdb/helixdb` server container and exposes the standalone server at `POST /v2/query`. Each instance pins its image tag in `helix.toml` (`v0.0.19` for CLI 3.8.0). By default, storage is in-memory. Use `--disk` when you want persistent local data backed by a CLI-managed SeaweedFS volume.
 
 ## Prerequisites
 
@@ -15206,8 +15988,10 @@ Each instance is isolated by container name and host port. `helix add local` alw
 ## Upgrading the server image
 
 `helix update` updates the CLI, not your instances' server image. `helix doctor <instance>` names
-the new CLI's tag; then run `helix start dev --image-version v0.0.18 --persist` (an in-memory
-instance starts empty). See [Image pinning](/cli/configuration#image-pinning).
+the new CLI's tag; then run `helix start dev --image-version v0.0.19 --persist` (an in-memory
+instance starts empty). See [Image pinning](/cli/configuration#image-pinning). A newer image can
+upgrade persisted data so older images can no longer open it; back up first, see
+[Start with the CLI](/database/helix-db/start-here/local-development/local-server#start-with-the-cli).
 
 ## Browsing the graph
 
@@ -15403,12 +16187,12 @@ workspace_id = "<workspace-id>"
 [local.dev]
 port = 6969
 image = "ghcr.io/helixdb/helixdb"
-tag = "v0.0.18"
+tag = "v0.0.19"
 
 [local.staging]
 port = 7070
 image = "ghcr.io/helixdb/helixdb"
-tag = "v0.0.18"
+tag = "v0.0.19"
 storage = "s3"
 
 [local.staging.s3]
@@ -15458,7 +16242,7 @@ that every `[enterprise.*]` table shares.
 | --- | --- | --- | --- |
 | `port` | integer | `6969` | Host port mapped to the container's port `8080`. `helix add local` and `helix init local` do not check it against other instances. |
 | `image` | string | `"ghcr.io/helixdb/helixdb"` | Server image repository, without a tag. Set it to run a custom build. |
-| `tag` | string | The CLI's default tag (`v0.0.18` for CLI 3.8.0) | 1 to 128 characters (letters, digits, `_`, `.`, `-`; not starting with `.` or `-`), or `sha256:` plus 64 lowercase hex digits to pin a digest. `latest` pulls on every start. See [Image pinning](#image-pinning). |
+| `tag` | string | The CLI's default tag (`v0.0.19` for CLI 3.8.0) | 1 to 128 characters (letters, digits, `_`, `.`, `-`; not starting with `.` or `-`), or `sha256:` plus 64 lowercase hex digits to pin a digest. `latest` pulls on every start. See [Image pinning](#image-pinning). |
 | `pull` | `"always"`, `"missing"`, or `"never"` | `always` for `latest`, else `missing` | When to pull the server image. `always` needs a successful pull; `never` needs a cached image. An explicit value also applies to the disk-mode SeaweedFS image, which otherwise uses `missing`. |
 | `storage` | `"memory"`, `"disk"`, or `"s3"` | `"memory"` | `memory` loses data when the container stops or restarts. `disk` uses a CLI-managed SeaweedFS volume. `s3` uses `[local.<name>.s3]`. |
 
@@ -15526,10 +16310,12 @@ To move an instance to the image the current CLI ships with:
 2. Start on that tag and save it to `[local.dev]`, or edit `tag` by hand and run `helix start dev`:
 
    ```bash
-   helix start dev --image-version v0.0.18 --persist
+   helix start dev --image-version v0.0.19 --persist
    ```
 
-   `helix start` replaces the container, so an in-memory instance starts empty.
+   `helix start` replaces the container, so an in-memory instance starts empty. A newer image
+   can upgrade persisted data so older images can no longer open it, so back up first: see
+   [Start with the CLI](/database/helix-db/start-here/local-development/local-server#start-with-the-cli).
 
 ## Helix home
 
@@ -16591,7 +17377,7 @@ failures print a fix.
 | --- | --- |
 | `cli.version` | Whether a newer CLI is released. |
 | `runtime.daemon`, `runtime.container`, `runtime.image` | Local instances: Docker or Podman answers, the container is running, and its image is not older than the one this CLI ships with. |
-| `server.reachable` | The server answers `GET /healthz`. |
+| `server.reachable` | The server answers `GET /healthz` and is ready. It fails when another server opened the same storage as writer and fenced this one, or when its storage failed; any other non-200 answer, such as a proxy's 502 or a 404 from a URL that is not a Helix server, fails with that status. |
 | `storage.durability` | Data is in S3 or on disk, not in memory only. |
 | `storage.data_device` | `HELIX_DATA_DIR` is on persistent storage: not tmpfs, the container's writable layer, or ephemeral instance storage. |
 | `storage.s3_region` | The S3 bucket is in the server's AWS region. The server's region comes from EC2 or ECS metadata; in a container on EC2 that needs an IMDSv2 hop limit of 2. |
@@ -17455,7 +18241,7 @@ helix start [INSTANCE] [OPTIONS]
 
 ## Behavior
 
-- Runs the `image` and `tag` pinned in `[local.<instance>]` (`ghcr.io/helixdb/helixdb` and `v0.0.18` for CLI 3.8.0), which stay after `helix update`; see [Image pinning](/cli/configuration#image-pinning). `--image-version` and `--pull` override the tag and pull policy for this run.
+- Runs the `image` and `tag` pinned in `[local.<instance>]` (`ghcr.io/helixdb/helixdb` and `v0.0.19` for CLI 3.8.0), which stay after `helix update`; see [Image pinning](/cli/configuration#image-pinning). `--image-version` and `--pull` override the tag and pull policy for this run.
 - `always` requires a successful pull, `missing` uses a cached image when available, and `never` fails if the image is not cached. A failed pull never silently falls back to an older cached image.
 - All required images are resolved before overrides are saved or containers are replaced, so a failed resolution leaves `helix.toml` unchanged. Helix and disk-mode dependencies start by their resolved immutable image IDs.
 - The disk-mode SeaweedFS image defaults to `missing` unless a pull policy is explicitly configured.
@@ -17497,7 +18283,7 @@ helix start dev --disk
 helix start dev --image-version latest
 
 # Move to the image this CLI ships with and save it to helix.toml
-helix start dev --image-version v0.0.18 --persist
+helix start dev --image-version v0.0.19 --persist
 
 # Start using cached images only
 helix start dev --pull never
@@ -17910,12 +18696,28 @@ A graph database stores entities as nodes and relationships as edges, so questio
     [Why build a database on object storage?](/learn/database-architecture/object-storage-databases)
     [Do you need separate graph, vector, and text databases?](/learn/database-architecture/one-database-for-graph-vector-and-text)
 
+    An ontology gives the data spread across a company's systems one shared shape, so
+    records join into one graph whose every fact can be traced to its source.
+
+    [What is an ontology?](/learn/ontologies/what-is-an-ontology)
+    [What is data provenance?](/learn/ontologies/what-is-data-provenance)
+    [What is entity resolution?](/learn/ontologies/what-is-entity-resolution)
+    [How do you extract structured data from documents?](/learn/ontologies/extract-structured-data-from-documents)
+    [What is a semantic layer?](/learn/ontologies/what-is-a-semantic-layer)
+
     HelixDB is an open-source graph database with native vector search and BM25
     full-text search, built on object storage.
 
     [Get started in a few commands](/database/helix-db/start-here/quickstart)
     [Read the introduction](/database/helix-db/start-here/introduction)
     [Understand the data model](/database/helix-db/core-concepts/data-model)
+
+    Helix Foundry connects your company's databases, apps, and documents, drafts an
+    ontology over them, and loads them into HelixDB as one cited graph.
+
+    [Read what Foundry is](/foundry/start-here/introduction)
+    [Go from sign-in to a first answer](/foundry/start-here/quickstart)
+    [Try the sample company](/foundry/start-here/sample-company)
 
 # What is a graph database?
 
@@ -18430,7 +19232,9 @@ chatbots, in connected, checkable facts.
 
 A knowledge graph holds things (entities), the named connections between them
 (relationships), details about both (attributes), and a record of where each fact came
-from (provenance). A schema or ontology sets the rules for which types are allowed.
+from ([provenance](/learn/ontologies/what-is-data-provenance)). A schema or
+[ontology](/learn/ontologies/what-is-an-ontology) sets the rules for which types are
+allowed.
 
 | Part | What it is | Example |
 | --- | --- | --- |
@@ -18498,7 +19302,8 @@ database.
     entities and relationships it finds in a fixed format that matches the ontology,
     and rejects output that does not validate against the schema.
 
-    Entity resolution decides when two mentions refer to the same thing. One ticket
+    [Entity resolution](/learn/ontologies/what-is-entity-resolution) decides when two
+    mentions refer to the same thing. One ticket
     says "the billing page" and another says "the invoices screen"; both may mean one
     feature. Typical techniques combine exact identifiers, normalized names,
     [embedding](/learn/vector-search/what-are-vector-embeddings) similarity to find
@@ -18587,8 +19392,9 @@ the same write batch. Start with the
 
 ### What is the difference between a knowledge graph and an ontology?
 
-An ontology is a formal specification of a domain: the types of entities and
-relationships and the rules that govern them, such as class hierarchies and constraints.
+An [ontology](/learn/ontologies/what-is-an-ontology) is a formal specification of a
+domain: the types of entities and relationships and the rules that govern them, such as
+class hierarchies and constraints.
 The knowledge graph's instance data, its entities and facts, follows the ontology, and
 many systems store the ontology in the graph alongside that data. One ontology can
 describe many knowledge graphs.
@@ -18624,7 +19430,7 @@ points, and the graph to follow facts from there.
 
     Retrieval that follows relationships, compared with vector RAG.
 
-    Working, episodic, and semantic memory for LLM agents.
+    Shared types, links, and rules for data from many systems.
 
 # What is a property graph?
 
@@ -21433,8 +22239,9 @@ Under the hood, common patterns include:
   language-processing pipeline reads each chunk and lists its entities, such as people,
   products, services, and contracts, plus typed relationships between them. Each chunk
   links to the entities it mentions.
-- **Entity resolution.** Mentions that refer to the same thing, such as "the billing
-  service" and "billing-svc", are merged into one node so the facts about it connect.
+- **[Entity resolution](/learn/ontologies/what-is-entity-resolution).** Mentions that
+  refer to the same thing, such as "the billing service" and "billing-svc", are merged
+  into one node so the facts about it connect.
 - **Graph expansion from retrieved nodes.** Vector or
   [keyword search](/learn/full-text-search/what-is-full-text-search) finds entry points,
   and a bounded traversal (a walk along edges with a depth limit) collects neighboring
@@ -22508,4 +23315,861 @@ specific need later. It means you add the seams only when a workload justifies t
     Nodes, edges, and traversals for connected data.
 
     Separating storage from compute, and what it means for cost.
+
+# What is an ontology?
+
+Page type: Concept
+
+An ontology is a shared definition of the kinds of things a domain contains, how they
+connect, and the rules they follow. Think of it as the legend on a map: it says what
+each symbol means, so everyone reading the map reads it the same way. In data work, an
+ontology names types such as `Customer`, `Contract`, and `Invoice`, the links allowed
+between them, and the rules the data must pass, so records from many systems land in
+one consistent [knowledge graph](/learn/graph-databases/what-is-a-knowledge-graph).
+
+    After reading this article you will be able to:
+
+    - Name the parts of an ontology: types, properties, links, identifiers, and rules
+    - Explain how an ontology differs from a database schema
+    - Describe why an ontology helps when data lives in many systems
+    - Outline how to build and version an ontology over real data
+
+## What is in an ontology?
+
+An ontology lists types of things, the properties each type has, the links between
+types, how to tell two records of a type apart, and rules the data should follow.
+
+| Part | What it is | Example |
+| --- | --- | --- |
+| Type | A kind of thing the domain contains | `Customer`, `Contract`, `SupportTicket` |
+| Property | A typed value every record of a type can carry | A contract's `startDate`, a customer's `plan` |
+| Link | A named, directed connection between two types | A `Contract` is `SIGNED_BY` a `Customer` |
+| Identifier | The values that pick out one record of a type | A customer's account ID or email domain |
+| Rule or constraint | A condition the data must pass, or a fact derived from others | "Every invoice belongs to exactly one customer" |
+
+For example, a software company's ontology might connect customers, the contracts they
+sign, the invoices billed against those contracts, and the tickets they open:
+
+```mermaid
+flowchart LR
+    cust["Customer"] -->|SIGNED| contract["Contract"]
+    invoice["Invoice"] -->|BILLED_UNDER| contract
+    cust -->|OPENED| ticket["SupportTicket"]
+    ticket -->|ABOUT| product["Product"]
+    contract -->|COVERS| product
+```
+
+The ontology describes shapes, not instances. `Customer` is in the ontology; a
+particular customer is a record in the graph that follows it. Stored in a
+[graph database](/learn/graph-databases/what-is-a-graph-database), types usually become
+node labels and links become edge labels, as in a
+[property graph](/learn/graph-databases/what-is-a-property-graph).
+
+## What is the difference between an ontology and a schema?
+
+A schema says how data is stored; an ontology says what the data means. A schema is
+like a filing cabinet's drawer labels, and an ontology is the company glossary that
+explains what each label refers to and how the files relate.
+
+| | Database schema | Ontology |
+| --- | --- | --- |
+| Main concern | Tables, columns, types, and keys for one system | Concepts, their links, and their meaning across systems |
+| Scope | Usually one database | A whole domain, spanning many sources |
+| Relationships | Foreign keys, often unnamed | Named, directed links such as `SIGNED_BY` |
+| Rules | Storage constraints such as `NOT NULL` | Business rules, and sometimes facts derived from other facts |
+| Hierarchies | Rare | Common: a `Laptop` is a kind of `Product` |
+
+The two are complementary. A mapping connects them: it says which table and columns
+fill each type and link, so the same `Customer` can be filled from a billing system and
+a CRM at once. Formal ontology languages, such as OWL in the RDF world, add precise
+semantics and automated inference; see
+[property graph vs RDF](/learn/graph-databases/property-graph-vs-rdf). Application
+ontologies over a property graph tend to be lighter: types, links, identifiers, and
+rules the data is checked against.
+
+    Connect your company's data, let an agent draft an ontology over it, and load it into HelixDB as one graph.
+
+## Why does a business need an ontology?
+
+Because the same thing is described differently in every system. Billing calls it an
+account, the CRM calls it a company, and a contract PDF calls it "the Client". An
+ontology gives them one name and one shape, so a question about customers means the
+same thing whichever system the answer comes from.
+
+That pays off in three places:
+
+- **Questions across systems.** "Which customers with open support tickets have a
+  contract renewing this quarter?" needs tickets, contracts, and customers joined by
+  meaning, not by whichever IDs each system happens to use.
+- **AI grounding.** A language model answers better from typed, connected facts than
+  from loose text. Retrieval that follows links, often called
+  [GraphRAG](/learn/ai-memory/what-is-graphrag), needs an ontology to know which links
+  exist. It also gives [retrieval-augmented generation (RAG)](/learn/ai-memory/what-is-rag)
+  and [agent memory](/learn/ai-memory/what-is-ai-agent-memory) a fixed shape to store
+  facts in.
+- **Trust.** Rules catch records that break expectations, and identifiers decide when
+  two records are the same thing, the job of
+  [entity resolution](/learn/ontologies/what-is-entity-resolution). Each fact can
+  carry its source, its [provenance](/learn/ontologies/what-is-data-provenance), so a
+  person can check it.
+
+## How do you build an ontology?
+
+Start from the questions you want answered, look at the data you already have, draft
+the smallest set of types and links that answers them, then test the draft against the
+data and revise.
+
+    List the questions the ontology must answer, in plain words. They decide which
+    types and links earn a place; anything no question needs can wait.
+
+    Inventory the tables, apps, and documents that hold the answers. Structured tables
+    map onto types almost directly. Documents such as contracts or call notes hold
+    facts that need [extraction](/learn/ontologies/extract-structured-data-from-documents).
+
+    Name each type and link, list each type's properties, and choose identifiers that
+    pick out one record. An LLM can draft this from samples of your data and your
+    questions, but a person should read the draft.
+
+    Say which table and columns fill each type and link, and which documents may fill
+    which types. Mappings let the ontology stay stable while sources change.
+
+    Add constraints the data should pass, such as cardinality ("one customer per
+    contract"), and rules that derive new facts from existing ones.
+
+    Load real data, look at what breaks the rules or fails to link, and revise. Keep
+    each revision as a new version rather than editing in place.
+
+## How do you change an ontology over time?
+
+Treat it like code: make each change a new, immutable version, review it, choose which
+version is current, and roll back by making an older one current.
+
+- **Version, don't edit.** A version that never changes can be compared, cited, and
+  restored. Loads record which version they followed.
+- **Reload after a change.** A new type or link only holds data once the sources are
+  loaded through it again. Keeping the previous load alongside the new one lets you
+  compare them before switching.
+- **Grow with the questions.** When a new question needs a link the ontology lacks, add
+  the link in a new version instead of forcing the data into an existing one.
+
+## How does Helix Foundry build an ontology?
+
+[Helix Foundry](/foundry/start-here/introduction) drafts and versions ontologies over a
+company's data and loads them into a HelixDB database:
+
+- **An agent drafts each version.** A
+  [generation](/foundry/ontologies/generate-and-version) reads the synced tables, API
+  sources, and document sets you choose, plus the questions you write, and drafts types,
+  links, mappings, document routes, rules, and the questions the version should answer.
+  The agent may stop to ask what only you can answer.
+- **Versions never change.** Each draft is stored beside the others, with tabs for its
+  types (with their keys and identifiers), links, mappings, sources, rules, and its
+  `ontology.toml` and `mappings.toml`. Edits to routes, identifiers, rules, and
+  constraints make a new version. You choose the current version and roll back by
+  making an older one current.
+- **Loads follow the current version.** A [load](/foundry/ontologies/load-data) writes
+  the current version's tables and documents into the ontology's HelixDB database, and
+  lists the records that break its constraints. Rules can derive facts that an entity's
+  page shows, worked out when read and never stored.
+
+Start with the [Foundry quickstart](/foundry/start-here/quickstart) or the
+[sample company](/foundry/start-here/sample-company).
+
+## Frequently asked questions
+
+### Is an ontology the same as a knowledge graph?
+
+No. The ontology defines the types, links, and rules; the
+[knowledge graph](/learn/graph-databases/what-is-a-knowledge-graph) is the data that
+follows them. One ontology can describe many graphs, such as a test load and a
+production load.
+
+### Do you need OWL or RDF to have an ontology?
+
+No. OWL and RDF are standards suited to publishing and reasoning over shared
+vocabularies. An application ontology over a
+[property graph](/learn/graph-databases/what-is-a-property-graph) works well when the
+goal is querying and grounding AI on your own data.
+
+### Can an LLM write an ontology?
+
+An LLM can draft one quickly from data samples and your questions, and it is good at
+naming types and spotting links. It can also invent links the data does not support or
+miss a rule only your team knows, so review each draft and test it against real data.
+
+### What is the difference between an ontology and a semantic layer?
+
+A [semantic layer](/learn/ontologies/what-is-a-semantic-layer) defines metrics, such as
+monthly revenue, so every report computes them the same way from warehouse tables. An
+ontology defines entities and how they connect across every system and document. Many
+companies use both.
+
+### How big should an ontology be?
+
+As small as the questions allow. A few dozen types answer most business questions; a
+large ontology nobody loads data into is harder to maintain than a small one that is
+used every day.
+
+## Related topics
+
+    The connected facts an ontology organizes.
+
+    Deciding when records and mentions refer to the same thing.
+
+    Recording where every value came from, so answers can be checked.
+
+    Labeled nodes and edges with typed properties on both.
+
+    Two ways to model a knowledge graph, compared side by side.
+
+    Retrieval that follows relationships, compared with vector RAG.
+
+# What is data provenance?
+
+Page type: Concept
+
+Data provenance is the record of where a piece of data came from and how it got there.
+Think of it as a footnote on every fact: a customer's renewal date points to the table
+row that holds it, and a contract term points to the sentence in the PDF that states
+it. With provenance, a person or an AI answer can cite each claim, a wrong value can be
+traced to its source, and deleting a source tells you exactly which facts to remove.
+
+    After reading this article you will be able to:
+
+    - Describe what a provenance record holds, from source to method
+    - Explain how provenance differs from data lineage
+    - Describe how to model provenance in a graph
+    - Explain how provenance makes AI answers checkable
+
+## What does provenance record?
+
+A provenance record says which source a value came from, where in that source, when it
+was read, and how it was produced. For values pulled out of text, it also records how
+confident the extraction was.
+
+| Field | What it says | Example |
+| --- | --- | --- |
+| Source | The system or file the value came from | The billing database, `contract-0142.pdf` |
+| Location | Where in the source | Row `cus_81` of the `customers` table, page 3 of the PDF |
+| Evidence | The exact text or value read | "The term renews annually on March 1" |
+| Time | When it was read, and when the source said it | Synced on May 2; document dated April 28 |
+| Method | How it was produced | Copied from a column, extracted by an LLM, derived by a rule |
+| Confidence | How sure the method was | A verifier's score of 0.92 |
+
+Provenance can attach at different grains: a whole record, one property, or one
+relationship. Property-level provenance matters most when one entity is filled from
+several sources, for example a customer whose name comes from the CRM and whose plan
+comes from billing.
+
+## What is the difference between data provenance and data lineage?
+
+Provenance is about one value: where did this fact come from? Lineage is about the
+pipeline: which jobs and tables does data flow through on its way to this report?
+Provenance is the receipt for one purchase; lineage is the supply chain.
+
+| | Data provenance | Data lineage |
+| --- | --- | --- |
+| Question | Where did this value come from? | How does data move between systems? |
+| Grain | A record, a value, or a single fact | Datasets, tables, columns, and jobs |
+| Typical use | Citations, audits, corrections, deletion | Impact analysis, debugging pipelines |
+| Stored | Next to the data, often per fact | In a catalog or pipeline metadata |
+
+Many teams use both. Lineage tells you a dashboard depends on the billing table;
+provenance tells you which row in that table produced the number you are looking at.
+
+    Load your company's data into HelixDB with every value linked to the row or quote it came from.
+
+## Why does provenance matter for AI answers?
+
+Because an answer you cannot check is hard to trust. When each fact carries its source,
+an AI application can cite the row or quote behind every claim, and a person can open
+it and see whether the claim holds.
+
+[Retrieval-augmented generation (RAG)](/learn/ai-memory/what-is-rag) already cites the
+passages it retrieved. A [knowledge graph](/learn/graph-databases/what-is-a-knowledge-graph)
+with provenance goes further: an answer assembled from several connected facts, as in
+[GraphRAG](/learn/ai-memory/what-is-graphrag), can cite each fact separately.
+Provenance also helps when facts are wrong:
+
+- **Debugging.** A bad answer traces back to the fact it used, and that fact traces back
+  to a source row or an extraction that misread a sentence.
+- **Confidence.** Facts an LLM extracted can carry a score, so low-confidence facts can
+  be held for a person instead of shown as settled.
+- **Deletion and freshness.** When a document is removed or replaced, provenance names
+  every fact it produced, which is how
+  [long-term agent memory](/learn/ai-memory/long-term-memory-for-ai-agents) honors a
+  deletion request.
+
+## How do you model provenance in a graph?
+
+Store each source as a node and connect facts to it, or store the source details as
+properties on the relationship the fact describes. A
+[property graph](/learn/graph-databases/what-is-a-property-graph) suits both because
+nodes and edges carry their own properties.
+
+```mermaid
+flowchart LR
+    cust["Customer<br/>customer-a"] -->|SIGNED| contract["Contract<br/>MSA 2026"]
+    contract -->|STATED_IN| quote["Quote<br/>'renews annually on March 1'"]
+    quote -->|FROM| doc["Document<br/>contract-0142.pdf"]
+    cust -->|FROM_ROW| row["Row<br/>customers / cus_81"]
+```
+
+Two common patterns:
+
+- **Source nodes.** Documents, chunks, quotes, and table rows become nodes, and facts
+  link to them with edges such as `STATED_IN` or `FROM_ROW`. This suits facts many
+  sources support, and makes "what came from this document?" a one-hop query.
+- **Edge properties.** A relationship carries `source`, `extractedAt`, and
+  `confidence` as properties. This keeps the graph smaller when each fact has one
+  source.
+
+Either way, index the fields you filter on, such as the source ID or extraction time, so
+retracting a source or showing only recent facts stays fast.
+
+## What happens when sources disagree?
+
+Pick a rule, apply it the same way every time, and keep both claims' provenance. A
+common rule is to trust a system of record, such as the billing table, over text, and
+to let a newer dated document win over an older one. Values that no rule settles go to
+a person.
+
+Disagreement is often a symptom of an [entity resolution](/learn/ontologies/what-is-entity-resolution)
+problem: two records were merged that should not have been. Keeping provenance per
+value lets you see which source said what before deciding, and the
+[ontology](/learn/ontologies/what-is-an-ontology) can mark which properties may hold
+only one value.
+
+## How does Helix Foundry record provenance?
+
+[Helix Foundry](/foundry/start-here/introduction) keeps where every value came from
+when it loads a company's data into HelixDB:
+
+- **Rows and quotes.** In the Explorer's
+  [records view](/foundry/explore/records-and-entities), a record or link that came
+  from a table names its source and row; one that came from a document shows the quote,
+  linked to its place in the document. An entity's page shows each property with the
+  row or quote that states it.
+- **Cited answers.** [Questions](/foundry/ask/ask-questions) about a load are answered
+  with numbered citations to each record, table row, document quote, and rule used.
+- **Held claims and disagreements.** A link a document states but the load was not sure
+  of is held with its verifier score, and values documents state differently wait on
+  the [Review](/foundry/ontologies/review) page. When a table and documents disagree,
+  the table's value is kept unless a person chooses the document's.
+- **Removed sources.** When a connection's document is removed at the source, Foundry
+  takes it out of the current load.
+
+## Frequently asked questions
+
+### Is provenance the same as metadata?
+
+Provenance is one kind of metadata. Metadata describes data in general, such as its
+type, owner, or size; provenance specifically records origin and how the data was
+produced.
+
+### Does provenance make a graph much bigger?
+
+It adds nodes or properties, often one source link per fact. Storing sources once and
+linking to them, rather than copying text into every fact, keeps the overhead modest,
+and the ability to cite and retract usually outweighs it.
+
+### Can you add provenance after loading data?
+
+Only partly. The source, location, and method are easiest to capture at load time; once
+values from several sources are merged without it, the link back is lost. Record
+provenance as data is written.
+
+### How does provenance help with compliance?
+
+It answers "where did this come from?" and "what did this source produce?" directly.
+That supports audits and requests to correct or delete data tied to one source.
+
+## Related topics
+
+    Shared types, links, and rules for data from many systems.
+
+    Deciding when records and mentions refer to the same thing.
+
+    Connected facts organized by an ontology, with their sources.
+
+    Grounding a model's answer in data retrieved at query time.
+
+    Retrieval that follows relationships, compared with vector RAG.
+
+    Storing, updating, and deleting what an agent remembers.
+
+# What is entity resolution?
+
+Page type: Concept
+
+Entity resolution is the work of deciding when different records or mentions refer to
+the same real-world thing. Think of a receptionist who knows that "J. Smith", "Jane
+Smith", and "jane@example.com" are one visitor. In data, it joins a customer in the
+billing system, the same company in the CRM, and "the Client" in a contract into one
+entity, so every fact about it lands in one place in the
+[knowledge graph](/learn/graph-databases/what-is-a-knowledge-graph).
+
+    After reading this article you will be able to:
+
+    - Explain what entity resolution does and the two ways it can fail
+    - Describe the main matching techniques, from exact keys to embeddings
+    - Outline a resolution pipeline with blocking, scoring, and review
+    - Describe how to keep resolution decisions across reloads
+
+## Why is entity resolution needed?
+
+Because every system names things its own way. Billing knows a customer by account ID,
+the CRM by company name, support by email domain, and a contract by whatever the
+lawyers wrote. Without resolution, a question such as "how much has this customer paid,
+and what did they complain about?" sees four strangers instead of one customer.
+
+It goes by other names depending on the field: record linkage, deduplication, identity
+resolution, or entity matching. When the input is free text, linking a mention to a
+known record is also called entity linking.
+
+## How can entity resolution go wrong?
+
+It fails in two directions, and both corrupt answers:
+
+| Failure | What happens | Example |
+| --- | --- | --- |
+| False merge | Two different things become one entity | Two companies named "Acme" share contracts and invoices |
+| Missed match | One thing stays split across several entities | "Northwind Ltd" and "Northwind Limited" each hold half the history |
+
+A false merge is usually worse: it attaches facts to the wrong entity, and an AI answer
+built on it, as in [GraphRAG](/learn/ai-memory/what-is-graphrag), confidently reports
+the wrong customer. A missed match makes answers incomplete. Good pipelines prefer to
+hold an uncertain match for a person rather than guess.
+
+    Link your tables and documents into one graph in HelixDB, and review the matches a load is unsure of.
+
+## How does entity resolution match records?
+
+Start with the strongest evidence and fall back to weaker signals: shared identifiers
+first, then normalized names and attributes, then similarity of meaning.
+
+- **Exact identifiers.** Shared keys such as a tax ID, an email address, or a domain
+  match records with near certainty. An
+  [ontology](/learn/ontologies/what-is-an-ontology) usually names each type's
+  identifiers.
+- **Normalized values.** Lowercasing, stripping suffixes such as "Inc." or "Ltd", and
+  standardizing phone numbers turn near-duplicates into exact matches.
+- **Fuzzy string similarity.** Edit distance or token overlap scores names that differ
+  by typos or word order.
+- **Embedding similarity.** [Vector embeddings](/learn/vector-search/what-are-vector-embeddings)
+  of names and descriptions find candidates that mean the same thing in different
+  words, such as "the billing page" and "the invoices screen". A
+  [vector search](/learn/vector-search/what-is-vector-search) returns the nearest
+  existing entities to compare against.
+- **Context.** Two mentions that share neighbors, such as the same contact person or
+  the same address, are likelier to be the same entity. A
+  [graph database](/learn/graph-databases/what-is-a-graph-database) makes these
+  neighbor checks a short traversal.
+
+An LLM can judge hard candidates by reading both records and their context, but treat
+its verdict as one score among several, not as the final word.
+
+## What are the steps of an entity resolution pipeline?
+
+Narrow the candidates, score each pair, decide automatically where the evidence is
+strong, and send the rest to a person.
+
+    Normalize names, addresses, and identifiers so equal things look equal.
+
+    Comparing every record with every other grows with the square of the data. Blocking
+    compares only records that share a cheap key, such as the same domain or the same
+    first letters of a name, or that are nearest neighbors in an embedding index.
+
+    Combine the signals for each candidate pair into a match score.
+
+    Merge above a high threshold, keep apart below a low one, and hold everything in
+    between for review.
+
+    A person settles held pairs, and each decision is stored so it applies again next
+    time instead of being asked twice.
+
+## How do you keep entity resolution correct over time?
+
+Treat matches as decisions with a history, not as a one-time merge.
+
+- **Keep the evidence.** Record why two records were linked, with the
+  [provenance](/learn/ontologies/what-is-data-provenance) of each, so a bad merge can be
+  found and undone.
+- **Link, don't overwrite.** Keep source records intact and link them to one resolved
+  entity. Splitting a false merge is then a matter of removing links.
+- **Store human decisions.** A person's "these are the same" or "these are different"
+  should survive every reload and outrank automatic scores.
+- **Re-resolve as data arrives.** A new record can reveal that two existing entities are
+  one, or that one should be split. The same applies to
+  [AI agent memory](/learn/ai-memory/what-is-ai-agent-memory), where facts about one
+  user arrive over many conversations.
+
+## How does Helix Foundry resolve entities?
+
+[Helix Foundry](/foundry/start-here/introduction) links what documents mention to the
+records its tables load into HelixDB, and holds what it is unsure of for a person:
+
+- **Identifiers in the ontology.** Each type in a version lists its keys and
+  identifiers, and an [edit](/foundry/ontologies/generate-and-version#edit-a-version)
+  can change a type's identifiers as a new version.
+- **Names in documents.** A [load](/foundry/ontologies/load-data) links the names a
+  document mentions to records. A name it matched to no record, to several, or only
+  loosely waits on the [Review](/foundry/ontologies/review) page, grouped under reasons
+  such as **Could mean more than one entity**.
+- **Saved decisions.** **Link this name to** a record applies here and in other
+  documents where nothing else links that name; **Not in data** says no record is meant,
+  for that document only. Decisions are saved for the ontology, so later loads read
+  them too, and **Undo link** takes a loose link back from the next load.
+
+## Frequently asked questions
+
+### Is entity resolution the same as deduplication?
+
+Deduplication is entity resolution within one dataset: finding repeated records and
+keeping one. Entity resolution also links records across datasets and links text
+mentions to records.
+
+### Can embeddings alone resolve entities?
+
+No. Embeddings are good at finding candidates that mean the same thing, but two
+different companies in the same industry can have very similar embeddings. Combine them
+with identifiers, attributes, and review.
+
+### How accurate does entity resolution need to be?
+
+It depends on the cost of each failure. For billing or compliance, prefer holding
+uncertain matches over guessing. For exploratory search, a few missed matches may be
+acceptable.
+
+### Should entity resolution happen before or after loading a graph?
+
+Both. Resolve what you can while loading, using identifiers and normalized values, then
+keep resolving as new records and documents arrive, because new evidence changes old
+decisions.
+
+## Related topics
+
+    Shared types, links, identifiers, and rules for data from many systems.
+
+    Recording where every value came from, so answers can be checked.
+
+    Connected facts organized by an ontology, with their sources.
+
+    Numbers that capture meaning, used to find similar candidates.
+
+    Retrieval that follows relationships, and why resolution matters to it.
+
+    Working, episodic, and semantic memory for LLM agents.
+
+# How do you extract structured data from documents?
+
+Page type: Concept
+
+To extract structured data from documents, define the shape you want, such as a
+contract's customer, start date, and renewal terms, then have a model read each document
+and fill that shape, keeping the quote behind every value. Check each extracted fact
+against its quote, link the names it mentions to records you already hold, and send what
+the checks cannot settle to a person. Think of it as turning a pile of paperwork into rows
+in a spreadsheet, with a footnote on every cell.
+
+    After reading this article you will be able to:
+
+    - Explain what document extraction produces: entities, facts, and their quotes
+    - Describe why a target shape, such as an ontology, comes first
+    - Outline an extraction pipeline from parsing to review
+    - Describe how to verify extracted facts and control cost
+
+## What does document extraction produce?
+
+It produces three things: the entities a document names, the facts it states about
+them, and the evidence for each fact. A sentence such as "Northwind signed the services
+agreement on March 1, 2026" yields a `Customer` named Northwind, a `Contract`, a `SIGNED`
+link between them with a `signedOn` date, and the quote that states it.
+
+| Output | What it is | Example |
+| --- | --- | --- |
+| Entity mention | A name the document uses for a thing | "Northwind", "the Client" |
+| Property value | A typed value about an entity | `signedOn = 2026-03-01` |
+| Relationship | A typed link between two entities | `Customer -[SIGNED]-> Contract` |
+| Evidence | The exact quote, and where it is | Page 2, "signed the services agreement on March 1, 2026" |
+| Confidence | How sure the check was | A verifier's score of 0.94 |
+
+Together they become part of a
+[knowledge graph](/learn/graph-databases/what-is-a-knowledge-graph): structured facts
+that can be queried, joined with tables, and cited.
+
+## Why do you need a target shape first?
+
+Because a model asked to "pull out everything important" returns something different
+for every document. A fixed shape, the types, properties, and links you want, makes
+every document's output comparable and lets you reject output that does not fit.
+
+That shape is usually an [ontology](/learn/ontologies/what-is-an-ontology). It also
+says which documents may fill which types: a contract can name a customer and a renewal
+date, while call notes can name a product and a complaint. Narrow targets extract more
+accurately than broad ones, because the model has fewer places to put a wrong answer.
+
+    Read your documents into the same HelixDB graph as your tables, with the quote behind every fact.
+
+## How does an extraction pipeline work?
+
+Parse the document into text, extract candidate facts in the target shape, verify each
+one against its quote, link names to known records, and store the result with its
+evidence.
+
+    Turn PDFs, Markdown, and text into clean text with its structure: sections, pages,
+    and tables. Table files such as CSV are better loaded as tables than read as prose.
+
+    Give a language model the target shape and a section of the document, and ask for
+    entities, properties, and relationships in a fixed format, each with the quote it
+    came from. Reject output that does not validate against the shape.
+
+    Check that each quote really appears in the document and really states the fact.
+    A second model call or rule can score each claim, so weak claims are held rather
+    than stored as settled.
+
+    Link each name to an existing record, so "the Client" in a contract becomes the
+    customer already in your billing table. This is
+    [entity resolution](/learn/ontologies/what-is-entity-resolution), and it decides
+    whether the new facts join the right entity.
+
+    Write the facts with their quotes, document, and confidence, the
+    [provenance](/learn/ontologies/what-is-data-provenance) that lets anyone check
+    them later.
+
+Extraction is a different job from chunking for
+[retrieval-augmented generation (RAG)](/learn/ai-memory/what-is-rag). RAG keeps passages
+of text and finds them with [vector search](/learn/vector-search/what-is-vector-search)
+at question time; extraction turns the text into facts ahead of time, so questions such
+as "which contracts renew next quarter?" become a query, not a search.
+
+## How do you know extracted facts are right?
+
+You check them in layers: validate the shape, verify each quote, compare with your
+tables, and have a person look at what the checks cannot settle.
+
+- **Quote verification.** A fact whose quote is missing or does not say what the fact
+  claims is dropped or held.
+- **Cross-checks with tables.** When a document disagrees with a system of record, such
+  as a different renewal date than billing holds, flag the conflict instead of picking
+  one silently.
+- **Unresolved names.** A name that matches no record, or several, is held for a person
+  rather than creating a duplicate entity.
+- **Sampling.** Reviewing a random sample of accepted claims measures how often the
+  pipeline is right at each confidence score, which tells you where to set thresholds.
+
+## How do you control the cost of extraction?
+
+Model calls are the main cost, so read each document once and only re-read what changed.
+
+- **Cache by extraction inputs.** Key results by document content, model, target shape,
+  and extraction instructions, so unchanged inputs can reuse an earlier result instead
+  of paying for a new model call.
+- **Extract incrementally.** When a document is replaced or a new one arrives, read only
+  that document. When one is deleted, its provenance says which facts to remove.
+- **Route documents.** Only read a document for the types it can fill, and skip sets no
+  question needs.
+- **Cap spend.** Set a budget per run and per month, and let a run stop partway rather
+  than overspend.
+
+## How does Helix Foundry extract data from documents?
+
+[Helix Foundry](/foundry/start-here/introduction) reads documents into the same HelixDB
+graph as a company's tables:
+
+- **Routes.** A [generation](/foundry/ontologies/generate-and-version) reads up to five
+  of the newest documents in each set it picks and drafts routes: what each set's
+  documents may fill, such as a contract's signing date and the customer it was signed
+  with.
+- **Names, facts, and quotes.** A [load](/foundry/ontologies/load-data) reads every text
+  document and PDF in the version's sets for its sections, the names it mentions, and
+  the facts it states, each with the quote it came from. AI models find the names and
+  facts and check them. Table files are loaded as tables.
+- **Review instead of guessing.** A name the database doesn't hold, an ambiguous name, a
+  quote that couldn't be verified, or a fact that conflicts with the tables waits on the
+  [Review](/foundry/ontologies/review) page instead of becoming a record. About one card
+  in ten there is a random check that measures how often claims at each score are
+  right.
+- **Paying once.** Reading the same text with the same models again costs nothing, and
+  a document added to a set the current load reads is read as it arrives. See
+  [Documents](/foundry/data/documents).
+
+## Frequently asked questions
+
+### Is document extraction the same as OCR?
+
+No. OCR (optical character recognition) turns an image of a page into text. Extraction
+starts from text and turns it into typed facts. Scanned documents need OCR first.
+
+### Can a language model extract data reliably?
+
+Reliably enough when the target shape is narrow, every fact carries its quote, and the
+quotes are checked. Without those, models can invent plausible values that no sentence
+states.
+
+### Should you extract or just use RAG?
+
+Use [RAG](/learn/ai-memory/what-is-rag) for open-ended questions over prose, and
+extraction for facts you will filter, count, or join with tables. Many applications do
+both, and a [hybrid search](/learn/full-text-search/hybrid-search) over the original
+text is still useful for finding passages.
+
+### How do you handle documents that disagree?
+
+Keep both claims with their provenance, prefer a system of record or the newer dated
+document by a fixed rule, and send what no rule settles to a person. See
+[what happens when sources disagree](/learn/ontologies/what-is-data-provenance#what-happens-when-sources-disagree).
+
+## Related topics
+
+    The target shape extraction fills.
+
+    Linking extracted names to the records you already hold.
+
+    Keeping the quote behind every extracted fact.
+
+    Where extracted facts end up, connected to everything else.
+
+    Retrieving passages at question time instead of extracting ahead.
+
+    Answering questions by following extracted facts.
+
+# What is a semantic layer?
+
+Page type: Concept
+
+A semantic layer is a set of shared definitions, such as "active customer" or "monthly
+revenue", that sits between raw tables and the tools that query them. Think of it as a
+company recipe book: everyone who bakes "monthly revenue" follows the same recipe, so
+every dashboard, spreadsheet, and AI assistant gets the same number. It translates
+business terms into the joins, filters, and sums the tables need.
+
+    After reading this article you will be able to:
+
+    - Describe what a semantic layer defines: entities, dimensions, and metrics
+    - Explain the problem it solves for reports and AI tools
+    - Compare a semantic layer with an ontology
+    - Decide when you need one, the other, or both
+
+## What does a semantic layer define?
+
+It defines the business entities the tables describe, the attributes you group and
+filter by, and the metrics you compute, each as a reusable, named definition.
+
+| Part | What it is | Example |
+| --- | --- | --- |
+| Entity | A business concept backed by one or more tables | `Customer`, backed by the `accounts` table |
+| Dimension | An attribute to group or filter by | Plan, region, signup month |
+| Measure | A raw aggregation over a column | Sum of `invoices.amount` |
+| Metric | A named business calculation built from measures | Monthly recurring revenue, churn rate |
+| Join path | How entities connect in the tables | `invoices.account_id` → `accounts.id` |
+
+A query tool asks for "monthly recurring revenue by plan for last quarter", and the
+semantic layer turns that into the SQL that joins, filters, and aggregates the right
+tables.
+
+## Why do companies use a semantic layer?
+
+Because without one, every team writes its own version of each metric. Finance counts
+revenue when an invoice is paid, sales when a contract is signed, and two dashboards
+disagree in the board meeting. A semantic layer defines the metric once, so every tool
+computes it the same way.
+
+It also helps AI. A language model asked to write SQL against raw tables has to guess
+what "active customer" means and how tables join. Giving it named metrics and join paths
+instead makes its answers consistent with the company's own reports, a form of
+grounding similar in spirit to
+[retrieval-augmented generation (RAG)](/learn/ai-memory/what-is-rag).
+
+    Connect your company's data into one ontology in HelixDB, and ask it questions with cited answers.
+
+## What is the difference between a semantic layer and an ontology?
+
+A semantic layer is about numbers: how to compute metrics consistently from tables. An
+[ontology](/learn/ontologies/what-is-an-ontology) is about things and how they connect:
+which entities exist across every system, how they link, and the rules they follow. One
+answers "what was revenue last quarter?"; the other answers "which customers with an
+open complaint have a contract renewing soon, and where does each fact come from?"
+
+| | Semantic layer | Ontology |
+| --- | --- | --- |
+| Main concern | Consistent metrics and dimensions | Entities, links, and their meaning |
+| Typical sources | Tables in one warehouse | Databases, apps, and documents |
+| Data stays | In the warehouse; the layer compiles queries | Often loaded into a [knowledge graph](/learn/graph-databases/what-is-a-knowledge-graph) |
+| Relationships | Join paths between tables | Named, directed links such as `SIGNED_BY` |
+| Documents | Out of scope | Can be read for facts, with their quotes |
+| Typical query | Aggregations: sums, counts, ratios over time | Traversals: follow links, find connected records |
+| Identity across sources | Assumes keys already line up | Uses identifiers and [entity resolution](/learn/ontologies/what-is-entity-resolution) |
+
+They overlap. Both name business entities and hide table details from the people and
+tools that ask questions. Some ontologies define metrics, and some semantic layers model
+entity relationships. The difference is emphasis: aggregation over clean tables versus
+connection across messy sources.
+
+## When do you need a semantic layer, an ontology, or both?
+
+Choose by the questions you ask most.
+
+- **A semantic layer** suits teams whose data already sits in one warehouse with clean
+  keys, and whose main questions are metrics: revenue, retention, usage over time.
+- **An ontology** suits data spread across many systems and documents, where the hard
+  part is knowing that records refer to the same customer, following connections, and
+  citing sources. It is also the shape that
+  [GraphRAG](/learn/ai-memory/what-is-graphrag) and
+  [AI agent memory](/learn/ai-memory/what-is-ai-agent-memory) build on.
+- **Both** suit companies that need consistent reporting and connected, cited answers.
+  The ontology resolves who is who and what links to what; metrics are then computed
+  over its entities.
+
+## How does Helix Foundry relate to a semantic layer?
+
+[Helix Foundry](/foundry/start-here/introduction) builds an ontology, not a semantic
+layer, but covers some of the same ground:
+
+- **One shape across sources.** An ontology's types, links, and rules span the
+  databases, apps, and documents you connect, and its
+  [loads](/foundry/ontologies/load-data) write them into a HelixDB database, with every
+  value naming the row or quote it came from.
+- **Questions in plain words.** [Founder](/foundry/ask/ask-questions) answers questions
+  about a load step by step and cites each record, table row, quote, and rule it used.
+- **Saved queries.** A [dashboard](/foundry/automate/dashboards) is a page of tiles, each
+  one saved query over an ontology's load, read live by whoever opens it, so it never
+  shows anyone more than they may read.
+
+## Frequently asked questions
+
+### Is a semantic layer the same as a data model?
+
+Not quite. A data model describes how tables are structured. A semantic layer adds
+business meaning on top: named metrics, dimensions, and the joins between them.
+
+### Is a semantic layer the same as a metrics layer?
+
+A metrics layer is the part of a semantic layer that defines metrics. The terms are
+often used interchangeably, though a semantic layer usually also covers entities and
+dimensions.
+
+### Does a semantic layer store data?
+
+Usually not. It stores definitions and compiles queries that run where the data lives.
+Some add caching or pre-aggregated tables for speed.
+
+### Can an ontology replace a semantic layer?
+
+For connected questions and cited answers, often yes. For heavy metric reporting over a
+warehouse, a semantic layer is usually the better fit, and the two can work together.
+
+## Related topics
+
+    Shared types, links, and rules for data from many systems.
+
+    Deciding when records from different systems are the same thing.
+
+    Connected facts organized by an ontology, with their sources.
+
+    When connected questions outgrow joins.
+
+    Recording where every value came from, so answers can be checked.
+
+    Retrieval that follows relationships, compared with vector RAG.
 

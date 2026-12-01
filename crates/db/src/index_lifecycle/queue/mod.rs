@@ -42,6 +42,8 @@ pub(crate) mod lag;
 pub(crate) mod producer;
 pub(crate) mod publication;
 pub(crate) mod recovery;
+pub(crate) mod resolutions;
+pub(crate) mod shared;
 pub(crate) mod storage;
 
 use bytes::Bytes;
@@ -102,6 +104,15 @@ pub struct IndexOperationQueueStats {
     pub blocked_entities: u64,
     /// Operations of retired generations acknowledged without publication.
     pub discarded_operations: u64,
+    /// Acknowledgements, publishing or discarding, that drained their queue
+    /// and so deleted its key instead of merging a removal (see "Delete on
+    /// drain" on the queue storage), counted once the delete is known to have
+    /// committed: when its commit returns, or when reconciliation finds that
+    /// one whose outcome was uncertain committed.
+    pub drained_queue_deletes: u64,
+    /// Queue keys this writer's open found drained (stored history that
+    /// resolves to the empty queue) and tombstoned before accepting writes.
+    pub open_drained_queue_tombstones: u64,
     /// Storage reads of a generation queue by publication, including reads
     /// that find it empty, retired-generation discards, and uncertain-commit
     /// reconciliation. An attempt that continues from the queue its target's
@@ -147,6 +158,14 @@ pub struct IndexOperationQueueStats {
     pub publication_error_retries: u64,
     /// Attempts deferred because a hidden build owns the generation.
     pub deferred_attempts: u64,
+    /// Charged bytes of the operations the writer's shared search views hold
+    /// right now (a gauge): every view is charged once, however many
+    /// searches read it.
+    pub shared_view_bytes: u64,
+    /// Searches that read a queue from storage because no shared view could
+    /// serve them: below a view's base or what it dropped, while it is
+    /// unsettled, inside a write transaction, or on a reader.
+    pub search_queue_reads: u64,
     /// Strong text searches refused with retryable `index_backpressure`
     /// (`pending_text_analysis_bytes`) because the unpublished text of their
     /// partition exceeded
@@ -274,6 +293,8 @@ mod admission_memory_tests;
 #[cfg(test)]
 mod codec_storage_tests;
 #[cfg(test)]
+pub(crate) mod drain_delete_tests;
+#[cfg(test)]
 mod drain_tests;
 #[cfg(test)]
 mod grouping_tests;
@@ -297,7 +318,7 @@ mod presearch_tests;
 #[cfg(test)]
 mod publication_tests;
 #[cfg(test)]
-mod recovery_tests;
+pub(crate) mod recovery_tests;
 #[cfg(test)]
 mod soak_tests;
 #[cfg(test)]

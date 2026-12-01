@@ -18,8 +18,8 @@ Install the SDK and its embedded runtime.
 <CodeGroup>
 
 ```bash Rust
-# crates.io helix-db 3.0.0 has no `embedded` feature, so build it from the repository.
-cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.7.0 --features embedded
+# The crates.io helix-db crate has no `embedded` feature, so build it from the repository.
+cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.8.0 --features embedded
 ```
 
 ```bash TypeScript
@@ -27,7 +27,7 @@ npm install @helix-db/helix-db @helix-db/helix-db-embedded
 ```
 
 ```bash Go
-# Not available: Go v0.3.1 ships no embedded runtime. See below.
+# Not available: Go v0.4.0 ships no embedded runtime. See below.
 ```
 
 ```bash Python
@@ -36,11 +36,11 @@ python -m pip install helix-db helix-db-embedded
 
 </CodeGroup>
 
-- **Rust** compiles the engine from source; use a current stable toolchain. `v3.7.0` is
-  the CLI release that defaults to image v0.0.16. Its SDK is newer than the crates.io
-  3.0.0 release the [Rust SDK guide](/database/helix-db/start-here/sdk-setup/rust-project-setup)
-  describes.
-- **Go** v0.3.1 publishes no native bindings: `NewEmbeddedClient` and
+- **Rust** compiles the engine from source; use a current stable toolchain. `v3.8.0` is
+  the CLI release that defaults to image v0.0.19. Its SDK matches the crates.io 4.0.0
+  release the [Rust SDK guide](/database/helix-db/start-here/sdk-setup/rust-project-setup)
+  describes, plus the `embedded` feature.
+- **Go** v0.4.0 publishes no native bindings: `NewEmbeddedClient` and
   `NewEmbeddedReaderClient` return `ErrNativeBindingsUnavailable`. Use the Go HTTP
   client with a [local server](/database/helix-db/start-here/local-development/local-server).
 
@@ -68,7 +68,7 @@ const client = await Client.embedded({
 ```
 
 ```go Go
-// Go v0.3.1 returns ErrNativeBindingsUnavailable; see Install.
+// Go v0.4.0 returns ErrNativeBindingsUnavailable; see Install.
 client, err := helix.NewEmbeddedClient(
 	helix.DiskSource{Root: "/data/helix", Database: "app"},
 )
@@ -236,7 +236,7 @@ const reader = await Client.embeddedReader({
 ```
 
 ```go Go
-// Go v0.3.1 returns ErrNativeBindingsUnavailable; see Install.
+// Go v0.4.0 returns ErrNativeBindingsUnavailable; see Install.
 reader, err := helix.NewEmbeddedReaderClient(
 	helix.DiskSource{Root: "/data/helix", Database: "app"},
 )
@@ -265,8 +265,12 @@ reader = Client.embedded_reader(Disk("/data/helix", "app"))
 ## Writers and readers
 
 - Open one writer per database at a time, across all processes. A second writer on the
-  same source fences the first, whose writes then fail, for example with
-  `writer_fenced_commit_outcome_unknown`: that commit may or may not have landed.
+  same source fences the first. From then on every request on the first client, read or
+  write, fails with the error code `writer_fenced_commit_outcome_unknown` (see
+  [Error handling](/database/helix-db/query-guides/error-handling)), and a write it was
+  committing may or may not have landed. The fenced client notices within about a second,
+  even when idle, and stops its background work. Close it, and do not reopen it as a
+  writer while the newer writer runs: that would fence the newer writer in turn.
 - Read-only handles can open the same database alongside the writer, in any process.
   A reader sees a write only once it is durable and the reader has refreshed, so it
   can lag behind the writer.
