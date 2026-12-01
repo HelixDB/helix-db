@@ -9247,6 +9247,75 @@ WHERE r.tenant = 't1'
 RETURN r
 ```
 
+```ts TypeScript
+const needle = () => GrepPattern.literal("timeout").caseInsensitive();
+g().nWithLabel("Resource").where(Predicate.and([
+  Predicate.eq("tenant", "t1"),
+  Predicate.or([
+    Predicate.matches("name", needle()),
+    Predicate.matches("payload", needle()),
+    Predicate.matches("owner", needle()),
+  ]),
+]))
+```
+
+```go Go
+needle := func() helix.GrepPattern { return helix.GrepLiteral("timeout").CaseInsensitive() }
+helix.G().NWithLabel("Resource").Where(helix.PredAnd(
+	helix.PredEq("tenant", "t1"),
+	helix.PredOr(
+		helix.PredMatches("name", needle()),
+		helix.PredMatches("payload", needle()),
+		helix.PredMatches("owner", needle()),
+	),
+))
+```
+
+```python Python
+needle = lambda: GrepPattern.literal("timeout").case_insensitive()
+g().n_with_label("Resource").where(Predicate.and_([
+    Predicate.eq("tenant", "t1"),
+    Predicate.or_([
+        Predicate.matches("name", needle()),
+        Predicate.matches("payload", needle()),
+        Predicate.matches("owner", needle()),
+    ]),
+]))
+```
+
+```json JSON
+{
+  "where": {
+    "input": {
+      "nodes_where": {
+        "predicate": {
+          "eq": { "left": { "property": "$label" }, "right": { "constant": { "string": "Resource" } } }
+        }
+      }
+    },
+    "predicate": {
+      "and": {
+        "predicates": [
+          { "eq": { "left": { "property": "tenant" }, "right": { "constant": { "string": "t1" } } } },
+          {
+            "or": {
+              "predicates": [
+                { "matches": { "value": { "property": "name" },
+                  "pattern": { "literal": { "text": { "value": { "string": "timeout" } }, "case_insensitive": true } } } },
+                { "matches": { "value": { "property": "payload" },
+                  "pattern": { "literal": { "text": { "value": { "string": "timeout" } }, "case_insensitive": true } } } },
+                { "matches": { "value": { "property": "owner" },
+                  "pattern": { "literal": { "text": { "value": { "string": "timeout" } }, "case_insensitive": true } } } }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  }
+}
+```
+
 ## Index the prefilter properties too
 
 Queries usually narrow by equality before they search text, for example by tenant and
