@@ -66,11 +66,70 @@ impl LeafGrams {
         }
     }
 
+    /// Documents matching every operand's plan, as one plan of one
+    /// document: [`Self::Nothing`] when an operand can match nothing,
+    /// [`Self::Everything`] when none narrows. Nested conjunctions flatten
+    /// and repeated operands drop, so a split looks each gram up once.
+    pub(super) fn and(operands: impl IntoIterator<Item = Self>) -> Self {
+        operands
+            .into_iter()
+            .try_fold(Vec::new(), |mut trees, operand| {
+                match operand {
+                    Self::Nothing => return None,
+                    Self::Everything => {}
+                    Self::Tree(GramTree::And(nested)) => push_distinct(&mut trees, nested),
+                    Self::Tree(tree @ (GramTree::Gram(_) | GramTree::Or(_))) => {
+                        push_distinct(&mut trees, [tree])
+                    }
+                }
+                Some(trees)
+            })
+            .map_or(Self::Nothing, |mut trees| match trees.len() {
+                0 => Self::Everything,
+                1 => Self::Tree(trees.pop().expect("one tree")),
+                _ => Self::Tree(GramTree::And(trees)),
+            })
+    }
+
+    /// Documents matching some operand's plan: [`Self::Everything`] when an
+    /// operand does not narrow, [`Self::Nothing`] when every operand can
+    /// match nothing. Nested disjunctions flatten and repeats drop.
+    pub(super) fn or(operands: impl IntoIterator<Item = Self>) -> Self {
+        operands
+            .into_iter()
+            .try_fold(Vec::new(), |mut trees, operand| {
+                match operand {
+                    Self::Everything => return None,
+                    Self::Nothing => {}
+                    Self::Tree(GramTree::Or(nested)) => push_distinct(&mut trees, nested),
+                    Self::Tree(tree @ (GramTree::Gram(_) | GramTree::And(_))) => {
+                        push_distinct(&mut trees, [tree])
+                    }
+                }
+                Some(trees)
+            })
+            .map_or(Self::Everything, |mut trees| match trees.len() {
+                0 => Self::Nothing,
+                1 => Self::Tree(trees.pop().expect("one tree")),
+                _ => Self::Tree(GramTree::Or(trees)),
+            })
+    }
+
     /// Distinct grams a split looks up.
     pub(super) fn lookups(&self) -> usize {
         match self {
             Self::Nothing | Self::Everything => 0,
             Self::Tree(tree) => tree.grams().len(),
+        }
+    }
+}
+
+/// Appends each of `trees` that `out` does not hold yet. Quadratic in the
+/// operands of one plan, which its leaves and [`MAX_LOOKUP_GRAMS`] bound.
+fn push_distinct(out: &mut Vec<GramTree>, trees: impl IntoIterator<Item = GramTree>) {
+    for tree in trees {
+        if !out.contains(&tree) {
+            out.push(tree);
         }
     }
 }

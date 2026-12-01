@@ -902,6 +902,338 @@ async fn cypher_string_predicates_return_the_rows_of_a_scan() {
     fixture.db.close().await.unwrap();
 }
 
+fn all_strings_key() -> catalog::SubstringIndexKey {
+    catalog::SubstringIndexKey::try_new(
+        catalog::ElementKind::Node,
+        "Resource",
+        catalog::SubstringSource::AllStrings,
+    )
+    .unwrap()
+}
+
+/// The `name` and `owner` of resource `index`: Strings, a number, or absent.
+fn name(index: u64) -> Option<PropertyValue> {
+    match index % 7 {
+        0 => None,
+        1 => Some(PropertyValue::I64(index as i64)),
+        2 => Some(PropertyValue::from(format!("Checkout Service {index}"))),
+        3 => Some(PropertyValue::from(format!("gateway-{index}-timeout"))),
+        _ => Some(PropertyValue::from(format!("svc{index}"))),
+    }
+}
+
+fn owner(index: u64) -> Option<PropertyValue> {
+    match index % 5 {
+        0 => Some(PropertyValue::from(format!("team-{} refused", index % 11))),
+        1 => Some(PropertyValue::DateTime(index as i64)),
+        2 => Some(PropertyValue::StringArray(vec!["refused".to_owned()])),
+        _ => None,
+    }
+}
+
+/// Resources with three text properties, an all-strings index over them and
+/// a property index on `payload`, as the lifecycle would leave them: one
+/// stale published version of a later rewritten resource, a pending one, and
+/// a resource whose `name` turned from a String into a number after it was
+/// published.
+async fn all_strings_fixture(
+    name_prefix: &str,
+) -> (
+    HelixDB,
+    Arc<MemorySubstringSource>,
+    Arc<MemoryGeneration>,
+    Arc<MemoryGeneration>,
+) {
+    let db = test_support::open_db_with_config(
+        test_support::in_memory_config(name_prefix)
+            .with_equality_index("Resource", "tenant")
+            .with_equality_index("Resource", "app"),
+    )
+    .await;
+    let rows = (0..RESOURCES)
+        .map(|index| {
+            let mut properties = vec![
+                ("tenant", PropertyValue::from(format!("t{}", index % 3))),
+                ("app", PropertyValue::from(format!("a{}", index % 2))),
+            ];
+            properties.extend(name(index).map(|value| ("name", value)));
+            properties.extend(payload(index).map(|value| ("payload", value)));
+            properties.extend(owner(index).map(|value| ("owner", value)));
+            properties
+        })
+        .collect::<Vec<_>>();
+    let ids = add_nodes(&db, "Resource", rows.clone()).await;
+    // The all-strings document of each row: its String values, joined.
+    let joined = |properties: &[(&str, PropertyValue)]| {
+        let strings = properties
+            .iter()
+            .filter_map(|(_, value)| text(value))
+            .collect::<Vec<_>>();
+        (!strings.is_empty()).then(|| strings.join("\n"))
+    };
+    let documents = ids
+        .iter()
+        .zip(&rows)
+        .filter_map(|(id, properties)| Some((*id, 1, joined(properties)?)))
+        .collect::<Vec<_>>();
+    let payloads = ids
+        .iter()
+        .zip(&rows)
+        .filter_map(|(id, properties)| {
+            let (_, payload) = properties.iter().find(|(key, _)| *key == "payload")?;
+            Some((*id, 1, text(payload)?))
+        })
+        .collect::<Vec<_>>();
+    // After publication: one resource gains a String `extra`, which stays
+    // queued; one loses its String `name` to a number (published).
+    let gained = ids[3];
+    let lost = ids[10];
+    db.query(QueryRequest::write(
+        batch::write_batch()
+            .var_as(
+                "gained",
+                traversal::g()
+                    .n(helix_ast::graph::NodeRef::ids([gained]))
+                    .set_property("extra", PropertyValue::from("late extra qqvvzz")),
+            )
+            .var_as(
+                "lost",
+                traversal::g()
+                    .n(helix_ast::graph::NodeRef::ids([lost]))
+                    .set_property("name", PropertyValue::I64(5)),
+            ),
+    ))
+    .await
+    .expect("late writes succeed");
+    let lost_document = rows[10]
+        .iter()
+        .filter(|(key, _)| *key != "name")
+        .filter_map(|(_, value)| text(value))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let all = MemoryGeneration::build(
+        gram::Scheme::V1,
+        vec![
+            documents[..documents.len() / 2].to_vec(),
+            documents[documents.len() / 2..].to_vec(),
+            vec![(lost, 2, lost_document)],
+        ],
+        [gained],
+    );
+    let property = MemoryGeneration::build(gram::Scheme::V1, vec![payloads], Vec::<u64>::new());
+    let source = Arc::new(MemorySubstringSource::default());
+    source.activate(
+        &all_strings_key(),
+        meta(&all_strings_key()),
+        Arc::clone(&all),
+    );
+    source.activate(
+        &resource_key(),
+        meta(&resource_key()),
+        Arc::clone(&property),
+    );
+    (db, source, all, property)
+}
+
+fn all_strings_cases() -> Vec<Predicate> {
+    let ci = |property: &str, needle: &str| {
+        Predicate::matches(property, GrepPattern::literal(needle).case_insensitive())
+    };
+    let across = |needle: &str| {
+        Predicate::or(
+            ["name", "payload", "owner", "extra"]
+                .into_iter()
+                .map(|property| ci(property, needle))
+                .collect(),
+        )
+    };
+    let scoped = |predicate| {
+        Predicate::and(vec![
+            Predicate::eq("tenant", "t0"),
+            Predicate::eq("app", "a1"),
+            predicate,
+        ])
+    };
+    vec![
+        Predicate::contains("name", "Checkout"),
+        Predicate::contains("owner", "refused"),
+        Predicate::contains("extra", "qqvvzz"),
+        Predicate::contains("name", "gateway-10-"),
+        across("timeout"),
+        scoped(across("timeout")),
+        scoped(across("REFUSED")),
+        Predicate::and(vec![across("timeout"), across("gateway")]),
+        Predicate::and(vec![
+            Predicate::contains("payload", "timeout"),
+            Predicate::matches("name", GrepPattern::regex(r"gateway-\d+")),
+        ]),
+        Predicate::or(vec![
+            Predicate::contains("payload", "refused by"),
+            ci("owner", "TEAM-3"),
+        ]),
+        scoped(Predicate::or(vec![
+            Predicate::and(vec![ci("name", "checkout"), ci("payload", "timeout")]),
+            Predicate::contains("extra", "late extra"),
+        ])),
+        // A needle no row holds anywhere.
+        across("zzqqxxyy"),
+        // A dotted name walks into objects: never an index leaf.
+        Predicate::contains("payload.status", "timeout"),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn all_strings_candidates_return_exactly_the_rows_of_a_scan() {
+    let (db, source, all, property) = all_strings_fixture("substring-all-strings").await;
+    let read_all = |db: HelixDB| async move {
+        let mut answers = Vec::new();
+        for predicate in all_strings_cases() {
+            answers.push(read(&db, resources().where_(predicate.clone()), &[]).await);
+            answers.push(read(&db, resources().where_(predicate.clone()).limit(4), &[]).await);
+            answers.push(read(&db, resources().where_(predicate).count(), &[]).await);
+        }
+        (db, answers)
+    };
+    let (db, scanned) = read_all(db).await;
+    db.install_substring_test_indexes(source, [all_strings_key(), resource_key()]);
+    let (db, indexed) = read_all(db).await;
+    for (case, (indexed, scanned)) in indexed.iter().zip(&scanned).enumerate() {
+        assert_eq!(
+            indexed,
+            scanned,
+            "case {case}: {:?}",
+            all_strings_cases()[case / 3]
+        );
+    }
+    assert!(all.opens.load(Ordering::Relaxed) > 0);
+    assert!(property.opens.load(Ordering::Relaxed) > 0);
+    // The queued `extra` and the retired `name` are found exactly.
+    let extra = read(
+        &db,
+        resources().where_(Predicate::contains("extra", "qqvvzz")),
+        &[],
+    )
+    .await;
+    assert_eq!(ids(&extra).len(), 1);
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaves_on_one_index_read_its_splits_once() {
+    let (db, source, all, property) = all_strings_fixture("substring-merged-leaves").await;
+    db.install_substring_test_indexes(source, [all_strings_key(), resource_key()]);
+    let ci = |property: &str, needle: &str| {
+        Predicate::matches(property, GrepPattern::literal(needle).case_insensitive())
+    };
+    let opens = |generation: &MemoryGeneration| generation.opens.load(Ordering::Relaxed);
+    // Different needles on properties without their own index: one
+    // all-strings plan.
+    let predicate = Predicate::and(vec![
+        Predicate::or(vec![ci("name", "gateway"), ci("owner", "team-1")]),
+        Predicate::or(vec![ci("name", "timeout"), ci("extra", "timeout")]),
+    ]);
+    read(&db, resources().where_(predicate), &[]).await;
+    assert_eq!((opens(&all), opens(&property)), (1, 0));
+    // A property index leaf beside them is its own plan.
+    let predicate = Predicate::and(vec![
+        Predicate::contains("payload", "refused by"),
+        Predicate::or(vec![ci("name", "svc1"), ci("owner", "refused")]),
+    ]);
+    read(&db, resources().where_(predicate), &[]).await;
+    assert_eq!((opens(&all), opens(&property)), (2, 1));
+    db.close().await.unwrap();
+}
+
+#[test]
+fn merged_plans_keep_every_operand() {
+    let gram = |text: &str| {
+        let gram::GramQuery::Gram(gram) = gram::GramQuery::literal(text, false) else {
+            panic!("{text} is one gram");
+        };
+        GramTree::Gram(gram)
+    };
+    let (a, b, c) = (gram("abc"), gram("bcd"), gram("cde"));
+    let tree = |tree: GramTree| LeafGrams::Tree(tree);
+    // Conjunctions flatten, drop repeats and the operands that narrow
+    // nothing; one operand that matches nothing empties them.
+    assert_eq!(
+        LeafGrams::and(vec![
+            tree(GramTree::And(vec![a.clone(), b.clone()])),
+            tree(b.clone()),
+            LeafGrams::Everything,
+            tree(c.clone()),
+        ]),
+        tree(GramTree::And(vec![a.clone(), b.clone(), c.clone()]))
+    );
+    assert_eq!(
+        LeafGrams::and(vec![tree(a.clone()), LeafGrams::Nothing]),
+        LeafGrams::Nothing
+    );
+    assert_eq!(
+        LeafGrams::and(vec![LeafGrams::Everything]),
+        LeafGrams::Everything
+    );
+    assert_eq!(
+        LeafGrams::and(vec![tree(a.clone()), tree(a.clone())]),
+        tree(a.clone())
+    );
+    // Disjunctions flatten and drop repeats and operands that match
+    // nothing; one that narrows nothing makes them narrow nothing.
+    assert_eq!(
+        LeafGrams::or(vec![
+            tree(GramTree::Or(vec![a.clone(), b.clone()])),
+            tree(a.clone()),
+            LeafGrams::Nothing,
+            tree(GramTree::And(vec![b.clone(), c.clone()])),
+        ]),
+        tree(GramTree::Or(vec![
+            a.clone(),
+            b.clone(),
+            GramTree::And(vec![b.clone(), c.clone()])
+        ]))
+    );
+    assert_eq!(
+        LeafGrams::or(vec![tree(a.clone()), LeafGrams::Everything]),
+        LeafGrams::Everything
+    );
+    assert_eq!(
+        LeafGrams::or(vec![LeafGrams::Nothing, LeafGrams::Nothing]),
+        LeafGrams::Nothing
+    );
+    assert_eq!(LeafGrams::or(vec![tree(c.clone())]), tree(c));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cypher_disjunctions_across_properties_read_the_all_strings_index() {
+    let (db, source, all, _) = all_strings_fixture("substring-cypher-all-strings").await;
+    let statements = [
+        "MATCH (r:Resource) WHERE r.tenant = 't0' AND r.app = 'a1' \
+         AND (r.name =~ '(?i).*TIMEOUT.*' OR r.payload =~ '(?i).*timeout.*' \
+         OR r.owner =~ '(?i).*timeout.*') RETURN id(r) ORDER BY id(r)",
+        "MATCH (r:Resource) WHERE (r.name CONTAINS 'gateway' OR r.owner CONTAINS 'refused') \
+         AND (r.payload CONTAINS $needle OR r.name CONTAINS $needle) RETURN id(r) ORDER BY id(r)",
+        "MATCH (r:Resource) WHERE r.extra CONTAINS 'qqvvzz' OR r.name STARTS WITH 'Checkout' \
+         RETURN id(r) ORDER BY id(r)",
+        // One branch reads no index: the disjunction narrows nothing.
+        "MATCH (r:Resource) WHERE r.name CONTAINS 'gateway' OR r.tenant = 't1' \
+         RETURN count(r)",
+        "MATCH (r:Resource) WHERE r.name CONTAINS 'zzqqxxyy' OR r.payload CONTAINS 'zzqqxxyy' \
+         RETURN count(r)",
+    ];
+    let parameters = serde_json::json!({"needle": "timeout"});
+    let mut scanned = Vec::new();
+    for statement in statements {
+        scanned.push(cypher(&db, statement, parameters.clone()).await.rows);
+    }
+    db.install_substring_test_indexes(source, [all_strings_key(), resource_key()]);
+    for (statement, scanned) in statements.into_iter().zip(scanned) {
+        let response = cypher(&db, statement, parameters.clone()).await;
+        assert_eq!(response.rows, scanned, "{statement}");
+    }
+    assert!(all.opens.load(Ordering::Relaxed) > 0);
+    db.close().await.unwrap();
+}
+
 mod soundness {
     //! Every document a pattern matches is a candidate of the splits that
     //! hold it, whatever the cuts drop, for random text over case orbits,

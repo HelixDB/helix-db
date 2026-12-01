@@ -21,6 +21,13 @@
 //!   no queue read covers), for a parameter that is not a valid pattern, or
 //!   when a leaf plans to no grams, the scope is verified instead: the same
 //!   rows, read the long way.
+//! - A request resolves each index's generation and pending entities once,
+//!   however many leaves read it, and the leaves of one conjunction or
+//!   disjunction that read one index become one gram plan: one term pass and
+//!   one postings pass per split. A conjunction's merged plan asks one
+//!   document to hold every operand's grams, which the entity's current
+//!   document does whenever its record satisfies every operand, or the
+//!   entity is pending: an AND of leaf candidates would only admit more.
 //! - The cost rule compares verifying every scope row, at [`ROW_COST`], with
 //!   reading the index: [`LOOKUP_COST`] per gram per split, spread over
 //!   [`SPLIT_FANOUT`] splits at once, [`OPEN_COST`] per split, and verifying
@@ -198,15 +205,25 @@ enum Resolved {
 }
 
 struct ResolvedLeaf {
+    /// The request's [`Binding`] of the leaf's index.
+    binding: usize,
     generation: Arc<dyn SubstringGeneration>,
     scheme: helix_grep::gram::Scheme,
     grams: LeafGrams,
     pending: Arc<RoaringTreemap>,
 }
 
+/// One index as one request resolved it: its Active generation and pending
+/// entities, or `None` when no generation serves the leaf's definition.
+struct Binding {
+    key: catalog::SubstringIndexKey,
+    index: catalog::SubstringIndexMeta,
+    generation: Option<(Arc<dyn SubstringGeneration>, Arc<RoaringTreemap>)>,
+}
+
 impl Resolved {
     fn and(operands: Vec<Self>) -> Self {
-        let mut operands = operands
+        let mut operands = merge(operands, LeafGrams::and)
             .into_iter()
             .filter(|operand| !matches!(operand, Self::All))
             .collect::<Vec<_>>();
@@ -218,9 +235,13 @@ impl Resolved {
     }
 
     fn or(operands: Vec<Self>) -> Self {
-        match operands.iter().any(|operand| matches!(operand, Self::All)) {
-            true => Self::All,
-            false => Self::Or(operands),
+        let mut operands = merge(operands, LeafGrams::or);
+        if operands.iter().any(|operand| matches!(operand, Self::All)) {
+            return Self::All;
+        }
+        match operands.len() {
+            1 => operands.pop().expect("one operand"),
+            _ => Self::Or(operands),
         }
     }
 
@@ -255,6 +276,50 @@ impl Resolved {
             })
             .fold(Duration::ZERO, Duration::saturating_add)
     }
+}
+
+/// `operands` with the leaves of each index merged into one leaf whose plan
+/// `combine` joins from theirs (or [`Resolved::All`] when that plan narrows
+/// nothing); other operands are kept as they are.
+fn merge(
+    operands: impl IntoIterator<Item = Resolved>,
+    combine: fn(Vec<LeafGrams>) -> LeafGrams,
+) -> Vec<Resolved> {
+    let mut groups = Vec::<Vec<ResolvedLeaf>>::new();
+    let mut rest = Vec::new();
+    for operand in operands {
+        match operand {
+            Resolved::Leaf(leaf) => {
+                match groups
+                    .iter_mut()
+                    .find(|group| group[0].binding == leaf.binding)
+                {
+                    Some(group) => group.push(*leaf),
+                    None => groups.push(vec![*leaf]),
+                }
+            }
+            operand @ (Resolved::All | Resolved::And(_) | Resolved::Or(_)) => rest.push(operand),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|group| {
+            let mut leaves = group.into_iter();
+            let first = leaves.next().expect("a group holds a leaf");
+            let grams = combine(
+                std::iter::once(first.grams)
+                    .chain(leaves.map(|leaf| leaf.grams))
+                    .collect(),
+            );
+            match grams {
+                LeafGrams::Everything => Resolved::All,
+                grams @ (LeafGrams::Nothing | LeafGrams::Tree(_)) => {
+                    Resolved::Leaf(Box::new(ResolvedLeaf { grams, ..first }))
+                }
+            }
+        })
+        .chain(rest)
+        .collect()
 }
 
 fn available_cpus() -> usize {
@@ -536,9 +601,18 @@ async fn resolve(ctx: &ExecutionContext<'_>, query: &ir::SubstringQueryPlan) -> 
     let installed = ctx.db.substring_candidate_source();
     #[cfg(not(test))]
     let installed = None::<Arc<dyn SubstringCandidateSource>>;
+    let mut bindings = Vec::new();
     match installed {
-        Some(source) => resolve_with(ctx, source.as_ref(), query).await,
-        None => resolve_with(ctx, &lifecycle::LifecycleSubstringSource, query).await,
+        Some(source) => resolve_with(ctx, source.as_ref(), query, &mut bindings).await,
+        None => {
+            resolve_with(
+                ctx,
+                &lifecycle::LifecycleSubstringSource,
+                query,
+                &mut bindings,
+            )
+            .await
+        }
     }
 }
 
@@ -546,21 +620,22 @@ fn resolve_with<'a>(
     ctx: &'a ExecutionContext<'_>,
     source: &'a dyn SubstringCandidateSource,
     query: &'a ir::SubstringQueryPlan,
+    bindings: &'a mut Vec<Binding>,
 ) -> futures::future::BoxFuture<'a, Result<Resolved>> {
     Box::pin(async move {
         match query {
-            ir::SubstringQueryPlan::Leaf(leaf) => resolve_leaf(ctx, source, leaf).await,
+            ir::SubstringQueryPlan::Leaf(leaf) => resolve_leaf(ctx, source, leaf, bindings).await,
             ir::SubstringQueryPlan::And(operands) => {
                 let mut resolved = Vec::new();
                 for operand in operands.iter() {
-                    resolved.push(resolve_with(ctx, source, operand).await?);
+                    resolved.push(resolve_with(ctx, source, operand, bindings).await?);
                 }
                 Ok(Resolved::and(resolved))
             }
             ir::SubstringQueryPlan::Or(operands) => {
                 let mut resolved = Vec::new();
                 for operand in operands.iter() {
-                    match resolve_with(ctx, source, operand).await? {
+                    match resolve_with(ctx, source, operand, bindings).await? {
                         Resolved::All => return Ok(Resolved::All),
                         operand @ (Resolved::Leaf(_) | Resolved::And(_) | Resolved::Or(_)) => {
                             resolved.push(operand)
@@ -577,6 +652,7 @@ async fn resolve_leaf(
     ctx: &ExecutionContext<'_>,
     source: &dyn SubstringCandidateSource,
     leaf: &ir::SubstringLeafPlan,
+    bindings: &mut Vec<Binding>,
 ) -> Result<Resolved> {
     let text = match &leaf.pattern.text {
         ir::SubstringPatternText::Text(text) => text.clone(),
@@ -594,16 +670,37 @@ async fn resolve_leaf(
     if grams == LeafGrams::Everything {
         return Ok(Resolved::All);
     }
-    let request = SubstringRequest { context: ctx };
-    let Some(generation) = source.generation(request, &leaf.key, &leaf.index).await? else {
+    let binding = match bindings
+        .iter()
+        .position(|binding| binding.key == leaf.key && binding.index == leaf.index)
+    {
+        Some(binding) => binding,
+        None => {
+            let request = SubstringRequest { context: ctx };
+            let generation = match source.generation(request, &leaf.key, &leaf.index).await? {
+                Some(generation) => {
+                    let pending = generation.pending(request).await?;
+                    Some((generation, pending))
+                }
+                None => None,
+            };
+            bindings.push(Binding {
+                key: leaf.key.clone(),
+                index: leaf.index.clone(),
+                generation,
+            });
+            bindings.len() - 1
+        }
+    };
+    let Some((generation, pending)) = &bindings[binding].generation else {
         return Ok(Resolved::All);
     };
-    let pending = generation.pending(request).await?;
     Ok(Resolved::Leaf(Box::new(ResolvedLeaf {
-        generation,
+        binding,
+        generation: Arc::clone(generation),
         scheme: leaf.index.scheme,
         grams,
-        pending,
+        pending: Arc::clone(pending),
     })))
 }
 
@@ -708,13 +805,22 @@ async fn read_terms(
     leaf: &ResolvedLeaf,
     timings: &SubstringTimingCells,
 ) -> Result<LeafTerms> {
-    let LeafGrams::Tree(tree) = &leaf.grams else {
+    let tree = match &leaf.grams {
+        LeafGrams::Tree(tree) => tree,
         // A pattern that matches nothing has only its pending candidates.
-        return Ok(LeafTerms {
-            splits: Vec::new(),
-            docs: 0,
-            estimate: 0,
-        });
+        LeafGrams::Nothing => {
+            return Ok(LeafTerms {
+                splits: Vec::new(),
+                docs: 0,
+                estimate: 0,
+            })
+        }
+        // Resolution scans such a leaf; reading it would lose every row.
+        LeafGrams::Everything => {
+            return Err(HelixDbError::InvariantViolation(
+                "a substring leaf that narrows nothing reached the index".into(),
+            ))
+        }
     };
     let started = Instant::now();
     let splits = leaf
