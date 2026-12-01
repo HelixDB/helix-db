@@ -73,14 +73,14 @@ pub struct Source {
 }
 
 const NODE_RANGE: &str = "UNWIND range($lo, $hi - 1) AS i MATCH (n) WHERE id(n) = i \
-     RETURN elementId(n) AS eid, labels(n) AS labels, properties(n) AS props";
+     RETURN i AS iid, elementId(n) AS eid, labels(n) AS labels, properties(n) AS props";
 
 /// Relationships are partitioned by their start node's internal id: every
 /// relationship has exactly one start node, and node ids stay dense while
 /// relationship ids are sparse 64-bit values in the block store format.
 const REL_RANGE: &str = "UNWIND range($lo, $hi - 1) AS i MATCH (s) WHERE id(s) = i \
      MATCH (s)-[r]->(e) \
-     RETURN elementId(r) AS eid, type(r) AS type, elementId(s) AS sid, labels(s) AS sl, \
+     RETURN i AS siid, id(e) AS tiid, elementId(r) AS eid, type(r) AS type, elementId(s) AS sid, labels(s) AS sl, \
      elementId(e) AS tid, labels(e) AS tl, properties(r) AS props";
 
 const NODE_RELS: &str = "MATCH (n) WHERE elementId(n) = $eid MATCH (n)-[r]-() \
@@ -341,12 +341,12 @@ impl Source {
         })
     }
 
-    /// Stream the nodes whose internal id is in `[lo, hi)`.
+    /// Stream the nodes whose internal id is in `[lo, hi)`, each with that id.
     pub async fn node_range(
         &self,
         lo: u64,
         hi: u64,
-    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<NodeRecord>> + use<>> {
+    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<(u64, NodeRecord)>> + use<>> {
         let stream = self
             .graph
             .execute(
@@ -360,19 +360,23 @@ impl Source {
             let this = this.clone();
             async move {
                 match stream.next().await? {
-                    Some(row) => Ok(Some((this.node_from_row(&row)?, stream))),
+                    Some(row) => {
+                        let iid = row.get::<i64>("iid")? as u64;
+                        Ok(Some(((iid, this.node_from_row(&row)?), stream)))
+                    }
                     None => Ok(None),
                 }
             }
         }))
     }
 
-    /// Stream the relationships whose start node's internal id is in `[lo, hi)`.
+    /// Stream the relationships whose start node's internal id is in `[lo, hi)`,
+    /// each with the internal ids of its start and end nodes.
     pub async fn rel_range(
         &self,
         lo: u64,
         hi: u64,
-    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<RelRecord>> + use<>> {
+    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<(RelRecord, [u64; 2])>> + use<>> {
         let stream = self
             .graph
             .execute(
@@ -386,7 +390,13 @@ impl Source {
             let this = this.clone();
             async move {
                 match stream.next().await? {
-                    Some(row) => Ok(Some((this.rel_from_row(&row)?, stream))),
+                    Some(row) => {
+                        let ends = [
+                            row.get::<i64>("siid")? as u64,
+                            row.get::<i64>("tiid")? as u64,
+                        ];
+                        Ok(Some(((this.rel_from_row(&row)?, ends), stream)))
+                    }
                     None => Ok(None),
                 }
             }

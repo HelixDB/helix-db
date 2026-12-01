@@ -671,29 +671,30 @@ async fn a_takeover_during_retries_refuses_the_resend() {
 
 // --- snapshot ---------------------------------------------------------------------
 
-/// A Neo4j stand-in: nodes by internal id, relationships by start node id.
+/// A Neo4j stand-in: nodes by internal id, relationships by the internal ids
+/// of their start and end nodes.
 struct FakeSource {
     nodes: Vec<(u64, NodeRecord)>,
-    rels: Vec<(u64, RelRecord)>,
+    rels: Vec<([u64; 2], RelRecord)>,
 }
 
 impl RangeSource for FakeSource {
-    async fn node_range(&self, lo: u64, hi: u64) -> anyhow::Result<Rows<NodeRecord>> {
+    async fn node_range(&self, lo: u64, hi: u64) -> anyhow::Result<Rows<(u64, NodeRecord)>> {
         let rows: Vec<_> = self
             .nodes
             .iter()
             .filter(|(id, _)| (lo..hi).contains(id))
-            .map(|(_, n)| Ok(n.clone()))
+            .map(|row| Ok(row.clone()))
             .collect();
         Ok(futures::stream::iter(rows).boxed())
     }
 
-    async fn rel_range(&self, lo: u64, hi: u64) -> anyhow::Result<Rows<RelRecord>> {
+    async fn rel_range(&self, lo: u64, hi: u64) -> anyhow::Result<Rows<(RelRecord, [u64; 2])>> {
         let rows: Vec<_> = self
             .rels
             .iter()
-            .filter(|(id, _)| (lo..hi).contains(id))
-            .map(|(_, r)| Ok(r.clone()))
+            .filter(|(ends, _)| (lo..hi).contains(&ends[0]))
+            .map(|(ends, r)| Ok((r.clone(), *ends)))
             .collect();
         Ok(futures::stream::iter(rows).boxed())
     }
@@ -712,7 +713,7 @@ fn graph() -> FakeSource {
     let rels = (0..40)
         .map(|i| {
             let (from, to) = (&nodes[i as usize].1, &nodes[((i + 1) % 40) as usize].1);
-            (i, rel(&format!("r{i}"), from, to))
+            ([i, (i + 1) % 40], rel(&format!("r{i}"), from, to))
         })
         .collect();
     FakeSource { nodes, rels }
@@ -725,6 +726,7 @@ fn ctx(sink: &Sink, fence: Fence, source: FakeSource, durable: bool) -> Arc<Ctx<
         fence,
         policy: policy(),
         stats: Arc::new(Stats::default()),
+        node_ids: crate::node_ids::NodeIds::new(40, ["Doc".to_string(), "Person".to_string()]),
         tuning: Tuning {
             concurrency: NonZeroUsize::new(3).unwrap(),
             batch_bytes: NonZeroUsize::new(8 << 20).unwrap(),

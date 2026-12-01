@@ -260,6 +260,14 @@ async fn run_leased(
         policy: policy.clone(),
         stats: stats.clone(),
         tuning: options.tuning.clone(),
+        // Only a process that copies nodes can fill the table.
+        node_ids: crate::node_ids::NodeIds::new(
+            match state.phase {
+                Phase::Nodes => state.nodes.total * state.range_size.get(),
+                Phase::Relationships | Phase::Cdc => 0,
+            },
+            labels.iter().cloned(),
+        ),
     });
     if state.phase == Phase::Nodes {
         set_phase("nodes");
@@ -278,6 +286,8 @@ async fn run_leased(
         save(sink, fence, &state, None).await?;
         tracing::info!("snapshot complete");
     }
+    // Frees the node id table before replay, which may tail for days.
+    drop(ctx);
 
     // Dropping the set aborts the watcher on every early return.
     let mut watcher = tokio::task::JoinSet::new();
