@@ -147,13 +147,30 @@ impl Sink {
         serde_json::to_vec(request).expect("query requests always serialize")
     }
 
-    /// Send one request. `durable: false` acks once applied in memory
-    /// (self-hosted only; a crash may lose the newest acked writes, never a gap).
+    /// Send one *idempotent* request (a read, a checkpoint upsert, an
+    /// `if_not_exists` index DDL), retrying unknown outcomes until the retry
+    /// budget runs out: resending such a request is always safe.
+    ///
+    /// `durable: false` acks once applied in memory (self-hosted only; a crash
+    /// may lose the newest acked writes, never a gap).
     pub async fn send(&self, request: &QueryRequest, durable: bool) -> Result<Value, SendError> {
-        self.send_bytes(Self::encode(request), durable).await
+        let body = Self::encode(request);
+        let started = std::time::Instant::now();
+        loop {
+            match self.send_bytes(body.clone(), durable).await {
+                Err(SendError::OutcomeUnknown(detail))
+                    if started.elapsed() < self.config.retry_budget =>
+                {
+                    tracing::warn!(%detail, "idempotent request outcome unknown; resending");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                result => return result,
+            }
+        }
     }
 
-    /// Send an already encoded request.
+    /// Send an already encoded request once. Unknown outcomes are returned to
+    /// the caller, which must reconcile before resending a non-idempotent write.
     pub async fn send_bytes(&self, body: Vec<u8>, durable: bool) -> Result<Value, SendError> {
         let body = match self.config.gzip {
             true => {

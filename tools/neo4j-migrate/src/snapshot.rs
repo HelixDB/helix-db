@@ -10,6 +10,7 @@
 //! only the rest, so no node or edge is ever written twice.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -106,6 +107,76 @@ async fn checkpoint(sink: &Sink, state_key: &str, state: &MigrationState) -> any
     Ok(())
 }
 
+/// One row of an acknowledged batch, read back before its range is marked done
+/// when bulk writes skip the durability wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probe {
+    /// Helix label (nodes) or relationship type (edges).
+    pub label: String,
+    pub element_id: String,
+}
+
+/// Mark acknowledged ranges done with one durable checkpoint.
+///
+/// Durable bulk writes are durable once acknowledged. Fast bulk writes are
+/// not: a Helix crash loses the newest acknowledged commits. So first a
+/// durable write makes every earlier commit durable, then one probe row per
+/// batch is read back: a range whose probes are all present is durable. A
+/// range with a missing probe lost writes to a restart and is returned to be
+/// re-run in reconcile mode.
+async fn settle(
+    ctx: &Ctx,
+    kind: Kind,
+    state: &mut MigrationState,
+    state_key: &str,
+    acked: Vec<(u64, Vec<Probe>)>,
+) -> anyhow::Result<Vec<u64>> {
+    let mut lost = Vec::new();
+    let durable_ranges: Vec<u64> = match ctx.tuning.durable {
+        true => acked.into_iter().map(|(index, _)| index).collect(),
+        false => {
+            checkpoint(&ctx.sink, state_key, state).await?;
+            let ids = group_ids(
+                acked
+                    .iter()
+                    .flat_map(|(_, probes)| probes)
+                    .map(|p| (p.label.as_str(), p.element_id.as_str())),
+            );
+            let present = match (ids.is_empty(), kind) {
+                (true, _) => HashSet::new(),
+                (false, Kind::Nodes) => existing_ids(
+                    &ctx.sink
+                        .send(&requests::existing_nodes(&ids), false)
+                        .await?,
+                    ids.len(),
+                ),
+                (false, Kind::Rels) => existing_ids(
+                    &ctx.sink
+                        .send(&requests::existing_edges(&ids), false)
+                        .await?,
+                    ids.len(),
+                ),
+            };
+            let (kept, missing): (Vec<_>, Vec<_>) = acked
+                .into_iter()
+                .partition(|(_, probes)| probes.iter().all(|p| present.contains(&p.element_id)));
+            lost.extend(missing.into_iter().map(|(index, _)| index));
+            kept.into_iter().map(|(index, _)| index).collect()
+        }
+    };
+    if !lost.is_empty() {
+        tracing::warn!(
+            ?kind,
+            ?lost,
+            "acknowledged writes were lost (helix restarted?); re-running ranges"
+        );
+    }
+    let p = progress(state, kind);
+    durable_ranges.into_iter().for_each(|i| p.done.insert(i));
+    checkpoint(&ctx.sink, state_key, state).await?;
+    Ok(lost)
+}
+
 /// Copy one id space, resuming from `state`.
 pub async fn run(
     ctx: Arc<Ctx>,
@@ -121,13 +192,10 @@ pub async fn run(
         let pending: Vec<u64> = (0..p.total).filter(|i| !p.done.contains(*i)).collect();
         (p.total, p.dispatched, pending)
     };
+    ctx.stats.ranges_total.store(total, Relaxed);
     ctx.stats
-        .ranges_total
-        .store(total, std::sync::atomic::Ordering::Relaxed);
-    ctx.stats.ranges_done.store(
-        total - pending.len() as u64,
-        std::sync::atomic::Ordering::Relaxed,
-    );
+        .ranges_done
+        .store(total - pending.len() as u64, Relaxed);
     tracing::info!(
         ?kind,
         total,
@@ -136,63 +204,76 @@ pub async fn run(
         "snapshot phase starting"
     );
     let mut queue = pending.into_iter().peekable();
-    let mut running: JoinSet<anyhow::Result<u64>> = JoinSet::new();
+    // Ranges that lost acknowledged writes; always re-run in reconcile mode.
+    let mut retry: Vec<u64> = Vec::new();
+    let mut running: JoinSet<anyhow::Result<(u64, Vec<Probe>)>> = JoinSet::new();
     let mut acked = Vec::new();
     let mut last_checkpoint = Instant::now();
     loop {
         while running.len() < concurrency {
-            let Some(&index) = queue.peek() else { break };
-            if index >= progress(state, kind).dispatched {
-                progress(state, kind).dispatched = (index + window).min(total);
-                checkpoint(&ctx.sink, state_key, state).await?;
-            }
-            queue.next();
+            let (index, reconcile) = match retry.pop() {
+                Some(index) => (index, true),
+                None => {
+                    let Some(&index) = queue.peek() else { break };
+                    if index >= progress(state, kind).dispatched {
+                        progress(state, kind).dispatched = (index + window).min(total);
+                        checkpoint(&ctx.sink, state_key, state).await?;
+                    }
+                    queue.next();
+                    (index, index < reconcile_below)
+                }
+            };
             let ctx = ctx.clone();
-            let reconcile = index < reconcile_below;
             let (lo, hi) = (index * range_size, (index + 1) * range_size);
             running.spawn(async move {
-                match kind {
+                let probes = match kind {
                     Kind::Nodes => node_range(&ctx, lo, hi, reconcile).await,
                     Kind::Rels => rel_range(&ctx, lo, hi, reconcile).await,
                 }
                 .with_context(|| format!("{kind:?} range {index} [{lo}, {hi})"))?;
-                Ok(index)
+                Ok((index, probes))
             });
         }
         let Some(joined) = running.join_next().await else {
             break;
         };
         acked.push(joined??);
-        ctx.stats
-            .ranges_done
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ctx.stats.ranges_done.fetch_add(1, Relaxed);
         if last_checkpoint.elapsed() >= ctx.tuning.checkpoint_every {
-            let p = progress(state, kind);
-            acked.drain(..).for_each(|i| p.done.insert(i));
-            checkpoint(&ctx.sink, state_key, state).await?;
+            let lost = settle(&ctx, kind, state, state_key, std::mem::take(&mut acked)).await?;
+            ctx.stats.ranges_done.fetch_sub(lost.len() as u64, Relaxed);
+            retry.extend(lost);
             last_checkpoint = Instant::now();
         }
+        if running.is_empty() && queue.peek().is_none() && retry.is_empty() && !acked.is_empty() {
+            let lost = settle(&ctx, kind, state, state_key, std::mem::take(&mut acked)).await?;
+            ctx.stats.ranges_done.fetch_sub(lost.len() as u64, Relaxed);
+            retry.extend(lost);
+        }
     }
-    let p = progress(state, kind);
-    acked.drain(..).for_each(|i| p.done.insert(i));
-    anyhow::ensure!(p.complete(), "{kind:?} snapshot ended with ranges missing");
-    checkpoint(&ctx.sink, state_key, state).await
+    anyhow::ensure!(
+        progress(state, kind).complete(),
+        "{kind:?} snapshot ended with ranges missing"
+    );
+    Ok(())
 }
 
-async fn node_range(ctx: &Ctx, lo: u64, hi: u64, reconcile: bool) -> anyhow::Result<()> {
+async fn node_range(ctx: &Ctx, lo: u64, hi: u64, reconcile: bool) -> anyhow::Result<Vec<Probe>> {
     let stream = ctx.source.node_range(lo, hi).await?;
     futures::pin_mut!(stream);
     let mut batch = Vec::new();
+    let mut probes = Vec::new();
     let mut size = 0usize;
     while let Some(node) = stream.try_next().await? {
         size += record_len(&node.properties);
         batch.push(node);
         if batch.len() >= ctx.tuning.batch_rows || size >= ctx.tuning.batch_bytes {
-            write_nodes(ctx, std::mem::take(&mut batch), reconcile).await?;
+            probes.extend(write_nodes(ctx, std::mem::take(&mut batch), reconcile).await?);
             size = 0;
         }
     }
-    write_nodes(ctx, batch, reconcile).await
+    probes.extend(write_nodes(ctx, batch, reconcile).await?);
+    Ok(probes)
 }
 
 fn group_ids<'a>(items: impl Iterator<Item = (&'a str, &'a str)>) -> IdsByLabel {
@@ -211,7 +292,11 @@ fn existing_ids(response: &Value, groups: usize) -> HashSet<String> {
         .collect()
 }
 
-async fn write_nodes(ctx: &Ctx, nodes: Vec<NodeRecord>, reconcile: bool) -> anyhow::Result<()> {
+async fn write_nodes(
+    ctx: &Ctx,
+    nodes: Vec<NodeRecord>,
+    reconcile: bool,
+) -> anyhow::Result<Vec<Probe>> {
     let nodes = match reconcile {
         true => {
             let ids = group_ids(
@@ -233,29 +318,33 @@ async fn write_nodes(ctx: &Ctx, nodes: Vec<NodeRecord>, reconcile: bool) -> anyh
                 .into_iter()
                 .filter(|n| !existing.contains(&n.element_id))
                 .collect();
-            ctx.stats.reconciled_rows_skipped.fetch_add(
-                (before - missing.len()) as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            ctx.stats
+                .reconciled_rows_skipped
+                .fetch_add((before - missing.len()) as u64, Relaxed);
             missing
         }
         false => nodes,
     };
-    if nodes.is_empty() {
-        return Ok(());
-    }
+    let Some(last) = nodes.last() else {
+        return Ok(Vec::new());
+    };
+    let probe = Probe {
+        label: ctx.policy.primary(&last.labels).to_string(),
+        element_id: last.element_id.clone(),
+    };
     let body = Sink::encode(&requests::create_nodes(&ctx.policy, &nodes));
     let bytes = body.len() as u64;
     match ctx.sink.send_bytes(body, ctx.tuning.durable).await {
         Ok(_) => {
             ctx.stats.add_nodes(nodes.len() as u64, bytes);
-            Ok(())
+            Ok(vec![probe])
         }
         Err(SendError::TooLarge(_)) if nodes.len() > 1 => {
             let mut nodes = nodes;
             let second = nodes.split_off(nodes.len() / 2);
-            Box::pin(write_nodes(ctx, nodes, reconcile)).await?;
-            Box::pin(write_nodes(ctx, second, reconcile)).await
+            let mut probes = Box::pin(write_nodes(ctx, nodes, reconcile)).await?;
+            probes.extend(Box::pin(write_nodes(ctx, second, reconcile)).await?);
+            Ok(probes)
         }
         Err(SendError::OutcomeUnknown(detail)) => {
             tracing::warn!(%detail, "node batch outcome unknown; reconciling");
@@ -269,20 +358,22 @@ async fn write_nodes(ctx: &Ctx, nodes: Vec<NodeRecord>, reconcile: bool) -> anyh
     }
 }
 
-async fn rel_range(ctx: &Ctx, lo: u64, hi: u64, reconcile: bool) -> anyhow::Result<()> {
+async fn rel_range(ctx: &Ctx, lo: u64, hi: u64, reconcile: bool) -> anyhow::Result<Vec<Probe>> {
     let stream = ctx.source.rel_range(lo, hi).await?;
     futures::pin_mut!(stream);
     let mut batch = Vec::new();
+    let mut probes = Vec::new();
     let mut size = 0usize;
     while let Some(rel) = stream.try_next().await? {
         size += record_len(&rel.properties);
         batch.push(rel);
         if batch.len() >= ctx.tuning.batch_rows || size >= ctx.tuning.batch_bytes {
-            write_rels(ctx, std::mem::take(&mut batch), reconcile).await?;
+            probes.extend(write_rels(ctx, std::mem::take(&mut batch), reconcile).await?);
             size = 0;
         }
     }
-    write_rels(ctx, batch, reconcile).await
+    probes.extend(write_rels(ctx, batch, reconcile).await?);
+    Ok(probes)
 }
 
 /// Map element ids to Helix node ids, from a `resolve_nodes` response.
@@ -305,7 +396,11 @@ fn resolved_ids(response: &Value, groups: usize) -> HashMap<String, NodeId> {
         .collect()
 }
 
-async fn write_rels(ctx: &Ctx, rels: Vec<RelRecord>, reconcile: bool) -> anyhow::Result<()> {
+async fn write_rels(
+    ctx: &Ctx,
+    rels: Vec<RelRecord>,
+    reconcile: bool,
+) -> anyhow::Result<Vec<Probe>> {
     let rels = match reconcile {
         true => {
             let ids = group_ids(
@@ -326,16 +421,15 @@ async fn write_rels(ctx: &Ctx, rels: Vec<RelRecord>, reconcile: bool) -> anyhow:
                 .into_iter()
                 .filter(|r| !existing.contains(&r.element_id))
                 .collect();
-            ctx.stats.reconciled_rows_skipped.fetch_add(
-                (before - missing.len()) as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            ctx.stats
+                .reconciled_rows_skipped
+                .fetch_add((before - missing.len()) as u64, Relaxed);
             missing
         }
         false => rels,
     };
     if rels.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let endpoints = group_ids(
         rels.iter()
@@ -362,24 +456,27 @@ async fn write_rels(ctx: &Ctx, rels: Vec<RelRecord>, reconcile: bool) -> anyhow:
         .collect();
     // Endpoints created after the CDC start cursor arrive by replay, with this edge.
     let missing = (rels.len() - edges.len()) as u64;
-    ctx.stats
-        .rels_missing_endpoint
-        .fetch_add(missing, std::sync::atomic::Ordering::Relaxed);
-    if edges.is_empty() {
-        return Ok(());
-    }
+    ctx.stats.rels_missing_endpoint.fetch_add(missing, Relaxed);
+    let Some((last, _, _)) = edges.last() else {
+        return Ok(Vec::new());
+    };
+    let probe = Probe {
+        label: last.rel_type.clone(),
+        element_id: last.element_id.clone(),
+    };
     let body = Sink::encode(&requests::create_edges(&edges));
     let bytes = body.len() as u64;
     match ctx.sink.send_bytes(body, ctx.tuning.durable).await {
         Ok(_) => {
             ctx.stats.add_rels(edges.len() as u64, bytes);
-            Ok(())
+            Ok(vec![probe])
         }
         Err(SendError::TooLarge(_)) if rels.len() > 1 => {
             let mut rels = rels;
             let second = rels.split_off(rels.len() / 2);
-            Box::pin(write_rels(ctx, rels, reconcile)).await?;
-            Box::pin(write_rels(ctx, second, reconcile)).await
+            let mut probes = Box::pin(write_rels(ctx, rels, reconcile)).await?;
+            probes.extend(Box::pin(write_rels(ctx, second, reconcile)).await?);
+            Ok(probes)
         }
         Err(SendError::OutcomeUnknown(detail)) => {
             tracing::warn!(%detail, "edge batch outcome unknown; reconciling");
