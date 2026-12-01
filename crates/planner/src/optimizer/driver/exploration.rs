@@ -10,17 +10,29 @@ use self::state::ExplorationRun;
 /// Seeded roots paired with the caller's tags, in seed order.
 type TaggedRoots<T> = ir::AtLeast<(T, memo::MemoGroupId), 1>;
 
-/// Explore all seeded logical roots under one request budget (see
-/// [`crate::context::OptimizerLimits::for_request`]). Index rewrites are
-/// derived once per filter for the whole run (see
+/// How a request's memo and rule-fire limits scale with its seeded roots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RootBudget {
+    /// The roots are parts of one query, such as the candidate sources of
+    /// one pattern, and share that query's limits.
+    Shared,
+    /// The roots are independent queries, such as the entries of a batch,
+    /// and each brings its own allowance (see
+    /// [`crate::context::OptimizerLimits::for_request`]).
+    PerRoot,
+}
+
+/// Explore all seeded logical roots under one request budget. Index
+/// rewrites are derived once per filter for the whole run (see
 /// [`rules::with_index_rewrite_cache`]).
 pub(super) fn optimize_tagged<T>(
     optimizer: &CascadesOptimizer<'_>,
     seeds: ir::AtLeast<(T, logical::LogicalExpr), 1>,
+    budget: RootBudget,
     config: &optimizer::OptimizerConfig,
 ) -> Result<(optimizer::OptimizationResult, TaggedRoots<T>), memo::MemoError> {
     rules::with_index_rewrite_cache(&config.indexes, &config.planner_limits, || {
-        let (run, roots) = ExplorationRun::seed(seeds, config)?;
+        let (run, roots) = ExplorationRun::seed(seeds, budget, config)?;
         Ok((explore(optimizer, run, config)?, roots))
     })
 }

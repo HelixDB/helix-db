@@ -25,7 +25,8 @@ impl Default for PlannerLimits {
 /// experiments to tune the search envelope. Every limit counts planner work,
 /// never elapsed time, so the same query and context always produce the same
 /// plan regardless of host speed or load. Memo and rule-fire limits are per
-/// root; [`OptimizerLimits::for_request`] resolves them for a request.
+/// independent root; [`OptimizerLimits::for_request`] resolves them for a
+/// request.
 ///
 /// ```
 /// use helix_planner::context::OptimizerLimits;
@@ -37,11 +38,11 @@ impl Default for PlannerLimits {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OptimizerLimits {
-    /// Maximum memo groups per seeded root.
+    /// Maximum memo groups per independent root.
     pub memo_groups: properties::PositiveUsize,
-    /// Maximum memo expressions per seeded root.
+    /// Maximum memo expressions per independent root.
     pub memo_expressions: properties::PositiveUsize,
-    /// Maximum rule fires per seeded root.
+    /// Maximum rule fires per independent root.
     pub rule_fires: properties::PositiveUsize,
     /// Maximum alternatives retained per group/property requirement.
     pub alternatives_per_group: properties::PositiveUsize,
@@ -66,7 +67,9 @@ impl Default for OptimizerLimits {
 
 impl OptimizerLimits {
     /// Resolve these limits for one optimizer request that seeds `roots`
-    /// independent roots.
+    /// independent roots, such as the entries of a batch (see
+    /// [`crate::optimizer::CascadesOptimizer::optimize_independent`]). Roots
+    /// that are parts of one query share one root's limits.
     ///
     /// `memo_groups`, `memo_expressions` and `rule_fires` are per-root
     /// allowances pooled across the request. A batch of `n` roots may use

@@ -226,7 +226,7 @@ fn cascades_optimizer_implements_every_root_beyond_one_roots_memo_budget() {
 
     // Three roots need three groups: more than one root's allowance, exactly
     // the pooled one.
-    let result = support::optimize_many(
+    let result = support::optimize_independent(
         &optimizer,
         ir::AtLeast::<_, 1>::from_one_and_rest(
             support::source(),
@@ -239,6 +239,36 @@ fn cascades_optimizer_implements_every_root_beyond_one_roots_memo_budget() {
     assert_eq!(result.roots().len(), 3);
     assert_eq!(result.metrics().rule_fires, 3);
     assert!(every_root_selectable(&result));
+}
+
+#[test]
+fn cascades_optimizer_shares_one_budget_across_roots_of_one_query() {
+    let implementation = implement_everything();
+    let mut config = support::config();
+    config.limits.rule_fires = properties::PositiveUsize::new(1).unwrap();
+    let optimizer = support::optimizer(vec![&implementation]);
+    let roots = || {
+        ir::AtLeast::<_, 1>::from_one_and_rest(
+            support::source(),
+            vec![support::edge_source(), support::limit()],
+        )
+    };
+
+    // Parts of one query share its single allowance, yet every root is
+    // still reported.
+    let shared = support::optimize_many(&optimizer, roots(), &config);
+    assert_eq!(
+        shared.guardrail(),
+        Some(optimizer::OptimizerGuardrail::RuleFires)
+    );
+    assert_eq!(shared.metrics().rule_fires, 1);
+    assert_eq!(shared.roots().len(), 3);
+
+    // The same roots as independent queries each bring one fire.
+    let independent = support::optimize_independent(&optimizer, roots(), &config);
+    assert_eq!(independent.guardrail(), None);
+    assert_eq!(independent.metrics().rule_fires, 3);
+    assert!(every_root_selectable(&independent));
 }
 
 #[test]
@@ -257,7 +287,7 @@ fn cascades_optimizer_pools_rule_fires_across_roots_of_mixed_cost() {
     };
 
     // Exactly at the pooled budget: 2 roots x 2 fires, 4 needed.
-    let at_budget = support::optimize_many(
+    let at_budget = support::optimize_independent(
         &optimizer,
         roots(vec![support::nested_variable_root_pipeline(3, 4)]),
         &with_rule_fires(2),
@@ -268,7 +298,7 @@ fn cascades_optimizer_pools_rule_fires_across_roots_of_mixed_cost() {
 
     // Mixed costs under the pooled budget: 3 roots x 2 fires cover the
     // nested root's 2 fires plus one for each source.
-    let mixed = support::optimize_many(
+    let mixed = support::optimize_independent(
         &optimizer,
         roots(vec![support::source(), support::edge_source()]),
         &with_rule_fires(2),
@@ -278,7 +308,7 @@ fn cascades_optimizer_pools_rule_fires_across_roots_of_mixed_cost() {
     assert!(every_root_selectable(&mixed));
 
     // Mixed costs one over the pooled budget: 3 roots x 1 fire, 4 needed.
-    let mixed_over = support::optimize_many(
+    let mixed_over = support::optimize_independent(
         &optimizer,
         roots(vec![support::source(), support::edge_source()]),
         &with_rule_fires(1),
@@ -292,7 +322,7 @@ fn cascades_optimizer_pools_rule_fires_across_roots_of_mixed_cost() {
 
     // One over the pooled budget: 2 roots x 1 fire, 3 needed. The hard stop
     // still holds, and still reports every seeded root.
-    let over = support::optimize_many(
+    let over = support::optimize_independent(
         &optimizer,
         roots(vec![support::source()]),
         &with_rule_fires(1),
