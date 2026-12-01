@@ -28,7 +28,7 @@ use crate::index_lifecycle::work::SplitPruning;
 
 use super::materialize_split_ref_to_file;
 use super::overlay_directory::OverlayDirectory;
-use super::split::{build_split_bundle, open_split_directory_from_file};
+use super::split::{build_split_bundle, map_split_directory_from_file};
 use super::{
     lookup_schema_fields, register_analyzers, TextSplitRef, UnpublishedTextSplit, META_JSON_FILE,
 };
@@ -254,7 +254,7 @@ fn inspect_local_split_document_versions(
 ) -> Result<Vec<(u64, u64)>, TextBuildCompactionError> {
     let mut input_directories: Vec<Box<dyn Directory>> = Vec::with_capacity(split_paths.len());
     for split_path in split_paths {
-        input_directories.push(Box::new(open_split_directory_from_file(split_path)?));
+        input_directories.push(Box::new(map_split_directory_from_file(split_path)?));
     }
     let synthetic_meta = build_synthetic_meta_json(&input_directories)?;
     let output_directory = MmapDirectory::open(output_dir).map_err(|error| {
@@ -396,7 +396,7 @@ fn merge_local_splits(
 ) -> Result<Option<super::split::BuiltTextSplit>, HelixDbError> {
     let mut input_directories: Vec<Box<dyn Directory>> = Vec::with_capacity(split_paths.len());
     for split_path in &split_paths {
-        input_directories.push(Box::new(open_split_directory_from_file(split_path)?));
+        input_directories.push(Box::new(map_split_directory_from_file(split_path)?));
     }
 
     let synthetic_meta = build_synthetic_meta_json(&input_directories)?;
@@ -701,6 +701,7 @@ fn build_synthetic_meta_json(directories: &[Box<dyn Directory>]) -> Result<Vec<u
 mod tests {
     use std::num::NonZeroUsize;
 
+    use super::super::split::open_split_directory_from_file;
     use super::*;
     use crate::config::TextIndexDefinition;
     use slatedb::object_store::memory::InMemory;

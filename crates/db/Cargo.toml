@@ -64,7 +64,7 @@ siphasher = "1.0.3"
 dashmap = "6"
 libc = "0.2"
 arrayvec = "0.7.7"
-memmap2 = { version = "0.9", optional = true }
+memmap2 = "0.9"
 
 [dev-dependencies]
 # `wal_disable` only adds the opt-in `Settings::wal_enabled` field (default
@@ -87,7 +87,7 @@ future-vector-codecs = []
 # `db` benches drive. No production build enables it.
 bench-internals = []
 # Release-scale soaks only: exposes `db::production_scale`.
-production-scale = ["dep:memmap2"]
+production-scale = []
 fuzzing = []
 # Benchmark images only: object-store connector counters and SlateDB metrics.
 async-index-benchmark = ["dep:http-body", "dep:slatedb-common"]
