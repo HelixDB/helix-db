@@ -480,7 +480,9 @@ assert.throws(
 assert.throws(() => QueryRequest.read(readBatch()).withSearchConsistency("sometimes" as SearchConsistency), /unknown search consistency/);
 for (const input of [1_776_000_000_000, 1_776_000_000_000n, DateTime.fromMillis(1_776_000_000_000), "2026-04-12T15:20:00+02:00"]) {
   const typed = parsed(QueryRequest.read(readBatch()).withTypedParameter("created_after", QueryParamType.dateTime(), input));
-  const schema = parsed(readQuery(params).toQueryRequest(params, { tenant_id: "acme", limit: 1n, created_after: input, labels: {} }));
+  const schema = parsed(
+    readQuery(params).toQueryRequest(params, { tenant_id: "acme", limit: 1n, created_after: input, labels: { status: "active" } }),
+  );
   assert.equal(typed.parameters.created_after, "2026-04-12T13:20:00.000Z");
   assert.equal(typed.parameters.created_after, schema.parameters.created_after);
 }
