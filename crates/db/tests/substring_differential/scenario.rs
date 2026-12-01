@@ -14,7 +14,7 @@ use proptest::prelude::*;
 use proptest::sample::select;
 use serde_json::Value;
 
-use super::harness::{Coverage, Mode, Pair, Prefilters};
+use super::harness::{Cost, Coverage, Mode, Pair, Prefilters};
 use super::model::{Entity, Model};
 use super::query::{
     AfterWrites, Assign, Atom, Element, Filter, Grep, Op, Pattern, PlainReadBatch, Query,
@@ -64,7 +64,14 @@ pub async fn run_scenario(
     element: Element,
     scenario: &Scenario,
 ) -> u64 {
-    let pair = Pair::open(mode, coverage, element, scenario.prefilters).await;
+    let pair = Pair::open(
+        mode,
+        coverage,
+        element,
+        scenario.prefilters,
+        Cost::PreferIndex,
+    )
+    .await;
     let mut runner = Runner {
         pair,
         model: Model::default(),

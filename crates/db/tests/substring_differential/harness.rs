@@ -81,6 +81,16 @@ impl Coverage {
     }
 }
 
+/// How the subject chooses between reading its index and scanning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cost {
+    /// Read the index whenever an Active generation can serve a filter: the
+    /// fixtures are far below the size at which the cost rule picks it.
+    PreferIndex,
+    /// The production cost rule.
+    Rule,
+}
+
 /// Which prefilter properties carry an equality index on both databases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prefilters {
@@ -108,6 +118,7 @@ impl Pair {
         coverage: Coverage,
         element: Element,
         prefilters: Prefilters,
+        cost: Cost,
     ) -> Self {
         let pair = Self {
             mode,
@@ -117,9 +128,7 @@ impl Pair {
             subject: open_writer("subject").await,
             publishing: AtomicBool::new(true),
         };
-        // The fixtures are far below the size at which the cost rule picks
-        // the index, so the subject reads it whenever it can serve a filter.
-        if mode.has_index() {
+        if mode.has_index() && cost == Cost::PreferIndex {
             pair.subject.prefer_substring_index_for_lifecycle_testing();
         }
         let label = element.indexed_label();

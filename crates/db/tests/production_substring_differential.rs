@@ -19,7 +19,8 @@
 //! absent, on `body`, `note` and `extra` (which only later writes set).
 //! Filters AND and OR atoms over random subsets of those properties.
 //! Generated scenarios (`random_*`) shrink to a minimal failing scenario;
-//! `SUBSTRING_DIFFERENTIAL_CASES` sets their case count.
+//! `SUBSTRING_DIFFERENTIAL_CASES` sets their case count. `regressions::*`
+//! keeps each adversarial finding with its reproduction.
 //!
 //! The subject reads its index whenever an Active generation can serve a
 //! filter (the fixtures are far below the size where the cost rule would
@@ -38,6 +39,8 @@ mod harness;
 mod model;
 #[path = "substring_differential/query.rs"]
 mod query;
+#[path = "substring_differential/regressions.rs"]
+mod regressions;
 #[path = "substring_differential/scenario.rs"]
 mod scenario;
 

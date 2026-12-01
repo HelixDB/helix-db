@@ -9,7 +9,7 @@ use helix_ast::query::QueryRequest;
 use helix_ast::traversal;
 use helix_ast::value::{PropertyInput, PropertyValue};
 
-use super::harness::{Coverage, Mode, Pair, Prefilters};
+use super::harness::{Cost, Coverage, Mode, Pair, Prefilters};
 use super::query::{
     Assign, Atom, Element, Filter, Grep, Op, Pattern, Query, Scalar, Source, Terminal, Text,
     TextProp,
@@ -446,6 +446,7 @@ pub async fn large_text_batch(mode: Mode, coverage: Coverage) {
             tenant: true,
             app: true,
         },
+        Cost::PreferIndex,
     )
     .await;
     pair.enter_mode().await;
@@ -504,6 +505,7 @@ pub async fn oversized_text(mode: Mode, coverage: Coverage, element: Element) {
             tenant: false,
             app: false,
         },
+        Cost::PreferIndex,
     )
     .await;
     let label = element.indexed_label();
