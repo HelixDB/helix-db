@@ -2390,13 +2390,35 @@ impl<M: MutationMode> Traversal<OnNodes, M> {
         })
     }
 
-    /// Add edges.
+    /// Add one edge from every current node to every target node.
+    ///
+    /// The resulting stream holds the new edges, so edge steps such as
+    /// [`out_n`](Traversal::out_n) and [`edge_properties`](Traversal::edge_properties)
+    /// continue from them.
+    ///
+    /// ```
+    /// use helix_ast::traversal::{g, OnEdges, Terminal, Traversal, WriteEnabled};
+    /// use helix_ast::value::PropertyInput;
+    /// let added: Traversal<OnEdges, WriteEnabled> =
+    ///     g().n(1_u64).add_e("LINKS_TO", 2_u64, vec![("rank", PropertyInput::from(1_i64))]);
+    /// let targets: Traversal<Terminal, WriteEnabled> = added.out_n().id();
+    /// ```
+    ///
+    /// Node steps do not apply to the new edges:
+    ///
+    /// ```compile_fail,E0599
+    /// use helix_ast::traversal::g;
+    /// use helix_ast::value::PropertyInput;
+    /// g().n(1_u64)
+    ///     .add_e("LINKS_TO", 2_u64, Vec::<(&str, PropertyInput)>::new())
+    ///     .out(None::<&str>);
+    /// ```
     pub fn add_e<K, V>(
         self,
         label: impl Into<String>,
         to: impl Into<NodeRef>,
         properties: Vec<(K, V)>,
-    ) -> Traversal<OnNodes, WriteEnabled>
+    ) -> Traversal<OnEdges, WriteEnabled>
     where
         K: Into<String>,
         V: Into<PropertyInput>,

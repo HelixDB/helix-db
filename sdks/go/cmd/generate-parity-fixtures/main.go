@@ -79,8 +79,8 @@ func run() error {
 		}
 	}
 
-	if runtimeCount != 239 {
-		return fmt.Errorf("generated %d runtime fixtures, expected 239", runtimeCount)
+	if runtimeCount != 240 {
+		return fmt.Errorf("generated %d runtime fixtures, expected 240", runtimeCount)
 	}
 	if jsonOnlyCount != 16 {
 		return fmt.Errorf("generated %d json-only fixtures, expected 16", jsonOnlyCount)
@@ -672,6 +672,18 @@ func runtimeFixtures() []fixture {
 				VarAs("edge_text", helix.G().DropIndex(helix.EdgeTextIndex("FOLLOWS", "note"))).
 				Returning("node_text", "edge_text"),
 		),
+		runtime(
+			"909-write-mutation-stream-state",
+			write().
+				VarAs("source", helix.G().AddN("ParityStreamState", helix.Props{helix.Prop("key", "source")})).
+				VarAs("target", helix.G().AddN("ParityStreamState", helix.Props{helix.Prop("key", "target")})).
+				VarAs("added_targets", helix.G().N(helix.NodeVar("source")).AddE("STREAM_STATE", helix.NodeVar("target"), helix.Props{helix.Prop("rank", int64(1))}).OutN().Values("key")).
+				VarAs("set_sources", helix.G().EWithLabel("STREAM_STATE").SetProperty("rank", int64(2)).InN().Values("key")).
+				VarAs("ranks", helix.G().EWithLabel("STREAM_STATE").Values("rank")).
+				VarAs("removed_targets", helix.G().EWithLabel("STREAM_STATE").RemoveProperty("rank").OutN().Values("key")).
+				VarAs("set_node_targets", helix.G().N(helix.NodeVar("source")).SetProperty("seen", true).Out("STREAM_STATE").Values("key")).
+				Returning("added_targets", "set_sources", "ranks", "removed_targets", "set_node_targets"),
+		),
 	}, grepRuntimeFixtures()...)
 }
 
@@ -1041,7 +1053,7 @@ func fixtureRawWriteSteps() fixture {
 			VarAs("raw_edge_vector_index", helix.G().CreateVectorIndexEdges("FOLLOWS", "embedding", 2, helix.VectorDistanceCosine, "tenantId")).
 			VarAs("raw_node_text_index", helix.G().CreateTextIndexNodes("ParityUser", "bio", "tenantId")).
 			VarAs("raw_edge_text_index", helix.G().CreateTextIndexEdges("FOLLOWS", "note", "tenantId")).
-			VarAs("raw_mutations", helix.G().AddN("RawNode", helix.Props{helix.Prop("name", "raw")}).AddE("RAW_EDGE", helix.NodeVar("raw_mutations"), helix.Props{helix.Prop("weight", int64(1))}).SetProperty("name", helix.ExprParam("name")).RemoveProperty("old").DropEdge(helix.NodeID(999_999)).DropEdgeLabeled(helix.NodeID(999_999), "RAW_EDGE").DropEdgeByID(helix.EdgeID(999_999)).Drop()).
+			VarAs("raw_mutations", helix.G().AddN("RawNode", helix.Props{helix.Prop("name", "raw")}).SetProperty("name", helix.ExprParam("name")).RemoveProperty("old").DropEdge(helix.NodeID(999_999)).DropEdgeLabeled(helix.NodeID(999_999), "RAW_EDGE").DropEdgeByID(helix.EdgeID(999_999)).AddE("RAW_EDGE", helix.NodeVar("raw_mutations"), helix.Props{helix.Prop("weight", int64(1))}).Drop()).
 			VarAs("retry_index_operation", helix.G().RetryIndexOperation("018f0c58-6bc7-7c56-8d3d-9c5f18a0f001")).
 			VarAs("abort_index_operation", helix.G().AbortIndexOperation("018f0c58-6bc7-7c56-8d3d-9c5f18a0f001")).
 			Returning("raw_unique_index", "raw_drop_range_index", "raw_node_vector_index", "raw_edge_vector_index", "raw_node_text_index", "raw_edge_text_index", "raw_mutations", "retry_index_operation", "abort_index_operation"),

@@ -220,19 +220,19 @@ def raw_write_steps() -> Fixture:
             Traversal.from_steps(
                 [
                     Step.add_n("RawNode", [("name", PropertyInput.value("raw"))]),
-                    Step.add_e(
-                        "RAW_EDGE",
-                        NodeRef.var("raw_mutations"),
-                        [("weight", PropertyInput.value(1))],
-                    ),
                     Step.set_property("name", PropertyInput.expr(Expr.param("name"))),
                     Step.remove_property("old"),
                     Step.drop_edge(NodeRef.ids([999_999])),
                     Step.drop_edge_labeled(NodeRef.ids([999_999]), "RAW_EDGE"),
                     Step.drop_edge_by_id(EdgeRef.ids([999_999])),
+                    Step.add_e(
+                        "RAW_EDGE",
+                        NodeRef.var("raw_mutations"),
+                        [("weight", PropertyInput.value(1))],
+                    ),
                     Step.drop(),
                 ],
-                "nodes",
+                "edges",
                 "write",
             ),
         )
@@ -1055,9 +1055,9 @@ def main() -> None:
         remaining_write_contract(),
         grep_contract(),
     ]
-    if len(runtime_fixtures) != 239:
+    if len(runtime_fixtures) != 240:
         raise RuntimeError(
-            f"generated {len(runtime_fixtures)} runtime fixtures, expected 239"
+            f"generated {len(runtime_fixtures)} runtime fixtures, expected 240"
         )
     if len(json_only_fixtures) != 16:
         raise RuntimeError(

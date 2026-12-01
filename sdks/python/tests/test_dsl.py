@@ -63,6 +63,43 @@ class EdgeDropTests(unittest.TestCase):
         self.assertEqual(dropped.into_ast(), {"drop": {"input": g().e([1, 2]).into_ast()}})
 
 
+class MutationStreamStateTests(unittest.TestCase):
+    """The engine returns new edges from add_e and the input rows from property mutations.
+
+    The declared state has to follow, because it picks the node or edge form of later steps.
+    """
+
+    def test_add_e_returns_an_edge_stream(self):
+        added = g().n(1).add_e("LINKS_TO", 2)
+        self.assertEqual(added.state, "edges")
+        self.assertEqual(added.mode, "write")
+        self.assertEqual(
+            list(added.vector_search("LINKS_TO", "embedding", [1, 0], 1).into_ast()),
+            ["vector_search_edges_within"],
+        )
+        self.assertEqual(
+            list(added.text_search("LINKS_TO", "note", "graph", 1).into_ast()),
+            ["text_search_edges_within"],
+        )
+
+    def test_property_mutations_preserve_element_state(self):
+        for mutate in (
+            lambda stream: stream.set_property("rank", 1),
+            lambda stream: stream.remove_property("rank"),
+        ):
+            edges = mutate(g().e(1))
+            self.assertEqual(edges.state, "edges")
+            self.assertEqual(edges.mode, "write")
+            self.assertEqual(
+                list(edges.text_search("LINKS_TO", "note", "graph", 1).into_ast()),
+                ["text_search_edges_within"],
+            )
+            nodes = mutate(g().n(1))
+            self.assertEqual(nodes.state, "nodes")
+            self.assertEqual(nodes.mode, "write")
+            self.assertEqual(mutate(g().n(1).add_e("LINKS_TO", 2)).state, "edges")
+
+
 class DslAstTests(unittest.TestCase):
     def test_parameter_and_batch_states_are_factory_created_and_immutable(self) -> None:
         for constructor, args in [
@@ -602,6 +639,7 @@ class DslAstTests(unittest.TestCase):
             self.assertEqual(parsed(PropertyValue.i64(value)), {"i64": value})
             self.assertEqual(parsed(PropertyValue.from_value(i64(value))), {"i64": value})
             self.assertEqual(QueryValue.i64(value), value)
+            QueryRequest.read(read_batch()).with_untyped_parameter("value", value)
         for value in (i64_min - 1, i64_max + 1):
             with self.assertRaisesRegex(TypeError, "signed 64-bit range"):
                 i64(value)
@@ -617,6 +655,17 @@ class DslAstTests(unittest.TestCase):
                 )
             with self.assertRaisesRegex(TypeError, "signed 64-bit range"):
                 read_batch().to_query_json(define_params({"value": param.i64()}), {"value": value})
+            # The server reads an integer past i64 as a float, so JSON-shaped params refuse it too.
+            with self.assertRaisesRegex(TypeError, "signed 64-bit range"):
+                QueryRequest.read(read_batch()).with_untyped_parameter("value", value)
+            with self.assertRaisesRegex(TypeError, "signed 64-bit range"):
+                QueryRequest.read(read_batch()).with_typed_parameter(
+                    "value", QueryParamType.value(), value
+                )
+            with self.assertRaisesRegex(TypeError, "signed 64-bit range"):
+                QueryRequest.read(read_batch()).with_typed_parameter(
+                    "value", QueryParamType.object(), {"nested": [value]}
+                )
         self.assertEqual(
             DateTime.parse_rfc3339("1969-12-31T23:59:59.999-00:00").to_rfc3339(),
             "1969-12-31T23:59:59.999Z",
@@ -624,6 +673,27 @@ class DslAstTests(unittest.TestCase):
         self.assertEqual(
             DateTime.parse_rfc3339("2026-04-05t12:34:56z").to_rfc3339(),
             "2026-04-05T12:34:56.000Z",
+        )
+        # Any fraction length is valid RFC3339 (Go and chrono emit nanoseconds); Python 3.10's
+        # fromisoformat only takes 3 or 6 digits on its own.
+        for text, expected in (
+            ("2024-01-01T00:00:00.5Z", "2024-01-01T00:00:00.500Z"),
+            ("2024-01-01T00:00:00.12Z", "2024-01-01T00:00:00.120Z"),
+            ("2024-01-01T00:00:00.1234Z", "2024-01-01T00:00:00.123Z"),
+            ("2024-01-01T00:00:00.123456789Z", "2024-01-01T00:00:00.123Z"),
+            ("1969-12-31T23:59:59.9999999+00:00", "1969-12-31T23:59:59.999Z"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(DateTime.parse_rfc3339(text).to_rfc3339(), expected)
+        self.assertEqual(
+            json.loads(
+                QueryRequest.read(read_batch())
+                .with_typed_parameter(
+                    "at", QueryParamType.date_time(), "2024-01-01T00:00:00.123456789Z"
+                )
+                .to_json_string()
+            )["parameters"]["at"],
+            "2024-01-01T00:00:00.123Z",
         )
         self.assertEqual(
             DateTime.parse_rfc3339("2026-04-05T12:34:56+23:59").to_rfc3339(),

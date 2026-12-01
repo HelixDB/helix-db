@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { canonicalizeJson, parseJsonStructural, structuralJsonEqual } from "../../src/index.js";
 import { goGeneratedRoot, pythonGeneratedRoot, rustGeneratedRoot, typescriptGeneratedRoot } from "./paths.js";
 
-const EXPECTED_RUNTIME = 239;
+const EXPECTED_RUNTIME = 240;
 const EXPECTED_JSON_ONLY = 16;
 
 type Generated = {

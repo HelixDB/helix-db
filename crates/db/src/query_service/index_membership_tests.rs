@@ -91,7 +91,7 @@ pub(super) fn edge(
     from: &str,
     label: &str,
     to: &str,
-) -> traversal::Traversal<traversal::OnNodes, traversal::WriteEnabled> {
+) -> traversal::Traversal<traversal::OnEdges, traversal::WriteEnabled> {
     traversal::g().n(graph::NodeRef::var(from)).add_e(
         label,
         graph::NodeRef::var(to),
@@ -116,6 +116,12 @@ fn seed() -> batch::WriteBatch {
         ("a4", node("Attribute", "a4", Some("B"))),
         ("n1", node("Note", "n1", Some("B"))),
         ("n2", node("Note", "n2", Some("A"))),
+    ]
+    .into_iter()
+    .fold(batch::write_batch(), |write, (name, traversal)| {
+        write.var_as(name, traversal)
+    });
+    let base = [
         ("e1", edge("i1", "IN_GROUP", "g3")),
         ("e2", edge("i2", "IN_GROUP", "g3")),
         ("e3", edge("i3", "IN_GROUP", "g1")),
@@ -128,7 +134,7 @@ fn seed() -> batch::WriteBatch {
         ("e10", edge("i3", "HAS_ATTRIBUTE", "a4")),
     ]
     .into_iter()
-    .fold(batch::write_batch(), |write, (name, traversal)| {
+    .fold(base, |write, (name, traversal)| {
         write.var_as(name, traversal)
     });
     WIDE.iter().enumerate().fold(base, |write, (index, uid)| {

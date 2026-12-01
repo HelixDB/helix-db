@@ -716,6 +716,30 @@ export function runtimeFixtures(): Fixture[] {
           .returning(["node_text", "edge_text"]),
       ),
     ),
+    runtime(
+      "909-write-mutation-stream-state",
+      QueryRequest.write(
+        writeBatch()
+          .varAs("source", g().addN("ParityStreamState", [["key", PropertyInput.value("source")]]))
+          .varAs("target", g().addN("ParityStreamState", [["key", PropertyInput.value("target")]]))
+          .varAs(
+            "added_targets",
+            g()
+              .n(NodeRef.var("source"))
+              .addE("STREAM_STATE", NodeRef.var("target"), [["rank", PropertyInput.value(1)]])
+              .outN()
+              .values(["key"]),
+          )
+          .varAs("set_sources", g().eWithLabel("STREAM_STATE").setProperty("rank", PropertyInput.value(2)).inN().values(["key"]))
+          .varAs("ranks", g().eWithLabel("STREAM_STATE").values(["rank"]))
+          .varAs("removed_targets", g().eWithLabel("STREAM_STATE").removeProperty("rank").outN().values(["key"]))
+          .varAs(
+            "set_node_targets",
+            g().n(NodeRef.var("source")).setProperty("seen", PropertyInput.value(true)).out("STREAM_STATE").values(["key"]),
+          )
+          .returning(["added_targets", "set_sources", "ranks", "removed_targets", "set_node_targets"]),
+      ),
+    ),
     ...grepRuntimeFixtures(),
   ];
 }
@@ -1089,15 +1113,15 @@ function jsonOnlyFixtures(): Fixture[] {
             Traversal.fromSteps(
               [
                 Step.addN("RawNode", [["name", PropertyInput.value("raw")]]),
-                Step.addE("RAW_EDGE", NodeRef.var("raw_mutations"), [["weight", PropertyInput.value(1)]]),
                 Step.setProperty("name", PropertyInput.expr(Expr.param("name"))),
                 Step.removeProperty("old"),
                 Step.dropEdge(NodeRef.ids([999_999])),
                 Step.dropEdgeLabeled(NodeRef.ids([999_999]), "RAW_EDGE"),
                 Step.dropEdgeById(EdgeRef.ids([999_999])),
+                Step.addE("RAW_EDGE", NodeRef.var("raw_mutations"), [["weight", PropertyInput.value(1)]]),
                 Step.drop(),
               ],
-              "nodes",
+              "edges",
               "write",
             ),
           )
