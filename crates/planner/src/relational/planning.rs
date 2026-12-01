@@ -1608,6 +1608,10 @@ fn collect_equalities(expression: &Expression, slot: Slot, out: &mut Vec<(String
 /// compiles both for a full match and for search. A full match is a match
 /// somewhere, so the unanchored `matches` accepts every value `=~` does; the
 /// WHERE re-checks the anchoring.
+///
+/// A disjunction whose every branch implies some of them implies the
+/// disjunction of what each branch implies: a row the WHERE keeps makes one
+/// branch true, and with it that branch's predicates.
 fn collect_substrings(
     expression: &Expression,
     slot: Slot,
@@ -1619,6 +1623,23 @@ fn collect_substrings(
             for operand in operands {
                 collect_substrings(operand, slot, ctx, out);
             }
+            return;
+        }
+        Expression::Connective(Connective::Or, operands) => {
+            let branches = operands
+                .iter()
+                .map(|operand| {
+                    let mut implied = Vec::new();
+                    collect_substrings(operand, slot, ctx, &mut implied);
+                    match implied.len() {
+                        0 => None,
+                        1 => implied.pop(),
+                        _ => Some(helix_ast::expr::Predicate::and(implied)),
+                    }
+                })
+                .collect::<Option<Vec<_>>>()
+                .filter(|branches| !branches.is_empty());
+            out.extend(branches.map(helix_ast::expr::Predicate::or));
             return;
         }
         Expression::Binary(
