@@ -1,10 +1,11 @@
 [package]
 name = "helix-graph-algorithms"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85.0"
 description = "Storage-independent native graph representation and algorithms for Helix SDKs"
 license = "Apache-2.0"
+repository = "https://github.com/helixdb/helix-db/tree/main/crates/graph-algorithms"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

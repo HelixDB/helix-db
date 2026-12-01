@@ -52,8 +52,9 @@ const client = Client
 
 </CodeGroup>
 
-The released Rust (3.0.0), Python (0.3.4), and Go (v0.3.1) SDKs do not send the header; from
-those languages, call the HTTP API directly:
+Rust 4.0.0 (`with_database_id`), Python 0.4.0 (`with_database_id`) and Go v0.4.0
+(`WithDatabaseID`) send it the same way. Earlier releases of those SDKs (Rust 3.0.0, Python
+0.3.4, Go v0.3.1) do not; from those, or from any other language, call the HTTP API directly:
 
 ```bash
 curl "<endpoint>/v2/query" \

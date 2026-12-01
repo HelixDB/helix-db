@@ -8,7 +8,7 @@ pageType: "Guide"
 
 <div className="flex flex-wrap gap-2"><Badge color="blue" size="sm">Guide</Badge></div>
 
-The published `helix-db` 3.0.0 crate provides the query DSL, request types, async
+The published `helix-db` 4.0.0 crate provides the query DSL, request types, async
 HTTP client, and native graph helpers. The embedded client is not part of the
 crates.io release; see [Embedded runtime](#embedded-runtime).
 
@@ -19,14 +19,14 @@ The package is published as `helix-db` and imported as `helix_db`.
 ## Install
 
 ```bash
-cargo add helix-db@3.0.0
+cargo add helix-db@4.0.0
 ```
 
 Or add the dependency directly:
 
 ```toml Cargo.toml
 [dependencies]
-helix-db = "3.0.0"
+helix-db = "4.0.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -65,9 +65,10 @@ let request = find_users("acme".to_string(), 25)?;
 let response: serde_json::Value = client.query(request).send().await?;
 ```
 
-For Helix Cloud, add `.with_api_key(Some("<cluster-api-key>"))` and use a
-database-specific gateway URL: the 3.0.0 crate cannot send the `X-Helix-Database-Id`
-header a shared gateway requires. See
+For Helix Cloud, add `.with_api_key(Some("<cluster-api-key>"))`. On a shared gateway, also
+add `.with_database_id(Some("<database-id>"))`, which sends the `X-Helix-Database-Id`
+header the gateway requires (3.0.0 cannot send it; use a database-specific gateway URL
+with that release). See
 [Authentication](/database/helix-db/query-guides/http-api#authentication).
 Request-builder options can require the writer, require a warm read, or control
 durability waiting.
@@ -89,10 +90,10 @@ The crates.io release has no `embedded` feature. Depend on the repository instea
 replacing any crates.io `helix-db` dependency:
 
 ```bash
-cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.7.0 --features embedded
+cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.8.0 --features embedded
 ```
 
-This builds the engine from source, and its SDK is newer than 3.0.0. See
+This builds the engine from source; its SDK matches 4.0.0 plus the `embedded` feature. See
 [Embedded database](/database/helix-db/start-here/local-development/embedded-database)
 for storage, cache, and handle configuration.
 

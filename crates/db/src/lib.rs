@@ -7687,9 +7687,13 @@ mod tests {
     async fn lifecycle_control_facade_and_dsl_use_the_exact_request_scope() {
         use crate::encoding::v2::keys::{DataKey, DataKeyKind, NodePropertyKey};
 
-        let db = HelixDB::open(HelixDbSource::InMemory {
-            database: "lifecycle-control-facade".to_string(),
-        })
+        // Compare request scopes and exact checkpoints without a worker advancing them.
+        let db = HelixDB::open_with_config(
+            HelixDbSource::InMemory {
+                database: "lifecycle-control-facade".to_string(),
+            },
+            manual_secondary_lifecycle_config(),
+        )
         .await
         .expect("writer opens");
         let scope = DataScope::LegacyUnscoped;

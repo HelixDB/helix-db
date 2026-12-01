@@ -10,6 +10,21 @@ pageType: "Reference"
 <Update
   label="November 2026"
   rss={{
+    title: "SDKs TypeScript 4.0.0, Rust 4.0.0, Python 0.4.0 and Go v0.4.0, and CLI 3.8.0",
+    description: "Every SDK runs Cypher, sets search consistency and selects a Helix Cloud database; the CLI defaults to Docker v0.0.19"
+  }}
+>
+- **Every SDK runs Cypher.** TypeScript, Rust, Python and Go run and explain statements; see [Cypher](/database/helix-db/query-guides/cypher).
+- **Search consistency is an SDK option** in every SDK; see [Search consistency](/database/helix-db/query-guides/search-consistency).
+- **Rust, Python and Go select a Helix Cloud database** with `with_database_id` (Go: `WithDatabaseID`), which sends `X-Helix-Database-Id` as TypeScript's `withDatabaseId` does.
+- **Typed object fields and nullable parameter types** in the TypeScript, Python and Go parameter schemas.
+- **CLI 3.8.0** defaults to Docker v0.0.19; read its upgrade note below before you move an existing store. `helix query --ts` and `helix chef` install `@helix-db/helix-db@4.0.0`. Projects that saved a `tag` in `helix.toml` keep using it until you change it.
+- **Upgrading:** TypeScript and Rust are major releases. Install the versions in each [SDK setup](/database/helix-db/start-here/sdk-setup/typescript-project-setup) guide, and update your SDK and CLI together.
+</Update>
+
+<Update
+  label="November 2026"
+  rss={{
     title: "Docker v0.0.19: in-memory vector builds, index drops through compaction and faster opens and searches under a backlog",
     description: "Vector indexes can be built in memory, dropped indexes are removed by compaction, drained index queues are deleted, searches share one copy of pending work, and a fenced writer reports unready. Storage version 8"
   }}
