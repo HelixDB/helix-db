@@ -198,31 +198,112 @@ fn cascades_optimizer_explores_logical_rules_and_collects_best_physical_alternat
     assert_eq!(exploration.metadata.id.as_ref(), "limit_explore");
 }
 
-#[test]
-fn cascades_optimizer_returns_finished_seed_when_root_budget_is_exhausted() {
-    let implementation = support::StaticRule::new(
-        "custom_seed_budget_impl",
+fn implement_everything() -> support::StaticRule {
+    support::StaticRule::new(
+        "custom_pooled_budget_impl",
         rules::RuleKind::Implementation,
         optimizer::RuleResult::Applied(optimizer::RuleEffect::Physical(
             ir::AtLeast::<_, 1>::from_one(support::alternative(7)),
         )),
-    );
+    )
+}
+
+/// Every root group reached selection with a physical alternative.
+fn every_root_selectable(result: &optimizer::OptimizationResult) -> bool {
+    result
+        .roots()
+        .iter()
+        .all(|root| result.best_plan(*root).is_ok())
+}
+
+#[test]
+fn cascades_optimizer_implements_every_root_beyond_one_roots_memo_budget() {
+    let implementation = implement_everything();
     let mut config = support::config();
     config.limits.memo_groups = properties::PositiveUsize::new(1).unwrap();
+    config.limits.memo_expressions = properties::PositiveUsize::new(1).unwrap();
     let optimizer = support::optimizer(vec![&implementation]);
 
+    // Three roots need three groups: more than one root's allowance, exactly
+    // the pooled one.
     let result = support::optimize_many(
         &optimizer,
-        ir::AtLeast::<_, 1>::from_one_and_rest(support::source(), vec![support::edge_source()]),
+        ir::AtLeast::<_, 1>::from_one_and_rest(
+            support::source(),
+            vec![support::edge_source(), support::limit()],
+        ),
         &config,
     );
 
-    assert_eq!(
-        result.guardrail(),
-        Some(optimizer::OptimizerGuardrail::MemoGroups)
+    assert_eq!(result.guardrail(), None);
+    assert_eq!(result.roots().len(), 3);
+    assert_eq!(result.metrics().rule_fires, 3);
+    assert!(every_root_selectable(&result));
+}
+
+#[test]
+fn cascades_optimizer_pools_rule_fires_across_roots_of_mixed_cost() {
+    let implementation = implement_everything();
+    let optimizer = support::optimizer(vec![&implementation]);
+    // A nested pipeline queues two expressions and costs two fires; a source
+    // queues one and costs one.
+    let roots = |rest: Vec<logical::LogicalExpr>| {
+        ir::AtLeast::<_, 1>::from_one_and_rest(support::nested_variable_root_pipeline(1, 2), rest)
+    };
+    let with_rule_fires = |fires| {
+        let mut config = support::config();
+        config.limits.rule_fires = properties::PositiveUsize::new(fires).unwrap();
+        config
+    };
+
+    // Exactly at the pooled budget: 2 roots x 2 fires, 4 needed.
+    let at_budget = support::optimize_many(
+        &optimizer,
+        roots(vec![support::nested_variable_root_pipeline(3, 4)]),
+        &with_rule_fires(2),
     );
-    assert_eq!(result.metrics().rule_fires, 0);
-    assert_eq!(result.metrics().alternatives_considered, 0);
+    assert_eq!(at_budget.guardrail(), None);
+    assert_eq!(at_budget.metrics().rule_fires, 4);
+    assert!(every_root_selectable(&at_budget));
+
+    // Mixed costs under the pooled budget: 3 roots x 2 fires cover the
+    // nested root's 2 fires plus one for each source.
+    let mixed = support::optimize_many(
+        &optimizer,
+        roots(vec![support::source(), support::edge_source()]),
+        &with_rule_fires(2),
+    );
+    assert_eq!(mixed.guardrail(), None);
+    assert_eq!(mixed.metrics().rule_fires, 4);
+    assert!(every_root_selectable(&mixed));
+
+    // Mixed costs one over the pooled budget: 3 roots x 1 fire, 4 needed.
+    let mixed_over = support::optimize_many(
+        &optimizer,
+        roots(vec![support::source(), support::edge_source()]),
+        &with_rule_fires(1),
+    );
+    assert_eq!(
+        mixed_over.guardrail(),
+        Some(optimizer::OptimizerGuardrail::RuleFires)
+    );
+    assert_eq!(mixed_over.metrics().rule_fires, 3);
+    assert_eq!(mixed_over.roots().len(), 3);
+
+    // One over the pooled budget: 2 roots x 1 fire, 3 needed. The hard stop
+    // still holds, and still reports every seeded root.
+    let over = support::optimize_many(
+        &optimizer,
+        roots(vec![support::source()]),
+        &with_rule_fires(1),
+    );
+    assert_eq!(
+        over.guardrail(),
+        Some(optimizer::OptimizerGuardrail::RuleFires)
+    );
+    assert_eq!(over.metrics().rule_fires, 2);
+    assert_eq!(over.roots().len(), 2);
+    assert!(!every_root_selectable(&over));
 }
 
 #[test]

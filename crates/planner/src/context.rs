@@ -10,7 +10,7 @@ mod params;
 mod planner;
 mod stats;
 
-pub use limits::{IndexUnionBranchLimit, OptimizerLimits, PlannerLimits};
+pub use limits::{IndexUnionBranchLimit, OptimizerLimits, PlannerLimits, RequestLimits};
 pub use params::{ParamBindings, SharedParamBindings};
 pub use planner::PlannerContext;
 pub use stats::StatsSnapshot;

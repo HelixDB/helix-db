@@ -63,39 +63,20 @@ impl PendingSelectedRunRoots {
         SelectedRunRootUse::Pending(PendingSelectedRunRootIndex::new(index))
     }
 
+    /// Pair every pending root with its logical expression, in first-seen
+    /// order, for one shared optimizer request; `None` when nothing is
+    /// pending.
     pub(in crate::planning::selected) fn into_optimizer_batch(
         self,
-    ) -> Option<PendingSelectedRunRootBatch> {
-        let root_exprs = ir::AtLeast::<_, 1>::try_from_vec(
+    ) -> Option<ir::AtLeast<(PendingSelectedRunRoot, logical::LogicalExpr), 1>> {
+        ir::AtLeast::<_, 1>::try_from_vec(
             self.entries
-                .iter()
-                .map(|entry| entry.logical_root.expr().clone())
-                .collect::<Vec<_>>(),
-        )?;
-        Some(PendingSelectedRunRootBatch {
-            entries: self.entries,
-            root_exprs,
-        })
-    }
-}
-
-/// Non-empty pending roots prepared for one shared optimizer request.
-pub(in crate::planning::selected) struct PendingSelectedRunRootBatch {
-    entries: Vec<PendingSelectedRunRoot>,
-    root_exprs: ir::AtLeast<logical::LogicalExpr, 1>,
-}
-
-impl PendingSelectedRunRootBatch {
-    pub(in crate::planning::selected) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub(in crate::planning::selected) fn into_parts(
-        self,
-    ) -> (
-        ir::AtLeast<logical::LogicalExpr, 1>,
-        Vec<PendingSelectedRunRoot>,
-    ) {
-        (self.root_exprs, self.entries)
+                .into_iter()
+                .map(|entry| {
+                    let expr = entry.logical_root.expr().clone();
+                    (entry, expr)
+                })
+                .collect(),
+        )
     }
 }

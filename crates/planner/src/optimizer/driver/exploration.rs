@@ -5,31 +5,31 @@ mod state;
 use super::CascadesOptimizer;
 use crate::{ir, logical, memo, optimizer, rules};
 
-use self::state::{ExplorationRun, ExplorationSeed};
+use self::state::ExplorationRun;
 
-/// Explore all seeded logical roots under one shared guardrail budget. Index
-/// rewrites are derived once per filter for the whole run (see
+/// Seeded roots paired with the caller's tags, in seed order.
+type TaggedRoots<T> = ir::AtLeast<(T, memo::MemoGroupId), 1>;
+
+/// Explore all seeded logical roots under one request budget (see
+/// [`crate::context::OptimizerLimits::for_request`]). Index rewrites are
+/// derived once per filter for the whole run (see
 /// [`rules::with_index_rewrite_cache`]).
-pub(super) fn optimize_many(
+pub(super) fn optimize_tagged<T>(
     optimizer: &CascadesOptimizer<'_>,
-    root_exprs: ir::AtLeast<logical::LogicalExpr, 1>,
+    seeds: ir::AtLeast<(T, logical::LogicalExpr), 1>,
     config: &optimizer::OptimizerConfig,
-) -> Result<optimizer::OptimizationResult, memo::MemoError> {
+) -> Result<(optimizer::OptimizationResult, TaggedRoots<T>), memo::MemoError> {
     rules::with_index_rewrite_cache(&config.indexes, &config.planner_limits, || {
-        explore(optimizer, root_exprs, config)
+        let (run, roots) = ExplorationRun::seed(seeds, config)?;
+        Ok((explore(optimizer, run, config)?, roots))
     })
 }
 
 fn explore(
     optimizer: &CascadesOptimizer<'_>,
-    root_exprs: ir::AtLeast<logical::LogicalExpr, 1>,
+    mut run: ExplorationRun,
     config: &optimizer::OptimizerConfig,
 ) -> Result<optimizer::OptimizationResult, memo::MemoError> {
-    let mut run = match ExplorationRun::seed(root_exprs, config)? {
-        ExplorationSeed::Ready(run) => run,
-        ExplorationSeed::Finished(result) => return Ok(result),
-    };
-
     // The exploration budget bounds optional exploration only. It counts rule
     // fires, never elapsed time, so where it stops depends only on the query
     // and limits and the same input always yields the same plan. Once it is
@@ -47,7 +47,7 @@ fn explore(
     let mut exploration_guardrail = None;
     while let Some(task) = run.pop_task() {
         if exploration_guardrail.is_none() {
-            exploration_guardrail = run.exploration_budget_guardrail(config);
+            exploration_guardrail = run.exploration_budget_guardrail();
         }
 
         for optimizer_rule in optimizer.rules.rules_for_expr(&task.expr) {
@@ -58,7 +58,7 @@ fn explore(
             {
                 continue;
             }
-            if let Some(guardrail) = run.rule_budget_guardrail(config) {
+            if let Some(guardrail) = run.rule_budget_guardrail() {
                 return Ok(run.finish(Some(guardrail)));
             }
             run.record_rule_fire();
@@ -76,9 +76,7 @@ fn explore(
                     run.record_rejection();
                 }
                 optimizer::RuleResult::Applied(optimizer::RuleEffect::Logical(expressions)) => {
-                    if let Some(guardrail) =
-                        run.apply_logical_effect(task.group, expressions, config)?
-                    {
+                    if let Some(guardrail) = run.apply_logical_effect(task.group, expressions)? {
                         return Ok(run.finish(Some(guardrail)));
                     }
                 }
@@ -89,7 +87,6 @@ fn explore(
                         task.source_expr,
                         provenance,
                         alternatives,
-                        config,
                     ) {
                         return Ok(run.finish(Some(guardrail)));
                     }
