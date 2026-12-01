@@ -25,7 +25,7 @@ alive() { kill -0 "$MIGRATOR" 2>/dev/null || { echo "migrator exited"; tail -20 
 until grep -q 'phase="cdc-follow"' <(tail -n 2 "$OUT/run.log"); do alive; sleep 10; done
 date +%s >"$OUT/snapshot_done"
 echo "snapshot + first catch-up done after $(( $(cat "$OUT/snapshot_done") - $(cat "$OUT/start") ))s; stopping writer"
-kill -INT "$WRITER"; wait "$WRITER" || true
+kill -INT "$WRITER" 2>/dev/null || true; wait "$WRITER" || true
 sleep 15
 until grep -q 'cdc_caught_up=true' <(tail -n 1 "$OUT/run.log"); do alive; sleep 5; done
 date +%s >"$OUT/drained"
