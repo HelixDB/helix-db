@@ -64,9 +64,6 @@ const _: () = assert!(
 );
 const _: () = assert!(MIN_COMPACTION_FAN_IN >= 2 && MIN_COMPACTION_FAN_IN <= MAX_COMPACTION_FAN_IN);
 
-/// Documents per publisher sub-split before another core is used.
-const DOCUMENTS_PER_SUB_SPLIT: usize = 128;
-
 /// Compaction limits of substring generations, with the configured
 /// manifest-page ceiling. These are substring constants, not configuration.
 pub(crate) fn compaction_limits(max_manifest_bytes: NonZeroU64) -> TextBackfillCompactionLimits {
@@ -259,110 +256,51 @@ pub(crate) struct BuiltSplit {
     pub(crate) split: work::SplitRef,
 }
 
-/// Builds `documents` into single-segment splits on the blocking pool.
+/// Builds `documents` into one single-segment split on the maintenance
+/// pool ([`crate::index_lifecycle::background`]), or none when there is no
+/// document.
 ///
-/// Documents are cut into at most `max_splits` contiguous runs of about
-/// equal text bytes, one split each, built in parallel. Every split's
-/// pruning summary is [`work::SplitPruning::Unavailable`]: a substring
-/// split is never skipped by term summaries. No documents build no split.
-pub(crate) async fn build_splits(
+/// The split's pruning summary is [`work::SplitPruning::Unavailable`]: a
+/// substring split is never skipped by term summaries. One split per batch
+/// keeps the splits a stream of publications leaves few and as large as its
+/// batches; parallelism comes from the batches of different generations.
+pub(crate) async fn build_split(
     scheme: gram::Scheme,
     documents: Vec<TextDocumentInput>,
-    max_splits: NonZeroUsize,
-) -> Result<Vec<BuiltSplit>> {
-    let runs = split_runs(documents, max_splits);
-    let builds = runs.into_iter().map(|run| {
-        tokio::task::spawn_blocking(move || {
-            crate::search::substring::split::build_split(
-                scheme,
-                run.into_iter().map(|document| {
-                    crate::search::substring::split::SubstringSplitDocument {
-                        entity_id: document.entity_id,
-                        logical_version: document.logical_version,
-                        grams: gram::index_grams(&document.text),
-                    }
-                }),
-            )
-        })
-    });
-    futures::future::try_join_all(builds)
-        .await
-        .map_err(|error| {
-            HelixDbError::InvariantViolation(format!(
-                "substring split construction failed: {error}"
-            ))
-        })?
-        .into_iter()
-        .map(|built| {
-            let built = built?.ok_or_else(|| {
-                HelixDbError::InvariantViolation(
-                    "a non-empty substring document run built no split".to_string(),
-                )
-            })?;
-            let (payload, split, pruning) =
-                crate::search::text::UnpublishedTextSplit::from_built_split(
-                    built,
-                    work::SplitPruning::Unavailable,
-                )
-                .into_parts();
-            let split = work::SplitRef::try_new(
-                work::BlobRef::new(split.blob.sha256, split.blob.size_bytes),
-                split.footer_offset,
-                split.footer_len,
-                split.hotcache_len,
-                split.total_size_bytes,
-                pruning,
-            )
-            .map_err(|error| {
-                HelixDbError::InvariantViolation(format!(
-                    "substring split metadata is invalid: {error}"
-                ))
-            })?;
-            Ok(BuiltSplit { payload, split })
-        })
-        .collect()
-}
-
-/// The number of sub-splits a publisher epoch of `documents` builds: one per
-/// [`DOCUMENTS_PER_SUB_SPLIT`] documents, at most one per available core.
-pub(crate) fn publisher_sub_splits(documents: usize) -> NonZeroUsize {
-    let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    NonZeroUsize::new(documents.div_ceil(DOCUMENTS_PER_SUB_SPLIT).clamp(1, cores))
-        .expect("the sub-split count is clamped to at least one")
-}
-
-/// Cuts `documents` into at most `max_runs` non-empty contiguous runs of
-/// about equal text bytes.
-fn split_runs(
-    documents: Vec<TextDocumentInput>,
-    max_runs: NonZeroUsize,
-) -> Vec<Vec<TextDocumentInput>> {
-    let runs = max_runs.get().min(documents.len()).max(1);
-    let weight = |document: &TextDocumentInput| document.text.len().saturating_add(1);
-    let share = documents
-        .iter()
-        .map(weight)
-        .fold(0_usize, usize::saturating_add)
-        .div_ceil(runs);
-    let mut out = Vec::<Vec<TextDocumentInput>>::with_capacity(runs);
-    let mut run_bytes = 0_usize;
-    // A plain loop: each document either extends the open run or opens the
-    // next one, depending on the bytes the open run already holds.
-    for document in documents {
-        let bytes = weight(&document);
-        let last_run = out.len() == runs;
-        match out.last_mut() {
-            Some(run) if run_bytes < share || last_run => {
-                run.push(document);
-                run_bytes = run_bytes.saturating_add(bytes);
-            }
-            Some(_) | None => {
-                out.push(vec![document]);
-                run_bytes = bytes;
-            }
-        }
-    }
-    out
+) -> Result<Option<BuiltSplit>> {
+    let built = crate::index_lifecycle::background::run(move || {
+        crate::search::substring::split::build_split(
+            scheme,
+            documents.into_iter().map(|document| {
+                crate::search::substring::split::SubstringSplitDocument {
+                    entity_id: document.entity_id,
+                    logical_version: document.logical_version,
+                    grams: gram::index_grams(&document.text),
+                }
+            }),
+        )
+    })
+    .await??;
+    let Some(built) = built else {
+        return Ok(None);
+    };
+    let (payload, split, pruning) = crate::search::text::UnpublishedTextSplit::from_built_split(
+        built,
+        work::SplitPruning::Unavailable,
+    )
+    .into_parts();
+    let split = work::SplitRef::try_new(
+        work::BlobRef::new(split.blob.sha256, split.blob.size_bytes),
+        split.footer_offset,
+        split.footer_len,
+        split.hotcache_len,
+        split.total_size_bytes,
+        pruning,
+    )
+    .map_err(|error| {
+        HelixDbError::InvariantViolation(format!("substring split metadata is invalid: {error}"))
+    })?;
+    Ok(Some(BuiltSplit { payload, split }))
 }
 
 #[cfg(test)]
@@ -731,26 +669,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn runs_cover_every_document_once_in_order() {
-        let documents = (0..10_u64)
-            .map(|entity_id| TextDocumentInput {
-                entity_id,
-                logical_version: 1,
-                text: "x".repeat(usize::try_from(entity_id * 7 + 1).unwrap()),
-            })
-            .collect::<Vec<_>>();
-        for runs in 1..=12 {
-            let cut = split_runs(documents.clone(), NonZeroUsize::new(runs).unwrap());
-            assert!(cut.len() <= runs.min(documents.len()), "{runs}");
-            assert!(cut.iter().all(|run| !run.is_empty()), "{runs}");
-            assert_eq!(cut.concat(), documents, "{runs}");
-        }
-        assert!(split_runs(Vec::new(), NonZeroUsize::MIN).is_empty());
-    }
-
     #[tokio::test]
-    async fn built_splits_hold_every_document_in_one_segment_each() {
+    async fn a_built_split_holds_every_document_in_one_segment() {
         let documents = (0..300_u64)
             .map(|entity_id| TextDocumentInput {
                 entity_id,
@@ -758,38 +678,30 @@ mod tests {
                 text: format!("document {entity_id} body"),
             })
             .collect::<Vec<_>>();
-        let built = build_splits(gram::Scheme::V1, documents, NonZeroUsize::new(3).unwrap())
+        let built = build_split(gram::Scheme::V1, documents)
             .await
+            .unwrap()
             .unwrap();
-        assert!(!built.is_empty() && built.len() <= 3);
+        assert_eq!(built.split.pruning(), work::SplitPruning::Unavailable);
+        assert_eq!(built.split.blob().size(), built.payload.len() as u64);
+        let index = tantivy::Index::open(
+            crate::search::text::open_split_directory_from_bytes(built.payload.to_vec()).unwrap(),
+        )
+        .unwrap();
+        crate::search::substring::split::SubstringSplitFields::of(&index.schema(), gram::Scheme::V1)
+            .unwrap();
+        assert_eq!(index.searchable_segment_ids().unwrap().len(), 1);
+        let reader = index.reader().unwrap();
         let mut entities = Vec::new();
-        for split in built {
-            assert_eq!(split.split.pruning(), work::SplitPruning::Unavailable);
-            assert_eq!(split.split.blob().size(), split.payload.len() as u64);
-            let index = tantivy::Index::open(
-                crate::search::text::open_split_directory_from_bytes(split.payload.to_vec())
-                    .unwrap(),
-            )
-            .unwrap();
-            crate::search::substring::split::SubstringSplitFields::of(
-                &index.schema(),
-                gram::Scheme::V1,
-            )
-            .unwrap();
-            assert_eq!(index.searchable_segment_ids().unwrap().len(), 1);
-            let reader = index.reader().unwrap();
-            for segment in reader.searcher().segment_readers() {
-                let ids = segment.fast_fields().u64("entity_id").unwrap();
-                entities.extend((0..segment.max_doc()).map(|doc| ids.first(doc).unwrap()));
-            }
+        for segment in reader.searcher().segment_readers() {
+            let ids = segment.fast_fields().u64("entity_id").unwrap();
+            entities.extend((0..segment.max_doc()).map(|doc| ids.first(doc).unwrap()));
         }
         entities.sort_unstable();
         assert_eq!(entities, (0..300).collect::<Vec<_>>());
-        assert!(
-            build_splits(gram::Scheme::V1, Vec::new(), NonZeroUsize::MIN)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(build_split(gram::Scheme::V1, Vec::new())
+            .await
+            .unwrap()
+            .is_none());
     }
 }

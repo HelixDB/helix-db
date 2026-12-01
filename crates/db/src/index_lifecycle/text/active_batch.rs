@@ -986,7 +986,7 @@ async fn prepare_destination(
                 },
             )
             .collect::<Vec<_>>();
-        let built = tokio::task::spawn_blocking(move || {
+        let built = crate::index_lifecycle::background::run(move || {
             let Some(unpublished) = crate::search::text::build_analyzed_documents_as_split(
                 &runtime_definition,
                 documents,
@@ -1010,12 +1010,7 @@ async fn prepare_destination(
             })?;
             Ok::<_, HelixDbError>((payload, split))
         })
-        .await
-        .map_err(|error| {
-            HelixDbError::InvariantViolation(format!(
-                "Active text destination builder task failed: {error}"
-            ))
-        })??;
+        .await??;
         if built.1.blob().size() > limits.max_split_bytes().get() {
             return Err(HelixDbError::ActiveTextMutationLimitExceeded {
                 resource: crate::error::ActiveTextMutationResource::SplitBytes,

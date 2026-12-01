@@ -34,6 +34,7 @@
 #[cfg(test)]
 #[path = "../../tests/unit/index_lifecycle.rs"]
 mod acceptance_tests;
+pub(crate) mod background;
 mod catalog;
 #[cfg(test)]
 mod cursor_contracts;

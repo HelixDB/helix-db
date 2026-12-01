@@ -1050,11 +1050,10 @@ async fn prepare_build_upload(
     let ((payload, split), payload_limit) = match definition {
         super::TextLifecycleDefinition::Ranked(definition) => {
             let runtime_definition = definition.to_runtime();
-            let unpublished = tokio::task::spawn_blocking(move || {
+            let unpublished = crate::index_lifecycle::background::run(move || {
                 crate::search::text::build_documents_as_split(&runtime_definition, &documents)
             })
-            .await
-            .map_err(|error| corruption(format!("text split construction task failed: {error}")))??
+            .await??
             .ok_or_else(|| corruption("non-empty text build batch produced no split"))?;
             let (payload, runtime_split, pruning) = unpublished.into_parts();
             let split = work::SplitRef::try_new(
@@ -1069,16 +1068,9 @@ async fn prepare_build_upload(
             ((payload, split), limits.max_output_bytes().get())
         }
         super::TextLifecycleDefinition::Substring(definition) => {
-            let mut built = super::substring::build_splits(
-                definition.scheme(),
-                documents,
-                std::num::NonZeroUsize::MIN,
-            )
-            .await?;
-            let (Some(built), None) = (built.pop(), built.pop()) else {
-                return Err(corruption(
-                    "a substring build batch did not produce exactly one split",
-                ));
+            let Some(built) = super::substring::build_split(definition.scheme(), documents).await?
+            else {
+                return Err(corruption("a non-empty substring build batch produced no split"));
             };
             (
                 (built.payload, built.split),
