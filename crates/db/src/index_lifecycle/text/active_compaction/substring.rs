@@ -248,7 +248,7 @@ pub(super) async fn compact_page(
 /// Every publication epoch writes the pointer in its own transaction, so a
 /// delete committing while an epoch runs aborts that epoch, wasting its
 /// build and upload. Without the permit, the turns that find nothing to
-/// merge, the common case between merges, aborted about a third of the
+/// merge, the common case between merges, aborted over a quarter of the
 /// epochs of a bulk load.
 async fn consume_pointer(
     db: &Db,

@@ -207,8 +207,9 @@ pub(crate) fn admit_document(
 /// sizes in `(TARGET / 8^(k+1), TARGET / 8^k]`, so tier 0 is the largest and
 /// each further tier is [`MIN_COMPACTION_FAN_IN`] times smaller.
 ///
-/// A merge of one tier's splits lands at least one tier up, so a byte is
-/// rewritten about once per tier between its first split and the target.
+/// Merging a full tier makes a split about one tier up (a little less where
+/// the inputs share terms), so a byte is rewritten about once per tier
+/// between its first split and the target.
 fn compaction_tier(size: u64) -> u32 {
     (TARGET_SPLIT_BYTES / size.max(1)).ilog(MIN_COMPACTION_FAN_IN as u64)
 }
