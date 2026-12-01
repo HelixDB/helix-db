@@ -187,13 +187,16 @@ impl<'db> ExecutionContext<'db> {
                 .into_iter()
                 .map(|(index, text)| {
                     probe.check()?;
+                    // Checked again before each search: one search can rescan
+                    // the rest of a long value.
                     Ok((
                         index,
-                        matcher.scan(
+                        matcher.scan_checked(
                             &text,
                             helix_grep::MAX_SPANS_PER_VALUE,
                             helix_grep::MAX_COUNT_PER_VALUE,
-                        ),
+                            || probe.check(),
+                        )?,
                     ))
                 })
                 .filter(|scan| !matches!(scan, Ok((_, scan)) if scan.count == 0))

@@ -227,14 +227,55 @@ impl Matcher {
     /// code-point offsets. Offsets are converted in one forward pass, so the
     /// conversion is linear in the value however many spans are kept.
     pub fn scan(&self, haystack: &str, max_spans: usize, max_count: usize) -> Scan {
+        match self.scan_checked(haystack, max_spans, max_count, || {
+            Ok::<_, std::convert::Infallible>(())
+        }) {
+            Ok(scan) => scan,
+            Err(never) => match never {},
+        }
+    }
+
+    /// [`Matcher::scan`], calling `check` before each search for the next
+    /// match and stopping with its error. One search can rescan the rest of
+    /// the value, so a caller that may be cancelled checks between them.
+    ///
+    /// ```
+    /// use helix_grep::{Matcher, Pattern, PatternKind};
+    ///
+    /// let matcher = Matcher::compile(Pattern {
+    ///     kind: PatternKind::Literal,
+    ///     text: "a",
+    ///     case_insensitive: false,
+    /// })
+    /// .unwrap();
+    /// let mut checks = 0;
+    /// let stopped = matcher.scan_checked("aaaa", 16, 100, || {
+    ///     checks += 1;
+    ///     if checks > 2 { Err("cancelled") } else { Ok(()) }
+    /// });
+    /// assert_eq!(stopped, Err("cancelled"));
+    /// assert_eq!(matcher.scan_checked("aaaa", 16, 100, || Ok::<_, ()>(())).unwrap().count, 4);
+    /// ```
+    pub fn scan_checked<E>(
+        &self,
+        haystack: &str,
+        max_spans: usize,
+        max_count: usize,
+        mut check: impl FnMut() -> Result<(), E>,
+    ) -> Result<Scan, E> {
         let mut scan = Scan::default();
         if !self.has_required(haystack) {
-            return scan;
+            return Ok(scan);
         }
         // The byte and code-point position of the last converted boundary.
         let mut byte = 0usize;
         let mut codepoint = 0u64;
-        for found in self.regex.find_iter(haystack).take(max_count) {
+        let mut found_all = self.regex.find_iter(haystack).take(max_count);
+        loop {
+            check()?;
+            let Some(found) = found_all.next() else {
+                break;
+            };
             scan.count += 1;
             if scan.spans.len() >= max_spans {
                 continue;
@@ -252,7 +293,7 @@ impl Matcher {
                 text: text.to_owned(),
             });
         }
-        scan
+        Ok(scan)
     }
 }
 
@@ -534,6 +575,40 @@ mod tests {
         assert_eq!(scan.count, 100);
         assert_eq!(scan.spans.len(), MAX_SPANS_PER_VALUE);
         assert_eq!(offsets(&scan)[15], (15, 16, "a"));
+    }
+
+    #[test]
+    fn a_checked_scan_checks_before_every_search_and_stops_on_error() {
+        // Each search for `[a-z]*b|a` rescans the rest of the value.
+        let haystack = "a".repeat(1_000);
+        let matcher = regex("[a-z]*b|a");
+        let mut checks = 0;
+        let scan = matcher
+            .scan_checked(&haystack, MAX_SPANS_PER_VALUE, 100, || {
+                checks += 1;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!((scan.count, checks), (100, 101));
+        let mut checks = 0;
+        let stopped = matcher.scan_checked(&haystack, MAX_SPANS_PER_VALUE, 100, || {
+            checks += 1;
+            if checks == 3 {
+                Err("cancelled")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!((stopped, checks), (Err("cancelled"), 3));
+        // A value without a match is searched once.
+        let mut checks = 0;
+        let scan = regex("needle")
+            .scan_checked("haystack", 16, 100, || {
+                checks += 1;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!((scan, checks), (Scan::default(), 1));
     }
 
     #[test]
