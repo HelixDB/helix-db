@@ -1986,6 +1986,7 @@ impl QueuePublisher {
         if selection.is_empty() {
             return Ok(PublicationOutcome::Stalled);
         }
+        let started = Instant::now();
         let transaction = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
         let Some(handle) = load_generation_record(&transaction, target)
             .await?
@@ -2029,6 +2030,7 @@ impl QueuePublisher {
         let acknowledgement = self
             .store
             .acknowledgement_output(target, &stored, &acknowledged)?;
+        let read_at = started.elapsed();
         let prepared =
             crate::index_lifecycle::text::active_batch::substring::prepare_queued_substring_epoch(
                 &transaction,
@@ -2068,6 +2070,7 @@ impl QueuePublisher {
         };
         // Immutable splits become durable before any committed row
         // references them; a later abort leaves only unreachable blobs.
+        let built_at = started.elapsed();
         let published = crate::index_lifecycle::text::active_publication::publish_substring_epoch(
             &self.text.object_store,
             &self.text.database,
@@ -2079,6 +2082,7 @@ impl QueuePublisher {
             &transaction,
             &published,
         )?;
+        let uploaded_at = started.elapsed();
         let took_every_entity = selection.len() == stored.entities();
         let (outcome, retention) = self
             .commit_epoch(
@@ -2107,6 +2111,16 @@ impl QueuePublisher {
                 Instant::now() + crate::index_lifecycle::text::substring::PARTIAL_EPOCH_INTERVAL,
             );
         }
+        tracing::debug!(
+            index_id = target.index_id.get(),
+            entities = selection.len(),
+            ?outcome,
+            read_ms = read_at.as_millis(),
+            build_ms = (built_at - read_at).as_millis(),
+            upload_ms = (uploaded_at - built_at).as_millis(),
+            commit_ms = (started.elapsed() - uploaded_at).as_millis(),
+            "substring epoch"
+        );
         retention.apply(self, target, stored, &acknowledged);
         Ok(outcome)
     }
