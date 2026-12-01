@@ -637,7 +637,24 @@ fn shared_inputs_valid(ctx: &ExecutionContext<'_>, residual: &ir::PredicatePlan)
                         };
                         text
                     }
-                    _ => return Err(()),
+                    // Not text, or not a shared input: the evaluator rejects
+                    // the first, and the planner derives no filter over the
+                    // rest.
+                    Expression::Literal(_)
+                    | Expression::Slot(_)
+                    | Expression::Property(..)
+                    | Expression::Index(..)
+                    | Expression::Slice { .. }
+                    | Expression::Unary(..)
+                    | Expression::Binary(..)
+                    | Expression::Connective(..)
+                    | Expression::Function(..)
+                    | Expression::Aggregate { .. }
+                    | Expression::List(_)
+                    | Expression::Map(_)
+                    | Expression::Case { .. }
+                    | Expression::SimpleCase(_)
+                    | Expression::HasLabel(..) => return Err(()),
                 };
                 ctx.grep_matchers
                     .search(helix_grep::Pattern {
@@ -648,7 +665,21 @@ fn shared_inputs_valid(ctx: &ExecutionContext<'_>, residual: &ir::PredicatePlan)
                     .map(drop)
                     .map_err(drop)
             }
-            _ => Ok(()),
+            Expression::Literal(_)
+            | Expression::Slot(_)
+            | Expression::Property(..)
+            | Expression::Index(..)
+            | Expression::Slice { .. }
+            | Expression::Unary(..)
+            | Expression::Binary(..)
+            | Expression::Connective(..)
+            | Expression::Function(..)
+            | Expression::Aggregate { .. }
+            | Expression::List(_)
+            | Expression::Map(_)
+            | Expression::Case { .. }
+            | Expression::SimpleCase(_)
+            | Expression::HasLabel(..) => Ok(()),
         })
         .is_ok()
 }
