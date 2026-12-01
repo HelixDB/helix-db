@@ -21,8 +21,8 @@
 //!   row. The limit holds per value, so an all-strings document of several
 //!   values may be larger.
 //! - Splits at or above [`TARGET_SPLIT_BYTES`] are never merged again; the
-//!   rest merge [`MIN_COMPACTION_FAN_IN`] to [`MAX_COMPACTION_FAN_IN`] at a
-//!   time ([`select_compaction_inputs`]).
+//!   rest merge with splits of their own size tier, [`MIN_COMPACTION_FAN_IN`]
+//!   to [`MAX_COMPACTION_FAN_IN`] at a time ([`select_compaction_inputs`]).
 
 use std::borrow::Cow;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -194,40 +194,63 @@ pub(crate) fn admit_document(
     }
 }
 
+/// The size tier of a split below [`TARGET_SPLIT_BYTES`]: tier `k` holds
+/// sizes in `(TARGET / 8^(k+1), TARGET / 8^k]`, so tier 0 is the largest and
+/// each further tier is [`MIN_COMPACTION_FAN_IN`] times smaller.
+///
+/// A merge of one tier's splits lands at least one tier up, so a byte is
+/// rewritten about once per tier between its first split and the target.
+fn compaction_tier(size: u64) -> u32 {
+    (TARGET_SPLIT_BYTES / size.max(1)).ilog(MIN_COMPACTION_FAN_IN as u64)
+}
+
 /// Selects the inputs of one Active compaction of a manifest page.
 ///
-/// Splits below [`TARGET_SPLIT_BYTES`] are candidates, smallest first (ties
-/// by page position). When at least [`MIN_COMPACTION_FAN_IN`] exist, the
-/// smallest are taken while their total stays within the input ceiling, up
-/// to [`MAX_COMPACTION_FAN_IN`]; fewer than [`MIN_COMPACTION_FAN_IN`] that
-/// fit select nothing. The result is in page order.
+/// Splits below [`TARGET_SPLIT_BYTES`] are candidates, grouped by
+/// [`compaction_tier`]. The tier of the smallest splits that holds at least
+/// [`MIN_COMPACTION_FAN_IN`] candidates is merged: its smallest (ties by page
+/// position), up to [`MAX_COMPACTION_FAN_IN`], while their total stays within
+/// the input ceiling, and only when at least two fit; otherwise the next
+/// larger tier is tried. The result is in page order.
+///
+/// Merging only within a tier bounds the work: a split is never merged with
+/// splits many times smaller than itself, so a large split is not rewritten
+/// to absorb a few small ones, and each tier keeps fewer than
+/// [`MIN_COMPACTION_FAN_IN`] splits outstanding once compaction keeps up.
 pub(crate) fn select_compaction_inputs(entries: &[work::SplitRef]) -> Option<Vec<usize>> {
-    let mut candidates = entries
+    let mut tiers = std::collections::BTreeMap::<std::cmp::Reverse<u32>, Vec<(u64, usize)>>::new();
+    entries
         .iter()
         .enumerate()
         .filter(|(_, split)| split.total_size() < TARGET_SPLIT_BYTES)
-        .map(|(index, split)| (split.total_size(), index))
-        .collect::<Vec<_>>();
-    if candidates.len() < MIN_COMPACTION_FAN_IN {
-        return None;
-    }
-    candidates.sort_unstable();
+        .for_each(|(index, split)| {
+            tiers
+                .entry(std::cmp::Reverse(compaction_tier(split.total_size())))
+                .or_default()
+                .push((split.total_size(), index));
+        });
     let input_limit = MAX_COMPACTION_INPUT_BYTES.min(TARGET_SPLIT_BYTES);
-    let mut total = 0_u64;
-    let mut selected = candidates
-        .into_iter()
-        .take(MAX_COMPACTION_FAN_IN)
-        .take_while(|(size, _)| {
-            total = total.saturating_add(*size);
-            total <= input_limit
-        })
-        .map(|(_, index)| index)
-        .collect::<Vec<_>>();
-    if selected.len() < MIN_COMPACTION_FAN_IN {
-        return None;
-    }
-    selected.sort_unstable();
-    Some(selected)
+    tiers.into_values().find_map(|mut tier| {
+        if tier.len() < MIN_COMPACTION_FAN_IN {
+            return None;
+        }
+        tier.sort_unstable();
+        let mut total = 0_u64;
+        let mut selected = tier
+            .into_iter()
+            .take(MAX_COMPACTION_FAN_IN)
+            .take_while(|(size, _)| {
+                total = total.saturating_add(*size);
+                total <= input_limit
+            })
+            .map(|(_, index)| index)
+            .collect::<Vec<_>>();
+        if selected.len() < 2 {
+            return None;
+        }
+        selected.sort_unstable();
+        Some(selected)
+    })
 }
 
 /// One uploaded-ready split: its immutable payload and exact reference.
@@ -641,34 +664,71 @@ mod tests {
     }
 
     #[test]
-    fn compaction_merges_the_smallest_sub_target_splits_within_the_input_ceiling() {
-        let mib = 1024 * 1024;
-        // Seven small splits and one at the target select nothing.
-        let mut entries = (1..=7).map(|size| split(size * mib)).collect::<Vec<_>>();
+    fn compaction_tiers_are_factors_of_the_fan_in_below_the_target() {
+        let tier = TARGET_SPLIT_BYTES / 8;
+        assert_eq!(compaction_tier(TARGET_SPLIT_BYTES - 1), 0);
+        assert_eq!(compaction_tier(tier + 1), 0);
+        assert_eq!(compaction_tier(tier), 1);
+        assert_eq!(compaction_tier(tier / 8 + 1), 1);
+        assert_eq!(compaction_tier(tier / 8), 2);
+        assert_eq!(compaction_tier(1), 9);
+        assert_eq!(compaction_tier(0), 9);
+    }
+
+    #[test]
+    fn compaction_merges_the_smallest_tier_that_fills_within_the_input_ceiling() {
+        let kib = 1024;
+        let mib = 1024 * kib;
+        // Seven splits of one tier, one at the target and one of another
+        // tier select nothing.
+        let mut entries = (1..=7).map(|size| split(100 * kib + size)).collect::<Vec<_>>();
         entries.push(split(TARGET_SPLIT_BYTES));
+        entries.push(split(2 * mib));
         assert_eq!(select_compaction_inputs(&entries), None);
-        // An eighth small split selects every small one, in page order.
-        entries.push(split(8 * mib));
+        // An eighth of the tier selects the tier alone, in page order: the
+        // larger split is never rewritten to absorb small ones.
+        entries.push(split(100 * kib));
         assert_eq!(
             select_compaction_inputs(&entries),
-            Some(vec![0, 1, 2, 3, 4, 5, 6, 8])
+            Some(vec![0, 1, 2, 3, 4, 5, 6, 9])
         );
+        // Of two full tiers, the smaller splits merge first.
+        let two = (0..8)
+            .map(|_| split(3 * mib))
+            .chain((0..8).map(|_| split(300 * kib)))
+            .collect::<Vec<_>>();
+        assert_eq!(select_compaction_inputs(&two), Some((8..16).collect()));
+        // A full tier never takes a near-target split along, however much
+        // room is left under the input ceiling.
+        let near_target = (0..8)
+            .map(|_| split(mib))
+            .chain(std::iter::once(split(200 * mib)))
+            .collect::<Vec<_>>();
+        assert_eq!(select_compaction_inputs(&near_target), Some((0..8).collect()));
         // At most the fan-in ceiling, smallest first.
         let many = (0..100_u64)
             .rev()
-            .map(|size| split(size + 1))
+            .map(|size| split(2 * kib + size))
             .collect::<Vec<_>>();
         let selected = select_compaction_inputs(&many).unwrap();
         assert_eq!(selected.len(), MAX_COMPACTION_FAN_IN);
         assert_eq!(selected, (36..100).collect::<Vec<_>>());
-        // Inputs stop at the input ceiling; too few that fit select nothing.
+        // The largest tier merges as many as fit the input ceiling, and
+        // nothing when not even two fit.
         let large = (0..10).map(|_| split(100 * mib)).collect::<Vec<_>>();
-        assert_eq!(select_compaction_inputs(&large), None);
-        let mixed = (0..9)
-            .map(|_| split(20 * mib))
-            .chain(std::iter::once(split(200 * mib)))
+        assert_eq!(select_compaction_inputs(&large), Some(vec![0, 1]));
+        let too_large = (0..10).map(|_| split(200 * mib)).collect::<Vec<_>>();
+        assert_eq!(select_compaction_inputs(&too_large), None);
+        // Splits that can no longer merge leave the smaller tiers merging.
+        let blocked_above = too_large
+            .iter()
+            .copied()
+            .chain((0..8).map(|_| split(5 * mib)))
             .collect::<Vec<_>>();
-        assert_eq!(select_compaction_inputs(&mixed), Some((0..9).collect()));
+        assert_eq!(
+            select_compaction_inputs(&blocked_above),
+            Some((10..18).collect())
+        );
     }
 
     #[test]

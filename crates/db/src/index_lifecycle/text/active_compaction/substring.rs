@@ -78,6 +78,7 @@ pub(super) async fn compact_page(
         .iter()
         .map(|index| page.entries()[*index])
         .collect::<Vec<_>>();
+    let started = std::time::Instant::now();
 
     let prepared = crate::search::text::compaction::prepare_text_build_compaction(
         object_store,
@@ -93,6 +94,7 @@ pub(super) async fn compact_page(
     )
     .await
     .map_err(compaction_error)?;
+    let prepared_at = started.elapsed();
     let live_versions = resolve_live_versions(
         db,
         &target,
@@ -102,6 +104,7 @@ pub(super) async fn compact_page(
         prepared.document_versions(),
     )
     .await?;
+    let resolved_at = started.elapsed();
     let output = match prepared
         .finish(live_versions)
         .await
@@ -130,6 +133,7 @@ pub(super) async fn compact_page(
         }
         None => None,
     };
+    let built_at = started.elapsed();
 
     // Compaction rewrites the rows publication appends to, so its commit
     // holds the generation's publication permit.
@@ -215,6 +219,18 @@ pub(super) async fn compact_page(
         transaction.delete(&pointer_key)?;
     }
     transaction.commit().await?;
+    tracing::debug!(
+        index_id = target.index_id().get(),
+        inputs = inputs.len(),
+        input_bytes = inputs.iter().map(|split| split.total_size()).sum::<u64>(),
+        output_bytes = output.map_or(0, |split| split.total_size()),
+        splits = split_count,
+        prepare_ms = prepared_at.as_millis(),
+        live_versions_ms = (resolved_at - prepared_at).as_millis(),
+        merge_and_upload_ms = (built_at - resolved_at).as_millis(),
+        commit_ms = (started.elapsed() - built_at).as_millis(),
+        "substring compaction committed"
+    );
     Ok(true)
 }
 
