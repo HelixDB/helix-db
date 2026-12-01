@@ -1988,6 +1988,8 @@ async fn scan_partition_documents(
             entity_kind: key.entity.kind,
             entity_id: key.entity.id,
         };
+        // The largest value a substring document indexes.
+        let mut substring_value_bytes = 0_u64;
         let document = match &graph_read.value {
             Some(value) if state.live => {
                 let document = match definition {
@@ -2002,6 +2004,9 @@ async fn scan_partition_documents(
                         super::substring::decode_source(definition, value, &mut scratch)
                             .ok()
                             .map(|properties| {
+                                substring_value_bytes =
+                                    super::substring::largest_value_bytes(definition, &properties)
+                                        .unwrap_or(0);
                                 super::substring::project(definition, &properties).map(|text| {
                                     crate::search::text::TextDocumentInput::new(
                                         state.entity_id.get(),
@@ -2022,23 +2027,16 @@ async fn scan_partition_documents(
             }
             Some(_) | None => None,
         };
-        // Writes refuse substring text over the document limit, so only a
-        // row that predates the index can hold one; it blocks the build as
+        // Writes refuse a substring value over the per-value limit, so only
+        // a row that predates the index can hold one; it blocks the build as
         // its source scan does.
-        let substring_text_bytes = match (definition, &document) {
-            (super::TextLifecycleDefinition::Substring(_), Some(document)) => {
-                u64::try_from(document.text.len()).unwrap_or(u64::MAX)
-            }
-            (super::TextLifecycleDefinition::Ranked(_), _)
-            | (super::TextLifecycleDefinition::Substring(_), None) => 0,
-        };
-        if substring_text_bytes > super::substring::MAX_DOCUMENT_BYTES {
+        if substring_value_bytes > super::substring::MAX_VALUE_BYTES {
             return Ok(PartitionScanSelection::Blocked(
                 IndexOperationBlocker::OversizedEntity {
                     entity_kind: key.entity.kind,
                     entity_id: key.entity.id,
-                    observed: substring_text_bytes,
-                    limit: super::substring::MAX_DOCUMENT_BYTES,
+                    observed: substring_value_bytes,
+                    limit: super::substring::MAX_VALUE_BYTES,
                 },
                 Some(graph_read),
             ));

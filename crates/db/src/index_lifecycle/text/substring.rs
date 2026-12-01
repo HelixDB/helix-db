@@ -16,8 +16,10 @@
 //!
 //! - Only `String` values are indexed; any other value, a missing property
 //!   and another label project to no document and never fail a write.
-//! - Indexed text over [`MAX_DOCUMENT_BYTES`] fails the write that stores it
-//!   ([`admit_document`]); a build blocks on such a pre-existing row.
+//! - An indexed `String` value over [`MAX_VALUE_BYTES`] fails the write that
+//!   stores it ([`admit_document`]); a build blocks on such a pre-existing
+//!   row. The limit holds per value, so an all-strings document of several
+//!   values may be larger.
 //! - Splits at or above [`TARGET_SPLIT_BYTES`] are never merged again; the
 //!   rest merge [`MIN_COMPACTION_FAN_IN`] to [`MAX_COMPACTION_FAN_IN`] at a
 //!   time ([`select_compaction_inputs`]).
@@ -34,8 +36,8 @@ use crate::error::{HelixDbError, Result};
 use crate::index_lifecycle::{work, SubstringSource, ValidatedSubstringIndexDefinition};
 use crate::search::text::TextDocumentInput;
 
-/// Largest indexed text of one document, in UTF-8 bytes.
-pub(crate) const MAX_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
+/// Largest `String` value one document indexes, in UTF-8 bytes.
+pub(crate) const MAX_VALUE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Size at which a substring split is final: compaction never merges it.
 pub(crate) const TARGET_SPLIT_BYTES: u64 = 256 * 1024 * 1024;
@@ -97,58 +99,99 @@ pub(crate) fn decode_source(
     }
 }
 
-/// Projects one row to the text a substring generation indexes, or `None`
-/// when the row is not a document of it.
+/// The `String` values a definition's source indexes in one row, in stored
+/// order; none when the row does not carry the definition's label.
 ///
-/// The row must carry the definition's label. A property source indexes the
-/// first property of that name when it holds a `String`; an all-strings
-/// source joins every `String` user property (names without a `$` prefix),
-/// in stored order, with `\n`, and indexes nothing when there is none. Every
-/// other value, a `DateTime` included, is not indexed.
+/// A property source reads the first property of its name, and only when it
+/// holds a `String`; an all-strings source reads every `String` user
+/// property (a name without a `$` prefix). Every other value, a `DateTime`
+/// included, is not indexed.
+fn indexed_values<'p>(
+    definition: &ValidatedSubstringIndexDefinition,
+    properties: &'p [property::Property],
+) -> impl Iterator<Item = &'p str> {
+    let label = definition.label().as_str();
+    let labelled = properties
+        .iter()
+        .find(|property| property.name == "$label")
+        .is_some_and(|property| property.value.as_str() == Some(label));
+    let source = match definition.source() {
+        SubstringSource::Property(source) => Some(source.as_str()),
+        SubstringSource::AllStrings => None,
+    };
+    let first = source.and_then(|source| {
+        properties
+            .iter()
+            .position(|property| property.name == source)
+    });
+    properties
+        .iter()
+        .enumerate()
+        .filter(move |(position, property)| {
+            labelled
+                && match source {
+                    Some(_) => first == Some(*position),
+                    None => !property.name.starts_with('$'),
+                }
+        })
+        .filter_map(|(_, property)| property.value.as_str())
+}
+
+/// Projects one row to the text a substring generation indexes, or `None`
+/// when the row is not a document of it: its indexed values
+/// ([`indexed_values`]) joined with `\n`, and none when there is none.
 pub(crate) fn project<'p>(
     definition: &ValidatedSubstringIndexDefinition,
     properties: &'p [property::Property],
 ) -> Option<Cow<'p, str>> {
-    let label = definition.label().as_str();
-    properties
-        .iter()
-        .find(|property| property.name == "$label")
-        .filter(|property| property.value.as_str() == Some(label))?;
-    match definition.source() {
-        SubstringSource::Property(source) => properties
-            .iter()
-            .find(|property| property.name == source.as_str())?
-            .value
-            .as_str()
-            .map(Cow::Borrowed),
-        SubstringSource::AllStrings => {
-            let mut strings = properties
-                .iter()
-                .filter(|property| !property.name.starts_with('$'))
-                .filter_map(|property| property.value.as_str());
-            let first = strings.next()?;
-            Some(strings.fold(Cow::Borrowed(first), |joined, text| {
-                let mut joined = joined.into_owned();
-                joined.push('\n');
-                joined.push_str(text);
-                Cow::Owned(joined)
-            }))
-        }
-    }
+    let mut values = indexed_values(definition, properties);
+    let first = values.next()?;
+    Some(values.fold(Cow::Borrowed(first), |joined, text| {
+        let mut joined = joined.into_owned();
+        joined.push('\n');
+        joined.push_str(text);
+        Cow::Owned(joined)
+    }))
 }
 
-/// Admits the indexed text of one document, or fails with the typed
-/// per-document limit.
-pub(crate) fn admit_document(text: &str) -> Result<()> {
-    let observed = u64::try_from(text.len()).unwrap_or(u64::MAX);
-    if observed > MAX_DOCUMENT_BYTES {
-        return Err(HelixDbError::ActiveTextMutationLimitExceeded {
-            resource: crate::error::ActiveTextMutationResource::SubstringDocumentBytes,
-            observed,
-            limit: MAX_DOCUMENT_BYTES,
-        });
+/// Whether two rows index the same values, so a write between them cannot
+/// change the document. Rows whose different values join to the same text
+/// count as different: that only queues a document that is already right.
+pub(crate) fn same_document(
+    definition: &ValidatedSubstringIndexDefinition,
+    before: &[property::Property],
+    after: &[property::Property],
+) -> bool {
+    indexed_values(definition, before).eq(indexed_values(definition, after))
+}
+
+/// Bytes of the largest value a row's document indexes, or `None` when the
+/// row is not a document. [`MAX_VALUE_BYTES`] bounds each value.
+pub(crate) fn largest_value_bytes(
+    definition: &ValidatedSubstringIndexDefinition,
+    properties: &[property::Property],
+) -> Option<u64> {
+    indexed_values(definition, properties)
+        .map(|text| u64::try_from(text.len()).unwrap_or(u64::MAX))
+        .max()
+}
+
+/// Admits the indexed values of one row, or fails with the typed limit when
+/// one is over [`MAX_VALUE_BYTES`].
+pub(crate) fn admit_document(
+    definition: &ValidatedSubstringIndexDefinition,
+    properties: &[property::Property],
+) -> Result<()> {
+    match largest_value_bytes(definition, properties) {
+        Some(observed) if observed > MAX_VALUE_BYTES => {
+            Err(HelixDbError::ActiveTextMutationLimitExceeded {
+                resource: crate::error::ActiveTextMutationResource::SubstringDocumentBytes,
+                observed,
+                limit: MAX_VALUE_BYTES,
+            })
+        }
+        Some(_) | None => Ok(()),
     }
-    Ok(())
 }
 
 /// Selects the inputs of one Active compaction of a manifest page.
@@ -446,17 +489,143 @@ mod tests {
     }
 
     #[test]
-    fn documents_over_four_mebibytes_fail_with_the_typed_limit() {
-        let limit = usize::try_from(MAX_DOCUMENT_BYTES).unwrap();
-        assert!(admit_document(&"a".repeat(limit)).is_ok());
-        assert!(matches!(
-            admit_document(&"a".repeat(limit + 1)),
-            Err(HelixDbError::ActiveTextMutationLimitExceeded {
-                resource: crate::error::ActiveTextMutationResource::SubstringDocumentBytes,
-                observed,
-                limit: MAX_DOCUMENT_BYTES,
-            }) if observed == MAX_DOCUMENT_BYTES + 1
-        ));
+    fn values_over_four_mebibytes_fail_with_the_typed_limit() {
+        let limit = usize::try_from(MAX_VALUE_BYTES).unwrap();
+        let over = |source: SubstringSource, properties: Vec<Property>| {
+            let mut row = vec![Property::string("$label", "Doc")];
+            row.extend(properties);
+            admit_document(&definition(source), &row)
+        };
+        let body =
+            || SubstringSource::Property(IndexComponent::try_new("property", "body").unwrap());
+        let is_limit = |result: Result<()>| {
+            matches!(
+                result,
+                Err(HelixDbError::ActiveTextMutationLimitExceeded {
+                    resource: crate::error::ActiveTextMutationResource::SubstringDocumentBytes,
+                    observed,
+                    limit: MAX_VALUE_BYTES,
+                }) if observed == MAX_VALUE_BYTES + 1
+            )
+        };
+        for source in [body(), SubstringSource::AllStrings] {
+            assert!(over(
+                source.clone(),
+                vec![Property::string("body", "a".repeat(limit))]
+            )
+            .is_ok());
+            assert!(is_limit(over(
+                source.clone(),
+                vec![Property::string("body", "a".repeat(limit + 1))]
+            )));
+            // Values the source does not index never fail.
+            assert!(over(
+                source,
+                vec![Property::new(
+                    "body",
+                    PropertyValue::StringArray(vec!["a".repeat(limit + 1)])
+                )]
+            )
+            .is_ok());
+        }
+        // A property source ignores the other properties.
+        assert!(over(
+            body(),
+            vec![Property::string("note", "a".repeat(limit + 1))]
+        )
+        .is_ok());
+        // An all-strings source bounds each value, not their join.
+        let half = "h".repeat(limit / 2 + 1);
+        let row = vec![
+            Property::string("body", half.clone()),
+            Property::string("note", half),
+            Property::string("$hidden", "a".repeat(limit + 1)),
+        ];
+        assert!(over(SubstringSource::AllStrings, row.clone()).is_ok());
+        let mut labelled = vec![Property::string("$label", "Doc")];
+        labelled.extend(row);
+        assert!(
+            project(&definition(SubstringSource::AllStrings), &labelled)
+                .unwrap()
+                .len()
+                > limit
+        );
+        assert!(is_limit(over(
+            SubstringSource::AllStrings,
+            vec![
+                Property::string("body", "small"),
+                Property::string("note", "a".repeat(limit + 1)),
+            ]
+        )));
+        // Another label is no document.
+        assert!(admit_document(
+            &definition(SubstringSource::AllStrings),
+            &[
+                Property::string("$label", "Other"),
+                Property::string("body", "a".repeat(limit + 1)),
+            ]
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn same_document_is_exact_for_every_value_a_source_reads() {
+        let all = definition(SubstringSource::AllStrings);
+        let body = property_source();
+        let row = |properties: &[(&str, PropertyValue)]| {
+            std::iter::once(Property::string("$label", "Doc"))
+                .chain(properties.iter().map(|(name, value)| Property {
+                    name: (*name).to_string(),
+                    value: value.clone(),
+                }))
+                .collect::<Vec<_>>()
+        };
+        let text = |text: &str| PropertyValue::String(text.into());
+        let base = row(&[("body", text("one")), ("n", PropertyValue::I64(1))]);
+        // A number changing changes no document.
+        let number = row(&[("body", text("one")), ("n", PropertyValue::I64(2))]);
+        // A String added after the fact changes the all-strings document only.
+        let added = row(&[
+            ("body", text("one")),
+            ("n", PropertyValue::I64(1)),
+            ("extra", text("two")),
+        ]);
+        // String to Int retires the text.
+        let retired = row(&[
+            ("body", PropertyValue::I64(3)),
+            ("n", PropertyValue::I64(1)),
+        ]);
+        // A hidden name changes nothing.
+        let hidden = row(&[
+            ("body", text("one")),
+            ("n", PropertyValue::I64(1)),
+            ("$hidden", text("x")),
+        ]);
+        for (after, all_same, body_same) in [
+            (&base, true, true),
+            (&number, true, true),
+            (&added, false, true),
+            (&retired, false, false),
+            (&hidden, true, true),
+        ] {
+            assert_eq!(same_document(&all, &base, after), all_same, "{after:?}");
+            assert_eq!(same_document(&body, &base, after), body_same, "{after:?}");
+            // Whenever the projections differ, the values do too.
+            if project(&all, &base) != project(&all, after) {
+                assert!(!same_document(&all, &base, after));
+            }
+        }
+        // A relabel is a change for both.
+        let mut relabelled = base.clone();
+        relabelled[0] = Property::string("$label", "Other");
+        assert!(!same_document(&all, &base, &relabelled));
+        assert!(!same_document(&body, &base, &relabelled));
+        // Values that join to the same text still queue: never a skip that
+        // could hide a change.
+        let joined = row(&[("body", text("a\nb"))]);
+        let split = row(&[("body", text("a")), ("note", text("b"))]);
+        assert_eq!(project(&all, &joined), project(&all, &split));
+        assert!(!same_document(&all, &joined, &split));
     }
 
     fn split(size: u64) -> work::SplitRef {

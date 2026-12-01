@@ -125,17 +125,6 @@ async fn substring_create_writes_its_record_and_version_nine_in_one_commit() {
     assert_eq!(storage_version(&db).await, IndexStorageVersion::CURRENT);
 
     // A refused substring create writes nothing, the marker included.
-    let all_strings = IndexSpec::NodeSubstring {
-        label: "Resource".to_string(),
-        source: SubstringIndexSource::AllStrings,
-    };
-    let error = write(&db, all_strings, true)
-        .await
-        .expect_err("all-strings substring DDL is not accepted yet");
-    assert!(
-        error.to_string().contains("all string properties"),
-        "{error}"
-    );
     let reserved = write(&db, IndexSpec::node_substring("Resource", "$strings"), true)
         .await
         .expect_err("a property source never names the all-strings identity");
@@ -214,6 +203,42 @@ async fn substring_create_writes_its_record_and_version_nine_in_one_commit() {
         "{duplicate:?}"
     );
 
+    // An all-strings index of the same label is another identity: it
+    // creates beside the property index and converges the same way.
+    let all_strings_spec = IndexSpec::NodeSubstring {
+        label: "Resource".to_string(),
+        source: SubstringIndexSource::AllStrings,
+    };
+    let all_strings = ValidatedDynamicIndexDefinition::Substring(
+        ValidatedSubstringIndexDefinition::try_new(
+            IndexElementKind::Node,
+            "Resource",
+            SubstringSource::AllStrings,
+            helix_grep::gram::Scheme::V1,
+        )
+        .unwrap(),
+    );
+    let receipt = write(&db, all_strings_spec.clone(), false)
+        .await
+        .expect("an all-strings substring index creates");
+    assert_eq!(receipt["kind"], "accepted", "{receipt}");
+    let record = canonical(&db, &all_strings)
+        .await
+        .expect("the all-strings record committed");
+    assert_eq!(record.definition(), &all_strings);
+    assert_eq!(
+        record.identity().property().as_str(),
+        index_lifecycle::ALL_STRINGS_PROPERTY
+    );
+    assert!(canonical(&db, &node).await.is_some());
+    let again = write(&db, all_strings_spec.clone(), true)
+        .await
+        .expect("IF NOT EXISTS converges on the all-strings index");
+    assert_ne!(again["kind"], "accepted", "{again}");
+    drop_index(&db, all_strings_spec)
+        .await
+        .expect("the all-strings index drops, building or active");
+
     // Edges, and a second substring index, keep version 9.
     let edge = property_definition(IndexElementKind::Edge, "CALLS", "body");
     write(&db, IndexSpec::edge_substring("CALLS", "body"), false)
@@ -275,12 +300,31 @@ fn substring_ddl_specs_resolve_to_canonical_definitions_and_identities() {
         edge,
         property_definition(IndexElementKind::Edge, "Resource", "payload")
     );
-    assert!(matches!(
+    assert_eq!(
         super::dynamic_index_definition_from_create_spec(&ir::IndexDdlCreateSpec::NodeSubstring {
             label: label.clone(),
             source: catalog::SubstringSource::AllStrings,
+        })
+        .unwrap(),
+        ValidatedDynamicIndexDefinition::Substring(
+            ValidatedSubstringIndexDefinition::try_new(
+                IndexElementKind::Node,
+                "Resource",
+                SubstringSource::AllStrings,
+                helix_grep::gram::Scheme::V1,
+            )
+            .unwrap(),
+        )
+    );
+    // The reserved name is still no property.
+    assert!(matches!(
+        super::dynamic_index_definition_from_create_spec(&ir::IndexDdlCreateSpec::EdgeSubstring {
+            label: label.clone(),
+            source: catalog::SubstringSource::Property(
+                ir::NonEmptyString::new(index_lifecycle::ALL_STRINGS_PROPERTY).unwrap()
+            ),
         }),
-        Err(crate::error::HelixDbError::Config(_))
+        Err(crate::error::HelixDbError::InvalidIndexV2Model(_))
     ));
 
     // DROP names the identity, with `$strings` for an all-strings source.

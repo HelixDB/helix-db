@@ -17,7 +17,7 @@ use super::*;
 /// admitted row validates.
 ///
 /// A row is indexed when its source projects to text
-/// ([`super::super::substring::project`]); text over the per-document limit
+/// ([`super::super::substring::project`]); a value over the per-value limit
 /// blocks the build as an oversized entity until the row is repaired.
 #[allow(
     clippy::too_many_arguments,
@@ -105,16 +105,15 @@ pub(super) async fn scan_source(
                 },
             ));
         };
-        let indexed_bytes = super::super::substring::project(definition, &properties)
-            .map(|text| u64::try_from(text.len()).unwrap_or(u64::MAX));
-        let staged = match indexed_bytes {
+        let largest_value = super::super::substring::largest_value_bytes(definition, &properties);
+        let staged = match largest_value {
             None => None,
-            Some(observed) if observed > super::super::substring::MAX_DOCUMENT_BYTES => {
+            Some(observed) if observed > super::super::substring::MAX_VALUE_BYTES => {
                 transaction.get(&row.key).await?;
                 return Ok(blocked(
                     entity_id,
                     observed,
-                    super::super::substring::MAX_DOCUMENT_BYTES,
+                    super::super::substring::MAX_VALUE_BYTES,
                 ));
             }
             Some(_) => {

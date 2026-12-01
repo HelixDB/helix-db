@@ -101,8 +101,8 @@ pub(crate) async fn prepare_queued_substring_epoch(
                 return Ok((entity, None));
             };
             let properties = substring::decode_source(definition, &record, &mut scratch)?;
+            substring::admit_document(definition, &properties)?;
             let text = substring::project(definition, &properties).map(Cow::into_owned);
-            text.as_deref().map(substring::admit_document).transpose()?;
             Ok((entity, text))
         })
         .collect::<Result<Vec<_>>>()?;

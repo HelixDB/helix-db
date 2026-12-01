@@ -1,5 +1,6 @@
 //! Substring generations through build, publication, compaction, restart
-//! and drop, for nodes and edges.
+//! and drop, for nodes and edges, over one property and over every String
+//! property.
 //!
 //! Each case seeds rows of every value shape, creates the index, lands one
 //! write at every build stage, and finishes the build reopening the writer
@@ -22,8 +23,9 @@ use crate::encoding::property::property_value::PropertyValue;
 use crate::encoding::property::Property;
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::index_lifecycle::{
-    IndexDdlReceipt, IndexElementKind, IndexOperationStage, IndexOperationStatus, IndexStateV2,
-    ValidatedDynamicIndexDefinition, ValidatedSubstringIndexDefinition,
+    IndexComponent, IndexDdlReceipt, IndexElementKind, IndexOperationStage, IndexOperationStatus,
+    IndexStateV2, SubstringSource, ValidatedDynamicIndexDefinition,
+    ValidatedSubstringIndexDefinition,
 };
 use crate::index_lifecycle_testing::{
     expected_substring_documents, substring_index_documents, LifecycleTestController,
@@ -47,10 +49,18 @@ const INSERTED: u64 = 4;
 /// Small publication epochs that leave enough splits to compact.
 const EPOCHS: u64 = 10;
 
-/// Runs the substring lifecycle for node and edge indexes.
+/// Runs the substring lifecycle for node and edge indexes over one property
+/// and over every String property.
 pub(super) async fn run() {
     for element_kind in [IndexElementKind::Node, IndexElementKind::Edge] {
-        run_case(element_kind).await;
+        for source in [
+            SubstringSource::Property(
+                IndexComponent::try_new("property", PROPERTY).expect("the property validates"),
+            ),
+            SubstringSource::AllStrings,
+        ] {
+            run_case(element_kind, source).await;
+        }
     }
 }
 
@@ -58,7 +68,7 @@ fn row(body: PropertyValue) -> Vec<Property> {
     vec![
         Property::string("$label", LABEL),
         Property::new(PROPERTY, body),
-        Property::string("other", "not indexed"),
+        Property::string("other", "not indexed by body"),
     ]
 }
 
@@ -108,8 +118,9 @@ async fn assert_exact(
     splits
 }
 
-async fn run_case(element_kind: IndexElementKind) {
-    let database = format!("index-lifecycle-substring-{element_kind:?}");
+async fn run_case(element_kind: IndexElementKind, source: SubstringSource) {
+    let all_strings = source == SubstringSource::AllStrings;
+    let database = format!("index-lifecycle-substring-{element_kind:?}-{all_strings}");
     let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let config = contract_config();
     let mut db = HelixDB::open_with_object_store_for_index_lifecycle_testing(
@@ -121,13 +132,9 @@ async fn run_case(element_kind: IndexElementKind) {
     .await
     .expect("substring writer opens");
     let controller = LifecycleTestController::new();
-    let definition = ValidatedSubstringIndexDefinition::property(
-        element_kind,
-        LABEL,
-        PROPERTY,
-        gram::Scheme::V1,
-    )
-    .expect("the substring definition validates");
+    let definition =
+        ValidatedSubstringIndexDefinition::try_new(element_kind, LABEL, source, gram::Scheme::V1)
+            .expect("the substring definition validates");
     let ids = match element_kind {
         IndexElementKind::Node => allocate_node_ids(&db, SEEDED + INSERTED).await,
         IndexElementKind::Edge => allocate_edge_ids(&db, SEEDED + INSERTED).await,
@@ -247,7 +254,7 @@ async fn run_case(element_kind: IndexElementKind) {
             .expect("an epoch publishes");
     }
     // Text over the per-document limit fails the write and queues nothing.
-    let limit = usize::try_from(crate::index_lifecycle::text::substring::MAX_DOCUMENT_BYTES)
+    let limit = usize::try_from(crate::index_lifecycle::text::substring::MAX_VALUE_BYTES)
         .expect("the document limit fits usize");
     let pending = db.index_operation_queue_stats().pending_operations;
     assert!(matches!(
@@ -279,6 +286,35 @@ async fn run_case(element_kind: IndexElementKind) {
         pending,
         "an unchanged projection queues no substring operation"
     );
+    // A String property other than the source changes, and one is added
+    // after the build: only an all-strings document holds them.
+    let mut other = row(PropertyValue::DateTime(1_700_000_000_000));
+    other[2] = Property::string("other", "other now indexed");
+    let added = vec![
+        Property::string("$label", LABEL),
+        Property::string("added", "added after the build"),
+    ];
+    // Seeded rows no later write touches: a DateTime body, and no body.
+    for (entity_id, after) in [(ids[4], other), (ids[6], added)] {
+        let pending = db.index_operation_queue_stats().pending_operations;
+        let (entity_id, before, after) = set(entity_id, after);
+        write(&db, element_kind, entity_id, &before, &after).await;
+        assert_eq!(
+            db.index_operation_queue_stats().pending_operations > pending,
+            all_strings,
+            "{after:?}: only an all-strings source queues another property"
+        );
+    }
+    // Each indexed value is bounded, not their join: two values within the
+    // limit together over it commit.
+    let half = "h".repeat(limit / 2 + 1);
+    let mut joined = row(PropertyValue::String(half.clone()));
+    joined.push(Property::string("second", half));
+    let (entity_id, before, after) = set(ids[5], joined);
+    write(&db, element_kind, entity_id, &before, &after).await;
+    db.publish_index_queues_for_lifecycle_testing()
+        .await
+        .expect("the other-property writes publish");
     let splits_before = assert_exact(&db, &definition, &ids, "epochs published").await;
     assert!(
         splits_before

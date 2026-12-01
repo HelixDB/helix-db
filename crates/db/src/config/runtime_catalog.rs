@@ -91,26 +91,24 @@ pub(crate) fn dynamic_index_definition_from_create_spec(
     }
 }
 
-/// Builds the definition a substring CREATE names, always with the current
-/// gram scheme. Index DDL accepts one property source; an all-strings source
-/// is encoded but not yet accepted.
+/// Builds the definition a substring CREATE names, one property or every
+/// String property, always with the current gram scheme.
 fn substring_definition(
     element_kind: index_lifecycle::IndexElementKind,
     label: &ir::NonEmptyString,
     source: &catalog::SubstringSource,
 ) -> Result<index_lifecycle::ValidatedDynamicIndexDefinition> {
-    let catalog::SubstringSource::Property(property) = source else {
-        return Err(HelixDbError::Config(
-            "substring indexes over all string properties are not supported yet; \
-             index one property"
-                .to_string(),
-        ));
+    let source = match source {
+        catalog::SubstringSource::Property(property) => index_lifecycle::SubstringSource::Property(
+            index_lifecycle::IndexComponent::try_new("property", property.as_ref())?,
+        ),
+        catalog::SubstringSource::AllStrings => index_lifecycle::SubstringSource::AllStrings,
     };
     Ok(index_lifecycle::ValidatedDynamicIndexDefinition::Substring(
-        index_lifecycle::ValidatedSubstringIndexDefinition::property(
+        index_lifecycle::ValidatedSubstringIndexDefinition::try_new(
             element_kind,
             label.as_ref(),
-            property.as_ref(),
+            source,
             helix_grep::gram::Scheme::V1,
         )?,
     ))

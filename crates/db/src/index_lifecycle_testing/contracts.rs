@@ -4687,19 +4687,26 @@ fn family_shapes() -> Vec<ValidatedDynamicIndexDefinition> {
             }
         }
     }
-    definitions.extend(
-        [IndexElementKind::Node, IndexElementKind::Edge].map(|element_kind| {
-            ValidatedDynamicIndexDefinition::Substring(
-                crate::index_lifecycle::ValidatedSubstringIndexDefinition::property(
+    for element_kind in [IndexElementKind::Node, IndexElementKind::Edge] {
+        for source in [
+            crate::index_lifecycle::SubstringSource::Property(
+                crate::index_lifecycle::IndexComponent::try_new("property", "value")
+                    .expect("substring shape property validates"),
+            ),
+            crate::index_lifecycle::SubstringSource::AllStrings,
+        ] {
+            let all_strings = source == crate::index_lifecycle::SubstringSource::AllStrings;
+            definitions.push(ValidatedDynamicIndexDefinition::Substring(
+                crate::index_lifecycle::ValidatedSubstringIndexDefinition::try_new(
                     element_kind,
-                    format!("ShapeSubstring{element_kind:?}"),
-                    "value",
+                    format!("ShapeSubstring{element_kind:?}{all_strings}"),
+                    source,
                     helix_grep::gram::Scheme::V1,
                 )
                 .expect("substring shape validates"),
-            )
-        }),
-    );
+            ));
+        }
+    }
     definitions
 }
 

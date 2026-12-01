@@ -320,21 +320,21 @@ impl QueuedMutationCollector {
                     if target.definition.element_kind() != entity.kind {
                         continue;
                     }
-                    // Only a change of the projected text can change the
-                    // document, so an equal projection queues nothing; a
-                    // String turning into any other value projects to none
-                    // and retires the document.
-                    let after_text =
-                        crate::index_lifecycle::text::substring::project(target.definition, after);
-                    if crate::index_lifecycle::text::substring::project(target.definition, before)
-                        == after_text
-                    {
+                    // Only a change of the indexed values can change the
+                    // document, so equal values queue nothing; a String
+                    // turning into any other value leaves the values and
+                    // retires or rewrites the document.
+                    if crate::index_lifecycle::text::substring::same_document(
+                        target.definition,
+                        before,
+                        after,
+                    ) {
                         continue;
                     }
-                    after_text
-                        .as_deref()
-                        .map(crate::index_lifecycle::text::substring::admit_document)
-                        .transpose()?;
+                    crate::index_lifecycle::text::substring::admit_document(
+                        target.definition,
+                        after,
+                    )?;
                     let queue_target =
                         QueueTarget::new(self.scope, target.index_id, target.generation);
                     self.builds.extend(
