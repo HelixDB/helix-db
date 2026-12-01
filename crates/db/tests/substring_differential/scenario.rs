@@ -14,7 +14,7 @@ use proptest::prelude::*;
 use proptest::sample::select;
 use serde_json::Value;
 
-use super::harness::{Mode, Pair, Prefilters};
+use super::harness::{Coverage, Mode, Pair, Prefilters};
 use super::model::{Entity, Model};
 use super::query::{
     AfterWrites, Assign, Atom, Element, Filter, Grep, Op, Pattern, PlainReadBatch, Query,
@@ -56,10 +56,15 @@ pub struct Scenario {
 /// Endpoints edges hang between; created before the initial load.
 const ANCHORS: usize = 3;
 
-/// Runs one scenario on a fresh pair.
-/// Runs `scenario` and returns how many subject filters read the index.
-pub async fn run_scenario(mode: Mode, element: Element, scenario: &Scenario) -> u64 {
-    let pair = Pair::open(mode, element, scenario.prefilters).await;
+/// Runs `scenario` on a fresh pair and returns how many subject filters read
+/// an index.
+pub async fn run_scenario(
+    mode: Mode,
+    coverage: Coverage,
+    element: Element,
+    scenario: &Scenario,
+) -> u64 {
+    let pair = Pair::open(mode, coverage, element, scenario.prefilters).await;
     let mut runner = Runner {
         pair,
         model: Model::default(),
@@ -119,19 +124,19 @@ impl Runner {
             }
             Step::DropRebuild => self.pair.drop_and_rebuild().await,
             Step::RebuildUnderWrites(ops, query) => {
-                // Other modes never advance their index.
-                let operation = self.pair.start_rebuild().await;
+                // Other modes never advance their indexes.
+                let operations = self.pair.start_rebuild().await;
                 for op in ops {
-                    if operation.is_some() {
+                    if operations.is_some() {
                         self.pair.advance().await;
                     }
                     self.write(std::slice::from_ref(op), context).await;
                     self.read(query, context).await;
                 }
-                let Some(operation) = operation else {
+                let Some(operations) = operations else {
                     return;
                 };
-                self.pair.finish_rebuild(operation).await;
+                self.pair.finish_rebuild(operations).await;
                 self.read(query, context).await;
             }
             Step::Audit => self.audit(context).await,
@@ -395,6 +400,10 @@ impl Runner {
         if matches!(query.terminal, Terminal::Count | Terminal::Exists) {
             return;
         }
+        // An invalid pattern fails only the reads that compile it: a grep
+        // over no rows never does, while its count does. Both databases
+        // still answer every terminal alike.
+        let valid = query.valid();
         let rows = rows_of(&whole);
         for window in [
             Window::Limit(1),
@@ -404,6 +413,9 @@ impl Runner {
             Window::Range(1, 3),
         ] {
             let (windowed, context) = run(window, query.terminal).await;
+            if !valid {
+                continue;
+            }
             let (start, end) = match window {
                 Window::Limit(limit) => (0, limit),
                 Window::Range(start, end) => (start, end),
@@ -417,9 +429,15 @@ impl Runner {
             );
         }
         let (count, context) = run(Window::Whole, Terminal::Count).await;
-        assert_eq!(count, Ok(Value::from(rows.len())), "{context}");
+        assert!(
+            !valid || count == Ok(Value::from(rows.len())),
+            "{context}: {count:?}"
+        );
         let (exists, context) = run(Window::Whole, Terminal::Exists).await;
-        assert_eq!(exists, Ok(Value::Bool(!rows.is_empty())), "{context}");
+        assert!(
+            !valid || exists == Ok(Value::Bool(!rows.is_empty())),
+            "{context}: {exists:?}"
+        );
     }
 
     /// Text atoms on every label, on both databases and the model.
@@ -478,6 +496,14 @@ fn audit_atoms() -> Vec<Atom> {
         Atom::Contains(TextProp::Extra, "é".to_owned(), false),
         Atom::StartsWith(TextProp::Body, "NCT".to_owned()),
         Atom::EndsWith(TextProp::Body, "e".to_owned()),
+        // The properties only an all-strings index holds for `body`'s label.
+        Atom::Contains(TextProp::Extra, "NCT".to_owned(), false),
+        Atom::Contains(TextProp::Note, "abc".to_owned(), false),
+        Atom::Matches(
+            TextProp::Extra,
+            Pattern::regex(r"(?i)kelvin|strasse|timeout|olaparib"),
+        ),
+        Atom::Matches(TextProp::Note, Pattern::literal("BRCA1").case_insensitive()),
     ]
 }
 
@@ -603,8 +629,10 @@ fn text() -> impl Strategy<Value = Text> {
     ]
 }
 
+/// Mostly `body`, the property every coverage indexes, and the others often
+/// enough that writes and filters over them reach an all-strings index.
 fn text_prop() -> impl Strategy<Value = TextProp> {
-    prop_oneof![4 => Just(TextProp::Body), 1 => Just(TextProp::Note), 1 => Just(TextProp::Extra)]
+    prop_oneof![2 => Just(TextProp::Body), 1 => Just(TextProp::Note), 1 => Just(TextProp::Extra)]
 }
 
 /// Needles: whole tokens, token slices (often under three scalars, which no
@@ -806,7 +834,7 @@ pub fn cases() -> u32 {
 }
 
 /// Runs generated scenarios; a failure shrinks to a minimal scenario.
-pub fn run_random(name: &'static str, mode: Mode, element: Element) {
+pub fn run_random(name: &'static str, mode: Mode, coverage: Coverage, element: Element) {
     super::harness::on_runtime(name, move |runtime| {
         let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
             cases: cases(),
@@ -817,10 +845,10 @@ pub fn run_random(name: &'static str, mode: Mode, element: Element) {
         });
         runner
             .run(&scenario(), |scenario| {
-                runtime.block_on(run_scenario(mode, element, &scenario));
+                runtime.block_on(run_scenario(mode, coverage, element, &scenario));
                 Ok(())
             })
-            .unwrap_or_else(|failure| panic!("{mode:?} {element:?}: {failure}"));
+            .unwrap_or_else(|failure| panic!("{mode:?} {coverage:?} {element:?}: {failure}"));
     });
 }
 

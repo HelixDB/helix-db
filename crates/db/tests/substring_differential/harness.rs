@@ -59,6 +59,28 @@ impl Mode {
     }
 }
 
+/// Which text a mode's substring indexes cover on the subject.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coverage {
+    /// The `body` property.
+    Body,
+    /// Every String property of the label.
+    AllStrings,
+    /// Both: `body` reads its own index and every other property the
+    /// all-strings one.
+    Both,
+}
+
+impl Coverage {
+    /// Whether the subject's indexes hold `property`'s String values.
+    pub fn indexes(self, property: &str) -> bool {
+        match self {
+            Self::Body => property == "body",
+            Self::AllStrings | Self::Both => true,
+        }
+    }
+}
+
 /// Which prefilter properties carry an equality index on both databases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prefilters {
@@ -70,6 +92,7 @@ pub type Answer = Result<Value, QueryErrorCode>;
 
 pub struct Pair {
     pub mode: Mode,
+    pub coverage: Coverage,
     pub element: Element,
     baseline: HelixDB,
     subject: HelixDB,
@@ -80,9 +103,15 @@ pub struct Pair {
 
 impl Pair {
     /// Opens both databases and builds the prefilter equality indexes.
-    pub async fn open(mode: Mode, element: Element, prefilters: Prefilters) -> Self {
+    pub async fn open(
+        mode: Mode,
+        coverage: Coverage,
+        element: Element,
+        prefilters: Prefilters,
+    ) -> Self {
         let pair = Self {
             mode,
+            coverage,
             element,
             baseline: open_writer("baseline").await,
             subject: open_writer("subject").await,
@@ -109,67 +138,63 @@ impl Pair {
         pair
     }
 
-    /// Puts the subject's substring index into this pair's mode.
+    /// Puts the subject's substring indexes into this pair's mode.
     pub async fn enter_mode(&self) {
         let db = &self.subject;
-        match self.mode {
-            Mode::NoIndex => {}
-            Mode::Building => {
-                ddl(
-                    db,
-                    traversal::g().create_index_if_not_exists(self.substring()),
-                )
-                .await;
-            }
-            Mode::Aborting => {
-                ddl(
-                    db,
-                    traversal::g().create_index_if_not_exists(self.substring()),
-                )
-                .await;
-                ddl(db, traversal::g().drop_index(self.substring())).await;
-            }
-            Mode::Active | Mode::PublisherPaused => {
-                build(db, self.substring()).await;
-                self.publish().await;
-            }
-            Mode::Dropping => {
-                build(db, self.substring()).await;
-                ddl(db, traversal::g().drop_index(self.substring())).await;
+        for spec in self.substrings() {
+            match self.mode {
+                Mode::NoIndex => {}
+                Mode::Building => {
+                    ddl(db, traversal::g().create_index_if_not_exists(spec)).await;
+                }
+                Mode::Aborting => {
+                    ddl(db, traversal::g().create_index_if_not_exists(spec.clone())).await;
+                    ddl(db, traversal::g().drop_index(spec)).await;
+                }
+                Mode::Active | Mode::PublisherPaused => build(db, spec).await,
+                Mode::Dropping => {
+                    build(db, spec.clone()).await;
+                    ddl(db, traversal::g().drop_index(spec)).await;
+                }
             }
         }
+        self.publish().await;
     }
 
-    /// Drops and rebuilds the subject's index, in modes that build it.
+    /// Drops and rebuilds the subject's indexes, in modes that build them.
     pub async fn drop_and_rebuild(&self) {
         if !self.mode.rebuilds() {
             return;
         }
         let db = &self.subject;
-        ddl(db, traversal::g().drop_index(self.substring())).await;
+        for spec in self.substrings() {
+            ddl(db, traversal::g().drop_index(spec)).await;
+        }
         drain(db).await;
-        build(db, self.substring()).await;
+        for spec in self.substrings() {
+            build(db, spec).await;
+        }
         self.publish().await;
     }
 
-    /// Drops the subject's index and creates it again without advancing
-    /// the build, in modes that build it; writes then stay unpublished until
-    /// [`Self::finish_rebuild`]. Returns the create operation.
-    pub async fn start_rebuild(&self) -> Option<String> {
+    /// Drops the subject's indexes and creates them again without advancing
+    /// the builds, in modes that build them; writes then stay unpublished
+    /// until [`Self::finish_rebuild`]. Returns the create operations.
+    pub async fn start_rebuild(&self) -> Option<Vec<String>> {
         if !self.mode.rebuilds() {
             return None;
         }
         let db = &self.subject;
-        ddl(db, traversal::g().drop_index(self.substring())).await;
+        for spec in self.substrings() {
+            ddl(db, traversal::g().drop_index(spec)).await;
+        }
         drain(db).await;
         self.publishing.store(false, Ordering::Relaxed);
-        Some(
-            ddl(
-                db,
-                traversal::g().create_index_if_not_exists(self.substring()),
-            )
-            .await,
-        )
+        let mut operations = Vec::new();
+        for spec in self.substrings() {
+            operations.push(ddl(db, traversal::g().create_index_if_not_exists(spec)).await);
+        }
+        Some(operations)
     }
 
     /// Advances each discoverable lifecycle operation of the subject one
@@ -180,19 +205,31 @@ impl Pair {
 
     /// Drives the rebuild [`Self::start_rebuild`] began until it is Active,
     /// then publishes as the mode does.
-    pub async fn finish_rebuild(&self, operation_id: String) {
+    pub async fn finish_rebuild(&self, operations: Vec<String>) {
         let db = &self.subject;
         drain(db).await;
-        assert_succeeded(db, operation_id, &self.substring()).await;
+        for (operation_id, spec) in operations.into_iter().zip(self.substrings()) {
+            assert_succeeded(db, operation_id, &spec).await;
+        }
         self.publishing.store(true, Ordering::Relaxed);
         self.publish().await;
     }
 
-    fn substring(&self) -> IndexSpec {
+    /// The subject's substring indexes, in creation order.
+    fn substrings(&self) -> Vec<IndexSpec> {
         let label = self.element.indexed_label();
-        match self.element {
+        let body = match self.element {
             Element::Node => IndexSpec::node_substring(label, "body"),
             Element::Edge => IndexSpec::edge_substring(label, "body"),
+        };
+        let all = match self.element {
+            Element::Node => IndexSpec::node_substring_all_strings(label),
+            Element::Edge => IndexSpec::edge_substring_all_strings(label),
+        };
+        match self.coverage {
+            Coverage::Body => vec![body],
+            Coverage::AllStrings => vec![all],
+            Coverage::Both => vec![body, all],
         }
     }
 
@@ -232,8 +269,8 @@ impl Pair {
             .map_err(|error| error.error_code());
         assert_eq!(
             subject, baseline,
-            "{:?} {:?} subject differs from no-index: {context}",
-            self.mode, self.element
+            "{:?} {:?} {:?} subject differs from no-index: {context}",
+            self.mode, self.coverage, self.element
         );
         baseline
     }
@@ -273,8 +310,8 @@ impl Pair {
         let [baseline, subject] = <[_; 2]>::try_from(answers).expect("two answers");
         assert_eq!(
             subject, baseline,
-            "{:?} {:?} Cypher differs from no-index: {statement} {parameters}",
-            self.mode, self.element
+            "{:?} {:?} {:?} Cypher differs from no-index: {statement} {parameters}",
+            self.mode, self.coverage, self.element
         );
         baseline
     }
@@ -302,8 +339,8 @@ impl Pair {
         }
         assert_eq!(
             answers[1], answers[0],
-            "{:?} {:?} stale plan differs from no-index: {context}",
-            self.mode, self.element
+            "{:?} {:?} {:?} stale plan differs from no-index: {context}",
+            self.mode, self.coverage, self.element
         );
     }
 

@@ -9,7 +9,7 @@ use helix_ast::query::QueryRequest;
 use helix_ast::traversal;
 use helix_ast::value::{PropertyInput, PropertyValue};
 
-use super::harness::{Mode, Pair, Prefilters};
+use super::harness::{Coverage, Mode, Pair, Prefilters};
 use super::query::{
     Assign, Atom, Element, Filter, Grep, Op, Pattern, Query, Scalar, Source, Terminal, Text,
     TextProp,
@@ -49,11 +49,25 @@ fn single(atom: Atom) -> Option<Filter> {
 
 /// Tenant `t0` AND app `a0` AND `text`: the customer shape.
 fn scoped(text: Atom) -> Option<Filter> {
+    scoped_filter(Filter::Atom(text))
+}
+
+fn scoped_filter(text: Filter) -> Option<Filter> {
     Some(Filter::And(vec![
         Filter::Atom(Atom::Tenant(Scalar::Str("t0"), true)),
         Filter::Atom(Atom::App(Scalar::Str("a0"))),
-        Filter::Atom(text),
+        text,
     ]))
+}
+
+/// `pattern` matched in any of the text properties.
+fn across(pattern: &Pattern) -> Filter {
+    Filter::Or(
+        [TextProp::Body, TextProp::Note, TextProp::Extra]
+            .into_iter()
+            .map(|property| Filter::Atom(Atom::Matches(property, pattern.clone())))
+            .collect(),
+    )
 }
 
 fn read(source: Source, filter: Option<Filter>, terminal: Terminal) -> Query {
@@ -166,6 +180,47 @@ fn reads() -> Vec<Query> {
                 Filter::Atom(nct()),
             ])),
             Terminal::Count,
+        ));
+    }
+    // One pattern across every text property, alone, scoped, and ANDed and
+    // ORed with another: the all-strings customer shapes.
+    let needles = [
+        Pattern::regex(r"(?i)nct\d{8}"),
+        Pattern::literal("TIMEOUT").case_insensitive(),
+        Pattern::literal("decoy"),
+        Pattern::literal("é extra"),
+        Pattern::literal("straße").case_insensitive().param(),
+        Pattern::regex(r"\p{Nd}{3}"),
+    ];
+    for (ordinal, pattern) in needles.iter().enumerate() {
+        let other = &needles[(ordinal + 1) % needles.len()];
+        reads.push(read(label(), Some(across(pattern)), Terminal::Rows));
+        reads.push(read(
+            Source::Where,
+            scoped_filter(across(pattern)),
+            Terminal::Project,
+        ));
+        reads.push(read(
+            label(),
+            Some(Filter::And(vec![across(pattern), across(other)])),
+            Terminal::Rows,
+        ));
+        reads.push(read(
+            label(),
+            scoped_filter(Filter::Or(vec![across(pattern), across(other)])),
+            Terminal::Rows,
+        ));
+    }
+    for property in [TextProp::Note, TextProp::Extra] {
+        reads.push(read(
+            label(),
+            single(Atom::Contains(property, "NCT".to_owned(), false)),
+            Terminal::Rows,
+        ));
+        reads.push(read(
+            label(),
+            scoped(Atom::Contains(property, "extra".to_owned(), true)),
+            Terminal::Project,
         ));
     }
     let deletion = || Atom::Matches(TextProp::Body, Pattern::regex(r"c\.\d+_\d+del[ACGT]+"));
@@ -301,6 +356,27 @@ fn churn() -> Vec<Op> {
                 ),
             ],
         },
+        // The other text properties change too: String to Int, removed, and
+        // a String added where none was.
+        Op::Set {
+            target: 12,
+            assign: Assign::Text(TextProp::Note, Some(Text::Int(3))),
+        },
+        Op::Set {
+            target: 16,
+            assign: Assign::Text(TextProp::Note, None),
+        },
+        Op::Set {
+            target: 13,
+            assign: Assign::Text(
+                TextProp::Extra,
+                Some(Text::Str("timeout decoy é extra".to_owned())),
+            ),
+        },
+        Op::Set {
+            target: 8,
+            assign: Assign::Text(TextProp::Extra, Some(Text::DateTime(5))),
+        },
     ]
 }
 
@@ -343,17 +419,17 @@ pub fn corpus() -> Scenario {
     }
 }
 
-pub async fn run_corpus(mode: Mode, element: Element) {
-    let index_reads = run_scenario(mode, element, &corpus()).await;
+pub async fn run_corpus(mode: Mode, coverage: Coverage, element: Element) {
+    let index_reads = run_scenario(mode, coverage, element, &corpus()).await;
     // Only an Active generation serves candidates: the corpus must have
     // read them there, or its equality checks never covered the index.
     match mode {
         Mode::Active | Mode::PublisherPaused => assert!(
             index_reads > 0,
-            "{mode:?} {element:?}: no filter read the index"
+            "{mode:?} {coverage:?} {element:?}: no filter read the index"
         ),
         Mode::NoIndex | Mode::Building | Mode::Aborting | Mode::Dropping => {
-            assert_eq!(index_reads, 0, "{mode:?} {element:?}")
+            assert_eq!(index_reads, 0, "{mode:?} {coverage:?} {element:?}")
         }
     }
 }
@@ -361,9 +437,10 @@ pub async fn run_corpus(mode: Mode, element: Element) {
 const LARGE_TEXT_BYTES: usize = 3 * 1024 * 1024;
 
 /// One write of over 8 MiB of indexed text commits, and its rows read back.
-pub async fn large_text_batch(mode: Mode) {
+pub async fn large_text_batch(mode: Mode, coverage: Coverage) {
     let pair = Pair::open(
         mode,
+        coverage,
         Element::Node,
         Prefilters {
             tenant: true,
@@ -415,11 +492,13 @@ pub async fn large_text_batch(mode: Mode) {
 /// The largest indexed String one property may hold.
 const MAX_SUBSTRING_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
 
-/// Indexed text over 4 MiB fails the write when the index exists and
-/// commits when it does not; unindexed and non-String values never fail.
-pub async fn oversized_text(mode: Mode, element: Element) {
+/// An indexed String over 4 MiB fails the write when the index exists and
+/// commits when it does not; unindexed and non-String values never fail, nor
+/// do several indexed values that are each within the limit.
+pub async fn oversized_text(mode: Mode, coverage: Coverage, element: Element) {
     let pair = Pair::open(
         mode,
+        coverage,
         element,
         Prefilters {
             tenant: false,
@@ -457,6 +536,7 @@ pub async fn oversized_text(mode: Mode, element: Element) {
     // A multi-byte scalar crossing the limit: the limit counts bytes.
     let over = format!("{}é", "o".repeat(MAX_SUBSTRING_DOCUMENT_BYTES - 1));
     pair.enter_mode().await;
+    let three = "t".repeat(3 * 1024 * 1024);
     for (ordinal, properties) in [
         vec![("body", PropertyValue::String(exact.clone()))],
         vec![("note", PropertyValue::String(over.clone()))],
@@ -464,20 +544,31 @@ pub async fn oversized_text(mode: Mode, element: Element) {
             "body",
             PropertyValue::StringArray(vec![over.clone(), "NCT01234567".to_owned()]),
         )],
+        // Two indexed values over 4 MiB together, each within it.
+        vec![
+            ("note", PropertyValue::String(three.clone())),
+            ("extra", PropertyValue::String(three.clone())),
+        ],
+        vec![("body", PropertyValue::String(over.clone()))],
     ]
     .into_iter()
     .enumerate()
     {
-        pair.write(add(properties), "accepted size")
-            .await
-            .unwrap_or_else(|code| {
-                panic!("{mode:?} {element:?}: write {ordinal} commits: {code:?}")
+        let refused = mode.has_index()
+            && properties.iter().any(|(property, value)| {
+                coverage.indexes(property)
+                    && matches!(value, PropertyValue::String(text) if text.len() > MAX_SUBSTRING_DOCUMENT_BYTES)
             });
-    }
-    let oversized = add(vec![("body", PropertyValue::String(over.clone()))]);
-    if mode.has_index() {
+        if !refused {
+            pair.write(add(properties), "accepted size")
+                .await
+                .unwrap_or_else(|code| {
+                    panic!("{mode:?} {coverage:?} {element:?}: write {ordinal} commits: {code:?}")
+                });
+            continue;
+        }
         let error = pair
-            .write_subject(oversized)
+            .write_subject(add(properties))
             .await
             .expect_err("indexed text over 4 MiB fails the write");
         assert!(
@@ -488,12 +579,8 @@ pub async fn oversized_text(mode: Mode, element: Element) {
                     ..
                 }
             ),
-            "{error}"
+            "{mode:?} {coverage:?} {element:?}: write {ordinal}: {error}"
         );
-    } else {
-        pair.write(oversized, "no index accepts any size")
-            .await
-            .expect("without the index any size commits");
     }
     // An update to oversized text fails the same way and leaves the old value.
     let updated = |text: String| {
