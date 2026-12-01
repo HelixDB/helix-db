@@ -192,7 +192,8 @@ durability waits on reads are rejected with `400 Bad Request`.
 - `429` reports a Helix Cloud rate limit (`rate_limited`),
   [index backpressure](/database/helix-db/query-guides/search-consistency#index-backpressure)
   (`index_backpressure`), or an exceeded per-query budget (`resource_limit` for
-  Cypher and SQL, `query_memory_limit_exceeded` for `POST /v2/query`). Only some
+  Cypher and SQL, `query_memory_limit_exceeded` or
+  `query_planning_budget_exceeded` for `POST /v2/query`). Only some
   are transient, so branch on `error` and do not retry every `429`; see
   [HTTP 429](/database/helix-db/query-guides/error-handling#failure-classes).
 - `500` reports an internal query or storage failure.

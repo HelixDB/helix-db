@@ -45,6 +45,16 @@ pub enum PlannerError {
         /// Memo/optimizer failure.
         memo_error: memo::MemoError,
     },
+    /// The request ran out of a planner budget shared by all of its roots
+    /// before every root had a plan. Splitting the request fixes it.
+    #[error(
+        "query planning budget exceeded: the request needs more than the planner's \
+         {budget} limit; split it into smaller requests"
+    )]
+    PlanningBudgetExceeded {
+        /// The budget that ran out.
+        budget: optimizer::PlanningBudget,
+    },
     /// Cascades optimizer produced a result, but physical selection failed.
     #[error("optimizer selection failed: {selection_error}")]
     OptimizerSelectionFailure {
@@ -300,6 +310,9 @@ impl PlannerError {
             | Self::OptimizerSelectionFailure { .. } => {
                 error_code::QueryErrorCode::InternalPlannerError
             }
+            Self::PlanningBudgetExceeded { .. } => {
+                error_code::QueryErrorCode::QueryPlanningBudgetExceeded
+            }
             Self::UnsupportedEdgeAllTarget => error_code::QueryErrorCode::UnsupportedEdgeAllTarget,
             Self::NonLiteralIndexExpression { .. } => {
                 error_code::QueryErrorCode::NonLiteralIndexExpression
@@ -443,6 +456,12 @@ mod tests {
                     crate::ir::IndexOperationId::try_new("").unwrap_err(),
                 ),
                 Code::InvalidIndexOperationId,
+            ),
+            (
+                PlannerError::PlanningBudgetExceeded {
+                    budget: optimizer::PlanningBudget::MemoGroups,
+                },
+                Code::QueryPlanningBudgetExceeded,
             ),
             (
                 PlannerError::UnsupportedEdgeAllTarget,

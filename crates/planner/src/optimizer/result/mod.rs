@@ -13,7 +13,7 @@ pub(super) use self::alternatives::PendingPhysicalAlternative;
 pub use self::alternatives::{
     GroupAlternatives, PhysicalAlternativeEntry, SelectedPhysicalAlternative,
 };
-pub use self::guardrail::OptimizerGuardrail;
+pub use self::guardrail::{OptimizerGuardrail, PlanningBudget};
 pub use self::selection::{
     RootSelectionFailure, RootSelectionSummary, SelectionError, SelectionSession,
 };

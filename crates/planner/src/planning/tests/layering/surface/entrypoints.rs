@@ -129,20 +129,41 @@ fn executable_entrypoint_applies_cascades_guardrails_to_run_batch_request() {
     assert!(duplicate.metrics().memo_groups >= 1);
     assert_eq!(duplicate.metrics().selected_cost.range_seeks, 2);
 
-    let distinct = crate::planning::plan_read_batch(
-        &two_run_batch(
-            nodes_root(),
-            AstNode::Edges {
-                reference: EdgeRef::Ids(Vec::new()),
-            },
-        ),
-        &ctx,
-    )
-    .unwrap_err();
-    assert!(matches!(
-        distinct,
-        PlannerError::UnsupportedCascadesPlan { .. }
-    ));
+    let distinct = two_run_batch(
+        nodes_root(),
+        AstNode::Edges {
+            reference: EdgeRef::Ids(Vec::new()),
+        },
+    );
+    // The second root never fits in the memo, so the batch is too large to
+    // plan rather than a broken planner contract.
+    let error = crate::planning::plan_read_batch(&distinct, &ctx).unwrap_err();
+    assert_eq!(
+        error,
+        PlannerError::PlanningBudgetExceeded {
+            budget: crate::optimizer::PlanningBudget::MemoGroups,
+        }
+    );
+    assert_eq!(
+        error.error_code(),
+        helix_ast::error_code::QueryErrorCode::QueryPlanningBudgetExceeded
+    );
+
+    // One rule fire implements the first root and leaves the second without
+    // a physical alternative.
+    let ctx = PlannerContext {
+        optimizer_limits: crate::context::OptimizerLimits {
+            rule_fires: crate::properties::PositiveUsize::new(1).unwrap(),
+            ..crate::context::OptimizerLimits::default()
+        },
+        ..PlannerContext::default()
+    };
+    assert_eq!(
+        crate::planning::plan_read_batch(&distinct, &ctx).unwrap_err(),
+        PlannerError::PlanningBudgetExceeded {
+            budget: crate::optimizer::PlanningBudget::RuleFires,
+        }
+    );
 }
 
 #[test]

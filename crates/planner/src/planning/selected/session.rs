@@ -83,16 +83,30 @@ impl<'a> SelectedCascadesPlanner<'a> {
             optimizer.optimize_many(root_exprs, &self.config)
         }
         .map_err(optimizer_error)?;
+        // A request-wide budget that runs out stops the run early: roots it
+        // never seeded are missing from the result, and roots it never
+        // implemented have no physical alternative. Either way the request is
+        // too large to plan, not a broken planner contract.
+        let budget = result
+            .guardrail()
+            .and_then(optimizer::OptimizerGuardrail::request_budget);
         if result.roots().len() != pending_len {
-            return Err(rejection::unsupported(
-                rejection::Reason::OptimizerRootCountMismatch,
+            return Err(budget.map_or_else(
+                || rejection::unsupported(rejection::Reason::OptimizerRootCountMismatch),
+                |budget| error::PlannerError::PlanningBudgetExceeded { budget },
             ));
         }
         let mut selected_roots = Vec::with_capacity(pending_len);
         let mut selection = result.selection_session();
         for (index, (root_group, pending)) in result.roots().iter().zip(pending_entries).enumerate()
         {
-            let selected = selection.best_plan(*root_group).map_err(selection_error)?;
+            let selected = match (selection.best_plan(*root_group), budget) {
+                (Ok(selected), _) => selected,
+                (Err(optimizer::SelectionError::NoPhysicalAlternatives { .. }), Some(budget)) => {
+                    return Err(error::PlannerError::PlanningBudgetExceeded { budget });
+                }
+                (Err(error), _) => return Err(selection_error(error)),
+            };
             let mut metrics = exec::PlannerMetrics {
                 selected_cost: selected.selected_cost,
                 ..exec::PlannerMetrics::default()
