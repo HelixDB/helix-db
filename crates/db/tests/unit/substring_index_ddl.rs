@@ -45,19 +45,36 @@ async fn write(
         &format!(r#""if_not_exists":{if_not_exists}"#),
     ))
     .unwrap();
-    db.query(request)
-        .await
-        .map(|response| response["receipt"].clone())
+    receipt(db, request).await
 }
 
 async fn drop_index(db: &HelixDB, spec: IndexSpec) -> crate::Result<serde_json::Value> {
-    db.query(QueryRequest::write(
-        batch::write_batch()
-            .var_as("receipt", traversal::g().drop_index(spec))
-            .returning(["receipt"]),
-    ))
+    receipt(
+        db,
+        QueryRequest::write(
+            batch::write_batch()
+                .var_as("receipt", traversal::g().drop_index(spec))
+                .returning(["receipt"]),
+        ),
+    )
     .await
-    .map(|response| response["receipt"].clone())
+}
+
+/// The DDL receipt of `request`. A build step of the database's own index
+/// worker can commit between the DDL's read and its commit, so a
+/// transaction conflict is retried, as a client would.
+async fn receipt(db: &HelixDB, request: QueryRequest) -> crate::Result<serde_json::Value> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match db.query(request.clone()).await {
+            Err(error)
+                if error.is_transaction_conflict() && std::time::Instant::now() < deadline =>
+            {
+                tokio::task::yield_now().await;
+            }
+            answer => return answer.map(|response| response["receipt"].clone()),
+        }
+    }
 }
 
 fn property_definition(
