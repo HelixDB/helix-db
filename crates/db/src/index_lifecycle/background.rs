@@ -25,10 +25,15 @@ use std::sync::OnceLock;
 
 use crate::error::HelixDbError;
 
-/// Nice value of the pools' threads on Linux: a busy core gives them about a
-/// tenth of the time it gives a default-priority thread, so maintenance
-/// still progresses while requests saturate the CPU.
-pub(crate) const NICE: i32 = 10;
+/// Nice value of the pools' threads on Linux, the lowest: a busy core gives
+/// them about a seventieth of the time it gives a default-priority thread.
+///
+/// On a 2 vCPU bench host, nice 10 still added 56% to the p95 of edge
+/// writes while a bulk load's backlog published; nice 19 added none, and the
+/// backlog published as fast once the writes stopped. While requests
+/// saturate the CPU, maintenance waits for idle time; a backlog that grows
+/// meanwhile is bounded by the operation queue's admission limits.
+pub(crate) const NICE: i32 = 19;
 
 /// What a maintenance job does, which picks its pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
