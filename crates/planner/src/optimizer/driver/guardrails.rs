@@ -1,15 +1,15 @@
 //! Optimizer exploration guardrail checks.
 
-use crate::{memo, optimizer};
+use crate::{context, memo, optimizer};
 
 /// Check memo-wide group and expression budgets.
 pub(super) fn memo_size_guardrail(
     memo: &memo::Memo,
-    config: &optimizer::OptimizerConfig,
+    limits: &context::RequestLimits,
 ) -> Option<optimizer::OptimizerGuardrail> {
-    if memo.group_count() > config.limits.memo_groups.get() {
+    if memo.group_count() > limits.memo_groups() {
         Some(optimizer::OptimizerGuardrail::MemoGroups)
-    } else if memo.expression_count() > config.limits.memo_expressions.get() {
+    } else if memo.expression_count() > limits.memo_expressions() {
         Some(optimizer::OptimizerGuardrail::MemoExpressions)
     } else {
         None
@@ -19,6 +19,10 @@ pub(super) fn memo_size_guardrail(
 #[cfg(test)]
 mod tests {
     use crate::{context, logical, memo, optimizer, properties};
+
+    fn request_limits(limits: &context::OptimizerLimits) -> context::RequestLimits {
+        limits.for_request(properties::PositiveUsize::new(1).unwrap())
+    }
 
     #[test]
     fn memo_size_guardrail_distinguishes_group_and_expression_limits() {
@@ -35,19 +39,27 @@ mod tests {
         )
         .expect("test memo group allocation should fit");
 
-        let mut config =
-            optimizer::OptimizerConfig::from_context(&context::PlannerContext::default())
-                .into_owned();
-        config.limits.memo_groups = properties::PositiveUsize::new(1).unwrap();
+        let mut limits = context::OptimizerLimits {
+            memo_groups: properties::PositiveUsize::new(1).unwrap(),
+            ..context::OptimizerLimits::default()
+        };
         assert_eq!(
-            super::memo_size_guardrail(&memo, &config),
+            super::memo_size_guardrail(&memo, &request_limits(&limits)),
             Some(optimizer::OptimizerGuardrail::MemoGroups)
         );
-
-        config.limits.memo_groups = properties::PositiveUsize::new(3).unwrap();
-        config.limits.memo_expressions = properties::PositiveUsize::new(1).unwrap();
+        // The same memo fits two roots' pooled group allowance.
         assert_eq!(
-            super::memo_size_guardrail(&memo, &config),
+            super::memo_size_guardrail(
+                &memo,
+                &limits.for_request(properties::PositiveUsize::new(2).unwrap())
+            ),
+            None
+        );
+
+        limits.memo_groups = properties::PositiveUsize::new(3).unwrap();
+        limits.memo_expressions = properties::PositiveUsize::new(1).unwrap();
+        assert_eq!(
+            super::memo_size_guardrail(&memo, &request_limits(&limits)),
             Some(optimizer::OptimizerGuardrail::MemoExpressions)
         );
     }

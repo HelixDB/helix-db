@@ -76,23 +76,15 @@ impl<'a> SelectedCascadesPlanner<'a> {
             return Ok(cache::OptimizedSelectedRunRoots::empty());
         };
 
-        let pending_len = pending.len();
-        let (root_exprs, pending_entries) = pending.into_parts();
-        let result = {
+        let (result, roots) = {
             let optimizer = rules::SeedRuleSet::shared_optimizer();
-            optimizer.optimize_many(root_exprs, &self.config)
+            optimizer.optimize_tagged(pending, &self.config)
         }
         .map_err(optimizer_error)?;
-        if result.roots().len() != pending_len {
-            return Err(rejection::unsupported(
-                rejection::Reason::OptimizerRootCountMismatch,
-            ));
-        }
-        let mut selected_roots = Vec::with_capacity(pending_len);
+        let mut selected_roots = Vec::with_capacity(roots.len());
         let mut selection = result.selection_session();
-        for (index, (root_group, pending)) in result.roots().iter().zip(pending_entries).enumerate()
-        {
-            let selected = selection.best_plan(*root_group).map_err(selection_error)?;
+        for (index, (pending, root_group)) in roots.into_iter().enumerate() {
+            let selected = selection.best_plan(root_group).map_err(selection_error)?;
             let mut metrics = exec::PlannerMetrics {
                 selected_cost: selected.selected_cost,
                 ..exec::PlannerMetrics::default()
@@ -107,15 +99,8 @@ impl<'a> SelectedCascadesPlanner<'a> {
                 .insert(pending.logical_root, selected.clone());
             selected_roots.push(selected);
         }
-        cache::OptimizedSelectedRunRoots::new(selected_roots, pending_len)
-            .map_err(optimized_root_batch_error)
+        Ok(cache::OptimizedSelectedRunRoots::new(selected_roots))
     }
-}
-
-fn optimized_root_batch_error(
-    _error: cache::OptimizedSelectedRunRootsError,
-) -> error::PlannerError {
-    rejection::unsupported(rejection::Reason::OptimizedRootBatchMismatch)
 }
 
 fn optimizer_error(error: crate::memo::MemoError) -> error::PlannerError {

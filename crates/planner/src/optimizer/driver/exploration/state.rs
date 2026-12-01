@@ -8,120 +8,79 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use crate::{exec, ir, logical, memo, optimizer};
+use crate::{context, exec, ir, logical, memo, optimizer, properties};
 
 use super::super::{finish, guardrails, queue};
 
-pub(super) enum ExplorationSeed {
-    Ready(ExplorationRun),
-    Finished(optimizer::OptimizationResult),
-}
-
 pub(super) struct ExplorationRun {
     started: Instant,
+    limits: context::RequestLimits,
     memo: memo::Memo,
     memoizer: optimizer::memoize::MemoExpressionMemoizer,
     queue: queue::ExplorationQueue,
-    root: memo::MemoGroupId,
     roots: ir::AtLeast<memo::MemoGroupId, 1>,
     physical: BTreeMap<memo::MemoGroupId, Vec<optimizer::result::PendingPhysicalAlternative>>,
     metrics: exec::PlannerMetrics,
 }
 
 impl ExplorationRun {
-    pub(super) fn seed(
-        root_exprs: ir::AtLeast<logical::LogicalExpr, 1>,
+    /// Memoize every seed and queue its expressions for exploration.
+    ///
+    /// Seeding is never cut short by a guardrail: the seeded memo is a copy
+    /// of the request's own input, and selection needs a root group for
+    /// every seed. The returned roots pair each seed's tag with its group, in
+    /// seed order, so a caller can never see fewer roots than it submitted.
+    /// The request limits are resolved for the number of seeds (see
+    /// [`context::OptimizerLimits::for_request`]).
+    pub(super) fn seed<T>(
+        seeds: ir::AtLeast<(T, logical::LogicalExpr), 1>,
         config: &optimizer::OptimizerConfig,
-    ) -> Result<ExplorationSeed, memo::MemoError> {
+    ) -> Result<(Self, ir::AtLeast<(T, memo::MemoGroupId), 1>), memo::MemoError> {
         let started = Instant::now();
         let mut memo = memo::Memo::default();
         let mut memoizer = optimizer::memoize::MemoExpressionMemoizer::default();
-        let (first_expr, root_exprs) = root_exprs.into_first_and_rest();
-        let first = memoizer.insert_root(&mut memo, first_expr)?;
-        let root = first.group;
-        let mut root_rest = Vec::new();
         let mut queue = queue::ExplorationQueue::default();
-        queue::push_memoized(&mut queue, memoizer.drain_queued());
-
-        if let Some(guardrail) = guardrails::memo_size_guardrail(&memo, config) {
-            let roots = ir::AtLeast::<_, 1>::from_one(root);
-            return Ok(ExplorationSeed::Finished(finish::finish(
-                memo,
-                root,
-                roots,
-                BTreeMap::new(),
-                exec::PlannerMetrics::default(),
-                Some(guardrail),
-                started,
-            )));
-        }
-
-        for expr in root_exprs {
-            if memo.group_count() >= config.limits.memo_groups.get() {
-                let roots = ir::AtLeast::<_, 1>::from_one_and_rest(root, root_rest);
-                return Ok(ExplorationSeed::Finished(finish::finish(
-                    memo,
-                    root,
-                    roots,
-                    BTreeMap::new(),
-                    exec::PlannerMetrics::default(),
-                    Some(optimizer::OptimizerGuardrail::MemoGroups),
-                    started,
-                )));
-            }
+        let seeded = seeds.try_map(|(tag, expr)| {
             let inserted = memoizer.insert_root(&mut memo, expr)?;
-            root_rest.push(inserted.group);
             queue::push_memoized(&mut queue, memoizer.drain_queued());
-            if let Some(guardrail) = guardrails::memo_size_guardrail(&memo, config) {
-                let roots = ir::AtLeast::<_, 1>::from_one_and_rest(root, root_rest);
-                return Ok(ExplorationSeed::Finished(finish::finish(
-                    memo,
-                    root,
-                    roots,
-                    BTreeMap::new(),
-                    exec::PlannerMetrics::default(),
-                    Some(guardrail),
-                    started,
-                )));
-            }
-        }
-
-        let roots = ir::AtLeast::<_, 1>::from_one_and_rest(root, root_rest);
+            Ok((tag, inserted.group))
+        })?;
+        let roots = seeded.map_ref(|(_, group)| *group);
+        let limits = config
+            .limits
+            .for_request(properties::PositiveUsize::at_least_one(roots.len()));
         let metrics = exec::PlannerMetrics {
             memo_groups: memo.group_count(),
             memo_exprs: memo.expression_count(),
             ..exec::PlannerMetrics::default()
         };
 
-        Ok(ExplorationSeed::Ready(Self {
-            started,
-            memo,
-            memoizer,
-            queue,
-            root,
-            roots,
-            physical: BTreeMap::new(),
-            metrics,
-        }))
+        Ok((
+            Self {
+                started,
+                limits,
+                memo,
+                memoizer,
+                queue,
+                roots,
+                physical: BTreeMap::new(),
+                metrics,
+            },
+            seeded,
+        ))
     }
 
     pub(super) fn pop_task(&mut self) -> Option<queue::ExplorationTask> {
         self.queue.pop_front()
     }
 
-    pub(super) fn exploration_budget_guardrail(
-        &self,
-        config: &optimizer::OptimizerConfig,
-    ) -> Option<optimizer::OptimizerGuardrail> {
-        (self.metrics.rule_fires >= config.limits.exploration_rule_fires.get())
+    pub(super) fn exploration_budget_guardrail(&self) -> Option<optimizer::OptimizerGuardrail> {
+        (self.metrics.rule_fires >= self.limits.exploration_rule_fires())
             .then_some(optimizer::OptimizerGuardrail::ExplorationBudget)
     }
 
-    pub(super) fn rule_budget_guardrail(
-        &self,
-        config: &optimizer::OptimizerConfig,
-    ) -> Option<optimizer::OptimizerGuardrail> {
-        (self.metrics.rule_fires >= config.limits.rule_fires.get())
+    pub(super) fn rule_budget_guardrail(&self) -> Option<optimizer::OptimizerGuardrail> {
+        (self.metrics.rule_fires >= self.limits.rule_fires())
             .then_some(optimizer::OptimizerGuardrail::RuleFires)
     }
 
@@ -137,17 +96,16 @@ impl ExplorationRun {
         &mut self,
         group: memo::MemoGroupId,
         expressions: ir::AtLeast<logical::LogicalExpr, 1>,
-        config: &optimizer::OptimizerConfig,
     ) -> Result<Option<optimizer::OptimizerGuardrail>, memo::MemoError> {
         for expression in expressions {
-            if self.memo.expression_count() >= config.limits.memo_expressions.get() {
+            if self.memo.expression_count() >= self.limits.memo_expressions() {
                 return Ok(Some(optimizer::OptimizerGuardrail::MemoExpressions));
             }
             let memo_expression = self
                 .memoizer
                 .memo_expression_for_expr(&mut self.memo, expression.clone())?;
             queue::push_memoized(&mut self.queue, self.memoizer.drain_queued());
-            if let Some(guardrail) = guardrails::memo_size_guardrail(&self.memo, config) {
+            if let Some(guardrail) = guardrails::memo_size_guardrail(&self.memo, &self.limits) {
                 return Ok(Some(guardrail));
             }
             match self.memo.contains_expr(group, &memo_expression) {
@@ -176,11 +134,10 @@ impl ExplorationRun {
         source_expr: memo::MemoExprId,
         provenance: optimizer::RuleProvenance,
         alternatives: ir::AtLeast<crate::physical::PhysicalAlternative, 1>,
-        config: &optimizer::OptimizerConfig,
     ) -> Option<optimizer::OptimizerGuardrail> {
         let retained = self.physical.entry(group).or_default();
         for alternative in alternatives {
-            if retained.len() >= config.limits.alternatives_per_group.get() {
+            if retained.len() >= self.limits.alternatives_per_group() {
                 return Some(optimizer::OptimizerGuardrail::AlternativesPerGroup);
             }
             retained.push(optimizer::result::PendingPhysicalAlternative {
@@ -198,7 +155,6 @@ impl ExplorationRun {
     ) -> optimizer::OptimizationResult {
         finish::finish(
             self.memo,
-            self.root,
             self.roots,
             self.physical,
             self.metrics,
@@ -289,10 +245,13 @@ mod tests {
         roots: ir::AtLeast<logical::LogicalExpr, 1>,
         config: &optimizer::OptimizerConfig,
     ) -> ExplorationRun {
-        match ExplorationRun::seed(roots, config).unwrap() {
-            ExplorationSeed::Ready(run) => run,
-            ExplorationSeed::Finished(_) => panic!("test seed should stay under guardrails"),
-        }
+        ExplorationRun::seed(roots.map(|root| ((), root)), config)
+            .unwrap()
+            .0
+    }
+
+    fn root_ids(run: &ExplorationRun) -> Vec<usize> {
+        run.roots.iter().map(|root| root.get()).collect()
     }
 
     #[test]
@@ -303,11 +262,7 @@ mod tests {
             &config,
         );
 
-        assert_eq!(run.root.get(), 1);
-        assert_eq!(
-            run.roots.iter().map(|root| root.get()).collect::<Vec<_>>(),
-            vec![1, 2]
-        );
+        assert_eq!(root_ids(&run), vec![1, 2]);
         assert_eq!(run.metrics.memo_groups, 2);
         assert_eq!(run.metrics.memo_exprs, 2);
         assert_eq!(run.pop_task().unwrap().group.get(), 1);
@@ -316,66 +271,84 @@ mod tests {
     }
 
     #[test]
-    fn seed_returns_finished_result_when_root_budget_is_exhausted() {
-        let mut config = config();
-        config.limits.memo_groups = properties::PositiveUsize::new(1).unwrap();
-
-        let result = ExplorationRun::seed(
-            ir::AtLeast::<_, 1>::from_one_and_rest(source(), vec![edge_source()]),
+    fn seed_pairs_every_tag_with_its_root_in_order() {
+        let config = config();
+        let (run, roots) = ExplorationRun::seed(
+            ir::AtLeast::<_, 1>::from_one_and_rest(
+                ("node", source()),
+                vec![("edge", edge_source()), ("again", source())],
+            ),
             &config,
         )
         .unwrap();
 
-        let ExplorationSeed::Finished(result) = result else {
-            panic!("second root should hit the memo-group guardrail");
-        };
+        // An identical seed shares its group but still gets its own entry.
         assert_eq!(
-            result.guardrail(),
-            Some(optimizer::OptimizerGuardrail::MemoGroups)
+            roots
+                .iter()
+                .map(|(tag, group)| (*tag, group.get()))
+                .collect::<Vec<_>>(),
+            vec![("node", 1), ("edge", 2), ("again", 1)]
         );
-        assert_eq!(result.roots().as_ref().len(), 1);
+        assert_eq!(root_ids(&run), vec![1, 2, 1]);
     }
 
     #[test]
-    fn seed_reports_guardrail_when_first_root_children_exceed_budget() {
+    fn seed_keeps_every_root_when_the_seed_alone_exceeds_the_request_budget() {
         let mut config = config();
         config.limits.memo_groups = properties::PositiveUsize::new(1).unwrap();
+        config.limits.memo_expressions = properties::PositiveUsize::new(1).unwrap();
 
-        let result = ExplorationRun::seed(
-            ir::AtLeast::<_, 1>::from_one(nested_variable_root_pipeline()),
+        // A nested pipeline seeds two groups: more than one root's budget.
+        let (mut run, roots) = ExplorationRun::seed(
+            ir::AtLeast::<_, 1>::from_one(((), nested_variable_root_pipeline())),
             &config,
         )
         .unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(run.memo.group_count(), 2);
+        assert!(run.memo.group_count() > run.limits.memo_groups());
+        let mut queued = 0;
+        while run.pop_task().is_some() {
+            queued += 1;
+        }
+        assert_eq!(queued, run.memo.expression_count());
 
-        let ExplorationSeed::Finished(result) = result else {
-            panic!("child-bearing first root should hit the memo-group guardrail");
-        };
-        assert_eq!(
-            result.guardrail(),
-            Some(optimizer::OptimizerGuardrail::MemoGroups)
+        // Later roots are seeded too, duplicates included.
+        let seeds = ir::AtLeast::<_, 1>::from_one_and_rest(
+            nested_variable_root_pipeline(),
+            vec![source(), edge_source(), nested_variable_root_pipeline()],
         );
-        assert_eq!(result.roots().as_ref().len(), 1);
+        let (run, roots) = ExplorationRun::seed(seeds.map(|root| ((), root)), &config).unwrap();
+        assert_eq!(roots.len(), 4);
+        let ids = root_ids(&run);
+        assert_eq!(ids[0], ids[3]);
+        assert_eq!(
+            ids.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            3
+        );
+        assert_eq!(run.memo.group_count(), 4);
     }
 
     #[test]
-    fn seed_reports_guardrail_when_later_root_children_exceed_expression_budget() {
+    fn seed_pools_hard_limits_per_root_and_keeps_exploration_request_wide() {
         let mut config = config();
-        config.limits.memo_expressions = properties::PositiveUsize::new(2).unwrap();
+        config.limits.memo_groups = properties::PositiveUsize::new(5).unwrap();
+        config.limits.memo_expressions = properties::PositiveUsize::new(7).unwrap();
+        config.limits.rule_fires = properties::PositiveUsize::new(11).unwrap();
+        config.limits.exploration_rule_fires = properties::PositiveUsize::new(3).unwrap();
+        config.limits.alternatives_per_group = properties::PositiveUsize::new(2).unwrap();
 
-        let result = ExplorationRun::seed(
-            ir::AtLeast::<_, 1>::from_one_and_rest(source(), vec![nested_variable_root_pipeline()]),
+        let run = ready_run(
+            ir::AtLeast::<_, 1>::from_one_and_rest(source(), vec![edge_source(), limit()]),
             &config,
-        )
-        .unwrap();
-
-        let ExplorationSeed::Finished(result) = result else {
-            panic!("child-bearing later root should hit the memo-expression guardrail");
-        };
-        assert_eq!(
-            result.guardrail(),
-            Some(optimizer::OptimizerGuardrail::MemoExpressions)
         );
-        assert_eq!(result.roots().as_ref().len(), 2);
+
+        assert_eq!(run.limits.memo_groups(), 15);
+        assert_eq!(run.limits.memo_expressions(), 21);
+        assert_eq!(run.limits.rule_fires(), 33);
+        assert_eq!(run.limits.exploration_rule_fires(), 3);
+        assert_eq!(run.limits.alternatives_per_group(), 2);
     }
 
     #[test]
@@ -385,7 +358,7 @@ mod tests {
         let task = run.pop_task().unwrap();
 
         assert_eq!(
-            run.apply_logical_effect(task.group, ir::AtLeast::<_, 1>::from_one(limit()), &config)
+            run.apply_logical_effect(task.group, ir::AtLeast::<_, 1>::from_one(limit()))
                 .unwrap(),
             None
         );
@@ -393,7 +366,7 @@ mod tests {
         assert_eq!(run.pop_task().unwrap().group, task.group);
 
         assert_eq!(
-            run.apply_logical_effect(task.group, ir::AtLeast::<_, 1>::from_one(limit()), &config)
+            run.apply_logical_effect(task.group, ir::AtLeast::<_, 1>::from_one(limit()))
                 .unwrap(),
             None
         );
@@ -408,7 +381,7 @@ mod tests {
         let task = run.pop_task().unwrap();
 
         assert_eq!(
-            run.apply_logical_effect(task.group, ir::AtLeast::<_, 1>::from_one(limit()), &config)
+            run.apply_logical_effect(task.group, ir::AtLeast::<_, 1>::from_one(limit()))
                 .unwrap(),
             Some(optimizer::OptimizerGuardrail::MemoExpressions)
         );
@@ -425,7 +398,6 @@ mod tests {
             run.apply_logical_effect(
                 task.group,
                 ir::AtLeast::<_, 1>::from_one(nested_variable_root_pipeline()),
-                &config,
             )
             .unwrap(),
             Some(optimizer::OptimizerGuardrail::MemoGroups)
@@ -439,12 +411,8 @@ mod tests {
         let missing_group = memo::MemoGroupId::new(999).unwrap();
 
         assert_eq!(
-            run.apply_logical_effect(
-                missing_group,
-                ir::AtLeast::<_, 1>::from_one(limit()),
-                &config,
-            )
-            .unwrap(),
+            run.apply_logical_effect(missing_group, ir::AtLeast::<_, 1>::from_one(limit()),)
+                .unwrap(),
             Some(optimizer::OptimizerGuardrail::MemoIntegrity)
         );
     }
@@ -462,7 +430,6 @@ mod tests {
                 task.source_expr,
                 provenance(),
                 ir::AtLeast::<_, 1>::from_one(alternative(7)),
-                &config,
             ),
             None
         );
@@ -472,7 +439,6 @@ mod tests {
                 task.source_expr,
                 provenance(),
                 ir::AtLeast::<_, 1>::from_one(alternative(9)),
-                &config,
             ),
             Some(optimizer::OptimizerGuardrail::AlternativesPerGroup)
         );
@@ -485,16 +451,16 @@ mod tests {
         config.limits.exploration_rule_fires = properties::PositiveUsize::new(1).unwrap();
         let mut run = ready_run(ir::AtLeast::<_, 1>::from_one(source()), &config);
 
-        assert_eq!(run.rule_budget_guardrail(&config), None);
-        assert_eq!(run.exploration_budget_guardrail(&config), None);
+        assert_eq!(run.rule_budget_guardrail(), None);
+        assert_eq!(run.exploration_budget_guardrail(), None);
         run.record_rule_fire();
         run.record_rejection();
         assert_eq!(
-            run.rule_budget_guardrail(&config),
+            run.rule_budget_guardrail(),
             Some(optimizer::OptimizerGuardrail::RuleFires)
         );
         assert_eq!(
-            run.exploration_budget_guardrail(&config),
+            run.exploration_budget_guardrail(),
             Some(optimizer::OptimizerGuardrail::ExplorationBudget)
         );
 
@@ -503,6 +469,35 @@ mod tests {
         assert_eq!(result.metrics().rejected_alternatives, 1);
         assert_eq!(
             result.guardrail(),
+            Some(optimizer::OptimizerGuardrail::RuleFires)
+        );
+    }
+
+    #[test]
+    fn rule_budget_is_pooled_across_roots_but_exploration_budget_is_not() {
+        let mut config = config();
+        config.limits.rule_fires = properties::PositiveUsize::new(2).unwrap();
+        config.limits.exploration_rule_fires = properties::PositiveUsize::new(1).unwrap();
+        let mut run = ready_run(
+            ir::AtLeast::<_, 1>::from_one_and_rest(source(), vec![edge_source(), limit()]),
+            &config,
+        );
+
+        run.record_rule_fire();
+        assert_eq!(
+            run.exploration_budget_guardrail(),
+            Some(optimizer::OptimizerGuardrail::ExplorationBudget)
+        );
+        // Three roots pool 3 x 2 rule fires: one below the budget is open,
+        // exactly at it is closed.
+        for _ in 1..5 {
+            run.record_rule_fire();
+        }
+        assert_eq!(run.metrics.rule_fires, 5);
+        assert_eq!(run.rule_budget_guardrail(), None);
+        run.record_rule_fire();
+        assert_eq!(
+            run.rule_budget_guardrail(),
             Some(optimizer::OptimizerGuardrail::RuleFires)
         );
     }
