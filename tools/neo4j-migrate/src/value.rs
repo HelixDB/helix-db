@@ -5,14 +5,15 @@
 //! | Neo4j | Helix |
 //! |---|---|
 //! | Integer, Float, String, Boolean | `i64`, `f64`, `string`, `bool` |
+//! | Float NaN / Infinity / -Infinity | `string` `"NaN"`, `"Infinity"`, `"-Infinity"` (JSON has no such numbers) |
 //! | DateTime (offset or zone id) | `date_time` (UTC epoch ms) |
 //! | LocalDateTime | `date_time`, read as UTC |
 //! | Date | `date_time` at UTC midnight |
 //! | Time, LocalTime | ISO-8601 `string` |
-//! | Duration | ISO-8601 `string` (months and days folded into seconds) |
+//! | Duration | ISO-8601 `string` of total seconds (months count as 2,629,800 s, days as 86,400 s) |
 //! | Point | `object {srid, x, y[, z]}` |
 //! | ByteArray | `bytes` |
-//! | List of floats that is a vector (see [`VectorPolicy`]) | `f32_array` |
+//! | List of finite floats that is a vector (see [`VectorPolicy`]) | `f32_array` |
 //! | Other homogeneous lists | `i64_array`, `f64_array`, `string_array`, or `array` |
 //!
 //! Sub-millisecond precision of temporal values is dropped.
@@ -22,6 +23,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
 use helix_ast::prelude::PropertyValue;
 use neo4rs::BoltType;
+use serde::de::IntoDeserializer;
+use serde::Deserialize;
+
+use crate::model::{NEO4J_ID, NEO4J_LABELS};
 
 /// Why a Neo4j value has no Helix equivalent.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -30,61 +35,66 @@ pub enum ConvertError {
     TemporalOutOfRange { property: String },
     #[error("property `{property}`: graph structure values (nodes, paths) cannot be stored")]
     Structural { property: String },
+    #[error(
+        "property `{property}` collides with a name the migrator reserves; rename it in Neo4j first"
+    )]
+    ReservedName { property: String },
 }
 
-/// Decides which float lists are embeddings and are stored as compact `f32_array`.
+/// Decides which float lists are embeddings, stored as compact `f32_array`.
 ///
-/// A list is a vector when its property is named in `properties` (any numeric
-/// list, even integers), or when it holds only floats and has at least
-/// `min_dims` elements.
+/// A list is a vector when it holds only finite numbers that fit in f32, and
+/// either its `(label, property)` is forced (e.g. covered by a Neo4j vector
+/// index) or it holds only floats and has at least `min_dims` elements.
+/// Relationship properties pass no labels, so only the length rule applies.
 ///
 /// ```
 /// use helix_neo4j_migrate::value::VectorPolicy;
-/// let policy = VectorPolicy::new(64, ["embedding".to_string()]);
-/// assert!(policy.is_vector("embedding", 3, false));
-/// assert!(policy.is_vector("other", 128, true));
-/// assert!(!policy.is_vector("other", 8, true));
-/// assert!(!policy.is_vector("other", 128, false));
+/// let mut policy = VectorPolicy::new(64);
+/// policy.force("Doc".into(), "embedding".into());
+/// let doc = ["Doc".to_string()];
+/// assert!(policy.is_vector(&doc, "embedding", 3, false));
+/// assert!(!policy.is_vector(&["Other".to_string()], "embedding", 3, false));
+/// assert!(policy.is_vector(&[], "other", 128, true));
+/// assert!(!policy.is_vector(&[], "other", 8, true));
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VectorPolicy {
     min_dims: usize,
-    properties: BTreeSet<String>,
+    forced: BTreeSet<(String, String)>,
 }
 
 impl VectorPolicy {
-    pub fn new(min_dims: usize, properties: impl IntoIterator<Item = String>) -> Self {
+    pub fn new(min_dims: usize) -> Self {
         Self {
             min_dims,
-            properties: properties.into_iter().collect(),
+            forced: BTreeSet::new(),
         }
     }
 
-    /// Add a property that is always a vector (e.g. one a Neo4j vector index covers).
-    pub fn add_property(&mut self, property: String) {
-        self.properties.insert(property);
+    /// Always treat `property` of nodes labelled `label` as a vector.
+    pub fn force(&mut self, label: String, property: String) {
+        self.forced.insert((label, property));
     }
 
-    pub fn is_vector(&self, property: &str, len: usize, all_floats: bool) -> bool {
-        self.properties.contains(property)
-            || (all_floats && self.min_dims > 0 && len >= self.min_dims)
-    }
-}
-
-/// Convert one top-level property value.
-pub fn convert(
-    property: &str,
-    value: &BoltType,
-    vectors: &VectorPolicy,
-) -> Result<PropertyValue, ConvertError> {
-    match value {
-        BoltType::List(list) => convert_list(property, &list.value, vectors),
-        scalar => convert_scalar(property, scalar),
+    pub fn is_vector(
+        &self,
+        labels: &[String],
+        property: &str,
+        len: usize,
+        all_floats: bool,
+    ) -> bool {
+        let forced = labels
+            .iter()
+            .any(|label| self.forced.contains(&(label.clone(), property.to_string())));
+        forced || (all_floats && self.min_dims > 0 && len >= self.min_dims)
     }
 }
 
-/// Convert a whole property map, renaming reserved names.
+/// Convert one property map, rejecting names the migrator reserves.
+/// `labels` are the node's labels (empty for relationships).
 pub fn convert_map<'a>(
+    labels: &[String],
     entries: impl IntoIterator<Item = (&'a str, &'a BoltType)>,
     vectors: &VectorPolicy,
 ) -> Result<BTreeMap<String, PropertyValue>, ConvertError> {
@@ -92,57 +102,85 @@ pub fn convert_map<'a>(
         .into_iter()
         .filter(|(_, value)| !matches!(value, BoltType::Null(_)))
         .map(|(name, value)| {
-            Ok((
-                crate::model::helix_property_name(name),
-                convert(name, value, vectors)?,
-            ))
+            let helix_name = crate::model::helix_property_name(name);
+            if helix_name == NEO4J_ID || helix_name == NEO4J_LABELS || name.starts_with("_$") {
+                return Err(ConvertError::ReservedName {
+                    property: name.to_string(),
+                });
+            }
+            Ok((helix_name, convert(labels, name, value, vectors)?))
         })
         .collect()
 }
 
+/// Convert one top-level property value.
+pub fn convert(
+    labels: &[String],
+    property: &str,
+    value: &BoltType,
+    vectors: &VectorPolicy,
+) -> Result<PropertyValue, ConvertError> {
+    let BoltType::List(list) = value else {
+        return convert_scalar(property, value);
+    };
+    convert_list(labels, property, &list.value, vectors)
+}
+
+fn number(value: &BoltType) -> Option<f64> {
+    if let BoltType::Float(f) = value {
+        return Some(f.value);
+    }
+    let BoltType::Integer(i) = value else {
+        return None;
+    };
+    Some(i.value as f64)
+}
+
+fn float(value: f64) -> PropertyValue {
+    match value {
+        v if v.is_finite() => PropertyValue::F64(v),
+        v if v.is_nan() => PropertyValue::String("NaN".into()),
+        v if v > 0.0 => PropertyValue::String("Infinity".into()),
+        _ => PropertyValue::String("-Infinity".into()),
+    }
+}
+
 fn convert_list(
+    labels: &[String],
     property: &str,
     items: &[BoltType],
     vectors: &VectorPolicy,
 ) -> Result<PropertyValue, ConvertError> {
     let all_floats = !items.is_empty() && items.iter().all(|v| matches!(v, BoltType::Float(_)));
-    let all_numeric = items
-        .iter()
-        .all(|v| matches!(v, BoltType::Float(_) | BoltType::Integer(_)));
-    if all_numeric && vectors.is_vector(property, items.len(), all_floats) {
-        // Embeddings are f32 at the source of truth; f64 here is Bolt's wire width.
+    let numbers: Option<Vec<f64>> = items.iter().map(number).collect();
+    let fits_f32 = |n: &[f64]| {
+        n.iter()
+            .all(|x| x.is_finite() && x.abs() <= f32::MAX as f64)
+    };
+    if let Some(numbers) = &numbers
+        && fits_f32(numbers)
+        && vectors.is_vector(labels, property, items.len(), all_floats)
+    {
+        // Embeddings are f32 at the source of truth; f64 is Bolt's wire width.
         return Ok(PropertyValue::F32Array(
-            items
-                .iter()
-                .filter_map(|v| match v {
-                    BoltType::Float(f) => Some(f.value as f32),
-                    BoltType::Integer(i) => Some(i.value as f32),
-                    _ => None,
-                })
-                .collect(),
+            numbers.iter().map(|x| *x as f32).collect(),
         ));
     }
     if items.is_empty() {
         return Ok(PropertyValue::Array(Vec::new()));
     }
-    if all_floats {
-        return Ok(PropertyValue::F64Array(
-            items
-                .iter()
-                .filter_map(|v| match v {
-                    BoltType::Float(f) => Some(f.value),
-                    _ => None,
-                })
-                .collect(),
-        ));
+    if all_floats && let Some(numbers) = numbers.filter(|n| n.iter().all(|x| x.is_finite())) {
+        return Ok(PropertyValue::F64Array(numbers));
     }
     if items.iter().all(|v| matches!(v, BoltType::Integer(_))) {
         return Ok(PropertyValue::I64Array(
             items
                 .iter()
-                .filter_map(|v| match v {
-                    BoltType::Integer(i) => Some(i.value),
-                    _ => None,
+                .filter_map(|v| {
+                    let BoltType::Integer(i) = v else {
+                        return None;
+                    };
+                    Some(i.value)
                 })
                 .collect(),
         ));
@@ -151,16 +189,18 @@ fn convert_list(
         return Ok(PropertyValue::StringArray(
             items
                 .iter()
-                .filter_map(|v| match v {
-                    BoltType::String(s) => Some(s.value.clone()),
-                    _ => None,
+                .filter_map(|v| {
+                    let BoltType::String(s) = v else {
+                        return None;
+                    };
+                    Some(s.value.clone())
                 })
                 .collect(),
         ));
     }
     items
         .iter()
-        .map(|item| convert(property, item, vectors))
+        .map(|item| convert(&[], property, item, &VectorPolicy::default()))
         .collect::<Result<Vec<_>, _>>()
         .map(PropertyValue::Array)
 }
@@ -173,7 +213,7 @@ fn convert_scalar(property: &str, value: &BoltType) -> Result<PropertyValue, Con
         BoltType::Null(_) => PropertyValue::Null,
         BoltType::Boolean(b) => PropertyValue::Bool(b.value),
         BoltType::Integer(i) => PropertyValue::I64(i.value),
-        BoltType::Float(f) => PropertyValue::F64(f.value),
+        BoltType::Float(f) => float(f.value),
         BoltType::String(s) => PropertyValue::String(s.value.clone()),
         BoltType::Bytes(b) => PropertyValue::Bytes(b.value.to_vec()),
         BoltType::DateTime(dt) => PropertyValue::DateTime(
@@ -208,34 +248,40 @@ fn convert_scalar(property: &str, value: &BoltType) -> Result<PropertyValue, Con
             let time: NaiveTime = t.into();
             PropertyValue::String(time.format("%H:%M:%S%.f").to_string())
         }
-        BoltType::Duration(d) => {
-            let duration: std::time::Duration = d.clone().into();
+        BoltType::Duration(_) => {
+            // neo4rs exposes a duration as signed (total seconds, nanoseconds).
+            let (seconds, nanos) =
+                <(i64, i64)>::deserialize(value.into_deserializer()).map_err(|_| out_of_range())?;
+            let total = i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
+            let sign = if total < 0 { "-" } else { "" };
+            let total = total.unsigned_abs();
             PropertyValue::String(format!(
-                "PT{}.{:09}S",
-                duration.as_secs(),
-                duration.subsec_nanos()
+                "{sign}PT{}.{:09}S",
+                total / 1_000_000_000,
+                total % 1_000_000_000
             ))
         }
         BoltType::Point2D(p) => PropertyValue::object([
             ("srid", PropertyValue::I64(p.sr_id.value)),
-            ("x", PropertyValue::F64(p.x.value)),
-            ("y", PropertyValue::F64(p.y.value)),
+            ("x", float(p.x.value)),
+            ("y", float(p.y.value)),
         ]),
         BoltType::Point3D(p) => PropertyValue::object([
             ("srid", PropertyValue::I64(p.sr_id.value)),
-            ("x", PropertyValue::F64(p.x.value)),
-            ("y", PropertyValue::F64(p.y.value)),
-            ("z", PropertyValue::F64(p.z.value)),
+            ("x", float(p.x.value)),
+            ("y", float(p.y.value)),
+            ("z", float(p.z.value)),
         ]),
         BoltType::Map(map) => PropertyValue::Object(
             map.value
                 .iter()
                 .map(|(k, v)| {
-                    convert(property, v, &VectorPolicy::default()).map(|v| (k.value.clone(), v))
+                    convert(&[], property, v, &VectorPolicy::default())
+                        .map(|v| (k.value.clone(), v))
                 })
                 .collect::<Result<_, _>>()?,
         ),
-        BoltType::List(list) => convert_list(property, &list.value, &VectorPolicy::default())?,
+        BoltType::List(list) => convert_list(&[], property, &list.value, &VectorPolicy::default())?,
         BoltType::Node(_)
         | BoltType::Relation(_)
         | BoltType::UnboundedRelation(_)
@@ -265,76 +311,107 @@ mod tests {
     fn s(v: &str) -> BoltType {
         BoltType::String(BoltString::new(v))
     }
+    fn conv(value: &BoltType, policy: &VectorPolicy) -> Result<PropertyValue, ConvertError> {
+        convert(&[], "p", value, policy)
+    }
 
     #[test]
     fn scalars_map_one_to_one() {
         let none = VectorPolicy::default();
-        assert_eq!(convert("a", &i(-7), &none), Ok(PropertyValue::I64(-7)));
-        assert_eq!(convert("a", &f(1.5), &none), Ok(PropertyValue::F64(1.5)));
+        assert_eq!(conv(&i(-7), &none), Ok(PropertyValue::I64(-7)));
+        assert_eq!(conv(&f(1.5), &none), Ok(PropertyValue::F64(1.5)));
+        assert_eq!(conv(&s("x"), &none), Ok(PropertyValue::String("x".into())));
         assert_eq!(
-            convert("a", &s("x"), &none),
-            Ok(PropertyValue::String("x".into()))
-        );
-        assert_eq!(
-            convert(
-                "a",
-                &BoltType::Boolean(neo4rs::BoltBoolean::new(true)),
-                &none
-            ),
+            conv(&BoltType::Boolean(neo4rs::BoltBoolean::new(true)), &none),
             Ok(PropertyValue::Bool(true))
         );
     }
 
     #[test]
+    fn non_finite_floats_become_strings() {
+        let none = VectorPolicy::default();
+        assert_eq!(
+            conv(&f(f64::NAN), &none),
+            Ok(PropertyValue::String("NaN".into()))
+        );
+        assert_eq!(
+            conv(&f(f64::INFINITY), &none),
+            Ok(PropertyValue::String("Infinity".into()))
+        );
+        assert_eq!(
+            conv(&f(f64::NEG_INFINITY), &none),
+            Ok(PropertyValue::String("-Infinity".into()))
+        );
+        let policy = VectorPolicy::new(2);
+        assert_eq!(
+            conv(&list(vec![f(1.0), f(f64::NAN)]), &policy),
+            Ok(PropertyValue::Array(vec![
+                PropertyValue::F64(1.0),
+                PropertyValue::String("NaN".into())
+            ]))
+        );
+    }
+
+    #[test]
     fn long_float_lists_become_f32_vectors() {
-        let policy = VectorPolicy::new(4, []);
+        let policy = VectorPolicy::new(4);
         let v = list(vec![f(0.25), f(-0.5), f(1.0), f(0.0)]);
         assert_eq!(
-            convert("emb", &v, &policy),
+            conv(&v, &policy),
             Ok(PropertyValue::F32Array(vec![0.25, -0.5, 1.0, 0.0]))
         );
         let short = list(vec![f(0.25), f(-0.5)]);
         assert_eq!(
-            convert("emb", &short, &policy),
+            conv(&short, &policy),
             Ok(PropertyValue::F64Array(vec![0.25, -0.5]))
         );
     }
 
     #[test]
-    fn named_vector_properties_accept_integer_elements() {
-        let policy = VectorPolicy::new(0, ["emb".to_string()]);
+    fn floats_beyond_f32_stay_f64() {
+        let policy = VectorPolicy::new(2);
+        let v = list(vec![f(1e300), f(1.0)]);
+        assert_eq!(
+            conv(&v, &policy),
+            Ok(PropertyValue::F64Array(vec![1e300, 1.0]))
+        );
+    }
+
+    #[test]
+    fn forced_vectors_apply_only_to_their_label() {
+        let mut policy = VectorPolicy::new(0);
+        policy.force("Doc".into(), "emb".into());
         let v = list(vec![f(0.5), i(0), i(1)]);
         assert_eq!(
-            convert("emb", &v, &policy),
+            convert(&["Doc".to_string()], "emb", &v, &policy),
             Ok(PropertyValue::F32Array(vec![0.5, 0.0, 1.0]))
+        );
+        let ints = list(vec![i(7), i(8)]);
+        assert_eq!(
+            convert(&["Other".to_string()], "emb", &ints, &policy),
+            Ok(PropertyValue::I64Array(vec![7, 8]))
         );
     }
 
     #[test]
     fn disabled_auto_detection_keeps_f64() {
-        let policy = VectorPolicy::new(0, []);
+        let policy = VectorPolicy::new(0);
         let v = list((0..512).map(|n| f(n as f64)).collect());
-        assert!(matches!(
-            convert("emb", &v, &policy),
-            Ok(PropertyValue::F64Array(_))
-        ));
+        assert!(matches!(conv(&v, &policy), Ok(PropertyValue::F64Array(_))));
     }
 
     #[test]
     fn homogeneous_lists_keep_typed_arrays() {
         let none = VectorPolicy::default();
         assert_eq!(
-            convert("a", &list(vec![i(1), i(2)]), &none),
+            conv(&list(vec![i(1), i(2)]), &none),
             Ok(PropertyValue::I64Array(vec![1, 2]))
         );
         assert_eq!(
-            convert("a", &list(vec![s("x"), s("y")]), &none),
+            conv(&list(vec![s("x"), s("y")]), &none),
             Ok(PropertyValue::StringArray(vec!["x".into(), "y".into()]))
         );
-        assert_eq!(
-            convert("a", &list(vec![]), &none),
-            Ok(PropertyValue::Array(vec![]))
-        );
+        assert_eq!(conv(&list(vec![]), &none), Ok(PropertyValue::Array(vec![])));
     }
 
     #[test]
@@ -342,7 +419,7 @@ mod tests {
         let none = VectorPolicy::default();
         let date = NaiveDate::from_ymd_opt(2020, 2, 29).unwrap();
         assert_eq!(
-            convert("d", &BoltType::Date(date.into()), &none),
+            conv(&BoltType::Date(date.into()), &none),
             Ok(PropertyValue::DateTime(
                 Utc.with_ymd_and_hms(2020, 2, 29, 0, 0, 0)
                     .unwrap()
@@ -351,25 +428,52 @@ mod tests {
         );
         let local = date.and_hms_milli_opt(13, 14, 15, 123).unwrap();
         assert_eq!(
-            convert("d", &BoltType::LocalDateTime(local.into()), &none),
+            conv(&BoltType::LocalDateTime(local.into()), &none),
             Ok(PropertyValue::DateTime(local.and_utc().timestamp_millis()))
         );
         let offset = FixedOffset::east_opt(2 * 3600).unwrap();
         let zoned = offset.from_local_datetime(&local).unwrap();
         assert_eq!(
-            convert("d", &BoltType::DateTime(zoned.into()), &none),
+            conv(&BoltType::DateTime(zoned.into()), &none),
             Ok(PropertyValue::DateTime(zoned.timestamp_millis()))
         );
     }
 
     #[test]
-    fn nulls_are_dropped_and_reserved_names_renamed() {
+    fn durations_keep_their_sign() {
+        let none = VectorPolicy::default();
+        let d = |m: i64, d: i64, s: i64, n: i64| {
+            BoltType::Duration(neo4rs::BoltDuration::new(
+                m.into(),
+                d.into(),
+                s.into(),
+                n.into(),
+            ))
+        };
+        assert_eq!(
+            conv(&d(0, 1, 30, 5), &none),
+            Ok(PropertyValue::String("PT86430.000000005S".into()))
+        );
+        assert_eq!(
+            conv(&d(0, 0, -90, 0), &none),
+            Ok(PropertyValue::String("-PT90.000000000S".into()))
+        );
+    }
+
+    #[test]
+    fn nulls_are_dropped_and_reserved_names_rejected() {
         let none = VectorPolicy::default();
         let null = BoltType::Null(neo4rs::BoltNull);
         let one = i(1);
-        let map = convert_map([("$x", &one), ("gone", &null)], &none).unwrap();
+        let map = convert_map(&[], [("$x", &one), ("gone", &null)], &none).unwrap();
         assert_eq!(map.len(), 1);
         assert_eq!(map.get("_$x"), Some(&PropertyValue::I64(1)));
+        for reserved in [NEO4J_ID, NEO4J_LABELS, "_$x"] {
+            assert!(matches!(
+                convert_map(&[], [(reserved, &one)], &none),
+                Err(ConvertError::ReservedName { .. })
+            ));
+        }
     }
 
     #[test]
@@ -380,7 +484,7 @@ mod tests {
             x: BoltFloat::new(1.0),
             y: BoltFloat::new(2.0),
         });
-        let PropertyValue::Object(obj) = convert("p", &p, &none).unwrap() else {
+        let PropertyValue::Object(obj) = conv(&p, &none).unwrap() else {
             panic!("point must convert to an object");
         };
         assert_eq!(obj.get("srid"), Some(&PropertyValue::I64(4326)));

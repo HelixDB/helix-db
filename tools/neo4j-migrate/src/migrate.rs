@@ -88,14 +88,9 @@ pub async fn run(
     tracing::info!(
         edition = %schema.edition, version = %schema.version, cdc = ?schema.cdc_mode,
         labels = schema.labels.len(), rel_types = schema.rel_types.len(),
-        node_id_end = schema.node_id_end,
         indexes = schema.indexes.len(), "source discovered"
     );
-    for index in &schema.indexes {
-        if let crate::source::SourceIndex::Vector { property, .. } = index {
-            source.vectors_mut().add_property(property.clone());
-        }
-    }
+    source.force_index_vectors(&schema.indexes);
 
     let (mut state, mut cursor) = match load_state(&sink, &options.state_key).await? {
         Some((state, cursor)) => {
@@ -133,18 +128,19 @@ pub async fn run(
                 ChangeCapture::Cdc { start } => Some(start.clone()),
                 ChangeCapture::None => None,
             };
+            let node_id_end = source.node_id_end().await?;
             let state = MigrationState {
                 format: FORMAT,
                 source_database_id: schema.database_id.clone(),
                 capture,
                 range_size: options.range_size,
                 phase: Phase::Nodes,
-                nodes: RangeProgress::new(schema.node_id_end, options.range_size),
-                rels: RangeProgress::new(schema.node_id_end, options.range_size),
+                nodes: RangeProgress::new(node_id_end, options.range_size),
+                rels: RangeProgress::new(node_id_end, options.range_size),
                 indexes_mirrored: false,
             };
             save(&sink, &options.state_key, &state, cursor.as_deref()).await?;
-            tracing::info!(?cursor, "migration started");
+            tracing::info!(?cursor, node_id_end, "migration started");
             (state, cursor)
         }
     };
@@ -179,48 +175,40 @@ pub async fn run(
         tracing::info!("snapshot complete");
     }
 
+    let catch_up = ReplayConfig {
+        follow: false,
+        ..options.replay.clone()
+    };
+    let replayer = |config| cdc::Replayer {
+        source: &source,
+        sink: &sink,
+        policy: &policy,
+        config,
+        stats: &stats,
+    };
     if let ChangeCapture::Cdc { .. } = state.capture {
         set_phase("cdc-catch-up");
         let from = cursor.take().context("checkpoint has no cdc cursor")?;
-        let catch_up = ReplayConfig {
-            follow: false,
-            ..options.replay.clone()
-        };
         cursor = Some(
-            cdc::replay(
-                &source,
-                &sink,
-                &policy,
-                &mut ensurer,
-                &catch_up,
-                from,
-                &stats,
-                stop.clone(),
-            )
-            .await?,
+            replayer(&catch_up)
+                .run(&mut ensurer, from, stop.clone())
+                .await?,
         );
         tracing::info!(?cursor, "cdc caught up");
     }
     if options.mirror_indexes && !state.indexes_mirrored {
         set_phase("mirror-indexes");
-        indexes::mirror(&sink, &schema.indexes).await?;
+        let started = indexes::mirror(&sink, &schema.indexes).await?;
         state.indexes_mirrored = true;
         save(&sink, &options.state_key, &state, None).await?;
+        indexes::watch(sink.clone(), started);
     }
     if let (ChangeCapture::Cdc { .. }, true) = (&state.capture, options.replay.follow) {
         set_phase("cdc-follow");
         let from = cursor.take().context("no cdc cursor")?;
-        cdc::replay(
-            &source,
-            &sink,
-            &policy,
-            &mut ensurer,
-            &options.replay,
-            from,
-            &stats,
-            stop,
-        )
-        .await?;
+        replayer(&options.replay)
+            .run(&mut ensurer, from, stop)
+            .await?;
     }
     set_phase("done");
     Ok(())

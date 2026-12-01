@@ -123,10 +123,13 @@ impl Ensurer {
 /// that only carry `L` as a secondary label are not covered in Helix.
 pub fn mirror_spec(index: &SourceIndex) -> Option<IndexSpec> {
     match index {
+        // Non-unique while replaying: one Neo4j transaction may move a unique
+        // value between nodes, which replay applies as separate steps.
+        // `finalize` makes it unique once the source is read-only.
         SourceIndex::Unique { label, property } => Some(IndexSpec::NodeEquality {
             label: label.clone(),
             property: crate::model::helix_property_name(property),
-            unique: true,
+            unique: false,
         }),
         SourceIndex::Range { label, property } => Some(IndexSpec::NodeEquality {
             label: label.clone(),
@@ -158,6 +161,83 @@ pub fn mirror_spec(index: &SourceIndex) -> Option<IndexSpec> {
             tenant_property: None,
         }),
     }
+}
+
+/// Poll mirrored index builds in the background. A build that blocks (data
+/// Neo4j accepts but the Helix index refuses, e.g. a wrong-length vector) is
+/// aborted with an error log, so its queue cannot backpressure replay forever.
+pub fn watch(
+    sink: Sink,
+    mut builds: Vec<(IndexSpec, Option<String>)>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        builds.retain(|(_, op)| op.is_some());
+        while !builds.is_empty() {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let mut pending = Vec::new();
+            for (spec, op) in builds.drain(..) {
+                let Some(id) = op.as_deref() else { continue };
+                let status = match sink.send(&requests::index_operation(id), false).await {
+                    Ok(response) => find_str(&response, "status").map(str::to_string),
+                    Err(err) => {
+                        tracing::warn!(%err, ?spec, "index status unavailable");
+                        None
+                    }
+                };
+                match status.as_deref() {
+                    Some("succeeded") => tracing::info!(?spec, "mirrored index active"),
+                    Some("aborted") => tracing::warn!(?spec, "mirrored index build aborted"),
+                    Some("blocked") => {
+                        tracing::error!(
+                            ?spec,
+                            operation = id,
+                            "mirrored index build blocked by source data; aborting it"
+                        );
+                        if let Err(err) =
+                            sink.send(&requests::abort_index_operation(id), true).await
+                        {
+                            tracing::error!(%err, operation = id, "aborting blocked index build failed");
+                        }
+                    }
+                    _ => pending.push((spec, op)),
+                }
+            }
+            builds = pending;
+        }
+    })
+}
+
+/// Make mirrored uniqueness constraints unique, once replay is finished and
+/// the source is read-only: drop each non-unique equality index and build
+/// the unique one, waiting for it. Fails if the data has duplicates.
+pub async fn finalize(sink: &Sink, indexes: &[SourceIndex]) -> anyhow::Result<()> {
+    for index in indexes {
+        let SourceIndex::Unique { label, property } = index else {
+            continue;
+        };
+        let property = crate::model::helix_property_name(property);
+        let plain = IndexSpec::NodeEquality {
+            label: label.clone(),
+            property: property.clone(),
+            unique: false,
+        };
+        let response = sink.send(&requests::drop_index(plain), true).await?;
+        if let Some(op) = find_str(&response, "operation_id") {
+            wait(sink, op).await?;
+        }
+        let unique = IndexSpec::NodeEquality {
+            label: label.clone(),
+            property,
+            unique: true,
+        };
+        if let Some(op) = create(sink, unique.clone()).await? {
+            wait(sink, &op)
+                .await
+                .with_context(|| format!("building {unique:?}"))?;
+        }
+        tracing::info!(?unique, "uniqueness constraint active");
+    }
+    Ok(())
 }
 
 /// Start building every mirrored index; returns `(spec, operation id)` pairs.
@@ -211,7 +291,7 @@ mod tests {
                 label: "P".into(),
                 property: "pid".into()
             }),
-            Some(IndexSpec::NodeEquality { unique: true, .. })
+            Some(IndexSpec::NodeEquality { unique: false, .. })
         ));
         assert!(matches!(
             mirror_spec(&SourceIndex::Range {

@@ -102,6 +102,13 @@ fn classify(status: StatusCode, body: &[u8]) -> Failure {
         }
         (409 | 429, _) if retryable => Failure::Retry(detail),
         (429, "" | "rate_limited") => Failure::Retry(detail),
+        // Cloud gateways shed load and wait out failovers before forwarding.
+        (429 | 503, code)
+            if code.eq_ignore_ascii_case("failover_wait_unavailable")
+                || code.eq_ignore_ascii_case("rate_limit_unavailable") =>
+        {
+            Failure::Retry(detail)
+        }
         // A writer that is starting, moving or briefly unready never committed.
         (503, "writer_mode_required" | "database_closed" | "not_ready" | "unavailable") => {
             Failure::Retry(detail)
@@ -225,10 +232,13 @@ impl Sink {
     }
 
     async fn attempt(&self, body: &[u8], durable: bool) -> Result<Value, Failure> {
+        // Every read must see the migrator's own writes, so none may be
+        // served by a lagging Helix Cloud reader replica.
         let mut request = self
             .http
             .post(&self.endpoint)
             .header("content-type", "application/json")
+            .header("x-helix-require-writer", "true")
             .body(body.to_vec());
         if self.config.gzip {
             request = request.header("content-encoding", "gzip");
@@ -362,6 +372,18 @@ mod tests {
                 503,
                 r#"{"error":"writer_fenced_commit_outcome_unknown","msg":"x"}"#
             ),
+            Failure::Final(FinalFailure::Unknown(_))
+        ));
+    }
+
+    #[test]
+    fn gateway_load_shedding_is_retried() {
+        assert!(matches!(
+            class(503, r#"{"error":"FAILOVER_WAIT_UNAVAILABLE","msg":"x"}"#),
+            Failure::Retry(_)
+        ));
+        assert!(matches!(
+            class(503, r#"{"error":"backend_unavailable","msg":"x"}"#),
             Failure::Final(FinalFailure::Unknown(_))
         ));
     }

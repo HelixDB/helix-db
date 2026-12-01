@@ -60,8 +60,6 @@ pub struct SourceSchema {
     pub cdc_mode: Option<String>,
     pub labels: Vec<String>,
     pub rel_types: Vec<String>,
-    /// Highest internal node id + 1 (0 when empty).
-    pub node_id_end: u64,
     pub indexes: Vec<SourceIndex>,
 }
 
@@ -92,9 +90,11 @@ const NODE_RELS: &str = "MATCH (n) WHERE elementId(n) = $eid MATCH (n)-[r]-() \
 fn strings(list: BoltList) -> Vec<String> {
     list.value
         .into_iter()
-        .filter_map(|v| match v {
-            BoltType::String(s) => Some(s.value),
-            _ => None,
+        .filter_map(|v| {
+            let BoltType::String(s) = v else {
+                return None;
+            };
+            Some(s.value)
         })
         .collect()
 }
@@ -119,8 +119,17 @@ impl Source {
         })
     }
 
-    pub fn vectors_mut(&mut self) -> &mut VectorPolicy {
-        &mut self.vectors
+    /// Store every property a Neo4j vector index covers as an f32 vector.
+    pub fn force_index_vectors(&mut self, indexes: &[SourceIndex]) {
+        for index in indexes {
+            let SourceIndex::Vector {
+                label, property, ..
+            } = index
+            else {
+                continue;
+            };
+            self.vectors.force(label.clone(), property.clone());
+        }
     }
 
     async fn rows(&self, q: neo4rs::Query) -> anyhow::Result<Vec<Row>> {
@@ -186,7 +195,6 @@ impl Source {
             )
             .await?,
         );
-        let node_id_end: Option<i64> = self.one("MATCH (n) RETURN max(id(n)) AS m", "m").await?;
         Ok(SourceSchema {
             database_id,
             edition,
@@ -194,7 +202,6 @@ impl Source {
             cdc_mode,
             labels,
             rel_types,
-            node_id_end: node_id_end.map_or(0, |m| m as u64 + 1),
             indexes: self.indexes().await?,
         })
     }
@@ -277,13 +284,18 @@ impl Source {
 
     fn node_from_row(&self, row: &Row) -> anyhow::Result<NodeRecord> {
         let props: BoltMap = row.get("props")?;
+        let labels = strings(row.get("labels")?);
+        let element_id: String = row.get("eid")?;
+        let properties = convert_map(
+            &labels,
+            props.value.iter().map(|(k, v)| (k.value.as_str(), v)),
+            &self.vectors,
+        )
+        .with_context(|| format!("node {element_id}"))?;
         Ok(NodeRecord {
-            element_id: row.get("eid")?,
-            labels: strings(row.get("labels")?),
-            properties: convert_map(
-                props.value.iter().map(|(k, v)| (k.value.as_str(), v)),
-                &self.vectors,
-            )?,
+            element_id,
+            labels,
+            properties,
         })
     }
 
@@ -301,6 +313,7 @@ impl Source {
                 labels: strings(row.get("tl")?),
             },
             properties: convert_map(
+                &[],
                 props.value.iter().map(|(k, v)| (k.value.as_str(), v)),
                 &self.vectors,
             )?,
@@ -366,6 +379,14 @@ impl Source {
             .iter()
             .map(|row| self.rel_from_row(row))
             .collect()
+    }
+
+    /// Highest internal node id + 1 (0 when empty). Read it only after
+    /// capturing the CDC start cursor: a node created between the two reads
+    /// must be either inside the ranges or replayed.
+    pub async fn node_id_end(&self) -> anyhow::Result<u64> {
+        let max: Option<i64> = self.one("MATCH (n) RETURN max(id(n)) AS m", "m").await?;
+        Ok(max.map_or(0, |m| m as u64 + 1))
     }
 
     /// The current CDC cursor.

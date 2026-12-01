@@ -14,6 +14,7 @@ pub struct Stats {
     pub bytes: AtomicU64,
     pub cdc_events: AtomicU64,
     pub rehomed: AtomicU64,
+    pub cdc_rejected: AtomicU64,
     pub ranges_done: AtomicU64,
     pub ranges_total: AtomicU64,
     pub cdc_caught_up: AtomicBool,
@@ -70,6 +71,7 @@ impl Stats {
             rels_missing_endpoint = self.rels_missing_endpoint.load(Relaxed),
             reconciled_rows_skipped = self.reconciled_rows_skipped.load(Relaxed),
             rehomed = self.rehomed.load(Relaxed),
+            cdc_rejected = self.cdc_rejected.load(Relaxed),
             cdc_caught_up = self.cdc_caught_up.load(Relaxed),
             "progress"
         );

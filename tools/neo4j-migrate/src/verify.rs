@@ -37,49 +37,61 @@ impl Report {
     }
 }
 
-/// Expected Helix JSON for a stored value.
-fn expected_json(value: &PropertyValue) -> Value {
-    match value {
-        PropertyValue::Null => Value::Null,
-        PropertyValue::Bool(b) => Value::Bool(*b),
-        PropertyValue::I64(i) | PropertyValue::DateTime(i) => Value::from(*i),
-        PropertyValue::F64(f) => Value::from(*f),
-        PropertyValue::F32(f) => Value::from(*f as f64),
-        PropertyValue::String(s) => Value::from(s.clone()),
-        PropertyValue::Bytes(b) => Value::from(b.clone()),
-        PropertyValue::I64Array(v) => Value::from(v.clone()),
-        PropertyValue::F64Array(v) => Value::from(v.clone()),
-        PropertyValue::F32Array(v) => Value::from(v.iter().map(|f| *f as f64).collect::<Vec<_>>()),
-        PropertyValue::StringArray(v) => Value::from(v.clone()),
-        PropertyValue::Array(v) => Value::from(v.iter().map(expected_json).collect::<Vec<_>>()),
-        PropertyValue::Object(m) => Value::Object(
-            m.iter()
-                .map(|(k, v)| (k.clone(), expected_json(v)))
-                .collect(),
+/// Whether Helix's JSON for a property is exactly the stored value:
+/// integers, datetimes (epoch ms or RFC 3339) and f64 compare exactly; f32
+/// values compare after narrowing the returned number to f32.
+fn matches(expected: &PropertyValue, actual: &Value) -> bool {
+    let f32_of = |v: &Value| v.as_f64().map(|f| f as f32);
+    let all = |items: &[PropertyValue], actual: &Value| {
+        actual.as_array().is_some_and(|a| {
+            a.len() == items.len() && items.iter().zip(a).all(|(e, a)| matches(e, a))
+        })
+    };
+    match expected {
+        PropertyValue::Null => actual.is_null(),
+        PropertyValue::Bool(b) => actual.as_bool() == Some(*b),
+        PropertyValue::I64(i) => actual.as_i64() == Some(*i),
+        PropertyValue::DateTime(ms) => {
+            actual.as_i64() == Some(*ms)
+                || actual
+                    .as_str()
+                    .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                    .is_some_and(|t| t.timestamp_millis() == *ms)
+        }
+        PropertyValue::F64(f) => actual.as_f64() == Some(*f),
+        PropertyValue::F32(f) => f32_of(actual) == Some(*f),
+        PropertyValue::String(text) => actual.as_str() == Some(text),
+        PropertyValue::Bytes(bytes) => all(
+            &bytes
+                .iter()
+                .map(|b| PropertyValue::I64(i64::from(*b)))
+                .collect::<Vec<_>>(),
+            actual,
         ),
-    }
-}
-
-/// Loose equality: numbers within f32 precision; datetimes may come back as
-/// epoch ms or RFC 3339 text.
-fn same(expected: &Value, actual: &Value) -> bool {
-    match (expected, actual) {
-        (Value::Number(e), Value::Number(a)) => {
-            let (e, a) = (
-                e.as_f64().unwrap_or(f64::NAN),
-                a.as_f64().unwrap_or(f64::NAN),
-            );
-            e == a || (e - a).abs() <= 1e-6 * e.abs().max(a.abs()).max(1.0)
-        }
-        (Value::Number(e), Value::String(a)) => chrono::DateTime::parse_from_rfc3339(a)
-            .is_ok_and(|t| Some(t.timestamp_millis()) == e.as_i64()),
-        (Value::Array(e), Value::Array(a)) => {
-            e.len() == a.len() && e.iter().zip(a).all(|(e, a)| same(e, a))
-        }
-        (Value::Object(e), Value::Object(a)) => {
-            e.len() == a.len() && e.iter().all(|(k, v)| a.get(k).is_some_and(|a| same(v, a)))
-        }
-        (e, a) => e == a,
+        PropertyValue::I64Array(v) => all(
+            &v.iter().map(|i| PropertyValue::I64(*i)).collect::<Vec<_>>(),
+            actual,
+        ),
+        PropertyValue::F64Array(v) => all(
+            &v.iter().map(|f| PropertyValue::F64(*f)).collect::<Vec<_>>(),
+            actual,
+        ),
+        PropertyValue::F32Array(v) => actual.as_array().is_some_and(|a| {
+            a.len() == v.len() && v.iter().zip(a).all(|(e, a)| f32_of(a) == Some(*e))
+        }),
+        PropertyValue::StringArray(v) => all(
+            &v.iter()
+                .map(|t| PropertyValue::String(t.clone()))
+                .collect::<Vec<_>>(),
+            actual,
+        ),
+        PropertyValue::Array(items) => all(items, actual),
+        PropertyValue::Object(map) => actual.as_object().is_some_and(|a| {
+            a.len() == map.len()
+                && map
+                    .iter()
+                    .all(|(k, e)| a.get(k).is_some_and(|a| matches(e, a)))
+        }),
     }
 }
 
@@ -90,11 +102,8 @@ fn compare(id: &str, expected: &Properties, actual: Option<&Value>, out: &mut Ve
     };
     for (key, value) in expected {
         let found = &actual[key.as_str()];
-        if !same(&expected_json(value), found) {
-            out.push(format!(
-                "{id}.{key}: neo4j {} vs helix {found}",
-                expected_json(value)
-            ));
+        if !matches(value, found) {
+            out.push(format!("{id}.{key}: neo4j {value:?} vs helix {found}"));
         }
     }
     let extra: Vec<&String> = actual
@@ -108,9 +117,8 @@ fn compare(id: &str, expected: &Properties, actual: Option<&Value>, out: &mut Ve
     }
 }
 
-fn rows_by_id(response: &Value) -> BTreeMap<String, Value> {
-    response["rows"]
-        .as_array()
+fn rows_by_id(rows: &Value) -> BTreeMap<String, Value> {
+    rows.as_array()
         .into_iter()
         .flatten()
         .filter_map(|row| Some((row[NEO4J_ID].as_str()?.to_string(), row.clone())))
@@ -186,7 +194,8 @@ pub async fn run(
     }
     for (label, nodes) in by_label {
         let ids = nodes.iter().map(|n| n.element_id.clone()).collect();
-        let found = rows_by_id(&sink.send(&requests::fetch_nodes(label, ids), false).await?);
+        let found =
+            rows_by_id(&sink.send(&requests::fetch_nodes(label, ids), false).await?["rows"]);
         for node in nodes {
             compare(
                 &node.element_id,
@@ -207,18 +216,50 @@ pub async fn run(
     }
     for (rel_type, rels) in by_type {
         let ids = rels.iter().map(|r| r.element_id.clone()).collect();
-        let found = rows_by_id(
-            &sink
-                .send(&requests::fetch_edges(rel_type, ids), false)
-                .await?,
-        );
+        let response = sink
+            .send(&requests::fetch_edges(rel_type, ids), false)
+            .await?;
+        let found = rows_by_id(&response["rows"]);
+        let ends = rows_by_id(&response["ends"]);
+        let endpoints: BTreeMap<String, Vec<String>> = rels
+            .iter()
+            .flat_map(|r| [&r.start, &r.end])
+            .fold(BTreeMap::new(), |mut acc, e| {
+                acc.entry(policy.primary(&e.labels).to_string())
+                    .or_default()
+                    .push(e.element_id.clone());
+                acc
+            });
+        let resolved: BTreeMap<String, u64> = sink
+            .send(&requests::resolve_nodes(&endpoints), false)
+            .await?
+            .as_object()
+            .into_iter()
+            .flat_map(|vars| vars.values())
+            .flat_map(|rows| rows.as_array().cloned().unwrap_or_default())
+            .filter_map(|row| Some((row[NEO4J_ID].as_str()?.to_string(), row["$id"].as_u64()?)))
+            .collect();
         for rel in rels {
+            let row = found.get(&rel.element_id);
             compare(
                 &rel.element_id,
                 &requests::edge_properties(rel),
-                found.get(&rel.element_id),
+                row,
                 &mut report.sample_mismatches,
             );
+            let Some(row) = row else { continue };
+            let row = ends.get(&rel.element_id).unwrap_or(row);
+            let ends = (row["$from"].as_u64(), row["$to"].as_u64());
+            let expected = (
+                resolved.get(&rel.start.element_id).copied(),
+                resolved.get(&rel.end.element_id).copied(),
+            );
+            if ends != expected || expected.0.is_none() || expected.1.is_none() {
+                report.sample_mismatches.push(format!(
+                    "{}: endpoints {ends:?} in helix, expected {expected:?}",
+                    rel.element_id
+                ));
+            }
         }
     }
     Ok(report)
@@ -230,20 +271,63 @@ mod tests {
 
     #[test]
     fn floats_compare_at_f32_precision() {
-        let expected = expected_json(&PropertyValue::F32Array(vec![0.1, 0.2]));
-        let actual = serde_json::json!([0.1, 0.2]);
-        assert!(same(&expected, &actual));
-        assert!(!same(&expected, &serde_json::json!([0.1, 0.3])));
-        assert!(!same(&expected, &serde_json::json!([0.1])));
+        let expected = PropertyValue::F32Array(vec![0.1, 0.2]);
+        assert!(matches(&expected, &serde_json::json!([0.1, 0.2])));
+        assert!(!matches(&expected, &serde_json::json!([0.1, 0.3])));
+        assert!(!matches(&expected, &serde_json::json!([0.1])));
+    }
+
+    #[test]
+    fn integers_and_f64_compare_exactly() {
+        assert!(matches(
+            &PropertyValue::I64(1_000_000_000),
+            &serde_json::json!(1_000_000_000)
+        ));
+        assert!(!matches(
+            &PropertyValue::I64(1_000_000_000),
+            &serde_json::json!(1_000_000_001)
+        ));
+        assert!(!matches(
+            &PropertyValue::I64(1),
+            &serde_json::json!(1.0000001)
+        ));
+        assert!(!matches(
+            &PropertyValue::F64(0.1),
+            &serde_json::json!(0.10000001)
+        ));
     }
 
     #[test]
     fn datetimes_match_millis_or_rfc3339() {
-        let expected = expected_json(&PropertyValue::DateTime(1_700_000_000_123));
-        assert!(same(&expected, &serde_json::json!(1_700_000_000_123i64)));
-        assert!(same(
+        let expected = PropertyValue::DateTime(1_700_000_000_123);
+        assert!(matches(&expected, &serde_json::json!(1_700_000_000_123i64)));
+        assert!(matches(
             &expected,
             &serde_json::json!("2023-11-14T22:13:20.123Z")
+        ));
+        assert!(!matches(
+            &expected,
+            &serde_json::json!("2023-11-14T22:13:20.124Z")
+        ));
+    }
+
+    #[test]
+    fn nested_values_compare_structurally() {
+        let expected = PropertyValue::object([
+            ("x", PropertyValue::F64(1.0)),
+            ("srid", PropertyValue::I64(7)),
+        ]);
+        assert!(matches(
+            &expected,
+            &serde_json::json!({"x": 1.0, "srid": 7})
+        ));
+        assert!(!matches(
+            &expected,
+            &serde_json::json!({"x": 1.0, "srid": 7, "y": 2})
+        ));
+        assert!(matches(
+            &PropertyValue::StringArray(vec!["a".into()]),
+            &serde_json::json!(["a"])
         ));
     }
 
