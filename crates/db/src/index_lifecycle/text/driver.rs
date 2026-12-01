@@ -72,6 +72,8 @@ struct TextStorageRuntime {
     object_store: Arc<dyn ObjectStore>,
     db_path: String,
     compaction_limits: TextBackfillCompactionLimits,
+    /// The Active-page pointer the compactor took last.
+    compaction_cursor: parking_lot::Mutex<Option<Bytes>>,
 }
 
 /// Fixed upper bound for immutable manifest metadata requests.
@@ -144,6 +146,7 @@ impl TextIndexDriver {
                 object_store,
                 db_path: db_path.into(),
                 compaction_limits: limits.text_compaction(),
+                compaction_cursor: parking_lot::Mutex::new(None),
             }),
             document_limits: limits.active_text_mutation(),
             scan_tuning: IndexLifecycleScanTuning::default(),
@@ -169,6 +172,7 @@ impl crate::index_lifecycle::worker::ActiveTextCompactionDriver for TextIndexDri
             &runtime.object_store,
             &runtime.db_path,
             runtime.compaction_limits,
+            &runtime.compaction_cursor,
         )
         .await
     }

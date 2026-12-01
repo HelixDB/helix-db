@@ -328,12 +328,14 @@ async fn run_case(element_kind: IndexElementKind, source: SubstringSource) {
     let writer = db.lifecycle_test_writer_db().expect("writer storage");
     let limits = crate::config::SearchIndexBackfillLimits::default().text_compaction();
     let mut turns = 0;
+    let cursor = parking_lot::Mutex::new(None);
     while crate::index_lifecycle::text::active_compaction::compact_once(
         writer,
         &db.inner.index_scope_gates,
         db.object_store(),
         db.path(),
         limits,
+        &cursor,
     )
     .await
     .expect("substring compaction succeeds")

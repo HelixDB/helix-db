@@ -409,6 +409,7 @@ async fn validation_head_fixture(
         object_store: store.clone(),
         db_path: database.to_string(),
         compaction_limits: crate::config::SearchIndexBackfillLimits::default().text_compaction(),
+        compaction_cursor: parking_lot::Mutex::new(None),
     };
     (
         db,
@@ -860,6 +861,7 @@ async fn build_upload_classifies_limits_and_encodes_partition_resumes() {
         object_store: object_store.clone(),
         db_path: "text-driver-build-upload-contracts".to_string(),
         compaction_limits: crate::config::SearchIndexBackfillLimits::default().text_compaction(),
+        compaction_cursor: parking_lot::Mutex::new(None),
     };
 
     let blocked_payload = prepare_build_upload(
@@ -1723,6 +1725,7 @@ async fn partition_blocker_retries_once_its_graph_row_is_repaired() {
         object_store: Arc::new(InMemory::new()),
         db_path: "text-driver-partition-repaired-blocker".to_string(),
         compaction_limits: crate::config::SearchIndexBackfillLimits::default().text_compaction(),
+        compaction_cursor: parking_lot::Mutex::new(None),
     };
     let prepared = prepare_partition_step_with_scan_tuning(
         &db,
@@ -2893,6 +2896,7 @@ async fn compaction_preparation_requires_a_claim_and_exhaustion_advances_exactly
         object_store: object_store.clone(),
         db_path: "text-driver-empty-compaction".to_string(),
         compaction_limits: crate::config::SearchIndexBackfillLimits::default().text_compaction(),
+        compaction_cursor: parking_lot::Mutex::new(None),
     };
     let db = open_graph_db("text-driver-empty-compaction", Arc::new(InMemory::new()))
         .await
