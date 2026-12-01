@@ -5,7 +5,8 @@
 //! because the publisher only appends splits and writes entity state, and
 //! one compactor runs at a time (the worker's single compaction task, keyed
 //! by the generation's pointer). The commit re-reads the record, root and
-//! page and replaces its inputs only when every one is still on the page.
+//! page and replaces its inputs only when every one is still on the page,
+//! and returns once applied, before its WAL upload.
 //!
 //! Entity state is read at a snapshot and not observed by the commit: a
 //! document that a later publication supersedes or retires stays in the
@@ -218,7 +219,14 @@ pub(super) async fn compact_page(
     } else {
         transaction.delete(&pointer_key)?;
     }
-    transaction.commit().await?;
+    // Applied, not durable: the commit releases the publication permit
+    // without waiting for its WAL upload. A crash before that upload loses it
+    // whole, with every later commit, and leaves the inputs and the pointer
+    // as they were, so the merge is redone; only its output blob is left
+    // unreferenced, as after any abandoned merge.
+    transaction
+        .commit_with_options(&crate::transaction::CommitDurability::Applied.write_options())
+        .await?;
     tracing::debug!(
         index_id = target.index_id().get(),
         inputs = inputs.len(),
