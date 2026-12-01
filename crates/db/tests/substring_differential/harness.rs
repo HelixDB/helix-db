@@ -466,7 +466,7 @@ async fn advance(db: &HelixDB) -> bool {
 /// A strictly increasing logical wall clock, ten minutes a step, so any
 /// persisted retry deadline has passed by the next step.
 fn logical_now() -> u64 {
-    static START: OnceLock<u64> = OnceLock::new();
+    static START: OnceLock<u64> = const { OnceLock::new() };
     static TICKS: AtomicU64 = AtomicU64::new(0);
     let start = *START.get_or_init(|| {
         u64::try_from(

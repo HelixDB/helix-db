@@ -7154,6 +7154,12 @@ async fn public_query_boundary_answers_post_expansion_filters_with_index_members
         ("a3", node("Attribute", "a3", None, 9)),
         ("n1", node("Note", "n1", Some("B"), 1)),
         ("n2", node("Note", "n2", Some("A"), 5)),
+    ]
+    .into_iter()
+    .fold(batch::write_batch(), |write, (name, entry)| {
+        write.var_as(name, entry)
+    });
+    let seed = [
         ("i1_in_g", edge("i1", "IN_GROUP", "g", None)),
         ("i2_in_g", edge("i2", "IN_GROUP", "g", None)),
         ("i1_a1", edge("i1", "HAS", "a1", Some("B"))),
@@ -7164,9 +7170,7 @@ async fn public_query_boundary_answers_post_expansion_filters_with_index_members
         ("i2_n2", edge("i2", "HAS", "n2", None)),
     ]
     .into_iter()
-    .fold(batch::write_batch(), |write, (name, entry)| {
-        write.var_as(name, entry)
-    });
+    .fold(seed, |write, (name, entry)| write.var_as(name, entry));
     let seed = (0..17_i64).fold(seed, |write, index| {
         let uid = format!("w{index}");
         write
@@ -8197,6 +8201,12 @@ async fn public_write_batches_keep_index_memberships_exact_across_frames_and_wri
         ),
         ("n1", node("Note", "n1", Some("B"), None, 1, "xn1")),
         ("n2", node("Note", "n2", Some("A"), None, 5, "n2")),
+    ]
+    .into_iter()
+    .fold(batch::write_batch(), |write, (name, entry)| {
+        write.var_as(name, entry)
+    });
+    let seed = [
         ("i1_g", edge("i1", "IN_GROUP", "g")),
         ("i2_g", edge("i2", "IN_GROUP", "g")),
         ("i1_a1", edge("i1", "HAS", "a1")),
@@ -8208,9 +8218,7 @@ async fn public_write_batches_keep_index_memberships_exact_across_frames_and_wri
         ("i2_n2", edge("i2", "HAS", "n2")),
     ]
     .into_iter()
-    .fold(batch::write_batch(), |write, (name, entry)| {
-        write.var_as(name, entry)
-    })
+    .fold(seed, |write, (name, entry)| write.var_as(name, entry))
     .returning(Vec::<String>::new());
     answer(QueryRequest::write(seed))
         .await

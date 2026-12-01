@@ -8,6 +8,37 @@ pageType: "Reference"
 <div className="flex flex-wrap gap-2"><Badge color="gray" size="sm">Reference</Badge></div>
 
 <Update
+  label="December 2026"
+  rss={{
+    title: "Docker v0.0.20: substring indexes, grep and regex matching",
+    description: "Exact substring and regex search over String properties, served by a new substring index; faster nested and wide Values projections. Storage version 9 once a substring index is created"
+  }}
+>
+- **Grep and regex matching.** The `grep` step returns rows whose String property matches a literal or regex, with match counts and spans. The `matches` predicate filters on the same patterns, and Cypher `=~` uses the same matcher. Matching is exact, case-sensitive by default, with `(?i)` for case-insensitive; see [Substring indexes](/database/helix-db/query-guides/substring-indexes).
+- **Substring indexes.** `node_substring` and `edge_substring` index one String property or every String property of a label. `contains`, `matches`, `grep` and Cypher `=~` filters read candidates from the index and verify each one, so results match a full scan. On 200K rows under an equality prefilter, a mid-selectivity substring filter went from 1.35 s to 8 ms. Indexed text above 4 MiB in one property fails the write.
+- **Faster `Values` projections.** Nested projections deserialize only the selected values, and wide projections resolve property names once.
+- **Index DDL durability errors are kept.** When a batch applies an early CREATE and a later statement fails, a failed durability wait is reported instead of being hidden by the statement error.
+- **`addE` returns an edge stream** in the Rust, TypeScript and Python SDKs, and `setProperty` / `removeProperty` keep the stream they were called on.
+- **Dependency updates:** rustls 0.23.46 and its TLS dependencies.
+- **Upgrading:** creating the first substring index publishes storage version 9, and v0.0.19 and earlier then refuse the data (`Unsupported index storage version 9`). Stores without a substring index stay at version 8 and can still roll back to v0.0.19. Take a backup before creating one, upgrade every server before the first CREATE, and keep older images out of rollbacks and standbys once it exists.
+</Update>
+
+<Update
+  label="November 2026"
+  rss={{
+    title: "SDKs TypeScript 4.0.0, Rust 4.0.0, Python 0.4.0 and Go v0.4.0, and CLI 3.8.0",
+    description: "Every SDK runs Cypher, sets search consistency and selects a Helix Cloud database; the CLI defaults to Docker v0.0.19"
+  }}
+>
+- **Every SDK runs Cypher.** TypeScript, Rust, Python and Go run and explain statements; see [Cypher](/database/helix-db/query-guides/cypher).
+- **Search consistency is an SDK option** in every SDK; see [Search consistency](/database/helix-db/query-guides/search-consistency).
+- **Rust, Python and Go select a Helix Cloud database** with `with_database_id` (Go: `WithDatabaseID`), which sends `X-Helix-Database-Id` as TypeScript's `withDatabaseId` does.
+- **Typed object fields and nullable parameter types** in the TypeScript, Python and Go parameter schemas.
+- **CLI 3.8.0** defaults to Docker v0.0.19; read its upgrade note below before you move an existing store. `helix query --ts` and `helix chef` install `@helix-db/helix-db@4.0.0`. Projects that saved a `tag` in `helix.toml` keep using it until you change it.
+- **Upgrading:** TypeScript and Rust are major releases. Install the versions in each [SDK setup](/database/helix-db/start-here/sdk-setup/typescript-project-setup) guide, and update your SDK and CLI together.
+</Update>
+
+<Update
   label="November 2026"
   rss={{
     title: "Docker v0.0.19: in-memory vector builds, index drops through compaction and faster opens and searches under a backlog",

@@ -17,9 +17,10 @@ use helix_grep::gram;
 use roaring::RoaringTreemap;
 use tantivy::query::{BooleanQuery, Occur, Query, TermQuery};
 use tantivy::schema::IndexRecordOption;
-use tantivy::{Searcher, Term};
+use tantivy::{DocSet, Searcher, Term};
 
 use crate::error::{HelixDbError, Result};
+use crate::query_resources::{bitmap, Budget};
 use crate::search::substring::split::SubstringSplitFields;
 
 /// Operands of one conjunction a split intersects; the rest only admit more
@@ -303,86 +304,75 @@ pub(super) fn term_pass(
     })
 }
 
-/// The entities of the documents `cut` matches in one split.
+/// Matching documents read between two cancellation checks.
+const POSTINGS_CHECK_DOCS: usize = 4096;
+
+/// The in-`scope` entities of the documents `cut` matches in one split,
+/// admitted under `budget` as they are collected.
+///
+/// The documents are walked here rather than by a Tantivy collector so the
+/// walk stops between bounded steps: once `check` fails (the request's
+/// deadline passed or nobody awaits the result), or once the candidates
+/// outgrow the request's memory budget.
 pub(super) fn postings_pass(
     searcher: &Searcher,
     fields: SubstringSplitFields,
     cut: &GramTree,
-) -> Result<RoaringTreemap> {
-    let (entities, missing) = searcher
-        .search(cut.query(fields).as_ref(), &EntityCollector)
-        .map_err(|error| split_error("collect substring candidates", error))?;
+    scope: &RoaringTreemap,
+    budget: Option<&Budget>,
+    check: impl Fn() -> Result<()>,
+) -> Result<bitmap::Bitmap> {
+    let weight = cut
+        .query(fields)
+        .weight(tantivy::query::EnableScoring::disabled_from_searcher(
+            searcher,
+        ))
+        .map_err(|error| split_error("plan substring candidates", error))?;
+    let mut entities = bitmap::Builder::new(budget)?;
+    let mut missing = 0_u64;
+    let mut buffer = [0; tantivy::COLLECT_BLOCK_BUFFER_LEN];
+    for reader in searcher.segment_readers() {
+        let ids = reader
+            .fast_fields()
+            .u64(crate::search::substring::split::ENTITY_ID_FIELD)
+            .map_err(|error| split_error("open substring entity ids", error))?;
+        let alive = reader.alive_bitset();
+        let mut docs = weight
+            .scorer(reader, 1.0)
+            .map_err(|error| split_error("collect substring candidates", error))?;
+        let mut unchecked = 0;
+        loop {
+            if unchecked >= POSTINGS_CHECK_DOCS {
+                check()?;
+                unchecked = 0;
+            }
+            let filled = docs.fill_buffer(&mut buffer);
+            for &doc in &buffer[..filled] {
+                if alive.is_some_and(|alive| alive.is_deleted(doc)) {
+                    continue;
+                }
+                let Some(entity) = ids.first(doc) else {
+                    missing += 1;
+                    continue;
+                };
+                if scope.contains(entity) {
+                    entities.insert(entity)?;
+                }
+            }
+            if filled < buffer.len() {
+                break;
+            }
+            unchecked += filled;
+        }
+    }
     if missing > 0 {
         return Err(HelixDbError::IndexCatalogCorruption(format!(
             "{missing} substring split documents have no entity_id"
         )));
     }
-    Ok(entities)
+    Ok(entities.finish())
 }
 
 fn split_error(action: &str, error: tantivy::TantivyError) -> HelixDbError {
     HelixDbError::IndexCatalogCorruption(format!("failed to {action}: {error}"))
-}
-
-/// Unscored collector of the `entity_id` of every matching document, and the
-/// count of matching documents without one.
-struct EntityCollector;
-
-struct EntitySegmentCollector {
-    entities: tantivy::columnar::Column<u64>,
-    collected: RoaringTreemap,
-    missing: u64,
-}
-
-impl tantivy::collector::Collector for EntityCollector {
-    type Fruit = (RoaringTreemap, u64);
-    type Child = EntitySegmentCollector;
-
-    fn for_segment(
-        &self,
-        _segment: tantivy::SegmentOrdinal,
-        reader: &tantivy::SegmentReader,
-    ) -> tantivy::Result<Self::Child> {
-        Ok(EntitySegmentCollector {
-            entities: reader
-                .fast_fields()
-                .u64(crate::search::substring::split::ENTITY_ID_FIELD)?,
-            collected: RoaringTreemap::new(),
-            missing: 0,
-        })
-    }
-
-    fn requires_scoring(&self) -> bool {
-        false
-    }
-
-    fn merge_fruits(
-        &self,
-        fruits: Vec<(RoaringTreemap, u64)>,
-    ) -> tantivy::Result<(RoaringTreemap, u64)> {
-        Ok(fruits.into_iter().fold(
-            (RoaringTreemap::new(), 0),
-            |(mut entities, missing), (segment, segment_missing)| {
-                entities |= segment;
-                (entities, missing + segment_missing)
-            },
-        ))
-    }
-}
-
-impl tantivy::collector::SegmentCollector for EntitySegmentCollector {
-    type Fruit = (RoaringTreemap, u64);
-
-    fn collect(&mut self, doc: tantivy::DocId, _score: tantivy::Score) {
-        match self.entities.first(doc) {
-            Some(entity) => {
-                self.collected.insert(entity);
-            }
-            None => self.missing += 1,
-        }
-    }
-
-    fn harvest(self) -> Self::Fruit {
-        (self.collected, self.missing)
-    }
 }

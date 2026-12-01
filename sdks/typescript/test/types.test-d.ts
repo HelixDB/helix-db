@@ -11,6 +11,7 @@ import {
   ReadBatch,
   SqlMappings,
   StatementRequest,
+  Traversal,
   WriteBatch,
   defineParams,
   g,
@@ -188,4 +189,23 @@ export async function sqlApi(client: Client) {
   client.explainSql("SELECT 1", [], {}, 1);
 
   return { response, named, plain, explanation, warmed };
+}
+
+export function mutationStreamStates() {
+  const added: Traversal<"edges", "write"> = g().n(1).addE("LINKS_TO", 2);
+  const edgeSet: Traversal<"edges", "write"> = g().e(1).setProperty("rank", 1);
+  const edgeRemoved: Traversal<"edges", "write"> = g().e(1).removeProperty("rank");
+  const nodeSet: Traversal<"nodes", "write"> = g().n(1).setProperty("rank", 1);
+  const nodeRemoved: Traversal<"nodes", "write"> = g().n(1).removeProperty("rank");
+
+  // @ts-expect-error addE returns the new edges, not the source nodes
+  const addedAsNodes: Traversal<"nodes", "write"> = g().n(1).addE("LINKS_TO", 2);
+
+  // @ts-expect-error setting a property on edges returns those edges
+  const edgeSetAsNodes: Traversal<"nodes", "write"> = g().e(1).setProperty("rank", 1);
+
+  // @ts-expect-error removing a property from edges returns those edges
+  const edgeRemovedAsNodes: Traversal<"nodes", "write"> = g().e(1).removeProperty("rank");
+
+  return { added, edgeSet, edgeRemoved, nodeSet, nodeRemoved, addedAsNodes, edgeSetAsNodes, edgeRemovedAsNodes };
 }

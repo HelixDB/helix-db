@@ -4483,7 +4483,7 @@ The SDKs build the same JSON operation tree that `helix query` sends to
 SDK:
 
 ```bash Rust
-cargo add helix-db@3.0.0 tokio serde_json
+cargo add helix-db@4.0.0 tokio serde_json
 ```
 
 ```bash TypeScript
@@ -4491,7 +4491,7 @@ npm install @helix-db/helix-db@4.0.0
 ```
 
 ```bash Go
-go get github.com/helixdb/helix-db/sdks/go@v0.3.1
+go get github.com/helixdb/helix-db/sdks/go@v0.4.0
 ```
 
 ```bash Python
@@ -4578,7 +4578,7 @@ runtime. See [Embedded database](/database/helix-db/start-here/local-development
 
 Page type: Guide
 
-The `ghcr.io/helixdb/helixdb:v0.0.19` image runs the standalone HelixDB server.
+The `ghcr.io/helixdb/helixdb:v0.0.20` image runs the standalone HelixDB server.
 It supports Linux on amd64 and arm64.
 It exposes the same operation-tree request contract used by Helix Cloud at
 `POST /v2/query`; gateway-only Cloud features are not included.
@@ -4622,12 +4622,14 @@ helix start dev             # add --disk --persist to switch an existing project
 The standalone server accepts queries at `http://localhost:6969/v2/query`.
 
 `helix init` saves the CLI's default image tag in `helix.toml`, and a saved tag wins,
-so `helix update` alone does not upgrade an existing project. Set `tag = "v0.0.19"` in
+so `helix update` alone does not upgrade an existing project. Set `tag = "v0.0.20"` in
 its `[local.dev]` block before starting it.
 
 A newer image can upgrade a persisted database's index storage version the first time it
-opens it, and older images then refuse to open that database. v0.0.19 moves it to version 8,
-which v0.0.18 and earlier refuse, and v0.0.10 moved it past what v0.0.9 and earlier read.
+opens it, and older images then refuse to open that database. v0.0.20 moves it to version 9
+when the database's first substring index is created, which v0.0.19 and earlier refuse;
+v0.0.19 moved it to version 8, which v0.0.18 and earlier refuse, and v0.0.10 moved it past
+what v0.0.9 and earlier read.
 Back up the data before changing the tag if you may need to roll back, and when several
 servers share the storage, upgrade readers before the writer.
 ```bash
@@ -4681,7 +4683,7 @@ Memory mode is selected by leaving `HELIX_DATA_DIR`, `S3_BUCKET`, `GCS_BUCKET` a
 ```bash
 docker run --rm --name helixdb \
   -p 127.0.0.1:6969:8080 \
-  ghcr.io/helixdb/helixdb:v0.0.19
+  ghcr.io/helixdb/helixdb:v0.0.20
 ```
 
 The `127.0.0.1:` prefix publishes the port on host loopback only; see
@@ -4754,7 +4756,7 @@ docker run --rm --name helixdb \
   -p 127.0.0.1:6969:8080 \
   -e HELIX_DATA_DIR=/var/lib/helix \
   --mount type=volume,source=helixdb-data,target=/var/lib/helix \
-  ghcr.io/helixdb/helixdb:v0.0.19
+  ghcr.io/helixdb/helixdb:v0.0.20
 ```
 
 Stop the server with `docker stop helixdb`. Starting a new container with the
@@ -4813,7 +4815,7 @@ services:
       retries: 120
 
   helix:
-    image: ghcr.io/helixdb/helixdb:v0.0.19
+    image: ghcr.io/helixdb/helixdb:v0.0.20
     restart: unless-stopped
     depends_on:
       seaweedfs:
@@ -4923,7 +4925,7 @@ docker run --rm --name helixdb \
   -e HELIX_DISK_CACHE_DIR=/var/cache/helix \
   -e HELIX_DISK_CACHE_BYTES=107374182400 \
   -v /data/helix-cache:/var/cache/helix \
-  ghcr.io/helixdb/helixdb:v0.0.19
+  ghcr.io/helixdb/helixdb:v0.0.20
 ```
 
 In Compose, mount a volume at `/var/cache/helix` on the `helix` service, as the
@@ -5049,8 +5051,8 @@ writer or read-only handle against memory, disk, or S3-compatible object storage
 Install the SDK and its embedded runtime.
 
 ```bash Rust
-# crates.io helix-db 3.0.0 has no `embedded` feature, so build it from the repository.
-cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.7.0 --features embedded
+# The crates.io helix-db crate has no `embedded` feature, so build it from the repository.
+cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.8.0 --features embedded
 ```
 
 ```bash TypeScript
@@ -5058,18 +5060,18 @@ npm install @helix-db/helix-db @helix-db/helix-db-embedded
 ```
 
 ```bash Go
-# Not available: Go v0.3.1 ships no embedded runtime. See below.
+# Not available: Go v0.4.0 ships no embedded runtime. See below.
 ```
 
 ```bash Python
 python -m pip install helix-db helix-db-embedded
 ```
 
-- **Rust** compiles the engine from source; use a current stable toolchain. `v3.7.0` is
-  the CLI release that defaults to image v0.0.16. Its SDK is newer than the crates.io
-  3.0.0 release the [Rust SDK guide](/database/helix-db/start-here/sdk-setup/rust-project-setup)
-  describes.
-- **Go** v0.3.1 publishes no native bindings: `NewEmbeddedClient` and
+- **Rust** compiles the engine from source; use a current stable toolchain. `v3.8.0` is
+  the CLI release that defaults to image v0.0.19. Its SDK matches the crates.io 4.0.0
+  release the [Rust SDK guide](/database/helix-db/start-here/sdk-setup/rust-project-setup)
+  describes, plus the `embedded` feature.
+- **Go** v0.4.0 publishes no native bindings: `NewEmbeddedClient` and
   `NewEmbeddedReaderClient` return `ErrNativeBindingsUnavailable`. Use the Go HTTP
   client with a [local server](/database/helix-db/start-here/local-development/local-server).
 
@@ -5094,7 +5096,7 @@ const client = await Client.embedded({
 ```
 
 ```go Go
-// Go v0.3.1 returns ErrNativeBindingsUnavailable; see Install.
+// Go v0.4.0 returns ErrNativeBindingsUnavailable; see Install.
 client, err := helix.NewEmbeddedClient(
 	helix.DiskSource{Root: "/data/helix", Database: "app"},
 )
@@ -5247,7 +5249,7 @@ const reader = await Client.embeddedReader({
 ```
 
 ```go Go
-// Go v0.3.1 returns ErrNativeBindingsUnavailable; see Install.
+// Go v0.4.0 returns ErrNativeBindingsUnavailable; see Install.
 reader, err := helix.NewEmbeddedReaderClient(
 	helix.DiskSource{Root: "/data/helix", Database: "app"},
 )
@@ -5335,7 +5337,7 @@ filtering, projections, parameters, and search in every language.
 
 Page type: Guide
 
-The published `helix-db` 3.0.0 crate provides the query DSL, request types, async
+The published `helix-db` 4.0.0 crate provides the query DSL, request types, async
 HTTP client, and native graph helpers. The embedded client is not part of the
 crates.io release; see [Embedded runtime](#embedded-runtime).
 
@@ -5344,14 +5346,14 @@ The package is published as `helix-db` and imported as `helix_db`.
 ## Install
 
 ```bash
-cargo add helix-db@3.0.0
+cargo add helix-db@4.0.0
 ```
 
 Or add the dependency directly:
 
 ```toml Cargo.toml
 [dependencies]
-helix-db = "3.0.0"
+helix-db = "4.0.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -5390,9 +5392,10 @@ let request = find_users("acme".to_string(), 25)?;
 let response: serde_json::Value = client.query(request).send().await?;
 ```
 
-For Helix Cloud, add `.with_api_key(Some("<cluster-api-key>"))` and use a
-database-specific gateway URL: the 3.0.0 crate cannot send the `X-Helix-Database-Id`
-header a shared gateway requires. See
+For Helix Cloud, add `.with_api_key(Some("<cluster-api-key>"))`. On a shared gateway, also
+add `.with_database_id(Some("<database-id>"))`, which sends the `X-Helix-Database-Id`
+header the gateway requires (3.0.0 cannot send it; use a database-specific gateway URL
+with that release). See
 [Authentication](/database/helix-db/query-guides/http-api#authentication).
 Request-builder options can require the writer, require a warm read, or control
 durability waiting.
@@ -5414,10 +5417,10 @@ The crates.io release has no `embedded` feature. Depend on the repository instea
 replacing any crates.io `helix-db` dependency:
 
 ```bash
-cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.7.0 --features embedded
+cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.8.0 --features embedded
 ```
 
-This builds the engine from source, and its SDK is newer than 3.0.0. See
+This builds the engine from source; its SDK matches 4.0.0 plus the `embedded` feature. See
 [Embedded database](/database/helix-db/start-here/local-development/embedded-database)
 for storage, cache, and handle configuration.
 
@@ -5530,7 +5533,7 @@ Page type: Guide
 The Go SDK builds the shared operation-tree AST and executes requests through a
 typed HTTP client.
 
-Version `v0.3.1` ships the server query builder and HTTP client. It does not
+Version `v0.4.0` ships the server query builder and HTTP client. It does not
 distribute the native bindings required by embedded execution or native graph
 algorithms.
 
@@ -5540,7 +5543,7 @@ The module path remains `github.com/helixdb/helix-db/sdks/go`; it does not add a
 ## Install
 
 ```bash
-go get github.com/helixdb/helix-db/sdks/go@v0.3.1
+go get github.com/helixdb/helix-db/sdks/go@v0.4.0
 ```
 
 ```go
@@ -5590,7 +5593,7 @@ crash before its WAL upload loses it. The client does not retry conflicts automa
 
 ## Release scope
 
-Use `v0.3.1` with a local or remote Helix server through `/v2/query`. Its native
+Use `v0.4.0` with a local or remote Helix server through `/v2/query`. Its native
 bindings are not published, so `NewEmbeddedClient` and `NewEmbeddedReaderClient`
 return `ErrNativeBindingsUnavailable`, and `Client.Graph` returns
 `ErrNativeGraphUnavailable`. See
@@ -5770,6 +5773,21 @@ Have a feature request? [Let us know on Discord](https://discord.com/invite/2stg
 # Release notes
 
 Page type: Reference
+
+- **Grep and regex matching.** The `grep` step returns rows whose String property matches a literal or regex, with match counts and spans. The `matches` predicate filters on the same patterns, and Cypher `=~` uses the same matcher. Matching is exact, case-sensitive by default, with `(?i)` for case-insensitive; see [Substring indexes](/database/helix-db/query-guides/substring-indexes).
+- **Substring indexes.** `node_substring` and `edge_substring` index one String property or every String property of a label. `contains`, `matches`, `grep` and Cypher `=~` filters read candidates from the index and verify each one, so results match a full scan. On 200K rows under an equality prefilter, a mid-selectivity substring filter went from 1.35 s to 8 ms. Indexed text above 4 MiB in one property fails the write.
+- **Faster `Values` projections.** Nested projections deserialize only the selected values, and wide projections resolve property names once.
+- **Index DDL durability errors are kept.** When a batch applies an early CREATE and a later statement fails, a failed durability wait is reported instead of being hidden by the statement error.
+- **`addE` returns an edge stream** in the Rust, TypeScript and Python SDKs, and `setProperty` / `removeProperty` keep the stream they were called on.
+- **Dependency updates:** rustls 0.23.46 and its TLS dependencies.
+- **Upgrading:** creating the first substring index publishes storage version 9, and v0.0.19 and earlier then refuse the data (`Unsupported index storage version 9`). Stores without a substring index stay at version 8 and can still roll back to v0.0.19. Take a backup before creating one, upgrade every server before the first CREATE, and keep older images out of rollbacks and standbys once it exists.
+
+- **Every SDK runs Cypher.** TypeScript, Rust, Python and Go run and explain statements; see [Cypher](/database/helix-db/query-guides/cypher).
+- **Search consistency is an SDK option** in every SDK; see [Search consistency](/database/helix-db/query-guides/search-consistency).
+- **Rust, Python and Go select a Helix Cloud database** with `with_database_id` (Go: `WithDatabaseID`), which sends `X-Helix-Database-Id` as TypeScript's `withDatabaseId` does.
+- **Typed object fields and nullable parameter types** in the TypeScript, Python and Go parameter schemas.
+- **CLI 3.8.0** defaults to Docker v0.0.19; read its upgrade note below before you move an existing store. `helix query --ts` and `helix chef` install `@helix-db/helix-db@4.0.0`. Projects that saved a `tag` in `helix.toml` keep using it until you change it.
+- **Upgrading:** TypeScript and Rust are major releases. Install the versions in each [SDK setup](/database/helix-db/start-here/sdk-setup/typescript-project-setup) guide, and update your SDK and CLI together.
 
 - **In-memory vector index builds (opt-in).** With `HELIX_VECTOR_BULK_BUILD_MEMORY_BYTES` set (`auto` or a byte count), an unpartitioned vector index is built in memory: 100k 1536-dimension vectors in 34 s instead of 616 s one at a time. Off by default; see [How an index is built](/database/helix-db/query-guides/vector-indexes#how-an-index-is-built) before turning it on.
 - **Dropped indexes are removed by compaction** instead of deleted row by row.
@@ -7060,8 +7078,7 @@ VALUES (?, ?, '2026-07-24');
   node per input row.
 - `addE(label, to, properties)` creates an edge from every current node to every target
   (two sources and three targets make six edges) and returns the new edges, so `count()`
-  counts edges. Rust, TypeScript, and Python type the result as a node stream even
-  though it holds edges.
+  counts edges and edge steps such as `outN` / `out_n` continue from them.
 - Edges are never deduplicated: running the same `addE` twice creates parallel edges
   with different IDs.
 - An empty source stream creates nothing. Otherwise, a target reference that resolves
@@ -9239,6 +9256,75 @@ WHERE r.tenant = 't1'
 RETURN r
 ```
 
+```ts TypeScript
+const needle = () => GrepPattern.literal("timeout").caseInsensitive();
+g().nWithLabel("Resource").where(Predicate.and([
+  Predicate.eq("tenant", "t1"),
+  Predicate.or([
+    Predicate.matches("name", needle()),
+    Predicate.matches("payload", needle()),
+    Predicate.matches("owner", needle()),
+  ]),
+]))
+```
+
+```go Go
+needle := func() helix.GrepPattern { return helix.GrepLiteral("timeout").CaseInsensitive() }
+helix.G().NWithLabel("Resource").Where(helix.PredAnd(
+	helix.PredEq("tenant", "t1"),
+	helix.PredOr(
+		helix.PredMatches("name", needle()),
+		helix.PredMatches("payload", needle()),
+		helix.PredMatches("owner", needle()),
+	),
+))
+```
+
+```python Python
+needle = lambda: GrepPattern.literal("timeout").case_insensitive()
+g().n_with_label("Resource").where(Predicate.and_([
+    Predicate.eq("tenant", "t1"),
+    Predicate.or_([
+        Predicate.matches("name", needle()),
+        Predicate.matches("payload", needle()),
+        Predicate.matches("owner", needle()),
+    ]),
+]))
+```
+
+```json JSON
+{
+  "where": {
+    "input": {
+      "nodes_where": {
+        "predicate": {
+          "eq": { "left": { "property": "$label" }, "right": { "constant": { "string": "Resource" } } }
+        }
+      }
+    },
+    "predicate": {
+      "and": {
+        "predicates": [
+          { "eq": { "left": { "property": "tenant" }, "right": { "constant": { "string": "t1" } } } },
+          {
+            "or": {
+              "predicates": [
+                { "matches": { "value": { "property": "name" },
+                  "pattern": { "literal": { "text": { "value": { "string": "timeout" } }, "case_insensitive": true } } } },
+                { "matches": { "value": { "property": "payload" },
+                  "pattern": { "literal": { "text": { "value": { "string": "timeout" } }, "case_insensitive": true } } } },
+                { "matches": { "value": { "property": "owner" },
+                  "pattern": { "literal": { "text": { "value": { "string": "timeout" } }, "case_insensitive": true } } } }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  }
+}
+```
+
 ## Index the prefilter properties too
 
 Queries usually narrow by equality before they search text, for example by tenant and
@@ -9800,10 +9886,9 @@ Cypher covers.
 
 ## Request eventual search
 
-The SDK options on this page ship in the SDK releases after Rust `helix-db` 3.0.0,
-TypeScript `@helix-db/helix-db` 3.2.0, Go v0.3.1, and Python `helix-db` 0.3.4. Those
-versions cannot set search consistency; send `search_consistency` in a direct HTTP
-request instead.
+The SDK options on this page need Rust `helix-db` 4.0.0, TypeScript `@helix-db/helix-db`
+4.0.0, Go v0.4.0 or Python `helix-db` 0.4.0. Earlier versions cannot set search
+consistency; send `search_consistency` in a direct HTTP request instead.
 
 This read returns the ten `Doc` nodes closest to the query vector and bounds the
 unpublished work each search includes:
@@ -12261,10 +12346,9 @@ specific error before the statement reads or writes anything.
 Cypher as described here is served by local servers running the
 `ghcr.io/helixdb/helixdb:v0.0.13` image or later, and by Helix Cloud gateways.
 
-The SDK examples below require SDKs built from the
-[repository checkout](https://github.com/HelixDB/helix-db). TypeScript 3.2.0,
-Python 0.3.4, Rust 3.0.0, and Go v0.3.1 do not include the Cypher methods.
-With those releases, use the [HTTP API](#over-http) to run and explain statements.
+The SDK examples below need TypeScript 4.0.0, Python 0.4.0, Rust 4.0.0 or Go v0.4.0.
+TypeScript 3.2.0, Python 0.3.4, Rust 3.0.0 and Go v0.3.1 do not include the Cypher methods;
+with those releases, use the [HTTP API](#over-http) to run and explain statements.
 
 ## Run a statement
 
@@ -13600,11 +13684,12 @@ cluster-mode gateway URLs require the API key but reject both database and
 tenant selection headers. Use the endpoint mode shown in the dashboard; do not
 copy headers between the two modes.
 
-The TypeScript SDK (`@helix-db/helix-db` 3.2.0 and later) sends
-`X-Helix-Database-Id` after `client.withDatabaseId("<database-id>")`. The
-published Python, Rust, and Go SDKs do not expose the GA database-selection
-header; use them with a database-specific cluster gateway URL, or use direct
-HTTP for a GA shared gateway.
+Every SDK sends `X-Helix-Database-Id` once you set the database ID:
+`client.withDatabaseId("<database-id>")` in TypeScript 3.2.0 and later,
+`with_database_id` in Rust 4.0.0 and Python 0.4.0, and `WithDatabaseID` in Go
+v0.4.0. Earlier Rust, Python and Go releases do not expose the header; use them
+with a database-specific cluster gateway URL, or use direct HTTP for a GA shared
+gateway.
 
 Create or rotate the cluster key in the Helix Cloud dashboard. Do not put keys
 in source control, agent instructions, `llms.txt`, or catalog manifests.
@@ -14600,8 +14685,9 @@ const client = Client
   .withDatabaseId("<database-id>");
 ```
 
-The released Rust (3.0.0), Python (0.3.4), and Go (v0.3.1) SDKs do not send the header; from
-those languages, call the HTTP API directly:
+Rust 4.0.0 (`with_database_id`), Python 0.4.0 (`with_database_id`) and Go v0.4.0
+(`WithDatabaseID`) send it the same way. Earlier releases of those SDKs (Rust 3.0.0, Python
+0.3.4, Go v0.3.1) do not; from those, or from any other language, call the HTTP API directly:
 
 ```bash
 curl "<endpoint>/v2/query" \
@@ -15939,7 +16025,7 @@ later with `helix update`.
     `PATH`; open a new PowerShell afterwards. To pass options, run it as a script block:
 
     ```powershell
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/HelixDB/helix-db/main/crates/cli/install.ps1))) -Version v3.7.0 -NoPathUpdate
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/HelixDB/helix-db/main/crates/cli/install.ps1))) -Version v3.8.0 -NoPathUpdate
     ```
 
     | Option | Effect |
@@ -15955,7 +16041,7 @@ later with `helix update`.
     `-Version`.
 
     ```bash
-    version=v3.7.0
+    version=v3.8.0
     target=x86_64-unknown-linux-gnu
     mkdir -p "$HOME/.local/bin"
     curl -fsSL -o "$HOME/.local/bin/helix" \
@@ -16011,7 +16097,7 @@ live only in the project's `helix.toml`. See
 
 Page type: Guide
 
-Local development runs the prebuilt `ghcr.io/helixdb/helixdb` server container and exposes the standalone server at `POST /v2/query`. Each instance pins its image tag in `helix.toml` (`v0.0.19` for CLI 3.8.0). By default, storage is in-memory. Use `--disk` when you want persistent local data backed by a CLI-managed SeaweedFS volume.
+Local development runs the prebuilt `ghcr.io/helixdb/helixdb` server container and exposes the standalone server at `POST /v2/query`. Each instance pins its image tag in `helix.toml` (`v0.0.20` for CLI 3.9.0). By default, storage is in-memory. Use `--disk` when you want persistent local data backed by a CLI-managed SeaweedFS volume.
 
 ## Prerequisites
 
@@ -16164,7 +16250,7 @@ Each instance is isolated by container name and host port. `helix add local` alw
 ## Upgrading the server image
 
 `helix update` updates the CLI, not your instances' server image. `helix doctor <instance>` names
-the new CLI's tag; then run `helix start dev --image-version v0.0.19 --persist` (an in-memory
+the new CLI's tag; then run `helix start dev --image-version v0.0.20 --persist` (an in-memory
 instance starts empty). See [Image pinning](/cli/configuration#image-pinning). A newer image can
 upgrade persisted data so older images can no longer open it; back up first, see
 [Start with the CLI](/database/helix-db/start-here/local-development/local-server#start-with-the-cli).
@@ -16363,12 +16449,12 @@ workspace_id = "<workspace-id>"
 [local.dev]
 port = 6969
 image = "ghcr.io/helixdb/helixdb"
-tag = "v0.0.19"
+tag = "v0.0.20"
 
 [local.staging]
 port = 7070
 image = "ghcr.io/helixdb/helixdb"
-tag = "v0.0.19"
+tag = "v0.0.20"
 storage = "s3"
 
 [local.staging.s3]
@@ -16418,7 +16504,7 @@ that every `[enterprise.*]` table shares.
 | --- | --- | --- | --- |
 | `port` | integer | `6969` | Host port mapped to the container's port `8080`. `helix add local` and `helix init local` do not check it against other instances. |
 | `image` | string | `"ghcr.io/helixdb/helixdb"` | Server image repository, without a tag. Set it to run a custom build. |
-| `tag` | string | The CLI's default tag (`v0.0.19` for CLI 3.8.0) | 1 to 128 characters (letters, digits, `_`, `.`, `-`; not starting with `.` or `-`), or `sha256:` plus 64 lowercase hex digits to pin a digest. `latest` pulls on every start. See [Image pinning](#image-pinning). |
+| `tag` | string | The CLI's default tag (`v0.0.20` for CLI 3.9.0) | 1 to 128 characters (letters, digits, `_`, `.`, `-`; not starting with `.` or `-`), or `sha256:` plus 64 lowercase hex digits to pin a digest. `latest` pulls on every start. See [Image pinning](#image-pinning). |
 | `pull` | `"always"`, `"missing"`, or `"never"` | `always` for `latest`, else `missing` | When to pull the server image. `always` needs a successful pull; `never` needs a cached image. An explicit value also applies to the disk-mode SeaweedFS image, which otherwise uses `missing`. |
 | `storage` | `"memory"`, `"disk"`, or `"s3"` | `"memory"` | `memory` loses data when the container stops or restarts. `disk` uses a CLI-managed SeaweedFS volume. `s3` uses `[local.<name>.s3]`. |
 
@@ -16486,7 +16572,7 @@ To move an instance to the image the current CLI ships with:
 2. Start on that tag and save it to `[local.dev]`, or edit `tag` by hand and run `helix start dev`:
 
    ```bash
-   helix start dev --image-version v0.0.19 --persist
+   helix start dev --image-version v0.0.20 --persist
    ```
 
    `helix start` replaces the container, so an in-memory instance starts empty. A newer image
@@ -18417,7 +18503,7 @@ helix start [INSTANCE] [OPTIONS]
 
 ## Behavior
 
-- Runs the `image` and `tag` pinned in `[local.<instance>]` (`ghcr.io/helixdb/helixdb` and `v0.0.19` for CLI 3.8.0), which stay after `helix update`; see [Image pinning](/cli/configuration#image-pinning). `--image-version` and `--pull` override the tag and pull policy for this run.
+- Runs the `image` and `tag` pinned in `[local.<instance>]` (`ghcr.io/helixdb/helixdb` and `v0.0.20` for CLI 3.9.0), which stay after `helix update`; see [Image pinning](/cli/configuration#image-pinning). `--image-version` and `--pull` override the tag and pull policy for this run.
 - `always` requires a successful pull, `missing` uses a cached image when available, and `never` fails if the image is not cached. A failed pull never silently falls back to an older cached image.
 - All required images are resolved before overrides are saved or containers are replaced, so a failed resolution leaves `helix.toml` unchanged. Helix and disk-mode dependencies start by their resolved immutable image IDs.
 - The disk-mode SeaweedFS image defaults to `missing` unless a pull policy is explicitly configured.
@@ -18459,7 +18545,7 @@ helix start dev --disk
 helix start dev --image-version latest
 
 # Move to the image this CLI ships with and save it to helix.toml
-helix start dev --image-version v0.0.19 --persist
+helix start dev --image-version v0.0.20 --persist
 
 # Start using cached images only
 helix start dev --pull never

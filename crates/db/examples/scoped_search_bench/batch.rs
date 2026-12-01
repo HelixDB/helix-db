@@ -358,7 +358,7 @@ fn create_item_body() -> WriteBatch {
 
 /// Links the items of `group` the filter keeps for parameter `probe` to the
 /// node id in parameter `target`, tagging each edge with parameter `req`.
-fn filter_and_link(group: NodeRef, probe: &str) -> Traversal<OnNodes, WriteEnabled> {
+fn filter_and_link(group: NodeRef, probe: &str) -> Traversal<OnEdges, WriteEnabled> {
     g().n(group)
         .out(Some("HAS"))
         .where_(Predicate::and(vec![

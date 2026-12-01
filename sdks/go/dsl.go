@@ -2009,12 +2009,19 @@ func (t *Traversal) ProjectDistinctBindings(projections ...BindingProjection) *T
 }
 func (t *Traversal) EdgeProperties() *Traversal { return t.addTerminal(unitStep("EdgeProperties")) }
 func (t *Traversal) AddN(label string, props Props) *Traversal {
+	// The server requires `properties`, and a nil slice would encode as null.
+	if props == nil {
+		props = Props{}
+	}
 	return t.addWrite(step("AddN", struct {
 		Label      string `json:"label"`
 		Properties Props  `json:"properties"`
 	}{label, props}))
 }
 func (t *Traversal) AddE(label string, to NodeRef, props Props) *Traversal {
+	if props == nil {
+		props = Props{}
+	}
 	return t.addWrite(step("AddE", struct {
 		Label      string  `json:"label"`
 		To         NodeRef `json:"to"`
@@ -2486,6 +2493,10 @@ func (b *ReadBatch) VarAsIf(name string, condition BatchCondition, traversal *Tr
 }
 func (b *ReadBatch) ForEachParam(param string, body *ReadBatch) *ReadBatch {
 	if body != nil {
+		// The body's VarAs calls record their errors on the body, not on b.
+		if body.err != nil && b.err == nil {
+			b.err = body.err
+		}
 		b.queries = append(b.queries, forEachParamEntry(param, body.queries))
 	}
 	return b
@@ -2537,6 +2548,9 @@ func (b *WriteBatch) VarAsIf(name string, condition BatchCondition, traversal *T
 }
 func (b *WriteBatch) ForEachParam(param string, body *WriteBatch) *WriteBatch {
 	if body != nil {
+		if body.err != nil && b.err == nil {
+			b.err = body.err
+		}
 		b.queries = append(b.queries, forEachParamEntry(param, body.queries))
 	}
 	return b
@@ -3096,6 +3110,9 @@ func (q *ReadQueryBuilder) VarAsIf(name string, condition BatchCondition, traver
 }
 func (q *ReadQueryBuilder) ForEachParam(param string, body *ReadBatch) *ReadQueryBuilder {
 	if body != nil {
+		if body.err != nil && q.err == nil {
+			q.err = body.err
+		}
 		q.batch.queries = append(q.batch.queries, forEachParamEntry(param, body.queries))
 	}
 	return q
@@ -3171,6 +3188,9 @@ func (q *WriteQueryBuilder) VarAsIf(name string, condition BatchCondition, trave
 }
 func (q *WriteQueryBuilder) ForEachParam(param string, body *WriteBatch) *WriteQueryBuilder {
 	if body != nil {
+		if body.err != nil && q.err == nil {
+			q.err = body.err
+		}
 		q.batch.queries = append(q.batch.queries, forEachParamEntry(param, body.queries))
 	}
 	return q

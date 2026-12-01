@@ -1150,6 +1150,66 @@ def base_runtime_fixtures() -> list[RuntimeFixture]:
                 .returning(["node_text", "edge_text"])
             ),
         ),
+        (
+            "909-write-mutation-stream-state",
+            QueryRequest.write(
+                write_batch()
+                .var_as(
+                    "source",
+                    g().add_n("ParityStreamState", [("key", PropertyInput.value("source"))]),
+                )
+                .var_as(
+                    "target",
+                    g().add_n("ParityStreamState", [("key", PropertyInput.value("target"))]),
+                )
+                .var_as(
+                    "added_targets",
+                    g()
+                    .n(NodeRef.var("source"))
+                    .add_e(
+                        "STREAM_STATE",
+                        NodeRef.var("target"),
+                        [("rank", PropertyInput.value(1))],
+                    )
+                    .out_n()
+                    .values(["key"]),
+                )
+                .var_as(
+                    "set_sources",
+                    g()
+                    .e_with_label("STREAM_STATE")
+                    .set_property("rank", PropertyInput.value(2))
+                    .in_n()
+                    .values(["key"]),
+                )
+                .var_as("ranks", g().e_with_label("STREAM_STATE").values(["rank"]))
+                .var_as(
+                    "removed_targets",
+                    g()
+                    .e_with_label("STREAM_STATE")
+                    .remove_property("rank")
+                    .out_n()
+                    .values(["key"]),
+                )
+                .var_as(
+                    "set_node_targets",
+                    g()
+                    .n(NodeRef.var("source"))
+                    .set_property("seen", PropertyInput.value(True))
+                    .out("STREAM_STATE")
+                    .values(["key"]),
+                )
+                .returning(
+                    [
+                        "added_targets",
+                        "set_sources",
+                        "ranks",
+                        "removed_targets",
+                        "set_node_targets",
+                    ]
+                )
+            ),
+        ),
         *_grep_runtime_fixtures(),
     ]
 

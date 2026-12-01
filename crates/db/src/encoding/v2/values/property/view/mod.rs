@@ -16,12 +16,14 @@
 //! nesting and reports its own errors, so rows it rejects or reports
 //! differently would no longer fail exactly as `decode_properties` does.
 
+use std::{collections::HashMap, ops::ControlFlow};
+
 use bytes::Bytes;
 use rkyv::{rancor, util::AlignedVec};
 
 use super::{
     property::{ArchivedProperty, Property},
-    property_value::PropertyValue,
+    property_value::{ArchivedPropertyValue, PropertyValue},
     row::PROPERTY_ALIGNMENT,
 };
 use crate::encoding::error::EncodingError;
@@ -117,6 +119,26 @@ enum Storage {
     Copied(Scratch),
 }
 
+/// Query-owned lookup slots, reused for each row of a multi-field projection.
+///
+/// Only names and stored positions are kept, never references into a row. The
+/// caller supplies distinct names in projection order.
+pub(crate) struct Selection<'n> {
+    names: HashMap<&'n str, usize, foldhash::fast::RandomState>,
+    positions: Vec<Option<usize>>,
+}
+
+impl<'n> Selection<'n> {
+    pub(crate) fn new(names: impl ExactSizeIterator<Item = &'n str>) -> Self {
+        let positions = vec![None; names.len()];
+        let names = names
+            .enumerate()
+            .map(|(index, name)| (name, index))
+            .collect();
+        Self { names, positions }
+    }
+}
+
 impl Row {
     /// Validates `data`, copying it into a buffer taken from `buffers` only
     /// when it is not aligned. Fails exactly when
@@ -171,16 +193,83 @@ impl Row {
         unsafe { rkyv::access_unchecked::<rkyv::Archived<Vec<Property>>>(bytes) }.as_slice()
     }
 
-    /// The value of the first property named `name`, deserialized alone.
-    pub(crate) fn value(&self, name: &str) -> Result<Option<PropertyValue>, EncodingError> {
-        self.properties()
+    /// The first property named exactly `path`, otherwise a dotted walk from
+    /// the first property named by its first segment through nested objects.
+    /// Only the selected value is deserialized. Empty segments and non-object
+    /// intermediates have no value.
+    pub(crate) fn value(&self, path: &str) -> Result<Option<PropertyValue>, EncodingError> {
+        let properties = self.properties();
+        let value = properties
             .iter()
-            .find(|property| property.name.as_str() == name)
-            .map(|property| {
-                rkyv::deserialize::<PropertyValue, rancor::Error>(&property.value)
+            .find(|property| property.name.as_str() == path)
+            .map(|property| &property.value)
+            .or_else(|| {
+                let (first, rest) = path
+                    .split_once('.')
+                    .filter(|(first, _)| !first.is_empty())?;
+                let mut value = &properties
+                    .iter()
+                    .find(|property| property.name.as_str() == first)?
+                    .value;
+                for segment in rest.split('.') {
+                    if segment.is_empty() {
+                        return None;
+                    }
+                    let ArchivedPropertyValue::Object(values) = value else {
+                        return None;
+                    };
+                    // Match the full decoder's traversal, including missing
+                    // children and duplicate or out-of-order keys accepted by
+                    // validation. The last matching entry wins.
+                    let mut selected = None;
+                    values.visit(|key, value| {
+                        if key.as_str() == segment {
+                            selected = Some(std::ptr::from_ref(value));
+                        }
+                        ControlFlow::<()>::Continue(())
+                    });
+                    // SAFETY: The visitor supplied a reference into this row's
+                    // validated, immutable archive. The row still owns those
+                    // bytes, and neither the visit nor this walk changes them.
+                    value = unsafe { &*selected? };
+                }
+                Some(value)
+            });
+        value
+            .map(|value| {
+                rkyv::deserialize::<PropertyValue, rancor::Error>(value)
                     .map_err(|error| EncodingError::Rkyv(error.to_string()))
             })
             .transpose()
+    }
+
+    /// Resolve the selected names together, retaining the first stored match.
+    /// Stops once every name is found; missing names scan to the end. Values
+    /// are deserialized lazily, in projection order, just as with `value`.
+    pub(crate) fn selected_values<'a>(
+        &'a self,
+        selection: &'a mut Selection<'_>,
+    ) -> impl Iterator<Item = Result<Option<PropertyValue>, EncodingError>> + 'a {
+        selection.positions.fill(None);
+        let mut remaining = selection.names.len();
+        let properties = self.properties();
+        for (position, property) in properties.iter().enumerate() {
+            let Some(&index) = selection.names.get(property.name.as_str()) else {
+                continue;
+            };
+            if selection.positions[index].is_none() {
+                selection.positions[index] = Some(position);
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        selection.positions.iter().map(move |position| {
+            position
+                .map(|position| deserialize_value(&properties[position]))
+                .transpose()
+        })
     }
 
     /// Every property, exactly as [`super::decode_properties`] returns them.
@@ -195,6 +284,11 @@ impl Row {
         };
         buffers.0.push(copy);
     }
+}
+
+fn deserialize_value(property: &ArchivedProperty) -> Result<PropertyValue, EncodingError> {
+    rkyv::deserialize::<PropertyValue, rancor::Error>(&property.value)
+        .map_err(|error| EncodingError::Rkyv(error.to_string()))
 }
 
 fn deserialize_property(property: &ArchivedProperty) -> Result<Property, EncodingError> {
