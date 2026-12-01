@@ -25,6 +25,14 @@ use crate::index_lifecycle::queue::producer::{QueuedMutationCollector, StagedQue
 /// A row left without such a merge takes the dependency at commit, so every
 /// other read of this kind keeps its serializable meaning. An absent row
 /// always does: no delete protects the claim that it does not exist.
+///
+/// The same sets answer later existence checks in this transaction, so a node
+/// row is read at most once however many steps check it. The transaction's
+/// snapshot never moves, so only its own writes can change an answer: every
+/// node row write passes through
+/// [`MutationIndexContext::stage_property_row`], which forgets that node. Its
+/// dependency goes with it, and loses nothing: a written key always
+/// conflicts with a concurrent commit to it, as the dependency would have.
 #[derive(Default)]
 struct ExistenceReads {
     present: BTreeSet<u64>,
@@ -46,12 +54,26 @@ impl ExistenceReads {
     const fn bytes(entries: usize) -> usize {
         entries.saturating_mul(size_of::<[usize; 24]>())
     }
+
+    /// Whether `node_id` exists, if a read since its last write says so.
+    fn known(&self, node_id: u64) -> Option<bool> {
+        match (
+            self.present.contains(&node_id),
+            self.absent.contains(&node_id),
+        ) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            (false, false) => None,
+            (true, true) => unreachable!("node {node_id} was read both present and absent"),
+        }
+    }
 }
 
 /// Index state that is valid for exactly one graph mutation transaction.
 #[derive(Debug)]
 pub(crate) struct MutationIndexContext {
-    pub(super) property_writes: super::property_writes::Pending,
+    /// Written only through [`Self::stage_property_row`].
+    property_writes: super::property_writes::Pending,
     _scope_permit: Option<crate::index_lifecycle::IndexScopeMutationPermit>,
     active: crate::index_lifecycle::mutation_catalog::ActiveMutationCatalog,
     secondary: crate::index_lifecycle::secondary::SecondaryMutationSet,
@@ -230,6 +252,42 @@ impl MutationIndexContext {
                 reads.absent.insert(node_id);
             }
         });
+    }
+
+    /// Whether `node_id` exists in this transaction's view, if a recorded
+    /// read since this transaction last wrote its row says so.
+    pub(super) fn known_node_existence(&self, node_id: u64) -> Option<bool> {
+        self.existence_reads.lock().known(node_id)
+    }
+
+    /// Property rows this transaction has staged.
+    #[cfg(test)]
+    pub(super) const fn pending_property_writes(&self) -> &super::property_writes::Pending {
+        &self.property_writes
+    }
+
+    /// Stages one authoritative property row: `Some` puts it, `None` deletes
+    /// it. A node row write forgets what earlier reads said about the node,
+    /// so the next existence check reads the row again.
+    pub(super) fn stage_property_row(
+        &mut self,
+        transaction: &impl crate::transaction::Mutation,
+        scope: keys::scope::DataScope,
+        entity: crate::index_lifecycle::graph_mutation::GraphEntity,
+        value: Option<crate::query_resources::properties::Encoded>,
+        budget: Option<&crate::query_resources::Budget>,
+    ) -> Result<(), crate::HelixDbError> {
+        self.property_writes
+            .stage(transaction, scope, entity, value, budget)?;
+        match entity {
+            crate::index_lifecycle::graph_mutation::GraphEntity::Node(id) => {
+                let reads = self.existence_reads.get_mut();
+                reads.present.remove(&id.get());
+                reads.absent.remove(&id.get());
+            }
+            crate::index_lifecycle::graph_mutation::GraphEntity::Edge(_) => {}
+        }
+        Ok(())
     }
 
     /// Takes the nodes whose existence reads no adjacency merge protects,

@@ -221,7 +221,7 @@ impl<'db> ExecutionContext<'db> {
         )?;
         let encoded = property_row.write_payload();
         index_context.maintain_graph_indexes(transition, self.row_memory.as_ref())?;
-        index_context.property_writes.stage(
+        index_context.stage_property_row(
             txn,
             self.tenant_scope,
             GraphEntity::edge(edge.edge_id),
@@ -285,7 +285,7 @@ impl<'db> ExecutionContext<'db> {
             .expect("a replacement transition has an after row")
             .clone();
         index_context.maintain_graph_indexes(transition, self.row_memory.as_ref())?;
-        index_context.property_writes.stage(
+        index_context.stage_property_row(
             txn,
             self.tenant_scope,
             GraphEntity::edge(edge_id),
@@ -349,7 +349,7 @@ impl<'db> ExecutionContext<'db> {
             .expect("a replacement transition has an after row")
             .clone();
         index_context.maintain_graph_indexes(transition, self.row_memory.as_ref())?;
-        index_context.property_writes.stage(
+        index_context.stage_property_row(
             txn,
             self.tenant_scope,
             GraphEntity::edge(edge_id),
@@ -656,7 +656,7 @@ impl<'db> ExecutionContext<'db> {
         }
         crate::search::stage_delete_edge_endpoints_scoped(txn, edge_id, self.tenant_scope).await?;
         index_context.maintain_graph_indexes(transition, self.row_memory.as_ref())?;
-        index_context.property_writes.stage(
+        index_context.stage_property_row(
             txn,
             self.tenant_scope,
             GraphEntity::edge(edge_id),
