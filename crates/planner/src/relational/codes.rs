@@ -114,6 +114,10 @@ pub mod detail {
         INVALID_PATTERN_LOOKUP = "invalid_pattern_lookup",
         INVALID_PATTERN_ORDER = "invalid_pattern_order",
         INVALID_PROPERTY_TYPE = "invalid_property_type",
+        /// A `=~` pattern is not a valid regular expression: `syntax_error` at
+        /// compile time for a literal pattern, `argument_error` at runtime for
+        /// a computed or parameter pattern.
+        INVALID_REGEX = "invalid_regex",
         INVALID_RELATIONSHIP_PATTERN = "invalid_relationship_pattern",
         INVALID_RELATIONSHIP_SLOT = "invalid_relationship_slot",
         INVALID_SCHEMA = "invalid_schema",

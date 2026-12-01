@@ -1,6 +1,6 @@
 # Cypher and SQL SDK runtime contract
 
-`runtime.json` contains twenty-four ordered cases, with independently authored
+`runtime.json` contains twenty-six ordered cases, with independently authored
 expected results. Each SDK executes the same query text and parameters through its
 public Cypher method, or its SQL method for a case marked `"language": "sql"`; a
 SQL case may give `parameters` as a list and `mappings` as in `POST /v2/sql`.
@@ -17,6 +17,9 @@ and aggregate-argument errors followed by an independent rollback observation. T
 SQL cases insert nodes and a relationship from positional and named parameters,
 read them through a join, reject a connected-node delete, update with `RETURNING`,
 aggregate empty input (where `SUM` is null), and reject a subquery at compile time.
+The last two cases cover the `=~` regular-expression operator: full-match,
+`(?i)` and Unicode semantics with null and non-string operands, and an invalid
+pattern parameter that must fail with `argument_error:runtime:invalid_regex`.
 Aggregate results above the JavaScript safe-integer range must retain their
 lossless tags through every client. Graph IDs
 are compared using fixture identities only after checking canonical unsigned
@@ -41,7 +44,7 @@ Run the existing SDK parity command from `sdks/typescript`:
 HELIX_TELEMETRY_LEVEL=off HELIX_NO_UPDATE_CHECK=1 npm run test:parity
 ```
 
-The command retains the separate 248-request and 233-runtime DSL denominators.
+The command retains the separate 255-request and 239-runtime DSL denominators.
 Set `HELIX_PYTHON` to a supported Python executable when the system default is
 older than the SDK requires. Native build tools and language dependencies must
 already be available. All servers bind to loopback; temporary databases and

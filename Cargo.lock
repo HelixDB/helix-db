@@ -1293,6 +1293,7 @@ dependencies = [
  "helix-ast",
  "helix-cypher",
  "helix-db-testkit",
+ "helix-grep",
  "helix-metrics",
  "helix-planner",
  "helix-value-semantics",
@@ -2182,6 +2183,7 @@ name = "helix-cypher"
 version = "0.1.0"
 dependencies = [
  "helix-ast",
+ "helix-grep",
  "helix-planner",
  "proptest",
  "serde",
@@ -2249,6 +2251,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "helix-grep"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "helix-metrics"
 version = "0.1.1"
 dependencies = [
@@ -2292,6 +2303,7 @@ dependencies = [
  "chrono",
  "criterion 0.8.2",
  "helix-ast",
+ "helix-grep",
  "helix-value-semantics",
  "proptest",
  "serde",

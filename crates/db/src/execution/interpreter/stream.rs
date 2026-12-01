@@ -6,6 +6,8 @@ mod aggregate;
 mod bounds;
 mod eval;
 mod filter;
+mod grep;
+mod grep_matchers;
 mod membership_cache;
 mod order;
 mod projection;
@@ -21,10 +23,13 @@ mod tests;
 ///
 /// The value comes from `helix_planner::cost::RECORD_BATCH_ROWS`, so pricing
 /// and execution batch alike.
-const RECORD_BATCH_ROWS: usize = helix_planner::cost::RECORD_BATCH_ROWS as usize;
+pub(in crate::execution::interpreter) const RECORD_BATCH_ROWS: usize =
+    helix_planner::cost::RECORD_BATCH_ROWS as usize;
 
 pub(super) use self::eval::property_value_is_in;
 pub(super) use self::filter::{MembershipCursor, RowDecision};
+pub(super) use self::grep::GrepBatches;
+pub(super) use self::grep_matchers::GrepMatchers;
 pub(super) use self::membership_cache::PreparedMemberships;
 pub(super) use self::values::ast_to_db_value;
 

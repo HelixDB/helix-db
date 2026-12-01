@@ -864,6 +864,7 @@ impl<'source> Parser<'source> {
             (">=", B::GreaterEqual, 4),
             ("IN", B::In, 5),
             ("CONTAINS", B::Contains, 5),
+            ("=~", B::RegexMatch, 5),
             ("+", B::Add, 6),
             ("-", B::Subtract, 6),
             ("*", B::Multiply, 7),

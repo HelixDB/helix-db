@@ -160,6 +160,17 @@ fn stream_op(kind: logical::StreamPipelineOpKind) -> logical::StreamPipelineOp {
                 k: ir::SearchLimitPlan::Literal(std::num::NonZeroUsize::MIN),
             }),
         },
+        logical::StreamPipelineOpKind::Grep => logical::StreamPipelineOp::Grep {
+            plan: Box::new(
+                ir::GrepPlan::new(
+                    catalog::ElementKind::Node,
+                    "Doc",
+                    "body",
+                    &helix_ast::grep::GrepPattern::literal("needle"),
+                )
+                .unwrap(),
+            ),
+        },
         logical::StreamPipelineOpKind::Variable => logical::StreamPipelineOp::Variable {
             op: logical::PureStreamVariableOp::Within(ir::NonEmptyString::new("allowed").unwrap()),
         },

@@ -429,7 +429,7 @@ fn binary_precedence(operator: r::Binary) -> u8 {
         B::Equal | B::NotEqual | B::Less | B::LessEqual | B::Greater | B::GreaterEqual => {
             COMPARISON
         }
-        B::In | B::StartsWith | B::EndsWith | B::Contains => MEMBERSHIP,
+        B::In | B::StartsWith | B::EndsWith | B::Contains | B::RegexMatch => MEMBERSHIP,
         B::Add | B::Subtract => 6,
         B::Multiply | B::Divide | B::Modulo => 7,
         B::Power => 8,
@@ -455,6 +455,7 @@ fn binary_symbol(operator: r::Binary) -> &'static str {
         B::StartsWith => "STARTS WITH",
         B::EndsWith => "ENDS WITH",
         B::Contains => "CONTAINS",
+        B::RegexMatch => "=~",
     }
 }
 

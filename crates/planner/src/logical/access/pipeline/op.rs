@@ -65,6 +65,12 @@ pub enum StreamPipelineOp {
         /// Node- or edge-bound search plan.
         plan: Box<ir::RestrictedTextSearchPlan>,
     },
+    /// Row-preserving exact-text or regex filter that annotates kept rows
+    /// with `$match_count` and `$matches`.
+    Grep {
+        /// Grep plan.
+        plan: Box<ir::GrepPlan>,
+    },
     /// Side-effect-free stream variable operation.
     Variable {
         /// Variable operation.
@@ -103,6 +109,8 @@ pub enum StreamPipelineOpKind {
     VectorSearch,
     /// `StreamPipelineOp::TextSearch`.
     TextSearch,
+    /// `StreamPipelineOp::Grep`.
+    Grep,
     /// `StreamPipelineOp::Variable`.
     Variable,
     /// `StreamPipelineOp::VariableWrite`.
@@ -113,7 +121,7 @@ pub enum StreamPipelineOpKind {
 
 impl StreamPipelineOpKind {
     /// All stream-pipeline operator families.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Filter,
         Self::IndexMembership,
         Self::Window,
@@ -124,6 +132,7 @@ impl StreamPipelineOpKind {
         Self::Expand,
         Self::VectorSearch,
         Self::TextSearch,
+        Self::Grep,
         Self::Variable,
         Self::VariableWrite,
         Self::Distinct,
@@ -144,6 +153,7 @@ impl StreamPipelineOp {
             Self::Expand { .. } => StreamPipelineOpKind::Expand,
             Self::VectorSearch { .. } => StreamPipelineOpKind::VectorSearch,
             Self::TextSearch { .. } => StreamPipelineOpKind::TextSearch,
+            Self::Grep { .. } => StreamPipelineOpKind::Grep,
             Self::Variable { .. } => StreamPipelineOpKind::Variable,
             Self::VariableWrite { .. } => StreamPipelineOpKind::VariableWrite,
             Self::Distinct => StreamPipelineOpKind::Distinct,
@@ -153,7 +163,9 @@ impl StreamPipelineOp {
     /// Effect introduced by this pipeline operator.
     pub const fn effect(&self) -> properties::EffectKind {
         match self {
-            Self::VectorSearch { .. } | Self::TextSearch { .. } => {
+            // Grep adds row annotations a later filter may read, so filters
+            // must not commute across it.
+            Self::VectorSearch { .. } | Self::TextSearch { .. } | Self::Grep { .. } => {
                 properties::EffectKind::OrderSensitive
             }
             Self::VariableWrite { .. } => properties::EffectKind::Barrier,
@@ -246,6 +258,17 @@ mod tests {
                 }),
             },
             variants_text_search(),
+            StreamPipelineOp::Grep {
+                plan: Box::new(
+                    ir::GrepPlan::new(
+                        crate::catalog::ElementKind::Node,
+                        "Paragraph",
+                        "text",
+                        &helix_ast::grep::GrepPattern::regex("a+"),
+                    )
+                    .unwrap(),
+                ),
+            },
             StreamPipelineOp::Variable {
                 op: PureStreamVariableOp::Bind(variable("row")),
             },

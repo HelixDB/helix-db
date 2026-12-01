@@ -501,6 +501,10 @@ pub enum HelixDbError {
         /// Parameter name.
         name: String,
     },
+    /// A grep pattern supplied at execution (a request parameter) is not a
+    /// string, is malformed, or can match the empty string.
+    #[error("Invalid grep pattern: {0}")]
+    InvalidGrepPattern(String),
 
     /// Query planning failed before execution started.
     #[error("planner error: {0}")]
@@ -770,6 +774,7 @@ impl HelixDbError {
             Self::InvalidVectorConfig(_) => error_code::QueryErrorCode::InvalidVectorConfiguration,
             Self::Query(_) => error_code::QueryErrorCode::InvalidQuery,
             Self::UnboundParameter { .. } => error_code::QueryErrorCode::UnboundParameter,
+            Self::InvalidGrepPattern(_) => error_code::QueryErrorCode::InvalidGrepPattern,
             Self::Planner(error) => error.error_code(),
             Self::InvalidQueryJson(_) => error_code::QueryErrorCode::InvalidQueryJson,
             Self::WriterModeRequired { .. } => error_code::QueryErrorCode::WriterModeRequired,
@@ -1058,6 +1063,10 @@ mod tests {
             (
                 HelixDbError::QueryCancelledByReaderRetirement,
                 Code::QueryCancelledByReaderRetirement,
+            ),
+            (
+                HelixDbError::InvalidGrepPattern("unclosed group".to_string()),
+                Code::InvalidGrepPattern,
             ),
             (HelixDbError::InvalidNodeId(0), Code::InvalidNodeId),
             (HelixDbError::NodeNotFound(1), Code::NodeNotFound),

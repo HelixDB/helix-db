@@ -272,6 +272,7 @@ fn append_window(
         logical::StreamPipelineOp::Order { .. } => Ok(window),
         logical::StreamPipelineOp::Filter { .. }
         | logical::StreamPipelineOp::IndexMembership { .. }
+        | logical::StreamPipelineOp::Grep { .. }
         | logical::StreamPipelineOp::Expand { .. }
         | logical::StreamPipelineOp::VectorSearch { .. }
         | logical::StreamPipelineOp::TextSearch { .. }
@@ -311,6 +312,15 @@ fn fold_cursor(
             }
             logical::StreamPipelineOp::VariableWrite { .. } => {
                 return Err(rejection("count_cursor_crossed_variable_write_barrier"));
+            }
+            // Counting grep rows runs the step itself: there is no index to
+            // count matches from.
+            logical::StreamPipelineOp::Grep { plan } => {
+                flush_positioned_window!();
+                cursor = exec::ExecCountCursorPlan::Grep {
+                    input: Box::new(cursor),
+                    plan: plan.clone(),
+                };
             }
             logical::StreamPipelineOp::Filter { predicate } => {
                 flush_positioned_window!();
@@ -2087,7 +2097,8 @@ fn cursor_cost(
                         .serial(storage.secondary_set_operation(storage.default_unknown_scan_rows))
                 })
         }
-        exec::ExecCountCursorPlan::Filter { input, .. } => cursor_cost(input, stats, storage)
+        exec::ExecCountCursorPlan::Filter { input, .. }
+        | exec::ExecCountCursorPlan::Grep { input, .. } => cursor_cost(input, stats, storage)
             .serial(storage.stored_predicate_filter(storage.default_unknown_scan_rows)),
         exec::ExecCountCursorPlan::IndexMembership { input, plan } => {
             // A count cursor proves no bound on its input and prices every
@@ -2179,6 +2190,7 @@ fn count_id_set(cursor: &exec::ExecCountCursorPlan) -> bool {
             | C::EdgeAuthoritativeScan(exec::ExecEdgeAuthoritativeScanPredicate::Predicate(_))
             | C::Filter { .. }
             | C::IndexMembership { .. }
+            | C::Grep { .. }
             | C::Window { .. }
             | C::Order { .. }
             | C::Expand { .. }

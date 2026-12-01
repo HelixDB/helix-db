@@ -67,6 +67,8 @@ fn validate_ast_context(root: &AstNode, scope: NativeAstScope) -> Result<(), err
         | AstNode::EdgeHasLabel { input, .. }
         | AstNode::TextSearchNodesWithin { input, .. }
         | AstNode::TextSearchEdgesWithin { input, .. }
+        | AstNode::GrepNodesWithin { input, .. }
+        | AstNode::GrepEdgesWithin { input, .. }
         | AstNode::VectorSearchNodesWithin { input, .. }
         | AstNode::VectorSearchEdgesWithin { input, .. }
         | AstNode::Limit { input, .. }
@@ -323,6 +325,8 @@ fn validate_after_bind_with_context(
         | AstNode::Without { input, .. }
         | AstNode::TextSearchNodesWithin { input, .. }
         | AstNode::TextSearchEdgesWithin { input, .. }
+        | AstNode::GrepNodesWithin { input, .. }
+        | AstNode::GrepEdgesWithin { input, .. }
         | AstNode::VectorSearchNodesWithin { input, .. }
         | AstNode::VectorSearchEdgesWithin { input, .. }
         | AstNode::Limit { input, .. }

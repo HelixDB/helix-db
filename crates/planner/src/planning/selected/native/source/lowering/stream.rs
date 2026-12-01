@@ -21,6 +21,12 @@ impl SourcePredicatePlan {
     ) -> Result<Self, error::PlannerError> {
         ir::PredicatePlan::validate(predicate)?;
         let specialized = parameter_specialization::predicate(ctx, predicate)?;
+        // Specialization can turn a pattern parameter into literal text the
+        // grep matcher rejects. Checking the specialized tree here keeps the
+        // pruned and label-scoped plans below valid by construction.
+        if specialized != *predicate {
+            ir::PredicatePlan::validate(&specialized)?;
+        }
         // Pruning borrows the specialized predicate; when it keeps the whole
         // tree, that tree moves into the plan rather than being copied.
         let (pruned, label) = match analysis::prune_borrowed(&specialized)? {

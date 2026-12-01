@@ -103,6 +103,7 @@ impl From<HelixDbError> for HelixError {
             },
             HelixDbError::Query(_)
             | HelixDbError::UnboundParameter { .. }
+            | HelixDbError::InvalidGrepPattern(_)
             | HelixDbError::InvalidQueryJson(_)
             | HelixDbError::Encoding(EncodingError::InvalidTenantId(_))
             | HelixDbError::IndexBusy { .. }

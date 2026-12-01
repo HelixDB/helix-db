@@ -283,6 +283,8 @@ impl<'db> ExecutionContext<'db> {
             // serially), so a shared snapshot of the parent's sets would never
             // be read.
             prepared_memberships: super::stream::PreparedMemberships::default(),
+            grep_matchers: Arc::clone(&self.grep_matchers),
+            cypher_regexes: Arc::clone(&self.cypher_regexes),
             search_consistency: self.search_consistency,
             commit_durability: self.commit_durability,
             durable_wait_limit: self.durable_wait_limit,

@@ -1,6 +1,7 @@
 //! Recursive expression and predicate validation.
 
 use helix_ast::expr::{Expr, Predicate};
+use helix_ast::value::{PropertyInput, PropertyValue};
 
 use super::error::{ExprPlanError, NameField, PredicateSetOp};
 
@@ -63,6 +64,34 @@ pub(super) fn validate_predicate(predicate: &Predicate) -> Result<(), ExprPlanEr
             validate_expr(value)?;
             validate_expr(min)?;
             validate_expr(max)
+        }
+        // Literal pattern text is checked with the grep matcher here. Text from
+        // any other expression, such as a request parameter, is checked by the
+        // same matcher when it is evaluated, so a bad parameter is an error
+        // result, never a planner panic.
+        Predicate::Matches { value, pattern } => {
+            validate_expr(value)?;
+            let (kind, text, case_insensitive) = super::super::GrepPatternKind::split(pattern);
+            let literal = match text {
+                PropertyInput::Value(literal) | PropertyInput::Expr(Expr::Constant(literal)) => {
+                    literal
+                }
+                PropertyInput::Expr(expr) => return validate_expr(expr),
+            };
+            let PropertyValue::String(text) = literal else {
+                return Err(ExprPlanError::InvalidGrepPattern {
+                    message: "pattern text must be a string".to_owned(),
+                });
+            };
+            helix_grep::Matcher::compile(helix_grep::Pattern {
+                kind: kind.into(),
+                text,
+                case_insensitive,
+            })
+            .map(drop)
+            .map_err(|helix_grep::GrepError::InvalidPattern(message)| {
+                ExprPlanError::InvalidGrepPattern { message }
+            })
         }
         Predicate::HasKey { property }
         | Predicate::IsNull { property }

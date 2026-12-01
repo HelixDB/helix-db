@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 
 use helix_ast::expr::{CompareOp, Expr, Predicate};
-use helix_ast::value::PropertyValue;
+use helix_ast::value::{PropertyInput, PropertyValue};
 
 use super::values::{
     property_value_has_reflexive_equality, property_value_ordering, property_values_equal,
@@ -39,6 +39,25 @@ pub(super) fn static_predicate_value(predicate: &Predicate) -> Option<bool> {
             })
         }
         Predicate::IsIn { value, values } => static_in_value(value, values),
+        Predicate::Matches { value, pattern } => {
+            let (kind, text, case_insensitive) = crate::ir::GrepPatternKind::split(pattern);
+            let (
+                Expr::Constant(PropertyValue::String(value)),
+                PropertyInput::Value(PropertyValue::String(text))
+                | PropertyInput::Expr(Expr::Constant(PropertyValue::String(text))),
+            ) = (value, text)
+            else {
+                return None;
+            };
+            // An invalid pattern is not folded; validation reports it.
+            helix_grep::Matcher::compile(helix_grep::Pattern {
+                kind: kind.into(),
+                text,
+                case_insensitive,
+            })
+            .ok()
+            .map(|matcher| matcher.is_match(value))
+        }
         Predicate::And { predicates } if !predicates.is_empty() => {
             let mut all_true = true;
             for predicate in predicates {

@@ -129,7 +129,8 @@ impl Expression {
                     | Binary::GreaterEqual
                     | Binary::StartsWith
                     | Binary::EndsWith
-                    | Binary::Contains => {
+                    | Binary::Contains
+                    | Binary::RegexMatch => {
                         comparable(a, b)?;
                         T::Boolean
                     }

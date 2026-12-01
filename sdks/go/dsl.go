@@ -581,6 +581,47 @@ const (
 	CompareLte CompareOp = "lte"
 )
 
+// GrepPattern is matched against one String property by the grep steps and
+// PredMatches. It uses Rust regex syntax searched unanchored; a literal has no
+// metacharacters, case-insensitive matching is Unicode simple case folding,
+// and the server rejects patterns that can match the empty string with
+// invalid_grep_pattern.
+type GrepPattern struct {
+	kind            string
+	text            PropertyInput
+	caseInsensitive bool
+}
+
+// GrepLiteral is an exact-substring pattern.
+func GrepLiteral(text string) GrepPattern {
+	return GrepPattern{kind: "Literal", text: ValueInput(String(text))}
+}
+
+// GrepRegex is a regex pattern.
+func GrepRegex(text string) GrepPattern {
+	return GrepPattern{kind: "Regex", text: ValueInput(String(text))}
+}
+
+// GrepLiteralParam is an exact-substring pattern read from a request parameter.
+func GrepLiteralParam(name string) GrepPattern {
+	return GrepPattern{kind: "Literal", text: ParamInput(name)}
+}
+
+// GrepRegexParam is a regex pattern read from a request parameter.
+func GrepRegexParam(name string) GrepPattern {
+	return GrepPattern{kind: "Regex", text: ParamInput(name)}
+}
+
+// CaseInsensitive returns the same pattern with Unicode simple case folding.
+func (p GrepPattern) CaseInsensitive() GrepPattern {
+	p.caseInsensitive = true
+	return p
+}
+
+func (p GrepPattern) MarshalJSON() ([]byte, error) {
+	return json.Marshal(astStruct(p.kind, map[string]any{"text": p.text, "case_insensitive": p.caseInsensitive}))
+}
+
 type Predicate struct {
 	kind  string
 	value any
@@ -612,6 +653,12 @@ func PredContains(property, needle string) Predicate {
 }
 func PredContainsExpr(property string, expr Expr) Predicate {
 	return Predicate{kind: "ContainsExpr", value: []any{property, expr}}
+}
+
+// PredMatches holds when the property's String value has at least one match
+// of pattern; missing, null and non-string values do not match.
+func PredMatches(property string, pattern GrepPattern) Predicate {
+	return Predicate{kind: "Matches", value: []any{property, pattern}}
 }
 func PredIsIn(property string, value any) Predicate {
 	if expr, ok := exprFromValue(value); ok {
@@ -709,6 +756,9 @@ func (p Predicate) ast() any {
 	case "ContainsExpr":
 		values := p.value.([]any)
 		return astStruct("Contains", map[string]any{"value": propExpr(values[0].(string)), "substring": values[1]})
+	case "Matches":
+		values := p.value.([]any)
+		return astStruct("Matches", map[string]any{"value": propExpr(values[0].(string)), "pattern": values[1]})
 	case "IsIn":
 		values := p.value.([]any)
 		return astStruct("IsIn", map[string]any{"value": propExpr(values[0].(string)), "values": ExprVal(values[1])})
@@ -760,6 +810,9 @@ func SourceContains(property, needle string) SourcePredicate {
 }
 func SourceContainsExpr(property string, expr Expr) SourcePredicate {
 	return PredContainsExpr(property, expr)
+}
+func SourceMatches(property string, pattern GrepPattern) SourcePredicate {
+	return PredMatches(property, pattern)
 }
 func SourceIsIn(property string, value any) SourcePredicate { return PredIsIn(property, value) }
 func SourceIsInExpr(property string, expr Expr) SourcePredicate {
@@ -1431,6 +1484,12 @@ type searchNodesTextStep struct {
 	K           StreamBound    `json:"k"`
 }
 
+type grepStep struct {
+	Label    string      `json:"label"`
+	Property string      `json:"property"`
+	Pattern  GrepPattern `json:"pattern"`
+}
+
 func CreateVectorIndexNodesStep(
 	label, property string,
 	dimension uint,
@@ -1502,7 +1561,7 @@ func (s Step) ToAST(input any) (any, error) {
 			return nil, err
 		}
 		return astStruct(s.kind, fields), nil
-	case "VectorSearchNodesWithin", "VectorSearchEdgesWithin", "TextSearchNodesWithin", "TextSearchEdgesWithin":
+	case "VectorSearchNodesWithin", "VectorSearchEdgesWithin", "TextSearchNodesWithin", "TextSearchEdgesWithin", "GrepNodesWithin", "GrepEdgesWithin":
 		fields, err := jsonFields(s.value)
 		if err != nil {
 			return nil, err
@@ -1820,6 +1879,21 @@ func (t *Traversal) TextSearchEdgesWithin(label, property string, queryText any,
 }
 func (t *Traversal) TextSearchEdgesWithinWith(label, property string, queryText PropertyInput, k StreamBound, tenantValue *PropertyInput) *Traversal {
 	return t.add(step("TextSearchEdgesWithin", searchNodesTextStep{Label: label, Property: property, TenantValue: tenantValue, QueryText: queryText, K: k}))
+}
+
+// GrepNodesWithin keeps the current node rows of label whose String property
+// matches pattern, in input order. Kept rows carry $match_count and $matches
+// (the first 16 matches as code-point {start, end, text} spans). Bind after
+// this step to keep them: a binding made before it snapshots the row without
+// them.
+func (t *Traversal) GrepNodesWithin(label, property string, pattern GrepPattern) *Traversal {
+	return t.add(step("GrepNodesWithin", grepStep{Label: label, Property: property, Pattern: pattern}))
+}
+
+// GrepEdgesWithin keeps the current edge rows of label whose String property
+// matches pattern; see GrepNodesWithin.
+func (t *Traversal) GrepEdgesWithin(label, property string, pattern GrepPattern) *Traversal {
+	return t.add(step("GrepEdgesWithin", grepStep{Label: label, Property: property, Pattern: pattern}))
 }
 func (t *Traversal) TextSearchEdges(label, property string, queryText any, k any, tenantValue ...any) *Traversal {
 	return t.TextSearchEdgesWith(label, property, propertyInputOf(queryText), streamBoundOf(k), tenantInput(tenantValue))

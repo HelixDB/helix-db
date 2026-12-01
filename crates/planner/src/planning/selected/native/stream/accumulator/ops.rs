@@ -16,8 +16,9 @@ impl NativeAccessStream {
         ir::PredicatePlan::validate(predicate)?;
         let predicate = parameter_specialization::predicate(ctx, predicate)?;
         let _ = analysis::prune_borrowed(&predicate)?;
-        let predicate_plan = ir::PredicatePlan::new(predicate)
-            .expect("specializing validated parameters preserves predicate validity");
+        // Specialization can turn a pattern parameter into literal text the
+        // grep matcher rejects, so this check is an error, not an invariant.
+        let predicate_plan = ir::PredicatePlan::new(predicate)?;
         Ok(self.filter_plan(predicate_plan))
     }
 

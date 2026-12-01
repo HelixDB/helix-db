@@ -1,0 +1,28 @@
+[package]
+name = "helix-grep"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# The full-match required-literal check; already in the tree through regex-automata.
+memchr = "2.8.3"
+# The verifier is built from the validated HIR (`meta::Builder::build_from_hir`),
+# so validation and execution share one parse. The features are the ones the
+# `regex` crate enables by default: tantivy depends on `regex` without its
+# defaults, so naming them here keeps the lazy DFA, one-pass, backtracker and
+# literal prefilters in every build instead of a PikeVM-only matcher.
+regex-automata = { version = "0.4.16", default-features = false, features = [
+    "std",
+    "syntax",
+    "meta",
+    "nfa-pikevm",
+    "nfa-backtrack",
+    "hybrid",
+    "dfa-onepass",
+    "perf",
+    "unicode",
+] }
+regex-syntax = "0.8.11"
+
+[lints]
+workspace = true

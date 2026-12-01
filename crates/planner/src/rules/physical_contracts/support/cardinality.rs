@@ -61,6 +61,7 @@ pub(in crate::rules) fn estimated_rows_after_op(
         }
         logical::StreamPipelineOp::Expand { .. }
         | logical::StreamPipelineOp::Filter { .. }
+        | logical::StreamPipelineOp::Grep { .. }
         | logical::StreamPipelineOp::Window { .. }
         | logical::StreamPipelineOp::Limit { .. }
         | logical::StreamPipelineOp::Skip { .. }

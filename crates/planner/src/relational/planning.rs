@@ -1464,6 +1464,30 @@ impl Totality<'_> {
                 left,
                 right,
             ) => self.operand(left) && self.operand(right),
+            // `=~` is null for a null or non-string operand and fails only for
+            // an invalid string pattern, so a pattern known to compile, from
+            // a literal or a bound parameter, cannot fail.
+            Expression::Binary(Binary::RegexMatch, value, pattern) => {
+                let compiles = |text: &str| {
+                    helix_grep::Matcher::compile_full_match(helix_grep::Pattern {
+                        kind: helix_grep::PatternKind::Regex,
+                        text,
+                        case_insensitive: false,
+                    })
+                    .is_ok()
+                };
+                self.operand(value)
+                    && self.operand(pattern)
+                    && match pattern.as_ref() {
+                        Expression::Literal(Value::String(text)) => compiles(text),
+                        Expression::Literal(_) => true,
+                        pattern => matches!(self.params, Parameters::Bound(params)
+                        if bound_value(pattern, params).is_some_and(|value| match value.as_ref() {
+                            helix_ast::value::PropertyValue::String(text) => compiles(text),
+                            _ => true,
+                        })),
+                    }
+            }
             _ => false,
         }
     }

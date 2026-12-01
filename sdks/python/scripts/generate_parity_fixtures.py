@@ -19,6 +19,7 @@ from helixdb import (  # noqa: E402
     QueryValue,
     EdgeRef,
     Expr,
+    GrepPattern,
     IndexSpec,
     NodeRef,
     Order,
@@ -29,6 +30,7 @@ from helixdb import (  # noqa: E402
     QueryParamType,
     RepeatConfig,
     ShortestPathDirection,
+    SourcePredicate,
     Step,
     StreamBound,
     Traversal,
@@ -956,6 +958,83 @@ def remaining_write_contract() -> Fixture:
     return json_only("914-remaining-write-contract", request)
 
 
+def grep_contract() -> Fixture:
+    request = with_params(
+        QueryRequest.read(
+            read_batch()
+            .var_as(
+                "node_regex",
+                g()
+                .n(NodeRef.ids([1, 2]))
+                .grep("Paragraph", "text", GrepPattern.regex(r"NCT\d{8}")),
+            )
+            .var_as(
+                "node_literal_case_insensitive",
+                g()
+                .n_with_label("Paragraph")
+                .grep("Paragraph", "text", GrepPattern.literal("brca").case_insensitive())
+                .limit(5)
+                .bind("hit")
+                .project_bindings([BindingProjection.binding("hit", "$matches", "matches")]),
+            )
+            .var_as(
+                "edge_literal_param",
+                g()
+                .e(EdgeRef.ids([7]))
+                .grep("CITES", "note", GrepPattern.literal_param("needle").case_insensitive()),
+            )
+            .var_as(
+                "edge_regex_param",
+                g()
+                .e_with_label("CITES")
+                .grep("CITES", "note", GrepPattern.regex_param("pattern"))
+                .count(),
+            )
+            .var_as(
+                "matches",
+                g()
+                .n_with_label("Paragraph")
+                .where(
+                    Predicate.not_(
+                        Predicate.or_(
+                            [
+                                Predicate.matches(
+                                    "text", GrepPattern.literal_param("needle").case_insensitive()
+                                ),
+                                Predicate.matches("title", GrepPattern.regex(r"rs\d+")),
+                            ]
+                        )
+                    )
+                )
+                .count(),
+            )
+            .var_as(
+                "source_matches",
+                g()
+                .n_where(
+                    SourcePredicate.matches(
+                        "text", GrepPattern.regex_param("pattern").case_insensitive()
+                    )
+                )
+                .exists(),
+            )
+            .returning(
+                [
+                    "node_regex",
+                    "node_literal_case_insensitive",
+                    "edge_literal_param",
+                    "edge_regex_param",
+                    "matches",
+                    "source_matches",
+                ]
+            )
+        ),
+        [("needle", "BRCA1"), ("pattern", r"rs\d+")],
+        [("needle", QueryParamType.string()), ("pattern", QueryParamType.string())],
+    )
+    return json_only("915-grep-and-matches-shapes", request)
+
+
 def main() -> None:
     runtime_fixtures = [*base_runtime_fixtures(), *node_permutation_fixtures()]
     json_only_fixtures = [
@@ -974,14 +1053,15 @@ def main() -> None:
         shortest_path(),
         remaining_read_contract(),
         remaining_write_contract(),
+        grep_contract(),
     ]
-    if len(runtime_fixtures) != 235:
+    if len(runtime_fixtures) != 240:
         raise RuntimeError(
-            f"generated {len(runtime_fixtures)} runtime fixtures, expected 235"
+            f"generated {len(runtime_fixtures)} runtime fixtures, expected 240"
         )
-    if len(json_only_fixtures) != 15:
+    if len(json_only_fixtures) != 16:
         raise RuntimeError(
-            f"generated {len(json_only_fixtures)} JSON-only fixtures, expected 15"
+            f"generated {len(json_only_fixtures)} JSON-only fixtures, expected 16"
         )
     names = [name for name, _ in runtime_fixtures]
     names.extend(fixture.name for fixture in json_only_fixtures)

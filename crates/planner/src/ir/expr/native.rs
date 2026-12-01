@@ -29,6 +29,13 @@ pub enum Binary {
     StartsWith,
     EndsWith,
     Contains,
+    /// The left String value has a match of the grep pattern whose text is
+    /// the right operand. A left value that is not a String does not match;
+    /// right text that is not a String is an invalid pattern.
+    Matches {
+        kind: super::super::GrepPatternKind,
+        case_insensitive: bool,
+    },
     MembershipOrScalarEquality,
 }
 
@@ -115,6 +122,20 @@ pub(super) fn predicate(input: &expr::Predicate) -> Expression {
         expr::Predicate::EndsWith { value, suffix } => binary(Binary::EndsWith, value, suffix),
         expr::Predicate::Contains { value, substring } => {
             binary(Binary::Contains, value, substring)
+        }
+        expr::Predicate::Matches { value, pattern } => {
+            let (kind, text, case_insensitive) = super::super::GrepPatternKind::split(pattern);
+            Expression::Binary(
+                Binary::Matches {
+                    kind,
+                    case_insensitive,
+                },
+                Box::new(expression(value)),
+                Box::new(match text {
+                    value::PropertyInput::Value(text) => Expression::Literal(text.clone()),
+                    value::PropertyInput::Expr(text) => expression(text),
+                }),
+            )
         }
         expr::Predicate::IsIn { value, values } => {
             binary(Binary::MembershipOrScalarEquality, value, values)

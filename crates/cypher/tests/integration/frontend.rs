@@ -24,6 +24,7 @@ fn scalar(text: &str) -> r::Value {
         memory: r::EvaluationMemory::new(usize::MAX),
         max_collection_items: 1000,
         statement_time: 0,
+        regexes: &r::RegexCache::default(),
     }
     .eval(&items[0].expression)
     .unwrap()

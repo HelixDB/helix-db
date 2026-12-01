@@ -1210,6 +1210,7 @@ impl<'db> ExecutionContext<'db> {
                 }
                 exec::ExecCountCursorPlan::Filter { .. }
                 | exec::ExecCountCursorPlan::IndexMembership { .. }
+                | exec::ExecCountCursorPlan::Grep { .. }
                 | exec::ExecCountCursorPlan::Window { .. }
                 | exec::ExecCountCursorPlan::Union { .. }
                 | exec::ExecCountCursorPlan::Intersect { .. }
@@ -1381,6 +1382,7 @@ impl<'db> ExecutionContext<'db> {
                 ),
             exec::ExecCountCursorPlan::Filter { .. }
             | exec::ExecCountCursorPlan::IndexMembership { .. }
+            | exec::ExecCountCursorPlan::Grep { .. }
             | exec::ExecCountCursorPlan::Window { .. }
             | exec::ExecCountCursorPlan::Union { .. }
             | exec::ExecCountCursorPlan::Intersect { .. }
@@ -2019,6 +2021,7 @@ impl<'db> ExecutionContext<'db> {
                 ))
                 | C::Filter { .. }
                 | C::IndexMembership { .. }
+                | C::Grep { .. }
                 | C::Window { .. }
                 | C::Order { .. }
                 | C::Expand { .. }
@@ -2117,6 +2120,7 @@ impl<'db> ExecutionContext<'db> {
             | C::Intersect { .. }
             | C::Filter { .. }
             | C::IndexMembership { .. }
+            | C::Grep { .. }
             | C::Window { .. }
             | C::Order { .. }
             | C::Expand { .. }
@@ -2312,6 +2316,7 @@ pub(in crate::execution::interpreter) fn id_set_keyspace(
         | C::EdgeAuthoritativeScan(exec::ExecEdgeAuthoritativeScanPredicate::Predicate(_))
         | C::Filter { .. }
         | C::IndexMembership { .. }
+        | C::Grep { .. }
         | C::Window { .. }
         | C::Order { .. }
         | C::Expand { .. }

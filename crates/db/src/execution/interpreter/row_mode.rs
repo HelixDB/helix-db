@@ -98,6 +98,7 @@ pub(in crate::execution::interpreter) fn op_name(op: &exec::ExecOp) -> &'static 
         exec::ExecOp::TextSearch { .. } => "text_search()",
         // Membership replaces a user filter and reports under its name.
         exec::ExecOp::Filter { .. } | exec::ExecOp::IndexMembership { .. } => "filter()",
+        exec::ExecOp::Grep { .. } => "grep()",
         exec::ExecOp::Limit { .. } => "limit()",
         exec::ExecOp::Skip { .. } => "skip()",
         exec::ExecOp::Range { .. } => "range()",

@@ -79,11 +79,11 @@ func run() error {
 		}
 	}
 
-	if runtimeCount != 235 {
-		return fmt.Errorf("generated %d runtime fixtures, expected 235", runtimeCount)
+	if runtimeCount != 240 {
+		return fmt.Errorf("generated %d runtime fixtures, expected 240", runtimeCount)
 	}
-	if jsonOnlyCount != 15 {
-		return fmt.Errorf("generated %d json-only fixtures, expected 15", jsonOnlyCount)
+	if jsonOnlyCount != 16 {
+		return fmt.Errorf("generated %d json-only fixtures, expected 16", jsonOnlyCount)
 	}
 	if results := os.Getenv("HELIX_EMBEDDED_PARITY_RESULTS"); results != "" {
 		if err := executeEmbeddedFixtures(fixtures, results); err != nil {
@@ -394,7 +394,7 @@ func exprPtr(expr helix.Expr) *helix.Expr { return &expr }
 func inputPtr(input helix.PropertyInput) *helix.PropertyInput { return &input }
 
 func runtimeFixtures() []fixture {
-	return []fixture{
+	return append([]fixture{
 		runtime(
 			"001-write-seed-core",
 			write().
@@ -684,6 +684,121 @@ func runtimeFixtures() []fixture {
 				VarAs("set_node_targets", helix.G().N(helix.NodeVar("source")).SetProperty("seen", true).Out("STREAM_STATE").Values("key")).
 				Returning("added_targets", "set_sources", "ranks", "removed_targets", "set_node_targets"),
 		),
+	}, grepRuntimeFixtures()...)
+}
+
+// grepRuntimeFixtures runs grep and matches over a small paper graph; see the
+// Rust generator for the table.
+func grepRuntimeFixtures() []fixture {
+	paper := func(pmcid, title string) *helix.Traversal {
+		return helix.G().AddN("ParityPaper", helix.Props{helix.Prop("pmcid", pmcid), helix.Prop("title", title)})
+	}
+	paragraph := func(label, section string, ordinal int64, text *helix.PropertyValue) *helix.Traversal {
+		props := helix.Props{helix.Prop("section_type", section), helix.Prop("ordinal", ordinal)}
+		if text != nil {
+			props = append(props, helix.Prop("text", *text))
+		}
+		return helix.G().AddN(label, props)
+	}
+	text := func(value string) *helix.PropertyValue {
+		pv := helix.String(value)
+		return &pv
+	}
+	i64 := func(value int64) *helix.PropertyValue {
+		pv := helix.I64(value)
+		return &pv
+	}
+	link := func(from, label, to string) *helix.Traversal {
+		return helix.G().N(helix.NodeVar(from)).AddE(label, helix.NodeVar(to), helix.Props{})
+	}
+	paragraphs := func() *helix.Traversal { return helix.G().NWithLabel("ParityPaper").Out("HAS_PARAGRAPH") }
+
+	corpus := write().
+		VarAs("paper_a", paper("PMC100", "olaparib trial registry evidence")).
+		VarAs("paper_b", paper("PMC200", "olaparib background review")).
+		VarAs("a0", paragraph("ParityParagraph", "METHODS", 0, text("Patients were enrolled (NCT01234567) between March and May."))).
+		VarAs("a1", paragraph("ParityParagraph", "RESULTS", 1, text("The variant c.68_69delAG was found; also c.5266dupC."))).
+		VarAs("a2", paragraph("ParityParagraph", "RESULTS", 2, text("No variants. cX68_69delAG is a decoy."))).
+		VarAs("a3", paragraph("ParityParagraph", "DISCUSSION", 3, text("Café 😀 NCT07654321 and nct00000001."))).
+		VarAs("a4", paragraph("ParityParagraph", "RESULTS", 4, nil)).
+		VarAs("b0", paragraph("ParityParagraph", "METHODS", 0, i64(42))).
+		VarAs("b1", paragraph("ParityParagraph", "RESULTS", 1, text("BRCA1 c.68_69delAG c.68_69delAG c.68_69delAG"))).
+		VarAs("b2", paragraph("ParityFigure", "RESULTS", 2, text("c.68_69delAG in a figure"))).
+		VarAs("cites", helix.G().N(helix.NodeVar("paper_a")).AddE("CITES", helix.NodeVar("paper_b"), helix.Props{helix.Prop("note", "cites NCT01234567")}))
+	for _, pair := range [][2]string{
+		{"paper_a", "a0"}, {"paper_a", "a1"}, {"paper_a", "a2"}, {"paper_a", "a3"}, {"paper_a", "a4"},
+		{"paper_b", "b0"}, {"paper_b", "b1"}, {"paper_b", "b2"},
+	} {
+		corpus = corpus.VarAs(pair[0]+"_"+pair[1], link(pair[0], "HAS_PARAGRAPH", pair[1]))
+	}
+	for _, pair := range [][2]string{{"a0", "a1"}, {"a1", "a2"}, {"a2", "a3"}, {"a3", "a4"}, {"b0", "b1"}} {
+		corpus = corpus.VarAs(pair[0]+"_"+pair[1], link(pair[0], "NEXT", pair[1]))
+	}
+
+	steps := read()
+	steps.ParamString("pattern", `NCT\d{8}`)
+	steps.ParamString("needle", "DELAG")
+	predicates := read()
+	predicates.ParamString("pattern", `NCT\d{8}`)
+	predicates.ParamString("needle", "DELAG")
+
+	return []fixture{
+		runtime("033-write-grep-corpus", corpus.Returning("paper_a", "paper_b", "cites")),
+		runtime(
+			"034-write-grep-text-index",
+			write().VarAs("paper_text", helix.G().CreateTextIndexNodes("ParityPaper", "title")).Returning("paper_text"),
+		),
+		runtime(
+			"035-read-grep-steps",
+			steps.
+				VarAs("regex", paragraphs().GrepNodesWithin("ParityParagraph", "text", helix.GrepRegex(`c\.\d+_\d+del[ACGT]+`))).
+				VarAs("literal", paragraphs().GrepNodesWithin("ParityParagraph", "text", helix.GrepLiteral("c.68_69delAG")).Count()).
+				VarAs("dot_regex", paragraphs().GrepNodesWithin("ParityParagraph", "text", helix.GrepRegex("c.68_69delAG")).Count()).
+				VarAs("figures", paragraphs().GrepNodesWithin("ParityFigure", "text", helix.GrepLiteral("c.68_69delAG"))).
+				VarAs("case_insensitive", paragraphs().GrepNodesWithin("ParityParagraph", "text", helix.GrepRegex(`nct\d{8}`).CaseInsensitive())).
+				VarAs("regex_param", paragraphs().GrepNodesWithin("ParityParagraph", "text", helix.GrepRegexParam("pattern"))).
+				VarAs("literal_param", paragraphs().GrepNodesWithin("ParityParagraph", "text", helix.GrepLiteralParam("needle").CaseInsensitive()).Count()).
+				VarAs("busy", paragraphs().GrepNodesWithin("ParityParagraph", "text", helix.GrepLiteral("c.68_69delAG")).Where(helix.PredGt("$match_count", int64(1))).Count()).
+				VarAs("first_two", paragraphs().GrepNodesWithin("ParityParagraph", "text", helix.GrepRegex(`\d{4,}`)).Limit(2)).
+				VarAs("edges", helix.G().EWithLabel("CITES").GrepEdgesWithin("CITES", "note", helix.GrepRegex(`NCT\d{8}`))).
+				Returning("regex", "literal", "dot_regex", "figures", "case_insensitive", "regex_param", "literal_param", "busy", "first_two", "edges"),
+		),
+		runtime(
+			"036-read-matches-predicate",
+			predicates.
+				VarAs("where_regex", helix.G().NWithLabel("ParityParagraph").Where(helix.PredMatches("text", helix.GrepRegex(`NCT\d{8}`))).ValueMap("ordinal", "section_type")).
+				VarAs("not_matches", helix.G().NWithLabel("ParityParagraph").Where(helix.PredNot(helix.PredMatches("text", helix.GrepLiteral("c.68_69delAG")))).Count()).
+				VarAs("or_matches", helix.G().NWithLabel("ParityParagraph").Where(helix.PredOr(
+					helix.PredMatches("text", helix.GrepRegex("dup[ACGT]")),
+					helix.PredMatches("text", helix.GrepLiteral("decoy")),
+				)).Count()).
+				VarAs("source_matches", helix.G().NWhere(helix.SourceAnd(
+					helix.SourceEq("$label", "ParityParagraph"),
+					helix.SourceMatches("text", helix.GrepLiteralParam("needle").CaseInsensitive()),
+				)).Count()).
+				VarAs("edge_matches", helix.G().EWithLabel("CITES").Where(helix.PredMatches("note", helix.GrepRegexParam("pattern"))).Count()).
+				Returning("where_regex", "not_matches", "or_matches", "source_matches", "edge_matches"),
+		),
+		// Bind after grep so the hit keeps its match annotations.
+		runtime(
+			"037-read-grep-context-recipe",
+			read().VarAs("evidence", helix.G().TextSearchNodes("ParityPaper", "title", "olaparib", 5).
+				Bind("paper").
+				Out("HAS_PARAGRAPH").
+				Where(helix.PredIsIn("section_type", []string{"METHODS", "RESULTS"})).
+				GrepNodesWithin("ParityParagraph", "text", helix.GrepRegex(`NCT\d{8}|c\.\d+_\d+del[ACGT]+`)).
+				Limit(20).
+				Bind("hit").
+				Union(helix.Sub().In("NEXT"), helix.Sub(), helix.Sub().Out("NEXT")).
+				ProjectBindings(
+					helix.ProjectNamedBinding("paper", "pmcid", "pmcid"),
+					helix.ProjectNamedBinding("hit", "$id", "hit"),
+					helix.ProjectNamedBinding("hit", "$match_count", "match_count"),
+					helix.ProjectNamedBinding("hit", "$matches", "matches"),
+					helix.ProjectCurrentBinding("$id", "paragraph"),
+					helix.ProjectCurrentBinding("ordinal", "ordinal"),
+				)).Returning("evidence"),
+		),
 	}
 }
 
@@ -903,6 +1018,7 @@ func jsonOnlyFixtures() []fixture {
 		fixtureShortestPathTerminal(),
 		fixtureRemainingReadContract(),
 		fixtureRemainingWriteContract(),
+		fixtureGrepContract(),
 	}
 }
 
@@ -1131,5 +1247,29 @@ func fixtureRemainingWriteContract() fixture {
 			VarAs("node_euclidean", helix.G().CreateIndexIfNotExists(helix.NodeVectorIndex("ParityUser", "euclidean_embedding", 4, helix.VectorDistanceEuclidean))).
 			VarAs("edge_manhattan", helix.G().CreateIndexIfNotExists(helix.EdgeVectorIndex("FOLLOWS", "manhattan_embedding", 4, helix.VectorDistanceManhattan))).
 			Returning("edge_equality", "node_euclidean", "edge_manhattan"),
+	)
+}
+
+func fixtureGrepContract() fixture {
+	q := read()
+	q.ParamString("needle", "BRCA1")
+	q.ParamString("pattern", `rs\d+`)
+	return jsonOnly(
+		"915-grep-and-matches-shapes",
+		q.
+			VarAs("node_regex", helix.G().N(helix.NodeIDs(1, 2)).GrepNodesWithin("Paragraph", "text", helix.GrepRegex(`NCT\d{8}`))).
+			VarAs("node_literal_case_insensitive", helix.G().NWithLabel("Paragraph").
+				GrepNodesWithin("Paragraph", "text", helix.GrepLiteral("brca").CaseInsensitive()).
+				Limit(5).
+				Bind("hit").
+				ProjectBindings(helix.ProjectNamedBinding("hit", "$matches", "matches"))).
+			VarAs("edge_literal_param", helix.G().E(helix.EdgeIDs(7)).GrepEdgesWithin("CITES", "note", helix.GrepLiteralParam("needle").CaseInsensitive())).
+			VarAs("edge_regex_param", helix.G().EWithLabel("CITES").GrepEdgesWithin("CITES", "note", helix.GrepRegexParam("pattern")).Count()).
+			VarAs("matches", helix.G().NWithLabel("Paragraph").Where(helix.PredNot(helix.PredOr(
+				helix.PredMatches("text", helix.GrepLiteralParam("needle").CaseInsensitive()),
+				helix.PredMatches("title", helix.GrepRegex(`rs\d+`)),
+			))).Count()).
+			VarAs("source_matches", helix.G().NWhere(helix.SourceMatches("text", helix.GrepRegexParam("pattern").CaseInsensitive())).Exists()).
+			Returning("node_regex", "node_literal_case_insensitive", "edge_literal_param", "edge_regex_param", "matches", "source_matches"),
 	)
 }

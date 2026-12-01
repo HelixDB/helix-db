@@ -107,6 +107,7 @@ pub(crate) fn label_scope(predicate: &Predicate) -> Result<LabelScope, PlannerEr
         | Predicate::StartsWith { .. }
         | Predicate::EndsWith { .. }
         | Predicate::Contains { .. }
+        | Predicate::Matches { .. }
         | Predicate::IsIn { .. }
         | Predicate::Not { .. }
         | Predicate::Compare {
@@ -140,6 +141,7 @@ pub(crate) fn label_equality_atom(predicate: &Predicate) -> Option<&str> {
         | Predicate::StartsWith { .. }
         | Predicate::EndsWith { .. }
         | Predicate::Contains { .. }
+        | Predicate::Matches { .. }
         | Predicate::IsIn { .. }
         | Predicate::And { .. }
         | Predicate::Or { .. }
@@ -280,6 +282,7 @@ fn pure_label_domain(predicate: &Predicate) -> Option<FiniteLabelDomain> {
         | Predicate::StartsWith { .. }
         | Predicate::EndsWith { .. }
         | Predicate::Contains { .. }
+        | Predicate::Matches { .. }
         | Predicate::Not { .. }
         | Predicate::Compare {
             op: CompareOp::Neq | CompareOp::Gt | CompareOp::Gte | CompareOp::Lt | CompareOp::Lte,

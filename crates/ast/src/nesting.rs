@@ -7,6 +7,7 @@
 
 use crate::batch::BatchEntry;
 use crate::expr::{Expr, Predicate, StreamBound};
+use crate::grep::GrepPattern;
 use crate::projection::Projection;
 use crate::traversal::{AstNode, RepeatConfig};
 use crate::value::{PropertyInput, PropertyValue};
@@ -62,6 +63,14 @@ pub(crate) fn within<'a>(roots: impl IntoIterator<Item = Node<'a>>, maximum: usi
                 } => {
                     push(Node::Expr(left));
                     push(Node::Expr(right));
+                }
+                Predicate::Matches { value, pattern } => {
+                    push(Node::Expr(value));
+                    match pattern {
+                        GrepPattern::Literal { text, .. } | GrepPattern::Regex { text, .. } => {
+                            push(Node::Input(text))
+                        }
+                    }
                 }
                 Predicate::Between { value, min, max } => {
                     [value, min, max]
@@ -273,6 +282,15 @@ fn ast_children<'a>(node: &'a AstNode, push: &mut impl FnMut(Node<'a>)) {
         AstNode::Where { input, predicate } => {
             push(Node::Ast(input));
             push(Node::Predicate(predicate));
+        }
+        AstNode::GrepNodesWithin { input, pattern, .. }
+        | AstNode::GrepEdgesWithin { input, pattern, .. } => {
+            push(Node::Ast(input));
+            match pattern {
+                GrepPattern::Literal { text, .. } | GrepPattern::Regex { text, .. } => {
+                    push(Node::Input(text))
+                }
+            }
         }
         AstNode::EdgeHas { input, value, .. } | AstNode::SetProperty { input, value, .. } => {
             push(Node::Ast(input));

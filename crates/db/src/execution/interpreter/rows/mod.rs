@@ -529,6 +529,7 @@ impl ExecutionContext<'_> {
             max_collection_items: limits.collection_items,
             memory: self.row_budget().evaluation_memory(),
             statement_time: self.statement_time,
+            regexes: &self.cypher_regexes,
         }
     }
 }

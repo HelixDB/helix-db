@@ -64,6 +64,7 @@ fn prune_statically_impossible_branches_inner(
         | Predicate::StartsWith { .. }
         | Predicate::EndsWith { .. }
         | Predicate::Contains { .. }
+        | Predicate::Matches { .. }
         | Predicate::IsIn { .. }
         | Predicate::And { .. }
         | Predicate::Or { .. }
