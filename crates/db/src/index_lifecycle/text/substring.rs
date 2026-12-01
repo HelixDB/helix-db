@@ -272,8 +272,8 @@ pub(crate) struct BuiltSplit {
 /// into runs, at most one per available core.
 const DOCUMENTS_PER_RUN: usize = 128;
 
-/// Builds `documents` into one single-segment split on the maintenance pool
-/// ([`crate::index_lifecycle::background`]), or none when there is no
+/// Builds `documents` into one single-segment split on the maintenance
+/// build pool ([`crate::index_lifecycle::background`]), or none when there is no
 /// document.
 ///
 /// A batch of more than [`DOCUMENTS_PER_RUN`] documents is cut into runs,
@@ -299,18 +299,21 @@ async fn build_split_in_runs(
     runs: NonZeroUsize,
 ) -> Result<Option<BuiltSplit>> {
     let builds = split_runs(documents, runs).into_iter().map(|run| {
-        crate::index_lifecycle::background::run(move || {
-            crate::search::substring::split::build_segment(
-                scheme,
-                run.into_iter().map(|document| {
-                    crate::search::substring::split::SubstringSplitDocument {
-                        entity_id: document.entity_id,
-                        logical_version: document.logical_version,
-                        grams: gram::index_grams(&document.text),
-                    }
-                }),
-            )
-        })
+        crate::index_lifecycle::background::run(
+            crate::index_lifecycle::background::Work::Build,
+            move || {
+                crate::search::substring::split::build_segment(
+                    scheme,
+                    run.into_iter().map(|document| {
+                        crate::search::substring::split::SubstringSplitDocument {
+                            entity_id: document.entity_id,
+                            logical_version: document.logical_version,
+                            grams: gram::index_grams(&document.text),
+                        }
+                    }),
+                )
+            },
+        )
     });
     let mut segments = futures::future::try_join_all(builds)
         .await?
@@ -321,12 +324,19 @@ async fn build_split_in_runs(
         0 => return Ok(None),
         1 => {
             let segment = segments.pop().expect("one segment was built");
-            crate::index_lifecycle::background::run(move || segment.bundle()).await??
+            crate::index_lifecycle::background::run(
+                crate::index_lifecycle::background::Work::Build,
+                move || segment.bundle(),
+            )
+            .await??
         }
         _ => {
-            crate::index_lifecycle::background::run(move || {
-                crate::search::substring::split::SubstringSegment::merge(segments)?.bundle()
-            })
+            crate::index_lifecycle::background::run(
+                crate::index_lifecycle::background::Work::Build,
+                move || {
+                    crate::search::substring::split::SubstringSegment::merge(segments)?.bundle()
+                },
+            )
             .await??
         }
     };

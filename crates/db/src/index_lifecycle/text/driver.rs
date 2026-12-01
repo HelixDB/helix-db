@@ -1050,9 +1050,12 @@ async fn prepare_build_upload(
     let ((payload, split), payload_limit) = match definition {
         super::TextLifecycleDefinition::Ranked(definition) => {
             let runtime_definition = definition.to_runtime();
-            let unpublished = crate::index_lifecycle::background::run(move || {
-                crate::search::text::build_documents_as_split(&runtime_definition, &documents)
-            })
+            let unpublished = crate::index_lifecycle::background::run(
+                crate::index_lifecycle::background::Work::Build,
+                move || {
+                    crate::search::text::build_documents_as_split(&runtime_definition, &documents)
+                },
+            )
             .await??
             .ok_or_else(|| corruption("non-empty text build batch produced no split"))?;
             let (payload, runtime_split, pruning) = unpublished.into_parts();

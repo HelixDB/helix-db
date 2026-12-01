@@ -98,12 +98,15 @@ impl PreparedTextBuildCompaction {
         self,
         live_versions: HashMap<u64, u64>,
     ) -> Result<Option<UnpublishedTextSplit>, TextBuildCompactionError> {
-        let merged_split = crate::index_lifecycle::background::run({
-            let split_paths = self.split_paths.clone();
-            let output_dir = self.output_dir.clone();
-            let schema = self.schema;
-            move || merge_local_splits(split_paths, &output_dir, schema, &live_versions)
-        })
+        let merged_split = crate::index_lifecycle::background::run(
+            crate::index_lifecycle::background::Work::Merge,
+            {
+                let split_paths = self.split_paths.clone();
+                let output_dir = self.output_dir.clone();
+                let schema = self.schema;
+                move || merge_local_splits(split_paths, &output_dir, schema, &live_versions)
+            },
+        )
         .await
         .map_err(TextBuildCompactionError::Database)??;
         let Some(merged_split) = merged_split else {
@@ -225,13 +228,16 @@ pub(crate) async fn prepare_text_build_compaction(
         .await?;
     let split_paths_for_inspection = split_paths.clone();
     let output_for_inspection = output_dir.clone();
-    let document_versions = crate::index_lifecycle::background::run(move || {
-        inspect_local_split_document_versions(
-            &split_paths_for_inspection,
-            &output_for_inspection,
-            schema,
-        )
-    })
+    let document_versions = crate::index_lifecycle::background::run(
+        crate::index_lifecycle::background::Work::Merge,
+        move || {
+            inspect_local_split_document_versions(
+                &split_paths_for_inspection,
+                &output_for_inspection,
+                schema,
+            )
+        },
+    )
     .await
     .map_err(TextBuildCompactionError::Database)??;
     Ok(PreparedTextBuildCompaction {
