@@ -179,19 +179,19 @@ func Bytes(v []byte) PropertyValue {
 	return PropertyValue{kind: "Bytes", value: append([]byte(nil), v...)}
 }
 func I64Array(v ...int64) PropertyValue {
-	return PropertyValue{kind: "I64Array", value: append([]int64(nil), v...)}
+	return PropertyValue{kind: "I64Array", value: append([]int64{}, v...)}
 }
 func F64Array(v ...float64) PropertyValue {
-	return propertyFloatArray("F64Array", append([]float64(nil), v...))
+	return propertyFloatArray("F64Array", append([]float64{}, v...))
 }
 func F32Array(v ...float32) PropertyValue {
-	return propertyFloatArray("F32Array", append([]float32(nil), v...))
+	return propertyFloatArray("F32Array", append([]float32{}, v...))
 }
 func StringArray(v ...string) PropertyValue {
-	return PropertyValue{kind: "StringArray", value: append([]string(nil), v...)}
+	return PropertyValue{kind: "StringArray", value: append([]string{}, v...)}
 }
 func Array(v ...PropertyValue) PropertyValue {
-	return PropertyValue{kind: "Array", value: append([]PropertyValue(nil), v...)}
+	return PropertyValue{kind: "Array", value: append([]PropertyValue{}, v...)}
 }
 func Object(v map[string]PropertyValue) PropertyValue {
 	out := make(map[string]PropertyValue, len(v))
@@ -435,7 +435,7 @@ type NodeRef struct {
 func AllNodes() NodeRef        { return NodeRef{kind: "All"} }
 func NodeID(id uint64) NodeRef { return NodeRef{kind: "Ids", value: []uint64{id}} }
 func NodeIDs(ids ...uint64) NodeRef {
-	return NodeRef{kind: "Ids", value: append([]uint64(nil), ids...)}
+	return NodeRef{kind: "Ids", value: append([]uint64{}, ids...)}
 }
 func NodeVar(name string) NodeRef   { return NodeRef{kind: "Var", value: name} }
 func NodeParam(name string) NodeRef { return NodeRef{kind: "Param", value: name} }
@@ -455,7 +455,7 @@ type EdgeRef struct {
 func AllEdges() EdgeRef        { return EdgeRef{kind: "All"} }
 func EdgeID(id uint64) EdgeRef { return EdgeRef{kind: "Ids", value: []uint64{id}} }
 func EdgeIDs(ids ...uint64) EdgeRef {
-	return EdgeRef{kind: "Ids", value: append([]uint64(nil), ids...)}
+	return EdgeRef{kind: "Ids", value: append([]uint64{}, ids...)}
 }
 func EdgeVar(name string) EdgeRef   { return EdgeRef{kind: "Var", value: name} }
 func EdgeParam(name string) EdgeRef { return EdgeRef{kind: "Param", value: name} }
@@ -622,9 +622,13 @@ func PredIsIn(property string, value any) Predicate {
 func PredIsInExpr(property string, expr Expr) Predicate {
 	return Predicate{kind: "IsInExpr", value: []any{property, expr}}
 }
-func PredAnd(preds ...Predicate) Predicate { return Predicate{kind: "And", value: preds} }
-func PredOr(preds ...Predicate) Predicate  { return Predicate{kind: "Or", value: preds} }
-func PredNot(pred Predicate) Predicate     { return Predicate{kind: "Not", value: pred} }
+func PredAnd(preds ...Predicate) Predicate {
+	return Predicate{kind: "And", value: append([]Predicate{}, preds...)}
+}
+func PredOr(preds ...Predicate) Predicate {
+	return Predicate{kind: "Or", value: append([]Predicate{}, preds...)}
+}
+func PredNot(pred Predicate) Predicate { return Predicate{kind: "Not", value: pred} }
 func PredCompare(left Expr, op CompareOp, right Expr) Predicate {
 	return Predicate{kind: "Compare", value: map[string]any{"left": left, "op": op, "right": right}}
 }
@@ -852,7 +856,11 @@ type BindingProjection struct {
 
 func (p BindingProjection) MarshalJSON() ([]byte, error) {
 	if p.Kind == "Coalesce" {
-		return json.Marshal(astStruct("Coalesce", map[string]any{"refs": p.Refs, "alias": p.Alias}))
+		refs := p.Refs
+		if refs == nil {
+			refs = []BindingValueRef{}
+		}
+		return json.Marshal(astStruct("Coalesce", map[string]any{"refs": refs, "alias": p.Alias}))
 	}
 	return json.Marshal(astStruct("Property", map[string]any{"target": p.Target, "source": p.Source, "alias": p.Alias}))
 }
@@ -867,7 +875,7 @@ func ProjectNamedBinding(name, source, alias string) BindingProjection {
 	return ProjectBinding(Binding(name), source, alias)
 }
 func ProjectBindingCoalesce(refs []BindingValueRef, alias string) BindingProjection {
-	return BindingProjection{Kind: "Coalesce", Refs: refs, Alias: alias}
+	return BindingProjection{Kind: "Coalesce", Refs: append([]BindingValueRef{}, refs...), Alias: alias}
 }
 
 type projectBindingsStep struct {
@@ -1891,7 +1899,7 @@ func (t *Traversal) Exists() *Traversal { return t.addTerminal(unitStep("Exists"
 func (t *Traversal) ID() *Traversal     { return t.addTerminal(unitStep("Id")) }
 func (t *Traversal) Label() *Traversal  { return t.addTerminal(unitStep("Label")) }
 func (t *Traversal) Values(properties ...string) *Traversal {
-	return t.addTerminal(step("Values", properties))
+	return t.addTerminal(step("Values", append([]string{}, properties...)))
 }
 func (t *Traversal) ValueMap(properties ...string) *Traversal {
 	if len(properties) == 0 {
@@ -1901,13 +1909,13 @@ func (t *Traversal) ValueMap(properties ...string) *Traversal {
 }
 func (t *Traversal) ValueMapAll() *Traversal { return t.addTerminal(step("ValueMap", nil)) }
 func (t *Traversal) Project(projections ...Projection) *Traversal {
-	return t.addTerminal(step("Project", projections))
+	return t.addTerminal(step("Project", append([]Projection{}, projections...)))
 }
 func (t *Traversal) ProjectBindings(projections ...BindingProjection) *Traversal {
-	return t.addTerminal(step("ProjectBindings", projectBindingsStep{Projections: projections, Distinct: false}))
+	return t.addTerminal(step("ProjectBindings", projectBindingsStep{Projections: append([]BindingProjection{}, projections...), Distinct: false}))
 }
 func (t *Traversal) ProjectDistinctBindings(projections ...BindingProjection) *Traversal {
-	return t.addTerminal(step("ProjectBindings", projectBindingsStep{Projections: projections, Distinct: true}))
+	return t.addTerminal(step("ProjectBindings", projectBindingsStep{Projections: append([]BindingProjection{}, projections...), Distinct: true}))
 }
 func (t *Traversal) EdgeProperties() *Traversal { return t.addTerminal(unitStep("EdgeProperties")) }
 func (t *Traversal) AddN(label string, props Props) *Traversal {
@@ -1951,11 +1959,11 @@ func (t *Traversal) OrderBy(property string, order Order) *Traversal {
 	return t.add(step("OrderBy", []any{property, order}))
 }
 func (t *Traversal) OrderByMultiple(orderings ...Ordering) *Traversal {
-	return t.add(step("OrderByMultiple", orderings))
+	return t.add(step("OrderByMultiple", append([]Ordering{}, orderings...)))
 }
 func (t *Traversal) Repeat(config RepeatConfig) *Traversal { return t.add(step("Repeat", config)) }
 func (t *Traversal) Union(traversals ...SubTraversal) *Traversal {
-	return t.add(step("Union", traversals))
+	return t.add(step("Union", append([]SubTraversal{}, traversals...)))
 }
 func (t *Traversal) Choose(condition Predicate, thenTraversal SubTraversal, elseTraversal ...SubTraversal) *Traversal {
 	var elseValue *SubTraversal
@@ -1969,7 +1977,7 @@ func (t *Traversal) Choose(condition Predicate, thenTraversal SubTraversal, else
 	}{condition, thenTraversal, elseValue}))
 }
 func (t *Traversal) Coalesce(traversals ...SubTraversal) *Traversal {
-	return t.add(step("Coalesce", traversals))
+	return t.add(step("Coalesce", append([]SubTraversal{}, traversals...)))
 }
 func (t *Traversal) Optional(traversal SubTraversal) *Traversal {
 	return t.add(step("Optional", traversal))
@@ -2231,7 +2239,7 @@ type forEachEntry struct {
 
 func queryEntry(q NamedQuery) BatchEntry { return BatchEntry{kind: "Query", query: &q} }
 func forEachParamEntry(param string, body []BatchEntry) BatchEntry {
-	return BatchEntry{kind: "ForEach", forEach: &forEachEntry{Param: param, Body: body}}
+	return BatchEntry{kind: "ForEach", forEach: &forEachEntry{Param: param, Body: append([]BatchEntry{}, body...)}}
 }
 func (b BatchEntry) MarshalJSON() ([]byte, error) {
 	if b.kind == "ForEach" {
@@ -2741,7 +2749,7 @@ func QueryI64(value int64) QueryValue                     { return value }
 func QueryF64(value float64) QueryValue                   { return value }
 func QueryF32(value float32) QueryValue                   { return value }
 func QueryString(value string) QueryValue                 { return value }
-func QueryArray(values ...QueryValue) QueryValue          { return values }
+func QueryArray(values ...QueryValue) QueryValue          { return append([]QueryValue{}, values...) }
 func QueryObject(values map[string]QueryValue) QueryValue { return values }
 
 type QueryRequest struct {

@@ -284,6 +284,123 @@ func TestAddWithNilPropsSendsEmptyProperties(t *testing.T) {
 	}
 }
 
+func TestEmptyPropertyArraysEncodeAsJSONArrays(t *testing.T) {
+	cases := []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{"I64Array", I64Array(), `{"i64_array":[]}`},
+		{"F64Array", F64Array(), `{"f64_array":[]}`},
+		{"F32Array", F32Array(), `{"f32_array":[]}`},
+		{"StringArray", StringArray(), `{"string_array":[]}`},
+		{"Array", Array(), `{"array":[]}`},
+		{"empty []int", MustPropertyValue([]int{}), `{"i64_array":[]}`},
+		{"empty []int64", MustPropertyValue([]int64{}), `{"i64_array":[]}`},
+		{"empty []float64", MustPropertyValue([]float64{}), `{"f64_array":[]}`},
+		{"empty []float32", MustPropertyValue([]float32{}), `{"f32_array":[]}`},
+		{"empty []string", MustPropertyValue([]string{}), `{"string_array":[]}`},
+		{"empty []any", MustPropertyValue([]any{}), `{"array":[]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := json.Marshal(tc.value)
+			if err != nil {
+				t.Fatalf("marshal %s: %v", tc.name, err)
+			}
+			if string(body) != tc.want {
+				t.Fatalf("marshal %s: got %s, want %s", tc.name, body, tc.want)
+			}
+		})
+	}
+
+	req := WriteQuery("add_empty_tags").
+		VarAs("u", G().AddN("User", Props{Prop("tags", []string{})})).
+		Returning("u")
+	body, err := MarshalRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), `{"string_array":[]}`) {
+		t.Fatalf("AddN with empty []string must send {\"string_array\":[]}: %s", body)
+	}
+}
+
+func TestEmptySliceParametersEncodeAsJSONArrays(t *testing.T) {
+	untyped := NewReadQueryRequest(Read()).
+		WithUntypedParameter("tags", []string{}).
+		WithUntypedParameter("nums", []int64{}).
+		WithUntypedParameter("floats", []float64{}).
+		WithUntypedParameter("items", QueryArray())
+	untypedBody, err := MarshalRequest(untyped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{`"tags":[]`, `"nums":[]`, `"floats":[]`, `"items":[]`} {
+		if !strings.Contains(string(untypedBody), expected) {
+			t.Fatalf("untyped parameters missing %s: %s", expected, untypedBody)
+		}
+	}
+
+	typed := WriteQuery("params")
+	typed.ParamValue("tags", []string{})
+	typed.ParamObject("doc", map[string]any{"tags": []string{}, "scores": []float64{}})
+	var nilSlice []string
+	typed.WithTypedParameter("opt", ParamTypeNullable(ParamTypeArray(ParamTypeString())), nilSlice)
+	typedBody, err := MarshalRequest(typed.Returning())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{`"tags":[]`, `"scores":[]`, `"opt":null`} {
+		if !strings.Contains(string(typedBody), expected) {
+			t.Fatalf("typed parameters missing %s: %s", expected, typedBody)
+		}
+	}
+}
+
+func TestEmptyASTSlicesEncodeAsJSONArrays(t *testing.T) {
+	cases := []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{"NodeIDs", NodeIDs(), `{"ids":[]}`},
+		{"EdgeIDs", EdgeIDs(), `{"ids":[]}`},
+		{"PredAnd", PredAnd(), `"predicates":[]`},
+		{"PredOr", PredOr(), `"predicates":[]`},
+		{"ProjectBindingCoalesce", ProjectBindingCoalesce(nil, "a"), `"refs":[]`},
+		{"BindingProjection zero Coalesce", BindingProjection{Kind: "Coalesce", Alias: "a"}, `"refs":[]`},
+		{"Values", G().N(AllNodes()).Values(), `"properties":[]`},
+		{"Project", G().N(AllNodes()).Project(), `"projections":[]`},
+		{"ProjectBindings", G().N(AllNodes()).ProjectBindings(), `"projections":[]`},
+		{"ProjectDistinctBindings", G().N(AllNodes()).ProjectDistinctBindings(), `"projections":[]`},
+		{"OrderByMultiple", G().N(AllNodes()).OrderByMultiple(), `"orderings":[]`},
+		{"Union", G().N(AllNodes()).Union(), `"traversals":[]`},
+		{"Coalesce", G().N(AllNodes()).Coalesce(), `"traversals":[]`},
+		{"ForEachParam empty body", Write().ForEachParam("rows", Write()), `"body":[]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := json.Marshal(tc.value)
+			if err != nil {
+				t.Fatalf("marshal %s: %v", tc.name, err)
+			}
+			if !strings.Contains(string(body), tc.want) {
+				t.Fatalf("marshal %s: got %s, expected substring %s", tc.name, body, tc.want)
+			}
+		})
+	}
+
+	// ValueMap() intentionally omits "properties" to request all properties.
+	valueMapBody, err := json.Marshal(G().N(AllNodes()).ValueMap())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(valueMapBody), `"properties"`) {
+		t.Fatalf("ValueMap() must omit properties: %s", valueMapBody)
+	}
+}
+
 func TestReturningEmptySerializesSequence(t *testing.T) {
 	req := ReadQuery("warm_users").VarAs("users", G().NWithLabel("User").Count()).Returning()
 	body, err := MarshalRequest(req)
