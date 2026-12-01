@@ -52,13 +52,13 @@ pub(super) async fn compact_page(
     let snapshot = db.begin(IsolationLevel::Snapshot).await?;
     let Some(record_bytes) = snapshot.get(&record_key).await? else {
         drop(snapshot);
-        delete_exact_pointer(db, &pointer_key, &pointer_value).await?;
+        consume_pointer(db, scope_gates, &target, &pointer_key, &pointer_value).await?;
         return Ok(true);
     };
     let record = index_values::decode_index_record(&record_bytes)?;
     let Some(definition) = active_definition(&record, &target)? else {
         drop(snapshot);
-        delete_exact_pointer(db, &pointer_key, &pointer_value).await?;
+        consume_pointer(db, scope_gates, &target, &pointer_key, &pointer_value).await?;
         return Ok(true);
     };
     let (Some(root_bytes), Some(page_bytes)) = (
@@ -66,13 +66,13 @@ pub(super) async fn compact_page(
         snapshot.get(&page_key).await?,
     ) else {
         drop(snapshot);
-        delete_exact_pointer(db, &pointer_key, &pointer_value).await?;
+        consume_pointer(db, scope_gates, &target, &pointer_key, &pointer_value).await?;
         return Ok(true);
     };
     drop(snapshot);
     let (root, page) = decode_owned_page(&root_bytes, &page_bytes, &target)?;
     let Some(selected) = substring::select_compaction_inputs(page.entries()) else {
-        delete_exact_pointer(db, &pointer_key, &pointer_value).await?;
+        consume_pointer(db, scope_gates, &target, &pointer_key, &pointer_value).await?;
         return Ok(true);
     };
     let inputs = selected
@@ -242,6 +242,31 @@ pub(super) async fn compact_page(
     Ok(true)
 }
 
+/// Deletes the pointer, unless a later epoch re-armed it, under the
+/// generation's publication permit.
+///
+/// Every publication epoch writes the pointer in its own transaction, so a
+/// delete committing while an epoch runs aborts that epoch, wasting its
+/// build and upload. Without the permit, the turns that find nothing to
+/// merge, the common case between merges, aborted about a third of the
+/// epochs of a bulk load.
+async fn consume_pointer(
+    db: &Db,
+    scope_gates: &index_lifecycle::IndexScopeGates,
+    target: &index_keys::TextCompactionTarget,
+    pointer_key: &[u8],
+    pointer_value: &[u8],
+) -> Result<()> {
+    let _ownership = scope_gates
+        .publication_permit(index_lifecycle::queue::QueueTarget::new(
+            target.scope(),
+            target.index_id(),
+            target.generation(),
+        ))
+        .await;
+    delete_exact_pointer(db, pointer_key, pointer_value).await
+}
+
 /// Returns the substring definition of a record whose Active generation the
 /// pointer names, or `None` when the generation is no longer Active.
 fn active_definition(
@@ -408,6 +433,135 @@ mod tests {
             work::SplitPruning::Unavailable,
         )
         .unwrap()
+    }
+
+    /// A turn that finds nothing to merge consumes the pointer only under
+    /// the publication permit: a publication epoch, which re-arms the
+    /// pointer in its own transaction, is never aborted by it.
+    #[tokio::test]
+    async fn a_turn_with_nothing_to_merge_waits_for_the_publication_permit() {
+        let store: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let db = Db::builder("substring-pointer-permit", Arc::clone(&store))
+            .build()
+            .await
+            .unwrap();
+        let definition = index_lifecycle::ValidatedSubstringIndexDefinition::try_new(
+            index_lifecycle::IndexElementKind::Node,
+            "Doc",
+            index_lifecycle::SubstringSource::AllStrings,
+            helix_grep::gram::Scheme::V1,
+        )
+        .unwrap();
+        let index_id = index_lifecycle::IndexId::initial();
+        let generation = index_lifecycle::IndexGenerationId::initial();
+        let record = index_lifecycle::IndexRecordV2::building(
+            index_id,
+            index_lifecycle::ValidatedDynamicIndexDefinition::Substring(definition),
+            index_lifecycle::IndexRevision::initial(),
+            index_lifecycle::PhysicalGeneration::Text { generation },
+            index_lifecycle::IndexOperationId::new_v4(),
+        )
+        .unwrap()
+        .transition(index_lifecycle::IndexStateTransition::Activate)
+        .unwrap();
+        let scope = crate::encoding::v2::keys::scope::DataScope::LegacyUnscoped;
+        let partition = work::TextPartition::Unpartitioned;
+        let root_typed = index_keys::TextManifestRootKey {
+            index_id,
+            generation,
+            partition: partition.fingerprint(),
+        };
+        let revision = index_lifecycle::TextManifestRevision::new(3).unwrap();
+        let rows = [
+            (
+                scoped_key(
+                    scope,
+                    index_keys::ScopedKey::index_record(record.identity().clone()),
+                ),
+                index_values::encode_index_record(&record),
+            ),
+            (
+                scoped_key(scope, index_keys::ScopedKey::TextManifestRoot(root_typed)),
+                index_values::encode_manifest_root(
+                    &work::TextManifestRootValue::try_new(
+                        index_id,
+                        generation,
+                        partition.clone(),
+                        revision,
+                        1,
+                        2,
+                    )
+                    .unwrap(),
+                ),
+            ),
+            (
+                scoped_key(
+                    scope,
+                    index_keys::ScopedKey::TextManifestPage(index_keys::TextManifestPageKey {
+                        root: root_typed,
+                        page: 0,
+                    }),
+                ),
+                index_values::encode_manifest_page(
+                    &work::TextManifestPageValue::try_new(
+                        index_id,
+                        generation,
+                        partition.clone(),
+                        0,
+                        vec![split(1), split(2)],
+                    )
+                    .unwrap(),
+                ),
+            ),
+        ];
+        for (key, value) in rows {
+            db.put(key, value).await.unwrap();
+        }
+        let target = index_keys::TextCompactionTarget::try_new(
+            scope,
+            record.identity().clone(),
+            index_id,
+            generation,
+            partition.fingerprint(),
+            0,
+        )
+        .unwrap();
+        let pointer_key = ManagedIndexKey::Global {
+            kind: index_keys::GlobalKey::TextCompactionPointer(target),
+        }
+        .to_bytes();
+        db.put(
+            &pointer_key,
+            index_values::encode_metadata_value(
+                &index_lifecycle::IndexV2MetadataValue::TextCompactionPointer(
+                    index_lifecycle::TextCompactionPointerValue { revision },
+                ),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let gates = index_lifecycle::IndexScopeGates::default();
+        let limits = crate::config::SearchIndexBackfillLimits::default().text_compaction();
+        let cursor = parking_lot::Mutex::new(None);
+        let permit = gates
+            .publication_permit(index_lifecycle::queue::QueueTarget::new(
+                scope, index_id, generation,
+            ))
+            .await;
+        let turn = compact_once(&db, &gates, &store, "db", limits, &cursor);
+        tokio::pin!(turn);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut turn)
+                .await
+                .is_err(),
+            "the turn waits while an epoch holds the permit"
+        );
+        assert!(db.get(&pointer_key).await.unwrap().is_some());
+        drop(permit);
+        assert!(turn.await.unwrap());
+        assert!(db.get(&pointer_key).await.unwrap().is_none());
+        db.close().await.unwrap();
     }
 
     #[test]
