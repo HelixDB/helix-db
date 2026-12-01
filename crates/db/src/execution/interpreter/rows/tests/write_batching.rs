@@ -703,8 +703,11 @@ async fn create_checks_bound_endpoints_with_one_read_for_any_row_count() {
     }
 }
 
+/// Every batch checks its endpoints, but a node already checked in the
+/// transaction is not read again: five rows in three batches over one node
+/// read it once.
 #[tokio::test]
-async fn create_checks_endpoints_once_per_batch() {
+async fn create_reads_each_endpoint_once_per_transaction() {
     let db = test_support::open_db("create-endpoint-batches").await;
     let mut ctx = ExecutionContext::new(&db, context::ParamBindings::default());
     ctx.row_memory = Some(memory::Budget::new(16 * 1024 * 1024));
@@ -738,7 +741,8 @@ async fn create_checks_endpoints_once_per_batch() {
             .unwrap(),
     );
     let after = ctx.row_budget().reads();
-    assert_eq!(after.multi_get_batches - before.multi_get_batches, 3);
+    assert_eq!(after.multi_get_batches - before.multi_get_batches, 1);
+    assert_eq!(after.multi_get_keys - before.multi_get_keys, 1);
     ctx.abort_request_write_scope();
     drop(ctx);
     db.close().await.unwrap();
