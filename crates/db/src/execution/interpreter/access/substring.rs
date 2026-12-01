@@ -71,6 +71,7 @@ use roaring::RoaringTreemap;
 use super::super::{stream, ExecutionContext, ExecutionRow};
 use crate::encoding::v2::values::property::property_value::PropertyValue as DbPropertyValue;
 use crate::error::{HelixDbError, Result};
+use crate::query_resources::bitmap;
 use crate::search::substring::split::SubstringSplitFields;
 use collect::{GramTree, LeafGrams};
 
@@ -408,7 +409,9 @@ enum Phase {
         last: Option<u64>,
     },
     /// Verify these candidates.
-    Candidates(Box<roaring::treemap::IntoIter>),
+    /// Verify these candidates; their iterator keeps them charged to the
+    /// request's memory budget.
+    Candidates(Box<bitmap::IntoIter>),
     Done,
 }
 
@@ -591,6 +594,9 @@ impl SubstringRows {
         if rest.is_empty() {
             return Ok(Phase::Done);
         }
+        // Shared with the blocking postings passes, which collect only
+        // in-scope entities.
+        let rest = Arc::new(rest);
         Ok(
             match candidates(ctx, &deferred.resolved, &rest, timings).await? {
                 Some(candidates) => {
@@ -602,7 +608,11 @@ impl SubstringRows {
                     Phase::Candidates(Box::new(candidates.into_iter()))
                 }
                 None => Phase::Scope {
-                    ids: ScopeIds::All(Box::new(rest.into_iter())),
+                    ids: ScopeIds::All(Box::new(
+                        Arc::try_unwrap(rest)
+                            .unwrap_or_else(|rest| rest.as_ref().clone())
+                            .into_iter(),
+                    )),
                     index: None,
                     remaining: u64::MAX,
                     last: None,
@@ -831,9 +841,9 @@ async fn resolve_leaf(
 async fn candidates(
     ctx: &ExecutionContext<'_>,
     resolved: &Resolved,
-    scope: &RoaringTreemap,
+    scope: &Arc<RoaringTreemap>,
     timings: &SubstringTimingCells,
-) -> Result<Option<RoaringTreemap>> {
+) -> Result<Option<bitmap::Bitmap>> {
     let mut leaves = Vec::new();
     for leaf in resolved.leaves() {
         leaves.push(read_terms(ctx, leaf, timings).await?);
@@ -856,14 +866,9 @@ async fn candidates(
         timings
             .pending
             .fetch_add(leaf.pending.intersection_len(scope), Ordering::Relaxed);
-        let mut set = read_postings(ctx, terms, timings).await?;
-        set |= leaf.pending.as_ref();
-        sets.push(set);
+        sets.push(read_postings(ctx, terms, &leaf.pending, scope, timings).await?);
     }
-    let mut sets = sets.into_iter();
-    let mut candidates = combine(resolved, &mut sets);
-    candidates &= scope;
-    Ok(Some(candidates))
+    combine(resolved, &mut sets.into_iter()).map(Some)
 }
 
 /// The estimate of `resolved` from its leaves' estimates, in leaf order.
@@ -887,27 +892,29 @@ fn estimate(resolved: &Resolved, leaves: &mut impl Iterator<Item = u64>) -> u64 
     }
 }
 
-/// The candidates of `resolved` from its leaves' sets, in leaf order.
+/// The candidates of `resolved` from its leaves' sets, in leaf order. Every
+/// intermediate set is admitted under the sets' request budget.
 fn combine(
     resolved: &Resolved,
-    leaves: &mut impl Iterator<Item = RoaringTreemap>,
-) -> RoaringTreemap {
+    leaves: &mut impl Iterator<Item = bitmap::Bitmap>,
+) -> Result<bitmap::Bitmap> {
     match resolved {
         Resolved::All => unreachable!("an All query is verified by scanning"),
-        Resolved::Leaf(_) => leaves.next().expect("one set per leaf"),
-        Resolved::And(operands) => operands
-            .iter()
-            .map(|operand| combine(operand, leaves))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .reduce(|left, right| left & right)
-            .unwrap_or_default(),
-        Resolved::Or(operands) => operands
-            .iter()
-            .map(|operand| combine(operand, leaves))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .fold(RoaringTreemap::new(), |left, right| left | right),
+        Resolved::Leaf(_) => Ok(leaves.next().expect("one set per leaf")),
+        Resolved::And(operands) | Resolved::Or(operands) => {
+            let and = matches!(resolved, Resolved::And(_));
+            let sets = operands
+                .iter()
+                .map(|operand| combine(operand, leaves))
+                .collect::<Result<Vec<_>>>()?;
+            sets.into_iter()
+                .map(Ok)
+                .reduce(|left, right| match and {
+                    true => left?.intersect(right?),
+                    false => left?.union(right?),
+                })
+                .expect("a conjunction or disjunction has operands")
+        }
     }
 }
 
@@ -990,23 +997,41 @@ async fn read_terms(
     })
 }
 
+/// The in-`scope` candidates of one leaf: its queued `pending` entities and
+/// the entities its postings match in every split, admitted under the
+/// request's memory budget as they grow.
 async fn read_postings(
     ctx: &ExecutionContext<'_>,
     terms: LeafTerms,
+    pending: &RoaringTreemap,
+    scope: &Arc<RoaringTreemap>,
     timings: &SubstringTimingCells,
-) -> Result<RoaringTreemap> {
+) -> Result<bitmap::Bitmap> {
     let started = Instant::now();
+    let mut queued = bitmap::Builder::new(ctx.row_memory.as_ref())?;
+    for entity in pending.iter().filter(|entity| scope.contains(*entity)) {
+        queued.insert(entity)?;
+    }
     let reads = terms
         .splits
         .into_iter()
         .filter_map(|(split, fields, cut)| {
             let cut = cut?;
             let control = ctx.execution_control.clone();
+            let scope = Arc::clone(scope);
+            let budget = ctx.row_memory.clone();
             Some(
                 async move {
                     super::run_blocking(&control, move |probe| {
                         probe.check()?;
-                        collect::postings_pass(&split.searcher(), fields, &cut)
+                        collect::postings_pass(
+                            &split.searcher(),
+                            fields,
+                            &cut,
+                            &scope,
+                            budget.as_ref(),
+                            || probe.check(),
+                        )
                     })
                     .await
                 }
@@ -1014,14 +1039,17 @@ async fn read_postings(
             )
         })
         .collect::<Vec<_>>();
-    let sets = futures::stream::iter(reads)
+    // Each split's set is folded in as it arrives, so finished splits do not
+    // wait for the slowest one before their sets are released.
+    let set = futures::stream::iter(reads)
         .buffer_unordered(SPLIT_FANOUT)
-        .try_collect::<Vec<_>>()
+        .try_fold(
+            queued.finish(),
+            |set, split| async move { set.union(split) },
+        )
         .await?;
     SubstringTimingCells::add_time(&timings.postings, started);
-    Ok(sets
-        .into_iter()
-        .fold(RoaringTreemap::new(), |left, right| left | right))
+    Ok(set)
 }
 
 impl ExecutionContext<'_> {

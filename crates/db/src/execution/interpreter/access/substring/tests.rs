@@ -806,7 +806,12 @@ fn splits_collect_every_document_a_plan_matches_and_prune_by_frequency() {
         let entities = terms
             .cut
             .as_ref()
-            .map(|cut| collect::postings_pass(&searcher, fields, cut).unwrap())
+            .map(|cut| {
+                collect::postings_pass(&searcher, fields, cut, &(10..14).collect(), None, || Ok(()))
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
         (
             terms.docs,
@@ -857,7 +862,15 @@ fn conjunctions_keep_only_their_rarest_operands() {
         panic!("a conjunction stays one: {:?}", terms.cut);
     };
     assert!(kept.len() <= collect::RAREST_CONJUNCTS);
-    let entities = collect::postings_pass(&searcher, fields, terms.cut.as_ref().unwrap()).unwrap();
+    let entities = collect::postings_pass(
+        &searcher,
+        fields,
+        terms.cut.as_ref().unwrap(),
+        &(0..20).collect(),
+        None,
+        || Ok(()),
+    )
+    .unwrap();
     // Every document holding all nine words is still collected.
     let full = documents
         .iter()
@@ -865,6 +878,71 @@ fn conjunctions_keep_only_their_rarest_operands() {
         .map(|(entity, _)| *entity)
         .collect::<Vec<_>>();
     assert!(full.iter().all(|entity| entities.contains(*entity)));
+}
+
+#[test]
+fn postings_keep_only_the_scope_under_the_budget_and_stop_when_cancelled() {
+    use super::SubstringSplit;
+    // Spread over many containers so collecting them all needs real memory.
+    let texts = (0..10_000_u64)
+        .map(|entity| (entity << 16, "a timeout here".to_string()))
+        .collect::<Vec<_>>();
+    let documents = texts
+        .iter()
+        .map(|(entity, text)| (*entity, text.as_str()))
+        .collect::<Vec<_>>();
+    let split = split(&documents);
+    let searcher = split.searcher();
+    let fields = crate::search::substring::split::SubstringSplitFields::of(
+        searcher.schema(),
+        gram::Scheme::V1,
+    )
+    .unwrap();
+    let terms = collect::term_pass(&searcher, fields, &tree("timeout")).unwrap();
+    let cut = terms.cut.as_ref().unwrap();
+    let everything = documents.iter().map(|(entity, _)| *entity).collect();
+    let pass = |scope: &roaring::RoaringTreemap,
+                budget: Option<&crate::query_resources::Budget>,
+                check: &dyn Fn() -> crate::error::Result<()>| {
+        collect::postings_pass(&searcher, fields, cut, scope, budget, check)
+    };
+
+    // Only in-scope entities are collected.
+    let scope = [0, 5 << 16, 9_999 << 16, 1].into_iter().collect();
+    let found = pass(&scope, None, &|| Ok(())).unwrap();
+    assert_eq!(
+        found.iter().collect::<Vec<_>>(),
+        vec![0, 5 << 16, 9_999 << 16]
+    );
+
+    // The whole label fits a large budget, which the result keeps charged.
+    let budget = crate::query_resources::Budget::new(256 * 1024 * 1024);
+    let found = pass(&everything, Some(&budget), &|| Ok(())).unwrap();
+    assert_eq!(found.len(), 10_000);
+    assert!(budget.available() < 256 * 1024 * 1024);
+    drop(found);
+    assert_eq!(budget.available(), 256 * 1024 * 1024);
+
+    // A small budget fails the read instead of growing past it, and releases
+    // what the partial set held.
+    let budget = crate::query_resources::Budget::new(1024 * 1024);
+    assert!(matches!(
+        pass(&everything, Some(&budget), &|| Ok(())),
+        Err(crate::error::HelixDbError::QueryMemoryLimitExceeded)
+    ));
+    assert_eq!(budget.available(), 1024 * 1024);
+
+    // A cancelled request stops between blocks of matching documents.
+    let checks = std::cell::Cell::new(0);
+    let cancelled = pass(&everything, None, &|| {
+        checks.set(checks.get() + 1);
+        Err(crate::error::HelixDbError::QueryDeadlineExceeded)
+    });
+    assert!(matches!(
+        cancelled,
+        Err(crate::error::HelixDbError::QueryDeadlineExceeded)
+    ));
+    assert_eq!(checks.get(), 1);
 }
 
 async fn cypher(
@@ -1374,7 +1452,10 @@ mod soundness {
                 .unwrap();
                 let terms = collect::term_pass(&searcher, fields, &tree).unwrap();
                 if let Some(cut) = &terms.cut {
-                    candidates |= collect::postings_pass(&searcher, fields, cut).unwrap();
+                    let scope = (0..docs.len() as u64).collect();
+                    candidates |=
+                        &*collect::postings_pass(&searcher, fields, cut, &scope, None, || Ok(()))
+                            .unwrap();
                 }
             }
             for entity in matching {
