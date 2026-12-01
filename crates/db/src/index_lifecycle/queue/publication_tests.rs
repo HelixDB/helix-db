@@ -25,8 +25,8 @@ use super::publication::{
 };
 use super::storage::StoredQueue;
 use super::tests::{
-    add_doc, all_keys, open, publisher_with_limits, queue, queued, release_within_operand_bound,
-    rows, target,
+    add_doc, add_text, all_keys, open, publisher_with_limits, queue, queued,
+    release_within_operand_bound, rows, target,
 };
 use super::QueueTarget;
 use crate::batch_reads::BatchReads;
@@ -3336,4 +3336,146 @@ fn a_repair_is_reached_however_its_generation_is_rewritten() {
         [vec![(3, 1), (2, 1)], vec![(3, 1)], vec![(1, 2)]],
         "the repair runs once the batch the rotation carried up to it publishes"
     );
+}
+
+/// A substring epoch that took every queued entity holds its generation
+/// back for the partial-epoch interval, drained or not, so writes arriving
+/// meanwhile share the next split; an epoch its budget cut short is
+/// followed at once.
+#[tokio::test]
+async fn a_substring_epoch_that_took_the_whole_queue_waits_before_the_next() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let db = open(
+        "publish-substring-linger",
+        store,
+        queued(IndexOperationQueueTuning::default()),
+    )
+    .await;
+    db.install_index_for_tests(ValidatedDynamicIndexDefinition::Substring(
+        crate::index_lifecycle::ValidatedSubstringIndexDefinition::try_new(
+            IndexElementKind::Node,
+            "Doc",
+            crate::index_lifecycle::SubstringSource::Property(
+                crate::index_lifecycle::IndexComponent::try_new("property", "body").unwrap(),
+            ),
+            helix_grep::gram::Scheme::V1,
+        )
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    add_text(&db, "one").await.unwrap();
+    add_text(&db, "two").await.unwrap();
+    let target = target(&db, QueueFamily::Substring).await;
+    let defaults = DbConfig::new().search_index_backfill();
+    let batch = defaults.batch();
+    // Epochs of one entity.
+    let publisher = publisher_with_limits(
+        &db,
+        SearchIndexBatchLimits::try_new(
+            NonZeroUsize::MIN,
+            batch.max_input_bytes(),
+            batch.max_output_operations(),
+            batch.max_output_bytes(),
+            batch.max_output_bytes(),
+        )
+        .unwrap(),
+        defaults.active_text_mutation(),
+    );
+    let ready = |now| publisher.next_target(&std::collections::HashSet::new(), now);
+    assert!(matches!(
+        publisher.publish_once(target).await.unwrap(),
+        PublicationOutcome::Published { entities: 1, .. }
+    ));
+    assert_eq!(
+        ready(Instant::now()),
+        NextTarget::Ready(target),
+        "an epoch its budget cut short is followed at once"
+    );
+    let attempted = Instant::now();
+    assert!(matches!(
+        publisher.publish_once(target).await.unwrap(),
+        PublicationOutcome::Published { entities: 1, .. }
+    ));
+    let published = Instant::now();
+    // Drained: nothing is scheduled until a write arrives, which then waits
+    // out the interval.
+    assert_eq!(ready(published), NextTarget::Idle);
+    add_text(&db, "three").await.unwrap();
+    let interval = crate::index_lifecycle::text::substring::PARTIAL_EPOCH_INTERVAL;
+    let NextTarget::Delayed(not_before) = ready(Instant::now()) else {
+        panic!("a write after a partial epoch waits for the interval");
+    };
+    assert!(attempted + interval <= not_before && not_before <= published + interval);
+    assert_eq!(ready(not_before), NextTarget::Ready(target));
+    // The write publishes once due, and its own epoch took the whole queue
+    // again.
+    assert!(matches!(
+        publisher.publish_once(target).await.unwrap(),
+        PublicationOutcome::Published { entities: 1, .. }
+    ));
+    add_text(&db, "four").await.unwrap();
+    assert!(matches!(ready(Instant::now()), NextTarget::Delayed(_)));
+    db.close().await.unwrap();
+}
+
+/// An epoch that took the whole queue it read does not wait while a full
+/// epoch or more was queued meanwhile: a publisher behind its writes is
+/// never slowed below its full rate.
+#[tokio::test]
+async fn a_substring_epoch_behind_its_writes_never_waits() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let db = open(
+        "publish-substring-no-linger",
+        store,
+        queued(IndexOperationQueueTuning::default()),
+    )
+    .await;
+    db.install_index_for_tests(ValidatedDynamicIndexDefinition::Substring(
+        crate::index_lifecycle::ValidatedSubstringIndexDefinition::try_new(
+            IndexElementKind::Node,
+            "Doc",
+            crate::index_lifecycle::SubstringSource::Property(
+                crate::index_lifecycle::IndexComponent::try_new("property", "body").unwrap(),
+            ),
+            helix_grep::gram::Scheme::V1,
+        )
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    for body in ["one", "two", "three"] {
+        add_text(&db, body).await.unwrap();
+    }
+    let target = target(&db, QueueFamily::Substring).await;
+    let defaults = DbConfig::new().search_index_backfill();
+    let batch = defaults.batch();
+    // Epochs of two entities.
+    let publisher = publisher_with_limits(
+        &db,
+        SearchIndexBatchLimits::try_new(
+            NonZeroUsize::new(2).unwrap(),
+            batch.max_input_bytes(),
+            batch.max_output_operations(),
+            batch.max_output_bytes(),
+            batch.max_output_bytes(),
+        )
+        .unwrap(),
+        defaults.active_text_mutation(),
+    );
+    let ready = |now| publisher.next_target(&std::collections::HashSet::new(), now);
+    assert!(matches!(
+        publisher.publish_once(target).await.unwrap(),
+        PublicationOutcome::Published { entities: 2, .. }
+    ));
+    // Two writes arrive; the next epoch takes the one entity left of the
+    // queue it read, while a full epoch is queued behind it.
+    add_text(&db, "four").await.unwrap();
+    add_text(&db, "five").await.unwrap();
+    assert!(matches!(
+        publisher.publish_once(target).await.unwrap(),
+        PublicationOutcome::Published { entities: 1, .. }
+    ));
+    assert_eq!(ready(Instant::now()), NextTarget::Ready(target));
+    db.close().await.unwrap();
 }

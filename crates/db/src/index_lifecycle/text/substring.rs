@@ -51,6 +51,18 @@ const MAX_COMPACTION_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
 /// Temporary disk one substring compaction may hold: its inputs and output.
 const MAX_COMPACTION_TEMPORARY_BYTES: u64 = 512 * 1024 * 1024;
 
+/// How long the publisher waits after a substring epoch that caught up
+/// (took every entity of the queue it read, and less than a full epoch is
+/// queued after it) before it publishes the generation again.
+///
+/// Each epoch writes one split, so publishing as soon as anything is queued
+/// left one small split per write batch for compaction under a steady
+/// trickle of writes. Waiting gathers that trickle into about one split per
+/// interval. Strong substring queries verify queued entities themselves, so
+/// the wait delays no result; while a full epoch or more is queued, epochs
+/// follow at once, so a backlog drains at the publisher's full rate.
+pub(crate) const PARTIAL_EPOCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Fewest sub-target splits one Active compaction merges.
 pub(crate) const MIN_COMPACTION_FAN_IN: usize = 8;
 

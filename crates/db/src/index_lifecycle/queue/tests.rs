@@ -74,6 +74,10 @@ pub(crate) async fn target(db: &HelixDB, family: QueueFamily) -> QueueTarget {
                 ValidatedDynamicIndexDefinition::Vector(_),
                 QueueFamily::Vector
             ) | (ValidatedDynamicIndexDefinition::Text(_), QueueFamily::Text)
+                | (
+                    ValidatedDynamicIndexDefinition::Substring(_),
+                    QueueFamily::Substring
+                )
         );
         if matches {
             return QueueTarget::new(
