@@ -7,10 +7,18 @@
 //! search of some grams reads, after which the split's synchronous Tantivy
 //! reads of those grams are served from memory.
 //!
+//! A split opened from the object store is charged its whole size, so one
+//! larger than the cache's memory tier is never retained and every search
+//! would open it, and read its ranges, from the object store again.
+//! [`OpenedSubstringSplit::served`] records each search a split served, as
+//! ranked searches do, so the cache copies a split searched again to its
+//! disk tier, from where it opens with a bounded range cache.
+//!
 //! ```text
 //! open(split, scheme) -> OpenedSubstringSplit
 //!   .warm(grams)      -> term entries + postings of each gram, entity_id column
 //!   .searcher()       -> TermQuery / BooleanQuery over gram_exact / gram_folded
+//!   .served()         -> demand for the split's disk copy
 //!   .fields()         -> entity_id, logical_version, gram_exact, gram_folded
 //! ```
 
@@ -35,8 +43,13 @@ pub(crate) struct OpenedSubstringSplit {
 
 /// Where an open split's reader lives.
 enum SplitReader {
-    /// Shared with every search through the FTS cache.
-    Cached(Arc<OpenedTextSplit>),
+    /// Shared with every search through the FTS cache, which keeps
+    /// `split`'s disk copy on demand.
+    Cached {
+        opened: Arc<OpenedTextSplit>,
+        cache: Arc<FtsCache>,
+        split: TextSplitRef,
+    },
     /// Opened for this search alone.
     Direct(IndexReader),
 }
@@ -59,7 +72,11 @@ impl OpenedSubstringSplit {
                 let opened = cache.get_or_open_substring_split(split, scheme).await?;
                 let (_, fields) = opened.substring_reader()?;
                 Ok(Self {
-                    reader: SplitReader::Cached(opened),
+                    reader: SplitReader::Cached {
+                        opened,
+                        cache: Arc::clone(cache),
+                        split: split.clone(),
+                    },
                     fields,
                 })
             }
@@ -77,7 +94,7 @@ impl OpenedSubstringSplit {
 
     fn index_reader(&self) -> &IndexReader {
         match &self.reader {
-            SplitReader::Cached(opened) => opened
+            SplitReader::Cached { opened, .. } => opened
                 .substring_reader()
                 .map(|(reader, _)| reader)
                 .expect("a cached substring split was checked when it opened"),
@@ -89,6 +106,16 @@ impl OpenedSubstringSplit {
     /// reader.
     pub(crate) fn searcher(&self) -> Searcher {
         self.index_reader().searcher()
+    }
+
+    /// Records that the split served a search: the FTS cache copies a split
+    /// it served twice to its disk tier in the background. A split opened
+    /// without the cache has nothing to record.
+    pub(crate) async fn served(&self) {
+        let SplitReader::Cached { cache, split, .. } = &self.reader else {
+            return;
+        };
+        cache.after_successful_search(split.clone()).await;
     }
 
     /// The split's fields. The access node derives them from the searcher's
@@ -254,5 +281,77 @@ mod tests {
             cache.get_or_open_split(&split).await,
             Err(HelixDbError::IndexCatalogCorruption(_))
         ));
+    }
+
+    /// A split larger than the memory tier is never retained, so without a
+    /// disk copy every search opens it from the object store again. Serving
+    /// it twice copies it to the disk tier, the next open reads that copy,
+    /// and it serves the same grams. A split opened without the cache has
+    /// nothing to record.
+    #[tokio::test]
+    async fn a_split_served_twice_reopens_from_its_disk_copy() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let split = uploaded(&store, &["trial NCT01234567", "Hazard Ratio", "nct lower"]).await;
+        let disk = tempfile::tempdir().unwrap();
+        let cache = Arc::new(
+            FtsCache::new(
+                "db",
+                Arc::clone(&store),
+                crate::search::text::FtsCacheConfig::Hybrid(
+                    crate::config::FtsHybridCacheConfig::try_new(
+                        1,
+                        disk.path(),
+                        usize::try_from(split.total_size_bytes * 4).unwrap(),
+                        crate::config::FtsWarmConfig::background(1, None).unwrap(),
+                        1,
+                    )
+                    .unwrap(),
+                ),
+            )
+            .unwrap(),
+        );
+        let wanted = [gram::Gram::exact(['N', 'C', 'T'])]
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let open =
+            || OpenedSubstringSplit::open(Some(&cache), &store, "db", &split, gram::Scheme::V1);
+
+        for _ in 0..2 {
+            let opened = open().await.unwrap();
+            opened.warm(&wanted).await.unwrap();
+            assert_eq!(holders(&opened, gram::Gram::exact(['N', 'C', 'T'])), [1]);
+            opened.served().await;
+        }
+        let state = cache.snapshot();
+        assert_eq!((state.remote_opens, state.retained_split_count), (2, 0));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while cache.snapshot().hydration_completions == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the second search copies the split to disk");
+
+        let opened = open().await.unwrap();
+        opened.warm(&wanted).await.unwrap();
+        assert_eq!(holders(&opened, gram::Gram::exact(['N', 'C', 'T'])), [1]);
+        let state = cache.snapshot();
+        assert_eq!(
+            (
+                state.remote_opens,
+                state.disk_hits,
+                state.hydration_attempts
+            ),
+            (2, 1, 1)
+        );
+        // The demand is recorded once: later searches start no download.
+        opened.served().await;
+        assert_eq!(cache.snapshot().hydration_attempts, 1);
+
+        let direct = OpenedSubstringSplit::open(None, &store, "db", &split, gram::Scheme::V1)
+            .await
+            .unwrap();
+        direct.served().await;
+        cache.close().await;
     }
 }

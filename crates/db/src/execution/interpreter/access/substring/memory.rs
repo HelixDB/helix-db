@@ -169,4 +169,6 @@ impl SubstringSplit for MemorySplit {
     async fn warm(&self, _grams: &BTreeSet<gram::Gram>) -> Result<()> {
         Ok(())
     }
+
+    async fn served(&self) {}
 }

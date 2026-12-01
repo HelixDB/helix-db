@@ -119,6 +119,10 @@ impl SubstringSplit for OpenedSubstringSplit {
     async fn warm(&self, grams: &BTreeSet<gram::Gram>) -> Result<()> {
         Self::warm(self, grams).await
     }
+
+    async fn served(&self) {
+        Self::served(self).await;
+    }
 }
 
 #[cfg(test)]

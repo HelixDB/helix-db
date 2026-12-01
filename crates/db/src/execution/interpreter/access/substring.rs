@@ -149,6 +149,10 @@ pub(crate) trait SubstringSplit: Send + Sync {
     /// Make the term dictionary entries of `grams`, their postings and the
     /// `entity_id` fast field readable without blocking on storage.
     async fn warm(&self, grams: &BTreeSet<helix_grep::gram::Gram>) -> Result<()>;
+
+    /// Record that the split served a term pass, so a split cache can keep
+    /// a split searched again where it reopens cheaply.
+    async fn served(&self);
 }
 
 /// Server-Timing totals of a request's substring filters (`sub_*`).
@@ -934,6 +938,7 @@ async fn read_terms(
                     collect::term_pass(&searcher, fields, &tree)
                 })
                 .await?;
+                split.served().await;
                 Ok::<_, HelixDbError>((split, fields, terms))
             }
             .boxed()
