@@ -2,6 +2,17 @@ name: Python and JavaScript packages
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_pypi:
+        description: Publish tested embedded wheels (storage version 8; backup required)
+        required: false
+        type: boolean
+        default: false
+      embedded_version:
+        description: Expected helix-db-embedded version from bindings/uniffi/pyproject.toml
+        required: false
+        type: string
+        default: ""
   pull_request:
     paths:
       - ".github/workflows/python-js-packages.yml"
@@ -54,6 +65,8 @@ jobs:
           python sdks/python/scripts/validate_package_license.py dist/*
           python -m pip install --force-reinstall dist/*.whl
           python -m unittest discover -s sdks/python/tests -v
+      - name: Test release artifact validator
+        run: python -m unittest discover -s bindings/uniffi/scripts -p 'test_validate_release_artifacts.py' -v
       - uses: actions/upload-artifact@v4
         with:
           name: helix-db-python
@@ -108,7 +121,21 @@ jobs:
         shell: bash
         run: |
           python -m pip install --force-reinstall sdk-dist/*.whl bindings/uniffi/dist/*.whl
-          python bindings/uniffi/smoke.py
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          cp bindings/uniffi/smoke*.py "$smoke_dir/"
+          (cd "$smoke_dir" && python -I smoke.py)
+      - name: Test latest native wheel with existing SDK version
+        shell: bash
+        run: |
+          python -m pip install --no-cache-dir --force-reinstall \
+            --index-url https://pypi.org/simple \
+            --only-binary=:all: \
+            "helix-db==0.3.4" bindings/uniffi/dist/*.whl
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          cp bindings/uniffi/smoke_vector_delete.py "$smoke_dir/"
+          (cd "$smoke_dir" && python -I smoke_vector_delete.py)
       - uses: actions/upload-artifact@v4
         with:
           name: helix-db-embedded-python-${{ matrix.name }}
@@ -230,3 +257,70 @@ jobs:
           name: helix-db-javascript
           path: npm-dist/*
           if-no-files-found: error
+
+  pypi-publish:
+    name: Publish embedded wheels to PyPI
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.publish_pypi &&
+      github.ref == 'refs/heads/main'
+    needs: [python-sdk, python-embedded, python-embedded-other]
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      EXPECTED_EMBEDDED_VERSION: ${{ inputs.embedded_version }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: helix-db-embedded-python-*
+          path: publish-dist
+          merge-multiple: true
+      - name: Test and validate exact release artifacts
+        shell: bash
+        run: |
+          python -m unittest discover -s bindings/uniffi/scripts -p 'test_validate_release_artifacts.py' -v
+          python bindings/uniffi/scripts/validate_release_artifacts.py \
+            --dist-dir publish-dist \
+            --embedded-version "$EXPECTED_EMBEDDED_VERSION"
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: publish-dist
+
+  pypi-verify:
+    name: Verify PyPI install (${{ matrix.name }})
+    needs: pypi-publish
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            runner: ubuntu-24.04
+          - name: macos-arm64
+            runner: macos-15
+    env:
+      EMBEDDED_VERSION: ${{ inputs.embedded_version }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install published packages without pip cache
+        run: >-
+          python -m pip install --no-cache-dir --force-reinstall
+          --index-url https://pypi.org/simple --only-binary=:all:
+          "helix-db==0.3.4" "helix-db-embedded==${EMBEDDED_VERSION}"
+      - name: Run installed-wheel smoke regressions outside the checkout
+        shell: bash
+        run: |
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          cp bindings/uniffi/smoke_vector_delete.py "$smoke_dir/"
+          (cd "$smoke_dir" && python -I smoke_vector_delete.py)
