@@ -62,6 +62,43 @@ class EdgeDropTests(unittest.TestCase):
         self.assertEqual(dropped.into_ast(), {"drop": {"input": g().e([1, 2]).into_ast()}})
 
 
+class MutationStreamStateTests(unittest.TestCase):
+    """The engine returns new edges from add_e and the input rows from property mutations.
+
+    The declared state has to follow, because it picks the node or edge form of later steps.
+    """
+
+    def test_add_e_returns_an_edge_stream(self):
+        added = g().n(1).add_e("LINKS_TO", 2)
+        self.assertEqual(added.state, "edges")
+        self.assertEqual(added.mode, "write")
+        self.assertEqual(
+            list(added.vector_search("LINKS_TO", "embedding", [1, 0], 1).into_ast()),
+            ["vector_search_edges_within"],
+        )
+        self.assertEqual(
+            list(added.text_search("LINKS_TO", "note", "graph", 1).into_ast()),
+            ["text_search_edges_within"],
+        )
+
+    def test_property_mutations_preserve_element_state(self):
+        for mutate in (
+            lambda stream: stream.set_property("rank", 1),
+            lambda stream: stream.remove_property("rank"),
+        ):
+            edges = mutate(g().e(1))
+            self.assertEqual(edges.state, "edges")
+            self.assertEqual(edges.mode, "write")
+            self.assertEqual(
+                list(edges.text_search("LINKS_TO", "note", "graph", 1).into_ast()),
+                ["text_search_edges_within"],
+            )
+            nodes = mutate(g().n(1))
+            self.assertEqual(nodes.state, "nodes")
+            self.assertEqual(nodes.mode, "write")
+            self.assertEqual(mutate(g().n(1).add_e("LINKS_TO", 2)).state, "edges")
+
+
 class DslAstTests(unittest.TestCase):
     def test_parameter_and_batch_states_are_factory_created_and_immutable(self) -> None:
         for constructor, args in [
