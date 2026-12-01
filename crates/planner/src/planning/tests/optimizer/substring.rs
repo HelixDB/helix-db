@@ -212,3 +212,81 @@ fn every_terminal_over_a_substring_filter_plans() {
     let count = executable_traversal(source().count(), ctx(indexes()));
     assert!(substring_accesses(&count).is_empty());
 }
+
+fn all_strings(element: crate::catalog::ElementKind, label: &str) -> IndexCatalogSnapshot {
+    IndexCatalogSnapshot::default()
+        .with_substring(
+            crate::catalog::SubstringIndexKey::try_new(
+                element,
+                label,
+                crate::catalog::SubstringSource::AllStrings,
+            )
+            .unwrap(),
+        )
+        .with_node_eq(ScopedPropertyKey::try_new("Resource", "tenant").unwrap())
+        .with_node_eq(ScopedPropertyKey::try_new("Resource", "app").unwrap())
+}
+
+#[test]
+fn one_needle_across_every_string_property_reads_one_all_strings_leaf() {
+    let needle = |property: &str| {
+        Predicate::matches(property, GrepPattern::regex("timeout").case_insensitive())
+    };
+    let predicate = Predicate::and(vec![
+        Predicate::eq("tenant", "t0"),
+        Predicate::eq("app", "a1"),
+        Predicate::or(vec![needle("name"), needle("payload"), needle("owner")]),
+        Predicate::or(vec![
+            Predicate::contains("name", "refused"),
+            Predicate::contains("payload", "refused"),
+        ]),
+    ]);
+    let indexes = all_strings(crate::catalog::ElementKind::Node, "Resource");
+    let plan = executable_traversal(g().n_with_label("Resource").where_(predicate), ctx(indexes));
+    let [ExecAccessPlan::Node(ExecNodeAccessPlan::Substring {
+        scope: crate::exec::ExecNodeSubstringScope::Set(_),
+        query,
+        residual,
+    })] = substring_accesses(&plan)[..]
+    else {
+        panic!("one substring access over an index set: {:?}", plan.steps());
+    };
+    // Two needles, each one leaf on the all-strings index.
+    let crate::ir::SubstringQueryPlan::And(operands) = query else {
+        panic!("a conjunction of two leaves: {query:?}");
+    };
+    assert_eq!(operands.len(), 2);
+    assert!(query
+        .leaves()
+        .all(|leaf| leaf.key.source == crate::catalog::SubstringSource::AllStrings));
+    // Every disjunction stays in the residual, branch by branch.
+    let Predicate::And { predicates } = residual.predicate() else {
+        panic!("a conjunction: {residual:?}");
+    };
+    assert_eq!(predicates.len(), 2);
+
+    // A grep step over any property reads the all-strings index too.
+    let grep = executable_traversal(
+        g().n_with_label("Resource")
+            .grep("Resource", "owner", GrepPattern::regex(r"ERR-\d{4}")),
+        ctx(all_strings(crate::catalog::ElementKind::Node, "Resource")),
+    );
+    assert_eq!(substring_accesses(&grep).len(), 1);
+
+    // Edges serve their own label's all-strings index.
+    let edges = executable_traversal(
+        g().e_with_label("CALLS")
+            .where_(Predicate::contains("note", "timeout")),
+        ctx(all_strings(crate::catalog::ElementKind::Edge, "CALLS")),
+    );
+    assert!(matches!(
+        substring_accesses(&edges)[..],
+        [ExecAccessPlan::Edge(ExecEdgeAccessPlan::Substring { .. })]
+    ));
+    let nodes = executable_traversal(
+        g().n_with_label("CALLS")
+            .where_(Predicate::contains("note", "timeout")),
+        ctx(all_strings(crate::catalog::ElementKind::Edge, "CALLS")),
+    );
+    assert!(substring_accesses(&nodes).is_empty());
+}

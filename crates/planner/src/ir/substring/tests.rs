@@ -210,3 +210,186 @@ fn deserialization_checks_the_scope_and_the_leaf_labels() {
     all_scan["scope"] = serde_json::json!("all_scan");
     assert!(serde_json::from_value::<SubstringFilterPlan<NodeAccessSourcePlan>>(all_scan).is_err());
 }
+
+fn all_strings() -> catalog::SubstringIndexKey {
+    catalog::SubstringIndexKey::new(
+        catalog::ElementKind::Node,
+        NonEmptyString::new("Resource").unwrap(),
+        catalog::SubstringSource::AllStrings,
+    )
+}
+
+fn derive_with(
+    indexes: &catalog::IndexCatalogSnapshot,
+    predicate: Predicate,
+) -> Option<SubstringQueryPlan> {
+    SubstringFilterPlan::derive(
+        label_scan("Resource"),
+        PredicatePlan::new(predicate).unwrap(),
+        indexes,
+    )
+    .map(|filter| filter.query().clone())
+}
+
+fn sources(query: &SubstringQueryPlan) -> Vec<String> {
+    query
+        .leaves()
+        .map(|leaf| leaf.key.source.to_string())
+        .collect()
+}
+
+#[test]
+fn an_all_strings_index_serves_every_property_its_label_does_not_index_alone() {
+    let only_all = catalog::IndexCatalogSnapshot::default().with_substring(all_strings());
+    for property in ["payload", "name", "owner"] {
+        let query = derive_with(&only_all, Predicate::contains(property, "timeout")).unwrap();
+        let SubstringQueryPlan::Leaf(leaf) = &query else {
+            panic!("one leaf: {query:?}");
+        };
+        assert_eq!(leaf.key, all_strings());
+        assert_eq!(leaf.index, only_all.substring[&all_strings()]);
+    }
+    // A property's own index is more precise, so it wins; the rest fall
+    // back to the label's all-strings index.
+    let both = indexes().with_substring(all_strings());
+    let query = derive_with(
+        &both,
+        Predicate::and(vec![
+            Predicate::contains("payload", "timeout"),
+            Predicate::matches("name", GrepPattern::regex(r"ERR-\d{4}")),
+            Predicate::contains("title", "report"),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(sources(&query), ["payload", "$strings", "title"]);
+    // Another label's all-strings index serves nothing here.
+    let other = catalog::IndexCatalogSnapshot::default().with_substring(
+        catalog::SubstringIndexKey::try_new(
+            catalog::ElementKind::Node,
+            "Other",
+            catalog::SubstringSource::AllStrings,
+        )
+        .unwrap(),
+    );
+    assert!(derive_with(&other, Predicate::contains("name", "timeout")).is_none());
+    // Nor does an edge index of the same label.
+    let edge = catalog::IndexCatalogSnapshot::default().with_substring(
+        catalog::SubstringIndexKey::try_new(
+            catalog::ElementKind::Edge,
+            "Resource",
+            catalog::SubstringSource::AllStrings,
+        )
+        .unwrap(),
+    );
+    assert!(derive_with(&edge, Predicate::contains("name", "timeout")).is_none());
+}
+
+#[test]
+fn dotted_and_row_local_names_are_never_leaves() {
+    let dotted =
+        catalog::SubstringIndexKey::property(catalog::ElementKind::Node, "Resource", "meta.title")
+            .unwrap();
+    let indexes = indexes()
+        .with_substring(all_strings())
+        .with_substring(dotted);
+    for predicate in [
+        // The evaluator walks nested objects for a dotted name the row
+        // does not hold; no document holds nested values.
+        Predicate::contains("meta.title", "timeout"),
+        Predicate::matches("payload.inner", GrepPattern::regex("timeout")),
+        Predicate::contains("$label", "Resource"),
+        Predicate::contains("$from.name", "timeout"),
+    ] {
+        assert!(
+            derive_with(&indexes, predicate.clone()).is_none(),
+            "{predicate:?}"
+        );
+    }
+}
+
+#[test]
+fn equal_operands_merge_and_nested_disjunctions_flatten() {
+    let indexes = catalog::IndexCatalogSnapshot::default().with_substring(all_strings());
+    let needle = |property: &str| {
+        Predicate::matches(property, GrepPattern::literal("Timeout").case_insensitive())
+    };
+    // The customer shape: one `(?i)` needle across every String property.
+    let across = Predicate::and(vec![
+        Predicate::eq("tenant", "t0"),
+        Predicate::or(vec![needle("name"), needle("payload"), needle("owner")]),
+    ]);
+    let query = derive_with(&indexes, across).unwrap();
+    assert!(matches!(query, SubstringQueryPlan::Leaf(_)), "{query:?}");
+    assert_eq!(
+        texts(&query),
+        [("Timeout".to_owned(), GrepPatternKind::Literal, true)]
+    );
+    // AND of two needles across the properties: two leaves.
+    let other = |property: &str| Predicate::contains(property, "refused");
+    let query = derive_with(
+        &indexes,
+        Predicate::and(vec![
+            Predicate::or(vec![needle("name"), needle("payload")]),
+            Predicate::or(vec![other("name"), other("payload")]),
+            Predicate::and(vec![needle("owner")]),
+        ]),
+    )
+    .unwrap();
+    let SubstringQueryPlan::And(operands) = &query else {
+        panic!("a conjunction: {query:?}");
+    };
+    assert_eq!(operands.len(), 2);
+    // Nested disjunctions are one disjunction, without repeats.
+    let query = derive_with(
+        &indexes,
+        Predicate::or(vec![
+            Predicate::or(vec![needle("name"), other("name")]),
+            Predicate::or(vec![other("payload"), Predicate::contains("x", "reset")]),
+        ]),
+    )
+    .unwrap();
+    let SubstringQueryPlan::Or(branches) = &query else {
+        panic!("a disjunction: {query:?}");
+    };
+    assert_eq!(
+        branches
+            .iter()
+            .map(|branch| texts(branch)[0].0.clone())
+            .collect::<Vec<_>>(),
+        ["Timeout", "refused", "reset"]
+    );
+    // Repeats do not count against the leaf bound.
+    let repeated = (0..MAX_SUBSTRING_QUERY_LEAVES * 2)
+        .map(|index| needle(&format!("p{index}")))
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        derive_with(&indexes, Predicate::or(repeated)),
+        Some(SubstringQueryPlan::Leaf(_))
+    ));
+    // A disjunction with one unindexable branch stays unindexable.
+    assert!(derive_with(
+        &indexes,
+        Predicate::or(vec![needle("name"), Predicate::eq("status", 500)])
+    )
+    .is_none());
+}
+
+#[test]
+fn all_strings_plans_round_trip() {
+    let indexes = catalog::IndexCatalogSnapshot::default().with_substring(all_strings());
+    let filter = SubstringFilterPlan::derive(
+        label_scan("Resource"),
+        PredicatePlan::new(Predicate::or(vec![
+            Predicate::contains("name", "timeout"),
+            Predicate::contains("payload", "refused"),
+        ]))
+        .unwrap(),
+        &indexes,
+    )
+    .unwrap();
+    let encoded = serde_json::to_value(&filter).unwrap();
+    assert_eq!(
+        serde_json::from_value::<SubstringFilterPlan<NodeAccessSourcePlan>>(encoded).unwrap(),
+        filter
+    );
+}

@@ -13,9 +13,16 @@
 //!   it: every row the residual accepts satisfies the query. A leaf is a
 //!   top-level conjunct (or a disjunction of them) that reads one String
 //!   property through `contains`, `starts_with`, `ends_with` or `matches`, on
-//!   a property a substring index of the scope's label covers. So the
-//!   index's candidates, plus the unpublished pending entities, hold every
-//!   row the residual accepts.
+//!   a property a substring index of the scope's label covers: the
+//!   property's own index, else the label's all-strings index, whose
+//!   document holds every String user property. So the index's candidates,
+//!   plus the unpublished pending entities, hold every row the residual
+//!   accepts.
+//! - A dotted name is never a leaf: the evaluator falls back to a walk
+//!   through nested objects for it, and no index holds nested values.
+//! - Equal operands of a conjunction or a disjunction are one operand, so
+//!   `contains(a, x) OR contains(b, x)` over one all-strings index is one
+//!   leaf.
 //! - The scope is a label scan, or an unordered index-only set of one label:
 //!   its rows are found without reading records and in ascending ID order,
 //!   which is also the order of the filter's rows.
@@ -25,7 +32,9 @@
 //! ```
 //! use helix_ast::expr::Predicate;
 //! use helix_ast::grep::GrepPattern;
-//! use helix_planner::catalog::{ElementKind, IndexCatalogSnapshot, SubstringIndexKey};
+//! use helix_planner::catalog::{
+//!     ElementKind, IndexCatalogSnapshot, SubstringIndexKey, SubstringSource,
+//! };
 //! use helix_planner::ir::{NodeAccessPlan, NodeAccessSourcePlan, NonEmptyString, PredicatePlan,
 //!     SubstringFilterPlan, SubstringQueryPlan};
 //!
@@ -47,7 +56,22 @@
 //!
 //! // `ab` has no trigram, so nothing narrows the scope.
 //! let short = PredicatePlan::new(Predicate::contains("payload", "ab")).unwrap();
-//! assert!(SubstringFilterPlan::derive(scope, short, &indexes).is_none());
+//! assert!(SubstringFilterPlan::derive(scope.clone(), short, &indexes).is_none());
+//!
+//! // An all-strings index serves every property the label's own indexes
+//! // do not, and equal leaves of a disjunction merge.
+//! let all = SubstringIndexKey::try_new(ElementKind::Node, "Resource", SubstringSource::AllStrings);
+//! let indexes = indexes.with_substring(all.unwrap());
+//! let across = PredicatePlan::new(Predicate::or(vec![
+//!     Predicate::matches("name", GrepPattern::literal("timeout").case_insensitive()),
+//!     Predicate::matches("owner", GrepPattern::literal("timeout").case_insensitive()),
+//! ]))
+//! .unwrap();
+//! let filter = SubstringFilterPlan::derive(scope, across, &indexes).unwrap();
+//! let SubstringQueryPlan::Leaf(leaf) = filter.query() else {
+//!     panic!("one leaf");
+//! };
+//! assert_eq!(leaf.key.source, SubstringSource::AllStrings);
 //! ```
 
 use helix_ast::expr::{Expr, Predicate};
@@ -226,16 +250,18 @@ impl SubstringQueryPlan {
     ) -> Option<Self> {
         let mut conjuncts = Vec::new();
         collect_conjuncts(predicate, &mut conjuncts);
-        let mut leaves = 0;
-        let operands = conjuncts
+        let mut operands = Operands::default();
+        // A plain loop: the first operand past the leaf bound ends the
+        // conjunction, and the rest are never derived.
+        for operand in conjuncts
             .into_iter()
             .filter_map(|conjunct| disjunction(element, label, conjunct, indexes))
-            .take_while(|operand| {
-                leaves += operand.leaves().count();
-                leaves <= MAX_SUBSTRING_QUERY_LEAVES
-            })
-            .collect::<Vec<_>>();
-        Self::and(operands)
+        {
+            if !operands.push(operand) {
+                break;
+            }
+        }
+        Self::and(operands.operands)
     }
 
     /// Every leaf, left to right.
@@ -254,6 +280,32 @@ impl SubstringQueryPlan {
             1 => operands.pop(),
             _ => AtLeast::try_from_vec(operands).map(Self::And),
         }
+    }
+}
+
+/// Distinct operands of one conjunction or disjunction, in first-seen order,
+/// holding at most [`MAX_SUBSTRING_QUERY_LEAVES`] leaves. A repeated operand
+/// admits the same rows, so it is held once; the bound keeps the repeat
+/// check linear in it.
+#[derive(Default)]
+struct Operands {
+    operands: Vec<SubstringQueryPlan>,
+    leaves: usize,
+}
+
+impl Operands {
+    /// Holds `operand` unless an equal one is held; `false`, holding
+    /// nothing, when its leaves would pass the bound.
+    fn push(&mut self, operand: SubstringQueryPlan) -> bool {
+        if self.operands.contains(&operand) {
+            return true;
+        }
+        self.leaves += operand.leaves().count();
+        if self.leaves > MAX_SUBSTRING_QUERY_LEAVES {
+            return false;
+        }
+        self.operands.push(operand);
+        true
     }
 }
 
@@ -277,16 +329,27 @@ fn disjunction(
 ) -> Option<SubstringQueryPlan> {
     match predicate {
         Predicate::Or { predicates } => {
-            let branches = predicates
-                .iter()
-                .map(|branch| disjunction(element, label, branch, indexes))
-                .collect::<Option<Vec<_>>>()?;
-            let query = match branches.len() {
-                0 => return None,
-                1 => branches.into_iter().next()?,
-                _ => SubstringQueryPlan::Or(AtLeast::try_from_vec(branches)?),
-            };
-            (query.leaves().count() <= MAX_SUBSTRING_QUERY_LEAVES).then_some(query)
+            let mut branches = Operands::default();
+            for branch in predicates {
+                // A nested disjunction's branches are this one's.
+                let flattened = match disjunction(element, label, branch, indexes)? {
+                    SubstringQueryPlan::Or(nested) => nested.into_iter().collect(),
+                    branch @ (SubstringQueryPlan::Leaf(_) | SubstringQueryPlan::And(_)) => {
+                        vec![branch]
+                    }
+                };
+                for branch in flattened {
+                    if !branches.push(branch) {
+                        return None;
+                    }
+                }
+            }
+            let mut branches = branches.operands;
+            match branches.len() {
+                0 => None,
+                1 => branches.pop(),
+                _ => AtLeast::try_from_vec(branches).map(SubstringQueryPlan::Or),
+            }
         }
         Predicate::And { .. } => SubstringQueryPlan::derive(element, label, predicate, indexes),
         predicate => leaf(element, label, predicate, indexes).map(SubstringQueryPlan::Leaf),
@@ -294,7 +357,8 @@ fn disjunction(
 }
 
 /// The leaf of one string predicate over a property a substring index of
-/// `label` covers.
+/// `label` covers: the property's own index, else the label's all-strings
+/// index.
 fn leaf(
     element: catalog::ElementKind,
     label: &NonEmptyString,
@@ -328,12 +392,21 @@ fn leaf(
         _ => return None,
     };
     // `$`-prefixed names are row-local or endpoint values, never a user
-    // property an index covers.
-    if property.starts_with('$') {
+    // property an index covers. A dotted name the row does not hold reads a
+    // nested object value, which no document holds.
+    if property.starts_with('$') || property.contains('.') {
         return None;
     }
-    let key = catalog::SubstringIndexKey::property(element, label.as_ref(), property.as_str())?;
-    let index = indexes.substring.get(&key)?.clone();
+    let (key, index) = [
+        catalog::SubstringSource::Property(NonEmptyString::new(property.as_str())?),
+        catalog::SubstringSource::AllStrings,
+    ]
+    .into_iter()
+    .map(|source| catalog::SubstringIndexKey::new(element, label.clone(), source))
+    .find_map(|key| {
+        let index = indexes.substring.get(&key)?.clone();
+        Some((key, index))
+    })?;
     let pattern = SubstringPatternPlan {
         kind,
         text,
