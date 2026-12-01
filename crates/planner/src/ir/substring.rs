@@ -28,9 +28,17 @@
 //!   which is also the order of the filter's rows.
 //! - A literal pattern that plans to no grams (`All`) is not a leaf: such a
 //!   conjunct cannot narrow anything, so it stays in the residual only.
+//! - The residual can fail only through inputs every row reads alike:
+//!   parameters, and `matches` patterns that are literals or parameters.
+//!   Reading the index skips rows the scan would evaluate, so an error the
+//!   residual raised on a skipped row would be lost: the executor checks
+//!   those inputs before it reads the index, and scans when one fails. A
+//!   residual that can fail on a value it reads from the row (arithmetic or
+//!   negation of a value that is not a number, a `matches` pattern computed
+//!   from the row) is not derived, and its scope is scanned.
 //!
 //! ```
-//! use helix_ast::expr::Predicate;
+//! use helix_ast::expr::{CompareOp, Expr, Predicate};
 //! use helix_ast::grep::GrepPattern;
 //! use helix_planner::catalog::{
 //!     ElementKind, IndexCatalogSnapshot, SubstringIndexKey, SubstringSource,
@@ -57,6 +65,14 @@
 //! // `ab` has no trigram, so nothing narrows the scope.
 //! let short = PredicatePlan::new(Predicate::contains("payload", "ab")).unwrap();
 //! assert!(SubstringFilterPlan::derive(scope.clone(), short, &indexes).is_none());
+//!
+//! // `status + 1` fails on a status that is not a number, on any row.
+//! let fallible = PredicatePlan::new(Predicate::and(vec![
+//!     Predicate::compare(Expr::prop("status").add(Expr::val(1)), CompareOp::Gt, Expr::val(0)),
+//!     Predicate::contains("payload", "timeout"),
+//! ]))
+//! .unwrap();
+//! assert!(SubstringFilterPlan::derive(scope.clone(), fallible, &indexes).is_none());
 //!
 //! // An all-strings index serves every property the label's own indexes
 //! // do not, and equal leaves of a disjunction merge.
@@ -167,14 +183,19 @@ impl SubstringPatternPlan {
 
 impl<S: SubstringScope> SubstringFilterPlan<S> {
     /// The substring filter of `residual` over `scope`, or `None` when the
-    /// scope cannot scope one or no conjunct of `residual` reads a substring
-    /// index of the scope's label.
+    /// scope cannot scope one, the residual can fail on a value it reads from
+    /// the row, or
+    /// no conjunct of `residual` reads a substring index of the scope's
+    /// label.
     pub fn derive(
         scope: S,
         residual: PredicatePlan,
         indexes: &catalog::IndexCatalogSnapshot,
     ) -> Option<Self> {
         let label = scope.substring_scope_label()?;
+        if !fails_only_through_shared_inputs(&residual) {
+            return None;
+        }
         let query = SubstringQueryPlan::derive(S::ELEMENT, label, residual.predicate(), indexes)?;
         Some(Self {
             scope,
@@ -224,6 +245,11 @@ where
         {
             return Err(D::Error::custom(
                 "every substring leaf reads an index of the scope's element kind and label",
+            ));
+        }
+        if !fails_only_through_shared_inputs(&raw.residual) {
+            return Err(D::Error::custom(
+                "a substring filter residual can fail only through inputs every row reads alike",
             ));
         }
         Ok(Self {
@@ -281,6 +307,72 @@ impl SubstringQueryPlan {
             _ => AtLeast::try_from_vec(operands).map(Self::And),
         }
     }
+}
+
+/// Whether `residual` can fail only through inputs every row reads alike: a
+/// parameter, or a `matches` pattern that is a literal or a parameter. No
+/// other part may fail on a value read from the row: arithmetic and
+/// negation fail on a value that is not a number, and a `matches` pattern
+/// computed from the row fails when it is not a valid pattern.
+fn fails_only_through_shared_inputs(residual: &PredicatePlan) -> bool {
+    use super::native::{Binary, Expression, Function, Unary};
+    let mut shared = true;
+    residual.resolved().visit(&mut |node| {
+        shared &= match node {
+            Expression::Unary(operation, _) => match operation {
+                Unary::Negate => false,
+                Unary::Not | Unary::IsNull | Unary::IsNotNull => true,
+            },
+            Expression::Binary(operation, _, right) => match operation {
+                Binary::FloatAdd
+                | Binary::FloatSubtract
+                | Binary::FloatMultiply
+                | Binary::FloatDivide
+                | Binary::IntegerRemainder => false,
+                Binary::Matches { .. } => {
+                    matches!(
+                        right.as_ref(),
+                        Expression::Literal(_) | Expression::Parameter(_)
+                    )
+                }
+                Binary::Equal
+                | Binary::NotEqual
+                | Binary::Less
+                | Binary::LessEqual
+                | Binary::Greater
+                | Binary::GreaterEqual
+                | Binary::StartsWith
+                | Binary::EndsWith
+                | Binary::Contains
+                | Binary::MembershipOrScalarEquality => true,
+            },
+            // A scope row always holds its element, so its ID cannot fail.
+            Expression::Function(function, _) => match function {
+                Function::SaturatingId
+                | Function::Timestamp
+                | Function::DateTimeNow
+                | Function::HasProperty(_)
+                | Function::Between
+                | Function::All
+                | Function::Any => true,
+            },
+            Expression::Literal(_)
+            | Expression::Slot(_)
+            | Expression::Parameter(_)
+            | Expression::Property(..)
+            | Expression::Case { .. } => true,
+            // The native adapter builds none of these.
+            Expression::Index(..)
+            | Expression::Slice { .. }
+            | Expression::Aggregate { .. }
+            | Expression::List(_)
+            | Expression::Map(_)
+            | Expression::SimpleCase(_)
+            | Expression::HasLabel(..) => false,
+            Expression::Connective(never, _) => match *never {},
+        };
+    });
+    shared
 }
 
 /// Distinct operands of one conjunction or disjunction, in first-seen order,

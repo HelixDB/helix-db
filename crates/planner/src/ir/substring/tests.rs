@@ -393,3 +393,84 @@ fn all_strings_plans_round_trip() {
         filter
     );
 }
+
+/// The index skips rows the scan evaluates, so a residual that can fail on
+/// one row and not another is never narrowed: the scan raises the error the
+/// index would hide.
+#[test]
+fn residuals_that_can_fail_on_some_rows_only_derive_no_filter() {
+    use helix_ast::expr::{CompareOp, Expr};
+    let needle = || Predicate::contains("payload", "timeout");
+    let compare = |left: Expr| Predicate::compare(left, CompareOp::Gt, Expr::val(0));
+    let from_row = GrepPattern::Regex {
+        text: helix_ast::value::PropertyInput::Expr(Expr::prop("pattern")),
+        case_insensitive: false,
+    };
+    for fallible in [
+        compare(Expr::prop("score").add(Expr::val(1))),
+        compare(Expr::prop("score").sub(Expr::val(1))),
+        compare(Expr::prop("score").mul(Expr::val(2))),
+        compare(Expr::prop("score").div(Expr::val(2))),
+        compare(Expr::prop("score").modulo(Expr::val(2))),
+        compare(Expr::prop("score").neg()),
+        Predicate::eq("score", Expr::val(1).add(Expr::prop("score"))),
+        compare(Expr::case(
+            vec![(Predicate::eq("kind", "a"), Expr::prop("score").neg())],
+            None,
+        )),
+        Predicate::matches("title", from_row.clone()),
+    ] {
+        for predicate in [
+            Predicate::and(vec![fallible.clone(), needle()]),
+            Predicate::and(vec![needle(), Predicate::not(fallible.clone())]),
+            Predicate::or(vec![
+                Predicate::and(vec![needle(), fallible.clone()]),
+                needle(),
+            ]),
+        ] {
+            assert!(
+                derive(label_scan("Resource"), predicate.clone()).is_none(),
+                "{predicate:?}"
+            );
+            assert!(
+                derive(tenant(), predicate.clone()).is_none(),
+                "{predicate:?}"
+            );
+        }
+    }
+    // Parameters and literal or parameter patterns read the same on every
+    // row: the executor checks them before reading the index.
+    for total in [
+        Predicate::eq_param("tenant", "t"),
+        Predicate::matches("title", GrepPattern::regex_param("p")),
+        Predicate::matches("title", GrepPattern::literal("x").case_insensitive()),
+        Predicate::is_in_param("kind", "kinds"),
+        Predicate::compare(Expr::prop("score"), CompareOp::Gt, Expr::param("min")),
+        Predicate::compare(Expr::id(), CompareOp::Gt, Expr::val(3)),
+        Predicate::between("score", 1, 3),
+        Predicate::is_null("score"),
+    ] {
+        let predicate = Predicate::and(vec![total, needle()]);
+        assert!(
+            derive(label_scan("Resource"), predicate.clone()).is_some(),
+            "{predicate:?}"
+        );
+    }
+    // A deserialized filter holds the same invariant.
+    let filter = SubstringFilterPlan::derive(
+        label_scan("Resource"),
+        PredicatePlan::new(needle()).unwrap(),
+        &indexes(),
+    )
+    .unwrap();
+    let mut encoded = serde_json::to_value(&filter).unwrap();
+    encoded["residual"] = serde_json::to_value(
+        PredicatePlan::new(Predicate::and(vec![
+            needle(),
+            compare(Expr::prop("score").neg()),
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(serde_json::from_value::<SubstringFilterPlan<NodeAccessSourcePlan>>(encoded).is_err());
+}

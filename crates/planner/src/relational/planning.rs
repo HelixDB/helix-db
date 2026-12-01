@@ -1326,7 +1326,10 @@ pub(super) struct Totality<'a> {
 
 impl Totality<'_> {
     /// Whether `slot` holds a node, relationship or map, or null: property
-    /// access on those cannot fail.
+    /// access on those cannot fail, except on a stored binary value, which a
+    /// read rejects (`stored_value_type`). Totality does not model stored
+    /// types, so an index source (equality, range, ID or substring) may skip
+    /// a row whose binary value a scan would read and fail on.
     fn has_properties(self, slot: Slot) -> bool {
         self.pattern.nodes.iter().any(|node| node.slot == slot)
             || self
