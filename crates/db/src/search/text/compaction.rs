@@ -13,6 +13,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use helix_grep::gram;
 use slatedb::object_store::ObjectStore;
 use tantivy::directory::MmapDirectory;
@@ -33,6 +34,9 @@ use super::{
 };
 
 const MANAGED_JSON_FILE: &str = ".managed.json";
+/// Input splits a compaction downloads at once. A merge of many small
+/// splits (a publisher appends a few per epoch) was a run of serial GETs.
+const INPUT_DOWNLOAD_CONCURRENCY: usize = 8;
 
 /// The schema of the splits one compaction merges.
 ///
@@ -204,12 +208,25 @@ pub(crate) async fn prepare_text_build_compaction(
             output_dir.display()
         ))
     })?;
-    let mut split_paths = Vec::with_capacity(split_refs.len());
-    for (index, split_ref) in split_refs.iter().enumerate() {
-        let split_path = input_dir.join(format!("split-{index}.split"));
-        materialize_split_ref_to_file(store, db_path, split_ref, &split_path).await?;
-        split_paths.push(split_path);
-    }
+    // Boxed first: a stream of closures borrowing the inputs is not `Send`
+    // for every lifetime its async-trait callers need.
+    let downloads = split_refs
+        .iter()
+        .enumerate()
+        .map(|(index, split_ref)| {
+            let split_path = input_dir.join(format!("split-{index}.split"));
+            async move {
+                materialize_split_ref_to_file(store, db_path, split_ref, &split_path).await?;
+                Ok::<_, TextBuildCompactionError>(split_path)
+            }
+            .boxed()
+        })
+        .collect::<Vec<_>>();
+    // In input order: the merge numbers its segments by position.
+    let split_paths = futures::stream::iter(downloads)
+        .buffered(INPUT_DOWNLOAD_CONCURRENCY)
+        .try_collect::<Vec<_>>()
+        .await?;
     let split_paths_for_inspection = split_paths.clone();
     let output_for_inspection = output_dir.clone();
     let document_versions = tokio::task::spawn_blocking(move || {
@@ -753,6 +770,93 @@ mod tests {
                 logical_version,
             },
         )
+    }
+
+    /// Inputs download several at once and still merge in full: every
+    /// input's document reaches the output, and one missing input fails the
+    /// preparation instead of merging the rest.
+    #[tokio::test]
+    async fn preparation_downloads_many_inputs_and_fails_on_a_missing_one() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let definition = TextIndexDefinition::new_node("Doc", "body").unwrap();
+        let inputs = INPUT_DOWNLOAD_CONCURRENCY * 3 + 1;
+        let mut splits = Vec::new();
+        for entity_id in 1..=u64::try_from(inputs).unwrap() {
+            splits.push(
+                super::super::persist_documents_as_split(
+                    &store,
+                    "db",
+                    &definition,
+                    &[super::super::TextDocumentInput::new(
+                        entity_id,
+                        format!("document {entity_id}"),
+                    )],
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+            );
+        }
+        let limits = TextBackfillCompactionLimits::new(
+            NonZeroUsize::new(inputs).unwrap(),
+            NonZeroU64::new(64 * 1024 * 1024).unwrap(),
+            NonZeroU64::new(128 * 1024 * 1024).unwrap(),
+            NonZeroU64::new(64 * 1024 * 1024).unwrap(),
+            NonZeroU64::new(1024 * 1024).unwrap(),
+        );
+        let schema = SplitSchema::Ranked(definition.analyzer());
+        let prepared = prepare_text_build_compaction(
+            &store,
+            "db",
+            schema,
+            &splits,
+            SplitPruning::Unavailable,
+            limits,
+        )
+        .await
+        .unwrap();
+        let expected = (1..=u64::try_from(inputs).unwrap())
+            .map(|entity_id| (entity_id, 1))
+            .collect::<Vec<_>>();
+        assert_eq!(prepared.document_versions(), expected.as_slice());
+        let (payload, output, _) = prepared
+            .finish(expected.iter().copied().collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .into_parts();
+        super::super::upload_blob(&store, "db", &payload)
+            .await
+            .unwrap();
+        let inspect = tempfile::tempdir().unwrap();
+        let split_path = inspect.path().join("output.split");
+        materialize_split_ref_to_file(&store, "db", &output, &split_path)
+            .await
+            .unwrap();
+        let output_dir = inspect.path().join("inspection");
+        fs::create_dir_all(&output_dir).unwrap();
+        assert_eq!(
+            inspect_local_split_document_versions(&[split_path], &output_dir, schema).unwrap(),
+            expected
+        );
+
+        store
+            .delete(&super::super::blob_object_store_path(
+                "db",
+                splits[inputs / 2].blob.sha256,
+            ))
+            .await
+            .unwrap();
+        assert!(prepare_text_build_compaction(
+            &store,
+            "db",
+            schema,
+            &splits,
+            SplitPruning::Unavailable,
+            limits,
+        )
+        .await
+        .is_err());
     }
 
     #[tokio::test]
