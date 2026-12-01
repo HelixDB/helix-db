@@ -2395,14 +2395,17 @@ export class Traversal<S extends TraversalState = "nodes", M extends MutationMod
   addN(label: string, properties: PropEntries = []): Traversal<"nodes", "write"> {
     return this.push(Step.addN(label, propertyEntries(properties)), "nodes", "write") as Traversal<"nodes", "write">;
   }
-  addE(label: string, to: NodeRef | NodeId | NodeId[] | string, properties: PropEntries = []): Traversal<"nodes", "write"> {
-    return this.push(Step.addE(label, NodeRef.from(to), propertyEntries(properties)), "nodes", "write") as Traversal<"nodes", "write">;
+  /** Add one edge from every current node to every target node. Returns the new edges. */
+  addE(label: string, to: NodeRef | NodeId | NodeId[] | string, properties: PropEntries = []): Traversal<"edges", "write"> {
+    return this.push(Step.addE(label, NodeRef.from(to), propertyEntries(properties)), "edges", "write") as Traversal<"edges", "write">;
   }
-  setProperty(name: string, value: PropertyInput | Expr | ParamRef | PropertyValueInput): Traversal<"nodes", "write"> {
-    return this.push(Step.setProperty(name, PropertyInput.from(value as never)), "nodes", "write") as Traversal<"nodes", "write">;
+  /** Set a property on the current nodes or edges. Returns the input rows. */
+  setProperty(name: string, value: PropertyInput | Expr | ParamRef | PropertyValueInput): Traversal<S, "write"> {
+    return this.push(Step.setProperty(name, PropertyInput.from(value as never)), this.state, "write") as Traversal<S, "write">;
   }
-  removeProperty(name: string): Traversal<"nodes", "write"> {
-    return this.push(Step.removeProperty(name), "nodes", "write") as Traversal<"nodes", "write">;
+  /** Remove a property from the current nodes or edges. Returns the input rows. */
+  removeProperty(name: string): Traversal<S, "write"> {
+    return this.push(Step.removeProperty(name), this.state, "write") as Traversal<S, "write">;
   }
   /** Delete current edges, or current nodes and their incident edges. Returns an empty stream. */
   drop(): Traversal<S, "write"> {

@@ -3067,21 +3067,24 @@ class Traversal:
         to: NodeRef | NodeId | Iterable[NodeId] | str,
         properties: PropEntries | None = None,
     ) -> "Traversal":
+        """Add one edge from every current node to every target node; return the new edges."""
         return self._push(
             Step.add_e(label, NodeRef.from_value(to), _property_entries(properties)),
-            "nodes",
+            "edges",
             "write",
         )
 
     def set_property(
         self, name: str, value: PropertyInput | Expr | ParamRef | PropertyValueInput
     ) -> "Traversal":
+        """Set a property on the current nodes or edges; return the input rows."""
         return self._push(
-            Step.set_property(name, PropertyInput.from_value(value)), "nodes", "write"
+            Step.set_property(name, PropertyInput.from_value(value)), self.state, "write"
         )
 
     def remove_property(self, name: str) -> "Traversal":
-        return self._push(Step.remove_property(name), "nodes", "write")
+        """Remove a property from the current nodes or edges; return the input rows."""
+        return self._push(Step.remove_property(name), self.state, "write")
 
     def drop(self) -> "Traversal":
         """Delete current edges, or nodes and their incident edges; return an empty stream."""

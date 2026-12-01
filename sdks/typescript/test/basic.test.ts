@@ -709,3 +709,29 @@ assert.equal(droppedEdgeState, "edges");
 assert.equal(droppedEdgeMode, "write");
 assert.deepEqual(parsed(droppedEdges.intoAst()), { drop: { input: parsed(g().e([1, 2]).intoAst()) } });
 assert.equal(g().n(1).drop().state, "nodes");
+
+// The engine returns the new edges from addE and the input rows from property mutations,
+// so the declared stream state has to follow: it picks the node or edge form of later steps.
+const addedEdges = g().n(1).addE("LINKS_TO", 2);
+const addedEdgeState: "edges" = addedEdges.state;
+const addedEdgeMode: "write" = addedEdges.mode;
+assert.equal(addedEdgeState, "edges");
+assert.equal(addedEdgeMode, "write");
+assert.deepEqual(Object.keys(parsed(addedEdges.vectorSearch("LINKS_TO", "embedding", [1, 0], 1).intoAst())), [
+  "vector_search_edges_within",
+]);
+assert.deepEqual(Object.keys(parsed(addedEdges.textSearch("LINKS_TO", "note", "graph", 1).intoAst())), ["text_search_edges_within"]);
+const edgeSetState: "edges" = g().e(1).setProperty("rank", 1).state;
+const edgeRemoveState: "edges" = g().e(1).removeProperty("rank").state;
+const addedEdgeSetState: "edges" = addedEdges.setProperty("rank", 1).removeProperty("rank").state;
+const nodeSetState: "nodes" = g().n(1).setProperty("rank", 1).state;
+const nodeRemoveState: "nodes" = g().n(1).removeProperty("rank").state;
+assert.deepEqual(
+  [edgeSetState, edgeRemoveState, addedEdgeSetState, nodeSetState, nodeRemoveState],
+  ["edges", "edges", "edges", "nodes", "nodes"],
+);
+assert.equal(g().e(1).setProperty("rank", 1).mode, "write");
+assert.equal(g().e(1).removeProperty("rank").mode, "write");
+assert.deepEqual(Object.keys(parsed(g().e(1).setProperty("rank", 1).textSearch("LINKS_TO", "note", "graph", 1).intoAst())), [
+  "text_search_edges_within",
+]);
