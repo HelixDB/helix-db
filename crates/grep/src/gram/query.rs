@@ -54,13 +54,16 @@ impl GramQuery {
     /// The plan for a literal substring, matched case-sensitively or under
     /// `(?i)` (Unicode simple case folding).
     ///
-    /// Contract: every text in which [`crate::Matcher`] compiled from
-    /// `Pattern { kind: Literal, text, case_insensitive }` finds a match
+    /// Contract: every text that contains `text` (under `(?i)` when
+    /// `case_insensitive`, as [`crate::Matcher`] compiled from
+    /// `Pattern { kind: Literal, text, case_insensitive }` matches it)
     /// satisfies the plan, evaluated on that text's [`super::index_grams`].
-    /// A literal shorter than three scalars plans to `All`.
+    /// A literal shorter than three scalars plans to `All`. Only the first
+    /// [`super::MAX_LITERAL_SCALARS`] scalars are planned, so the plan of a
+    /// longer literal is the plan of that prefix, whatever its length.
     ///
-    /// - Case-sensitive: the `And` of every distinct exact gram of the literal,
-    ///   however long, so the executor can pick the rarest per split. Each
+    /// - Case-sensitive: the `And` of every distinct exact gram of the
+    ///   planned prefix, so the executor can pick the rarest per split. Each
     ///   exact gram implies its folded gram (rule R-a), so no folded gram is
     ///   needed.
     /// - `(?i)`: each scalar expands to the class regex-syntax matches it with
@@ -74,7 +77,7 @@ impl GramQuery {
     ///   an `Or` over all of them instead of losing a preimage.
     ///
     /// ```
-    /// use helix_grep::gram::GramQuery;
+    /// use helix_grep::gram::{self, GramQuery};
     ///
     /// assert_eq!(
     ///     GramQuery::literal("BRCA1", false).to_string(),
@@ -89,8 +92,16 @@ impl GramQuery {
     ///     r#"AND("-12", "123", f"CT-", f"NCT", f"T-0")"#
     /// );
     /// assert_eq!(GramQuery::literal("ab", false), GramQuery::All);
+    ///
+    /// let long = "abc".repeat(gram::MAX_LITERAL_SCALARS);
+    /// let prefix = &long[..gram::MAX_LITERAL_SCALARS];
+    /// assert_eq!(GramQuery::literal(&long, true), GramQuery::literal(prefix, true));
     /// ```
     pub fn literal(text: &str, case_insensitive: bool) -> Self {
+        let text = match text.char_indices().nth(super::MAX_LITERAL_SCALARS) {
+            Some((end, _)) => &text[..end],
+            None => text,
+        };
         if !case_insensitive {
             // Already final: `simplify` and `cap` keep every exact gram, and
             // skipping them keeps a long literal linear in its length.

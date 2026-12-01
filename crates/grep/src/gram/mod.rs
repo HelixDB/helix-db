@@ -52,8 +52,8 @@ pub use plan::plan;
 pub use query::{GramQuery, Operands};
 
 /// The gram plan of one grep pattern: [`GramQuery::literal`] for a literal,
-/// which needs no parse and so has no pattern size limit, and [`plan()`] of
-/// the [`crate::parse_pattern`] HIR for a regex.
+/// which needs no parse and plans at most [`MAX_LITERAL_SCALARS`] of it, and
+/// [`plan()`] of the [`crate::parse_pattern`] HIR for a regex.
 ///
 /// A regex the parser rejects is an error; the caller then has no plan and
 /// leaves the pattern to the verifier, which reports the same error.
@@ -86,6 +86,14 @@ pub fn plan_pattern(pattern: crate::Pattern<'_>) -> Result<GramQuery, crate::Gre
 /// top-level `And` are not counted: the executor looks each one up and
 /// intersects only the rarest.
 pub const MAX_LEAVES: usize = 64;
+
+/// Leading scalars of a literal that [`GramQuery::literal`] plans. Every text
+/// that holds a literal holds its prefix, so the prefix's plan is necessary
+/// for the whole literal. The executor looks up at most a few dozen grams
+/// of a conjunction anyway, and planning more would cost time and memory
+/// linear in the literal: a `(?i)` window expands to every case preimage,
+/// and a `Contains` text has no length limit.
+pub const MAX_LITERAL_SCALARS: usize = 256;
 
 /// Bits of one packed scalar. Every scalar value is below `1 << 21`.
 const SCALAR_BITS: u32 = 21;

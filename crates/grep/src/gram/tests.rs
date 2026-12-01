@@ -229,6 +229,33 @@ fn case_insensitive_variants_match_and_are_admitted() {
     }
 }
 
+/// A literal plans only its first `MAX_LITERAL_SCALARS` scalars, so a
+/// runtime parameter of megabytes (a `Contains` text, or a `(?i)` literal
+/// whose every window expands to its case preimages) plans in bounded time
+/// and memory. Before the bound, 4 MiB of case-orbit scalars planned for
+/// 28 s and 4.8 GB.
+#[test]
+fn long_literals_plan_their_bounded_prefix() {
+    let orbits = ['k', 's', 'θ', 'ϑ', 'σ', 'µ', 'K', 'S'];
+    let long = (0..4 * 1024 * 1024 / 2)
+        .map(|index: usize| orbits[index.wrapping_mul(2_654_435_761) % orbits.len()])
+        .collect::<String>();
+    let prefix = long.chars().take(MAX_LITERAL_SCALARS).collect::<String>();
+    let document = index_grams(&long);
+    for case_insensitive in [false, true] {
+        let plan = GramQuery::literal(&long, case_insensitive);
+        assert_eq!(plan, GramQuery::literal(&prefix, case_insensitive));
+        assert!(plan.eval(&document), "(?i)={case_insensitive}: {plan}");
+        assert_ne!(plan, GramQuery::All);
+    }
+    // At the bound the whole literal is planned.
+    let exact = "a1b2c3".repeat(MAX_LITERAL_SCALARS / 6) + "xyzw";
+    assert_eq!(exact.chars().count(), MAX_LITERAL_SCALARS);
+    assert!(GramQuery::literal(&exact, false)
+        .grams()
+        .contains(&Gram::exact(['y', 'z', 'w'])));
+}
+
 #[test]
 fn literal_plan_sizes_match_the_design() {
     // `(?i)hazard ratio` reads 10 folded grams instead of 68 exact ones.
