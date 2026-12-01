@@ -546,6 +546,26 @@ assert.throws(
   /only valid for read requests/,
 );
 assert.throws(() => QueryRequest.read(readBatch()).withSearchConsistency("sometimes" as SearchConsistency), /unknown search consistency/);
+for (const input of [1_776_000_000_000, 1_776_000_000_000n, DateTime.fromMillis(1_776_000_000_000), "2026-04-12T15:20:00+02:00"]) {
+  const typed = parsed(QueryRequest.read(readBatch()).withTypedParameter("created_after", QueryParamType.dateTime(), input));
+  const schema = parsed(
+    readQuery(params).toQueryRequest(params, { tenant_id: "acme", limit: 1n, created_after: input, labels: { status: "active" } }),
+  );
+  assert.equal(typed.parameters.created_after, "2026-04-12T13:20:00.000Z");
+  assert.equal(typed.parameters.created_after, schema.parameters.created_after);
+}
+assert.deepEqual(
+  parsed(
+    QueryRequest.read(readBatch()).withTypedParameter("window", QueryParamType.array(QueryParamType.dateTime()), [
+      0,
+      DateTime.fromMillis(1),
+    ]),
+  ).parameters.window,
+  ["1970-01-01T00:00:00.000Z", "1970-01-01T00:00:00.001Z"],
+);
+for (const input of [true, {}, null, 1.5]) {
+  assert.throws(() => QueryRequest.read(readBatch()).withTypedParameter("t", QueryParamType.dateTime(), input), TypeError);
+}
 assert.throws(() => QueryRequest.read(readBatch()).withTypedParameter("flag", QueryParamType.bool(), 1), /must be boolean/);
 assert.throws(() => QueryRequest.read(readBatch()).withTypedParameter("bytes", QueryParamType.bytes(), "AQID"), QueryError);
 assert.throws(
@@ -553,6 +573,27 @@ assert.throws(
   /outside the f32 range/,
 );
 assert.throws(() => QueryRequest.read(readBatch()).withTypedParameter("score", QueryParamType.f64(), Number.NaN), /must be finite/);
+// Untyped, value and object params rebuild objects from their own fields, which scrambles bytes and class instances.
+for (const payload of [new Uint8Array([1, 2, 3]), Buffer.from([1, 2, 3])]) {
+  assert.throws(() => QueryRequest.read(readBatch()).withUntypedParameter("payload", payload), QueryError);
+  assert.throws(() => QueryRequest.read(readBatch()).withTypedParameter("payload", QueryParamType.value(), payload), QueryError);
+  assert.throws(() => QueryRequest.read(readBatch()).withTypedParameter("row", QueryParamType.object(), { payload }), QueryError);
+}
+for (const value of [DateTime.fromMillis(1000), PropertyValue.i64(5), new Map([["a", 1]]), new Float32Array([0.5])]) {
+  assert.throws(() => QueryRequest.read(readBatch()).withUntypedParameter("value", value), /parameter 'value' must be JSON-compatible/);
+  assert.throws(
+    () => QueryRequest.read(readBatch()).withTypedParameter("row", QueryParamType.object(), { nested: [value] }),
+    /parameter 'row\.nested\[0\]' must be JSON-compatible/,
+  );
+}
+assert.deepEqual(
+  JSON.parse(
+    QueryRequest.read(readBatch())
+      .withUntypedParameter("value", { a: 1, b: Object.assign(Object.create(null) as object, { c: [true] }) })
+      .toJsonString(),
+  ).parameters.value,
+  { a: 1, b: { c: [true] } },
+);
 assert.throws(
   () => QueryRequest.read(readBatch()).withUntypedParameter("raw", true).withTypedParameter("typed", QueryParamType.bool(), true),
   /cannot be mixed/,
@@ -721,7 +762,9 @@ assert.deepEqual(
   ).parameters,
   { a: null, b: [null, "2026-05-31T20:00:00.000Z"] },
 );
-assert.throws(() => QueryRequest.read(readBatch()).withTypedParameter("a", nullableType, 1));
+// Typed datetimes take millisecond timestamps, and so does their nullable form.
+assert.equal(parsed(QueryRequest.read(readBatch()).withTypedParameter("a", nullableType, 1)).parameters.a, "1970-01-01T00:00:00.001Z");
+assert.throws(() => QueryRequest.read(readBatch()).withTypedParameter("a", nullableType, true), TypeError);
 
 const bytesParams = defineParams({ payload: param.bytes() });
 assert.throws(() => readBatch().toQueryJson(bytesParams, { payload: new Uint8Array([1, 2, 3]) }), QueryError);
@@ -733,6 +776,7 @@ for (const value of [-(1n << 63n), (1n << 63n) - 1n]) {
   assert.doesNotThrow(() => PropertyValue.i64(value));
   assert.doesNotThrow(() => PropertyValue.from(i64(value)));
   assert.doesNotThrow(() => QueryValue.i64(value));
+  assert.doesNotThrow(() => QueryRequest.read(readBatch()).withUntypedParameter("value", value));
 }
 for (const value of [-(1n << 63n) - 1n, 1n << 63n]) {
   assert.throws(() => i64(value), /signed 64-bit range/);
@@ -741,6 +785,13 @@ for (const value of [-(1n << 63n) - 1n, 1n << 63n]) {
   assert.throws(() => QueryValue.i64(value), /signed 64-bit range/);
   assert.throws(() => QueryRequest.read(readBatch()).withTypedParameter("value", QueryParamType.i64(), value), /signed 64-bit range/);
   assert.throws(() => readBatch().toQueryJson(i64Params, { value }), /signed 64-bit range/);
+  // The server reads an integer past i64 as a float, so untyped and JSON-shaped params must refuse it too.
+  assert.throws(() => QueryRequest.read(readBatch()).withUntypedParameter("value", value), /signed 64-bit range/);
+  assert.throws(() => QueryRequest.read(readBatch()).withTypedParameter("value", QueryParamType.value(), value), /signed 64-bit range/);
+  assert.throws(
+    () => QueryRequest.read(readBatch()).withTypedParameter("value", QueryParamType.object(), { nested: [value] }),
+    /signed 64-bit range/,
+  );
 }
 
 assert.deepEqual(parsed(Expr.case([WhenThen(Predicate.isNotNull("email"), Expr.prop("email"))], Expr.val("missing"))), {
@@ -777,3 +828,29 @@ assert.equal(droppedEdgeState, "edges");
 assert.equal(droppedEdgeMode, "write");
 assert.deepEqual(parsed(droppedEdges.intoAst()), { drop: { input: parsed(g().e([1, 2]).intoAst()) } });
 assert.equal(g().n(1).drop().state, "nodes");
+
+// The engine returns the new edges from addE and the input rows from property mutations,
+// so the declared stream state has to follow: it picks the node or edge form of later steps.
+const addedEdges = g().n(1).addE("LINKS_TO", 2);
+const addedEdgeState: "edges" = addedEdges.state;
+const addedEdgeMode: "write" = addedEdges.mode;
+assert.equal(addedEdgeState, "edges");
+assert.equal(addedEdgeMode, "write");
+assert.deepEqual(Object.keys(parsed(addedEdges.vectorSearch("LINKS_TO", "embedding", [1, 0], 1).intoAst())), [
+  "vector_search_edges_within",
+]);
+assert.deepEqual(Object.keys(parsed(addedEdges.textSearch("LINKS_TO", "note", "graph", 1).intoAst())), ["text_search_edges_within"]);
+const edgeSetState: "edges" = g().e(1).setProperty("rank", 1).state;
+const edgeRemoveState: "edges" = g().e(1).removeProperty("rank").state;
+const addedEdgeSetState: "edges" = addedEdges.setProperty("rank", 1).removeProperty("rank").state;
+const nodeSetState: "nodes" = g().n(1).setProperty("rank", 1).state;
+const nodeRemoveState: "nodes" = g().n(1).removeProperty("rank").state;
+assert.deepEqual(
+  [edgeSetState, edgeRemoveState, addedEdgeSetState, nodeSetState, nodeRemoveState],
+  ["edges", "edges", "edges", "nodes", "nodes"],
+);
+assert.equal(g().e(1).setProperty("rank", 1).mode, "write");
+assert.equal(g().e(1).removeProperty("rank").mode, "write");
+assert.deepEqual(Object.keys(parsed(g().e(1).setProperty("rank", 1).textSearch("LINKS_TO", "note", "graph", 1).intoAst())), [
+  "text_search_edges_within",
+]);

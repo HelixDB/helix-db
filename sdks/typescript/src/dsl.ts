@@ -303,6 +303,13 @@ function dateTimeToRfc3339(value: DateTime, path: string): string {
   return date.toISOString();
 }
 
+function dateTimeParamToRfc3339(value: unknown, path: string): string {
+  if (value instanceof DateTime) return dateTimeToRfc3339(value, path);
+  if (typeof value === "string") return dateTimeToRfc3339(DateTime.parseRfc3339(value), path);
+  if (typeof value === "number" || typeof value === "bigint") return dateTimeToRfc3339(DateTime.fromMillis(value), path);
+  throw new TypeError(`parameter '${path}' must be an RFC3339 string, DateTime, or millisecond timestamp`);
+}
+
 class I64Literal {
   constructor(readonly value: number | bigint) {}
 }
@@ -2477,14 +2484,17 @@ export class Traversal<S extends TraversalState = "nodes", M extends MutationMod
   addN(label: string, properties: PropEntries = []): Traversal<"nodes", "write"> {
     return this.push(Step.addN(label, propertyEntries(properties)), "nodes", "write") as Traversal<"nodes", "write">;
   }
-  addE(label: string, to: NodeRef | NodeId | NodeId[] | string, properties: PropEntries = []): Traversal<"nodes", "write"> {
-    return this.push(Step.addE(label, NodeRef.from(to), propertyEntries(properties)), "nodes", "write") as Traversal<"nodes", "write">;
+  /** Add one edge from every current node to every target node. Returns the new edges. */
+  addE(label: string, to: NodeRef | NodeId | NodeId[] | string, properties: PropEntries = []): Traversal<"edges", "write"> {
+    return this.push(Step.addE(label, NodeRef.from(to), propertyEntries(properties)), "edges", "write") as Traversal<"edges", "write">;
   }
-  setProperty(name: string, value: PropertyInput | Expr | ParamRef | PropertyValueInput): Traversal<"nodes", "write"> {
-    return this.push(Step.setProperty(name, PropertyInput.from(value as never)), "nodes", "write") as Traversal<"nodes", "write">;
+  /** Set a property on the current nodes or edges. Returns the input rows. */
+  setProperty(name: string, value: PropertyInput | Expr | ParamRef | PropertyValueInput): Traversal<S, "write"> {
+    return this.push(Step.setProperty(name, PropertyInput.from(value as never)), this.state, "write") as Traversal<S, "write">;
   }
-  removeProperty(name: string): Traversal<"nodes", "write"> {
-    return this.push(Step.removeProperty(name), "nodes", "write") as Traversal<"nodes", "write">;
+  /** Remove a property from the current nodes or edges. Returns the input rows. */
+  removeProperty(name: string): Traversal<S, "write"> {
+    return this.push(Step.removeProperty(name), this.state, "write") as Traversal<S, "write">;
   }
   /** Delete current edges, or current nodes and their incident edges. Returns an empty stream. */
   drop(): Traversal<S, "write"> {
@@ -3121,15 +3131,8 @@ function convertParamValue(schema: ParamSchema, value: unknown, path: string): J
     case "String":
       if (typeof value !== "string") throw new TypeError(`parameter '${path}' must be string`);
       return value;
-    case "DateTime": {
-      const dt =
-        value instanceof DateTime
-          ? value
-          : typeof value === "string"
-            ? DateTime.parseRfc3339(value)
-            : DateTime.fromMillis(value as number | bigint);
-      return dateTimeToRfc3339(dt, path);
-    }
+    case "DateTime":
+      return dateTimeParamToRfc3339(value, path);
     case "Bytes":
       throw QueryError.unsupportedBytes(path);
     case "Value":
@@ -3178,10 +3181,14 @@ function normalizeF32(value: number, path: string): number {
 }
 
 function validateJsonValue(value: JsonValue, path: string): JsonValue {
-  if (value === null || typeof value === "string" || typeof value === "boolean" || typeof value === "bigint") return value;
+  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "bigint") return i64ToJson(value);
   if (typeof value === "number") return finiteNumber(value, path);
   if (Array.isArray(value)) return value.map((entry, index) => validateJsonValue(entry, `${path}[${index}]`));
-  if (typeof value !== "object") throw new TypeError(`parameter '${path}' must be JSON-compatible`);
+  if (value instanceof Uint8Array) throw QueryError.unsupportedBytes(path);
+  // Only plain objects: a class instance (DateTime, PropertyValue, Map, a typed array) would be sent as its own fields.
+  const prototype = typeof value === "object" ? Object.getPrototypeOf(value) : undefined;
+  if (prototype !== Object.prototype && prototype !== null) throw new TypeError(`parameter '${path}' must be JSON-compatible`);
   const out: Record<string, JsonValue> = {};
   for (const [name, entry] of Object.entries(value as Record<string, JsonValue>)) out[name] = validateJsonValue(entry, `${path}.${name}`);
   return out;
@@ -3205,8 +3212,7 @@ function normalizeTypedQueryValue(type: QueryParamType, value: JsonValue, path: 
       if (typeof value !== "string") throw new TypeError(`parameter '${path}' must be string`);
       return value;
     case "DateTime":
-      if (typeof value !== "string") throw new TypeError(`parameter '${path}' must be an RFC3339 string`);
-      return dateTimeToRfc3339(DateTime.parseRfc3339(value), path);
+      return dateTimeParamToRfc3339(value, path);
     case "Bytes":
       throw QueryError.unsupportedBytes(path);
     case "Value":
