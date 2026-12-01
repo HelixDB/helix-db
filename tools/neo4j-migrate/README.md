@@ -107,7 +107,8 @@ immutable).
   durable. Ranges that may have half-committed are re-run in reconcile mode,
   which writes only rows that are missing.
 - **Durability.** By default every write waits for the WAL upload.
-  `--fast-bulk` skips that wait during the snapshot; it is self-hosted only.
+  `--fast-bulk` skips that wait during the snapshot only; replay always waits.
+  It is self-hosted only.
   To keep checkpoints correct, each checkpoint first makes a durable write,
   then reads back one row per batch. A range whose rows were lost to a Helix
   restart is re-run.
@@ -138,7 +139,8 @@ A mirrored index build that blocks on such data is aborted with an error log.
 | `--range-size` | 20000 | Internal node ids per range. Relationships are split by their start node. |
 | `--batch-bytes` | 8 MiB | Use about 1.5 MB for Helix Cloud. |
 | `--batch-rows` | 2000 | Maximum rows per request. |
-| `--cdc-batch-events` | 500 | Maximum events per replay transaction. |
+| `--cdc-batch-events` | 5000 | Maximum events per replay transaction; `--batch-bytes` also bounds it. |
+| `--fetch-size` | 200 | Neo4j rows per round trip. Memory is about fetch size × vector length × 56 B × concurrency. |
 
 Benchmarks and the e2e failure test are in [`bench/`](bench/README.md).
 
