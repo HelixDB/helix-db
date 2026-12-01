@@ -125,10 +125,12 @@ pub struct MigrationState {
     pub nodes: RangeProgress,
     pub rels: RangeProgress,
     pub indexes_mirrored: bool,
+    /// How nodes get their single Helix label; fixed for the whole migration.
+    pub labels: crate::model::LabelPolicy,
 }
 
 /// Version of [`MigrationState`]'s layout.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 
 impl MigrationState {
     pub fn to_json(&self) -> String {
@@ -170,6 +172,7 @@ mod tests {
             nodes: RangeProgress::new(5000, 1000),
             rels: RangeProgress::new(9000, 1000),
             indexes_mirrored: false,
+            labels: crate::model::LabelPolicy::new(vec!["A".into()], "Node".into()),
         };
         state.nodes.done.insert(0);
         state.nodes.dispatched = 3;
@@ -180,7 +183,8 @@ mod tests {
     fn other_formats_are_refused() {
         let text = r#"{"format":99,"source_database_id":"","capture":"none","range_size":1,
             "phase":"nodes","nodes":{"total":0,"done":[],"dispatched":0},
-            "rels":{"total":0,"done":[],"dispatched":0},"indexes_mirrored":false}"#;
+            "rels":{"total":0,"done":[],"dispatched":0},"indexes_mirrored":false,
+            "labels":{"priority":[],"unlabeled":"Node"}}"#;
         assert!(MigrationState::from_json(text).is_err());
     }
 

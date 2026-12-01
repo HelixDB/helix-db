@@ -12,7 +12,7 @@ use crate::model::LabelPolicy;
 use crate::requests;
 use crate::sink::Sink;
 use crate::snapshot::{self, Ctx, Kind, Tuning};
-use crate::source::Source;
+use crate::source::{Source, SourceIndex};
 use crate::state::{ChangeCapture, MigrationState, Phase, RangeProgress, FORMAT};
 use crate::stats::Stats;
 
@@ -138,6 +138,14 @@ pub async fn run(
                 nodes: RangeProgress::new(node_id_end, options.range_size),
                 rels: RangeProgress::new(node_id_end, options.range_size),
                 indexes_mirrored: false,
+                // Labels with a uniqueness constraint identify an entity type,
+                // so they outrank incidental labels (fewer re-homes on label churn).
+                labels: policy.then_prefer(schema.indexes.iter().filter_map(|index| {
+                    let SourceIndex::Unique { label, .. } = index else {
+                        return None;
+                    };
+                    Some(label.clone())
+                })),
             };
             save(&sink, &options.state_key, &state, cursor.as_deref()).await?;
             tracing::info!(?cursor, node_id_end, "migration started");
@@ -145,6 +153,8 @@ pub async fn run(
         }
     };
 
+    tracing::info!(labels = ?state.labels, "label policy");
+    let policy = state.labels.clone();
     let labels: BTreeSet<String> = schema
         .labels
         .iter()

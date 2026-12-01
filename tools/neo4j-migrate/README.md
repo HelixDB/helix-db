@@ -42,8 +42,25 @@ docker run --rm \
   helix-neo4j-migrate run --follow
 ```
 
-On Kubernetes, run it as a Job with `parallelism: 1`, `restartPolicy: OnFailure`
-and the same environment variables. Run only one migrator per `--state-key`.
+On Kubernetes (or a Helix Cloud cluster), run it as a Job next to the database.
+Run only one migrator per `--state-key`.
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata: {name: neo4j-migration}
+spec:
+  parallelism: 1
+  backoffLimit: 100          # every restart resumes from the checkpoint
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: migrate
+          image: helix-neo4j-migrate
+          args: ["run", "--follow"]
+          envFrom: [{secretRef: {name: neo4j-migration}}]  # NEO4J_*, HELIX_*
+```
 
 ## Cutover
 
@@ -52,9 +69,12 @@ and the same environment variables. Run only one migrator per `--state-key`.
 3. Wait for `cdc_caught_up=true` again, then stop the migrator with SIGTERM or
    ctrl-c. It finishes the current batch first.
 4. Run `helix-neo4j-migrate verify --sample 10000`. It checks counts per label
-   and per type, and compares the properties of sampled nodes and edges.
-   It exits non-zero on any difference.
-5. Point the app at Helix. Keep Neo4j read-only as the rollback.
+   and per type, and compares the properties and endpoints of sampled nodes
+   and edges exactly. It exits non-zero on any difference.
+5. Run `helix-neo4j-migrate finalize`. While replay runs, mirrored uniqueness
+   constraints are non-unique indexes, because one Neo4j transaction can move
+   a unique value between nodes. This step makes them unique.
+6. Point the app at Helix. Keep Neo4j read-only as the rollback.
 
 `helix-neo4j-migrate status` prints the checkpoint at any time.
 
@@ -91,6 +111,24 @@ immutable).
   To keep checkpoints correct, each checkpoint first makes a durable write,
   then reads back one row per batch. A range whose rows were lost to a Helix
   restart is re-run.
+
+If Helix refuses a CDC event outright, the event is stored as a
+`_HelixMigrationRejected` node (cursor, steps, error) and replay moves on
+instead of wedging. This happens when a value breaks a mirrored index, such as
+a vector of the wrong length; the `cdc_rejected` counter counts these events.
+A mirrored index build that blocks on such data is aborted with an error log.
+
+## Known limits
+
+- Neo4j `id()` is used only to split the snapshot into ranges. Sparse node
+  ids (heavy deletes in block format) mean more empty probes.
+- Zoned DateTimes inside the hour a DST change repeats can land one hour off,
+  because neo4rs speaks Bolt 4.4 without the UTC patch.
+- Temporals outside chrono's range fail the run, naming the node.
+- A Neo4j `VECTOR`-typed property (2025.10+) needs Bolt 6. Convert it to
+  `LIST<FLOAT>` first, or extend the source query with `toFloatList`.
+- `verify` checks labels and types that exist in Neo4j. Helix-only leftovers
+  are not reported.
 
 ## Tuning
 
