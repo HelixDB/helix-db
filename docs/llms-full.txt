@@ -14243,7 +14243,7 @@ to address the failure. Each code has one HTTP status at every boundary, except
 | Code | Meaning | HTTP | Retry | Correctable |
 | --- | --- | --- | --- | --- |
 | `query_deadline_exceeded` | Execution exceeded its cooperative deadline, or a durable write waited 30 seconds for its WAL upload after it was applied. | 408 | With a larger deadline or less work; reconcile a write first | Sometimes |
-| `query_memory_limit_exceeded` | Request-owned storage or execution buffers exceeded the memory budget. Cypher maps this to `resource_limit` / `memory_limit` with HTTP 429. | 429 | After reducing retained data or increasing the embedded query budget | Sometimes |
+| `query_memory_limit_exceeded` | Request-owned storage or execution buffers exceeded the memory budget, or a batch needs more planning than one request may use (roughly 12,000 to 50,000 distinct entries, by shape). Cypher maps this to `resource_limit` / `memory_limit` with HTTP 429. | 429 | After reducing retained data, splitting the batch, or increasing the embedded query budget | Sometimes |
 | `invalid_node_id` | A supplied node ID is invalid. | 400 | After fixing the ID | Yes |
 | `node_not_found` | A requested node does not exist. | 404 | After fixing state or ID | Yes |
 | `edge_not_found` | A requested edge does not exist. | 404 | After fixing state or endpoints | Yes |
@@ -14480,7 +14480,9 @@ Cypher and SQL statements also return this code after 30 seconds of execution;
 
 **Cause:** a Cypher or SQL statement exceeded the per-query budget named in
 `details.detail` (HTTP 429); `query_memory_limit_exceeded` is the same for
-`POST /v2/query`. Nothing was written, and retrying unchanged fails the same way.
+`POST /v2/query`, which also returns it for a batch that needs more planning
+than one request may use (roughly 12,000 to 50,000 distinct entries, by
+shape). Nothing was written, and retrying unchanged fails the same way.
 
 **Fix:** add `LIMIT`, return fewer or smaller values, or split a batch. See
 [Cypher limits](/database/helix-db/query-guides/cypher#limits).
