@@ -1,0 +1,970 @@
+//! Crash-safety paths against an in-process Helix server (memory storage):
+//! the lease, the in-transaction fence, checkpoint settling, reconcile on
+//! resume, and dead-lettering. Neo4j is replaced by a fake [`RangeSource`]
+//! (snapshot) or by planned steps (replay).
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt;
+use helix_ast::prelude::{g, write_batch, IndexSpec, Predicate, PropertyValue, QueryRequest};
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::cdc::{Applier, Pending};
+use crate::indexes::{self, Ensurer};
+use crate::lease::{Lease, LeaseError};
+use crate::model::{Endpoint, LabelPolicy, NodeRecord, Properties, RelRecord, NEO4J_ID};
+use crate::requests::{self, Fence, Seen, Step};
+use crate::sink::{Idempotence, SendError, Sink, SinkConfig};
+use crate::snapshot::{self, Ctx, Kind, Probe, RangeSource, Rows, Tuning};
+use crate::state::{ChangeCapture, MigrationState, Phase, RangeProgress, FORMAT};
+use crate::stats::Stats;
+use crate::value::VectorPolicy;
+
+const KEY: &str = "neo4j";
+
+/// A Helix server on a free local port, stopped on drop.
+struct Helix {
+    url: String,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Helix {
+    async fn start(name: &str) -> Self {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port")
+            .port();
+        let config = server::ServerConfig {
+            http_addr: format!("127.0.0.1:{port}").parse().unwrap(),
+            grpc_addr: "127.0.0.1:0".parse().unwrap(),
+            db_path: format!("neo4j-migrate-{name}"),
+            storage: server::StorageConfig::Memory,
+            wal_flush_interval_ms: None,
+            sst_compression: db::config::SstCompression::default(),
+            vector_bulk_build_memory: db::config::VectorBulkBuildMemory::default(),
+            index_operation_queue: db::config::IndexOperationQueueTuning::default(),
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(server::run_with_shutdown(config, async move {
+                    let _ = stopped.await;
+                }))
+                .expect("helix server runs");
+        });
+        let helix = Self {
+            url: format!("http://127.0.0.1:{port}"),
+            stop: Some(stop),
+            thread: Some(thread),
+        };
+        let sink = helix.sink();
+        for _ in 0..300 {
+            if sink.ready().await {
+                return helix;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("helix did not become ready");
+    }
+
+    fn sink(&self) -> Sink {
+        sink_at(&self.url)
+    }
+}
+
+impl Drop for Helix {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn sink_at(url: &str) -> Sink {
+    Sink::new(SinkConfig {
+        url: url.to_string(),
+        api_key: None,
+        database_id: None,
+        gzip: false,
+        timeout: Duration::from_secs(30),
+        retry_budget: Duration::from_secs(60),
+    })
+    .unwrap()
+}
+
+/// A leased sink with the migration indexes for `labels` and `types`.
+async fn leased(helix: &Helix, labels: &[&str], types: &[&str]) -> (Sink, Arc<Lease>) {
+    let sink = helix.sink();
+    let mut ensurer = Ensurer::default();
+    ensurer.ensure_state_index(&sink).await.unwrap();
+    ensurer
+        .ensure_targets(
+            &sink,
+            &labels.iter().map(|l| l.to_string()).collect(),
+            &types.iter().map(|t| t.to_string()).collect(),
+        )
+        .await
+        .unwrap();
+    let lease = Arc::new(Lease::acquire(&sink, KEY).await.unwrap());
+    sink.set_lease(lease.clone());
+    (sink, lease)
+}
+
+fn node(id: &str, label: &str) -> NodeRecord {
+    NodeRecord {
+        element_id: id.to_string(),
+        labels: vec![label.to_string()],
+        properties: Properties::from([("name".to_string(), PropertyValue::String(id.into()))]),
+    }
+}
+
+fn rel(id: &str, from: &NodeRecord, to: &NodeRecord) -> RelRecord {
+    let end = |n: &NodeRecord| Endpoint {
+        element_id: n.element_id.clone(),
+        labels: n.labels.clone(),
+    };
+    RelRecord {
+        element_id: id.to_string(),
+        rel_type: "KNOWS".to_string(),
+        start: end(from),
+        end: end(to),
+        properties: Properties::from([("w".to_string(), PropertyValue::I64(1))]),
+    }
+}
+
+fn policy() -> LabelPolicy {
+    LabelPolicy::new(vec![], "Node".into())
+}
+
+fn state(node_ranges: u64) -> MigrationState {
+    MigrationState {
+        format: FORMAT,
+        source_database_id: "db".into(),
+        capture: ChangeCapture::Cdc { start: "C0".into() },
+        range_size: 10,
+        phase: Phase::Nodes,
+        nodes: RangeProgress::new(node_ranges * 10, 10),
+        rels: RangeProgress::new(node_ranges * 10, 10),
+        indexes_mirrored: false,
+        labels: policy(),
+        vectors: VectorPolicy::new(0),
+    }
+}
+
+async fn count_nodes(sink: &Sink, label: &str) -> u64 {
+    let response = sink
+        .send(&requests::count_nodes(label), false)
+        .await
+        .unwrap();
+    response["count"].as_u64().unwrap()
+}
+
+async fn count_edges(sink: &Sink, rel_type: &str) -> u64 {
+    let response = sink
+        .send(&requests::count_edges(rel_type), false)
+        .await
+        .unwrap();
+    response["count"].as_u64().unwrap()
+}
+
+/// `(checkpoint document, cursor)` as stored.
+async fn stored(sink: &Sink) -> (Option<MigrationState>, Option<String>) {
+    let response = sink.send(&requests::read_state(KEY), false).await.unwrap();
+    let row = &response["state"][0];
+    (
+        row["state"]
+            .as_str()
+            .map(|text| MigrationState::from_json(text).unwrap()),
+        row["cdc_cursor"].as_str().map(str::to_string),
+    )
+}
+
+async fn lease_row(sink: &Sink) -> Value {
+    sink.send_unfenced(&requests::read_lease(KEY), false)
+        .await
+        .unwrap()
+}
+
+/// Take the lease from whoever holds it, without waiting: what a successor
+/// does once the old heartbeat is stale.
+async fn take_over(sink: &Sink, owner: &str) {
+    let row = lease_row(sink).await;
+    let seen = Seen::Heartbeat {
+        owner: row["heartbeat"][0]["owner"].as_str().map(str::to_string),
+        heartbeat_ms: row["heartbeat"][0]["heartbeat_ms"].as_i64(),
+    };
+    let response = sink
+        .send_unfenced(&requests::take_lease(KEY, owner, 1, &seen), true)
+        .await
+        .unwrap();
+    assert_eq!(response["held"], 1, "{response}");
+}
+
+fn node_id(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
+async fn assert_no_fence_garbage(sink: &Sink) {
+    assert_eq!(count_nodes(sink, requests::FENCE_LABEL).await, 0);
+    assert_eq!(count_edges(sink, requests::FENCE_LABEL).await, 0);
+}
+
+// --- lease ------------------------------------------------------------------
+
+/// Start two acquirers together; exactly one gets the lease, the other keeps
+/// waiting for it to expire.
+async fn race(sink: &Sink) {
+    let a = tokio::spawn({
+        let sink = sink.clone();
+        async move { Lease::acquire(&sink, KEY).await }
+    });
+    let b = tokio::spawn({
+        let sink = sink.clone();
+        async move { Lease::acquire(&sink, KEY).await }
+    });
+    let (winner, loser) = match futures::future::select(a, b).await {
+        futures::future::Either::Left(won) | futures::future::Either::Right(won) => won,
+    };
+    let winner = winner.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!loser.is_finished(), "both acquirers got the lease");
+    loser.abort();
+    let row = lease_row(sink).await;
+    assert_eq!(row["lease"][0]["owner"], winner.owner(), "{row}");
+    assert_eq!(row["heartbeat"][0]["owner"], winner.owner(), "{row}");
+    // The winner can write; the loser never could.
+    winner.renew(sink).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_starts_on_a_fresh_checkpoint_elect_one_owner() {
+    let helix = Helix::start("race-fresh").await;
+    let sink = helix.sink();
+    Ensurer::default().ensure_state_index(&sink).await.unwrap();
+    race(&sink).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_takeovers_of_a_stale_lease_elect_one_owner() {
+    let helix = Helix::start("race-stale").await;
+    let sink = helix.sink();
+    Ensurer::default().ensure_state_index(&sink).await.unwrap();
+    // A dead owner whose heartbeat is from 1970.
+    let response = sink
+        .send_unfenced(&requests::take_lease(KEY, "dead", 0, &Seen::Nothing), true)
+        .await
+        .unwrap();
+    assert_eq!(response["held"], 1);
+    race(&sink).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_take_against_a_changed_heartbeat_takes_nothing() {
+    let helix = Helix::start("cas").await;
+    let sink = helix.sink();
+    Ensurer::default().ensure_state_index(&sink).await.unwrap();
+    let first = Lease::acquire(&sink, KEY).await.unwrap();
+    let stale = Seen::Heartbeat {
+        owner: Some(first.owner().to_string()),
+        heartbeat_ms: Some(1),
+    };
+    let response = sink
+        .send_unfenced(&requests::take_lease(KEY, "late", 2, &stale), true)
+        .await
+        .unwrap();
+    assert_eq!(response["held"], 0, "{response}");
+    // A second fresh-start take changes nothing either.
+    let response = sink
+        .send_unfenced(&requests::take_lease(KEY, "late", 2, &Seen::Nothing), true)
+        .await
+        .unwrap();
+    assert_eq!(response["held"], 0, "{response}");
+    assert_eq!(lease_row(&sink).await["lease"][0]["owner"], first.owner());
+    first.renew(&sink).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_released_lease_is_taken_at_once() {
+    let helix = Helix::start("release").await;
+    let sink = helix.sink();
+    Ensurer::default().ensure_state_index(&sink).await.unwrap();
+    let first = Lease::acquire(&sink, KEY).await.unwrap();
+    first.release(&sink).await.unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(10), Lease::acquire(&sink, KEY))
+        .await
+        .expect("a released lease needs no wait")
+        .unwrap();
+    assert_eq!(lease_row(&sink).await["lease"][0]["owner"], second.owner());
+    assert!(matches!(first.renew(&sink).await, Err(LeaseError::Lost)));
+}
+
+// --- the in-transaction fence --------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_fenced_write_of_a_deposed_owner_commits_nothing() {
+    let helix = Helix::start("fence").await;
+    let (sink, lease) = leased(&helix, &["Doc"], &["KNOWS"]).await;
+    let fence = lease.fence();
+    let (a, b) = (node("a", "Doc"), node("b", "Doc"));
+    sink.send(
+        &requests::create_nodes(&fence, &policy(), &[a.clone(), b.clone()]),
+        true,
+    )
+    .await
+    .unwrap();
+    let mut first = state(1);
+    first.nodes.done.insert(0);
+    sink.send(
+        &requests::write_state(&fence, &first.to_json(), Some("C1")),
+        true,
+    )
+    .await
+    .unwrap();
+    take_over(&helix.sink(), "successor").await;
+
+    // The deposed run still believes its lease is valid. A raw sink (no
+    // lease check) shows the transaction itself refuses every write.
+    let raw = helix.sink();
+    let ids = {
+        let response = sink
+            .send(
+                &requests::resolve_nodes(&BTreeMap::from([(
+                    "Doc".to_string(),
+                    vec!["a".to_string(), "b".to_string()],
+                )])),
+                false,
+            )
+            .await
+            .unwrap();
+        let rows = response["l0"].as_array().unwrap().clone();
+        let id = |eid: &str| {
+            rows.iter()
+                .find(|r| r[NEO4J_ID] == eid)
+                .and_then(|r| node_id(&r["$id"]))
+                .unwrap()
+        };
+        (id("a"), id("b"))
+    };
+    let knows = rel("r1", &a, &b);
+    let stale_writes = [
+        requests::create_nodes(&fence, &policy(), &[node("c", "Doc")]),
+        requests::create_edges(&fence, &[(&knows, ids.0, ids.1)], false),
+        requests::create_edges(&fence, &[(&knows, ids.0, ids.1)], true),
+        requests::replay(
+            &fence,
+            &[Step::DropNode {
+                label: "Doc".into(),
+                element_id: "a".into(),
+            }],
+            Some("C0"),
+        ),
+        requests::replay(
+            &fence,
+            &[Step::DropNode {
+                label: "Doc".into(),
+                element_id: "b".into(),
+            }],
+            None,
+        ),
+        requests::reject(&fence, "C0", "[]", "stale"),
+        requests::write_state(&fence, &state(1).to_json(), Some("C0")),
+    ];
+    for request in &stale_writes {
+        let refused = raw
+            .send_bytes(Sink::encode(request), true, Idempotence::ReconcileFirst)
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("requires at least one target vertex"),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(count_nodes(&raw, "Doc").await, 2);
+    assert_eq!(count_edges(&raw, "KNOWS").await, 0);
+    assert_eq!(count_nodes(&raw, requests::REJECTED_LABEL).await, 0);
+    // The checkpoint did not roll back: still range 0 done, cursor C1.
+    let (doc, cursor) = stored(&raw).await;
+    assert_eq!(doc.unwrap().nodes.done.len(), 1);
+    assert_eq!(cursor.as_deref(), Some("C1"));
+    assert_no_fence_garbage(&raw).await;
+
+    // Through the leased sink the refusal is reported as a lost lease, and
+    // every later write stops before it is sent.
+    let refused = sink.send(&stale_writes[6], true).await.unwrap_err();
+    assert_eq!(refused, SendError::LeaseLost);
+    let refused = sink
+        .send_bytes(
+            Sink::encode(&stale_writes[0]),
+            false,
+            Idempotence::ReconcileFirst,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused, SendError::LeaseLost);
+    assert!(matches!(lease.renew(&sink).await, Err(LeaseError::Lost)));
+}
+
+/// An HTTP/1.1 proxy in front of Helix that answers `503
+/// writer_mode_required` (a refusal the sink retries) to every query whose
+/// body contains `marker` while `hold` is set.
+struct Proxy {
+    url: String,
+    hold: Arc<AtomicBool>,
+    refused: Arc<AtomicU64>,
+}
+
+impl Proxy {
+    async fn start(target: &str, marker: &'static str) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hold = Arc::new(AtomicBool::new(false));
+        let refused = Arc::new(AtomicU64::new(0));
+        let target = target.to_string();
+        let (hold_task, refused_task) = (hold.clone(), refused.clone());
+        tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let (client, target) = (client.clone(), target.clone());
+                let (hold, refused) = (hold_task.clone(), refused_task.clone());
+                tokio::spawn(async move {
+                    let _ =
+                        proxy_connection(socket, &client, &target, marker, &hold, &refused).await;
+                });
+            }
+        });
+        Self { url, hold, refused }
+    }
+}
+
+async fn proxy_connection(
+    mut socket: tokio::net::TcpStream,
+    client: &reqwest::Client,
+    target: &str,
+    marker: &str,
+    hold: &AtomicBool,
+    refused: &AtomicU64,
+) -> std::io::Result<()> {
+    let mut buffer = Vec::new();
+    loop {
+        let head_end = loop {
+            if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
+            let mut chunk = [0u8; 8192];
+            let read = socket.read(&mut chunk).await?;
+            if read == 0 {
+                return Ok(());
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+        };
+        let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
+        let mut lines = head.split("\r\n");
+        let mut request_line = lines.next().unwrap_or_default().split(' ');
+        let (method, path) = (
+            request_line.next().unwrap_or_default().to_string(),
+            request_line.next().unwrap_or_default().to_string(),
+        );
+        let headers: Vec<(String, String)> = lines
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
+            })
+            .collect();
+        let length: usize = headers
+            .iter()
+            .find(|(name, _)| name == "content-length")
+            .and_then(|(_, value)| value.parse().ok())
+            .unwrap_or(0);
+        while buffer.len() < head_end + length {
+            let mut chunk = [0u8; 65536];
+            let read = socket.read(&mut chunk).await?;
+            if read == 0 {
+                return Ok(());
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+        let body = buffer[head_end..head_end + length].to_vec();
+        buffer.drain(..head_end + length);
+        let held = hold.load(Ordering::SeqCst) && String::from_utf8_lossy(&body).contains(marker);
+        let (status, reply) = match held {
+            true => {
+                refused.fetch_add(1, Ordering::SeqCst);
+                (
+                    503,
+                    br#"{"error":"writer_mode_required","msg":"held by the test proxy","retryable":true}"#
+                        .to_vec(),
+                )
+            }
+            false => {
+                let mut forward = client.request(
+                    method
+                        .parse::<reqwest::Method>()
+                        .unwrap_or(reqwest::Method::GET),
+                    format!("{target}{path}"),
+                );
+                for (name, value) in &headers {
+                    if name == "content-type" || name.starts_with("x-helix-") {
+                        forward = forward.header(name, value);
+                    }
+                }
+                match forward.body(body).send().await {
+                    Ok(response) => {
+                        let status = response.status().as_u16();
+                        (status, response.bytes().await.unwrap_or_default().to_vec())
+                    }
+                    Err(_) => return Ok(()),
+                }
+            }
+        };
+        let head = format!(
+            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+            reply.len()
+        );
+        socket.write_all(head.as_bytes()).await?;
+        socket.write_all(&reply).await?;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_during_retries_refuses_the_resend() {
+    let helix = Helix::start("mid-retry").await;
+    let proxy = Proxy::start(&helix.url, "neo4j_migrate_nodes").await;
+    // Migrator A talks to Helix through the proxy.
+    let a_sink = sink_at(&proxy.url);
+    let mut ensurer = Ensurer::default();
+    ensurer.ensure_state_index(&a_sink).await.unwrap();
+    ensurer
+        .ensure_targets(&a_sink, &["Doc".to_string()].into(), &Default::default())
+        .await
+        .unwrap();
+    let lease = Arc::new(Lease::acquire(&a_sink, KEY).await.unwrap());
+    a_sink.set_lease(lease.clone());
+    let fence = lease.fence();
+
+    proxy.hold.store(true, Ordering::SeqCst);
+    let write = tokio::spawn({
+        let a_sink = a_sink.clone();
+        let body = Sink::encode(&requests::create_nodes(
+            &fence,
+            &policy(),
+            &[node("x", "Doc")],
+        ));
+        async move {
+            a_sink
+                .send_bytes(body, false, Idempotence::ReconcileFirst)
+                .await
+        }
+    });
+    // A is retrying a retryable refusal.
+    for _ in 0..100 {
+        if proxy.refused.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(proxy.refused.load(Ordering::SeqCst) >= 2, "A never retried");
+    // B takes over while A waits between attempts; then A's resend arrives.
+    take_over(&helix.sink(), "B").await;
+    proxy.hold.store(false, Ordering::SeqCst);
+    let result = tokio::time::timeout(Duration::from_secs(30), write)
+        .await
+        .expect("A's resend finishes")
+        .unwrap();
+    assert_eq!(result.unwrap_err(), SendError::LeaseLost);
+    let raw = helix.sink();
+    assert_eq!(count_nodes(&raw, "Doc").await, 0);
+    assert_no_fence_garbage(&raw).await;
+    assert_eq!(lease_row(&raw).await["lease"][0]["owner"], "B");
+}
+
+// --- snapshot ---------------------------------------------------------------------
+
+/// A Neo4j stand-in: nodes by internal id, relationships by start node id.
+struct FakeSource {
+    nodes: Vec<(u64, NodeRecord)>,
+    rels: Vec<(u64, RelRecord)>,
+}
+
+impl RangeSource for FakeSource {
+    async fn node_range(&self, lo: u64, hi: u64) -> anyhow::Result<Rows<NodeRecord>> {
+        let rows: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|(id, _)| (lo..hi).contains(id))
+            .map(|(_, n)| Ok(n.clone()))
+            .collect();
+        Ok(futures::stream::iter(rows).boxed())
+    }
+
+    async fn rel_range(&self, lo: u64, hi: u64) -> anyhow::Result<Rows<RelRecord>> {
+        let rows: Vec<_> = self
+            .rels
+            .iter()
+            .filter(|(id, _)| (lo..hi).contains(id))
+            .map(|(_, r)| Ok(r.clone()))
+            .collect();
+        Ok(futures::stream::iter(rows).boxed())
+    }
+}
+
+/// 40 nodes (ids 0..40, ranges of 10) in a ring of `KNOWS` relationships.
+fn graph() -> FakeSource {
+    let nodes: Vec<(u64, NodeRecord)> = (0..40)
+        .map(|i| {
+            (
+                i,
+                node(&format!("n{i}"), if i % 2 == 0 { "Doc" } else { "Person" }),
+            )
+        })
+        .collect();
+    let rels = (0..40)
+        .map(|i| {
+            let (from, to) = (&nodes[i as usize].1, &nodes[((i + 1) % 40) as usize].1);
+            (i, rel(&format!("r{i}"), from, to))
+        })
+        .collect();
+    FakeSource { nodes, rels }
+}
+
+fn ctx(sink: &Sink, fence: Fence, source: FakeSource, durable: bool) -> Arc<Ctx<FakeSource>> {
+    Arc::new(Ctx {
+        source,
+        sink: sink.clone(),
+        fence,
+        policy: policy(),
+        stats: Arc::new(Stats::default()),
+        tuning: Tuning {
+            concurrency: 3,
+            batch_bytes: 8 << 20,
+            batch_rows: 4,
+            durable,
+            checkpoint_every: Duration::from_millis(50),
+        },
+    })
+}
+
+/// Every element id of `ids` exists exactly once under `rel_type`.
+async fn assert_edges_once(sink: &Sink, rel_type: &str, ids: Vec<String>) {
+    let response = sink
+        .send(&requests::fetch_edges(rel_type, ids.clone()), false)
+        .await
+        .unwrap();
+    let mut found: Vec<String> = crate::sink::column_strings(&response["rows"], NEO4J_ID);
+    found.sort();
+    let mut expected = ids;
+    expected.sort();
+    assert_eq!(found, expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settle_reruns_a_range_whose_fast_bulk_write_was_lost() {
+    let helix = Helix::start("settle").await;
+    let (sink, lease) = leased(&helix, &["Doc"], &[]).await;
+    let fence = lease.fence();
+    let mut progress = state(2);
+    sink.send(
+        &requests::write_state(&fence, &progress.to_json(), Some("C0")),
+        true,
+    )
+    .await
+    .unwrap();
+    let range = |r: u64| [node(&format!("a{r}"), "Doc"), node(&format!("b{r}"), "Doc")];
+    for r in 0..2 {
+        sink.send_bytes(
+            Sink::encode(&requests::create_nodes(&fence, &policy(), &range(r))),
+            false,
+            Idempotence::ReconcileFirst,
+        )
+        .await
+        .unwrap();
+    }
+    // A Helix restart dropped range 1's newest acknowledged write.
+    sink.send(
+        &QueryRequest::write(
+            write_batch().var_as(
+                "gone",
+                g().n_with_label_where(
+                    "Doc",
+                    Predicate::eq(NEO4J_ID, PropertyValue::String("b1".into())),
+                )
+                .drop(),
+            ),
+        ),
+        true,
+    )
+    .await
+    .unwrap();
+    let probe = |id: &str| Probe {
+        label: "Doc".into(),
+        element_id: id.into(),
+    };
+    let lost = snapshot::settle(
+        &sink,
+        &fence,
+        Kind::Nodes,
+        &mut progress,
+        vec![(0, vec![probe("b0")]), (1, vec![probe("b1")])],
+    )
+    .await
+    .unwrap();
+    assert_eq!(lost, vec![1]);
+    let (doc, _) = stored(&sink).await;
+    let done = doc.unwrap().nodes.done;
+    assert!(done.contains(0) && !done.contains(1), "{done:?}");
+
+    // Ranges without probes (durable writes) are done as acknowledged.
+    let lost = snapshot::settle(&sink, &fence, Kind::Nodes, &mut progress, vec![(1, vec![])])
+        .await
+        .unwrap();
+    assert!(lost.is_empty());
+    assert!(stored(&sink).await.0.unwrap().nodes.complete());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_reconciles_partial_ranges_below_dispatched_without_duplicates() {
+    let helix = Helix::start("resume").await;
+    let (sink, lease) = leased(&helix, &["Doc", "Person"], &["KNOWS"]).await;
+    let fence = lease.fence();
+    let source = graph();
+    // A killed run left range 0 half written, range 1 whole, and some of
+    // range 0's relationships; ranges 0-1 were dispatched, none checkpointed.
+    let partial: Vec<NodeRecord> = source.nodes[..5]
+        .iter()
+        .chain(&source.nodes[10..20])
+        .map(|(_, n)| n.clone())
+        .collect();
+    sink.send(&requests::create_nodes(&fence, &policy(), &partial), true)
+        .await
+        .unwrap();
+    let mut progress = state(4);
+    progress.nodes.dispatched = 2;
+    progress.rels.dispatched = 1;
+    let (stop_tx, stop) = tokio::sync::watch::channel(false);
+    let first = ctx(&sink, fence.clone(), graph(), false);
+    assert!(
+        snapshot::run(first.clone(), Kind::Nodes, &mut progress, stop.clone())
+            .await
+            .unwrap()
+    );
+    assert_eq!(count_nodes(&sink, "Doc").await, 20);
+    assert_eq!(count_nodes(&sink, "Person").await, 20);
+    assert!(first.stats.reconciled_rows_skipped.load(Ordering::Relaxed) >= 15);
+
+    // Write range 0's first relationships as a killed run would have.
+    let resolved = sink
+        .send(
+            &requests::resolve_nodes(&BTreeMap::from([
+                ("Doc".to_string(), vec!["n0".to_string(), "n2".to_string()]),
+                (
+                    "Person".to_string(),
+                    vec!["n1".to_string(), "n3".to_string()],
+                ),
+            ])),
+            false,
+        )
+        .await
+        .unwrap();
+    let id = |eid: &str| {
+        ["l0", "l1"]
+            .iter()
+            .flat_map(|l| resolved[*l].as_array().cloned().unwrap_or_default())
+            .find(|r| r[NEO4J_ID] == eid)
+            .and_then(|r| node_id(&r["$id"]))
+            .unwrap()
+    };
+    let (r0, r1, r2) = (&source.rels[0].1, &source.rels[1].1, &source.rels[2].1);
+    sink.send(
+        &requests::create_edges(
+            &fence,
+            &[
+                (r0, id("n0"), id("n1")),
+                (r1, id("n1"), id("n2")),
+                (r2, id("n2"), id("n3")),
+            ],
+            false,
+        ),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(snapshot::run(first, Kind::Rels, &mut progress, stop)
+        .await
+        .unwrap());
+    drop(stop_tx);
+    assert_eq!(count_edges(&sink, "KNOWS").await, 40);
+    assert_edges_once(&sink, "KNOWS", (0..40).map(|i| format!("r{i}")).collect()).await;
+    let (doc, _) = stored(&sink).await;
+    let doc = doc.unwrap();
+    assert!(doc.nodes.complete() && doc.rels.complete());
+}
+
+// --- replay -------------------------------------------------------------------------
+
+fn doc_upsert(id: usize, dims: usize) -> Step {
+    let props = Properties::from([
+        (
+            NEO4J_ID.to_string(),
+            PropertyValue::String(format!("d{id}")),
+        ),
+        (
+            "embedding".to_string(),
+            PropertyValue::F32Array(vec![0.5; dims]),
+        ),
+    ]);
+    Step::UpsertNode {
+        label: "Doc".into(),
+        element_id: format!("d{id}"),
+        create: props.clone(),
+        set: props,
+        remove: vec![],
+    }
+}
+
+/// A leased replay target with a 4-dimension vector index on `Doc.embedding`.
+async fn replay_target(name: &str) -> (Helix, Sink, Arc<Lease>) {
+    let helix = Helix::start(name).await;
+    let (sink, lease) = leased(&helix, &["Doc"], &[]).await;
+    let spec = IndexSpec::NodeVector {
+        label: "Doc".into(),
+        property: "embedding".into(),
+        dimension: std::num::NonZeroUsize::new(4).unwrap(),
+        metric: helix_ast::prelude::VectorDistanceMetric::Cosine,
+        tenant_property: None,
+    };
+    if let Some(op) = indexes::create(&sink, spec).await.unwrap() {
+        indexes::wait(&sink, &op).await.unwrap();
+    }
+    sink.send(
+        &requests::write_state(&lease.fence(), &state(1).to_json(), Some("C0")),
+        true,
+    )
+    .await
+    .unwrap();
+    (helix, sink, lease)
+}
+
+async fn dead_letters(sink: &Sink) -> Vec<Value> {
+    let response = sink
+        .send(
+            &QueryRequest::read(
+                helix_ast::prelude::read_batch()
+                    .var_as(
+                        "rows",
+                        g().n_with_label(requests::REJECTED_LABEL)
+                            .value_map(Some(vec!["cursor", "steps", "error"])),
+                    )
+                    .returning(["rows"]),
+            ),
+            false,
+        )
+        .await
+        .unwrap();
+    response["rows"].as_array().cloned().unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_events_apply_with_their_cursor() {
+    let (_helix, sink, lease) = replay_target("replay-small").await;
+    let fence = lease.fence();
+    let stats = Stats::default();
+    let applier = Applier {
+        sink: &sink,
+        fence: &fence,
+        stats: &stats,
+    };
+    let events = vec![
+        Pending {
+            cursor: "C1".into(),
+            steps: vec![doc_upsert(1, 4)],
+        },
+        Pending {
+            cursor: "C2".into(),
+            steps: vec![doc_upsert(2, 4)],
+        },
+    ];
+    applier.flush(&events).await.unwrap();
+    // Replaying the same events again changes nothing.
+    applier.flush(&events).await.unwrap();
+    assert_eq!(count_nodes(&sink, "Doc").await, 2);
+    assert_eq!(stored(&sink).await.1.as_deref(), Some("C2"));
+    // A refused small event is dead-lettered and the cursor moves past it.
+    applier
+        .flush(&[Pending {
+            cursor: "C3".into(),
+            steps: vec![doc_upsert(3, 3)],
+        }])
+        .await
+        .unwrap();
+    assert_eq!(stored(&sink).await.1.as_deref(), Some("C3"));
+    assert_eq!(dead_letters(&sink).await.len(), 1);
+}
+
+/// One event too big for one transaction (two chunks), refused for the value
+/// of step `bad_step`: the whole event is dead-lettered and the cursor moves on.
+async fn chunked_event_is_dead_lettered(name: &str, bad_step: usize) {
+    let (_helix, sink, lease) = replay_target(name).await;
+    let fence = lease.fence();
+    let stats = Stats::default();
+    let applier = Applier {
+        sink: &sink,
+        fence: &fence,
+        stats: &stats,
+    };
+    let steps: Vec<Step> = (0..1500)
+        .map(|i| doc_upsert(i, if i == bad_step { 3 } else { 4 }))
+        .collect();
+    let event = Pending {
+        cursor: "C1".into(),
+        steps,
+    };
+    applier.flush(std::slice::from_ref(&event)).await.unwrap();
+    assert_eq!(stored(&sink).await.1.as_deref(), Some("C1"));
+    assert_eq!(stats.cdc_rejected.load(Ordering::Relaxed), 1);
+    let letters = dead_letters(&sink).await;
+    assert_eq!(letters.len(), 1, "{letters:?}");
+    assert_eq!(letters[0]["cursor"], "C1");
+    let steps = letters[0]["steps"].as_str().unwrap();
+    // The record holds the whole event, not just the refused chunk.
+    assert!(
+        steps.contains("\"d0\""),
+        "{}",
+        steps.chars().take(200).collect::<String>()
+    );
+    assert!(letters[0]["error"].as_str().unwrap().contains("vector"));
+    // Replay continues after it.
+    applier
+        .flush(&[Pending {
+            cursor: "C2".into(),
+            steps: vec![doc_upsert(5000, 4)],
+        }])
+        .await
+        .unwrap();
+    assert_eq!(stored(&sink).await.1.as_deref(), Some("C2"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chunked_event_refused_in_an_early_chunk_is_dead_lettered_whole() {
+    chunked_event_is_dead_lettered("chunk-early", 10).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chunked_event_refused_in_its_last_chunk_is_dead_lettered_whole() {
+    chunked_event_is_dead_lettered("chunk-last", 1400).await;
+}
