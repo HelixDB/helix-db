@@ -253,7 +253,8 @@ predicate: linear time, no look-around or backreferences, and Unicode-aware.
 writes one backslash as `\\`, so `'NCT\\d{8}'` is the pattern `NCT\d{8}`. A
 pattern that is not a valid regular expression, or is longer than 4 KiB, is a
 `syntax_error` with detail `invalid_regex` when it is a literal or a string
-parameter (directly, as a map parameter's property, or through `WITH $p AS p`).
+parameter, directly, as a map parameter's property, or through a variable
+projected from either (`WITH $p AS p`, `WITH '(' AS p`).
 The statement fails before any row is read, so the error does not depend on
 the data. A pattern computed from other values, such as `$p + ''` or a
 property, is checked when a row evaluates it, and an invalid one fails with

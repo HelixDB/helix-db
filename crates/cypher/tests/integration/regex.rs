@@ -210,10 +210,11 @@ fn invalid_literal_patterns_fail_at_compile_time() {
     );
 }
 
-/// A string parameter that is not a valid pattern fails the parameter check
-/// that runs before execution, with the literal's error, wherever the `=~`
-/// sits and however the parameter reaches it. Non-string values keep `=~`'s
-/// null result, and computed patterns are left to run.
+/// A string parameter that is not a valid pattern, or a variable projected
+/// from one or from a literal, fails the parameter check that runs before
+/// execution, with the literal's error, wherever the `=~` sits and however
+/// the value reaches it. Non-string values keep `=~`'s null result, and
+/// computed patterns are left to run.
 #[test]
 fn invalid_bound_patterns_fail_the_parameter_check() {
     let check = |query: &str, parameters: &[(&str, r::Value)]| {
@@ -251,8 +252,13 @@ fn invalid_bound_patterns_fail_the_parameter_check() {
             vec![("p", text("a{2,1}"))],
         ),
         ("UNWIND [1] AS x RETURN 'a' =~ $p", vec![("p", text("("))]),
+        // A variable projected from a literal is as fixed as the literal.
+        ("WITH '(' AS p MATCH (n) WHERE n.name =~ p RETURN n", vec![]),
+        ("WITH '(' AS p WITH p AS q RETURN 'a' =~ q", vec![]),
     ] {
-        let error = check(query, &parameters).unwrap_err();
+        let error = check(query, &parameters)
+            .err()
+            .unwrap_or_else(|| panic!("{query} must fail"));
         assert_eq!(
             error.code(),
             "syntax_error:compile:invalid_regex",
@@ -271,13 +277,20 @@ fn invalid_bound_patterns_fail_the_parameter_check() {
         ("RETURN 'a' =~ $m.p", vec![("m", map(r::Value::Null))]),
         // `$p` is only the value; the pattern is the literal.
         ("RETURN $p =~ 'a'", vec![("p", text("("))]),
-        // A computed pattern is known only when a row evaluates it.
+        // A computed pattern is known only when a row evaluates it, and a
+        // map built in the query is computed.
         ("RETURN 'a' =~ ($p + '')", vec![("p", text("("))]),
+        ("WITH {p: '('} AS m RETURN 'a' =~ m.p", vec![]),
         // An UNWIND variable is a row value, not the parameter.
         (
             "WITH $p AS p UNWIND ['a'] AS p2 RETURN 'a' =~ p2",
             vec![("p", text("("))],
         ),
+        ("WITH 'a' AS p RETURN 'a' =~ p", vec![]),
+        ("WITH '(' AS p WITH 'a' AS p RETURN 'a' =~ p", vec![]),
+        ("WITH '(' AS p UNWIND [p] AS q RETURN 'a' =~ q", vec![]),
+        // A literal variable still leaves comparisons to the binder.
+        ("WITH 'a' AS p RETURN p = 'b'", vec![]),
     ] {
         check(query, &parameters).unwrap_or_else(|error| panic!("{query}: {error}"));
     }

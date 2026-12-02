@@ -133,8 +133,8 @@ async fn regex_match_agrees_across_sources_and_with_native_matches() {
 
 /// An invalid pattern fails the statement before any row is read, with the
 /// binder's `syntax_error:compile:invalid_regex`, whether it is a literal or a
-/// bound string parameter, in every position, under every terminal, and
-/// whether or not any row reaches it.
+/// bound string parameter (directly or through a projected variable), in
+/// every position, under every terminal, and whether or not any row reaches it.
 #[tokio::test]
 async fn invalid_literal_and_bound_patterns_fail_up_front_whatever_the_rows() {
     let db = database().await;
@@ -154,14 +154,9 @@ async fn invalid_literal_and_bound_patterns_fail_up_front_whatever_the_rows() {
                 format!("MATCH (d:{label}) WHERE d.name =~ {pattern} RETURN count(d)"),
                 format!("MATCH (d:{label}) WHERE d.name =~ {pattern} RETURN d LIMIT 0"),
                 format!("MATCH (d:{label}) RETURN d.name =~ {pattern} AS m"),
-                // A variable projected from a parameter carries its value.
+                // A variable projected from the pattern carries its value.
                 format!("WITH {pattern} AS p MATCH (d:{label}) WHERE d.name =~ p RETURN d"),
-            ]
-            .into_iter()
-            // A variable projected from a literal is not a literal pattern:
-            // like any computed pattern it is checked per row (below).
-            .filter(|text| source != "literal" || !text.starts_with("WITH"))
-            {
+            ] {
                 let error = db
                     .cypher(request(&text, parameters.clone()))
                     .await
