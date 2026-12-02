@@ -10,6 +10,19 @@ pageType: "Reference"
 <Update
   label="December 2026"
   rss={{
+    title: "Docker v0.0.21: substring indexes stay compact under ingest, and cheaper query telemetry",
+    description: "Substring indexes publish one split per epoch and compact by size tier, so queries stay fast during and after heavy ingest; query telemetry is redacted in one pass. No storage version change"
+  }}
+>
+- **Substring indexes stay compact under ingest.** Each publication builds one split instead of many small ones, and compaction merges splits of similar size in two lanes that run at once. After a 290K-row bulk load an index holds 16 splits instead of about 1,150, and the first rare query takes 0.46 s instead of 14.2 s. On 2 vCPUs, keeping an index up to date during steady ingest adds about 1% to write p95, and index maintenance runs at the lowest CPU priority.
+- **A race that aborted substring publications is fixed.** A compaction turn with nothing to merge could abort a concurrent publication, which then had to be redone.
+- **Query telemetry costs less.** With telemetry on, each request's query is redacted in one serializer pass instead of being serialized, re-parsed and cloned. Sent events are byte-identical.
+- **Upgrading:** no storage version change. v0.0.21 reads and writes the same data as v0.0.20, including the version 9 a substring index publishes, so the two can be mixed and rolled back.
+</Update>
+
+<Update
+  label="December 2026"
+  rss={{
     title: "Docker v0.0.20: substring indexes, grep and regex matching",
     description: "Exact substring and regex search over String properties, served by a new substring index; faster nested and wide Values projections. Storage version 9 once a substring index is created"
   }}
