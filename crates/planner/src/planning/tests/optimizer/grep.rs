@@ -119,154 +119,163 @@ fn bound_pattern(value: QueryValue) -> PlannerContext {
     }
 }
 
-/// Every position that takes a grep pattern, as a traversal over the
-/// paragraphs. Each one plans its pattern the way a `where` filter does.
-type PatternPosition = (
-    &'static str,
-    fn(GrepPattern) -> Traversal<helix_ast::traversal::OnNodes, ReadOnly>,
-);
-
-const PATTERN_POSITIONS: [PatternPosition; 6] = [
-    ("where", |pattern| {
-        paragraphs().where_(Predicate::matches("text", pattern))
-    }),
-    ("choose", |pattern| {
-        paragraphs().choose(
-            Predicate::matches("text", pattern),
-            sub().out(Some("NEXT")),
-            None,
-        )
-    }),
-    ("choose_else", |pattern| {
-        paragraphs().choose(
-            Predicate::matches("text", pattern),
-            sub().out(Some("NEXT")),
-            Some(sub().in_(Some("NEXT"))),
-        )
-    }),
-    ("repeat_until", |pattern| {
-        paragraphs().repeat(
-            RepeatConfig::new(sub().out(Some("NEXT")))
-                .until(Predicate::matches("text", pattern))
-                .max_depth(3),
-        )
-    }),
-    ("repeat_emit_if", |pattern| {
-        paragraphs().repeat(
-            RepeatConfig::new(sub().out(Some("NEXT")))
-                .times(2)
-                .emit_if(Predicate::matches("text", pattern)),
-        )
-    }),
-    ("grep", |pattern| {
-        paragraphs().grep("Paragraph", "text", pattern)
-    }),
-];
-
-fn plan_terminals(
-    traversal: Traversal<helix_ast::traversal::OnNodes, ReadOnly>,
-    ctx: &PlannerContext,
-) -> [(&'static str, Result<ExecutablePlan, PlannerError>); 4] {
-    let plan = |batch: ReadBatch| crate::planning::plan_read_batch(&batch, ctx);
-    [
-        (
-            "rows",
-            plan(read_batch().var_as("r", traversal.clone()).returning(["r"])),
-        ),
-        (
-            "count",
-            plan(
+/// The four terminals over `traversal`, each a read batch returning `r`. A
+/// macro because node and edge traversals share no terminal trait.
+macro_rules! terminals {
+    ($traversal:expr) => {{
+        let traversal = $traversal;
+        [
+            (
+                "rows",
+                read_batch().var_as("r", traversal.clone()).returning(["r"]),
+            ),
+            (
+                "count",
                 read_batch()
                     .var_as("r", traversal.clone().count())
                     .returning(["r"]),
             ),
-        ),
-        (
-            "exists",
-            plan(
+            (
+                "exists",
                 read_batch()
                     .var_as("r", traversal.clone().exists())
                     .returning(["r"]),
             ),
-        ),
-        (
-            "limit_0",
-            plan(
+            (
+                "limit_0",
                 read_batch()
                     .var_as("r", traversal.limit(0_usize))
                     .returning(["r"]),
             ),
+        ]
+    }};
+}
+
+/// Every position that takes a grep pattern, over paragraph nodes and over
+/// citation edges, under every terminal, as `(position/terminal, batch)`.
+/// Each one plans its pattern the way a `where` filter does.
+fn pattern_positions(pattern: GrepPattern) -> Vec<(String, ReadBatch)> {
+    let matches = || Predicate::matches("text", pattern.clone());
+    let nodes = [
+        ("where", paragraphs().where_(matches())),
+        (
+            "choose",
+            paragraphs().choose(matches(), sub().out(Some("NEXT")), None),
+        ),
+        (
+            "choose_else",
+            paragraphs().choose(
+                matches(),
+                sub().out(Some("NEXT")),
+                Some(sub().in_(Some("NEXT"))),
+            ),
+        ),
+        (
+            "repeat_until",
+            paragraphs().repeat(
+                RepeatConfig::new(sub().out(Some("NEXT")))
+                    .until(matches())
+                    .max_depth(3),
+            ),
+        ),
+        (
+            "repeat_emit_if",
+            paragraphs().repeat(
+                RepeatConfig::new(sub().out(Some("NEXT")))
+                    .times(2)
+                    .emit_if(matches()),
+            ),
+        ),
+        (
+            "grep",
+            paragraphs().grep("Paragraph", "text", pattern.clone()),
         ),
     ]
+    .map(|(position, traversal)| (position, terminals!(traversal)));
+    let citations = || g().n(NodeRef::ids([1])).out_e(Some("CITES"));
+    let edges = [
+        (
+            "edge_where",
+            citations().where_(Predicate::matches("note", pattern.clone())),
+        ),
+        ("edge_grep", citations().grep("CITES", "note", pattern)),
+    ]
+    .map(|(position, traversal)| (position, terminals!(traversal)));
+    nodes
+        .into_iter()
+        .chain(edges)
+        .flat_map(|(position, terminals)| {
+            terminals
+                .into_iter()
+                .map(move |(terminal, batch)| (format!("{position}/{terminal}"), batch))
+        })
+        .collect()
 }
 
 /// An invalid pattern fails planning with the grep code whether it is a
 /// literal or a bound parameter, in every position and under every terminal,
-/// so no outcome depends on how many rows reach the pattern.
+/// over nodes and edges, so no outcome depends on how many rows reach the
+/// pattern.
 #[test]
 fn invalid_literal_and_bound_patterns_fail_planning_in_every_position() {
-    for (position, shape) in PATTERN_POSITIONS {
-        for (source, pattern, ctx) in [
-            (
-                "literal",
-                GrepPattern::regex("("),
-                PlannerContext::default(),
-            ),
-            (
-                "literal_empty_match",
-                GrepPattern::regex("x*"),
-                PlannerContext::default(),
-            ),
-            (
-                "param",
-                GrepPattern::regex_param("pattern"),
-                bound_pattern(QueryValue::String("(".to_owned())),
-            ),
-            (
-                "param_empty_match",
-                GrepPattern::literal_param("pattern"),
-                bound_pattern(QueryValue::String(String::new())),
-            ),
-            (
-                "param_not_a_string",
-                GrepPattern::regex_param("pattern"),
-                bound_pattern(QueryValue::I64(7)),
-            ),
-        ] {
-            for (terminal, result) in plan_terminals(shape(pattern), &ctx) {
-                let error = result.expect_err(&format!(
-                    "{position}/{source}/{terminal}: invalid pattern must not plan"
-                ));
-                assert!(
-                    matches!(error, PlannerError::InvalidGrepPattern { .. }),
-                    "{position}/{source}/{terminal}: {error:?}"
-                );
-                assert_eq!(
-                    error.error_code(),
-                    helix_ast::error_code::QueryErrorCode::InvalidGrepPattern
-                );
-            }
+    for (source, pattern, ctx) in [
+        (
+            "literal",
+            GrepPattern::regex("("),
+            PlannerContext::default(),
+        ),
+        (
+            "literal_empty_match",
+            GrepPattern::regex("x*"),
+            PlannerContext::default(),
+        ),
+        (
+            "param",
+            GrepPattern::regex_param("pattern"),
+            bound_pattern(QueryValue::String("(".to_owned())),
+        ),
+        (
+            "param_empty_match",
+            GrepPattern::literal_param("pattern"),
+            bound_pattern(QueryValue::String(String::new())),
+        ),
+        (
+            "param_not_a_string",
+            GrepPattern::regex_param("pattern"),
+            bound_pattern(QueryValue::I64(7)),
+        ),
+    ] {
+        for (position, batch) in pattern_positions(pattern) {
+            let error = crate::planning::plan_read_batch(&batch, &ctx).expect_err(&format!(
+                "{position}/{source}: invalid pattern must not plan"
+            ));
+            assert!(
+                matches!(error, PlannerError::InvalidGrepPattern { .. }),
+                "{position}/{source}: {error:?}"
+            );
+            assert_eq!(
+                error.error_code(),
+                helix_ast::error_code::QueryErrorCode::InvalidGrepPattern
+            );
         }
     }
 }
 
-/// A valid bound pattern plans in every position; an unbound one plans too
-/// and is left for execution, which reports a missing parameter.
+/// A valid bound pattern plans in every position over nodes and edges; an
+/// unbound one plans too and is left for execution, which reports a missing
+/// parameter.
 #[test]
 fn valid_bound_and_unbound_patterns_plan_in_every_position() {
-    for (position, shape) in PATTERN_POSITIONS {
-        for (source, ctx) in [
-            (
-                "bound",
-                bound_pattern(QueryValue::String(r"NCT\d+".to_owned())),
-            ),
-            ("unbound", PlannerContext::default()),
-        ] {
-            for (terminal, result) in
-                plan_terminals(shape(GrepPattern::regex_param("pattern")), &ctx)
-            {
-                result.unwrap_or_else(|error| panic!("{position}/{source}/{terminal}: {error:?}"));
-            }
+    for (source, ctx) in [
+        (
+            "bound",
+            bound_pattern(QueryValue::String(r"NCT\d+".to_owned())),
+        ),
+        ("unbound", PlannerContext::default()),
+    ] {
+        for (position, batch) in pattern_positions(GrepPattern::regex_param("pattern")) {
+            crate::planning::plan_read_batch(&batch, &ctx)
+                .unwrap_or_else(|error| panic!("{position}/{source}: {error:?}"));
         }
     }
 }

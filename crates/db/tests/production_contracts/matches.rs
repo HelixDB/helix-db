@@ -13,7 +13,7 @@ use helix_ast::expr::Predicate;
 use helix_ast::graph::NodeRef;
 use helix_ast::grep::GrepPattern;
 use helix_ast::query::{QueryRequest, QueryValue};
-use helix_ast::traversal::{self, OnNodes, ReadOnly, RepeatConfig, Traversal, TraversalState};
+use helix_ast::traversal::{self, ReadOnly, RepeatConfig, Traversal, TraversalState};
 
 use super::grep::{open, paragraphs, read, seed_papers};
 
@@ -225,73 +225,107 @@ async fn matches_patterns_are_validated_with_the_grep_code() {
     db.close().await.expect("matches fixture closes");
 }
 
-/// Every position that takes a grep pattern, over `scope`.
-type PatternPosition = (
-    &'static str,
-    fn(Traversal<OnNodes, ReadOnly>, GrepPattern) -> Traversal<OnNodes, ReadOnly>,
-);
+/// The four terminals over `traversal`, each a read batch returning `r`. A
+/// macro because node and edge traversals share no terminal trait.
+macro_rules! terminals {
+    ($traversal:expr) => {{
+        let traversal = $traversal;
+        [
+            (
+                "rows",
+                batch::read_batch()
+                    .var_as("r", traversal.clone())
+                    .returning(["r"]),
+            ),
+            (
+                "count",
+                batch::read_batch()
+                    .var_as("r", traversal.clone().count())
+                    .returning(["r"]),
+            ),
+            (
+                "exists",
+                batch::read_batch()
+                    .var_as("r", traversal.clone().exists())
+                    .returning(["r"]),
+            ),
+            (
+                "limit_0",
+                batch::read_batch()
+                    .var_as("r", traversal.limit(0_usize))
+                    .returning(["r"]),
+            ),
+        ]
+    }};
+}
 
-const PATTERN_POSITIONS: [PatternPosition; 6] = [
-    ("where", |scope, pattern| {
-        scope.where_(Predicate::matches("text", pattern))
-    }),
-    ("choose", |scope, pattern| {
-        scope.choose(
-            Predicate::matches("text", pattern),
-            traversal::sub().out(Some("NEXT")),
-            None,
-        )
-    }),
-    ("choose_else", |scope, pattern| {
-        scope.choose(
-            Predicate::matches("text", pattern),
-            traversal::sub().out(Some("NEXT")),
-            Some(traversal::sub().in_(Some("NEXT"))),
-        )
-    }),
-    ("repeat_until", |scope, pattern| {
-        scope.repeat(
-            RepeatConfig::new(traversal::sub().out(Some("NEXT")))
-                .until(Predicate::matches("text", pattern))
-                .max_depth(3),
-        )
-    }),
-    ("repeat_emit_if", |scope, pattern| {
-        scope.repeat(
-            RepeatConfig::new(traversal::sub().out(Some("NEXT")))
-                .times(2)
-                .emit_if(Predicate::matches("text", pattern)),
-        )
-    }),
-    ("grep", |scope, pattern| {
-        scope.grep("Paragraph", "text", pattern)
-    }),
-];
+/// Every position that takes a grep pattern, over the paragraph nodes and
+/// over the citation edge (or, when `empty`, over none of them), under every
+/// terminal, as `(position/terminal, batch)`.
+fn pattern_positions(pattern: GrepPattern, empty: bool) -> Vec<(String, batch::ReadBatch)> {
+    let paragraphs = || match empty {
+        true => paragraphs().where_(Predicate::eq("section_type", "NONE")),
+        false => paragraphs(),
+    };
+    let citations = || {
+        let citations = traversal::g().n(NodeRef::id(0)).out_e(Some("CITES"));
+        match empty {
+            true => citations.where_(Predicate::eq("note", "NONE")),
+            false => citations,
+        }
+    };
+    let matches = || Predicate::matches("text", pattern.clone());
+    let next = || traversal::sub().out(Some("NEXT"));
+    let nodes = [
+        ("where", paragraphs().where_(matches())),
+        ("choose", paragraphs().choose(matches(), next(), None)),
+        (
+            "choose_else",
+            paragraphs().choose(matches(), next(), Some(traversal::sub().in_(Some("NEXT")))),
+        ),
+        (
+            "repeat_until",
+            paragraphs().repeat(RepeatConfig::new(next()).until(matches()).max_depth(3)),
+        ),
+        (
+            "repeat_emit_if",
+            paragraphs().repeat(RepeatConfig::new(next()).times(2).emit_if(matches())),
+        ),
+        (
+            "grep",
+            paragraphs().grep("Paragraph", "text", pattern.clone()),
+        ),
+    ]
+    .map(|(position, traversal)| (position, terminals!(traversal)));
+    let edges = [
+        (
+            "edge_where",
+            citations().where_(Predicate::matches("note", pattern.clone())),
+        ),
+        ("edge_grep", citations().grep("CITES", "note", pattern)),
+    ]
+    .map(|(position, traversal)| (position, terminals!(traversal)));
+    nodes
+        .into_iter()
+        .chain(edges)
+        .flat_map(|(position, terminals)| {
+            terminals
+                .into_iter()
+                .map(move |(terminal, batch)| (format!("{position}/{terminal}"), batch))
+        })
+        .collect()
+}
 
 /// An invalid pattern, literal or bound parameter, fails the request with
-/// `invalid_grep_pattern` in every position, under every terminal, whether
-/// the scope is empty or not; a valid bound pattern runs in each of them.
+/// `invalid_grep_pattern` in every position over nodes and edges, under
+/// every terminal, whether the scope is empty or not; a valid bound pattern
+/// runs in each of them.
 #[tokio::test]
 async fn invalid_patterns_fail_in_every_position_whatever_the_rows() {
     let db = open("matches-pattern-positions").await;
     seed_papers(&db).await;
-    let scope = |empty: bool| {
-        if empty {
-            paragraphs().where_(Predicate::eq("section_type", "NONE"))
-        } else {
-            paragraphs()
-        }
-    };
-    let run = |traversal: Traversal<OnNodes, ReadOnly>, terminal: &str, pattern: Option<&str>| {
-        let entries = batch::read_batch();
-        let entries = match terminal {
-            "rows" => entries.var_as("r", traversal),
-            "count" => entries.var_as("r", traversal.count()),
-            "exists" => entries.var_as("r", traversal.exists()),
-            "limit_0" => entries.var_as("r", traversal.limit(0_usize)),
-            terminal => unreachable!("unknown terminal {terminal}"),
-        };
-        let request = QueryRequest::read(entries.returning(["r"]));
+    let run = |batch: batch::ReadBatch, pattern: Option<&str>| {
+        let request = QueryRequest::read(batch);
         db.query(match pattern {
             Some(pattern) => {
                 request.with_parameter_value("pattern", QueryValue::String(pattern.to_owned()))
@@ -299,40 +333,32 @@ async fn invalid_patterns_fail_in_every_position_whatever_the_rows() {
             None => request,
         })
     };
-    for (position, shape) in PATTERN_POSITIONS {
-        for (scope_name, empty) in [("non_empty", false), ("empty", true)] {
-            for terminal in ["rows", "count", "exists", "limit_0"] {
-                for (source, pattern, parameter) in [
-                    ("literal", GrepPattern::regex("("), None),
-                    ("param", GrepPattern::regex_param("pattern"), Some("(")),
-                    (
-                        "param_empty_match",
-                        GrepPattern::regex_param("pattern"),
-                        Some("x*"),
-                    ),
-                ] {
-                    let error = run(shape(scope(empty), pattern), terminal, parameter)
-                        .await
-                        .err()
-                        .unwrap_or_else(|| {
-                            panic!("{position}/{scope_name}/{terminal}/{source} must fail")
-                        });
-                    assert_eq!(
-                        error.error_code(),
-                        QueryErrorCode::InvalidGrepPattern,
-                        "{position}/{scope_name}/{terminal}/{source}: {error}"
-                    );
-                }
-                run(
-                    shape(scope(empty), GrepPattern::regex_param("pattern")),
-                    terminal,
-                    Some(r"NCT\d+"),
-                )
-                .await
-                .unwrap_or_else(|error| {
-                    panic!("{position}/{scope_name}/{terminal}/valid: {error}")
-                });
+    for (scope, empty) in [("non_empty", false), ("empty", true)] {
+        for (source, pattern, parameter) in [
+            ("literal", GrepPattern::regex("("), None),
+            ("param", GrepPattern::regex_param("pattern"), Some("(")),
+            (
+                "param_empty_match",
+                GrepPattern::regex_param("pattern"),
+                Some("x*"),
+            ),
+        ] {
+            for (position, batch) in pattern_positions(pattern, empty) {
+                let error = run(batch, parameter)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{position}/{scope}/{source} must fail"));
+                assert_eq!(
+                    error.error_code(),
+                    QueryErrorCode::InvalidGrepPattern,
+                    "{position}/{scope}/{source}: {error}"
+                );
             }
+        }
+        for (position, batch) in pattern_positions(GrepPattern::regex_param("pattern"), empty) {
+            run(batch, Some(r"NCT\d+"))
+                .await
+                .unwrap_or_else(|error| panic!("{position}/{scope}/valid: {error}"));
         }
     }
     db.close().await.expect("matches fixture closes");
