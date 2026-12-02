@@ -4483,19 +4483,19 @@ The SDKs build the same JSON operation tree that `helix query` sends to
 SDK:
 
 ```bash Rust
-cargo add helix-db@4.0.0 tokio serde_json
+cargo add helix-db@4.1.0 tokio serde_json
 ```
 
 ```bash TypeScript
-npm install @helix-db/helix-db@4.0.0
+npm install @helix-db/helix-db@4.1.0
 ```
 
 ```bash Go
-go get github.com/helixdb/helix-db/sdks/go@v0.4.0
+go get github.com/helixdb/helix-db/sdks/go@v0.5.0
 ```
 
 ```bash Python
-python -m pip install helix-db==0.4.0
+python -m pip install helix-db==0.5.0
 ```
 
 Continue with the full setup guide for your language:
@@ -5052,7 +5052,7 @@ Install the SDK and its embedded runtime.
 
 ```bash Rust
 # The crates.io helix-db crate has no `embedded` feature, so build it from the repository.
-cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.8.0 --features embedded
+cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.9.0 --features embedded
 ```
 
 ```bash TypeScript
@@ -5060,18 +5060,18 @@ npm install @helix-db/helix-db @helix-db/helix-db-embedded
 ```
 
 ```bash Go
-# Not available: Go v0.4.0 ships no embedded runtime. See below.
+# Not available: Go v0.5.0 ships no embedded runtime. See below.
 ```
 
 ```bash Python
 python -m pip install helix-db helix-db-embedded
 ```
 
-- **Rust** compiles the engine from source; use a current stable toolchain. `v3.8.0` is
-  the CLI release that defaults to image v0.0.19. Its SDK matches the crates.io 4.0.0
+- **Rust** compiles the engine from source; use a current stable toolchain. `v3.9.0` is
+  the CLI release that defaults to image v0.0.21. Its SDK matches the crates.io 4.1.0
   release the [Rust SDK guide](/database/helix-db/start-here/sdk-setup/rust-project-setup)
   describes, plus the `embedded` feature.
-- **Go** v0.4.0 publishes no native bindings: `NewEmbeddedClient` and
+- **Go** v0.5.0 publishes no native bindings: `NewEmbeddedClient` and
   `NewEmbeddedReaderClient` return `ErrNativeBindingsUnavailable`. Use the Go HTTP
   client with a [local server](/database/helix-db/start-here/local-development/local-server).
 
@@ -5096,7 +5096,7 @@ const client = await Client.embedded({
 ```
 
 ```go Go
-// Go v0.4.0 returns ErrNativeBindingsUnavailable; see Install.
+// Go v0.5.0 returns ErrNativeBindingsUnavailable; see Install.
 client, err := helix.NewEmbeddedClient(
 	helix.DiskSource{Root: "/data/helix", Database: "app"},
 )
@@ -5249,7 +5249,7 @@ const reader = await Client.embeddedReader({
 ```
 
 ```go Go
-// Go v0.4.0 returns ErrNativeBindingsUnavailable; see Install.
+// Go v0.5.0 returns ErrNativeBindingsUnavailable; see Install.
 reader, err := helix.NewEmbeddedReaderClient(
 	helix.DiskSource{Root: "/data/helix", Database: "app"},
 )
@@ -5337,7 +5337,7 @@ filtering, projections, parameters, and search in every language.
 
 Page type: Guide
 
-The published `helix-db` 4.0.0 crate provides the query DSL, request types, async
+The published `helix-db` 4.1.0 crate provides the query DSL, request types, async
 HTTP client, and native graph helpers. The embedded client is not part of the
 crates.io release; see [Embedded runtime](#embedded-runtime).
 
@@ -5346,14 +5346,14 @@ The package is published as `helix-db` and imported as `helix_db`.
 ## Install
 
 ```bash
-cargo add helix-db@4.0.0
+cargo add helix-db@4.1.0
 ```
 
 Or add the dependency directly:
 
 ```toml Cargo.toml
 [dependencies]
-helix-db = "4.0.0"
+helix-db = "4.1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -5417,10 +5417,10 @@ The crates.io release has no `embedded` feature. Depend on the repository instea
 replacing any crates.io `helix-db` dependency:
 
 ```bash
-cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.8.0 --features embedded
+cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.9.0 --features embedded
 ```
 
-This builds the engine from source; its SDK matches 4.0.0 plus the `embedded` feature. See
+This builds the engine from source; its SDK matches 4.1.0 plus the `embedded` feature. See
 [Embedded database](/database/helix-db/start-here/local-development/embedded-database)
 for storage, cache, and handle configuration.
 
@@ -5439,7 +5439,7 @@ Execute example and print `response`. A new database returns an empty `users` ar
 
 Page type: Guide
 
-The `@helix-db/helix-db` 4.0.0 package targets Node.js 20 or newer and
+The `@helix-db/helix-db` 4.1.0 package targets Node.js 20 or newer and
 emits the same operation-tree AST as the Rust, Go, and Python SDKs.
 
 The package is ESM and requires Node.js 20 or newer.
@@ -5447,7 +5447,7 @@ The package is ESM and requires Node.js 20 or newer.
 ## Install
 
 ```bash
-npm install @helix-db/helix-db@4.0.0
+npm install @helix-db/helix-db@4.1.0
 ```
 
 The package is ESM. Set `"type": "module"` or compile to ESM.
@@ -5533,7 +5533,7 @@ Page type: Guide
 The Go SDK builds the shared operation-tree AST and executes requests through a
 typed HTTP client.
 
-Version `v0.4.0` ships the server query builder and HTTP client. It does not
+Version `v0.5.0` ships the server query builder and HTTP client. It does not
 distribute the native bindings required by embedded execution or native graph
 algorithms.
 
@@ -5543,7 +5543,7 @@ The module path remains `github.com/helixdb/helix-db/sdks/go`; it does not add a
 ## Install
 
 ```bash
-go get github.com/helixdb/helix-db/sdks/go@v0.4.0
+go get github.com/helixdb/helix-db/sdks/go@v0.5.0
 ```
 
 ```go
@@ -5593,7 +5593,7 @@ crash before its WAL upload loses it. The client does not retry conflicts automa
 
 ## Release scope
 
-Use `v0.4.0` with a local or remote Helix server through `/v2/query`. Its native
+Use `v0.5.0` with a local or remote Helix server through `/v2/query`. Its native
 bindings are not published, so `NewEmbeddedClient` and `NewEmbeddedReaderClient`
 return `ErrNativeBindingsUnavailable`, and `Client.Graph` returns
 `ErrNativeGraphUnavailable`. See
@@ -5626,7 +5626,7 @@ the other HelixDB v3 SDKs.
 The SDK requires Python 3.10 or later.
 
 ```bash
-python -m pip install helix-db==0.4.0
+python -m pip install helix-db==0.5.0
 ```
 
 ## Define a query
@@ -5773,6 +5773,16 @@ Have a feature request? [Let us know on Discord](https://discord.com/invite/2stg
 # Release notes
 
 Page type: Reference
+
+- **Substring indexes, `grep` and `matches` in every SDK.** TypeScript, Rust, Python and Go build node and edge substring index specs (one property or every String property), the `grep` step and the `matches` predicate with literal, regex and case-insensitive patterns; see [Substring indexes](/database/helix-db/query-guides/substring-indexes).
+- **`addE` returns an edge stream** in TypeScript, Rust and Python, and `setProperty` / `removeProperty` keep the stream they were called on.
+- **SDK fixes:**
+  - **TypeScript and Python** reject integers outside i64 in untyped, value and object parameters.
+  - **TypeScript** refuses byte arrays and class instances there, accepts every value type in typed datetime parameters, and reports response body read errors as network errors.
+  - **Python** parses RFC 3339 datetimes with any number of fraction digits on Python 3.10, and raises a network error when a synchronous Cypher or SQL request loses its connection mid-response.
+  - **Go** keeps a bad loop body's error in `ForEachParam`, and sends an empty property list for nil props.
+- **Embedded runtime 0.4.0** (`helix-db-embedded`) includes substring indexes; creating the first one writes storage version 9, which 0.3.4 and older cannot reopen.
+- **CLI 3.9.0** defaults to Docker v0.0.21. `helix query --ts` and `helix chef` install `@helix-db/helix-db@4.1.0`. Projects that saved a `tag` in `helix.toml` keep using it until you change it.
 
 - **Substring indexes stay compact under ingest.** Each publication builds one split instead of many small ones, and compaction merges splits of similar size in two lanes that run at once. After a 290K-row bulk load an index holds 16 splits instead of about 1,150, and the first rare query takes 0.46 s instead of 14.2 s. On 2 vCPUs, keeping an index up to date during steady ingest adds about 1% to write p95, and index maintenance runs at the lowest CPU priority.
 - **A race that aborted substring publications is fixed.** A compaction turn with nothing to merge could abort a concurrent publication, which then had to be redone.
@@ -9137,6 +9147,10 @@ then read the records that might match instead of scanning every record of the l
 
 Results stay exact. The index only proposes candidates, and every candidate is checked
 against the original filter, so a query returns the same rows with or without the index.
+
+Substring indexes are served by the `ghcr.io/helixdb/helixdb:v0.0.20` image or later. The
+SDK examples below need TypeScript 4.1.0, Python 0.5.0, Rust 4.1.0 or Go v0.5.0; earlier
+releases have no substring index specs, `grep` step or `matches` predicate.
 
 ## Create a substring index
 
@@ -16030,7 +16044,7 @@ later with `helix update`.
     `PATH`; open a new PowerShell afterwards. To pass options, run it as a script block:
 
     ```powershell
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/HelixDB/helix-db/main/crates/cli/install.ps1))) -Version v3.8.0 -NoPathUpdate
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/HelixDB/helix-db/main/crates/cli/install.ps1))) -Version v3.9.0 -NoPathUpdate
     ```
 
     | Option | Effect |
@@ -16046,7 +16060,7 @@ later with `helix update`.
     `-Version`.
 
     ```bash
-    version=v3.8.0
+    version=v3.9.0
     target=x86_64-unknown-linux-gnu
     mkdir -p "$HOME/.local/bin"
     curl -fsSL -o "$HOME/.local/bin/helix" \
@@ -18321,7 +18335,7 @@ reach with an application key) directly.
 ### TypeScript input
 
 - `-e` and `--ts-file` need Node.js 20+ on `PATH`. The expression must evaluate to a `readBatch()` or `writeBatch()` builder. No running instance is needed to build the request.
-- The first run `npm install`s the pinned `@helix-db/helix-db@4.0.0` SDK into `ts-runtime/` under the Helix cache directory (override with `HELIX_CACHE_DIR`), so it needs npm and npm registry access. Later runs reuse it.
+- The first run `npm install`s the pinned `@helix-db/helix-db@4.1.0` SDK into `ts-runtime/` under the Helix cache directory (override with `HELIX_CACHE_DIR`), so it needs npm and npm registry access. Later runs reuse it.
 - Without Node.js the command fails with `Node.js is required to run TypeScript queries`; without npm on the first run, with `npm is required to install the TypeScript query runtime`. Use `--file` or `--body` instead.
 
 ### Output

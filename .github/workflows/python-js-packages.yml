@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_pypi:
-        description: Publish tested embedded wheels (storage version 8; backup required)
+        description: Publish tested embedded wheels (storage version 9 once a substring index exists; backup required)
         required: false
         type: boolean
         default: false

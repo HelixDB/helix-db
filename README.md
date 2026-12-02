@@ -100,10 +100,10 @@ local instance on `http://localhost:6969`. New to the query model? Start with th
 
 | SDK | Package | Current release | Setup guide |
 |-----|---------|-----------------|-------------|
-| Rust | [`helix-db`](https://crates.io/crates/helix-db) | `4.0.0` | [Rust setup](https://docs.helix-db.com/database/helix-db/start-here/sdk-setup/rust-project-setup) |
-| TypeScript | [`@helix-db/helix-db`](https://www.npmjs.com/package/@helix-db/helix-db) | `4.0.0` | [TypeScript setup](https://docs.helix-db.com/database/helix-db/start-here/sdk-setup/typescript-project-setup) |
-| Python | [`helix-db`](https://pypi.org/project/helix-db/) | `0.4.0` | [Python setup](https://docs.helix-db.com/database/helix-db/start-here/sdk-setup/python-project-setup) |
-| Go | [`github.com/helixdb/helix-db/sdks/go`](https://pkg.go.dev/github.com/helixdb/helix-db/sdks/go) | `v0.4.0` | [Go setup](https://docs.helix-db.com/database/helix-db/start-here/sdk-setup/go-project-setup) |
+| Rust | [`helix-db`](https://crates.io/crates/helix-db) | `4.1.0` | [Rust setup](https://docs.helix-db.com/database/helix-db/start-here/sdk-setup/rust-project-setup) |
+| TypeScript | [`@helix-db/helix-db`](https://www.npmjs.com/package/@helix-db/helix-db) | `4.1.0` | [TypeScript setup](https://docs.helix-db.com/database/helix-db/start-here/sdk-setup/typescript-project-setup) |
+| Python | [`helix-db`](https://pypi.org/project/helix-db/) | `0.5.0` | [Python setup](https://docs.helix-db.com/database/helix-db/start-here/sdk-setup/python-project-setup) |
+| Go | [`github.com/helixdb/helix-db/sdks/go`](https://pkg.go.dev/github.com/helixdb/helix-db/sdks/go) | `v0.5.0` | [Go setup](https://docs.helix-db.com/database/helix-db/start-here/sdk-setup/go-project-setup) |
 
 <details>
 <summary><b>Rust</b></summary>
@@ -111,7 +111,7 @@ local instance on `http://localhost:6969`. New to the query model? Start with th
 The crate is published as `helix-db` and imported as `helix_db`:
 
 ```bash
-cargo init && cargo add helix-db@4.0.0 tokio sonic-rs
+cargo init && cargo add helix-db@4.1.0 tokio sonic-rs
 ```
 
 ```rust
@@ -169,7 +169,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Requires Node.js 20+:
 
 ```bash
-npm init -y && npm install @helix-db/helix-db@4.0.0
+npm init -y && npm install @helix-db/helix-db@4.1.0
 ```
 
 ```ts
@@ -222,7 +222,7 @@ console.log("user:", user);
 <summary><b>Python</b></summary>
 
 ```bash
-python -m pip install helix-db==0.4.0
+python -m pip install helix-db==0.5.0
 ```
 
 ```python
@@ -268,7 +268,7 @@ print("user:", user)
 
 ```bash
 go mod init example.com/my-helix-app
-go get github.com/helixdb/helix-db/sdks/go@v0.4.0
+go get github.com/helixdb/helix-db/sdks/go@v0.5.0
 ```
 
 ```go
