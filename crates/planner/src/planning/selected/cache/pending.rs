@@ -31,10 +31,11 @@ pub(in crate::planning::selected) enum SelectedRunRootUse {
 
 /// Ordered pending selected roots with digest-bucketed duplicate detection.
 ///
-/// Pending roots must retain first-seen order because `optimize_many` returns
-/// results in the same order. Duplicate detection uses the same digest/equality
-/// contract as the selected-root cache, avoiding a linear scan over every
-/// pending root as batches grow.
+/// Pending roots keep first-seen order: a draft names a pending root by its
+/// index, and `optimize_independent` returns every root, paired with its memo
+/// group, in seed order, so each optimized root keeps that index. Duplicate
+/// detection uses the same digest/equality contract as the selected-root
+/// cache, avoiding a linear scan over every pending root as batches grow.
 #[derive(Default)]
 pub(in crate::planning::selected) struct PendingSelectedRunRoots {
     entries: Vec<PendingSelectedRunRoot>,
