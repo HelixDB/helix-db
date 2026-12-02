@@ -66,14 +66,14 @@ async fn planning_stops_mid_batch_with_the_reason_its_check_gives() {
     let batch = BatchQuery::Write(distinct_writes(1_000));
 
     let checks = AtomicUsize::new(0);
-    let error = plan_controlled(&batch, &prepared, || {
+    let Err(error) = plan_controlled(&batch, &prepared, || {
         match checks.fetch_add(1, Ordering::Relaxed) < 10 {
             true => Ok(()),
             false => Err(HelixDbError::QueryCancelledByReaderRetirement),
         }
-    })
-    .err()
-    .expect("the check stops planning");
+    }) else {
+        panic!("the check stops planning");
+    };
 
     assert!(
         matches!(
@@ -100,15 +100,16 @@ async fn a_batch_past_the_planning_ceiling_fails_with_the_split_error() {
         .request_memo_groups
         .get();
 
-    let error = execute_query_on_scoped(
+    let Err(error) = execute_query_on_scoped(
         &db,
         QueryRequest::write(distinct_writes(ceiling + 1)),
         QueryMode::Execute,
         DataScope::LegacyUnscoped,
     )
     .await
-    .err()
-    .expect("the batch passes the ceiling");
+    else {
+        panic!("the batch passes the ceiling");
+    };
 
     assert_eq!(error.error_code(), QueryErrorCode::QueryMemoryLimitExceeded);
     assert!(
@@ -137,7 +138,7 @@ async fn a_deadline_stops_a_large_batch_that_is_planning() {
     // planning.
     let request = QueryRequest::write(distinct_writes(20_000));
 
-    let error = execute_query_on_scoped_observed::<JsonValue>(
+    let Err(error) = execute_query_on_scoped_observed::<JsonValue>(
         &db,
         request,
         QueryMode::Execute,
@@ -147,8 +148,9 @@ async fn a_deadline_stops_a_large_batch_that_is_planning() {
         ExecutionControl::from_timeout(Duration::from_millis(5)),
     )
     .await
-    .err()
-    .expect("the deadline passes");
+    else {
+        panic!("the deadline passes");
+    };
 
     assert!(
         matches!(
