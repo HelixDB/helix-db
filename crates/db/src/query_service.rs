@@ -3002,7 +3002,7 @@ mod tests {
             QueryObservation::capture_cypher(&request.compile().unwrap(), Default::default())
                 .unwrap();
         assert_eq!(
-            observation.raw_query.as_str(),
+            observation.raw_query.to_string(),
             r#"{"cypher":"CREATE ( p : Person { name : ? , age : ? } ) RETURN p . name , $id"}"#
         );
         assert_eq!(observation.query_type, query::QueryType::Write);
@@ -3130,16 +3130,11 @@ mod tests {
         .with_parameter_value("secret", QueryValue::String("do-not-send".to_owned()));
         let observation =
             QueryObservation::capture(&request, Default::default()).expect("canonical query");
-        assert!(!observation.raw_query.as_str().contains("secret"));
-        assert!(!observation.raw_query.as_str().contains("do-not-send"));
-        assert!(!observation
-            .raw_query
-            .as_str()
-            .contains("secret@example.com"));
-        assert!(observation
-            .raw_query
-            .as_str()
-            .contains("\"property\":\"email\""));
+        let raw_query = observation.raw_query.to_string();
+        assert!(!raw_query.contains("secret"));
+        assert!(!raw_query.contains("do-not-send"));
+        assert!(!raw_query.contains("secret@example.com"));
+        assert!(raw_query.contains("\"property\":\"email\""));
         assert_eq!(observation.query_type, query::QueryType::Read);
 
         assert_eq!(
