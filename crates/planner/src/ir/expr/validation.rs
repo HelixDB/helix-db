@@ -65,10 +65,12 @@ pub(super) fn validate_predicate(predicate: &Predicate) -> Result<(), ExprPlanEr
             validate_expr(min)?;
             validate_expr(max)
         }
-        // Literal pattern text is checked with the grep matcher here. Text from
-        // any other expression, such as a request parameter, is checked by the
-        // same matcher when it is evaluated, so a bad parameter is an error
-        // result, never a planner panic.
+        // Literal pattern text is checked with the grep matcher here. Native
+        // lowering specializes bound request parameters to literals first, so
+        // they are checked here too. Text from any other expression, such as
+        // a late-bound `for_each` parameter, is checked by the same matcher
+        // when it is evaluated, so a bad pattern is an error result, never a
+        // planner panic.
         Predicate::Matches { value, pattern } => {
             validate_expr(value)?;
             let (kind, text, case_insensitive) = super::super::GrepPatternKind::split(pattern);
