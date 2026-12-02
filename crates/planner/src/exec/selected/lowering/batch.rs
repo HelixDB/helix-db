@@ -6,18 +6,27 @@
 use super::*;
 
 impl ExecutableDagBuilder<'_> {
+    /// Lower `entries` in order, asking `control` before each one.
     pub(super) fn push_selected_entries(
         &mut self,
         entries: SelectedExecutableBatchEntries,
+        control: &dyn context::PlanningControl,
     ) -> Result<(), ExecPlanError> {
+        let keep_lowering = || match control.should_stop() {
+            true => Err(ExecPlanError::PlanningStopped),
+            false => Ok(()),
+        };
+        keep_lowering()?;
         match entries {
             SelectedExecutableBatchEntries::Single(first) => {
                 self.push_selected_initial_entry(first)
             }
             SelectedExecutableBatchEntries::WithFollowups { first, rest } => {
                 self.push_selected_initial_entry(first)?;
-                rest.into_iter()
-                    .try_for_each(|entry| self.push_selected_followup_entry(entry))
+                rest.into_iter().try_for_each(|entry| {
+                    keep_lowering()?;
+                    self.push_selected_followup_entry(entry)
+                })
             }
         }
     }
@@ -79,7 +88,10 @@ impl ExecutableDagBuilder<'_> {
         body: SelectedExecutableBatchEntries,
         dependencies: Vec<ExecStepId>,
     ) -> Result<ExecStepId, ExecPlanError> {
-        let body = lower_selected_executable_batch_entries(body, self.profile)?;
+        // The body lowers with its foreach entry, which the caller's control
+        // already admitted.
+        let body =
+            lower_selected_executable_batch_entries(body, self.profile, &context::Unstoppable)?;
         let cost = foreach_subplan_cost(&body, self.profile);
         self.push_step(StepDraft {
             dependencies,

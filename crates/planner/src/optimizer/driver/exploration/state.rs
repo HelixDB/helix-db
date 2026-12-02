@@ -26,32 +26,41 @@ pub(super) struct ExplorationRun {
 impl ExplorationRun {
     /// Memoize every seed and queue its expressions for exploration.
     ///
-    /// Seeding is never cut short by a guardrail: the seeded memo is a copy
+    /// Seeding is never cut short by a pooled cap: the seeded memo is a copy
     /// of the request's own input, and selection needs a root group for
     /// every seed. The returned roots pair each seed's tag with its group, in
     /// seed order, so a caller can never see fewer roots than it submitted.
     /// The request limits are resolved for one root when `budget` is
     /// shared and for every seed otherwise (see
-    /// [`context::OptimizerLimits::for_request`]).
+    /// [`context::OptimizerLimits::for_request`]). A request whose seeds
+    /// alone pass a request ceiling fails as soon as they do, before the rest
+    /// are memoized, and so does one whose control stops it.
     pub(super) fn seed<T>(
         seeds: ir::AtLeast<(T, logical::LogicalExpr), 1>,
-        budget: super::RootBudget,
+        budget: super::RootBudget<'_>,
         config: &optimizer::OptimizerConfig,
-    ) -> Result<(Self, ir::AtLeast<(T, memo::MemoGroupId), 1>), memo::MemoError> {
+    ) -> Result<(Self, ir::AtLeast<(T, memo::MemoGroupId), 1>), optimizer::OptimizeError> {
         let started = Instant::now();
+        let limits = config.limits.for_request(match budget {
+            super::RootBudget::Shared => properties::PositiveUsize::at_least_one(1),
+            super::RootBudget::PerRoot(_) => properties::PositiveUsize::at_least_one(seeds.len()),
+        });
+        let control = budget.control();
         let mut memo = memo::Memo::default();
         let mut memoizer = optimizer::memoize::MemoExpressionMemoizer::default();
         let mut queue = queue::ExplorationQueue::default();
         let seeded = seeds.try_map(|(tag, expr)| {
+            if control.should_stop() {
+                return Err(optimizer::OptimizeError::Stopped);
+            }
             let inserted = memoizer.insert_root(&mut memo, expr)?;
             queue::push_memoized(&mut queue, memoizer.drain_queued());
+            // Only a ceiling stops seeding; a passed pooled cap is reported
+            // once exploration starts.
+            guardrails::memo_size_guardrail(&memo, &limits)?;
             Ok((tag, inserted.group))
         })?;
         let roots = seeded.map_ref(|(_, group)| *group);
-        let limits = config.limits.for_request(match budget {
-            super::RootBudget::Shared => properties::PositiveUsize::at_least_one(1),
-            super::RootBudget::PerRoot => properties::PositiveUsize::at_least_one(roots.len()),
-        });
         let metrics = exec::PlannerMetrics {
             memo_groups: memo.group_count(),
             memo_exprs: memo.expression_count(),
@@ -82,9 +91,13 @@ impl ExplorationRun {
             .then_some(optimizer::OptimizerGuardrail::ExplorationBudget)
     }
 
-    pub(super) fn rule_budget_guardrail(&self) -> Option<optimizer::OptimizerGuardrail> {
-        (self.metrics.rule_fires >= self.limits.rule_fires())
-            .then_some(optimizer::OptimizerGuardrail::RuleFires)
+    pub(super) fn rule_budget_guardrail(
+        &self,
+    ) -> Result<Option<optimizer::OptimizerGuardrail>, optimizer::OptimizeError> {
+        match self.metrics.rule_fires >= self.limits.rule_fires().get() {
+            true => guardrails::reached(self.limits.rule_fires(), context::HardLimit::RuleFires),
+            false => Ok(None),
+        }
     }
 
     pub(super) fn record_rule_fire(&mut self) {
@@ -99,16 +112,19 @@ impl ExplorationRun {
         &mut self,
         group: memo::MemoGroupId,
         expressions: ir::AtLeast<logical::LogicalExpr, 1>,
-    ) -> Result<Option<optimizer::OptimizerGuardrail>, memo::MemoError> {
+    ) -> Result<Option<optimizer::OptimizerGuardrail>, optimizer::OptimizeError> {
         for expression in expressions {
-            if self.memo.expression_count() >= self.limits.memo_expressions() {
-                return Ok(Some(optimizer::OptimizerGuardrail::MemoExpressions));
+            if self.memo.expression_count() >= self.limits.memo_expressions().get() {
+                return guardrails::reached(
+                    self.limits.memo_expressions(),
+                    context::HardLimit::MemoExpressions,
+                );
             }
             let memo_expression = self
                 .memoizer
                 .memo_expression_for_expr(&mut self.memo, expression.clone())?;
             queue::push_memoized(&mut self.queue, self.memoizer.drain_queued());
-            if let Some(guardrail) = guardrails::memo_size_guardrail(&self.memo, &self.limits) {
+            if let Some(guardrail) = guardrails::memo_size_guardrail(&self.memo, &self.limits)? {
                 return Ok(Some(guardrail));
             }
             match self.memo.contains_expr(group, &memo_expression) {
@@ -250,7 +266,7 @@ mod tests {
     ) -> ExplorationRun {
         ExplorationRun::seed(
             roots.map(|root| ((), root)),
-            super::super::RootBudget::PerRoot,
+            super::super::RootBudget::PerRoot(&context::Unstoppable),
             config,
         )
         .unwrap()
@@ -285,7 +301,7 @@ mod tests {
                 ("node", source()),
                 vec![("edge", edge_source()), ("again", source())],
             ),
-            super::super::RootBudget::PerRoot,
+            super::super::RootBudget::PerRoot(&context::Unstoppable),
             &config,
         )
         .unwrap();
@@ -310,13 +326,13 @@ mod tests {
         // A nested pipeline seeds two groups: more than one root's budget.
         let (mut run, roots) = ExplorationRun::seed(
             ir::AtLeast::<_, 1>::from_one(((), nested_variable_root_pipeline())),
-            super::super::RootBudget::PerRoot,
+            super::super::RootBudget::PerRoot(&context::Unstoppable),
             &config,
         )
         .unwrap();
         assert_eq!(roots.len(), 1);
         assert_eq!(run.memo.group_count(), 2);
-        assert!(run.memo.group_count() > run.limits.memo_groups());
+        assert!(run.memo.group_count() > run.limits.memo_groups().get());
         let mut queued = 0;
         while run.pop_task().is_some() {
             queued += 1;
@@ -330,7 +346,7 @@ mod tests {
         );
         let (run, roots) = ExplorationRun::seed(
             seeds.map(|root| ((), root)),
-            super::super::RootBudget::PerRoot,
+            super::super::RootBudget::PerRoot(&context::Unstoppable),
             &config,
         )
         .unwrap();
@@ -358,9 +374,9 @@ mod tests {
             &config,
         );
 
-        assert_eq!(run.limits.memo_groups(), 15);
-        assert_eq!(run.limits.memo_expressions(), 21);
-        assert_eq!(run.limits.rule_fires(), 33);
+        assert_eq!(run.limits.memo_groups(), context::HardCap::Pooled(15));
+        assert_eq!(run.limits.memo_expressions(), context::HardCap::Pooled(21));
+        assert_eq!(run.limits.rule_fires(), context::HardCap::Pooled(33));
         assert_eq!(run.limits.exploration_rule_fires(), 3);
         assert_eq!(run.limits.alternatives_per_group(), 2);
 
@@ -379,6 +395,138 @@ mod tests {
             config
                 .limits
                 .for_request(properties::PositiveUsize::new(1).unwrap())
+        );
+    }
+
+    #[test]
+    fn seed_fails_as_soon_as_the_seeds_pass_a_request_ceiling() {
+        let mut config = config();
+        config.limits.memo_groups = properties::PositiveUsize::new(1).unwrap();
+        config.limits.request_memo_groups = properties::PositiveUsize::new(2).unwrap();
+        // Asked once before each seed.
+        let checks = std::cell::Cell::new(0);
+        let control = || {
+            checks.set(checks.get() + 1);
+            false
+        };
+
+        // Four roots pool four groups, but the ceiling holds two: the third
+        // seed passes it, and the fourth is never memoized.
+        let error = ExplorationRun::seed(
+            ir::AtLeast::<_, 1>::from_one_and_rest(
+                ((), source()),
+                vec![((), edge_source()), ((), limit()), ((), source())],
+            ),
+            super::super::RootBudget::PerRoot(&control),
+            &config,
+        )
+        .err()
+        .expect("the seeds pass the ceiling");
+        assert_eq!(
+            error,
+            optimizer::OptimizeError::RequestCeiling {
+                limit: context::HardLimit::MemoGroups,
+                ceiling: 2,
+            }
+        );
+        assert_eq!(checks.get(), 3);
+
+        // The same seeds as parts of one query share one root's allowance,
+        // which no ceiling lowers, and seed in full.
+        let (run, roots) = ExplorationRun::seed(
+            ir::AtLeast::<_, 1>::from_one_and_rest(
+                ((), source()),
+                vec![((), edge_source()), ((), limit()), ((), source())],
+            ),
+            super::super::RootBudget::Shared,
+            &config,
+        )
+        .unwrap();
+        assert_eq!(roots.len(), 4);
+        assert_eq!(run.memo.group_count(), 3);
+    }
+
+    #[test]
+    fn seed_stops_before_the_next_root_once_the_control_says_stop() {
+        let checks = std::cell::Cell::new(0);
+        // Stops on its third check: two roots are seeded first.
+        let control = || {
+            checks.set(checks.get() + 1);
+            checks.get() > 2
+        };
+        let error = ExplorationRun::seed(
+            ir::AtLeast::<_, 1>::from_one_and_rest(
+                ((), source()),
+                vec![((), edge_source()), ((), limit()), ((), source())],
+            ),
+            super::super::RootBudget::PerRoot(&control),
+            &config(),
+        )
+        .err()
+        .expect("the control stops seeding");
+        assert_eq!(error, optimizer::OptimizeError::Stopped);
+        assert_eq!(checks.get(), 3);
+    }
+
+    #[test]
+    fn rule_fire_ceiling_fails_the_request_and_a_pooled_cap_ends_it() {
+        let mut config = config();
+        config.limits.rule_fires = properties::PositiveUsize::new(2).unwrap();
+        config.limits.request_rule_fires = properties::PositiveUsize::new(3).unwrap();
+        let seeds = || ir::AtLeast::<_, 1>::from_one_and_rest(source(), vec![edge_source()]);
+
+        // Two roots pool four fires, above the ceiling of three.
+        let mut run = ready_run(seeds(), &config);
+        for _ in 0..3 {
+            assert_eq!(run.rule_budget_guardrail(), Ok(None));
+            run.record_rule_fire();
+        }
+        assert_eq!(
+            run.rule_budget_guardrail(),
+            Err(optimizer::OptimizeError::RequestCeiling {
+                limit: context::HardLimit::RuleFires,
+                ceiling: 3,
+            })
+        );
+
+        // Under a higher ceiling the pooled four fires bind instead and end
+        // exploration with the best plan found.
+        config.limits.request_rule_fires = properties::PositiveUsize::new(4).unwrap();
+        let mut run = ready_run(seeds(), &config);
+        for _ in 0..4 {
+            run.record_rule_fire();
+        }
+        assert_eq!(
+            run.rule_budget_guardrail(),
+            Ok(Some(optimizer::OptimizerGuardrail::RuleFires))
+        );
+    }
+
+    #[test]
+    fn logical_effect_at_an_expression_ceiling_fails_the_request() {
+        let mut config = config();
+        // Two roots pool four expressions, above the ceiling of three. They
+        // seed two; a third fits, and reaching the fourth fails.
+        config.limits.memo_expressions = properties::PositiveUsize::new(2).unwrap();
+        config.limits.request_memo_expressions = properties::PositiveUsize::new(3).unwrap();
+        let mut run = ready_run(
+            ir::AtLeast::<_, 1>::from_one_and_rest(source(), vec![edge_source()]),
+            &config,
+        );
+        let task = run.pop_task().unwrap();
+        assert_eq!(
+            run.apply_logical_effect(task.group, ir::AtLeast::<_, 1>::from_one(limit())),
+            Ok(None)
+        );
+        assert_eq!(
+            run.apply_logical_effect(
+                task.group,
+                ir::AtLeast::<_, 1>::from_one(variable_root_pipeline(3))
+            ),
+            Err(optimizer::OptimizeError::RequestCeiling {
+                limit: context::HardLimit::MemoExpressions,
+                ceiling: 3,
+            })
         );
     }
 
@@ -482,13 +630,13 @@ mod tests {
         config.limits.exploration_rule_fires = properties::PositiveUsize::new(1).unwrap();
         let mut run = ready_run(ir::AtLeast::<_, 1>::from_one(source()), &config);
 
-        assert_eq!(run.rule_budget_guardrail(), None);
+        assert_eq!(run.rule_budget_guardrail(), Ok(None));
         assert_eq!(run.exploration_budget_guardrail(), None);
         run.record_rule_fire();
         run.record_rejection();
         assert_eq!(
             run.rule_budget_guardrail(),
-            Some(optimizer::OptimizerGuardrail::RuleFires)
+            Ok(Some(optimizer::OptimizerGuardrail::RuleFires))
         );
         assert_eq!(
             run.exploration_budget_guardrail(),
@@ -525,11 +673,11 @@ mod tests {
             run.record_rule_fire();
         }
         assert_eq!(run.metrics.rule_fires, 5);
-        assert_eq!(run.rule_budget_guardrail(), None);
+        assert_eq!(run.rule_budget_guardrail(), Ok(None));
         run.record_rule_fire();
         assert_eq!(
             run.rule_budget_guardrail(),
-            Some(optimizer::OptimizerGuardrail::RuleFires)
+            Ok(Some(optimizer::OptimizerGuardrail::RuleFires))
         );
     }
 }

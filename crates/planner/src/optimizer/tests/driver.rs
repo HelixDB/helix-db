@@ -337,6 +337,92 @@ fn cascades_optimizer_pools_rule_fires_across_roots_of_mixed_cost() {
 }
 
 #[test]
+fn cascades_optimizer_fails_independent_roots_past_a_request_ceiling() {
+    let implementation = implement_everything();
+    let optimizer = support::optimizer(vec![&implementation]);
+    // Two nested roots cost two fires each: four in all.
+    let roots = || {
+        ir::AtLeast::<_, 1>::from_one_and_rest(
+            ((), support::nested_variable_root_pipeline(1, 2)),
+            vec![((), support::nested_variable_root_pipeline(3, 4))],
+        )
+    };
+    let with_ceiling = |fires| {
+        let mut config = support::config();
+        config.limits.rule_fires = properties::PositiveUsize::new(2).unwrap();
+        config.limits.request_rule_fires = properties::PositiveUsize::new(fires).unwrap();
+        config
+    };
+
+    // A ceiling at the pooled budget plans every root.
+    let (result, _) = optimizer
+        .optimize_independent(roots(), &with_ceiling(4), &crate::context::Unstoppable)
+        .unwrap();
+    assert_eq!(result.guardrail(), None);
+    assert_eq!(result.metrics().rule_fires, 4);
+    assert!(every_root_selectable(&result));
+
+    // One below it fails the request instead of planning fewer roots, or
+    // selecting from roots it never implemented.
+    assert_eq!(
+        optimizer
+            .optimize_independent(roots(), &with_ceiling(3), &crate::context::Unstoppable)
+            .err(),
+        Some(optimizer::OptimizeError::RequestCeiling {
+            limit: crate::context::HardLimit::RuleFires,
+            ceiling: 3,
+        })
+    );
+
+    // Parts of one query never reach a ceiling: they share one root's
+    // allowance and end at its guardrail.
+    let shared = optimizer
+        .optimize_many(roots().map(|(_, root)| root), &with_ceiling(1))
+        .unwrap();
+    assert_eq!(
+        shared.guardrail(),
+        Some(optimizer::OptimizerGuardrail::RuleFires)
+    );
+}
+
+#[test]
+fn cascades_optimizer_stops_exploring_once_the_control_says_stop() {
+    let implementation = implement_everything();
+    let optimizer = support::optimizer(vec![&implementation]);
+    let config = support::config();
+    let roots = || {
+        ir::AtLeast::<_, 1>::from_one_and_rest(
+            ((), support::source()),
+            vec![((), support::edge_source()), ((), support::limit())],
+        )
+    };
+    let checks = std::cell::Cell::new(0);
+    // Asked once per seed (three) and once per explored task (three).
+    let counting = || {
+        checks.set(checks.get() + 1);
+        false
+    };
+    optimizer
+        .optimize_independent(roots(), &config, &counting)
+        .unwrap();
+    assert_eq!(checks.get(), 6);
+
+    // Stopping on the fifth check ends exploration after one task.
+    checks.set(0);
+    let stopping = || {
+        checks.set(checks.get() + 1);
+        checks.get() >= 5
+    };
+    assert_eq!(
+        optimizer
+            .optimize_independent(roots(), &config, &stopping)
+            .err(),
+        Some(optimizer::OptimizeError::Stopped)
+    );
+    assert_eq!(checks.get(), 5);
+}
+
+#[test]
 fn cascades_optimizer_skips_inapplicable_known_rules_before_rule_budget() {
     let inapplicable = support::StaticRule::new(
         "seed_access_path",

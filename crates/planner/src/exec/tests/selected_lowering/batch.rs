@@ -212,6 +212,7 @@ fn selected_executable_batch_lowers_followup_conditions_inside_one_dag() {
             )),
         },
         profile: &profile,
+        control: &crate::context::Unstoppable,
     })
     .unwrap();
 
@@ -267,6 +268,7 @@ fn selected_executable_batch_lowers_foreach_body_as_selected_subplan() {
             )),
         },
         profile: &profile,
+        control: &crate::context::Unstoppable,
     })
     .unwrap();
 
@@ -336,6 +338,7 @@ fn selected_executable_batch_lowers_mutation_input_as_selected_run_root() {
             }),
         )),
         profile: &profile,
+        control: &crate::context::Unstoppable,
     })
     .unwrap();
 
@@ -379,6 +382,7 @@ fn selected_executable_batch_lowers_control_payloads_as_selected_subplans() {
                 })),
             ),
             profile: &profile,
+            control: &crate::context::Unstoppable,
         })
         .unwrap();
 
@@ -425,6 +429,7 @@ fn selected_executable_batch_lowers_control_payloads_as_selected_subplans() {
                 })),
             ),
             profile: &profile,
+            control: &crate::context::Unstoppable,
         })
         .unwrap();
 

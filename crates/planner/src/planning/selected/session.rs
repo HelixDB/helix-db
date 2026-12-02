@@ -19,19 +19,38 @@ pub(super) struct SelectedCascadesPlanner<'a> {
     ctx: &'a context::PlannerContext,
     config: optimizer::OptimizerConfig<'a>,
     selected_roots: cache::SelectedRunRootCache,
+    control: &'a dyn context::PlanningControl,
 }
 
 impl<'a> SelectedCascadesPlanner<'a> {
-    pub(super) fn new(ctx: &'a context::PlannerContext) -> Self {
+    pub(super) fn new(
+        ctx: &'a context::PlannerContext,
+        control: &'a dyn context::PlanningControl,
+    ) -> Self {
         Self {
             ctx,
             config: optimizer::OptimizerConfig::from_context(ctx),
             selected_roots: cache::SelectedRunRootCache::default(),
+            control,
         }
     }
 
     pub(super) const fn ctx(&self) -> &context::PlannerContext {
         self.ctx
+    }
+
+    /// The caller's control over this request.
+    pub(super) const fn control(&self) -> &'a dyn context::PlanningControl {
+        self.control
+    }
+
+    /// Fails with [`error::PlannerError::PlanningStopped`] once the caller's
+    /// control says stop.
+    pub(super) fn keep_planning(&self) -> Result<(), error::PlannerError> {
+        match self.control.should_stop() {
+            true => Err(error::PlannerError::PlanningStopped),
+            false => Ok(()),
+        }
     }
 
     #[cfg(test)]
@@ -78,12 +97,13 @@ impl<'a> SelectedCascadesPlanner<'a> {
 
         let (result, roots) = {
             let optimizer = rules::SeedRuleSet::shared_optimizer();
-            optimizer.optimize_independent(pending, &self.config)
+            optimizer.optimize_independent(pending, &self.config, self.control)
         }
         .map_err(optimizer_error)?;
         let mut selected_roots = Vec::with_capacity(roots.len());
         let mut selection = result.selection_session();
         for (index, (pending, root_group)) in roots.into_iter().enumerate() {
+            self.keep_planning()?;
             let selected = selection.best_plan(root_group).map_err(selection_error)?;
             let mut metrics = exec::PlannerMetrics {
                 selected_cost: selected.selected_cost,
@@ -103,8 +123,16 @@ impl<'a> SelectedCascadesPlanner<'a> {
     }
 }
 
-fn optimizer_error(error: crate::memo::MemoError) -> error::PlannerError {
-    error::PlannerError::OptimizerFailure { memo_error: error }
+fn optimizer_error(error: optimizer::OptimizeError) -> error::PlannerError {
+    match error {
+        optimizer::OptimizeError::Memo(memo_error) => {
+            error::PlannerError::OptimizerFailure { memo_error }
+        }
+        optimizer::OptimizeError::RequestCeiling { limit, ceiling } => {
+            error::PlannerError::PlanningLimitExceeded { limit, ceiling }
+        }
+        optimizer::OptimizeError::Stopped => error::PlannerError::PlanningStopped,
+    }
 }
 
 fn selection_error(error: optimizer::SelectionError) -> error::PlannerError {
@@ -137,10 +165,24 @@ mod tests {
     #[test]
     fn optimizer_errors_map_to_planner_failures() {
         assert_eq!(
-            optimizer_error(memo::MemoError::ExprIdSpaceExhausted),
+            optimizer_error(memo::MemoError::ExprIdSpaceExhausted.into()),
             error::PlannerError::OptimizerFailure {
                 memo_error: memo::MemoError::ExprIdSpaceExhausted
             }
+        );
+        assert_eq!(
+            optimizer_error(optimizer::OptimizeError::RequestCeiling {
+                limit: context::HardLimit::RuleFires,
+                ceiling: 7,
+            }),
+            error::PlannerError::PlanningLimitExceeded {
+                limit: context::HardLimit::RuleFires,
+                ceiling: 7,
+            }
+        );
+        assert_eq!(
+            optimizer_error(optimizer::OptimizeError::Stopped),
+            error::PlannerError::PlanningStopped
         );
     }
 
