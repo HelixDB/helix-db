@@ -30,6 +30,10 @@ sleep 15
 until grep -q 'cdc_caught_up=true' <(tail -n 1 "$OUT/run.log"); do alive; sleep 5; done
 date +%s >"$OUT/drained"
 # $MIGRATOR is /usr/bin/time, which ignores SIGINT: signal the migrator itself.
-pkill -INT -P "$MIGRATOR"; wait "$MIGRATOR"
+# The source stays writable, so this stop is before cutover: the migrator exits
+# 75 (time passes the status through). Anything else is a failure.
+pkill -INT -P "$MIGRATOR"
+wait "$MIGRATOR" && code=0 || code=$?
+[[ $code == 75 ]] || { echo "migrator exited $code, not 75"; tail -30 "$OUT/run.log"; exit 1; }
 echo "drained after $(( $(cat "$OUT/drained") - $(cat "$OUT/start") ))s"
 "$BIN" verify --sample "$SAMPLE" | tee "$OUT/verify.json"
