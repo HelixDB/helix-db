@@ -11,6 +11,8 @@
 //! stateless and can be restarted anywhere.
 
 pub mod cdc;
+#[cfg(test)]
+mod crash_safety_tests;
 pub mod indexes;
 pub mod lease;
 pub mod migrate;

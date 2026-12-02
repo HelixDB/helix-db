@@ -28,6 +28,9 @@ chrono = "0.4"
 
 [dev-dependencies]
 proptest = "1"
+# Crash-safety tests run against an in-process Helix server.
+db = { workspace = true }
+server = { path = "../../crates/server" }
 
 [lints]
 workspace = true
