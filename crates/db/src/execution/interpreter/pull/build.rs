@@ -265,10 +265,7 @@ impl<'a> Cursor<'a> {
             }
             exec::ExecOp::Filter { predicate } => {
                 shape.require_rows("filter")?;
-                Node::Retain(retain::Retain::new(
-                    input,
-                    retain::Rule::Filter(predicate),
-                ))
+                Node::Retain(retain::Retain::new(input, retain::Rule::Filter(predicate)))
             }
             exec::ExecOp::IndexMembership { plan } => {
                 shape.require_rows("index membership")?;

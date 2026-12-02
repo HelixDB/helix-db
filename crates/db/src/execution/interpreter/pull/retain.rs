@@ -119,11 +119,12 @@ impl<'a> Retain<'a> {
                 Rule::IndexMembership { .. } => "index membership",
             };
             for row in ctx.stream_rows(item, operator)? {
-                let decision = match &mut self.rule {
-                    Rule::Filter(predicate) => stream::RowDecision::Evaluate(*predicate),
-                    Rule::IndexMembership { plan, membership } => {
-                        Box::pin(membership.decide(ctx, *plan, &row)).await?
-                    }
+                let decision = match self.rule {
+                    Rule::Filter(predicate) => stream::RowDecision::Evaluate(predicate),
+                    Rule::IndexMembership {
+                        plan,
+                        ref mut membership,
+                    } => Box::pin(membership.decide(ctx, plan, &row)).await?,
                 };
                 batch.push((decision, row));
             }

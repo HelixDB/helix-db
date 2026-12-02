@@ -116,7 +116,11 @@ async fn filtered_counts_read_records_in_growing_batches_without_point_reads() {
     let rows = resources + 1;
     // 1, 8, 64, then full batches.
     let batches = 3 + (rows - (1 + 8 + 64)).div_ceil(RECORD_BATCH_ROWS);
-    let label = || Box::new(exec::ExecCountCursorPlan::NodeLabelBitmap(test_support::name("Resource")));
+    let label = || {
+        Box::new(exec::ExecCountCursorPlan::NodeLabelBitmap(
+            test_support::name("Resource"),
+        ))
+    };
     let equal = predicate(Predicate::eq("region", "x"));
     let membership = exec::ExecNodeIndexMembershipPlan::from(
         &ir::NodeIndexMembershipPlan::labels(
@@ -174,7 +178,10 @@ async fn filtered_counts_read_records_in_growing_batches_without_point_reads() {
     );
     let work = ctx.pull_work.snapshot();
     // Batches of one and then eight rows.
-    assert_eq!((work.raw_gets, work.multi_gets, work.multi_get_keys), (0, 2, 2));
+    assert_eq!(
+        (work.raw_gets, work.multi_gets, work.multi_get_keys),
+        (0, 2, 2)
+    );
     ctx.close_request_read_view().unwrap();
     fixture.db.close().await.unwrap();
 }
@@ -195,7 +202,15 @@ async fn short_pulls_read_only_their_first_batches() {
         let mut retain = filter_over(materialized(nodes.clone()), &equal);
         let (rows, error) = pull(&mut ctx, &mut retain, take).await;
         assert!(error.is_none());
-        assert_eq!(rows, nodes.iter().step_by(2).take(take).cloned().collect::<Vec<_>>());
+        assert_eq!(
+            rows,
+            nodes
+                .iter()
+                .step_by(2)
+                .take(take)
+                .cloned()
+                .collect::<Vec<_>>()
+        );
         let work = ctx.pull_work.snapshot();
         assert_eq!(
             (work.raw_gets, work.multi_gets, work.multi_get_keys),
@@ -316,10 +331,7 @@ async fn batched_pulls_keep_exactly_the_rows_of_per_row_evaluation() {
         Predicate::is_null("region"),
         Predicate::contains("region", "y"),
         // The first operand reads no record, so rows read theirs lazily.
-        Predicate::or(vec![
-            Predicate::eq("$id", id),
-            Predicate::eq("region", "y"),
-        ]),
+        Predicate::or(vec![Predicate::eq("$id", id), Predicate::eq("region", "y")]),
     ]
     .map(predicate)
     {
@@ -331,7 +343,11 @@ async fn batched_pulls_keep_exactly_the_rows_of_per_row_evaluation() {
             let mut retain = filter_over(materialized(input.clone()), &plan);
             let (rows, error) = pull(&mut ctx, &mut retain, take).await;
             assert!(error.is_none(), "{error:?}");
-            assert_eq!(rows, expected[..take.min(expected.len())], "{plan:?} take {take}");
+            assert_eq!(
+                rows,
+                expected[..take.min(expected.len())],
+                "{plan:?} take {take}"
+            );
         }
         // Dispatch keeps the same rows.
         assert_eq!(
