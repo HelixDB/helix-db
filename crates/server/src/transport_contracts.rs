@@ -2078,13 +2078,14 @@ async fn duplicate_unique_values_are_definitive_conflicts_on_every_transport() {
 }
 
 /// A write batch whose memo is larger than one query may use still plans and
-/// commits over HTTP (#1361). Each lookup-guarded upsert step seeds five
-/// memo groups, so 2,500 steps exceed the default 10,000-group allowance of
-/// a single root; the planner pools its limits across the batch's roots. The
-/// same batch then updates every node it created.
+/// commits over HTTP (#1361). Each lookup-guarded upsert step seeds four
+/// memo groups, so 6,000 steps exceed the default 10,000-group allowance of
+/// a single root and stay within the request's 50,000-group ceiling; the
+/// planner pools its limits across the batch's roots, and plans the batch
+/// on the blocking pool. The same batch then updates every node it created.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn upsert_batch_beyond_one_queries_planner_budget_commits_over_http() {
-    const STEPS: usize = 2_500;
+    const STEPS: usize = 6_000;
     let db = fresh_database("transport-large-upsert-batch").await;
     let receipt = write_retrying(&db, || {
         QueryRequest::write(
@@ -2205,5 +2206,76 @@ async fn upsert_batch_beyond_one_queries_planner_budget_commits_over_http() {
         assert!(docs.iter().all(|doc| doc["rank"] == rank));
         assert!(docs.iter().all(|doc| (doc["stale"] == true) == (rank == 1)));
     }
+    db.close().await.unwrap();
+}
+
+/// A batch that needs more planning than any one request may use answers
+/// 429 `query_memory_limit_exceeded` over HTTP, telling the client to split
+/// it, and writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_past_the_planning_ceiling_answers_429_over_http() {
+    let db = fresh_database("transport-planning-ceiling").await;
+    let ceiling = helix_planner::context::OptimizerLimits::default()
+        .request_memo_groups
+        .get();
+    // Every entry is a distinct root with its own memo group.
+    let request = QueryRequest::write(batch::WriteBatch {
+        entries: (0..=ceiling)
+            .map(|entry| {
+                batch::BatchEntry::Query(Box::new(batch::NamedQuery {
+                    name: None,
+                    root: traversal::g()
+                        .add_n(
+                            "Step",
+                            vec![("entry", helix_ast::value::PropertyInput::from(entry as i64))],
+                        )
+                        .into_ast(),
+                    condition: None,
+                }))
+            })
+            .collect(),
+        returns: Vec::new(),
+    });
+    let body = simd_json::to_vec(&request).unwrap();
+    assert!(body.len() < MAX_QUERY_BODY_BYTES);
+
+    let response = http::router(ServerState::new(
+        Arc::clone(&db),
+        None,
+        crate::StorageConfig::Memory,
+    ))
+    .oneshot(
+        HttpRequest::post("/v2/query")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body = to_bytes(response.into_body(), MAX_QUERY_BODY_BYTES)
+        .await
+        .unwrap();
+    let body = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+    assert_eq!(
+        body["error"],
+        helix_ast::error_code::QueryErrorCode::QueryMemoryLimitExceeded.as_str()
+    );
+    assert_eq!(
+        body["msg"],
+        format!(
+            "planner error: the request needs more than {ceiling} memo groups to plan; split the batch into smaller requests"
+        )
+    );
+    let steps = db
+        .query(QueryRequest::read(
+            batch::read_batch()
+                .var_as("steps", traversal::g().n_with_label("Step").count())
+                .returning(["steps"]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(steps["steps"], serde_json::json!(0));
     db.close().await.unwrap();
 }
