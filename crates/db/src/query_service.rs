@@ -511,12 +511,13 @@ fn plan_controlled(
     helix_planner::planning::plan_with_diagnostics_controlled(batch, prepared.context(), &|| {
         check().is_err()
     })
-    .map_err(|error| match error {
+    .map_err(|error| {
         // Every stop reason is permanent, so `check` still reports it.
-        helix_planner::error::PlannerError::PlanningStopped => check()
-            .err()
-            .map_or(QueryServiceError::Planner(error), QueryServiceError::Db),
-        error => QueryServiceError::Planner(error),
+        let stopped = matches!(error, helix_planner::error::PlannerError::PlanningStopped);
+        match check().err().filter(|_| stopped) {
+            Some(reason) => QueryServiceError::Db(reason),
+            None => QueryServiceError::Planner(error),
+        }
     })
 }
 
