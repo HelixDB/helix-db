@@ -158,7 +158,9 @@ const PATTERN_POSITIONS: [PatternPosition; 6] = [
                 .emit_if(Predicate::matches("text", pattern)),
         )
     }),
-    ("grep", |pattern| paragraphs().grep("Paragraph", "text", pattern)),
+    ("grep", |pattern| {
+        paragraphs().grep("Paragraph", "text", pattern)
+    }),
 ];
 
 fn plan_terminals(
@@ -205,8 +207,16 @@ fn plan_terminals(
 fn invalid_literal_and_bound_patterns_fail_planning_in_every_position() {
     for (position, shape) in PATTERN_POSITIONS {
         for (source, pattern, ctx) in [
-            ("literal", GrepPattern::regex("("), PlannerContext::default()),
-            ("literal_empty_match", GrepPattern::regex("x*"), PlannerContext::default()),
+            (
+                "literal",
+                GrepPattern::regex("("),
+                PlannerContext::default(),
+            ),
+            (
+                "literal_empty_match",
+                GrepPattern::regex("x*"),
+                PlannerContext::default(),
+            ),
             (
                 "param",
                 GrepPattern::regex_param("pattern"),
@@ -246,14 +256,16 @@ fn invalid_literal_and_bound_patterns_fail_planning_in_every_position() {
 fn valid_bound_and_unbound_patterns_plan_in_every_position() {
     for (position, shape) in PATTERN_POSITIONS {
         for (source, ctx) in [
-            ("bound", bound_pattern(QueryValue::String(r"NCT\d+".to_owned()))),
+            (
+                "bound",
+                bound_pattern(QueryValue::String(r"NCT\d+".to_owned())),
+            ),
             ("unbound", PlannerContext::default()),
         ] {
-            for (terminal, result) in plan_terminals(shape(GrepPattern::regex_param("pattern")), &ctx)
+            for (terminal, result) in
+                plan_terminals(shape(GrepPattern::regex_param("pattern")), &ctx)
             {
-                result.unwrap_or_else(|error| {
-                    panic!("{position}/{source}/{terminal}: {error:?}")
-                });
+                result.unwrap_or_else(|error| panic!("{position}/{source}/{terminal}: {error:?}"));
             }
         }
     }

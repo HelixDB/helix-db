@@ -275,12 +275,13 @@ const PATTERN_POSITIONS: [PatternPosition; 6] = [
 async fn invalid_patterns_fail_in_every_position_whatever_the_rows() {
     let db = open("matches-pattern-positions").await;
     seed_papers(&db).await;
-    let scopes: [(&str, fn() -> Traversal<OnNodes, ReadOnly>); 2] = [
-        ("non_empty", paragraphs),
-        ("empty", || {
+    let scope = |empty: bool| {
+        if empty {
             paragraphs().where_(Predicate::eq("section_type", "NONE"))
-        }),
-    ];
+        } else {
+            paragraphs()
+        }
+    };
     let run = |traversal: Traversal<OnNodes, ReadOnly>, terminal: &str, pattern: Option<&str>| {
         let entries = batch::read_batch();
         let entries = match terminal {
@@ -299,14 +300,18 @@ async fn invalid_patterns_fail_in_every_position_whatever_the_rows() {
         })
     };
     for (position, shape) in PATTERN_POSITIONS {
-        for (scope_name, scope) in scopes {
+        for (scope_name, empty) in [("non_empty", false), ("empty", true)] {
             for terminal in ["rows", "count", "exists", "limit_0"] {
                 for (source, pattern, parameter) in [
                     ("literal", GrepPattern::regex("("), None),
                     ("param", GrepPattern::regex_param("pattern"), Some("(")),
-                    ("param_empty_match", GrepPattern::regex_param("pattern"), Some("x*")),
+                    (
+                        "param_empty_match",
+                        GrepPattern::regex_param("pattern"),
+                        Some("x*"),
+                    ),
                 ] {
-                    let error = run(shape(scope(), pattern), terminal, parameter)
+                    let error = run(shape(scope(empty), pattern), terminal, parameter)
                         .await
                         .err()
                         .unwrap_or_else(|| {
@@ -319,7 +324,7 @@ async fn invalid_patterns_fail_in_every_position_whatever_the_rows() {
                     );
                 }
                 run(
-                    shape(scope(), GrepPattern::regex_param("pattern")),
+                    shape(scope(empty), GrepPattern::regex_param("pattern")),
                     terminal,
                     Some(r"NCT\d+"),
                 )
@@ -360,11 +365,7 @@ async fn late_bound_patterns_are_checked_when_the_body_runs() {
             .into_iter()
             .map(|pattern| {
                 QueryValue::Object(
-                    [(
-                        "pattern".to_owned(),
-                        QueryValue::String(pattern.to_owned()),
-                    )]
-                    .into(),
+                    [("pattern".to_owned(), QueryValue::String(pattern.to_owned()))].into(),
                 )
             })
             .collect();
@@ -378,12 +379,19 @@ async fn late_bound_patterns_are_checked_when_the_body_runs() {
             .with_parameter_value("items", QueryValue::Array(items)),
         )
     };
-    run(vec![]).await.expect("an empty body never checks its pattern");
-    run(vec![r"NCT\d+"]).await.expect("a valid item pattern runs");
+    run(vec![])
+        .await
+        .expect("an empty body never checks its pattern");
+    run(vec![r"NCT\d+"])
+        .await
+        .expect("a valid item pattern runs");
     let error = run(vec![r"NCT\d+", "("])
         .await
-        .err()
-        .expect("an invalid item pattern fails");
-    assert_eq!(error.error_code(), QueryErrorCode::InvalidGrepPattern, "{error}");
+        .expect_err("an invalid item pattern fails");
+    assert_eq!(
+        error.error_code(),
+        QueryErrorCode::InvalidGrepPattern,
+        "{error}"
+    );
     db.close().await.expect("matches fixture closes");
 }

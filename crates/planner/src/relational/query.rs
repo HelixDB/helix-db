@@ -665,13 +665,15 @@ impl Query {
                                 case_insensitive: false,
                             })
                             .map(drop)
-                            .map_err(|helix_grep::GrepError::InvalidPattern(message)| {
-                                QueryError::compile(
-                                    category::SYNTAX_ERROR,
-                                    detail::INVALID_REGEX,
-                                    format!("invalid regular expression: {message}"),
-                                )
-                            })
+                            .map_err(
+                                |helix_grep::GrepError::InvalidPattern(message)| {
+                                    QueryError::compile(
+                                        category::SYNTAX_ERROR,
+                                        detail::INVALID_REGEX,
+                                        format!("invalid regular expression: {message}"),
+                                    )
+                                },
+                            )
                         }
                         _ => Ok(()),
                     },

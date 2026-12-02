@@ -319,7 +319,11 @@ mod tests {
             ),
             (&bound, GrepPattern::regex("a+"), GrepPattern::regex("a+")),
         ] {
-            assert_eq!(grep_pattern(ctx, &pattern).unwrap(), expected, "{pattern:?}");
+            assert_eq!(
+                grep_pattern(ctx, &pattern).unwrap(),
+                expected,
+                "{pattern:?}"
+            );
             assert_eq!(
                 predicate(ctx, &Predicate::matches("text", pattern.clone())).unwrap(),
                 Predicate::matches("text", expected),
