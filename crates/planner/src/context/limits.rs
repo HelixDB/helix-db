@@ -54,9 +54,10 @@ pub struct OptimizerLimits {
     pub exploration_rule_fires: properties::PositiveUsize,
     /// Most memo groups one request may pool across its roots.
     ///
-    /// Planner memory grows with the memo, about 5 to 7 KiB per memo group of
-    /// a write batch, so this bounds what one request can hold however many
-    /// roots it brings. A request that needs more fails with
+    /// Planner memory grows with the memo, about 6 to 8 KiB per memo group of
+    /// a write batch with everything planning holds, so this bounds what one
+    /// request can hold however many roots it brings: about 400 MiB at the
+    /// default, reached by 12,000 lookup-guarded upserts. A request that needs more fails with
     /// [`crate::error::PlannerError::PlanningLimitExceeded`], and smaller
     /// requests plan.
     pub request_memo_groups: properties::PositiveUsize,
