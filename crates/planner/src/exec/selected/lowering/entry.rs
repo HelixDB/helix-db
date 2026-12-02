@@ -25,9 +25,10 @@ pub(in crate::exec) fn lower_selected_executable_alternative(
 pub(in crate::exec) fn lower_selected_executable_batch_entries(
     entries: SelectedExecutableBatchEntries,
     profile: &cost::StorageCostProfile,
+    control: &dyn context::PlanningControl,
 ) -> Result<ExecutableSubplan, ExecPlanError> {
     let mut lowering = ExecutableDagBuilder::new(profile);
-    lowering.push_selected_entries(entries)?;
+    lowering.push_selected_entries(entries, control)?;
     lowering.finish_with_previous(
         rejection::Reason::SelectedBatchEntriesMissingRoot,
         rejection::Reason::SelectedBatchEntriesEmptyDag,
