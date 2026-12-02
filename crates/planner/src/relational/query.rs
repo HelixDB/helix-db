@@ -501,6 +501,12 @@ impl Query {
     /// rejects the pairs whose types it knows without parameters; any other
     /// datetime and text compare as unknown at run time.
     ///
+    /// It also fails, with the binder's `invalid_regex` error for a literal,
+    /// where a `=~` pattern operand is bound to a string the regex engine
+    /// rejects, so an invalid pattern fails the same way however many rows
+    /// would reach it. A pattern bound to a non-string keeps `=~`'s null
+    /// result.
+    ///
     /// ```
     /// use helix_planner::relational as r;
     /// let query = |expression: r::Expression| {
@@ -546,7 +552,14 @@ impl Query {
     /// // A parameter of another type, or a pair with no parameter, is left to run.
     /// assert!(compare(clock, at()).check_parameter_comparisons(&parameters).is_ok());
     /// let integer = [("at".to_owned(), r::Value::Integer(0))].into();
-    /// assert!(compare(at(), text).check_parameter_comparisons(&integer).is_ok());
+    /// assert!(compare(at(), text.clone()).check_parameter_comparisons(&integer).is_ok());
+    /// // A `=~` pattern parameter must compile when it is a string.
+    /// let regex = query(r::Expression::Binary(r::Binary::RegexMatch, Box::new(text), Box::new(at())));
+    /// let invalid = [("at".to_owned(), r::Value::String("(".into()))].into();
+    /// let error = regex.check_parameter_comparisons(&invalid).unwrap_err();
+    /// assert_eq!(error.code(), "syntax_error:compile:invalid_regex");
+    /// assert!(regex.check_parameter_comparisons(&text_parameter).is_ok());
+    /// assert!(regex.check_parameter_comparisons(&integer).is_ok());
     /// ```
     pub fn check_parameter_comparisons(
         &self,
@@ -644,6 +657,24 @@ impl Query {
                     ) if bound(a).is_some() || bound(b).is_some() => {
                         check(value_type(a), value_type(b))
                     }
+                    Expression::Binary(B::RegexMatch, _, pattern) => match bound(pattern) {
+                        Some(Value::String(text)) => {
+                            helix_grep::Matcher::compile_full_match(helix_grep::Pattern {
+                                kind: helix_grep::PatternKind::Regex,
+                                text,
+                                case_insensitive: false,
+                            })
+                            .map(drop)
+                            .map_err(|helix_grep::GrepError::InvalidPattern(message)| {
+                                QueryError::compile(
+                                    category::SYNTAX_ERROR,
+                                    detail::INVALID_REGEX,
+                                    format!("invalid regular expression: {message}"),
+                                )
+                            })
+                        }
+                        _ => Ok(()),
+                    },
                     Expression::SimpleCase(case) => {
                         let operand_bound = bound(&case.operand).is_some();
                         let operand_type = std::cell::LazyCell::new(|| value_type(&case.operand));

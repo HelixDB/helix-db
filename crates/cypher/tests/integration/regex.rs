@@ -210,6 +210,79 @@ fn invalid_literal_patterns_fail_at_compile_time() {
     );
 }
 
+/// A string parameter that is not a valid pattern fails the parameter check
+/// that runs before execution, with the literal's error, wherever the `=~`
+/// sits and however the parameter reaches it. Non-string values keep `=~`'s
+/// null result, and computed patterns are left to run.
+#[test]
+fn invalid_bound_patterns_fail_the_parameter_check() {
+    let check = |query: &str, parameters: &[(&str, r::Value)]| {
+        let parameters = parameters
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.clone()))
+            .collect::<BTreeMap<_, _>>();
+        helix_cypher::compile(query)
+            .unwrap_or_else(|error| panic!("{query}: {error}"))
+            .check_parameter_comparisons(&parameters)
+    };
+    let map = |value: r::Value| r::Value::Map([("p".to_owned(), value)].into());
+    for (query, parameters) in [
+        ("RETURN 'a' =~ $p", vec![("p", text("("))]),
+        ("RETURN null =~ $p", vec![("p", text("[z-a]"))]),
+        (
+            "MATCH (n) WHERE n.name =~ $p RETURN n",
+            vec![("p", text("("))],
+        ),
+        (
+            "MATCH (n) WHERE NOT (n.name =~ $p OR n.x = 1) RETURN count(n)",
+            vec![("p", text("("))],
+        ),
+        (
+            "MATCH (n) RETURN CASE WHEN false THEN n.name =~ $p END",
+            vec![("p", text("("))],
+        ),
+        (
+            "MATCH (n) WHERE n.name =~ $p RETURN n LIMIT 0",
+            vec![("p", text("("))],
+        ),
+        ("RETURN 'a' =~ $m.p", vec![("m", map(text("(")))]),
+        (
+            "WITH $p AS p MATCH (n) WHERE n.name =~ p RETURN n",
+            vec![("p", text("a{2,1}"))],
+        ),
+        ("UNWIND [1] AS x RETURN 'a' =~ $p", vec![("p", text("("))]),
+    ] {
+        let error = check(query, &parameters).unwrap_err();
+        assert_eq!(
+            error.code(),
+            "syntax_error:compile:invalid_regex",
+            "{query}: {error}"
+        );
+        assert!(
+            error.message.starts_with("invalid regular expression: "),
+            "{error}"
+        );
+        assert_eq!(helix_cypher::api::ErrorClass::of(&error).http_status(), 400);
+    }
+    for (query, parameters) in [
+        ("RETURN 'a' =~ $p", vec![("p", text("a"))]),
+        ("RETURN 'a' =~ $p", vec![("p", r::Value::Integer(1))]),
+        ("RETURN 'a' =~ $p", vec![("p", r::Value::Null)]),
+        ("RETURN 'a' =~ $m.p", vec![("m", map(r::Value::Null))]),
+        // `$p` is only the value; the pattern is the literal.
+        ("RETURN $p =~ 'a'", vec![("p", text("("))]),
+        // A computed pattern is known only when a row evaluates it.
+        ("RETURN 'a' =~ ($p + '')", vec![("p", text("("))]),
+        // An UNWIND variable is a row value, not the parameter.
+        (
+            "WITH $p AS p UNWIND ['a'] AS p2 RETURN 'a' =~ p2",
+            vec![("p", text("("))],
+        ),
+    ] {
+        check(query, &parameters).unwrap_or_else(|error| panic!("{query}: {error}"));
+    }
+}
+
 #[test]
 fn invalid_runtime_patterns_are_argument_errors() {
     for (query, parameters) in [
