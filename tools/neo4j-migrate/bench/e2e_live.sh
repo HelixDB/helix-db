@@ -6,6 +6,7 @@
 #   4. the Helix server is SIGKILLed mid-snapshot (fast bulk loses its newest
 #      acknowledged writes), then restarted while the migrator keeps running
 #   5. after the writer stops, replay catches up, the migrator stops on SIGINT
+#      (the source stays writable, so that stop is before cutover: exit 75)
 #   6. verify compares counts and a sample covering most entities
 # Exit status is verify's. Run on the bench box.
 set -euo pipefail
@@ -66,6 +67,7 @@ until grep -q 'cdc_caught_up=true' <(tail -n 3 "$OUT/run2.log"); do
 done
 sleep 5
 kill -INT "$MIGRATOR"
-wait "$MIGRATOR" || { echo "migrator failed"; tail -30 "$OUT/run2.log"; exit 1; }
+wait "$MIGRATOR" && code=0 || code=$?
+[[ $code == 75 ]] || { echo "migrator exited $code, not 75"; tail -30 "$OUT/run2.log"; exit 1; }
 
 "$BIN" verify --sample "$SAMPLE" | tee "$OUT/verify.json"

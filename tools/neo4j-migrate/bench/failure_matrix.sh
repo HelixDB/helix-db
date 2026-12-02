@@ -11,7 +11,8 @@
 # PASS requires all of:
 #   - the migration completes after (only) plain restarts, no hang
 #   - `verify --full` exits 0; dead_letters == 0 in `status` and `verify`
-#   - migrator exits are expected: non-zero only right after an injected fault
+#   - migrator exits are expected: non-zero only right after an injected fault,
+#     75 for a graceful stop before cutover, 0 for the stop after cutover
 #   - no ERROR / Error lines in the final run's log
 #   - the live writer kept committing after every fault
 #   - replay-phase faults hit a real backlog (pending_cdc_events > 0)
@@ -250,7 +251,7 @@ reap_migrator() { # pid
   REAPED[$pid]=1; LAST_EXIT=$code
   case ${INTENT[$pid]:-} in
     kill) verdict=expected-kill ;;
-    stop) if ((code == 0)); then verdict=expected-stop; else verdict=UNEXPECTED; fi ;;
+    stop:*) if ((code == ${INTENT[$pid]#stop:})); then verdict=expected-stop; else verdict=UNEXPECTED; fi ;;
     *) if ((code != 0 && SECONDS <= EXPECT_UNTIL)); then verdict=expected-fault; else verdict=UNEXPECTED; fi ;;
   esac
   [[ $verdict == UNEXPECTED ]] && UNEXPECTED=$((UNEXPECTED + 1))
@@ -266,10 +267,12 @@ kill_migrator_now() { # [pid]: SIGKILL (resumes a SIGSTOPped one first)
   fi
   reap_migrator "$pid"
 }
-stop_migrator() { # [signal]: graceful stop of the current run; it must exit 0
+# Graceful stop of the current run. It must exit with the given status: 0 once
+# the migration finished (cutover), 75 for any stop before.
+stop_migrator() { # [signal] [status]
   local pid=$MIG_PID deadline=$((SECONDS + STOP_TIMEOUT))
   if ! kill -0 "$pid" 2>/dev/null; then reap_migrator "$pid"; return; fi
-  INTENT[$pid]="stop"
+  INTENT[$pid]="stop:${2:-0}"
   kill -"${1:-TERM}" "$pid"
   while kill -0 "$pid" 2>/dev/null; do
     if ((SECONDS >= deadline)); then fail "stop_timeout"; INTENT[$pid]="kill"; kill -9 "$pid"; break; fi
@@ -433,10 +436,14 @@ kill_migrator_at() { # phase-fn
 }
 sigterm_at() { # phase-fn
   "$1" || return
-  mark_fault "SIGTERM migrator (graceful stop)"
-  stop_migrator TERM
-  ((LAST_EXIT == 0)) || fail "sigterm_exit=$LAST_EXIT"
-  restart_migrator; check_writer; recover
+  mark_fault "SIGTERM migrator (graceful stop before cutover: exit 75, lease released)"
+  stop_migrator TERM 75
+  ((LAST_EXIT == 75)) || fail "sigterm_exit=$LAST_EXIT"
+  grep -q 'lease released' "$MIG_LOG" || fail "lease_not_released"
+  restart_migrator
+  # A released lease is taken at once, not after the 180 s takeover wait.
+  wait_log 'lease acquired' 60 || fail "restart_waited_for_released_lease"
+  check_writer; recover
 }
 kill_helix_at() { # phase-fn
   "$1" || return
@@ -565,6 +572,34 @@ scenario_disk_full_replay() {
   rm -f "$MOUNTED"/filler.*
   df -h "$MOUNTED" >>"$DIR/faults.txt"
   fault_window; check_writer; recover
+}
+
+# Two migrators started together on a fresh checkpoint: exactly one takes the
+# lease and writes; the other waits for it and writes nothing.
+scenario_simultaneous_start() {
+  local first=$MIG_PID second winner loser deadline
+  start_migrator; second=$MIG_PID
+  mark_fault "second migrator started together with the first" 0
+  deadline=$((SECONDS + 120))
+  until grep -q 'lease acquired' "${LOG_OF[$first]}" "${LOG_OF[$second]}" 2>/dev/null; do
+    ((SECONDS < deadline)) || { fail "no_lease_acquired"; return; }
+    sleep 1
+  done
+  sleep 30
+  if grep -q 'lease acquired' "${LOG_OF[$first]}"; then
+    winner=$first; loser=$second
+  else
+    winner=$second; loser=$first
+  fi
+  grep -q 'lease acquired' "${LOG_OF[$loser]}" && fail "both_acquired_the_lease"
+  grep -q "$LEASE_WAIT_MSG" "${LOG_OF[$loser]}" || fail "loser_not_waiting"
+  (($(counters_total "${LOG_OF[$loser]}") == 0)) || fail "loser_wrote"
+  kill -0 "$loser" 2>/dev/null || fail "loser_exited"
+  (($(counters_total "${LOG_OF[$winner]}") > 0)) || fail "winner_no_progress"
+  note "winner=$(basename "${LOG_OF[$winner]}")"
+  kill_migrator_now "$loser"
+  MIG_PID=$winner; MIG_LOG=${LOG_OF[$winner]}
+  check_writer; recover
 }
 
 # Zombie, takeover first: the paused owner's lease expires, a second run takes
@@ -706,9 +741,12 @@ final_checks() {
   [[ $dead == 0 ]] || fail "status_dead_letters=$dead"
   log_errors "$MIG_LOG"
 }
+# Cutover by the README: writer stopped, replay drained, source read-only;
+# only then does a stop finish the migration (exit 0).
 finish() {
   stop_writer
   drain
+  if neo4j_access "READ ONLY"; then NEO4J_RO=1; else fail "read_only_failed"; fi
   stop_migrator INT
   ((LAST_EXIT == 0)) || fail "final_stop_exit=$LAST_EXIT"
   final_checks
@@ -785,7 +823,8 @@ ALL=(migrator_kill_nodes migrator_kill_rels migrator_kill_replay
   neo4j_kill_nodes neo4j_kill_rels neo4j_kill_replay neo4j_restart_replay
   partition_helix_rels partition_helix_replay partition_neo4j_rels partition_neo4j_replay
   resets_rels resets_replay helix_outage_rels disk_full_replay
-  zombie_takeover_rels zombie_resume_rels repeated_kills cutover existing_data_guard)
+  simultaneous_start zombie_takeover_rels zombie_resume_rels repeated_kills cutover
+  existing_data_guard)
 
 if [[ ${1:-} == --list ]]; then printf '%s\n' "${ALL[@]}"; exit 0; fi
 SCENARIOS=("$@"); ((${#SCENARIOS[@]})) || SCENARIOS=("${ALL[@]}")
