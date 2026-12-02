@@ -3416,6 +3416,17 @@ async fn a_substring_epoch_that_took_the_whole_queue_waits_before_the_next() {
     ));
     add_text(&db, "four").await.unwrap();
     assert!(matches!(ready(Instant::now()), NextTarget::Delayed(_)));
+    // Drained once more, the generation keeps only its linger, and forgets
+    // it once it has passed, so drained generations leave no schedule.
+    assert!(matches!(
+        publisher.publish_once(target).await.unwrap(),
+        PublicationOutcome::Published { entities: 1, .. }
+    ));
+    assert_eq!(publisher.scheduled_targets().0, 1);
+    assert_eq!(ready(Instant::now()), NextTarget::Idle);
+    assert_eq!(publisher.scheduled_targets().0, 1, "a linger still running is kept");
+    assert_eq!(ready(Instant::now() + interval), NextTarget::Idle);
+    assert_eq!(publisher.scheduled_targets().0, 0);
     db.close().await.unwrap();
 }
 

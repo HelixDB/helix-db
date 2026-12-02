@@ -46,8 +46,8 @@ pub(crate) enum Work {
 
 impl Work {
     fn pool(self) -> &'static rayon::ThreadPool {
-        static BUILD: OnceLock<rayon::ThreadPool> = OnceLock::new();
-        static MERGE: OnceLock<rayon::ThreadPool> = OnceLock::new();
+        static BUILD: OnceLock<rayon::ThreadPool> = const { OnceLock::new() };
+        static MERGE: OnceLock<rayon::ThreadPool> = const { OnceLock::new() };
         let (pool, name) = match self {
             Self::Build => (&BUILD, "helix-index-build"),
             Self::Merge => (&MERGE, "helix-index-merge"),

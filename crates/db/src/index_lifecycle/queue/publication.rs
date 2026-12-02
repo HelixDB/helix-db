@@ -323,6 +323,23 @@ impl TargetSchedule {
     }
 }
 
+/// Removes the schedules that only carried a drained generation's linger
+/// (see `QueuePublisher::reschedule`) once it has passed: nothing else
+/// removes them while their generation gets no more writes, so without this
+/// every substring generation ever drained would keep one for the writer's
+/// lifetime.
+fn forget_expired_lingers(schedules: &mut HashMap<QueueTarget, TargetSchedule>, now: Instant) {
+    schedules.retain(|_, schedule| {
+        let linger_only = schedule.cursor.is_none()
+            && schedule.last_vector_commit.is_none()
+            && schedule.failures == 0
+            && schedule.failed_holds == 0
+            && schedule.held.is_empty()
+            && schedule.linger.is_none();
+        !(linger_only && matches!(schedule.eligibility, Eligibility::After(until) if until <= now))
+    });
+}
+
 /// When a target is eligible for its next attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Eligibility {
@@ -650,6 +667,7 @@ impl QueuePublisher {
         }
         let targets = self.backlog.outstanding_admissions();
         if targets.is_empty() {
+            forget_expired_lingers(&mut self.schedules.lock(), now);
             return NextTarget::Idle;
         }
         let mut cursor = self.cursor.lock();
@@ -799,6 +817,7 @@ impl QueuePublisher {
         let mut schedules = self.schedules.lock();
         let default_limit = self.limits.max_entities().get();
         if drained {
+            forget_expired_lingers(&mut schedules, Instant::now());
             let removed = schedules.remove(&target);
             // A lingering generation keeps only its wait, so a write that
             // arrives before it ends joins the next epoch.
