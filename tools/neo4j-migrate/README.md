@@ -149,7 +149,11 @@ migration: a writer changes Neo4j at 100 tps throughout, and every
 replay-phase fault runs with a backlog pending. Recovery is at most a plain
 restart of whatever died. Every scenario then has to drain fully (zero
 pending CDC events) and pass `verify --full`: every node and relationship
-compared exactly, with zero dead letters. All 28 pass (2026-12-01).
+compared exactly, with zero dead letters, and every scenario ends with a
+cutover stop that must exit 0. All 28 passed on 2026-12-01. After the
+in-transaction fence, the lease, kill, SIGTERM, cutover and existing-data
+scenarios plus the new simultaneous start were rerun: 8 of 8 pass
+(2026-12-02).
 
 | Fault | Phases | Recovery |
 |---|---|---|
