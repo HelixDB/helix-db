@@ -4,7 +4,8 @@
 //! mismatch: seeding stopped adding roots once the memo passed the
 //! request-wide `memo_groups` budget, so the batch size, not any one query,
 //! decided whether it planned (#1361). Memo and rule-fire limits are now
-//! per-root allowances pooled across the request.
+//! per-root allowances pooled across the request, up to request ceilings
+//! that bound what any one request may hold.
 
 use crate::planning::tests::support::*;
 
@@ -157,4 +158,57 @@ fn per_root_rule_budget_that_plans_one_upsert_plans_any_number() {
             Err(PlannerError::UnsupportedCascadesPlan { .. })
         ));
     }
+}
+
+#[test]
+fn upsert_batch_past_a_request_ceiling_fails_with_the_split_error() {
+    let steps = 50;
+    let groups = plan_upserts(steps, &ctx(unique_key_indexes()))
+        .unwrap()
+        .plan()
+        .metrics()
+        .memo_groups;
+    // Two groups per root pool more than the batch needs, so only the
+    // ceiling, which never binds below one root's allowance, can stop it.
+    let with_ceiling = |ceiling| {
+        let mut context = ctx(unique_key_indexes());
+        context.optimizer_limits.memo_groups = crate::properties::PositiveUsize::new(2).unwrap();
+        context.optimizer_limits.request_memo_groups =
+            crate::properties::PositiveUsize::new(ceiling).unwrap();
+        context
+    };
+    assert!(2 * 3 * steps > groups);
+
+    // A ceiling the batch's memo just fits still plans every lookup.
+    let context = with_ceiling(groups);
+    let output = plan_upserts(steps, &context).unwrap();
+    assert_every_lookup_uses_the_unique_key(&output, &context, steps);
+
+    // One group less refuses the whole batch with the error that tells the
+    // caller to split it, never a plan for fewer entries.
+    assert_eq!(
+        plan_upserts(steps, &with_ceiling(groups - 1)).err(),
+        Some(PlannerError::PlanningLimitExceeded {
+            limit: crate::context::HardLimit::MemoGroups,
+            ceiling: groups - 1,
+        })
+    );
+    // Splitting it plans each half.
+    let context = with_ceiling(groups - 1);
+    let output = plan_upserts(steps / 2, &context).unwrap();
+    assert_every_lookup_uses_the_unique_key(&output, &context, steps / 2);
+}
+
+/// A ceiling never caps a request below one root's allowance, so a batch
+/// that fits one root's limits plans under any ceiling.
+#[test]
+fn a_batch_within_one_roots_allowance_ignores_lower_ceilings() {
+    let mut context = ctx(unique_key_indexes());
+    let one = crate::properties::PositiveUsize::new(1).unwrap();
+    context.optimizer_limits.request_memo_groups = one;
+    context.optimizer_limits.request_memo_expressions = one;
+    context.optimizer_limits.request_rule_fires = one;
+
+    let output = plan_upserts(1, &context).unwrap();
+    assert_every_lookup_uses_the_unique_key(&output, &context, 1);
 }
