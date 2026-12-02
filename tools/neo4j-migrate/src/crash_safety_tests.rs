@@ -26,6 +26,27 @@ use crate::value::VectorPolicy;
 
 const KEY: &str = "neo4j";
 
+/// A free loopback address for one test server. Test processes run side by
+/// side (nextest), and a port freed here could be taken by another process
+/// before the server binds it; on Linux every `127.0.0.0/8` address is
+/// loopback, so each server gets an address of its own, derived from the pid.
+/// Elsewhere (macOS) this falls back to `127.0.0.1`.
+fn private_addr() -> std::net::SocketAddr {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let own = std::net::Ipv4Addr::new(
+        127,
+        1 + ((pid >> 8) % 254) as u8,
+        (pid & 0xff) as u8,
+        1 + (n % 254) as u8,
+    );
+    [own, std::net::Ipv4Addr::LOCALHOST]
+        .into_iter()
+        .find_map(|ip| std::net::TcpListener::bind((ip, 0)).ok()?.local_addr().ok())
+        .expect("a free loopback port")
+}
+
 /// A Helix server on a free local port, stopped on drop.
 struct Helix {
     url: String,
@@ -35,12 +56,9 @@ struct Helix {
 
 impl Helix {
     async fn start(name: &str) -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .expect("a free port")
-            .port();
+        let http_addr = private_addr();
         let config = server::ServerConfig {
-            http_addr: format!("127.0.0.1:{port}").parse().unwrap(),
+            http_addr,
             grpc_addr: "127.0.0.1:0".parse().unwrap(),
             db_path: format!("neo4j-migrate-{name}"),
             storage: server::StorageConfig::Memory,
@@ -62,7 +80,7 @@ impl Helix {
                 .expect("helix server runs");
         });
         let helix = Self {
-            url: format!("http://127.0.0.1:{port}"),
+            url: format!("http://{http_addr}"),
             stop: Some(stop),
             thread: Some(thread),
         };

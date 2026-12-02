@@ -109,9 +109,12 @@ pub async fn run(
     )
     .await;
     renewer.abort();
-    if result.is_ok() {
-        // A clean stop: the next run (a restarted Job) need not wait it out.
-        lease.release(&sink).await?;
+    // After a clean stop the next run (a restarted Job) need not wait the
+    // lease out; if releasing fails, it just waits.
+    if result.is_ok()
+        && let Err(err) = lease.release(&sink).await
+    {
+        tracing::warn!(%err, "lease not released; the next run waits for it to expire");
     }
     result
 }
