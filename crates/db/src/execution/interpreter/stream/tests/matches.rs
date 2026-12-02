@@ -10,7 +10,8 @@ use helix_ast::grep::GrepPattern;
 use super::super::super::ExecutionContext;
 use super::support::*;
 
-const PARAGRAPHS: usize = 40;
+/// More rows than a pull cursor's first three batches (1, 8 and 64 rows).
+const PARAGRAPHS: usize = 100;
 
 /// Paragraph `index` reads `trial NCT0000000{index % 10} part {index}`; every
 /// fourth one has no text and every seventh a numeric one.
@@ -148,7 +149,9 @@ async fn dispatch_and_pull_keep_the_same_rows_and_compile_each_pattern_once() {
                 regex(r"part 3\d"),
                 Predicate::not(Predicate::has_key("text")),
             ]),
-            expected(&|index, text| (text.is_some() && index >= 30) || index % 4 == 0),
+            expected(&|index, text| {
+                (text.is_some() && (30..40).contains(&index)) || index % 4 == 0
+            }),
             Vec::new(),
         ),
         (

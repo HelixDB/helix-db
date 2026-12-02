@@ -404,3 +404,51 @@ async fn errors_follow_the_rows_kept_before_them() {
     ctx.close_request_read_view().unwrap();
     fixture.db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn corrupt_records_fail_only_the_pulls_that_reach_them() {
+    use crate::encoding::v2::keys;
+    let fixture = fixture("pull-retain-corrupt", 8).await;
+    let corrupt = fixture.resources[6];
+    fixture
+        .db
+        .inner_db()
+        .put(
+            keys::DataKey::Data {
+                scope: keys::scope::DataScope::LegacyUnscoped,
+                kind: keys::DataKeyKind::NodeProperty(keys::NodePropertyKey::new(corrupt)),
+            }
+            .to_bytes(),
+            bytes::Bytes::from_static(b"deliberately invalid property record"),
+        )
+        .await
+        .unwrap();
+    let equal = predicate(Predicate::eq("region", "x"));
+    // The second batch holds the corrupt record after two kept rows.
+    let input = fixture
+        .resources
+        .iter()
+        .map(|id| ExecutionRow::current(ElementRef::Node(*id)))
+        .collect::<Vec<_>>();
+    let mut ctx = request(&fixture.db, context::ParamBindings::default()).await;
+    let (expected, error) = per_row(&ctx, &input, &equal).await;
+    assert_eq!(expected.len(), 3);
+    let expected_error = errors(error);
+    assert!(expected_error.is_some());
+    for (take, error) in [(3, None), (4, expected_error.clone())] {
+        let mut retain = filter_over(materialized(input.clone()), &equal);
+        let (rows, actual_error) = pull(&mut ctx, &mut retain, take).await;
+        assert_eq!(rows, expected, "take {take}");
+        assert_eq!(errors(actual_error), error, "take {take}");
+    }
+    assert_eq!(
+        errors(
+            ctx.filter(ExecutionValue::Stream(input), &equal)
+                .await
+                .err()
+        ),
+        expected_error
+    );
+    ctx.close_request_read_view().unwrap();
+    fixture.db.close().await.unwrap();
+}

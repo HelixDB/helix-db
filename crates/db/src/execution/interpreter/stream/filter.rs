@@ -290,9 +290,12 @@ impl<'db> ExecutionContext<'db> {
     /// predicate reference (a plan's whole predicate and its residual), not
     /// per row.
     ///
-    /// On an error `kept` holds exactly the rows kept before the first failing
-    /// row, so a lazy caller can emit them before raising it; a failed
-    /// prefetch fails before any row.
+    /// Errors keep their per-row order: on an error `kept` holds exactly the
+    /// rows kept before the first failing row, so a lazy caller can emit them
+    /// before raising it. A record that fails to read or validate in the
+    /// prefetch is therefore not an error of the batch: the rows read their
+    /// own records instead, and the error surfaces at the first row that
+    /// reads it, as without batching.
     pub(in crate::execution::interpreter) async fn retain_batch<'p>(
         &self,
         batch: Vec<(RowDecision<'p>, ExecutionRow)>,
@@ -300,7 +303,7 @@ impl<'db> ExecutionContext<'db> {
     ) -> Result<()> {
         let mut always_reads = Vec::<(&'p ir::PredicatePlan, bool)>::new();
         let mut resolver = RowValueResolver::new(self);
-        resolver
+        let prefetched = resolver
             .prefetch(
                 batch
                     .iter()
@@ -320,7 +323,11 @@ impl<'db> ExecutionContext<'db> {
                     })
                     .filter_map(|(_, row)| row.current.as_ref()),
             )
-            .await?;
+            .await;
+        let resolver = match prefetched {
+            Ok(()) => resolver,
+            Err(_) => RowValueResolver::new(self),
+        };
         self.select_native_rows(batch, resolver, kept).await
     }
 }
