@@ -7,6 +7,7 @@ pub(super) mod cardinality;
 pub(super) mod metrics;
 mod poll;
 mod repeat;
+mod retain;
 mod scope;
 mod source;
 mod value;
@@ -115,23 +116,15 @@ enum Node<'a> {
         scalars: BTreeSet<stream::DistinctKey<ExecutionScalar>>,
     },
     Exists(Option<Box<Cursor<'a>>>),
-    Filter {
-        predicate: &'a ir::PredicatePlan,
-        input: Box<Cursor<'a>>,
-    },
+    /// A residual filter or node index membership, decided in growing
+    /// batches so each batch reads its records with one multi-get.
+    Retain(retain::Retain<'a>),
     /// Grep pulls input rows in growing batches so each batch costs one
     /// multi-get, then emits the batch's kept rows one at a time.
     Grep {
         input: Box<Cursor<'a>>,
         batches: stream::GrepBatches<'a>,
         input_done: bool,
-    },
-    IndexMembership {
-        plan: &'a exec::ExecNodeIndexMembershipPlan,
-        input: Box<Cursor<'a>>,
-        /// Resolved on the first node row the cursor decides; edge and
-        /// element-free rows never resolve it.
-        membership: stream::MembershipCursor,
     },
     Full {
         op: &'a exec::ExecOp,

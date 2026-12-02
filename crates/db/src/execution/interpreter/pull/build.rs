@@ -265,15 +265,20 @@ impl<'a> Cursor<'a> {
             }
             exec::ExecOp::Filter { predicate } => {
                 shape.require_rows("filter")?;
-                Node::Filter { predicate, input }
+                Node::Retain(retain::Retain::new(
+                    input,
+                    retain::Rule::Filter(predicate),
+                ))
             }
             exec::ExecOp::IndexMembership { plan } => {
                 shape.require_rows("index membership")?;
-                Node::IndexMembership {
-                    plan,
+                Node::Retain(retain::Retain::new(
                     input,
-                    membership: stream::MembershipCursor::default(),
-                }
+                    retain::Rule::IndexMembership {
+                        plan,
+                        membership: stream::MembershipCursor::default(),
+                    },
+                ))
             }
             exec::ExecOp::Grep { plan } => {
                 shape.require_rows("grep")?;

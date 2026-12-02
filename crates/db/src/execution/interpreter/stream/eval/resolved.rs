@@ -74,16 +74,19 @@ impl<'db> ExecutionContext<'db> {
         Ok(value)
     }
 
-    /// Keep the rows whose decision holds, in order. Index membership may
-    /// already decide a row, and the caller may have prefetched the batch's
-    /// element records into `resolver`.
+    /// Append the rows whose decision holds to `kept`, in order. Index
+    /// membership may already decide a row, and the caller may have
+    /// prefetched the batch's element records into `resolver`.
+    ///
+    /// Rows are decided one at a time, so on an error `kept` holds exactly
+    /// the rows kept before the first failing row.
     pub(in crate::execution::interpreter::stream) async fn select_native_rows(
         &self,
         rows: Vec<(super::super::RowDecision<'_>, ExecutionRow)>,
         mut resolver: RowValueResolver<'_, 'db>,
-    ) -> Result<Vec<ExecutionRow>> {
+        kept: &mut Vec<ExecutionRow>,
+    ) -> Result<()> {
         use super::super::RowDecision;
-        let mut kept = Vec::new();
         for (decision, row) in rows {
             self.check_execution_deadline()?;
             let keep = match decision {
@@ -106,7 +109,7 @@ impl<'db> ExecutionContext<'db> {
                 kept.push(row);
             }
         }
-        Ok(kept)
+        Ok(())
     }
 
     pub(in crate::execution::interpreter::stream) async fn eval_resolved(

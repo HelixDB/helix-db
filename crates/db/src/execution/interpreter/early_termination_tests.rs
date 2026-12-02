@@ -137,11 +137,14 @@ async fn windows_count_matches_at_their_own_position() {
     for name in ["other", "match", "other", "match", "match"] {
         ids.push(test_support::add_user(&db, name).await);
     }
+    // A filter reads its first row's record alone and then up to eight rows'
+    // records in one batch, so a window past the first row reads the rest of
+    // these five.
     for (ops, expected, reads) in [
         (
             vec![source(), filter_name("match"), limit(1)],
             vec![ids[1]],
-            2,
+            5,
         ),
         (vec![source(), limit(1), filter_name("match")], vec![], 1),
         (
@@ -154,7 +157,7 @@ async fn windows_count_matches_at_their_own_position() {
                 limit(1),
             ],
             vec![ids[3]],
-            4,
+            5,
         ),
         (vec![source(), filter_name("match"), limit(0)], vec![], 0),
         (vec![source(), filter_name("absent"), limit(1)], vec![], 5),
@@ -409,7 +412,8 @@ async fn count_and_exists_stop_their_filtered_input() {
             .unwrap(),
             expected
         );
-        assert_eq!(ctx.projection_read_snapshot().property_gets, 2);
+        // The filter's first batch holds one row and its second the rest.
+        assert_eq!(ctx.projection_read_snapshot().property_gets, 3);
     }
     for input in [
         exec::ExecCountCursorPlan::NodeRuntimeInput(exec::ExecRuntimeInputPlan::Param(
@@ -434,7 +438,7 @@ async fn count_and_exists_stop_their_filtered_input() {
             run(&mut ctx, &plan).await.unwrap(),
             ExecutionValue::Count(1)
         );
-        assert_eq!(ctx.projection_read_snapshot().property_gets, 2);
+        assert_eq!(ctx.projection_read_snapshot().property_gets, 3);
     }
     db.close().await.unwrap();
 }
