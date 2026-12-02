@@ -10,7 +10,7 @@ use helix_ast::grep::GrepPattern;
 use super::super::super::ExecutionContext;
 use super::support::*;
 
-/// More rows than a pull cursor's first three batches (1, 8 and 64 rows).
+/// Spans seven of a pull cursor's growing batches (1, 2, 4, ..., 64 rows).
 const PARAGRAPHS: usize = 100;
 
 /// Paragraph `index` reads `trial NCT0000000{index % 10} part {index}`; every

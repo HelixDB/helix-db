@@ -1094,8 +1094,8 @@ async fn counts_over_fully_indexed_memberships_read_no_records() {
     );
 
     // Under the Evaluate policy only the other-label nodes read records, once
-    // per pull batch: the batches hold 1, 8, 64 and 127 rows, and the first
-    // holds no other-label node.
+    // per pull batch: the batches hold 1, 2, 4, ..., 64 and 73 rows; the first
+    // holds no other-label node, the second one and the other six both.
     let mixed = [
         fixture.attribute_b,
         fixture.note_b,
@@ -1105,7 +1105,7 @@ async fn counts_over_fully_indexed_memberships_read_no_records() {
     .repeat(50);
     assert_eq!(
         execute(count(Predicate::eq("kind", "B")), mixed).await,
-        (ExecutionValue::Count(100), 6, 1)
+        (ExecutionValue::Count(100), 1 + 6 * 2, 1)
     );
 }
 

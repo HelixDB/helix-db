@@ -124,7 +124,10 @@ impl<'db> ExecutionContext<'db> {
             match selection {
                 ir::PropertySelection::All => {
                     resolver
-                        .prefetch(batch.iter().filter_map(|row| row.current.as_ref()))
+                        .prefetch(
+                            batch.iter().filter_map(|row| row.current.as_ref()),
+                            eval::Validation::OnLoad,
+                        )
                         .await?;
                 }
                 ir::PropertySelection::Selected(names) => {
@@ -243,7 +246,7 @@ impl<'db> ExecutionContext<'db> {
                 }
             }
             let mut resolver = eval::RowValueResolver::new(self);
-            resolver.prefetch(records).await?;
+            resolver.prefetch(records, eval::Validation::OnLoad).await?;
             for row in batch {
                 self.check_execution_deadline()?;
                 let mut object = BTreeMap::new();
@@ -303,7 +306,9 @@ impl<'db> ExecutionContext<'db> {
                     present.push(ElementRef::Edge(edge_id));
                 }
             }
-            resolver.prefetch(&present).await?;
+            resolver
+                .prefetch(&present, eval::Validation::OnLoad)
+                .await?;
             for (row, last_use) in batch.iter().zip(last_uses(batch)) {
                 self.check_execution_deadline()?;
                 let Some(ElementRef::Edge(edge_id)) = row.current.as_ref() else {

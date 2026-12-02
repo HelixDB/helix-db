@@ -288,46 +288,46 @@ impl<'db> ExecutionContext<'db> {
     /// once and never one that per-row evaluation would skip. Whether a
     /// predicate always reads the record is computed once per distinct
     /// predicate reference (a plan's whole predicate and its residual), not
-    /// per row.
+    /// per row. A batch with at most one such record skips the multi-get: its
+    /// row reads the record with a point get, which costs less than a one-key
+    /// multi-get on cold storage.
     ///
-    /// Errors keep their per-row order: on an error `kept` holds exactly the
-    /// rows kept before the first failing row, so a lazy caller can emit them
-    /// before raising it. A record that fails to read or validate in the
-    /// prefetch is therefore not an error of the batch: the rows read their
-    /// own records instead, and the error surfaces at the first row that
-    /// reads it, as without batching.
+    /// Errors of the multi-get (storage, deadline, row-memory budget) fail
+    /// the batch before any of its rows. Every other error keeps its per-row
+    /// order: prefetched records are validated at their first lookup, so a
+    /// corrupt record fails the first row that reads it, and on an error
+    /// `kept` holds exactly the rows kept before the first failing row, so a
+    /// lazy caller can emit them before raising it.
     pub(in crate::execution::interpreter) async fn retain_batch<'p>(
         &self,
         batch: Vec<(RowDecision<'p>, ExecutionRow)>,
         kept: &mut Vec<ExecutionRow>,
     ) -> Result<()> {
         let mut always_reads = Vec::<(&'p ir::PredicatePlan, bool)>::new();
-        let mut resolver = RowValueResolver::new(self);
-        let prefetched = resolver
-            .prefetch(
-                batch
+        let records = batch
+            .iter()
+            .filter(|(decision, _)| {
+                let RowDecision::Evaluate(predicate) = decision else {
+                    return false;
+                };
+                always_reads
                     .iter()
-                    .filter(|(decision, _)| {
-                        let RowDecision::Evaluate(predicate) = decision else {
-                            return false;
-                        };
-                        always_reads
-                            .iter()
-                            .find(|(known, _)| core::ptr::eq(*known, *predicate))
-                            .map(|(_, reads)| *reads)
-                            .unwrap_or_else(|| {
-                                let reads = always_reads_element_record(predicate.predicate());
-                                always_reads.push((predicate, reads));
-                                reads
-                            })
+                    .find(|(known, _)| core::ptr::eq(*known, *predicate))
+                    .map(|(_, reads)| *reads)
+                    .unwrap_or_else(|| {
+                        let reads = always_reads_element_record(predicate.predicate());
+                        always_reads.push((predicate, reads));
+                        reads
                     })
-                    .filter_map(|(_, row)| row.current.as_ref()),
-            )
-            .await;
-        let resolver = match prefetched {
-            Ok(()) => resolver,
-            Err(_) => RowValueResolver::new(self),
-        };
+            })
+            .filter_map(|(_, row)| row.current.as_ref())
+            .collect::<Vec<_>>();
+        let mut resolver = RowValueResolver::new(self);
+        if records.len() > 1 {
+            resolver
+                .prefetch(records, super::eval::Validation::AtFirstLookup)
+                .await?;
+        }
         self.select_native_rows(batch, resolver, kept).await
     }
 }
