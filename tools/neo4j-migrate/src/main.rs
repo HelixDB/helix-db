@@ -1,11 +1,12 @@
 //! `helix-neo4j-migrate`: live Neo4j to HelixDB migration.
 
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use helix_neo4j_migrate::cdc::ReplayConfig;
-use helix_neo4j_migrate::migrate::{self, Options};
+use helix_neo4j_migrate::migrate::{self, Options, Outcome};
 use helix_neo4j_migrate::model::LabelPolicy;
 use helix_neo4j_migrate::sink::{Sink, SinkConfig};
 use helix_neo4j_migrate::snapshot::Tuning;
@@ -80,10 +81,12 @@ struct Conn {
     #[arg(long, env = "UNLABELED_LABEL", default_value = "Node", global = true)]
     unlabeled_label: String,
     /// Float lists at least this long are stored as f32 vectors (0 = off).
-    #[arg(long, env = "VECTOR_MIN_DIMS", default_value_t = 64, global = true)]
+    /// Off by default: properties a Neo4j vector index covers, and
+    /// `--vector-properties`, are vectors anyway. Fixed by the checkpoint.
+    #[arg(long, env = "VECTOR_MIN_DIMS", default_value_t = 0, global = true)]
     vector_min_dims: usize,
     /// `Label.property` pairs always stored as f32 vectors (Neo4j vector
-    /// indexes are added automatically).
+    /// indexes are added automatically). Fixed by the checkpoint.
     #[arg(long, env = "VECTOR_PROPERTIES", value_delimiter = ',', global = true)]
     vector_properties: Vec<String>,
     /// Neo4j rows pulled per round trip. Each Bolt float costs about 56 bytes
@@ -151,8 +154,12 @@ struct RunArgs {
     no_mirror_indexes: bool,
 }
 
+/// Exit status of a `run` stopped before the migration finished, so a
+/// Kubernetes Job restarts it instead of marking it complete.
+const EXIT_STOPPED: u8 = 75;
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,neo4rs=warn"));
@@ -230,7 +237,6 @@ async fn main() -> anyhow::Result<()> {
                     checkpoint_every: Duration::from_secs(5),
                 },
                 replay: ReplayConfig {
-                    state_key: conn.state_key.clone(),
                     batch_events: args.cdc_batch_events,
                     batch_bytes: args.batch_bytes,
                     poll_interval: Duration::from_millis(200),
@@ -252,14 +258,31 @@ async fn main() -> anyhow::Result<()> {
             .await;
             stats.report("final", &mut (started, [0; 4]));
             reporter.abort();
-            result
+            match result? {
+                Outcome::Finished => Ok(ExitCode::SUCCESS),
+                Outcome::Stopped => {
+                    tracing::warn!(
+                        status = EXIT_STOPPED,
+                        "stopped before the migration finished; run again to resume"
+                    );
+                    Ok(ExitCode::from(EXIT_STOPPED))
+                }
+            }
         }
         Command::Verify { sample, full } => {
             let mut source = source().await?;
-            source.force_index_vectors(&source.discover().await?.indexes);
-            let policy = migrate::load_state(&sink, &conn.state_key)
-                .await?
-                .map_or(policy, |(state, _)| state.labels);
+            // Convert exactly as the migration did: the checkpoint's policies,
+            // else what a new run would store.
+            let policy = match migrate::load_state(&sink, &conn.state_key).await? {
+                Some((state, _)) => {
+                    source.set_vectors(state.vectors);
+                    state.labels
+                }
+                None => {
+                    source.force_index_vectors(&source.discover().await?.indexes);
+                    policy
+                }
+            };
             let node_id_end = source.node_id_end().await?;
             let scope = match full {
                 true => verify::Scope::Full,
@@ -268,11 +291,13 @@ async fn main() -> anyhow::Result<()> {
             let report = verify::run(&source, &sink, &policy, node_id_end, scope).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             anyhow::ensure!(report.ok(), "verification found differences");
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::Finalize => {
             let source = source().await?;
-            helix_neo4j_migrate::indexes::finalize(&sink, &source.discover().await?.indexes).await
+            helix_neo4j_migrate::indexes::finalize(&sink, &source.discover().await?.indexes)
+                .await?;
+            Ok(ExitCode::SUCCESS)
         }
         Command::Status => {
             let lease = sink
@@ -292,7 +317,7 @@ async fn main() -> anyhow::Result<()> {
                 .clone();
             let Some((state, cursor)) = migrate::load_state(&sink, &conn.state_key).await? else {
                 println!("no migration checkpoint `{}`", conn.state_key);
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             };
             // Exact replay lag: CDC events after the stored cursor (capped).
             let pending = match &cursor {
@@ -306,11 +331,11 @@ async fn main() -> anyhow::Result<()> {
                     "cdc_cursor": cursor,
                     "pending_cdc_events": pending,
                     "owner": lease["lease"][0]["owner"],
-                    "heartbeat_ms": lease["lease"][0]["heartbeat_ms"],
+                    "heartbeat_ms": lease["heartbeat"][0]["heartbeat_ms"],
                     "dead_letters": dead_letters,
                 }))?
             );
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
     }
 }

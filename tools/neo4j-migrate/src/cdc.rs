@@ -18,8 +18,8 @@ use neo4rs::{BoltList, BoltMap, BoltType};
 
 use crate::indexes::Ensurer;
 use crate::model::{Change, Endpoint, LabelPolicy, NodeRecord, Properties, RelRecord};
-use crate::requests::{self, Step};
-use crate::sink::{SendError, Sink};
+use crate::requests::{self, Fence, Step};
+use crate::sink::{Idempotence, SendError, Sink};
 use crate::source::Source;
 use crate::stats::Stats;
 use crate::value::{convert_map, VectorPolicy};
@@ -292,7 +292,6 @@ fn targets(steps: &[Step]) -> (BTreeSet<String>, BTreeSet<String>) {
 /// Replay tuning.
 #[derive(Debug, Clone)]
 pub struct ReplayConfig {
-    pub state_key: String,
     /// Most events per replay request.
     pub batch_events: usize,
     /// Approximate most bytes per replay request.
@@ -312,6 +311,10 @@ const MAX_STEPS: usize = 1_000;
 
 /// Most steps in one cursor-less chunk of a single oversized event.
 const CHUNK_STEPS: usize = 2_000;
+
+/// Longest `steps` text a dead letter keeps, so recording a huge event
+/// (a re-homed node with many relationships) cannot itself be too large.
+const DEAD_LETTER_STEPS_BYTES: usize = 256 << 10;
 
 /// Approximate request bytes of a step, to bound batch sizes.
 fn step_len(step: &Step) -> usize {
@@ -350,69 +353,97 @@ enum Handover {
 }
 
 /// Steps of one event, kept apart so oversized batches split at event boundaries.
-struct Pending {
-    cursor: String,
-    steps: Vec<Step>,
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Pending {
+    pub(crate) cursor: String,
+    pub(crate) steps: Vec<Step>,
+}
+
+/// The Helix side of replay: applies planned events and moves the cursor.
+pub(crate) struct Applier<'a> {
+    pub(crate) sink: &'a Sink,
+    pub(crate) fence: &'a Fence,
+    pub(crate) stats: &'a Stats,
 }
 
 /// What replay shares with every flush.
 pub struct Replayer<'a> {
     pub source: &'a Source,
     pub sink: &'a Sink,
+    pub fence: &'a Fence,
     pub policy: &'a LabelPolicy,
     pub config: &'a ReplayConfig,
     pub stats: &'a Stats,
 }
 
-impl Replayer<'_> {
-    /// Send one request; resends unknown outcomes (steps are idempotent and the
-    /// cursor commits with them) until the sink's retry budget runs out.
+impl Applier<'_> {
+    /// Send one request; the sink resends unknown outcomes (steps are
+    /// idempotent and the cursor commits with them) until its retry budget
+    /// runs out.
     async fn send(&self, steps: &[Step], cursor: Option<&str>) -> Result<(), SendError> {
-        let body = Sink::encode(&requests::replay(steps, &self.config.state_key, cursor));
+        let body = Sink::encode(&requests::replay(self.fence, steps, cursor));
         let bytes = body.len() as u64;
-        let started = Instant::now();
-        loop {
-            match self
-                .sink
-                // Always durable: a later batch must never commit its cursor
-                // past an earlier, acknowledged batch a Helix crash dropped.
-                .send_bytes(body.clone(), true)
-                .await
-            {
-                Ok(_) => {
-                    self.stats
-                        .bytes
-                        .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-                    return Ok(());
-                }
-                Err(SendError::OutcomeUnknown(detail))
-                    if started.elapsed() < self.sink.config().retry_budget =>
+        // Always durable: a later batch must never commit its cursor past an
+        // earlier, acknowledged batch a Helix crash dropped.
+        match self
+            .sink
+            .send_bytes(body.clone(), true, Idempotence::Idempotent)
+            .await
+        {
+            Ok(_) => {
+                self.stats
+                    .bytes
+                    .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            Err(err) => {
+                // Opt-in diagnostics: keep the exact body Helix refused.
+                if let (SendError::Rejected { .. }, Ok(dir)) =
+                    (&err, std::env::var("MIGRATE_DUMP_REJECTED"))
                 {
-                    tracing::warn!(%detail, "cdc batch outcome unknown; resending");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-                Err(err) => {
-                    // Opt-in diagnostics: keep the exact body Helix refused.
-                    if let (SendError::Rejected { .. }, Ok(dir)) =
-                        (&err, std::env::var("MIGRATE_DUMP_REJECTED"))
-                    {
-                        let path = std::path::Path::new(&dir)
-                            .join(format!("rejected-{}.json", std::process::id()));
-                        if let Err(io) = std::fs::write(&path, &body) {
-                            tracing::warn!(%io, "could not dump the rejected request");
-                        }
+                    let path = std::path::Path::new(&dir)
+                        .join(format!("rejected-{}.json", std::process::id()));
+                    if let Err(io) = std::fs::write(&path, &body) {
+                        tracing::warn!(%io, "could not dump the rejected request");
                     }
-                    return Err(err);
                 }
+                Err(err)
             }
         }
+    }
+
+    /// Record `event` (all its steps) as refused and move the cursor past it,
+    /// in one transaction.
+    async fn dead_letter(&self, event: &Pending, err: &SendError) -> anyhow::Result<()> {
+        let error = err.to_string();
+        tracing::error!(cursor = %event.cursor, %error, "helix rejected a cdc event; dead-lettered");
+        let mut steps = format!("{:?}", event.steps);
+        if steps.len() > DEAD_LETTER_STEPS_BYTES {
+            let cut = (0..=DEAD_LETTER_STEPS_BYTES)
+                .rev()
+                .find(|&i| steps.is_char_boundary(i))
+                .unwrap_or(0);
+            steps.truncate(cut);
+            steps.push_str(&format!(" … ({} steps)", event.steps.len()));
+        }
+        self.sink
+            .send(
+                &requests::reject(self.fence, &event.cursor, &steps, &error),
+                true,
+            )
+            .await
+            .context("dead-lettering a cdc event")?;
+        self.stats
+            .cdc_rejected
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     /// Apply `events` and move the cursor to the last one, in as few
     /// transactions as Helix accepts. An event Helix rejects outright (a value
     /// a mirrored index refuses) is recorded as a dead letter, so replay never
     /// wedges on it.
-    async fn flush(&self, events: &[Pending]) -> anyhow::Result<()> {
+    pub(crate) async fn flush(&self, events: &[Pending]) -> anyhow::Result<()> {
         let Some(last) = events.last() else {
             return Ok(());
         };
@@ -442,59 +473,71 @@ impl Replayer<'_> {
                 Box::pin(self.flush(b)).await
             }
             Err(SendError::TooLarge(_)) if last.steps.len() > 1 => self.flush_chunked(last).await,
-            Err(SendError::Rejected {
-                status,
-                code,
-                message,
-            }) => {
-                let error = format!("{status} {code}: {message}");
-                tracing::error!(cursor = %last.cursor, %error, "helix rejected a cdc event; dead-lettered");
-                let request = requests::reject(
-                    &self.config.state_key,
-                    &last.cursor,
-                    &format!("{:?}", last.steps),
-                    &error,
-                );
-                self.sink
-                    .send(&request, true)
-                    .await
-                    .context("dead-lettering a cdc event")?;
-                self.stats
-                    .cdc_rejected
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
+            Err(err @ SendError::Rejected { .. }) => self.dead_letter(last, &err).await,
             Err(err) => Err(err).context("applying cdc batch"),
         }
     }
 
-    /// Apply one event's steps in chunks; only the last chunk moves the cursor.
+    /// Apply one event's steps in chunks; only the last chunk moves the
+    /// cursor. If Helix refuses any chunk for the event's values, the whole
+    /// event is dead-lettered and the cursor moves past it (chunks applied
+    /// before stay applied: each step is idempotent and the dead letter
+    /// keeps every step).
     async fn flush_chunked(&self, event: &Pending) -> anyhow::Result<()> {
         let chunks: Vec<&[Step]> = event
             .steps
             .chunks(CHUNK_STEPS.min(event.steps.len().div_ceil(2)).max(1))
             .collect();
         let (last, rest) = chunks.split_last().context("event without steps")?;
-        for chunk in rest {
-            self.send_chunk(chunk).await?;
+        let applied = async {
+            for chunk in rest {
+                self.send_chunk(chunk).await?;
+            }
+            self.send_last(last, &event.cursor).await
         }
-        Box::pin(self.flush(&[Pending {
-            cursor: event.cursor.clone(),
-            steps: last.to_vec(),
-        }]))
-        .await
+        .await;
+        match applied {
+            Ok(()) => {
+                self.stats.add_cdc(1, 0);
+                Ok(())
+            }
+            Err(err) if dead_letterable(&err) => self.dead_letter(event, &err).await,
+            Err(err) => Err(err).context("applying a chunked cdc event"),
+        }
     }
 
     /// Send idempotent steps without moving the cursor, halving on TooLarge.
-    async fn send_chunk(&self, steps: &[Step]) -> anyhow::Result<()> {
+    async fn send_chunk(&self, steps: &[Step]) -> Result<(), SendError> {
         match self.send(steps, None).await {
-            Ok(()) => Ok(()),
             Err(SendError::TooLarge(_)) if steps.len() > 1 => {
                 let (a, b) = steps.split_at(steps.len() / 2);
                 Box::pin(self.send_chunk(a)).await?;
                 Box::pin(self.send_chunk(b)).await
             }
-            Err(err) => Err(err).context("applying a cdc event chunk"),
+            result => result,
+        }
+    }
+
+    /// Send an event's final steps with its cursor, halving on TooLarge
+    /// (the first half then goes without the cursor).
+    async fn send_last(&self, steps: &[Step], cursor: &str) -> Result<(), SendError> {
+        match self.send(steps, Some(cursor)).await {
+            Err(SendError::TooLarge(_)) if steps.len() > 1 => {
+                let (a, b) = steps.split_at(steps.len() / 2);
+                self.send_chunk(a).await?;
+                Box::pin(self.send_last(b, cursor)).await
+            }
+            result => result,
+        }
+    }
+}
+
+impl Replayer<'_> {
+    fn applier(&self) -> Applier<'_> {
+        Applier {
+            sink: self.sink,
+            fence: self.fence,
+            stats: self.stats,
         }
     }
 
@@ -512,12 +555,13 @@ impl Replayer<'_> {
     ) -> anyhow::Result<String> {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Handover>(1);
         let reader = self.read(ensurer, cursor.clone(), stop, tx);
+        let applier = self.applier();
         let writer = async move {
             let mut applied = cursor;
             while let Some(handover) = rx.recv().await {
                 match handover {
                     Handover::Batch(batch) => {
-                        self.flush(&batch).await?;
+                        applier.flush(&batch).await?;
                         if let Some(last) = batch.last() {
                             applied = last.cursor.clone();
                         }

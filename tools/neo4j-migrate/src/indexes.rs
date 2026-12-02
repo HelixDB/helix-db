@@ -19,7 +19,7 @@ use helix_ast::prelude::{IndexSpec, VectorDistanceMetric};
 use serde_json::Value;
 
 use crate::model::NEO4J_ID;
-use crate::requests::{self, STATE_KEY, STATE_LABEL};
+use crate::requests::{self, HEARTBEAT_LABEL, LEASE_LABEL, STATE_KEY, STATE_LABEL};
 use crate::sink::Sink;
 use crate::source::SourceIndex;
 
@@ -72,16 +72,17 @@ pub struct Ensurer {
 }
 
 impl Ensurer {
-    /// Create and wait for the checkpoint node's unique key index.
+    /// Create and wait for the unique key indexes of the checkpoint, lease
+    /// and heartbeat nodes (one of each per state key).
     pub async fn ensure_state_index(&mut self, sink: &Sink) -> anyhow::Result<()> {
-        let spec = IndexSpec::NodeEquality {
-            label: STATE_LABEL.into(),
-            property: STATE_KEY.into(),
-            unique: true,
-        };
-        if let Some(op) = create(sink, spec).await? {
-            wait(sink, &op).await?;
-        }
+        let specs =
+            [STATE_LABEL, LEASE_LABEL, HEARTBEAT_LABEL].map(|label| IndexSpec::NodeEquality {
+                label: label.into(),
+                property: STATE_KEY.into(),
+                unique: true,
+            });
+        let ops = futures::future::try_join_all(specs.map(|spec| create(sink, spec))).await?;
+        futures::future::try_join_all(ops.iter().flatten().map(|op| wait(sink, op))).await?;
         Ok(())
     }
 

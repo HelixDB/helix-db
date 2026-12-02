@@ -10,7 +10,7 @@ use crate::cdc::{self, ReplayConfig};
 use crate::indexes::{self, Ensurer};
 use crate::lease::Lease;
 use crate::model::LabelPolicy;
-use crate::requests;
+use crate::requests::{self, Fence};
 use crate::sink::Sink;
 use crate::snapshot::{self, Ctx, Kind, Tuning};
 use crate::source::{Source, SourceIndex};
@@ -33,6 +33,18 @@ pub struct Options {
     pub allow_existing_data: bool,
 }
 
+/// How a `run` ended without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Everything the run was asked to do is done: a run without `--follow`
+    /// caught up, or a stop came after cutover (the source is read-only and
+    /// every CDC event is replayed).
+    Finished,
+    /// Stopped (SIGTERM / ctrl-c) before the migration finished. A restart
+    /// resumes from the checkpoint.
+    Stopped,
+}
+
 /// The checkpoint and CDC cursor stored in Helix, if a migration started.
 pub async fn load_state(
     sink: &Sink,
@@ -42,10 +54,9 @@ pub async fn load_state(
     let Some(row) = response["state"].as_array().and_then(|rows| rows.first()) else {
         return Ok(None);
     };
-    // The lease can create the checkpoint node before the first checkpoint.
-    let Some(text) = row["state"].as_str() else {
-        return Ok(None);
-    };
+    let text = row["state"]
+        .as_str()
+        .context("checkpoint node without a `state` document")?;
     Ok(Some((
         MigrationState::from_json(text)?,
         row["cdc_cursor"].as_str().map(str::to_string),
@@ -64,13 +75,16 @@ async fn wait_ready(sink: &Sink) -> anyhow::Result<()> {
 
 async fn save(
     sink: &Sink,
-    key: &str,
+    fence: &Fence,
     state: &MigrationState,
     cursor: Option<&str>,
 ) -> anyhow::Result<()> {
-    sink.send(&requests::write_state(key, &state.to_json(), cursor), true)
-        .await
-        .context("writing checkpoint")?;
+    sink.send(
+        &requests::write_state(fence, &state.to_json(), cursor),
+        true,
+    )
+    .await
+    .context("writing checkpoint")?;
     Ok(())
 }
 
@@ -82,29 +96,38 @@ pub async fn run(
     stats: Arc<Stats>,
     phase: Arc<std::sync::Mutex<&'static str>>,
     stop: tokio::sync::watch::Receiver<bool>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Outcome> {
     wait_ready(&sink).await?;
     let mut ensurer = Ensurer::default();
     ensurer.ensure_state_index(&sink).await?;
-    let lease = Arc::new(Lease::acquire(sink.clone(), &options.state_key).await?);
+    let lease = Arc::new(Lease::acquire(&sink, &options.state_key).await?);
     sink.set_lease(lease.clone());
-    let renewer = lease.spawn_renewer();
-    let result = run_leased(source, sink, policy, options, stats, phase, stop, ensurer).await;
+    let renewer = lease.clone().spawn_renewer(sink.clone());
+    let fence = lease.fence();
+    let result = run_leased(
+        source, &sink, &fence, policy, options, stats, phase, stop, ensurer,
+    )
+    .await;
     renewer.abort();
+    if result.is_ok() {
+        // A clean stop: the next run (a restarted Job) need not wait it out.
+        lease.release(&sink).await?;
+    }
     result
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_leased(
     mut source: Source,
-    sink: Sink,
+    sink: &Sink,
+    fence: &Fence,
     policy: LabelPolicy,
     options: Options,
     stats: Arc<Stats>,
     phase: Arc<std::sync::Mutex<&'static str>>,
     stop: tokio::sync::watch::Receiver<bool>,
     mut ensurer: Ensurer,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Outcome> {
     let set_phase =
         |name: &'static str| *phase.lock().expect("phase lock is never poisoned") = name;
 
@@ -116,7 +139,7 @@ async fn run_leased(
     );
     source.force_index_vectors(&schema.indexes);
 
-    let (mut state, mut cursor) = match load_state(&sink, &options.state_key).await? {
+    let (mut state, mut cursor) = match load_state(sink, &options.state_key).await? {
         Some((state, cursor)) => {
             anyhow::ensure!(
                 state.source_database_id == schema.database_id,
@@ -127,6 +150,10 @@ async fn run_leased(
             );
             tracing::info!(phase = ?state.phase, nodes_done = state.nodes.done.len(),
                 rels_done = state.rels.done.len(), ?cursor, "resuming migration");
+            if *source.vectors() != state.vectors {
+                tracing::warn!(stored = ?state.vectors, requested = ?source.vectors(),
+                    "vector settings differ from the checkpoint's; keeping the checkpoint's");
+            }
             (state, cursor)
         }
         None => {
@@ -190,6 +217,7 @@ async fn run_leased(
                     };
                     Some(label.clone())
                 })),
+                vectors: source.vectors().clone(),
             };
             if !existing.is_empty() {
                 // Every range may overlap rows already in Helix.
@@ -200,14 +228,15 @@ async fn run_leased(
                     "existing data: every range runs in reconcile mode"
                 );
             }
-            save(&sink, &options.state_key, &state, cursor.as_deref()).await?;
+            save(sink, fence, &state, cursor.as_deref()).await?;
             tracing::info!(?cursor, node_id_end, "migration started");
             (state, cursor)
         }
     };
 
-    tracing::info!(labels = ?state.labels, "label policy");
+    tracing::info!(labels = ?state.labels, vectors = ?state.vectors, "conversion policy");
     let policy = state.labels.clone();
+    source.set_vectors(state.vectors.clone());
     let labels: BTreeSet<String> = schema
         .labels
         .iter()
@@ -215,46 +244,31 @@ async fn run_leased(
         .chain(std::iter::once(policy.primary(&[]).to_string()))
         .collect();
     let types: BTreeSet<String> = schema.rel_types.iter().cloned().collect();
-    ensurer.ensure_targets(&sink, &labels, &types).await?;
+    ensurer.ensure_targets(sink, &labels, &types).await?;
 
     let ctx = Arc::new(Ctx {
         source: source.clone(),
         sink: sink.clone(),
+        fence: fence.clone(),
         policy: policy.clone(),
         stats: stats.clone(),
         tuning: options.tuning.clone(),
     });
     if state.phase == Phase::Nodes {
         set_phase("nodes");
-        if !snapshot::run(
-            ctx.clone(),
-            Kind::Nodes,
-            &mut state,
-            &options.state_key,
-            stop.clone(),
-        )
-        .await?
-        {
-            return Ok(());
+        if !snapshot::run(ctx.clone(), Kind::Nodes, &mut state, stop.clone()).await? {
+            return Ok(Outcome::Stopped);
         }
         state.phase = Phase::Relationships;
-        save(&sink, &options.state_key, &state, None).await?;
+        save(sink, fence, &state, None).await?;
     }
     if state.phase == Phase::Relationships {
         set_phase("relationships");
-        if !snapshot::run(
-            ctx.clone(),
-            Kind::Rels,
-            &mut state,
-            &options.state_key,
-            stop.clone(),
-        )
-        .await?
-        {
-            return Ok(());
+        if !snapshot::run(ctx.clone(), Kind::Rels, &mut state, stop.clone()).await? {
+            return Ok(Outcome::Stopped);
         }
         state.phase = Phase::Cdc;
-        save(&sink, &options.state_key, &state, None).await?;
+        save(sink, fence, &state, None).await?;
         tracing::info!("snapshot complete");
     }
 
@@ -264,7 +278,8 @@ async fn run_leased(
     };
     let replayer = |config| cdc::Replayer {
         source: &source,
-        sink: &sink,
+        sink,
+        fence,
         policy: &policy,
         config,
         stats: &stats,
@@ -282,23 +297,37 @@ async fn run_leased(
     if *stop.borrow() {
         // Stopped mid catch-up: mirror indexes only once replay has caught up,
         // or their builds (vector ones especially) slow the replay down.
-        tracing::info!("stopped");
-        return Ok(());
+        tracing::info!("stopped before the migration finished");
+        return Ok(Outcome::Stopped);
     }
     if options.mirror_indexes && !state.indexes_mirrored {
         set_phase("mirror-indexes");
-        let started = indexes::mirror(&sink, &schema.indexes).await?;
+        let started = indexes::mirror(sink, &schema.indexes).await?;
         state.indexes_mirrored = true;
-        save(&sink, &options.state_key, &state, None).await?;
+        save(sink, fence, &state, None).await?;
         indexes::watch(sink.clone(), started);
     }
-    if let (ChangeCapture::Cdc { .. }, true) = (&state.capture, options.replay.follow) {
-        set_phase("cdc-follow");
-        let from = cursor.take().context("no cdc cursor")?;
-        replayer(&options.replay)
-            .run(&mut ensurer, from, stop)
-            .await?;
-    }
+    let outcome = match (&state.capture, options.replay.follow) {
+        (ChangeCapture::Cdc { .. }, true) => {
+            set_phase("cdc-follow");
+            let from = cursor.take().context("no cdc cursor")?;
+            let applied = replayer(&options.replay)
+                .run(&mut ensurer, from, stop)
+                .await?;
+            // Tailing ends only on a stop request; it finishes the migration
+            // only at cutover.
+            match source.read_only().await? && source.cdc_pending(&applied, 1).await? == 0 {
+                true => Outcome::Finished,
+                false => {
+                    tracing::info!(
+                        "stopped before cutover (the source is writable or events are pending)"
+                    );
+                    Outcome::Stopped
+                }
+            }
+        }
+        (ChangeCapture::Cdc { .. } | ChangeCapture::None, _) => Outcome::Finished,
+    };
     set_phase("done");
-    Ok(())
+    Ok(outcome)
 }

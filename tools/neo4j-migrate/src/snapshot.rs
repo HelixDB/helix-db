@@ -15,17 +15,47 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use futures::TryStreamExt;
+use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 use helix_ast::prelude::{NodeId, PropertyValue};
 use serde_json::Value;
 use tokio::task::JoinSet;
 
 use crate::model::{LabelPolicy, NodeRecord, RelRecord, NEO4J_ID};
-use crate::requests::{self, IdsByLabel};
-use crate::sink::{column_strings, SendError, Sink};
+use crate::requests::{self, Fence, IdsByLabel};
+use crate::sink::{column_strings, Idempotence, SendError, Sink};
 use crate::source::Source;
 use crate::state::{MigrationState, RangeProgress};
 use crate::stats::Stats;
+
+/// Rows of one id range, streamed.
+pub type Rows<T> = BoxStream<'static, anyhow::Result<T>>;
+
+/// Where snapshot ranges are read from: Neo4j, or a fake in tests.
+pub trait RangeSource: Send + Sync + 'static {
+    /// Nodes whose internal id is in `[lo, hi)`.
+    fn node_range(
+        &self,
+        lo: u64,
+        hi: u64,
+    ) -> impl Future<Output = anyhow::Result<Rows<NodeRecord>>> + Send;
+    /// Relationships whose start node's internal id is in `[lo, hi)`.
+    fn rel_range(
+        &self,
+        lo: u64,
+        hi: u64,
+    ) -> impl Future<Output = anyhow::Result<Rows<RelRecord>>> + Send;
+}
+
+impl RangeSource for Source {
+    async fn node_range(&self, lo: u64, hi: u64) -> anyhow::Result<Rows<NodeRecord>> {
+        Ok(Source::node_range(self, lo, hi).await?.boxed())
+    }
+
+    async fn rel_range(&self, lo: u64, hi: u64) -> anyhow::Result<Rows<RelRecord>> {
+        Ok(Source::rel_range(self, lo, hi).await?.boxed())
+    }
+}
 
 /// Snapshot tuning.
 #[derive(Debug, Clone)]
@@ -43,9 +73,11 @@ pub struct Tuning {
 }
 
 /// Everything a range worker needs.
-pub struct Ctx {
-    pub source: Source,
+pub struct Ctx<S> {
+    pub source: S,
     pub sink: Sink,
+    /// Carried by every write (see `requests::fence_entries`).
+    pub fence: Fence,
     pub policy: LabelPolicy,
     pub stats: Arc<Stats>,
     pub tuning: Tuning,
@@ -97,13 +129,10 @@ pub(crate) fn record_len(properties: &crate::model::Properties) -> usize {
         + 160
 }
 
-async fn checkpoint(sink: &Sink, state_key: &str, state: &MigrationState) -> anyhow::Result<()> {
-    sink.send(
-        &requests::write_state(state_key, &state.to_json(), None),
-        true,
-    )
-    .await
-    .context("writing checkpoint")?;
+async fn checkpoint(sink: &Sink, fence: &Fence, state: &MigrationState) -> anyhow::Result<()> {
+    sink.send(&requests::write_state(fence, &state.to_json(), None), true)
+        .await
+        .context("writing checkpoint")?;
     Ok(())
 }
 
@@ -125,11 +154,11 @@ pub struct Probe {
 /// are read back. A range whose probes are all present is durable. A range
 /// with a missing probe lost writes to a restart and is returned to be re-run
 /// in reconcile mode.
-async fn settle(
-    ctx: &Ctx,
+pub(crate) async fn settle(
+    sink: &Sink,
+    fence: &Fence,
     kind: Kind,
     state: &mut MigrationState,
-    state_key: &str,
     acked: Vec<(u64, Vec<Probe>)>,
 ) -> anyhow::Result<Vec<u64>> {
     let mut lost = Vec::new();
@@ -137,7 +166,7 @@ async fn settle(
     let durable_ranges: Vec<u64> = match needs_probe {
         false => acked.into_iter().map(|(index, _)| index).collect(),
         true => {
-            checkpoint(&ctx.sink, state_key, state).await?;
+            checkpoint(sink, fence, state).await?;
             let ids = group_ids(
                 acked
                     .iter()
@@ -147,15 +176,11 @@ async fn settle(
             let present = match (ids.is_empty(), kind) {
                 (true, _) => HashSet::new(),
                 (false, Kind::Nodes) => existing_ids(
-                    &ctx.sink
-                        .send(&requests::existing_nodes(&ids), false)
-                        .await?,
+                    &sink.send(&requests::existing_nodes(&ids), false).await?,
                     ids.len(),
                 ),
                 (false, Kind::Rels) => existing_ids(
-                    &ctx.sink
-                        .send(&requests::existing_edges(&ids), false)
-                        .await?,
+                    &sink.send(&requests::existing_edges(&ids), false).await?,
                     ids.len(),
                 ),
             };
@@ -175,18 +200,17 @@ async fn settle(
     }
     let p = progress(state, kind);
     durable_ranges.into_iter().for_each(|i| p.done.insert(i));
-    checkpoint(&ctx.sink, state_key, state).await?;
+    checkpoint(sink, fence, state).await?;
     Ok(lost)
 }
 
 /// Copy one id space, resuming from `state`. Returns `false` when stopped
 /// early (finished ranges are checkpointed; in-flight ones re-run in
 /// reconcile mode on the next run).
-pub async fn run(
-    ctx: Arc<Ctx>,
+pub async fn run<S: RangeSource>(
+    ctx: Arc<Ctx<S>>,
     kind: Kind,
     state: &mut MigrationState,
-    state_key: &str,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<bool> {
     let range_size = state.range_size;
@@ -222,7 +246,7 @@ pub async fn run(
                     let Some(&index) = queue.peek() else { break };
                     if index >= progress(state, kind).dispatched {
                         progress(state, kind).dispatched = (index + window).min(total);
-                        checkpoint(&ctx.sink, state_key, state).await?;
+                        checkpoint(&ctx.sink, &ctx.fence, state).await?;
                     }
                     queue.next();
                     (index, index < reconcile_below)
@@ -251,7 +275,7 @@ pub async fn run(
                 }
             }
             if !acked.is_empty() {
-                settle(&ctx, kind, state, state_key, acked).await?;
+                settle(&ctx.sink, &ctx.fence, kind, state, acked).await?;
             }
             tracing::info!(?kind, "snapshot stopped");
             return Ok(false);
@@ -262,13 +286,27 @@ pub async fn run(
         acked.push(joined??);
         ctx.stats.ranges_done.fetch_add(1, Relaxed);
         if last_checkpoint.elapsed() >= ctx.tuning.checkpoint_every {
-            let lost = settle(&ctx, kind, state, state_key, std::mem::take(&mut acked)).await?;
+            let lost = settle(
+                &ctx.sink,
+                &ctx.fence,
+                kind,
+                state,
+                std::mem::take(&mut acked),
+            )
+            .await?;
             ctx.stats.ranges_done.fetch_sub(lost.len() as u64, Relaxed);
             retry.extend(lost);
             last_checkpoint = Instant::now();
         }
         if running.is_empty() && queue.peek().is_none() && retry.is_empty() && !acked.is_empty() {
-            let lost = settle(&ctx, kind, state, state_key, std::mem::take(&mut acked)).await?;
+            let lost = settle(
+                &ctx.sink,
+                &ctx.fence,
+                kind,
+                state,
+                std::mem::take(&mut acked),
+            )
+            .await?;
             ctx.stats.ranges_done.fetch_sub(lost.len() as u64, Relaxed);
             retry.extend(lost);
         }
@@ -280,7 +318,12 @@ pub async fn run(
     Ok(true)
 }
 
-async fn node_range(ctx: &Ctx, lo: u64, hi: u64, reconcile: bool) -> anyhow::Result<Vec<Probe>> {
+async fn node_range<S: RangeSource>(
+    ctx: &Ctx<S>,
+    lo: u64,
+    hi: u64,
+    reconcile: bool,
+) -> anyhow::Result<Vec<Probe>> {
     let stream = ctx.source.node_range(lo, hi).await?;
     futures::pin_mut!(stream);
     let mut batch = Vec::new();
@@ -332,8 +375,8 @@ async fn backoff(attempt: u32, rows: usize, detail: &str) -> anyhow::Result<bool
     Ok(attempt + 1 >= SPLIT_AFTER && rows > 1)
 }
 
-async fn write_nodes(
-    ctx: &Ctx,
+async fn write_nodes<S: RangeSource>(
+    ctx: &Ctx<S>,
     nodes: Vec<NodeRecord>,
     reconcile: bool,
     attempt: u32,
@@ -380,9 +423,13 @@ async fn write_nodes(
             element_id: last.element_id.clone(),
         });
     }
-    let body = Sink::encode(&requests::create_nodes(&ctx.policy, &nodes));
+    let body = Sink::encode(&requests::create_nodes(&ctx.fence, &ctx.policy, &nodes));
     let bytes = body.len() as u64;
-    let (reconcile, attempt, split) = match ctx.sink.send_bytes(body, ctx.tuning.durable).await {
+    let sent = ctx
+        .sink
+        .send_bytes(body, ctx.tuning.durable, Idempotence::ReconcileFirst)
+        .await;
+    let (reconcile, attempt, split) = match sent {
         Ok(_) => {
             ctx.stats.add_nodes(nodes.len() as u64, bytes);
             return Ok(probes);
@@ -412,7 +459,12 @@ async fn write_nodes(
     Ok(probes)
 }
 
-async fn rel_range(ctx: &Ctx, lo: u64, hi: u64, reconcile: bool) -> anyhow::Result<Vec<Probe>> {
+async fn rel_range<S: RangeSource>(
+    ctx: &Ctx<S>,
+    lo: u64,
+    hi: u64,
+    reconcile: bool,
+) -> anyhow::Result<Vec<Probe>> {
     let stream = ctx.source.rel_range(lo, hi).await?;
     futures::pin_mut!(stream);
     let mut batch = Vec::new();
@@ -448,8 +500,8 @@ fn resolved_ids(response: &Value, groups: usize) -> HashMap<String, NodeId> {
         .collect()
 }
 
-async fn write_rels(
-    ctx: &Ctx,
+async fn write_rels<S: RangeSource>(
+    ctx: &Ctx<S>,
     rels: Vec<RelRecord>,
     reconcile: bool,
     attempt: u32,
@@ -525,9 +577,13 @@ async fn write_rels(
     // Edges have no unique index, so a reconcile write looks each edge up in
     // its own transaction: a still-landing earlier copy then conflicts with
     // it (and is retried) instead of both committing.
-    let body = Sink::encode(&requests::create_edges(&edges, reconcile));
+    let body = Sink::encode(&requests::create_edges(&ctx.fence, &edges, reconcile));
     let bytes = body.len() as u64;
-    let (reconcile, attempt, split) = match ctx.sink.send_bytes(body, ctx.tuning.durable).await {
+    let sent = ctx
+        .sink
+        .send_bytes(body, ctx.tuning.durable, Idempotence::ReconcileFirst)
+        .await;
+    let (reconcile, attempt, split) = match sent {
         Ok(_) => {
             ctx.stats.add_rels(edges.len() as u64, bytes);
             return Ok(probes);

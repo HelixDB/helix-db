@@ -7,10 +7,20 @@
 //!   reconcile by reading before resending.
 //! - [`SendError::TooLarge`]: nothing committed; split the batch.
 //! - [`SendError::Rejected`]: nothing committed; the request is wrong as sent.
+//! - [`SendError::LeaseLost`]: nothing committed; another migrator owns the
+//!   checkpoint and this run must stop.
 //!
 //! Errors Helix marks retryable (`transaction_conflict`, `index_backpressure`,
 //! rate limits, a starting or failing-over writer) never commit, so `send`
 //! retries them itself with capped exponential backoff.
+//!
+//! Fencing: once a lease is set, every attempt of a write (the first one and
+//! every resend) first checks the lease ([`crate::lease::Lease::ensure`]), so
+//! no attempt goes out more than `VALID_FOR` after the newest renewal was
+//! sent. Data writes also carry the fence inside their transaction
+//! ([`crate::requests::fence_entries`]); a write Helix refuses or leaves
+//! unresolved is checked against the lease and reported as `LeaseLost` when
+//! another run owns it.
 
 use std::io::Write as _;
 use std::time::Duration;
@@ -38,7 +48,7 @@ pub struct SinkConfig {
 }
 
 /// What is known about a request that did not succeed.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SendError {
     #[error("commit outcome unknown: {0}")]
     OutcomeUnknown(String),
@@ -50,6 +60,8 @@ pub enum SendError {
         code: String,
         message: String,
     },
+    #[error("migration lease lost: another migrator took over")]
+    LeaseLost,
 }
 
 impl SendError {
@@ -57,9 +69,18 @@ impl SendError {
     pub fn code(&self) -> Option<&str> {
         match self {
             Self::Rejected { code, .. } => Some(code),
-            Self::OutcomeUnknown(_) | Self::TooLarge(_) => None,
+            Self::OutcomeUnknown(_) | Self::TooLarge(_) | Self::LeaseLost => None,
         }
     }
+}
+
+/// Whether a write may be resent after an unknown outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Idempotence {
+    /// Resending is always safe (reads, upserts, guarded steps, DDL).
+    Idempotent,
+    /// The caller reconciles (reads what committed) before resending.
+    ReconcileFirst,
 }
 
 /// How one failed attempt is handled.
@@ -67,18 +88,7 @@ impl SendError {
 enum Failure {
     /// Nothing committed; resend the same request after a backoff.
     Retry(String),
-    Final(FinalFailure),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum FinalFailure {
-    Unknown(String),
-    TooLarge(String),
-    Rejected {
-        status: u16,
-        code: String,
-        message: String,
-    },
+    Final(SendError),
 }
 
 /// Classify an HTTP error response by status and Helix error code.
@@ -102,9 +112,9 @@ fn classify(status: StatusCode, body: &[u8]) -> Failure {
             | "payload_too_large"
             | "internal_planner_error",
         )
-        | (413, _) => Failure::Final(FinalFailure::TooLarge(detail)),
+        | (413, _) => Failure::Final(SendError::TooLarge(detail)),
         (400, "invalid_request_body") if message.contains("limit") => {
-            Failure::Final(FinalFailure::TooLarge(detail))
+            Failure::Final(SendError::TooLarge(detail))
         }
         (409 | 429, _) if retryable => Failure::Retry(detail),
         (429, "" | "rate_limited") => Failure::Retry(detail),
@@ -119,8 +129,8 @@ fn classify(status: StatusCode, body: &[u8]) -> Failure {
         (503, "writer_mode_required" | "database_closed" | "not_ready" | "unavailable") => {
             Failure::Retry(detail)
         }
-        (408 | 500 | 502 | 503 | 504, _) => Failure::Final(FinalFailure::Unknown(detail)),
-        (status, _) => Failure::Final(FinalFailure::Rejected {
+        (408 | 500 | 502 | 503 | 504, _) => Failure::Final(SendError::OutcomeUnknown(detail)),
+        (status, _) => Failure::Final(SendError::Rejected {
             status,
             code,
             message,
@@ -163,17 +173,6 @@ impl Sink {
         let _ = self.lease.set(lease);
     }
 
-    async fn fence(&self) -> Result<(), SendError> {
-        let Some(lease) = self.lease.get() else {
-            return Ok(());
-        };
-        lease.ensure().await.map_err(|err| SendError::Rejected {
-            status: 0,
-            code: "lease_lost".to_string(),
-            message: err.to_string(),
-        })
-    }
-
     /// Serialize a request to the JSON wire format.
     pub fn encode(request: &QueryRequest) -> Vec<u8> {
         serde_json::to_vec(request).expect("query requests always serialize")
@@ -181,15 +180,20 @@ impl Sink {
 
     /// Send one *idempotent* request (a read, a checkpoint upsert, an
     /// `if_not_exists` index DDL), retrying unknown outcomes until the retry
-    /// budget runs out: resending such a request is always safe.
+    /// budget runs out: resending such a request is always safe. Writes are
+    /// fenced.
     ///
     /// `durable: false` acks once applied in memory (self-hosted only; a crash
     /// may lose the newest acked writes, never a gap).
     pub async fn send(&self, request: &QueryRequest, durable: bool) -> Result<Value, SendError> {
-        if matches!(request.query(), helix_ast::prelude::BatchQuery::Write(_)) {
-            self.fence().await?;
-        }
-        self.send_unfenced(request, durable).await
+        let fenced = matches!(request.query(), helix_ast::prelude::BatchQuery::Write(_));
+        self.deliver(
+            Self::encode(request),
+            durable,
+            fenced,
+            Idempotence::Idempotent,
+        )
+        .await
     }
 
     /// [`Sink::send`] without the lease check (the lease's own requests).
@@ -198,30 +202,45 @@ impl Sink {
         request: &QueryRequest,
         durable: bool,
     ) -> Result<Value, SendError> {
-        let body = Self::encode(request);
-        let started = std::time::Instant::now();
-        loop {
-            match self.send_raw(body.clone(), durable).await {
-                Err(SendError::OutcomeUnknown(detail))
-                    if started.elapsed() < self.config.retry_budget =>
-                {
-                    tracing::warn!(%detail, "idempotent request outcome unknown; resending");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-                result => return result,
-            }
-        }
+        self.deliver(
+            Self::encode(request),
+            durable,
+            false,
+            Idempotence::Idempotent,
+        )
+        .await
     }
 
-    /// Send an already encoded request once. Unknown outcomes are returned to
-    /// the caller, which must reconcile before resending a non-idempotent write.
-    pub async fn send_bytes(&self, body: Vec<u8>, durable: bool) -> Result<Value, SendError> {
-        self.fence().await?;
-        self.send_raw(body, durable).await
+    /// Send an already encoded, fenced write. With
+    /// [`Idempotence::ReconcileFirst`], unknown outcomes are returned to the
+    /// caller, which must reconcile before resending.
+    pub async fn send_bytes(
+        &self,
+        body: Vec<u8>,
+        durable: bool,
+        idempotence: Idempotence,
+    ) -> Result<Value, SendError> {
+        self.deliver(body, durable, true, idempotence).await
     }
 
-    async fn send_raw(&self, body: Vec<u8>, durable: bool) -> Result<Value, SendError> {
-        let body = match self.config.gzip {
+    /// One unfenced attempt within `timeout`: no retries, so the request
+    /// carries the values it was built with (a renewal's fresh timestamp).
+    pub async fn send_once(
+        &self,
+        request: &QueryRequest,
+        timeout: Duration,
+    ) -> Result<Value, SendError> {
+        let body = self.compress(Self::encode(request));
+        self.attempt(&body, true, Some(timeout))
+            .await
+            .map_err(|failure| match failure {
+                Failure::Retry(detail) => SendError::OutcomeUnknown(detail),
+                Failure::Final(err) => err,
+            })
+    }
+
+    fn compress(&self, body: Vec<u8>) -> Vec<u8> {
+        match self.config.gzip {
             true => {
                 let mut encoder = flate2::write::GzEncoder::new(
                     Vec::with_capacity(body.len() / 4),
@@ -233,16 +252,63 @@ impl Sink {
                 encoder.finish().expect("writing to a Vec cannot fail")
             }
             false => body,
+        }
+    }
+
+    /// Check the lease before an attempt. A renewal that did not get through
+    /// is retried like a busy server.
+    async fn fence(&self) -> Result<(), Failure> {
+        let Some(lease) = self.lease.get() else {
+            return Ok(());
         };
+        match lease.ensure(self).await {
+            Ok(()) => Ok(()),
+            Err(crate::lease::LeaseError::Lost) => Err(Failure::Final(SendError::LeaseLost)),
+            Err(err @ crate::lease::LeaseError::Unconfirmed(_)) => {
+                Err(Failure::Retry(err.to_string()))
+            }
+        }
+    }
+
+    /// Send until committed, refused, or out of retry budget. Every attempt
+    /// of a fenced request is preceded by a lease check.
+    async fn deliver(
+        &self,
+        body: Vec<u8>,
+        durable: bool,
+        fenced: bool,
+        idempotence: Idempotence,
+    ) -> Result<Value, SendError> {
+        let body = self.compress(body);
         let started = std::time::Instant::now();
         let mut backoff = Duration::from_millis(100);
         loop {
-            let failure = match self.attempt(&body, durable).await {
-                Ok(value) => return Ok(value),
+            let checked = match fenced {
+                true => self.fence().await,
+                false => Ok(()),
+            };
+            let failure = match checked {
+                Ok(()) => match self.attempt(&body, durable, None).await {
+                    Ok(value) => return Ok(value),
+                    Err(failure) => failure,
+                },
                 Err(failure) => failure,
             };
+            // A refused or unresolved fenced write may have met the
+            // in-transaction fence (Helix reports that refusal as a query
+            // error): stop for good if another run owns the lease now.
+            if fenced
+                && matches!(
+                    failure,
+                    Failure::Final(SendError::Rejected { .. } | SendError::OutcomeUnknown(_))
+                )
+                && self.deposed().await
+            {
+                return Err(SendError::LeaseLost);
+            }
+            let within_budget = started.elapsed() < self.config.retry_budget;
             match failure {
-                Failure::Retry(detail) if started.elapsed() < self.config.retry_budget => {
+                Failure::Retry(detail) if within_budget => {
                     tracing::debug!(%detail, ?backoff, "retrying helix request");
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(10));
@@ -252,28 +318,35 @@ impl Sink {
                         "retry budget exhausted: {detail}"
                     )));
                 }
-                Failure::Final(FinalFailure::Unknown(detail)) => {
-                    return Err(SendError::OutcomeUnknown(detail));
+                Failure::Final(SendError::OutcomeUnknown(detail))
+                    if idempotence == Idempotence::Idempotent && within_budget =>
+                {
+                    tracing::warn!(%detail, "idempotent request outcome unknown; resending");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
-                Failure::Final(FinalFailure::TooLarge(detail)) => {
-                    return Err(SendError::TooLarge(detail));
-                }
-                Failure::Final(FinalFailure::Rejected {
-                    status,
-                    code,
-                    message,
-                }) => {
-                    return Err(SendError::Rejected {
-                        status,
-                        code,
-                        message,
-                    });
-                }
+                Failure::Final(err) => return Err(err),
             }
         }
     }
 
-    async fn attempt(&self, body: &[u8], durable: bool) -> Result<Value, Failure> {
+    /// Whether another run owns the lease now (one short read; `false` when
+    /// that read fails).
+    async fn deposed(&self) -> bool {
+        let Some(lease) = self.lease.get() else {
+            return false;
+        };
+        matches!(
+            lease.confirm(self).await,
+            Err(crate::lease::LeaseError::Lost)
+        )
+    }
+
+    async fn attempt(
+        &self,
+        body: &[u8],
+        durable: bool,
+        timeout: Option<Duration>,
+    ) -> Result<Value, Failure> {
         // Every read must see the migrator's own writes, so none may be
         // served by a lagging Helix Cloud reader replica.
         let mut request = self
@@ -294,21 +367,24 @@ impl Sink {
         if !durable {
             request = request.header("x-helix-await-durable", "false");
         }
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
         let response = match request.send().await {
             Ok(response) => response,
             // Never reached the server: nothing committed.
             Err(err) if err.is_connect() => return Err(Failure::Retry(err.to_string())),
-            Err(err) => return Err(Failure::Final(FinalFailure::Unknown(err.to_string()))),
+            Err(err) => return Err(Failure::Final(SendError::OutcomeUnknown(err.to_string()))),
         };
         let status = response.status();
         let bytes = response
             .bytes()
             .await
-            .map_err(|err| Failure::Final(FinalFailure::Unknown(err.to_string())))?;
+            .map_err(|err| Failure::Final(SendError::OutcomeUnknown(err.to_string())))?;
         match status.is_success() {
             true if bytes.is_empty() => Ok(Value::Null),
             true => serde_json::from_slice(&bytes).map_err(|err| {
-                Failure::Final(FinalFailure::Unknown(format!("bad response: {err}")))
+                Failure::Final(SendError::OutcomeUnknown(format!("bad response: {err}")))
             }),
             false => Err(classify(status, &bytes)),
         }
@@ -374,7 +450,7 @@ mod tests {
         );
         assert_eq!(
             failure,
-            Failure::Final(FinalFailure::Rejected {
+            Failure::Final(SendError::Rejected {
                 status: 409,
                 code: "unique_constraint_violation".into(),
                 message: "dup".into()
@@ -386,25 +462,25 @@ mod tests {
     fn size_limits_ask_for_a_split() {
         assert!(matches!(
             class(429, r#"{"error":"query_memory_limit_exceeded","msg":"x"}"#),
-            Failure::Final(FinalFailure::TooLarge(_))
+            Failure::Final(SendError::TooLarge(_))
         ));
         assert!(matches!(
             class(
                 400,
                 r#"{"error":"index_operation_batch_too_large","msg":"x"}"#
             ),
-            Failure::Final(FinalFailure::TooLarge(_))
+            Failure::Final(SendError::TooLarge(_))
         ));
         assert!(matches!(
             class(413, ""),
-            Failure::Final(FinalFailure::TooLarge(_))
+            Failure::Final(SendError::TooLarge(_))
         ));
         assert!(matches!(
             class(
                 400,
                 r#"{"error":"internal_planner_error","msg":"planner error: unsupported cascades plan: selected optimizer result root count did not match pending roots"}"#
             ),
-            Failure::Final(FinalFailure::TooLarge(_))
+            Failure::Final(SendError::TooLarge(_))
         ));
     }
 
@@ -413,7 +489,7 @@ mod tests {
         for status in [408, 500, 502, 504] {
             assert!(matches!(
                 class(status, r#"{"error":"query_deadline_exceeded","msg":"x"}"#),
-                Failure::Final(FinalFailure::Unknown(_))
+                Failure::Final(SendError::OutcomeUnknown(_))
             ));
         }
         assert!(matches!(
@@ -421,7 +497,7 @@ mod tests {
                 503,
                 r#"{"error":"writer_fenced_commit_outcome_unknown","msg":"x"}"#
             ),
-            Failure::Final(FinalFailure::Unknown(_))
+            Failure::Final(SendError::OutcomeUnknown(_))
         ));
     }
 
@@ -433,7 +509,7 @@ mod tests {
         ));
         assert!(matches!(
             class(503, r#"{"error":"backend_unavailable","msg":"x"}"#),
-            Failure::Final(FinalFailure::Unknown(_))
+            Failure::Final(SendError::OutcomeUnknown(_))
         ));
     }
 
@@ -447,8 +523,7 @@ mod tests {
 
     #[test]
     fn non_json_errors_keep_a_message() {
-        let Failure::Final(FinalFailure::Rejected { message, .. }) = class(400, "plain text")
-        else {
+        let Failure::Final(SendError::Rejected { message, .. }) = class(400, "plain text") else {
             panic!("400 must be a rejection");
         };
         assert_eq!(message, "plain text");
