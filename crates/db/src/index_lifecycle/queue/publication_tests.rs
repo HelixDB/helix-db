@@ -3424,7 +3424,11 @@ async fn a_substring_epoch_that_took_the_whole_queue_waits_before_the_next() {
     ));
     assert_eq!(publisher.scheduled_targets().0, 1);
     assert_eq!(ready(Instant::now()), NextTarget::Idle);
-    assert_eq!(publisher.scheduled_targets().0, 1, "a linger still running is kept");
+    assert_eq!(
+        publisher.scheduled_targets().0,
+        1,
+        "a linger still running is kept"
+    );
     assert_eq!(ready(Instant::now() + interval), NextTarget::Idle);
     assert_eq!(publisher.scheduled_targets().0, 0);
     db.close().await.unwrap();
