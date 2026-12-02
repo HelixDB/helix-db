@@ -17,6 +17,7 @@ pub mod indexes;
 pub mod lease;
 pub mod migrate;
 pub mod model;
+pub mod node_ids;
 pub mod requests;
 pub mod sink;
 pub mod snapshot;

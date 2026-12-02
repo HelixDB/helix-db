@@ -256,7 +256,7 @@ async fn main() -> anyhow::Result<ExitCode> {
                 stop_rx,
             )
             .await;
-            stats.report("final", &mut (started, [0; 4]));
+            stats.report("final", &mut (started, [0; 7]));
             reporter.abort();
             match result? {
                 Outcome::Finished => Ok(ExitCode::SUCCESS),

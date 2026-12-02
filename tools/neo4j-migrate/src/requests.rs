@@ -10,9 +10,9 @@
 use std::collections::BTreeMap;
 
 use helix_ast::prelude::{
-    g, read_batch, write_batch, BatchCondition, BatchEntry, EdgeRef, IndexSpec, NamedQuery, NodeId,
-    NodeRef, OnEdges, OnNodes, Predicate, PropertyValue, QueryRequest, Traversal, WriteBatch,
-    WriteEnabled,
+    g, read_batch, write_batch, BatchCondition, BatchEntry, DateTime, EdgeRef, IndexSpec,
+    NamedQuery, NodeId, NodeRef, ObjectFields, OnEdges, OnNodes, Predicate, PropertyInput,
+    PropertyValue, QueryParamType, QueryRequest, QueryValue, Traversal, WriteBatch, WriteEnabled,
 };
 
 use crate::model::{LabelPolicy, NodeRecord, Properties, RelRecord, NEO4J_ID};
@@ -158,22 +158,53 @@ fn props_vec(props: &Properties) -> Vec<(String, PropertyValue)> {
 
 /// Plain creates of snapshot nodes. Fails whole on a duplicate id, which the
 /// unique `(label, _neo4j_id)` index turns into `unique_constraint_violation`.
-pub fn create_nodes(fence: &Fence, policy: &LabelPolicy, nodes: &[NodeRecord]) -> QueryRequest {
-    let entries = nodes
-        .iter()
-        .map(|node| {
+/// Response: variable `n{i}` holds the new Helix id of `nodes[i]` (see
+/// [`created_ids`]).
+pub fn create_nodes<'a>(
+    fence: &Fence,
+    policy: &LabelPolicy,
+    nodes: impl IntoIterator<Item = &'a NodeRecord>,
+) -> QueryRequest {
+    let entries: Vec<BatchEntry> = nodes
+        .into_iter()
+        .enumerate()
+        .map(|(i, node)| {
             entry(
-                None,
+                Some(format!("n{i}")),
                 None,
                 g().add_n(
                     policy.primary(&node.labels),
                     props_vec(&policy.stored_properties(node)),
                 )
+                .id()
                 .into_ast(),
             )
         })
         .collect();
-    QueryRequest::write(fenced(fence, entries, Vec::new())).with_query_name("neo4j_migrate_nodes")
+    let returns = (0..entries.len()).map(|i| format!("n{i}")).collect();
+    QueryRequest::write(fenced(fence, entries, returns)).with_query_name("neo4j_migrate_nodes")
+}
+
+/// The Helix ids a [`create_nodes`] response reports, in request order; `None`
+/// where a variable is missing or not one id.
+///
+/// ```
+/// use helix_neo4j_migrate::requests::created_ids;
+/// let response = serde_json::json!({"n0": 7, "n1": [8], "n2": "9", "n3": [1, 2]});
+/// assert_eq!(created_ids(&response, 5), vec![Some(7), Some(8), Some(9), None, None]);
+/// ```
+pub fn created_ids(response: &serde_json::Value, count: usize) -> Vec<Option<NodeId>> {
+    (0..count)
+        .map(|i| {
+            let value = &response[format!("n{i}")];
+            let one = match value.as_array() {
+                Some(items) if items.len() == 1 => &items[0],
+                Some(_) => return None,
+                None => value,
+            };
+            one.as_u64().or_else(|| one.as_str()?.parse().ok())
+        })
+        .collect()
 }
 
 /// Ids grouped by Helix label (nodes) or relationship type (edges).
@@ -239,42 +270,207 @@ pub fn resolve_nodes(ids: &IdsByLabel) -> QueryRequest {
     QueryRequest::read(batch.returning(names)).with_query_name("neo4j_migrate_resolve_nodes")
 }
 
+/// The typed `for_each_param` field a property value travels in, when that
+/// field stores it exactly as its literal would. Arrays, maps, bytes, null and
+/// non-finite floats only travel as literals: a parameter array is stored as a
+/// generic array, not as `f32_array` and the like. So do `±f32::MAX`, whose
+/// shortest JSON form reads back as an f64 just above the f32 range, and
+/// datetimes whose RFC 3339 text does not parse back (years outside 0-9999).
+fn scalar_param(value: &PropertyValue) -> Option<(QueryParamType, QueryValue)> {
+    match value {
+        PropertyValue::Bool(v) => Some((QueryParamType::Bool, QueryValue::Bool(*v))),
+        PropertyValue::I64(v) => Some((QueryParamType::I64, QueryValue::I64(*v))),
+        PropertyValue::F64(v) if v.is_finite() => Some((QueryParamType::F64, QueryValue::F64(*v))),
+        PropertyValue::F32(v) if v.is_finite() && v.abs() < f32::MAX => {
+            Some((QueryParamType::F32, QueryValue::F32(*v)))
+        }
+        PropertyValue::String(v) => Some((QueryParamType::String, QueryValue::String(v.clone()))),
+        // Typed datetime parameters travel as RFC 3339 text.
+        PropertyValue::DateTime(ms) => DateTime::from_millis(*ms)
+            .to_rfc3339()
+            .and_then(|text| DateTime::parse_rfc3339(&text).ok())
+            .filter(|parsed| parsed.millis() == *ms)
+            .map(|_| (QueryParamType::DateTime, QueryValue::DateTime(*ms))),
+        PropertyValue::Null
+        | PropertyValue::F64(_)
+        | PropertyValue::F32(_)
+        | PropertyValue::Bytes(_)
+        | PropertyValue::I64Array(_)
+        | PropertyValue::F64Array(_)
+        | PropertyValue::F32Array(_)
+        | PropertyValue::StringArray(_)
+        | PropertyValue::Array(_)
+        | PropertyValue::Object(_) => None,
+    }
+}
+
 /// Create snapshot edges between already-resolved Helix node ids. `guarded`
 /// skips each edge whose id already exists, checked in the same transaction.
+///
+/// Unguarded edges whose properties are all scalars go in one
+/// `for_each_param` entry per relationship type and property signature, so
+/// Helix plans each group once instead of once per edge; any other edge is a
+/// literal entry of its own.
+///
+/// ```
+/// use helix_neo4j_migrate::model::{Endpoint, Properties, RelRecord};
+/// use helix_neo4j_migrate::requests::{create_edges, Fence};
+/// use helix_ast::prelude::PropertyValue;
+/// let rel = |id: &str, w: PropertyValue| RelRecord {
+///     element_id: id.into(),
+///     rel_type: "KNOWS".into(),
+///     start: Endpoint { element_id: "a".into(), labels: vec![] },
+///     end: Endpoint { element_id: "b".into(), labels: vec![] },
+///     properties: Properties::from([("w".to_string(), w)]),
+/// };
+/// let (a, b, c) = (
+///     rel("r1", PropertyValue::I64(1)),
+///     rel("r2", PropertyValue::I64(2)),
+///     rel("r3", PropertyValue::F32Array(vec![0.5])),
+/// );
+/// let fence = Fence { state_key: "neo4j".into(), owner: "me".into() };
+/// let edges = [(&a, 1, 2), (&b, 2, 3), (&c, 3, 1)];
+/// let body = serde_json::to_value(create_edges(&fence, &edges, false)).unwrap();
+/// let entries = body["query"]["write"]["entries"].as_array().unwrap();
+/// // The two fence entries, one planned group for the two scalar edges, one
+/// // literal for the array edge.
+/// assert_eq!(entries.len(), 2 + 2);
+/// assert_eq!(body["parameters"]["g0"].as_array().unwrap().len(), 2);
+/// ```
 pub fn create_edges(
     fence: &Fence,
     edges: &[(&RelRecord, NodeId, NodeId)],
     guarded: bool,
 ) -> QueryRequest {
-    let entries = edges
-        .iter()
-        .enumerate()
-        .flat_map(|(i, (rel, from, to))| {
+    type Signature = (String, Vec<(String, QueryParamType)>);
+    let mut groups: Vec<(Signature, Vec<QueryValue>)> = Vec::new();
+    // Group index by relationship type and `name:type` field list.
+    let mut group_of: BTreeMap<(String, Vec<String>), usize> = BTreeMap::new();
+    let mut entries = Vec::new();
+    for (i, (rel, from, to)) in edges.iter().enumerate() {
+        let props = edge_properties(rel);
+        let params: Option<Vec<(String, QueryParamType, QueryValue)>> = match guarded {
+            true => None,
+            false => props
+                .iter()
+                .map(|(k, v)| scalar_param(v).map(|(ty, value)| (k.clone(), ty, value)))
+                .collect(),
+        };
+        let Some(params) = params else {
             let create = g()
                 .n(NodeRef::id(*from))
-                .add_e(
-                    rel.rel_type.as_str(),
-                    NodeRef::id(*to),
-                    props_vec(&edge_properties(rel)),
-                )
+                .add_e(rel.rel_type.as_str(), NodeRef::id(*to), props_vec(&props))
                 .into_ast();
             match guarded {
-                false => vec![entry(None, None, create)],
+                false => entries.push(entry(None, None, create)),
                 true => {
                     let existing = format!("e{i}");
-                    vec![
-                        entry(
-                            Some(existing.clone()),
-                            None,
-                            lookup_edge(&rel.rel_type, &rel.element_id).into_ast(),
-                        ),
-                        entry(None, Some(BatchCondition::VarEmpty(existing)), create),
-                    ]
+                    entries.push(entry(
+                        Some(existing.clone()),
+                        None,
+                        lookup_edge(&rel.rel_type, &rel.element_id).into_ast(),
+                    ));
+                    entries.push(entry(
+                        None,
+                        Some(BatchCondition::VarEmpty(existing)),
+                        create,
+                    ));
                 }
             }
-        })
-        .collect();
-    QueryRequest::write(fenced(fence, entries, Vec::new())).with_query_name("neo4j_migrate_edges")
+            continue;
+        };
+        let signature: Signature = (
+            rel.rel_type.clone(),
+            params
+                .iter()
+                .map(|(k, ty, _)| (k.clone(), ty.clone()))
+                .collect(),
+        );
+        // Ids fit i64: Helix allocates them from zero.
+        let row = QueryValue::Object(
+            [
+                ("f".to_string(), QueryValue::I64(*from as i64)),
+                ("t".to_string(), QueryValue::I64(*to as i64)),
+            ]
+            .into_iter()
+            .chain(
+                params
+                    .into_iter()
+                    .enumerate()
+                    .map(|(j, (_, _, value))| (format!("p{j}"), value)),
+            )
+            .collect(),
+        );
+        let key = (
+            signature.0.clone(),
+            signature
+                .1
+                .iter()
+                .map(|(k, ty)| format!("{k}:{ty}"))
+                .collect(),
+        );
+        match group_of.get(&key) {
+            Some(&index) => groups[index].1.push(row),
+            None => {
+                group_of.insert(key, groups.len());
+                groups.push((signature, vec![row]));
+            }
+        }
+    }
+    let mut request_params = Vec::new();
+    for (g_index, ((rel_type, fields), rows)) in groups.into_iter().enumerate() {
+        let param = format!("g{g_index}");
+        let body = WriteBatch {
+            entries: vec![entry(
+                None,
+                None,
+                g().n(NodeRef::param("f"))
+                    .add_e(
+                        rel_type.as_str(),
+                        NodeRef::param("t"),
+                        fields
+                            .iter()
+                            .enumerate()
+                            .map(|(j, (k, _))| (k.clone(), PropertyInput::param(format!("p{j}"))))
+                            .collect(),
+                    )
+                    .into_ast(),
+            )],
+            returns: Vec::new(),
+        };
+        entries.push(BatchEntry::ForEach {
+            param: param.clone(),
+            body: body.entries,
+        });
+        let row_type = ObjectFields::new(
+            [
+                ("f".to_string(), QueryParamType::I64),
+                ("t".to_string(), QueryParamType::I64),
+            ]
+            .into_iter()
+            .chain(
+                fields
+                    .into_iter()
+                    .enumerate()
+                    .map(|(j, (_, ty))| (format!("p{j}"), ty)),
+            ),
+        )
+        .expect("field names are distinct and non-empty");
+        request_params.push((
+            param,
+            QueryParamType::Array(Box::new(QueryParamType::Record(row_type))),
+            QueryValue::Array(rows),
+        ));
+    }
+    request_params.into_iter().fold(
+        QueryRequest::write(fenced(fence, entries, Vec::new()))
+            .with_query_name("neo4j_migrate_edges"),
+        |request, (name, ty, value)| {
+            request
+                .with_typed_parameter(name, ty, value)
+                .expect("rows match the declared row type")
+        },
+    )
 }
 
 /// Properties an edge is stored with: its own plus its element id.
@@ -861,6 +1057,145 @@ mod tests {
         assert!(text.contains("\"f32_array\":[0.5,-0.25]"), "{text}");
         assert!(text.contains("\"_neo4j_id\""), "{text}");
         assert!(text.contains("\"Doc\""), "{text}");
+    }
+
+    fn rel(id: &str, rel_type: &str, props: Vec<(&str, PropertyValue)>) -> RelRecord {
+        RelRecord {
+            element_id: id.into(),
+            rel_type: rel_type.into(),
+            start: Endpoint {
+                element_id: "4:db:1".into(),
+                labels: vec!["P".into()],
+            },
+            end: Endpoint {
+                element_id: "4:db:2".into(),
+                labels: vec!["P".into()],
+            },
+            properties: props.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+        }
+    }
+
+    #[test]
+    fn scalar_edges_group_by_type_and_signature() {
+        let rels = [
+            rel("r1", "KNOWS", vec![("since", PropertyValue::I64(1))]),
+            rel("r2", "KNOWS", vec![("since", PropertyValue::I64(2))]),
+            // Same key, other type: its own group.
+            rel(
+                "r3",
+                "KNOWS",
+                vec![("since", PropertyValue::String("x".into()))],
+            ),
+            rel(
+                "r4",
+                "CITES",
+                vec![("at", PropertyValue::DateTime(86_400_000))],
+            ),
+            rel(
+                "r5",
+                "CITES",
+                vec![("at", PropertyValue::DateTime(86_400_000))],
+            ),
+            // The last and first instants RFC 3339 text holds, and the largest
+            // f32 below the max.
+            rel(
+                "r6",
+                "SPAN",
+                vec![("at", PropertyValue::DateTime(253_402_300_799_999))],
+            ),
+            rel(
+                "r7",
+                "SPAN",
+                vec![("at", PropertyValue::DateTime(-62_167_219_200_000))],
+            ),
+            rel(
+                "r8",
+                "F32",
+                vec![("f", PropertyValue::F32(f32::MAX.next_down()))],
+            ),
+        ];
+        let edges: Vec<_> = rels
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r, i as u64, 9))
+            .collect();
+        let body = json(&create_edges(&fence(), &edges, false));
+        let entries = &body["query"]["write"]["entries"].as_array().unwrap()[GATE..];
+        assert_eq!(entries.len(), 5, "{body}");
+        assert!(
+            entries.iter().all(|e| e.get("for_each").is_some()),
+            "{body}"
+        );
+        let g0 = body["parameters"]["g0"].as_array().unwrap();
+        assert_eq!(g0.len(), 2);
+        assert_eq!(g0[1]["f"], 1);
+        assert_eq!(g0[1]["t"], 9);
+        // Keys are sorted: `_neo4j_id` before `since`.
+        assert_eq!(g0[1]["p0"], "r2");
+        assert_eq!(g0[1]["p1"], 2);
+        assert_eq!(
+            body["parameters"]["g2"][0]["p1"],
+            "1970-01-02T00:00:00.000Z"
+        );
+        let types = body["parameter_types"].to_string();
+        assert!(types.contains("date_time"), "{types}");
+        let add = entries[0]["for_each"]["body"][0].to_string();
+        assert!(
+            add.contains("\"KNOWS\"") && add.contains("\"since\""),
+            "{add}"
+        );
+    }
+
+    #[test]
+    fn non_scalar_and_guarded_edges_stay_literal() {
+        let rels = [
+            rel(
+                "r1",
+                "KNOWS",
+                vec![("v", PropertyValue::F32Array(vec![0.5]))],
+            ),
+            rel("r2", "KNOWS", vec![("w", PropertyValue::F64(f64::NAN))]),
+            rel("r3", "KNOWS", vec![("n", PropertyValue::Null)]),
+            rel("r4", "KNOWS", vec![("b", PropertyValue::Bytes(vec![1]))]),
+            rel(
+                "r5",
+                "KNOWS",
+                vec![("d", PropertyValue::DateTime(i64::MAX))],
+            ),
+            rel(
+                "r6",
+                "KNOWS",
+                vec![("s", PropertyValue::StringArray(vec![]))],
+            ),
+            // Years 10000 and -1: their RFC 3339 text does not parse back.
+            rel(
+                "r8",
+                "KNOWS",
+                vec![("d", PropertyValue::DateTime(253_402_300_800_000))],
+            ),
+            rel(
+                "r9",
+                "KNOWS",
+                vec![("d", PropertyValue::DateTime(-62_198_755_200_000))],
+            ),
+            // Their shortest JSON reads back outside the f32 range.
+            rel("r10", "KNOWS", vec![("f", PropertyValue::F32(f32::MAX))]),
+            rel("r11", "KNOWS", vec![("f", PropertyValue::F32(f32::MIN))]),
+        ];
+        let edges: Vec<_> = rels.iter().map(|r| (r, 1, 2)).collect();
+        let body = json(&create_edges(&fence(), &edges, false));
+        let entries = &body["query"]["write"]["entries"].as_array().unwrap()[GATE..];
+        assert_eq!(entries.len(), rels.len());
+        assert!(entries.iter().all(|e| e.get("query").is_some()), "{body}");
+        assert!(body.get("parameters").is_none());
+        assert!(body.to_string().contains("\"f32_array\":[0.5]"));
+
+        let scalar = rel("r7", "KNOWS", vec![("since", PropertyValue::I64(1))]);
+        let body = json(&create_edges(&fence(), &[(&scalar, 1, 2)], true));
+        let entries = &body["query"]["write"]["entries"].as_array().unwrap()[GATE..];
+        // lookup, then the create guarded on it
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1]["query"]["condition"]["var_empty"], "e0");
     }
 
     #[test]
