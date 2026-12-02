@@ -188,7 +188,7 @@ SDK workflow for the release commit using `npm publish <tarball> --access public
 Then verify a fresh registry install with:
 
 ```sh
-node scripts/package-smoke.mjs --package @helix-db/helix-db@4.0.0
+node scripts/package-smoke.mjs --package @helix-db/helix-db@4.1.0
 ```
 
 ## Parameter Schemas

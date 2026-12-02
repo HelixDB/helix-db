@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// `package.json`; exact pins prevent a warm cache and a cold install from
 /// evaluating different query-envelope implementations.
 pub(crate) const SDK_PACKAGE: &str = "@helix-db/helix-db";
-pub(crate) const SDK_VERSION: &str = "4.0.0";
+pub(crate) const SDK_VERSION: &str = "4.1.0";
 const VERSION_MARKER: &str = ".sdk-version";
 const INSTALL_LOCK: &str = ".ts-runtime-install-lock";
 const INSTALL_WAIT_TIMEOUT: Duration = Duration::from_secs(30);

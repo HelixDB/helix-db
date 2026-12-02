@@ -16,7 +16,7 @@ Everything in the DSL is designed to be composed inside those batch chains. You 
 Add the crate under `[dependencies]`:
 
 ```toml
-helix-db = "4.0.0"
+helix-db = "4.1.0"
 ```
 
 The crate is published under the name `helix-db` and its library is imported as `helix_db`. For shorter query code, bring the curated builder API into scope:
