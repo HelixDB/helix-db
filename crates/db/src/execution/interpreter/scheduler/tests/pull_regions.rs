@@ -120,8 +120,9 @@ async fn mixed_pull_stages_preserve_order_demand_and_atomic_variable_publication
         .await
         .unwrap();
         // The left limit stops after its filter's first batch of one row;
-        // the right filter's second batch also pulls the corrupt row, whose
-        // record it never reads because the limit is met before it.
+        // the right filter's second batch of two also pulls the corrupt row,
+        // whose error follows the last row the limit takes, so the limit
+        // never raises it.
         assert_eq!(ctx.pull_work.snapshot().source_visits, 4);
         assert_eq!(ctx.variables.get(&named("seen")), Some(&expected));
         assert_eq!(

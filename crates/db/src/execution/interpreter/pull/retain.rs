@@ -6,25 +6,29 @@
 //! - Rows keep their input order, duplicates, paths, bindings and sacks, and
 //!   a row is kept exactly when the dispatch operator would keep it.
 //! - Input rows are pulled and decided in batches whose stored records are
-//!   read with one multi-get (see
-//!   [`ExecutionContext::retain_batch`]), never one point read per row. The
-//!   first batch holds one row and each next one [`BATCH_GROWTH`] times more,
-//!   up to [`RECORD_BATCH_ROWS`] (1, 8, 64, 256), so a small downstream
-//!   window reads few input rows and records while a long read reaches full
-//!   batches after three.
+//!   read with one multi-get (see [`ExecutionContext::retain_batch`]), never
+//!   one point read per row. The first batch holds one row, whose record is
+//!   read with a point get, and each next one twice as many, up to
+//!   [`RECORD_BATCH_ROWS`] (1, 2, 4, ..., 256). A window that needs the
+//!   first `n` input rows therefore pulls fewer than `2n` and reads their
+//!   records in about `log2 n` round trips, and a long read reaches full
+//!   batches after eight.
+//! - Under a row-memory budget every batch holds one row, so the cursor holds
+//!   one record at a time, as per-row evaluation does, and never fails a
+//!   budget that per-row evaluation fits.
 //! - Errors keep their per-row order: rows kept before the first failing row
 //!   of a batch, or before an input error, are emitted first, and the error
 //!   is raised only when the consumer asks for the next row. A consumer that
-//!   stops earlier never sees it, as with per-row evaluation.
+//!   stops earlier never sees it, as with per-row evaluation. A row's error
+//!   precedes the input error that ended its batch, since per-row evaluation
+//!   decides the row before pulling further input. Only a read error of the
+//!   batch's multi-get (storage, deadline) fails before the batch's rows.
 //! - Index membership resolves its set on the first node row it decides; see
 //!   [`stream::MembershipCursor`].
 use super::*;
 
 /// Rows of the largest batch, shared with dispatch record batches.
 const RECORD_BATCH_ROWS: usize = stream::RECORD_BATCH_ROWS;
-
-/// Factor by which each batch pulls more input rows than the last.
-const BATCH_GROWTH: usize = 8;
 
 /// Which rows a retain cursor keeps.
 pub(super) enum Rule<'a> {
@@ -94,10 +98,10 @@ impl<'a> Retain<'a> {
                 (Ok(()), Ok(false)) => After::Done,
             };
             self.kept = kept.into_iter();
-            self.batch_rows = self
-                .batch_rows
-                .saturating_mul(BATCH_GROWTH)
-                .min(RECORD_BATCH_ROWS);
+            self.batch_rows = match ctx.row_memory {
+                Some(_) => 1,
+                None => self.batch_rows.saturating_mul(2).min(RECORD_BATCH_ROWS),
+            };
             ctx.check_execution_deadline()?;
         }
     }

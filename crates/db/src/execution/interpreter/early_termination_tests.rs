@@ -137,14 +137,13 @@ async fn windows_count_matches_at_their_own_position() {
     for name in ["other", "match", "other", "match", "match"] {
         ids.push(test_support::add_user(&db, name).await);
     }
-    // A filter reads its first row's record alone and then up to eight rows'
-    // records in one batch, so a window past the first row reads the rest of
-    // these five.
+    // A filter reads its first row's record alone and then batches of two
+    // and four rows, so a window reads fewer than twice the rows it needs.
     for (ops, expected, reads) in [
         (
             vec![source(), filter_name("match"), limit(1)],
             vec![ids[1]],
-            5,
+            3,
         ),
         (vec![source(), limit(1), filter_name("match")], vec![], 1),
         (
@@ -412,7 +411,7 @@ async fn count_and_exists_stop_their_filtered_input() {
             .unwrap(),
             expected
         );
-        // The filter's first batch holds one row and its second the rest.
+        // The filter's first batch holds one row and its second the other two.
         assert_eq!(ctx.projection_read_snapshot().property_gets, 3);
     }
     for input in [

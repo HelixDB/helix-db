@@ -4,8 +4,8 @@ use super::*;
 use helix_ast::expr::Predicate;
 use helix_ast::value::PropertyValue;
 
-/// Rows of the first four batches: 1, 8, 64 and 256.
-const FIRST_FOUR_BATCHES: usize = 1 + 8 + 64 + RECORD_BATCH_ROWS;
+/// Rows of the growing batches before the first full one: 1, 2, 4, ..., 128.
+const GROWING_ROWS: usize = RECORD_BATCH_ROWS - 1;
 
 struct Fixture {
     db: crate::HelixDB,
@@ -109,13 +109,14 @@ fn errors(error: Option<HelixDbError>) -> Option<String> {
 }
 
 #[tokio::test]
-async fn filtered_counts_read_records_in_growing_batches_without_point_reads() {
-    let resources = FIRST_FOUR_BATCHES + 2 * RECORD_BATCH_ROWS;
+async fn filtered_counts_read_records_in_growing_batches() {
+    // The label bitmap holds `unset` too, so the rows end on a full batch.
+    let rows = GROWING_ROWS + 2 * RECORD_BATCH_ROWS;
+    let resources = rows - 1;
     let fixture = fixture("pull-retain-count-batches", resources).await;
-    // The label bitmap holds `unset` too.
-    let rows = resources + 1;
-    // 1, 8, 64, then full batches.
-    let batches = 3 + (rows - (1 + 8 + 64)).div_ceil(RECORD_BATCH_ROWS);
+    // The first row's record is a point get; seven growing and two full
+    // batches each read theirs with one multi-get.
+    let batches = 7 + 2;
     let label = || {
         Box::new(exec::ExecCountCursorPlan::NodeLabelBitmap(
             test_support::name("Resource"),
@@ -155,7 +156,7 @@ async fn filtered_counts_read_records_in_growing_batches_without_point_reads() {
         let work = ctx.pull_work.snapshot();
         assert_eq!(
             (work.raw_gets, work.multi_gets, work.multi_get_keys),
-            (0, batches, rows),
+            (1, batches, rows - 1),
             "{plan:?}"
         );
         assert_eq!(ctx.projection_read_snapshot().property_gets, rows);
@@ -177,10 +178,10 @@ async fn filtered_counts_read_records_in_growing_batches_without_point_reads() {
         1
     );
     let work = ctx.pull_work.snapshot();
-    // Batches of one and then eight rows.
+    // Two batches of one row each read their record with a point get.
     assert_eq!(
         (work.raw_gets, work.multi_gets, work.multi_get_keys),
-        (0, 2, 2)
+        (2, 0, 0)
     );
     ctx.close_request_read_view().unwrap();
     fixture.db.close().await.unwrap();
@@ -195,9 +196,10 @@ async fn short_pulls_read_only_their_first_batches() {
         .iter()
         .map(|id| ExecutionRow::current(ElementRef::Node(*id)))
         .collect::<Vec<_>>();
-    // Every other row matches: the first poll reads one record, the second
-    // the next batch of eight, and two batches serve four rows.
-    for (take, gets, keys) in [(1, 1, 1), (2, 2, 9), (5, 2, 9), (6, 3, 73)] {
+    // Every other row matches: the first poll reads one record with a point
+    // get, the next batches two, four and eight records, so a window never
+    // pulls twice the rows it needs.
+    for (take, gets, keys) in [(1, 0, 0), (2, 1, 2), (3, 2, 6), (4, 2, 6), (5, 3, 14)] {
         let mut ctx = request(&fixture.db, context::ParamBindings::default()).await;
         let mut retain = filter_over(materialized(nodes.clone()), &equal);
         let (rows, error) = pull(&mut ctx, &mut retain, take).await;
@@ -214,13 +216,14 @@ async fn short_pulls_read_only_their_first_batches() {
         let work = ctx.pull_work.snapshot();
         assert_eq!(
             (work.raw_gets, work.multi_gets, work.multi_get_keys),
-            (0, gets, keys),
+            (1, gets, keys),
             "take {take}"
         );
         ctx.close_request_read_view().unwrap();
     }
 
-    // Wired into a region, a limit and an existence check read one record.
+    // Wired into a region, a limit and an existence check read one record,
+    // with a point get.
     let ids = fixture.resources.clone();
     let params = || {
         context::ParamBindings::default().with_value(
@@ -277,7 +280,7 @@ async fn short_pulls_read_only_their_first_batches() {
         .await
         .unwrap();
         assert_eq!(ctx.projection_read_snapshot().property_gets, 1);
-        assert_eq!(ctx.pull_work.snapshot().raw_gets, 0);
+        assert_eq!(ctx.pull_work.snapshot().raw_gets, 1);
         let value = ctx
             .finish(plan.root(), &exec::ExecutableReturns::None)
             .unwrap()
@@ -321,7 +324,7 @@ async fn batched_pulls_keep_exactly_the_rows_of_per_row_evaluation() {
     let input = pattern
         .iter()
         .cycle()
-        .take(FIRST_FOUR_BATCHES + RECORD_BATCH_ROWS + 7)
+        .take(GROWING_ROWS + 2 * RECORD_BATCH_ROWS + 7)
         .cloned()
         .collect::<Vec<_>>();
     let id = i64::try_from(fixture.resources[2]).unwrap();
@@ -373,8 +376,8 @@ async fn errors_follow_the_rows_kept_before_them() {
         Predicate::eq("region", "x"),
         Predicate::eq_param("region", "unbound"),
     ]));
-    // Three kept rows, then the failure in the second batch, then rows a
-    // per-row pull would never reach.
+    // Three kept rows in the first two batches, then the failure first in
+    // the third, then rows a per-row pull would never reach.
     let mut input = vec![row(x), row(x), row(x), row(y)];
     input.extend(std::iter::repeat_n(row(x), 2 * RECORD_BATCH_ROWS));
     let mut ctx = request(&fixture.db, context::ParamBindings::default()).await;
@@ -467,4 +470,119 @@ async fn corrupt_records_fail_only_the_pulls_that_reach_them() {
     );
     ctx.close_request_read_view().unwrap();
     fixture.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_row_error_precedes_the_input_error_that_ended_its_batch() {
+    let fixture = fixture("pull-retain-stacked-errors", 2).await;
+    let [x, y] = fixture.resources[..] else {
+        unreachable!("two resources");
+    };
+    let row = |id| ExecutionRow::current(ElementRef::Node(id));
+    // The inner filter keeps `x` and region-less rows and fails on `y`; the
+    // outer keeps `x` and fails on region-less rows.
+    let inner = predicate(Predicate::or(vec![
+        Predicate::eq("region", "x"),
+        Predicate::is_null("region"),
+        Predicate::eq_param("region", "inner_unbound"),
+    ]));
+    let outer = predicate(Predicate::or(vec![
+        Predicate::eq("region", "x"),
+        Predicate::eq_param("region", "outer_unbound"),
+    ]));
+    // The outer's second batch pulls the region-less row and then the
+    // inner's error on `y`, which per-row evaluation never reaches.
+    let mut input = vec![row(x), row(fixture.unset), row(y)];
+    input.extend(std::iter::repeat_n(row(x), 8));
+    let mut ctx = request(&fixture.db, context::ParamBindings::default()).await;
+    let (inner_kept, inner_error) = per_row(&ctx, &input, &inner).await;
+    assert_eq!(inner_kept, input[..2]);
+    let (expected, outer_error) = per_row(&ctx, &inner_kept, &outer).await;
+    assert_eq!(expected, input[..1]);
+    let (inner_error, outer_error) = (errors(inner_error), errors(outer_error));
+    assert!(inner_error.is_some() && outer_error.is_some());
+    assert_ne!(inner_error, outer_error);
+
+    let mut stacked = materialized(Vec::new());
+    stacked.node = Node::Retain(filter_over(materialized(input), &inner));
+    let mut retain = filter_over(stacked, &outer);
+    let (rows, error) = pull(&mut ctx, &mut retain, usize::MAX).await;
+    assert_eq!(rows, expected);
+    assert_eq!(errors(error), outer_error);
+    ctx.close_request_read_view().unwrap();
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn row_memory_budgets_hold_as_per_row_evaluation_does() {
+    const RECORDS: usize = 40;
+    const BLOB: usize = 2048;
+    let db = test_support::open_db("pull-retain-row-budget").await;
+    let mut nodes = Vec::with_capacity(RECORDS);
+    for _ in 0..RECORDS {
+        let id = test_support::add_node_with_properties(
+            &db,
+            "Resource",
+            vec![
+                ("region", PropertyValue::from("x")),
+                ("blob", PropertyValue::String("b".repeat(BLOB))),
+            ],
+        )
+        .await;
+        nodes.push(ExecutionRow::current(ElementRef::Node(id)));
+    }
+    let equal = predicate(Predicate::eq("region", "x"));
+    let count = exec::ExecCountCursorPlan::Filter {
+        input: Box::new(exec::ExecCountCursorPlan::NodeLabelBitmap(
+            test_support::name("Resource"),
+        )),
+        predicate: equal.clone(),
+    };
+    // Six records fit, the whole batch does not.
+    let tight = 6 * BLOB;
+    for limit in [tight, 64 * 1024 * 1024] {
+        // A pull filter reads one record at a time with point gets, so it
+        // fits the budget per-row evaluation fits and peaks as it does.
+        let mut ctx = request(&db, context::ParamBindings::default()).await;
+        let budget = crate::query_resources::Budget::new(limit);
+        ctx.row_memory = Some(budget.clone());
+        assert_eq!(
+            ctx.pull_count_cardinality(&count, &mut None, 0, None)
+                .await
+                .unwrap(),
+            RECORDS
+        );
+        let work = ctx.pull_work.snapshot();
+        assert_eq!(
+            (work.raw_gets, work.multi_gets),
+            (RECORDS, 0),
+            "limit {limit}"
+        );
+        assert!(budget.peak() < 2 * BLOB, "limit {limit}: {}", budget.peak());
+        ctx.close_request_read_view().unwrap();
+
+        // Dispatch reads its batch with one multi-get, which fails the tight
+        // budget instead of being read again row by row.
+        let mut ctx = request(&db, context::ParamBindings::default()).await;
+        ctx.row_memory = Some(crate::query_resources::Budget::new(limit));
+        let filtered = ctx
+            .filter(ExecutionValue::Stream(nodes.clone()), &equal)
+            .await;
+        let work = ctx.pull_work.snapshot();
+        assert_eq!(
+            (work.raw_gets, work.multi_gets, work.multi_get_keys),
+            (0, 1, RECORDS),
+            "limit {limit}"
+        );
+        match filtered {
+            Err(HelixDbError::QueryMemoryLimitExceeded) => assert_eq!(limit, tight),
+            Ok(kept) => {
+                assert_ne!(limit, tight);
+                assert_eq!(kept, ExecutionValue::Stream(nodes.clone()));
+            }
+            Err(error) => panic!("limit {limit}: {error}"),
+        }
+        ctx.close_request_read_view().unwrap();
+    }
+    db.close().await.unwrap();
 }
