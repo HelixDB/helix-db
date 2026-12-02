@@ -314,6 +314,59 @@ async fn a_take_against_a_changed_heartbeat_takes_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_take_that_hits_the_unique_index_waits_instead_of_failing() {
+    let helix = Helix::start("unique-take").await;
+    let sink = helix.sink();
+    Ensurer::default().ensure_state_index(&sink).await.unwrap();
+    let node = |label: &str, props: Vec<(&str, PropertyValue)>| {
+        QueryRequest::write(write_batch().var_as("n", g().add_n(label, props)))
+    };
+    // What a racing first take leaves visible: its lease node, before the
+    // heartbeat this run reads.
+    sink.send_unfenced(
+        &node(
+            requests::LEASE_LABEL,
+            vec![
+                (requests::STATE_KEY, PropertyValue::String(KEY.into())),
+                ("owner", PropertyValue::String("other".into())),
+            ],
+        ),
+        true,
+    )
+    .await
+    .unwrap();
+    let acquiring = tokio::spawn({
+        let sink = sink.clone();
+        async move { Lease::acquire(&sink, KEY).await }
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !acquiring.is_finished(),
+        "a lost first take must not fail the run"
+    );
+    // The other run's heartbeat appears, long stale: this run takes over.
+    sink.send_unfenced(
+        &node(
+            requests::HEARTBEAT_LABEL,
+            vec![
+                (requests::STATE_KEY, PropertyValue::String(KEY.into())),
+                ("owner", PropertyValue::String("other".into())),
+                ("heartbeat_ms", PropertyValue::I64(0)),
+            ],
+        ),
+        true,
+    )
+    .await
+    .unwrap();
+    let lease = tokio::time::timeout(Duration::from_secs(20), acquiring)
+        .await
+        .expect("acquired after the heartbeat appeared")
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease_row(&sink).await["lease"][0]["owner"], lease.owner());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_released_lease_is_taken_at_once() {
     let helix = Helix::start("release").await;
     let sink = helix.sink();

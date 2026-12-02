@@ -135,12 +135,22 @@ impl Lease {
                 None => {}
             }
             let sent = Instant::now();
-            let response = sink
+            let taken = sink
                 .send_unfenced(
                     &requests::take_lease(state_key, &owner, now_ms(), &seen),
                     true,
                 )
-                .await?;
+                .await;
+            let response = match taken {
+                Ok(response) => response,
+                // Two first takes created the same lease node: the other won.
+                Err(err) if err.code() == Some("unique_constraint_violation") => {
+                    tracing::info!("another migrator took the lease first");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
             if count(&response, "held") == 0 {
                 tracing::info!("another migrator took the lease first");
                 continue;
