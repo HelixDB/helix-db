@@ -43,7 +43,10 @@ docker run --rm \
 ```
 
 On Kubernetes (or a Helix Cloud cluster), run it as a Job next to the database.
-Run only one migrator per `--state-key`.
+One migrator per `--state-key` writes at a time (see "Guarantees"); a second
+one waits. `run` exits 0 only when the migration is finished (without
+`--follow`: caught up; with `--follow`: stopped after cutover). Any earlier
+stop, such as a SIGTERM from a node drain, exits 75 so the Job restarts it.
 
 ```yaml
 apiVersion: batch/v1
@@ -68,7 +71,8 @@ spec:
 2. Set Neo4j read-only: `ALTER DATABASE neo4j SET ACCESS READ ONLY`.
 3. Run `helix-neo4j-migrate status` until `pending_cdc_events` is `0`, which
    means every change has been replayed. Then stop the migrator with SIGTERM
-   or ctrl-c. It finishes the current batch first.
+   or ctrl-c. It finishes the current batch, checks that the source is
+   read-only with nothing pending, releases its lease and exits 0 (else 75).
 4. Run `helix-neo4j-migrate verify --full`, or `--sample N` on very large
    graphs.
    - It checks counts per label and per type.
@@ -92,7 +96,8 @@ owner, dead letters and pending events.
 | node | node under one label; `_neo4j_id` = `elementId` (unique index per label) |
 | several labels | the first `--label-priority` match, else the alphabetically first label; all labels go in `_neo4j_labels` |
 | relationship | edge of the same type; `_neo4j_id` = `elementId` (edge equality index) |
-| float list of 64 or more elements, or a `--vector-properties` name | compact `f32_array` |
+| property a Neo4j vector index covers, or a `--vector-properties` name | compact `f32_array` |
+| with `--vector-min-dims N` (off by default): any float list of N or more | compact `f32_array` |
 | DateTime, LocalDateTime, Date | `date_time` (UTC epoch ms; Date at midnight UTC) |
 | Time, LocalTime, Duration | ISO-8601 string |
 | Point | `{srid, x, y[, z]}` object |
@@ -104,6 +109,16 @@ immutable).
 
 ## Guarantees
 
+- **One writer.** A lease (a lease node and a heartbeat node next to the
+  checkpoint) names the migrator allowed to write. Taking it is a
+  compare-and-set, so two runs started together elect one. Every write
+  transaction first reads the lease node and fails as a whole unless this
+  run is the owner, so a migrator that was paused, partitioned or slow
+  cannot commit after another took over: no stale replay, no checkpoint
+  rolled back. A successor waits until the owner's heartbeat is 180 s old,
+  or takes a released lease at once.
+- **Fixed conversions.** The label policy and the vector settings are stored
+  in the checkpoint. Resumes and `verify` convert exactly as the first run did.
 - **No lost or duplicated changes.** C0 is captured before the first read, and
   every replay step is idempotent:
   - creates check whether the entity exists first;
@@ -122,7 +137,8 @@ immutable).
 
 If Helix refuses a CDC event outright, the event is stored as a
 `_HelixMigrationRejected` node (cursor, steps, error) and replay moves on
-instead of wedging. This happens when a value breaks a mirrored index, such as
+instead of wedging. An event too large for one transaction is applied in
+chunks; if any chunk is refused, the whole event is dead-lettered. This happens when a value breaks a mirrored index, such as
 a vector of the wrong length; the `cdc_rejected` counter counts these events.
 A mirrored index build that blocks on such data is aborted with an error log.
 
@@ -146,6 +162,7 @@ compared exactly, with zero dead letters. All 28 pass (2026-12-01).
 | Helix down 11 min (past the 10 min retry budget) | relationships | migrator exits; restart it |
 | Helix disk full | replay | none; nothing dead-lettered |
 | Paused migrator plus a second one (lease takeover, and resume before takeover) | relationships | the stale one stops writing |
+| Two migrators started together | start | one writes, the other waits |
 | Cutover: read-only, drain to 0 pending, `finalize` twice | after the snapshot | none |
 | New checkpoint against an already-loaded Helix | after a full run | refused; with `--allow-existing-data`, reconciles without duplicates |
 
