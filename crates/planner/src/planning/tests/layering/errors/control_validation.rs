@@ -76,6 +76,69 @@ fn repeat_emit_predicate_requires_after_emit_mode() {
     }
 }
 
+/// The repeat count and emit mode are checked before the `until` and `emit_if`
+/// predicates are specialized, so an invalid predicate never hides them.
+#[test]
+fn repeat_count_and_emit_mode_errors_precede_predicate_errors() {
+    let invalid_predicate = Predicate::eq_param("x", "");
+    let plan = |config: RepeatConfig| {
+        plan_read_checked(
+            &read_batch().var_as("invalid", g().n(NodeRef::all()).repeat(config)),
+            &PlannerContext::default(),
+        )
+        .unwrap_err()
+    };
+    let config = |times, until, emit, emit_predicate| RepeatConfig {
+        traversal: sub().out(Some("FOLLOWS")),
+        times,
+        until,
+        emit,
+        emit_predicate,
+        max_depth: 5,
+    };
+
+    assert_eq!(
+        plan(config(
+            Some(0),
+            Some(invalid_predicate.clone()),
+            EmitBehavior::None,
+            None
+        )),
+        PlannerError::InvalidRepeatCount {
+            field: RepeatCountField::Times,
+            actual: 0,
+        }
+    );
+    for emit in [EmitBehavior::None, EmitBehavior::Before, EmitBehavior::All] {
+        assert_eq!(
+            plan(config(None, None, emit, Some(invalid_predicate.clone()))),
+            PlannerError::InvalidRepeatEmit { emit }
+        );
+    }
+    // A valid count and emit mode still surface the predicate's own error.
+    for config in [
+        config(
+            Some(2),
+            Some(invalid_predicate.clone()),
+            EmitBehavior::None,
+            None,
+        ),
+        config(
+            None,
+            None,
+            EmitBehavior::After,
+            Some(invalid_predicate.clone()),
+        ),
+    ] {
+        assert_eq!(
+            plan(config),
+            PlannerError::InvalidEmptyName {
+                field: NameField::Param
+            }
+        );
+    }
+}
+
 #[test]
 fn repeat_counts_reject_zero_literals_from_raw_ast() {
     assert_eq!(

@@ -27,21 +27,29 @@ pub(super) fn repeat_from_ast(
                 NativeAstScope::SubTraversal,
             )?;
             // Bound parameters in `until` and `emit_if` are specialized like a
-            // `where` filter's, so an invalid bound pattern fails planning.
-            let specialize = |predicate: &Option<helix_ast::expr::Predicate>| {
-                predicate
-                    .as_ref()
-                    .map(|predicate| parameter_specialization::predicate(ctx, predicate))
-                    .transpose()
+            // `where` filter's, so an invalid bound pattern fails planning. The
+            // contracts call this only after checking `times` and the emit mode.
+            let plan_predicate = |predicate: &helix_ast::expr::Predicate| -> Result<
+                ir::PredicatePlan,
+                error::PlannerError,
+            > {
+                Ok(ir::PredicatePlan::new(parameter_specialization::predicate(
+                    ctx, predicate,
+                )?)?)
             };
             ScopedRepeatRoot::Repeat(Box::new(logical::RootRepeat::new(
                 input,
                 ir::RepeatPlan {
                     body: Box::new(body),
-                    stop: flow_contracts::repeat_stop(config.times, specialize(&config.until)?)?,
+                    stop: flow_contracts::repeat_stop(
+                        config.times,
+                        config.until.as_ref(),
+                        plan_predicate,
+                    )?,
                     emit: flow_contracts::repeat_emit(
                         config.emit,
-                        specialize(&config.emit_predicate)?,
+                        config.emit_predicate.as_ref(),
+                        plan_predicate,
                     )?,
                     max_depth: std::num::NonZeroUsize::new(config.max_depth).ok_or(
                         error::PlannerError::InvalidRepeatCount {
