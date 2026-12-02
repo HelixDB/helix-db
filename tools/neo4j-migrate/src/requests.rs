@@ -19,8 +19,80 @@ use crate::model::{LabelPolicy, NodeRecord, Properties, RelRecord, NEO4J_ID};
 
 /// Label of the node that holds the migration's checkpoint.
 pub const STATE_LABEL: &str = "_HelixMigration";
-/// Unique key property of the checkpoint node.
+/// Unique key property of the checkpoint, lease and heartbeat nodes.
 pub const STATE_KEY: &str = "key";
+/// Label of the node naming the migrator allowed to write (`owner`). Only a
+/// lease take or release writes it, so the fence every write batch reads
+/// never conflicts with checkpoints or renewals.
+pub const LEASE_LABEL: &str = "_HelixMigrationLease";
+/// Label of the node the lease owner renews (`owner`, `heartbeat_ms`).
+pub const HEARTBEAT_LABEL: &str = "_HelixMigrationHeartbeat";
+/// Label of the node and edge a refused fence tries to create; never committed.
+pub const FENCE_LABEL: &str = "_HelixMigrationFence";
+
+/// Proof of lease ownership that every data write carries (see
+/// [`fence_entries`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fence {
+    pub state_key: String,
+    pub owner: String,
+}
+
+fn keyed(label: &str, state_key: &str) -> Traversal<OnNodes> {
+    g().n_with_label_where(
+        label,
+        Predicate::eq(STATE_KEY, PropertyValue::String(state_key.to_string())),
+    )
+}
+
+fn owned(label: &str, state_key: &str, owner: &str) -> Traversal<OnNodes> {
+    g().n_with_label_where(
+        label,
+        Predicate::and(vec![
+            Predicate::eq(STATE_KEY, PropertyValue::String(state_key.to_string())),
+            Predicate::eq("owner", PropertyValue::String(owner.to_string())),
+        ]),
+    )
+}
+
+/// The first entries of every data write: they fail the whole transaction
+/// unless `fence.owner` holds the lease.
+///
+/// `fence` holds the lease node only while this migrator owns it. When it is
+/// empty, the second entry creates a node and adds an edge from it to
+/// `fence`; Helix refuses an edge without a target ("addE() requires at least
+/// one target vertex"), so the transaction rolls back whole, that node
+/// included. The owner is read inside the transaction: a takeover committed
+/// before it refuses the batch, and one committing while it runs conflicts
+/// with it (serializable isolation).
+pub fn fence_entries(fence: &Fence) -> [BatchEntry; 2] {
+    [
+        entry(
+            Some("fence".to_string()),
+            None,
+            owned(LEASE_LABEL, &fence.state_key, &fence.owner).into_ast(),
+        ),
+        entry(
+            None,
+            Some(BatchCondition::VarEmpty("fence".to_string())),
+            g().add_n(FENCE_LABEL, Vec::<(String, PropertyValue)>::new())
+                .add_e(
+                    FENCE_LABEL,
+                    NodeRef::var("fence"),
+                    Vec::<(String, PropertyValue)>::new(),
+                )
+                .into_ast(),
+        ),
+    ]
+}
+
+/// A write batch of `entries` behind the fence.
+fn fenced(fence: &Fence, entries: Vec<BatchEntry>, returns: Vec<String>) -> WriteBatch {
+    WriteBatch {
+        entries: fence_entries(fence).into_iter().chain(entries).collect(),
+        returns,
+    }
+}
 
 /// One idempotent step of a CDC replay batch. See `cdc::plan_steps`.
 #[derive(Debug, Clone, PartialEq)]
@@ -86,7 +158,7 @@ fn props_vec(props: &Properties) -> Vec<(String, PropertyValue)> {
 
 /// Plain creates of snapshot nodes. Fails whole on a duplicate id, which the
 /// unique `(label, _neo4j_id)` index turns into `unique_constraint_violation`.
-pub fn create_nodes(policy: &LabelPolicy, nodes: &[NodeRecord]) -> QueryRequest {
+pub fn create_nodes(fence: &Fence, policy: &LabelPolicy, nodes: &[NodeRecord]) -> QueryRequest {
     let entries = nodes
         .iter()
         .map(|node| {
@@ -101,11 +173,7 @@ pub fn create_nodes(policy: &LabelPolicy, nodes: &[NodeRecord]) -> QueryRequest 
             )
         })
         .collect();
-    QueryRequest::write(WriteBatch {
-        entries,
-        returns: Vec::new(),
-    })
-    .with_query_name("neo4j_migrate_nodes")
+    QueryRequest::write(fenced(fence, entries, Vec::new())).with_query_name("neo4j_migrate_nodes")
 }
 
 /// Ids grouped by Helix label (nodes) or relationship type (edges).
@@ -173,7 +241,11 @@ pub fn resolve_nodes(ids: &IdsByLabel) -> QueryRequest {
 
 /// Create snapshot edges between already-resolved Helix node ids. `guarded`
 /// skips each edge whose id already exists, checked in the same transaction.
-pub fn create_edges(edges: &[(&RelRecord, NodeId, NodeId)], guarded: bool) -> QueryRequest {
+pub fn create_edges(
+    fence: &Fence,
+    edges: &[(&RelRecord, NodeId, NodeId)],
+    guarded: bool,
+) -> QueryRequest {
     let entries = edges
         .iter()
         .enumerate()
@@ -202,11 +274,7 @@ pub fn create_edges(edges: &[(&RelRecord, NodeId, NodeId)], guarded: bool) -> Qu
             }
         })
         .collect();
-    QueryRequest::write(WriteBatch {
-        entries,
-        returns: Vec::new(),
-    })
-    .with_query_name("neo4j_migrate_edges")
+    QueryRequest::write(fenced(fence, entries, Vec::new())).with_query_name("neo4j_migrate_edges")
 }
 
 /// Properties an edge is stored with: its own plus its element id.
@@ -251,7 +319,7 @@ fn apply_edge_changes(
 /// checkpoint cursor. Committing data and cursor together makes replay
 /// exactly-once; requests without a cursor must only hold idempotent steps of
 /// an event whose cursor commits later.
-pub fn replay(steps: &[Step], state_key: &str, cursor: Option<&str>) -> QueryRequest {
+pub fn replay(fence: &Fence, steps: &[Step], cursor: Option<&str>) -> QueryRequest {
     let mut entries = Vec::new();
     let mut var = 0usize;
     let mut fresh = || {
@@ -363,12 +431,12 @@ pub fn replay(steps: &[Step], state_key: &str, cursor: Option<&str>) -> QueryReq
     }
     let returns = match cursor {
         Some(cursor) => {
-            entries.extend(cursor_entries(&fresh(), state_key, cursor));
+            entries.extend(cursor_entries(&fresh(), &fence.state_key, cursor));
             vec!["cursor".to_string()]
         }
         None => Vec::new(),
     };
-    QueryRequest::write(WriteBatch { entries, returns }).with_query_name("neo4j_migrate_cdc")
+    QueryRequest::write(fenced(fence, entries, returns)).with_query_name("neo4j_migrate_cdc")
 }
 
 /// Entries that move the stored CDC cursor; the `cursor` variable holds the
@@ -378,11 +446,7 @@ fn cursor_entries(var: &str, state_key: &str, cursor: &str) -> [BatchEntry; 2] {
         entry(
             Some(var.to_string()),
             None,
-            g().n_with_label_where(
-                STATE_LABEL,
-                Predicate::eq(STATE_KEY, PropertyValue::String(state_key.to_string())),
-            )
-            .into_ast(),
+            keyed(STATE_LABEL, state_key).into_ast(),
         ),
         entry(
             Some("cursor".to_string()),
@@ -399,14 +463,14 @@ fn cursor_entries(var: &str, state_key: &str, cursor: &str) -> [BatchEntry; 2] {
 pub const REJECTED_LABEL: &str = "_HelixMigrationRejected";
 
 /// Record a CDC event Helix refused and move the cursor past it, atomically.
-pub fn reject(state_key: &str, cursor: &str, steps: &str, error: &str) -> QueryRequest {
+pub fn reject(fence: &Fence, cursor: &str, steps: &str, error: &str) -> QueryRequest {
     let mut entries = vec![entry(
         None,
         None,
         g().add_n(
             REJECTED_LABEL,
             vec![
-                ("state_key", PropertyValue::String(state_key.to_string())),
+                ("state_key", PropertyValue::String(fence.state_key.clone())),
                 ("cursor", PropertyValue::String(cursor.to_string())),
                 ("steps", PropertyValue::String(steps.to_string())),
                 ("error", PropertyValue::String(error.to_string())),
@@ -414,12 +478,9 @@ pub fn reject(state_key: &str, cursor: &str, steps: &str, error: &str) -> QueryR
         )
         .into_ast(),
     )];
-    entries.extend(cursor_entries("state", state_key, cursor));
-    QueryRequest::write(WriteBatch {
-        entries,
-        returns: vec!["cursor".to_string()],
-    })
-    .with_query_name("neo4j_migrate_reject")
+    entries.extend(cursor_entries("state", &fence.state_key, cursor));
+    QueryRequest::write(fenced(fence, entries, vec!["cursor".to_string()]))
+        .with_query_name("neo4j_migrate_reject")
 }
 
 fn apply_node_changes_from(
@@ -513,24 +574,22 @@ pub fn read_state(state_key: &str) -> QueryRequest {
         read_batch()
             .var_as(
                 "state",
-                g().n_with_label_where(
-                    STATE_LABEL,
-                    Predicate::eq(STATE_KEY, PropertyValue::String(state_key.to_string())),
-                )
-                .value_map(Some(vec!["state", "cdc_cursor"])),
+                keyed(STATE_LABEL, state_key).value_map(Some(vec!["state", "cdc_cursor"])),
             )
             .returning(["state"]),
     )
     .with_query_name("neo4j_migrate_read_state")
 }
 
-/// Create or overwrite the checkpoint document (not the CDC cursor, which only
-/// replay batches move).
-pub fn write_state(state_key: &str, state_json: &str, cursor: Option<&str>) -> QueryRequest {
-    let key = PropertyValue::String(state_key.to_string());
+/// Create or overwrite the checkpoint document, and the CDC cursor when given
+/// (otherwise only replay batches move it).
+pub fn write_state(fence: &Fence, state_json: &str, cursor: Option<&str>) -> QueryRequest {
     let json = PropertyValue::String(state_json.to_string());
     let mut create = vec![
-        (STATE_KEY.to_string(), key),
+        (
+            STATE_KEY.to_string(),
+            PropertyValue::String(fence.state_key.clone()),
+        ),
         ("state".to_string(), json.clone()),
     ];
     let mut update = g().n(NodeRef::var("existing")).set_property("state", json);
@@ -539,78 +598,124 @@ pub fn write_state(state_key: &str, state_json: &str, cursor: Option<&str>) -> Q
         create.push(("cdc_cursor".to_string(), cursor.clone()));
         update = update.set_property("cdc_cursor", cursor);
     }
-    QueryRequest::write(
-        write_batch()
-            .var_as(
-                "existing",
-                g().n_with_label_where(
-                    STATE_LABEL,
-                    Predicate::eq(STATE_KEY, PropertyValue::String(state_key.to_string())),
-                ),
-            )
-            .var_as_if(
-                "created",
-                BatchCondition::VarEmpty("existing".into()),
-                g().add_n(STATE_LABEL, create),
-            )
-            .var_as_if(
-                "updated",
-                BatchCondition::VarNotEmpty("existing".into()),
-                update,
-            ),
-    )
-    .with_query_name("neo4j_migrate_write_state")
+    let entries = vec![
+        entry(
+            Some("existing".to_string()),
+            None,
+            keyed(STATE_LABEL, &fence.state_key).into_ast(),
+        ),
+        entry(
+            None,
+            Some(BatchCondition::VarEmpty("existing".into())),
+            g().add_n(STATE_LABEL, create).into_ast(),
+        ),
+        entry(
+            None,
+            Some(BatchCondition::VarNotEmpty("existing".into())),
+            update.into_ast(),
+        ),
+    ];
+    QueryRequest::write(fenced(fence, entries, Vec::new()))
+        .with_query_name("neo4j_migrate_write_state")
 }
 
-fn state_node(state_key: &str) -> Traversal<OnNodes> {
-    g().n_with_label_where(
-        STATE_LABEL,
-        Predicate::eq(STATE_KEY, PropertyValue::String(state_key.to_string())),
-    )
-}
-
-/// Read the lease (`lease`: zero or one row with `owner`, `heartbeat_ms`).
+/// Read the lease. Response: `lease` (the gate node: `owner`) and `heartbeat`
+/// (`owner`, `heartbeat_ms`), zero or one row each.
 pub fn read_lease(state_key: &str) -> QueryRequest {
     QueryRequest::read(
         read_batch()
             .var_as(
                 "lease",
-                state_node(state_key).value_map(Some(vec!["owner", "heartbeat_ms"])),
+                keyed(LEASE_LABEL, state_key).value_map(Some(vec!["owner"])),
             )
-            .returning(["lease"]),
+            .var_as(
+                "heartbeat",
+                keyed(HEARTBEAT_LABEL, state_key).value_map(Some(vec!["owner", "heartbeat_ms"])),
+            )
+            .returning(["lease", "heartbeat"]),
     )
     .with_query_name("neo4j_migrate_read_lease")
 }
 
-/// Take the lease unconditionally, creating the checkpoint node if needed.
-pub fn take_lease(state_key: &str, owner: &str, now_ms: i64) -> QueryRequest {
-    let owner = PropertyValue::String(owner.to_string());
+/// The heartbeat a lease take expects to replace, as last read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Seen {
+    /// No lease was ever taken under this key.
+    Nothing,
+    /// The heartbeat node, with its owner and heartbeat (absent once released).
+    Heartbeat {
+        owner: Option<String>,
+        heartbeat_ms: Option<i64>,
+    },
+}
+
+/// Take the lease if it is still exactly as `seen` (compare-and-set), in one
+/// transaction. Response variable `held`: 1 if `owner` holds the lease
+/// afterwards, else 0. Two takers that saw the same value conflict, so at most
+/// one wins; a resend after an unknown outcome also reports 1.
+pub fn take_lease(state_key: &str, owner: &str, now_ms: i64, seen: &Seen) -> QueryRequest {
+    let key = PropertyValue::String(state_key.to_string());
+    let owner_value = PropertyValue::String(owner.to_string());
     let now = PropertyValue::I64(now_ms);
-    QueryRequest::write(
-        write_batch()
-            .var_as("existing", state_node(state_key))
+    let batch = match seen {
+        Seen::Nothing => write_batch()
+            .var_as("existing", keyed(HEARTBEAT_LABEL, state_key))
             .var_as_if(
                 "created",
                 BatchCondition::VarEmpty("existing".into()),
                 g().add_n(
-                    STATE_LABEL,
+                    HEARTBEAT_LABEL,
                     vec![
-                        (
-                            STATE_KEY.to_string(),
-                            PropertyValue::String(state_key.to_string()),
-                        ),
-                        ("owner".to_string(), owner.clone()),
-                        ("heartbeat_ms".to_string(), now.clone()),
+                        (STATE_KEY, key.clone()),
+                        ("owner", owner_value.clone()),
+                        ("heartbeat_ms", now),
                     ],
                 ),
             )
             .var_as_if(
-                "updated",
-                BatchCondition::VarNotEmpty("existing".into()),
-                g().n(NodeRef::var("existing"))
-                    .set_property("owner", owner)
-                    .set_property("heartbeat_ms", now),
+                "gate",
+                BatchCondition::VarEmpty("existing".into()),
+                g().add_n(LEASE_LABEL, vec![(STATE_KEY, key), ("owner", owner_value)]),
             ),
+        Seen::Heartbeat {
+            owner: seen_owner,
+            heartbeat_ms,
+        } => {
+            let same = |property: &str, value: Option<PropertyValue>| match value {
+                Some(value) => Predicate::eq(property, value),
+                None => Predicate::is_null(property),
+            };
+            write_batch()
+                .var_as(
+                    "expected",
+                    g().n_with_label_where(
+                        HEARTBEAT_LABEL,
+                        Predicate::and(vec![
+                            Predicate::eq(STATE_KEY, key),
+                            same("owner", seen_owner.clone().map(PropertyValue::String)),
+                            same("heartbeat_ms", heartbeat_ms.map(PropertyValue::I64)),
+                        ]),
+                    ),
+                )
+                .var_as("gate", keyed(LEASE_LABEL, state_key))
+                .var_as(
+                    "taken",
+                    g().n(NodeRef::var("expected"))
+                        .set_property("owner", owner_value.clone())
+                        .set_property("heartbeat_ms", now),
+                )
+                .var_as_if(
+                    "moved",
+                    BatchCondition::VarNotEmpty("expected".into()),
+                    g().n(NodeRef::var("gate"))
+                        .set_property("owner", owner_value),
+                )
+        }
+    };
+    QueryRequest::write(
+        batch
+            .var_as("held", owned(HEARTBEAT_LABEL, state_key, owner).count())
+            .returning(["held"]),
     )
     .with_query_name("neo4j_migrate_take_lease")
 }
@@ -619,16 +724,7 @@ pub fn take_lease(state_key: &str, owner: &str, now_ms: i64) -> QueryRequest {
 pub fn renew_lease(state_key: &str, owner: &str, now_ms: i64) -> QueryRequest {
     QueryRequest::write(
         write_batch()
-            .var_as(
-                "mine",
-                g().n_with_label_where(
-                    STATE_LABEL,
-                    Predicate::and(vec![
-                        Predicate::eq(STATE_KEY, PropertyValue::String(state_key.to_string())),
-                        Predicate::eq("owner", PropertyValue::String(owner.to_string())),
-                    ]),
-                ),
-            )
+            .var_as("mine", owned(HEARTBEAT_LABEL, state_key, owner))
             .var_as(
                 "renewed",
                 g().n(NodeRef::var("mine"))
@@ -638,6 +734,24 @@ pub fn renew_lease(state_key: &str, owner: &str, now_ms: i64) -> QueryRequest {
             .returning(["renewed"]),
     )
     .with_query_name("neo4j_migrate_renew_lease")
+}
+
+/// Give the lease up if `owner` holds it, so the next run takes it at once.
+pub fn release_lease(state_key: &str, owner: &str) -> QueryRequest {
+    QueryRequest::write(
+        write_batch()
+            .var_as(
+                "heartbeat",
+                owned(HEARTBEAT_LABEL, state_key, owner)
+                    .remove_property("owner")
+                    .remove_property("heartbeat_ms"),
+            )
+            .var_as(
+                "gate",
+                owned(LEASE_LABEL, state_key, owner).remove_property("owner"),
+            ),
+    )
+    .with_query_name("neo4j_migrate_release_lease")
 }
 
 /// Whether any node exists under a label (`any`: 0 or 1).
@@ -717,6 +831,16 @@ mod tests {
         serde_json::to_value(request).unwrap()
     }
 
+    fn fence() -> Fence {
+        Fence {
+            state_key: "neo4j".into(),
+            owner: "me".into(),
+        }
+    }
+
+    /// Entries every fenced batch starts with.
+    const GATE: usize = 2;
+
     fn node() -> NodeRecord {
         NodeRecord {
             element_id: "4:db:1".into(),
@@ -731,8 +855,8 @@ mod tests {
     #[test]
     fn node_creates_carry_typed_literals() {
         let policy = LabelPolicy::new(vec![], "Node".into());
-        let body = json(&create_nodes(&policy, &[node()]));
-        let add = &body["query"]["write"]["entries"][0]["query"]["root"];
+        let body = json(&create_nodes(&fence(), &policy, &[node()]));
+        let add = &body["query"]["write"]["entries"][GATE]["query"]["root"];
         let text = add.to_string();
         assert!(text.contains("\"f32_array\":[0.5,-0.25]"), "{text}");
         assert!(text.contains("\"_neo4j_id\""), "{text}");
@@ -745,11 +869,11 @@ mod tests {
             label: "Doc".into(),
             element_id: "4:db:1".into(),
         }];
-        let body = json(&replay(&steps, "neo4j", Some("CURSOR")));
+        let body = json(&replay(&fence(), &steps, Some("CURSOR")));
         let entries = body["query"]["write"]["entries"].as_array().unwrap();
-        // lookup, guarded drop, state lookup, cursor write
-        assert_eq!(entries.len(), 4);
-        assert!(entries[3].to_string().contains("CURSOR"));
+        // fence, lookup, guarded drop, state lookup, cursor write
+        assert_eq!(entries.len(), GATE + 4);
+        assert!(entries[GATE + 3].to_string().contains("CURSOR"));
         assert_eq!(body["query"]["write"]["returns"][0], "cursor");
     }
 
@@ -777,9 +901,9 @@ mod tests {
             set: Properties::from([("w".to_string(), PropertyValue::I64(1))]),
             remove: vec!["old".into()],
         }];
-        let body = json(&replay(&steps, "neo4j", Some("C")));
+        let body = json(&replay(&fence(), &steps, Some("C")));
         let entries = body["query"]["write"]["entries"].as_array().unwrap();
-        let conditions: Vec<_> = entries
+        let conditions: Vec<_> = entries[GATE..]
             .iter()
             .map(|e| e["query"]["condition"].clone())
             .collect();
@@ -799,11 +923,11 @@ mod tests {
             set: Properties::new(),
             remove: vec![],
         }];
-        let body = json(&replay(&steps, "neo4j", Some("C")));
-        // lookup, guarded create, state lookup, cursor write
+        let body = json(&replay(&fence(), &steps, Some("C")));
+        // fence, lookup, guarded create, state lookup, cursor write
         assert_eq!(
             body["query"]["write"]["entries"].as_array().unwrap().len(),
-            4
+            GATE + 4
         );
     }
 
@@ -816,7 +940,59 @@ mod tests {
             set: Properties::new(),
             remove: vec!["a".into(), "b".into()],
         }];
-        let text = json(&replay(&steps, "neo4j", Some("C"))).to_string();
+        let text = json(&replay(&fence(), &steps, Some("C"))).to_string();
         assert_eq!(text.matches("remove_property").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn every_data_write_starts_with_the_fence() {
+        let policy = LabelPolicy::new(vec![], "Node".into());
+        let fence = fence();
+        let requests = [
+            create_nodes(&fence, &policy, &[node()]),
+            create_edges(&fence, &[], true),
+            replay(&fence, &[], Some("C")),
+            replay(&fence, &[], None),
+            reject(&fence, "C", "[]", "e"),
+            write_state(&fence, "{}", None),
+        ];
+        let gate = fence_entries(&fence).map(|e| serde_json::to_value(e).unwrap());
+        for request in &requests {
+            let body = json(request);
+            let entries = body["query"]["write"]["entries"].as_array().unwrap();
+            assert_eq!(&entries[..GATE], &gate, "{body}");
+        }
+    }
+
+    #[test]
+    fn the_fence_reads_this_owner_and_fails_only_when_absent() {
+        let [lookup, refuse] = fence_entries(&fence()).map(|e| serde_json::to_value(e).unwrap());
+        let text = lookup.to_string();
+        assert!(
+            text.contains(LEASE_LABEL) && text.contains("\"me\""),
+            "{text}"
+        );
+        assert_eq!(lookup["query"]["name"], "fence");
+        assert_eq!(refuse["query"]["condition"]["var_empty"], "fence");
+        let text = refuse.to_string();
+        assert!(text.contains(FENCE_LABEL), "{text}");
+    }
+
+    #[test]
+    fn lease_takes_compare_the_heartbeat_they_saw() {
+        let seen = Seen::Heartbeat {
+            owner: Some("old".into()),
+            heartbeat_ms: Some(42),
+        };
+        let text = json(&take_lease("neo4j", "me", 7, &seen)).to_string();
+        assert!(text.contains("\"old\"") && text.contains("42"), "{text}");
+        let released = Seen::Heartbeat {
+            owner: None,
+            heartbeat_ms: None,
+        };
+        let text = json(&take_lease("neo4j", "me", 7, &released)).to_string();
+        assert_eq!(text.matches("is_null").count(), 2, "{text}");
+        let body = json(&take_lease("neo4j", "me", 7, &Seen::Nothing));
+        assert_eq!(body["query"]["write"]["returns"][0], "held");
     }
 }

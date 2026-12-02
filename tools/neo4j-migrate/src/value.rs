@@ -58,7 +58,7 @@ pub enum ConvertError {
 /// assert!(policy.is_vector(&[], "other", 128, true));
 /// assert!(!policy.is_vector(&[], "other", 8, true));
 /// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VectorPolicy {
     min_dims: usize,
     forced: BTreeSet<(String, String)>,

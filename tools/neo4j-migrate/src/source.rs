@@ -132,6 +132,26 @@ impl Source {
         }
     }
 
+    /// Convert float lists by `vectors` from now on (the checkpoint's policy).
+    pub fn set_vectors(&mut self, vectors: VectorPolicy) {
+        self.vectors = vectors;
+    }
+
+    /// Whether the source database is read-only on every server that hosts
+    /// it: the cutover state (`ALTER DATABASE .. SET ACCESS READ ONLY`).
+    pub async fn read_only(&self) -> anyhow::Result<bool> {
+        let rows = self
+            .rows(
+                query("SHOW DATABASES YIELD name, access WHERE name = $db RETURN access")
+                    .param("db", self.config.database.clone()),
+            )
+            .await?;
+        Ok(!rows.is_empty()
+            && rows
+                .iter()
+                .all(|row| row.get::<String>("access").is_ok_and(|a| a == "read-only")))
+    }
+
     async fn rows(&self, q: neo4rs::Query) -> anyhow::Result<Vec<Row>> {
         let mut stream = self.graph.execute(q).await?;
         let mut rows = Vec::new();

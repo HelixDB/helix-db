@@ -127,10 +127,14 @@ pub struct MigrationState {
     pub indexes_mirrored: bool,
     /// How nodes get their single Helix label; fixed for the whole migration.
     pub labels: crate::model::LabelPolicy,
+    /// Which float lists become f32 vectors (including properties a Neo4j
+    /// vector index covered at the start); fixed for the whole migration, so
+    /// every resume and `verify` converts the same way.
+    pub vectors: crate::value::VectorPolicy,
 }
 
 /// Version of [`MigrationState`]'s layout.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 
 impl MigrationState {
     pub fn to_json(&self) -> String {
@@ -173,6 +177,11 @@ mod tests {
             rels: RangeProgress::new(9000, 1000),
             indexes_mirrored: false,
             labels: crate::model::LabelPolicy::new(vec!["A".into()], "Node".into()),
+            vectors: {
+                let mut vectors = crate::value::VectorPolicy::new(0);
+                vectors.force("Doc".into(), "embedding".into());
+                vectors
+            },
         };
         state.nodes.done.insert(0);
         state.nodes.dispatched = 3;
@@ -184,7 +193,8 @@ mod tests {
         let text = r#"{"format":99,"source_database_id":"","capture":"none","range_size":1,
             "phase":"nodes","nodes":{"total":0,"done":[],"dispatched":0},
             "rels":{"total":0,"done":[],"dispatched":0},"indexes_mirrored":false,
-            "labels":{"priority":[],"unlabeled":"Node"}}"#;
+            "labels":{"priority":[],"unlabeled":"Node"},
+            "vectors":{"min_dims":0,"forced":[]}}"#;
         assert!(MigrationState::from_json(text).is_err());
     }
 
