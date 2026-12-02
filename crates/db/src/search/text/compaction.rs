@@ -28,7 +28,7 @@ use crate::index_lifecycle::work::SplitPruning;
 
 use super::materialize_split_ref_to_file;
 use super::overlay_directory::OverlayDirectory;
-use super::split::{build_split_bundle, open_split_directory_from_file};
+use super::split::{build_split_bundle, map_split_directory_from_file};
 use super::{
     lookup_schema_fields, register_analyzers, TextSplitRef, UnpublishedTextSplit, META_JSON_FILE,
 };
@@ -98,18 +98,17 @@ impl PreparedTextBuildCompaction {
         self,
         live_versions: HashMap<u64, u64>,
     ) -> Result<Option<UnpublishedTextSplit>, TextBuildCompactionError> {
-        let merged_split = tokio::task::spawn_blocking({
-            let split_paths = self.split_paths.clone();
-            let output_dir = self.output_dir.clone();
-            let schema = self.schema;
-            move || merge_local_splits(split_paths, &output_dir, schema, &live_versions)
-        })
+        let merged_split = crate::index_lifecycle::background::run(
+            crate::index_lifecycle::background::Work::Merge,
+            {
+                let split_paths = self.split_paths.clone();
+                let output_dir = self.output_dir.clone();
+                let schema = self.schema;
+                move || merge_local_splits(split_paths, &output_dir, schema, &live_versions)
+            },
+        )
         .await
-        .map_err(|error| {
-            TextBuildCompactionError::Database(HelixDbError::Config(format!(
-                "failed to join hidden text compaction task: {error}"
-            )))
-        })??;
+        .map_err(TextBuildCompactionError::Database)??;
         let Some(merged_split) = merged_split else {
             return Ok(None);
         };
@@ -229,19 +228,18 @@ pub(crate) async fn prepare_text_build_compaction(
         .await?;
     let split_paths_for_inspection = split_paths.clone();
     let output_for_inspection = output_dir.clone();
-    let document_versions = tokio::task::spawn_blocking(move || {
-        inspect_local_split_document_versions(
-            &split_paths_for_inspection,
-            &output_for_inspection,
-            schema,
-        )
-    })
+    let document_versions = crate::index_lifecycle::background::run(
+        crate::index_lifecycle::background::Work::Merge,
+        move || {
+            inspect_local_split_document_versions(
+                &split_paths_for_inspection,
+                &output_for_inspection,
+                schema,
+            )
+        },
+    )
     .await
-    .map_err(|error| {
-        TextBuildCompactionError::Database(HelixDbError::Config(format!(
-            "failed to join hidden text inspection task: {error}"
-        )))
-    })??;
+    .map_err(TextBuildCompactionError::Database)??;
     Ok(PreparedTextBuildCompaction {
         _temporary_directory: temporary_directory,
         split_paths,
@@ -262,7 +260,7 @@ fn inspect_local_split_document_versions(
 ) -> Result<Vec<(u64, u64)>, TextBuildCompactionError> {
     let mut input_directories: Vec<Box<dyn Directory>> = Vec::with_capacity(split_paths.len());
     for split_path in split_paths {
-        input_directories.push(Box::new(open_split_directory_from_file(split_path)?));
+        input_directories.push(Box::new(map_split_directory_from_file(split_path)?));
     }
     let synthetic_meta = build_synthetic_meta_json(&input_directories)?;
     let output_directory = MmapDirectory::open(output_dir).map_err(|error| {
@@ -404,7 +402,7 @@ fn merge_local_splits(
 ) -> Result<Option<super::split::BuiltTextSplit>, HelixDbError> {
     let mut input_directories: Vec<Box<dyn Directory>> = Vec::with_capacity(split_paths.len());
     for split_path in &split_paths {
-        input_directories.push(Box::new(open_split_directory_from_file(split_path)?));
+        input_directories.push(Box::new(map_split_directory_from_file(split_path)?));
     }
 
     let synthetic_meta = build_synthetic_meta_json(&input_directories)?;
@@ -709,6 +707,7 @@ fn build_synthetic_meta_json(directories: &[Box<dyn Directory>]) -> Result<Vec<u
 mod tests {
     use std::num::NonZeroUsize;
 
+    use super::super::split::open_split_directory_from_file;
     use super::*;
     use crate::config::TextIndexDefinition;
     use slatedb::object_store::memory::InMemory;

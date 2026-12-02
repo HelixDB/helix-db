@@ -223,6 +223,51 @@ pub(crate) fn open_split_directory_from_file(
     open_split_directory(file_slice)
 }
 
+/// Opens a local split bundle through a read-only memory map, so its reads
+/// are page-cache loads rather than one read call and one copy each. A merge
+/// reads every posting list of its inputs, and with
+/// [`open_split_directory_from_file`] those calls took about a third of its
+/// CPU.
+///
+/// The file must not change while the directory or anything opened from it
+/// lives: callers map only files they own, such as one compaction's
+/// downloaded inputs in its private temporary directory.
+pub(crate) fn map_split_directory_from_file(
+    path: &Path,
+) -> Result<TextSplitDirectory, HelixDbError> {
+    /// A read-only map: its bytes never move while it lives, however the
+    /// value holding it moves.
+    struct MappedSplit(memmap2::Mmap);
+
+    impl std::ops::Deref for MappedSplit {
+        type Target = [u8];
+
+        fn deref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    // SAFETY: the dereferenced slice is the mapping itself, whose address is
+    // fixed until the map is dropped.
+    unsafe impl stable_deref_trait::StableDeref for MappedSplit {}
+
+    let file = File::open(path).map_err(|err| {
+        HelixDbError::Config(format!(
+            "failed to open text split bundle '{}': {err}",
+            path.display()
+        ))
+    })?;
+    // SAFETY: the caller owns the file and nothing writes or truncates it
+    // while it is mapped (see above).
+    let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|err| {
+        HelixDbError::Config(format!(
+            "failed to map text split bundle '{}': {err}",
+            path.display()
+        ))
+    })?;
+    open_split_directory(FileSlice::new(Arc::new(OwnedBytes::new(MappedSplit(map)))))
+}
+
 pub(crate) fn read_footer_cache_entry_from_file(
     path: &Path,
     split_ref: &TextSplitRef,
@@ -841,6 +886,29 @@ mod tests {
             .atomic_read(Path::new(META_JSON_FILE))
             .expect("read meta")
             .is_empty());
+
+        // A mapped bundle reads exactly the same files.
+        let mapped = map_split_directory_from_file(&split_path).expect("map split dir");
+        assert_eq!(
+            mapped
+                .atomic_read(Path::new(META_JSON_FILE))
+                .expect("read meta"),
+            split
+                .atomic_read(Path::new(META_JSON_FILE))
+                .expect("read meta")
+        );
+        let index = tantivy::Index::open(mapped).expect("open mapped index");
+        assert_eq!(
+            index.searchable_segment_ids().expect("segments"),
+            tantivy::Index::open(split)
+                .expect("open index")
+                .searchable_segment_ids()
+                .expect("segments")
+        );
+        assert!(map_split_directory_from_file(&dir.path().join("missing"))
+            .expect_err("missing split fails")
+            .to_string()
+            .contains("failed to open text split bundle"));
     }
 
     #[test]

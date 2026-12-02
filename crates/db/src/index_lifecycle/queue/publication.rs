@@ -189,6 +189,11 @@ struct TargetSchedule {
     /// blocking again, and publishes a draining entity's remaining operations
     /// in regular batches (see [`HeldEntity`]).
     held: HashMap<IndexEntity, HeldEntity>,
+    /// Set by a substring epoch that caught up (took every entity of the
+    /// queue it read, and less than a full epoch is queued after it): the
+    /// generation's next attempt waits until then, drained or not (see
+    /// [`crate::index_lifecycle::text::substring::PARTIAL_EPOCH_INTERVAL`]).
+    linger: Option<Instant>,
 }
 
 /// One entity held back after one of its operations could not fit a
@@ -313,8 +318,26 @@ impl TargetSchedule {
             failures: 0,
             failed_holds: 0,
             held: HashMap::new(),
+            linger: None,
         }
     }
+}
+
+/// Removes the schedules that only carried a drained generation's linger
+/// (see `QueuePublisher::reschedule`) once it has passed: nothing else
+/// removes them while their generation gets no more writes, so without this
+/// every substring generation ever drained would keep one for the writer's
+/// lifetime.
+fn forget_expired_lingers(schedules: &mut HashMap<QueueTarget, TargetSchedule>, now: Instant) {
+    schedules.retain(|_, schedule| {
+        let linger_only = schedule.cursor.is_none()
+            && schedule.last_vector_commit.is_none()
+            && schedule.failures == 0
+            && schedule.failed_holds == 0
+            && schedule.held.is_empty()
+            && schedule.linger.is_none();
+        !(linger_only && matches!(schedule.eligibility, Eligibility::After(until) if until <= now))
+    });
 }
 
 /// When a target is eligible for its next attempt.
@@ -644,6 +667,7 @@ impl QueuePublisher {
         }
         let targets = self.backlog.outstanding_admissions();
         if targets.is_empty() {
+            forget_expired_lingers(&mut self.schedules.lock(), now);
             return NextTarget::Idle;
         }
         let mut cursor = self.cursor.lock();
@@ -791,11 +815,23 @@ impl QueuePublisher {
                 PublicationOutcome::Published { .. } | PublicationOutcome::Discarded { .. }
             );
         let mut schedules = self.schedules.lock();
+        let default_limit = self.limits.max_entities().get();
         if drained {
-            let commit = schedules
-                .remove(&target)
-                .and_then(|schedule| schedule.last_vector_commit);
+            forget_expired_lingers(&mut schedules, Instant::now());
+            let removed = schedules.remove(&target);
+            // A lingering generation keeps only its wait, so a write that
+            // arrives before it ends joins the next epoch.
+            if let Some(until) = removed.as_ref().and_then(|schedule| schedule.linger) {
+                schedules.insert(
+                    target,
+                    TargetSchedule {
+                        eligibility: Eligibility::After(until),
+                        ..TargetSchedule::new(default_limit)
+                    },
+                );
+            }
             drop(schedules);
+            let commit = removed.and_then(|schedule| schedule.last_vector_commit);
             let mut commits = self.drained_commits.lock();
             commits.retain(|(previous, _)| *previous != target);
             commits.extend(commit.map(|commit| (target, commit)));
@@ -804,7 +840,6 @@ impl QueuePublisher {
             }
             return;
         }
-        let default_limit = self.limits.max_entities().get();
         let schedule = schedules
             .entry(target)
             .or_insert_with(|| TargetSchedule::new(default_limit));
@@ -812,7 +847,10 @@ impl QueuePublisher {
             PublicationOutcome::Published { .. } => {
                 schedule.failures = 0;
                 schedule.failed_holds = 0;
-                schedule.eligibility = Eligibility::Now;
+                schedule.eligibility = schedule
+                    .linger
+                    .take()
+                    .map_or(Eligibility::Now, Eligibility::After);
                 schedule.entity_limit = schedule.entity_limit.saturating_mul(2).min(default_limit);
                 schedule.operation_limit = schedule
                     .operation_limit
@@ -1967,6 +2005,7 @@ impl QueuePublisher {
         if selection.is_empty() {
             return Ok(PublicationOutcome::Stalled);
         }
+        let started = Instant::now();
         let transaction = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
         let Some(handle) = load_generation_record(&transaction, target)
             .await?
@@ -2010,6 +2049,7 @@ impl QueuePublisher {
         let acknowledgement = self
             .store
             .acknowledgement_output(target, &stored, &acknowledged)?;
+        let read_at = started.elapsed();
         let prepared =
             crate::index_lifecycle::text::active_batch::substring::prepare_queued_substring_epoch(
                 &transaction,
@@ -2049,6 +2089,7 @@ impl QueuePublisher {
         };
         // Immutable splits become durable before any committed row
         // references them; a later abort leaves only unreachable blobs.
+        let built_at = started.elapsed();
         let published = crate::index_lifecycle::text::active_publication::publish_substring_epoch(
             &self.text.object_store,
             &self.text.database,
@@ -2060,6 +2101,8 @@ impl QueuePublisher {
             &transaction,
             &published,
         )?;
+        let uploaded_at = started.elapsed();
+        let took_every_entity = selection.len() == stored.entities();
         let (outcome, retention) = self
             .commit_epoch(
                 target,
@@ -2070,6 +2113,33 @@ impl QueuePublisher {
                 "substring",
             )
             .await?;
+        // An epoch that took the whole queue it read, with less than a full
+        // epoch queued since, has caught up: the next one waits, so writes
+        // arriving meanwhile share its split. Otherwise the next follows at
+        // once, so a backlog drains at the publisher's full rate.
+        let entity_limit = self.limits.max_entities().get();
+        if took_every_entity
+            && matches!(outcome, PublicationOutcome::Published { .. })
+            && self.backlog.operations(target) < u64::try_from(entity_limit).unwrap_or(u64::MAX)
+        {
+            self.schedules
+                .lock()
+                .entry(target)
+                .or_insert_with(|| TargetSchedule::new(entity_limit))
+                .linger = Some(
+                Instant::now() + crate::index_lifecycle::text::substring::PARTIAL_EPOCH_INTERVAL,
+            );
+        }
+        tracing::debug!(
+            index_id = target.index_id.get(),
+            entities = selection.len(),
+            ?outcome,
+            read_ms = read_at.as_millis(),
+            build_ms = (built_at - read_at).as_millis(),
+            upload_ms = (uploaded_at - built_at).as_millis(),
+            commit_ms = (started.elapsed() - uploaded_at).as_millis(),
+            "substring epoch"
+        );
         retention.apply(self, target, stored, &acknowledged);
         Ok(outcome)
     }

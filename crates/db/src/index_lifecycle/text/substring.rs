@@ -21,8 +21,13 @@
 //!   row. The limit holds per value, so an all-strings document of several
 //!   values may be larger.
 //! - Splits at or above [`TARGET_SPLIT_BYTES`] are never merged again; the
-//!   rest merge [`MIN_COMPACTION_FAN_IN`] to [`MAX_COMPACTION_FAN_IN`] at a
-//!   time ([`select_compaction_inputs`]).
+//!   rest merge with splits of their own size tier, [`MIN_COMPACTION_FAN_IN`]
+//!   to [`MAX_COMPACTION_FAN_IN`] at a time ([`select_compaction_inputs`]).
+//!   There are three tiers, so once compaction keeps up a page holds at most
+//!   `3 * (MIN_COMPACTION_FAN_IN - 1)` splits that can still merge.
+//! - The bottom tier, which every publication feeds, merges in the small
+//!   compaction lane and the larger tiers in the large lane: a large merge,
+//!   which takes seconds, never holds the bottom tier back.
 
 use std::borrow::Cow;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -33,6 +38,7 @@ use helix_grep::gram;
 use crate::config::TextBackfillCompactionLimits;
 use crate::encoding::property;
 use crate::error::{HelixDbError, Result};
+use crate::index_lifecycle::text::active_compaction::CompactionLane;
 use crate::index_lifecycle::{work, SubstringSource, ValidatedSubstringIndexDefinition};
 use crate::search::text::TextDocumentInput;
 
@@ -51,6 +57,18 @@ const MAX_COMPACTION_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
 /// Temporary disk one substring compaction may hold: its inputs and output.
 const MAX_COMPACTION_TEMPORARY_BYTES: u64 = 512 * 1024 * 1024;
 
+/// How long the publisher waits after a substring epoch that caught up
+/// (took every entity of the queue it read, and less than a full epoch is
+/// queued after it) before it publishes the generation again.
+///
+/// Each epoch writes one split, so publishing as soon as anything is queued
+/// left one small split per write batch for compaction under a steady
+/// trickle of writes. Waiting gathers that trickle into about one split per
+/// interval. Strong substring queries verify queued entities themselves, so
+/// the wait delays no result; while a full epoch or more is queued, epochs
+/// follow at once, so a backlog drains at the publisher's full rate.
+pub(crate) const PARTIAL_EPOCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Fewest sub-target splits one Active compaction merges.
 pub(crate) const MIN_COMPACTION_FAN_IN: usize = 8;
 
@@ -63,9 +81,6 @@ const _: () = assert!(
     MAX_COMPACTION_OUTPUT_BYTES <= MAX_COMPACTION_TEMPORARY_BYTES - MAX_COMPACTION_INPUT_BYTES
 );
 const _: () = assert!(MIN_COMPACTION_FAN_IN >= 2 && MIN_COMPACTION_FAN_IN <= MAX_COMPACTION_FAN_IN);
-
-/// Documents per publisher sub-split before another core is used.
-const DOCUMENTS_PER_SUB_SPLIT: usize = 128;
 
 /// Compaction limits of substring generations, with the configured
 /// manifest-page ceiling. These are substring constants, not configuration.
@@ -194,40 +209,86 @@ pub(crate) fn admit_document(
     }
 }
 
-/// Selects the inputs of one Active compaction of a manifest page.
+/// The smallest size tier: every split up to `TARGET / 64` (4 MiB).
+const BOTTOM_TIER: u32 = 2;
+
+/// The size tier of a split below [`TARGET_SPLIT_BYTES`]: tier `k` holds
+/// sizes in `(TARGET / 8^(k+1), TARGET / 8^k]`, so tier 0 is the largest and
+/// each further tier is [`MIN_COMPACTION_FAN_IN`] times smaller, down to
+/// [`BOTTOM_TIER`], which holds every smaller split too.
 ///
-/// Splits below [`TARGET_SPLIT_BYTES`] are candidates, smallest first (ties
-/// by page position). When at least [`MIN_COMPACTION_FAN_IN`] exist, the
-/// smallest are taken while their total stays within the input ceiling, up
-/// to [`MAX_COMPACTION_FAN_IN`]; fewer than [`MIN_COMPACTION_FAN_IN`] that
-/// fit select nothing. The result is in page order.
-pub(crate) fn select_compaction_inputs(entries: &[work::SplitRef]) -> Option<Vec<usize>> {
-    let mut candidates = entries
+/// Merging a full tier makes a split about one tier up (a little less where
+/// the inputs share terms), so a byte is rewritten about once per tier
+/// between its first split and the target. The bottom tier is open below so
+/// that small publications never add a tier, whose outstanding splits would
+/// add to every other tier's: under a trickle of writes, or as the rest of a
+/// backlog after a full epoch, a publication is often under 512 KiB. Such
+/// splits merge into a bottom split that later merges again: a few MiB
+/// rewritten a few more times.
+fn compaction_tier(size: u64) -> u32 {
+    (TARGET_SPLIT_BYTES / size.max(1))
+        .ilog(MIN_COMPACTION_FAN_IN as u64)
+        .min(BOTTOM_TIER)
+}
+
+/// Selects the inputs of one Active compaction of a manifest page in `lane`.
+///
+/// Splits below [`TARGET_SPLIT_BYTES`] are candidates, grouped by
+/// [`compaction_tier`]: the small lane takes the bottom tier, the large lane
+/// the others. The lane's tier of the smallest splits that holds at least
+/// [`MIN_COMPACTION_FAN_IN`] candidates is merged: its smallest (ties by page
+/// position), up to [`MAX_COMPACTION_FAN_IN`], while their total stays within
+/// the input ceiling, and only when at least two fit; otherwise the next
+/// larger tier is tried. The result is in page order.
+///
+/// Merging only within a tier bounds the work: a split is never merged with
+/// splits many times smaller than itself, so a large split is not rewritten
+/// to absorb a few small ones, and each tier keeps fewer than
+/// [`MIN_COMPACTION_FAN_IN`] splits outstanding once compaction keeps up.
+/// The lanes' tiers are disjoint, so merges running in the two lanes at once
+/// never share an input.
+pub(crate) fn select_compaction_inputs(
+    entries: &[work::SplitRef],
+    lane: CompactionLane,
+) -> Option<Vec<usize>> {
+    let mut tiers = std::collections::BTreeMap::<std::cmp::Reverse<u32>, Vec<(u64, usize)>>::new();
+    entries
         .iter()
         .enumerate()
         .filter(|(_, split)| split.total_size() < TARGET_SPLIT_BYTES)
-        .map(|(index, split)| (split.total_size(), index))
-        .collect::<Vec<_>>();
-    if candidates.len() < MIN_COMPACTION_FAN_IN {
-        return None;
-    }
-    candidates.sort_unstable();
-    let input_limit = MAX_COMPACTION_INPUT_BYTES.min(TARGET_SPLIT_BYTES);
-    let mut total = 0_u64;
-    let mut selected = candidates
-        .into_iter()
-        .take(MAX_COMPACTION_FAN_IN)
-        .take_while(|(size, _)| {
-            total = total.saturating_add(*size);
-            total <= input_limit
+        .map(|(index, split)| (compaction_tier(split.total_size()), index, split))
+        .filter(|(tier, _, _)| match lane {
+            CompactionLane::Small => *tier == BOTTOM_TIER,
+            CompactionLane::Large => *tier < BOTTOM_TIER,
         })
-        .map(|(_, index)| index)
-        .collect::<Vec<_>>();
-    if selected.len() < MIN_COMPACTION_FAN_IN {
-        return None;
-    }
-    selected.sort_unstable();
-    Some(selected)
+        .for_each(|(tier, index, split)| {
+            tiers
+                .entry(std::cmp::Reverse(tier))
+                .or_default()
+                .push((split.total_size(), index));
+        });
+    let input_limit = MAX_COMPACTION_INPUT_BYTES.min(TARGET_SPLIT_BYTES);
+    tiers.into_values().find_map(|mut tier| {
+        if tier.len() < MIN_COMPACTION_FAN_IN {
+            return None;
+        }
+        tier.sort_unstable();
+        let mut total = 0_u64;
+        let mut selected = tier
+            .into_iter()
+            .take(MAX_COMPACTION_FAN_IN)
+            .take_while(|(size, _)| {
+                total = total.saturating_add(*size);
+                total <= input_limit
+            })
+            .map(|(_, index)| index)
+            .collect::<Vec<_>>();
+        if selected.len() < 2 {
+            return None;
+        }
+        selected.sort_unstable();
+        Some(selected)
+    })
 }
 
 /// One uploaded-ready split: its immutable payload and exact reference.
@@ -236,76 +297,104 @@ pub(crate) struct BuiltSplit {
     pub(crate) split: work::SplitRef,
 }
 
-/// Builds `documents` into single-segment splits on the blocking pool.
+/// Documents per run of a split built in parallel: a batch of more is cut
+/// into runs, at most one per two available cores.
+const DOCUMENTS_PER_RUN: usize = 128;
+
+/// Builds `documents` into one single-segment split on the maintenance
+/// build pool ([`crate::index_lifecycle::background`]), or none when there is no
+/// document.
 ///
-/// Documents are cut into at most `max_splits` contiguous runs of about
-/// equal text bytes, one split each, built in parallel. Every split's
-/// pruning summary is [`work::SplitPruning::Unavailable`]: a substring
-/// split is never skipped by term summaries. No documents build no split.
-pub(crate) async fn build_splits(
+/// A batch of more than [`DOCUMENTS_PER_RUN`] documents is cut into runs,
+/// at most one per two available cores, built at once and merged into the
+/// one split: a stream of publications leaves splits as large as its
+/// batches. Half the cores bound a batch so that the requests whose writes
+/// it indexes keep the other half: on a 2 vCPU bench host, two runs nearly
+/// doubled the p95 latency of edge writes made during a sustained ingest.
+/// The split's pruning summary is
+/// [`work::SplitPruning::Unavailable`]: a substring split is never skipped
+/// by term summaries.
+pub(crate) async fn build_split(
     scheme: gram::Scheme,
     documents: Vec<TextDocumentInput>,
-    max_splits: NonZeroUsize,
-) -> Result<Vec<BuiltSplit>> {
-    let runs = split_runs(documents, max_splits);
-    let builds = runs.into_iter().map(|run| {
-        tokio::task::spawn_blocking(move || {
-            crate::search::substring::split::build_split(
-                scheme,
-                run.into_iter().map(|document| {
-                    crate::search::substring::split::SubstringSplitDocument {
-                        entity_id: document.entity_id,
-                        logical_version: document.logical_version,
-                        grams: gram::index_grams(&document.text),
-                    }
-                }),
-            )
-        })
-    });
-    futures::future::try_join_all(builds)
-        .await
-        .map_err(|error| {
-            HelixDbError::InvariantViolation(format!(
-                "substring split construction failed: {error}"
-            ))
-        })?
-        .into_iter()
-        .map(|built| {
-            let built = built?.ok_or_else(|| {
-                HelixDbError::InvariantViolation(
-                    "a non-empty substring document run built no split".to_string(),
-                )
-            })?;
-            let (payload, split, pruning) =
-                crate::search::text::UnpublishedTextSplit::from_built_split(
-                    built,
-                    work::SplitPruning::Unavailable,
-                )
-                .into_parts();
-            let split = work::SplitRef::try_new(
-                work::BlobRef::new(split.blob.sha256, split.blob.size_bytes),
-                split.footer_offset,
-                split.footer_len,
-                split.hotcache_len,
-                split.total_size_bytes,
-                pruning,
-            )
-            .map_err(|error| {
-                HelixDbError::InvariantViolation(format!(
-                    "substring split metadata is invalid: {error}"
-                ))
-            })?;
-            Ok(BuiltSplit { payload, split })
-        })
-        .collect()
+) -> Result<Option<BuiltSplit>> {
+    let half_the_cores =
+        (std::thread::available_parallelism().map_or(1, NonZeroUsize::get) / 2).max(1);
+    let runs = NonZeroUsize::new(
+        documents
+            .len()
+            .div_ceil(DOCUMENTS_PER_RUN)
+            .clamp(1, half_the_cores),
+    )
+    .expect("the run count is clamped to at least one");
+    build_split_in_runs(scheme, documents, runs).await
 }
 
-/// The number of sub-splits a publisher epoch of `documents` builds: one per
-/// [`DOCUMENTS_PER_SUB_SPLIT`] documents, at most one per available core.
-pub(crate) fn publisher_sub_splits(documents: usize) -> NonZeroUsize {
-    let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    NonZeroUsize::new(documents.div_ceil(DOCUMENTS_PER_SUB_SPLIT).clamp(1, cores))
-        .expect("the sub-split count is clamped to at least one")
+/// [`build_split`] with at most `runs` runs.
+async fn build_split_in_runs(
+    scheme: gram::Scheme,
+    documents: Vec<TextDocumentInput>,
+    runs: NonZeroUsize,
+) -> Result<Option<BuiltSplit>> {
+    let builds = split_runs(documents, runs).into_iter().map(|run| {
+        crate::index_lifecycle::background::run(
+            crate::index_lifecycle::background::Work::Build,
+            move || {
+                crate::search::substring::split::build_segment(
+                    scheme,
+                    run.into_iter().map(|document| {
+                        crate::search::substring::split::SubstringSplitDocument {
+                            entity_id: document.entity_id,
+                            logical_version: document.logical_version,
+                            grams: gram::index_grams(&document.text),
+                        }
+                    }),
+                )
+            },
+        )
+    });
+    let mut segments = futures::future::try_join_all(builds)
+        .await?
+        .into_iter()
+        .filter_map(Result::transpose)
+        .collect::<Result<Vec<_>>>()?;
+    let built = match segments.len() {
+        0 => return Ok(None),
+        1 => {
+            let segment = segments.pop().expect("one segment was built");
+            crate::index_lifecycle::background::run(
+                crate::index_lifecycle::background::Work::Build,
+                move || segment.bundle(),
+            )
+            .await??
+        }
+        _ => {
+            crate::index_lifecycle::background::run(
+                crate::index_lifecycle::background::Work::Build,
+                move || {
+                    crate::search::substring::split::SubstringSegment::merge(segments)?.bundle()
+                },
+            )
+            .await??
+        }
+    };
+    let (payload, split, pruning) = crate::search::text::UnpublishedTextSplit::from_built_split(
+        built,
+        work::SplitPruning::Unavailable,
+    )
+    .into_parts();
+    let split = work::SplitRef::try_new(
+        work::BlobRef::new(split.blob.sha256, split.blob.size_bytes),
+        split.footer_offset,
+        split.footer_len,
+        split.hotcache_len,
+        split.total_size_bytes,
+        pruning,
+    )
+    .map_err(|error| {
+        HelixDbError::InvariantViolation(format!("substring split metadata is invalid: {error}"))
+    })?;
+    Ok(Some(BuiltSplit { payload, split }))
 }
 
 /// Cuts `documents` into at most `max_runs` non-empty contiguous runs of
@@ -641,34 +730,193 @@ mod tests {
     }
 
     #[test]
-    fn compaction_merges_the_smallest_sub_target_splits_within_the_input_ceiling() {
-        let mib = 1024 * 1024;
-        // Seven small splits and one at the target select nothing.
-        let mut entries = (1..=7).map(|size| split(size * mib)).collect::<Vec<_>>();
+    fn compaction_tiers_are_factors_of_the_fan_in_below_the_target() {
+        let tier = TARGET_SPLIT_BYTES / 8;
+        assert_eq!(compaction_tier(TARGET_SPLIT_BYTES - 1), 0);
+        assert_eq!(compaction_tier(tier + 1), 0);
+        assert_eq!(compaction_tier(tier), 1);
+        assert_eq!(compaction_tier(tier / 8 + 1), 1);
+        assert_eq!(compaction_tier(tier / 8), BOTTOM_TIER);
+        // The bottom tier is open below.
+        assert_eq!(compaction_tier(tier / 64), BOTTOM_TIER);
+        assert_eq!(compaction_tier(1), BOTTOM_TIER);
+        assert_eq!(compaction_tier(0), BOTTOM_TIER);
+    }
+
+    #[test]
+    fn compaction_merges_the_smallest_tier_of_its_lane_that_fills_within_the_input_ceiling() {
+        use CompactionLane::{Large, Small};
+        let kib = 1024;
+        let mib = 1024 * kib;
+        // Seven bottom splits, one at the target and one of a larger tier
+        // select nothing.
+        let mut entries = (1..=7)
+            .map(|size| split(100 * kib + size))
+            .collect::<Vec<_>>();
         entries.push(split(TARGET_SPLIT_BYTES));
-        assert_eq!(select_compaction_inputs(&entries), None);
-        // An eighth small split selects every small one, in page order.
-        entries.push(split(8 * mib));
+        entries.push(split(5 * mib));
+        assert_eq!(select_compaction_inputs(&entries, Small), None);
+        assert_eq!(select_compaction_inputs(&entries, Large), None);
+        // An eighth of the tier selects the tier alone, in page order: the
+        // larger split is never rewritten to absorb small ones.
+        entries.push(split(100 * kib));
         assert_eq!(
-            select_compaction_inputs(&entries),
-            Some(vec![0, 1, 2, 3, 4, 5, 6, 8])
+            select_compaction_inputs(&entries, Small),
+            Some(vec![0, 1, 2, 3, 4, 5, 6, 9])
         );
+        assert_eq!(select_compaction_inputs(&entries, Large), None);
+        // Small publications share the bottom tier with larger ones.
+        let bottom = (0..4)
+            .map(|_| split(40 * kib))
+            .chain((0..4).map(|_| split(3 * mib)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            select_compaction_inputs(&bottom, Small),
+            Some((0..8).collect())
+        );
+        // Each lane merges its own full tier.
+        let two = (0..8)
+            .map(|_| split(5 * mib))
+            .chain((0..8).map(|_| split(300 * kib)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            select_compaction_inputs(&two, Small),
+            Some((8..16).collect())
+        );
+        assert_eq!(
+            select_compaction_inputs(&two, Large),
+            Some((0..8).collect())
+        );
+        // A full tier never takes a near-target split along, however much
+        // room is left under the input ceiling.
+        let near_target = (0..8)
+            .map(|_| split(mib))
+            .chain(std::iter::once(split(200 * mib)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            select_compaction_inputs(&near_target, Small),
+            Some((0..8).collect())
+        );
+        assert_eq!(select_compaction_inputs(&near_target, Large), None);
         // At most the fan-in ceiling, smallest first.
         let many = (0..100_u64)
             .rev()
-            .map(|size| split(size + 1))
+            .map(|size| split(2 * kib + size))
             .collect::<Vec<_>>();
-        let selected = select_compaction_inputs(&many).unwrap();
+        let selected = select_compaction_inputs(&many, Small).unwrap();
         assert_eq!(selected.len(), MAX_COMPACTION_FAN_IN);
         assert_eq!(selected, (36..100).collect::<Vec<_>>());
-        // Inputs stop at the input ceiling; too few that fit select nothing.
-        let large = (0..10).map(|_| split(100 * mib)).collect::<Vec<_>>();
-        assert_eq!(select_compaction_inputs(&large), None);
-        let mixed = (0..9)
-            .map(|_| split(20 * mib))
-            .chain(std::iter::once(split(200 * mib)))
+        // The large lane takes the smaller of its full tiers first.
+        let upper = (0..8)
+            .map(|_| split(100 * mib))
+            .chain((0..8).map(|_| split(20 * mib)))
             .collect::<Vec<_>>();
-        assert_eq!(select_compaction_inputs(&mixed), Some((0..9).collect()));
+        assert_eq!(
+            select_compaction_inputs(&upper, Large),
+            Some((8..16).collect())
+        );
+        // The largest tier merges as many as fit the input ceiling, and
+        // nothing when not even two fit.
+        let large = (0..10).map(|_| split(100 * mib)).collect::<Vec<_>>();
+        assert_eq!(select_compaction_inputs(&large, Large), Some(vec![0, 1]));
+        assert_eq!(select_compaction_inputs(&large, Small), None);
+        let too_large = (0..10).map(|_| split(200 * mib)).collect::<Vec<_>>();
+        assert_eq!(select_compaction_inputs(&too_large, Large), None);
+        // Splits that can no longer merge leave the smaller tiers merging.
+        let blocked_above = too_large
+            .iter()
+            .copied()
+            .chain((0..8).map(|_| split(5 * mib)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            select_compaction_inputs(&blocked_above, Large),
+            Some((10..18).collect())
+        );
+    }
+
+    /// Whatever the sizes, the lanes select disjoint inputs below the
+    /// target, the small lane bottom splits only and the large lane none.
+    #[test]
+    fn the_lanes_never_select_one_split() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..500 {
+            let count = usize::try_from(next() % 80).unwrap();
+            // Sizes spread over every tier: 2^10 to 2^29 bytes.
+            let entries = (0..count)
+                .map(|_| {
+                    let size = 1_u64 << (10 + next() % 20);
+                    split(size + next() % size)
+                })
+                .collect::<Vec<_>>();
+            let small = select_compaction_inputs(&entries, CompactionLane::Small);
+            let large = select_compaction_inputs(&entries, CompactionLane::Large);
+            for (selected, bottom) in [(&small, true), (&large, false)] {
+                for index in selected.iter().flatten() {
+                    let size = entries[*index].total_size();
+                    assert!(size < TARGET_SPLIT_BYTES);
+                    assert_eq!(compaction_tier(size) == BOTTOM_TIER, bottom);
+                }
+            }
+        }
+    }
+
+    /// A page under a steady stream of publications, each lane merging until
+    /// it has nothing to merge after every publication, never holds more
+    /// than `3 * (MIN_COMPACTION_FAN_IN - 1)` splits beyond one per
+    /// [`TARGET_SPLIT_BYTES`] of index, the bound of the design's split
+    /// target (`+ 25`) with room for publications that land while a merge
+    /// runs. Merges here keep every input byte, the most a real merge keeps.
+    ///
+    /// With a tier per factor of eight down to the smallest publication,
+    /// publications under 512 KiB made a fourth tier and 28 such splits.
+    #[test]
+    fn steady_publication_keeps_a_page_within_the_split_bound() {
+        let outstanding = 3 * (MIN_COMPACTION_FAN_IN - 1);
+        let kib = 1024;
+        // A trickle (one small split per second), the rest of a backlog after
+        // full epochs, full 512-document epochs, and an epoch of large
+        // documents.
+        for publication in [20 * kib, 150 * kib, 900 * kib, 3 * 1024 * kib] {
+            let mut sizes = Vec::<u64>::new();
+            let mut most = 0;
+            while sizes.iter().sum::<u64>() < 2 * TARGET_SPLIT_BYTES {
+                sizes.push(publication);
+                // Each merge leaves fewer splits, so this ends.
+                while let Some(selected) = CompactionLane::ALL.into_iter().find_map(|lane| {
+                    select_compaction_inputs(
+                        &sizes.iter().map(|size| split(*size)).collect::<Vec<_>>(),
+                        lane,
+                    )
+                }) {
+                    let merged = selected.iter().map(|index| sizes[*index]).sum();
+                    selected.iter().rev().for_each(|index| {
+                        sizes.remove(*index);
+                    });
+                    sizes.push(merged);
+                }
+                let total = sizes.iter().sum::<u64>();
+                let excess = sizes
+                    .len()
+                    .saturating_sub(usize::try_from(total.div_ceil(TARGET_SPLIT_BYTES)).unwrap());
+                assert!(
+                    excess <= outstanding,
+                    "{publication} B publications: {} splits of {total} B",
+                    sizes.len()
+                );
+                most = most.max(sizes.len());
+            }
+            // The bound is reached: every tier fills up to the fan-in.
+            assert!(
+                most > 2 * (MIN_COMPACTION_FAN_IN - 1),
+                "{publication}: {most}"
+            );
+        }
     }
 
     #[test]
@@ -689,8 +937,10 @@ mod tests {
         assert!(split_runs(Vec::new(), NonZeroUsize::MIN).is_empty());
     }
 
+    /// However many runs build it, a batch is one split of one segment
+    /// holding every document once, at its version, with its grams.
     #[tokio::test]
-    async fn built_splits_hold_every_document_in_one_segment_each() {
+    async fn a_built_split_holds_every_document_in_one_segment() {
         let documents = (0..300_u64)
             .map(|entity_id| TextDocumentInput {
                 entity_id,
@@ -698,38 +948,77 @@ mod tests {
                 text: format!("document {entity_id} body"),
             })
             .collect::<Vec<_>>();
-        let built = build_splits(gram::Scheme::V1, documents, NonZeroUsize::new(3).unwrap())
+        for runs in [1, 3, 400] {
+            let built = build_split_in_runs(
+                gram::Scheme::V1,
+                documents.clone(),
+                NonZeroUsize::new(runs).unwrap(),
+            )
             .await
+            .unwrap()
             .unwrap();
-        assert!(!built.is_empty() && built.len() <= 3);
-        let mut entities = Vec::new();
-        for split in built {
-            assert_eq!(split.split.pruning(), work::SplitPruning::Unavailable);
-            assert_eq!(split.split.blob().size(), split.payload.len() as u64);
+            assert_eq!(built.split.pruning(), work::SplitPruning::Unavailable);
+            assert_eq!(built.split.blob().size(), built.payload.len() as u64);
             let index = tantivy::Index::open(
-                crate::search::text::open_split_directory_from_bytes(split.payload.to_vec())
+                crate::search::text::open_split_directory_from_bytes(built.payload.to_vec())
                     .unwrap(),
             )
             .unwrap();
-            crate::search::substring::split::SubstringSplitFields::of(
+            let fields = crate::search::substring::split::SubstringSplitFields::of(
                 &index.schema(),
                 gram::Scheme::V1,
             )
             .unwrap();
-            assert_eq!(index.searchable_segment_ids().unwrap().len(), 1);
-            let reader = index.reader().unwrap();
-            for segment in reader.searcher().segment_readers() {
-                let ids = segment.fast_fields().u64("entity_id").unwrap();
-                entities.extend((0..segment.max_doc()).map(|doc| ids.first(doc).unwrap()));
+            assert_eq!(index.searchable_segment_ids().unwrap().len(), 1, "{runs}");
+            let searcher = index.reader().unwrap().searcher();
+            let segment = &searcher.segment_readers()[0];
+            let ids = segment.fast_fields().u64("entity_id").unwrap();
+            let versions = segment.fast_fields().u64("logical_version").unwrap();
+            let mut entities = (0..segment.max_doc())
+                .map(|doc| (ids.first(doc).unwrap(), versions.first(doc).unwrap()))
+                .collect::<Vec<_>>();
+            entities.sort_unstable();
+            assert_eq!(
+                entities,
+                (0..300).map(|id| (id, id + 1)).collect::<Vec<_>>(),
+                "{runs}"
+            );
+            // Every document keeps its grams: the gram of a number only one
+            // document holds finds exactly that document.
+            for entity_id in [0_u64, 150, 299] {
+                let text = format!("document {entity_id} body");
+                let grams = gram::index_grams(&text);
+                let unique = grams
+                    .exact()
+                    .iter()
+                    .find(|code| {
+                        documents
+                            .iter()
+                            .filter(|document| {
+                                gram::index_grams(&document.text).exact().contains(code)
+                            })
+                            .count()
+                            == 1
+                    })
+                    .copied();
+                let Some(code) = unique else {
+                    continue;
+                };
+                let hits = searcher
+                    .search(
+                        &tantivy::query::TermQuery::new(
+                            tantivy::Term::from_field_u64(fields.gram_exact, code),
+                            tantivy::schema::IndexRecordOption::Basic,
+                        ),
+                        &tantivy::collector::DocSetCollector,
+                    )
+                    .unwrap();
+                assert_eq!(hits.len(), 1, "{runs} {entity_id}");
             }
         }
-        entities.sort_unstable();
-        assert_eq!(entities, (0..300).collect::<Vec<_>>());
-        assert!(
-            build_splits(gram::Scheme::V1, Vec::new(), NonZeroUsize::MIN)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(build_split(gram::Scheme::V1, Vec::new())
+            .await
+            .unwrap()
+            .is_none());
     }
 }

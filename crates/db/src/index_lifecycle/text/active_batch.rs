@@ -986,36 +986,34 @@ async fn prepare_destination(
                 },
             )
             .collect::<Vec<_>>();
-        let built = tokio::task::spawn_blocking(move || {
-            let Some(unpublished) = crate::search::text::build_analyzed_documents_as_split(
-                &runtime_definition,
-                documents,
-            )?
-            else {
-                return Err(corruption(
-                    "non-empty Active text destination produced no immutable split",
-                ));
-            };
-            let (payload, split, pruning) = unpublished.into_parts();
-            let split = work::SplitRef::try_new(
-                work::BlobRef::new(split.blob.sha256, split.blob.size_bytes),
-                split.footer_offset,
-                split.footer_len,
-                split.hotcache_len,
-                split.total_size_bytes,
-                pruning,
-            )
-            .map_err(|error| {
-                corruption(format!("Active text split metadata is invalid: {error}"))
-            })?;
-            Ok::<_, HelixDbError>((payload, split))
-        })
-        .await
-        .map_err(|error| {
-            HelixDbError::InvariantViolation(format!(
-                "Active text destination builder task failed: {error}"
-            ))
-        })??;
+        let built = crate::index_lifecycle::background::run(
+            crate::index_lifecycle::background::Work::Build,
+            move || {
+                let Some(unpublished) = crate::search::text::build_analyzed_documents_as_split(
+                    &runtime_definition,
+                    documents,
+                )?
+                else {
+                    return Err(corruption(
+                        "non-empty Active text destination produced no immutable split",
+                    ));
+                };
+                let (payload, split, pruning) = unpublished.into_parts();
+                let split = work::SplitRef::try_new(
+                    work::BlobRef::new(split.blob.sha256, split.blob.size_bytes),
+                    split.footer_offset,
+                    split.footer_len,
+                    split.hotcache_len,
+                    split.total_size_bytes,
+                    pruning,
+                )
+                .map_err(|error| {
+                    corruption(format!("Active text split metadata is invalid: {error}"))
+                })?;
+                Ok::<_, HelixDbError>((payload, split))
+            },
+        )
+        .await??;
         if built.1.blob().size() > limits.max_split_bytes().get() {
             return Err(HelixDbError::ActiveTextMutationLimitExceeded {
                 resource: crate::error::ActiveTextMutationResource::SplitBytes,

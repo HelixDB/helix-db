@@ -594,6 +594,17 @@ impl IndexOperationBacklog {
         }
     }
 
+    /// Returns how many operations `target` holds charged, whatever their
+    /// state.
+    pub(crate) fn operations(&self, target: QueueTarget) -> u64 {
+        self.state
+            .lock()
+            .indexes
+            .get(&target.logical_index())
+            .and_then(|usage| usage.generations.get(&target.generation))
+            .map_or(0, |work| work.operations)
+    }
+
     /// Returns whether `target` holds any charge, whatever its state.
     pub(crate) fn has_charges(&self, target: QueueTarget) -> bool {
         self.state
