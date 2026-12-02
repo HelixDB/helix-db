@@ -1,18 +1,19 @@
-//! Search work that runs on the blocking pool.
+//! Request work that runs on the blocking pool.
 //!
-//! Decoding the pending backlog and scoring it exactly grow with the
-//! unpublished work rather than with `k`, so they run on Tokio's blocking
-//! pool instead of stalling the async workers every other request needs.
+//! Some request work grows with its input rather than with a bounded batch:
+//! planning a large batch, decoding a search's pending backlog and scoring it
+//! exactly. It runs on Tokio's blocking pool instead of stalling the async
+//! workers every other request needs.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use super::*;
+use crate::error::{HelixDbError, Result};
 
-/// Lets blocking search work stop once nobody needs its result.
+/// Lets blocking work stop once nobody needs its result.
 #[derive(Debug)]
-pub(in crate::execution::interpreter) struct BlockingProbe {
-    control: crate::execution_control::ExecutionControl,
+pub(crate) struct BlockingProbe {
+    control: super::ExecutionControl,
     abandoned: Arc<AtomicBool>,
 }
 
@@ -22,7 +23,7 @@ impl BlockingProbe {
     ///
     /// An abandoned result is never observed, so the error it returns only
     /// ends the work early.
-    pub(in crate::execution::interpreter) fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         self.control.check()?;
         if self.abandoned.load(Ordering::Relaxed) {
             return Err(HelixDbError::QueryDeadlineExceeded);
@@ -48,8 +49,8 @@ impl Drop for AbandonOnDrop {
 /// [`BlockingProbe::check`] between bounded steps; it then stops at the next
 /// one. Errors from `work` propagate unchanged, and a panic in it fails the
 /// request with an invariant violation instead of unwinding an async worker.
-pub(in crate::execution::interpreter) async fn run_blocking<T, Work>(
-    control: &crate::execution_control::ExecutionControl,
+pub(crate) async fn run_blocking<T, Work>(
+    control: &super::ExecutionControl,
     work: Work,
 ) -> Result<T>
 where
@@ -66,7 +67,7 @@ where
     tokio::task::spawn_blocking(move || work(&probe))
         .await
         .map_err(|error| {
-            HelixDbError::InvariantViolation(format!("blocking search work failed: {error}"))
+            HelixDbError::InvariantViolation(format!("blocking request work failed: {error}"))
         })?
 }
 
