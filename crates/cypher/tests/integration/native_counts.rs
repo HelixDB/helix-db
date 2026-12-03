@@ -207,13 +207,15 @@ fn indexed_predicates_count_index_bitmaps_without_reading_nodes() {
 }
 
 #[test]
-fn residual_scans_stay_in_row_mode_and_expansions_lower() {
+fn residual_predicates_stay_in_row_mode_and_expansions_lower() {
     let context = context(false);
-    // Row mode reads the scanned records in batches.
+    // Row mode reads the records a residual predicate tests in batches.
     for text in [
         "MATCH (n:User) WHERE n.region = 'eu' RETURN count(n)",
         "MATCH (n:User) WHERE n.region CONTAINS 'e' RETURN count(n)",
         "MATCH (n:User) RETURN count(n.region)",
+        "MATCH (n:User)-[:FOLLOWS]->(m) WHERE m.region = 'eu' RETURN count(m)",
+        "MATCH (n:User)-[:FOLLOWS]->(m) RETURN count(m.region)",
     ] {
         assert!(cypher(text, &context).is_none(), "{text}");
     }
@@ -221,9 +223,7 @@ fn residual_scans_stay_in_row_mode_and_expansions_lower() {
         "MATCH (n:User)-[:FOLLOWS]->(m) RETURN count(m)",
         "MATCH (m)<-[:FOLLOWS]-(n:User) RETURN count(*)",
         "MATCH (n:User)-[r:FOLLOWS]->(m) RETURN count(r)",
-        "MATCH (n:User)-[:FOLLOWS]->(m) WHERE m.region = 'eu' RETURN count(m)",
         "MATCH (n:User)-[:FOLLOWS]->(m:User) RETURN count(m)",
-        "MATCH (n:User)-[:FOLLOWS]->(m) RETURN count(m.region)",
         "MATCH (n:User)-[]->(m) RETURN count(m)",
     ] {
         let plans = cypher(text, &context).unwrap_or_else(|| panic!("{text}"));

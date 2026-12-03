@@ -29,9 +29,10 @@
 //!   null, `count(DISTINCT x)` where every row binds a different `x`, or
 //!   `count(n.key)` of a matched node, which counts the rows whose `key` is not
 //!   null.
-//! - The native program does not test a residual predicate on the records of
-//!   its scan source. Row mode reads those records in batches, while the
-//!   native residual count of this branch reads them one at a time.
+//! - The native program tests no residual predicate on element records: it
+//!   counts from bitmaps, indexes and adjacency alone. Row mode reads records
+//!   in batches, while a native residual count reads them one at a time, so
+//!   row mode stays faster there.
 //!
 //! Like every native count, a lowered count trusts the label and index
 //! bitmaps it reads instead of reading each counted element's record.
@@ -574,8 +575,8 @@ fn members(list: &Expression, ctx: &context::PlannerContext) -> Option<Vec<P>> {
     Some(members)
 }
 
-/// Whether a native count avoids testing a residual predicate on the records
-/// of its scan source.
+/// Whether a native count avoids testing a residual predicate on element
+/// records, which its native residual count reads one at a time.
 fn served(plan: &exec::ExecCountPlan) -> bool {
     use exec::ExecCountPlan as C;
     match plan {
@@ -611,57 +612,12 @@ fn served(plan: &exec::ExecCountPlan) -> bool {
 
 fn cursor_served(cursor: &exec::ExecCountCursorPlan) -> bool {
     use exec::ExecCountCursorPlan as C;
-    // Whether the cursor's rows come from an expansion, whose residual
-    // predicates the native count already tests on few enough records.
-    fn expanded(cursor: &C) -> bool {
-        match cursor {
-            C::Expand { .. } => true,
-            C::Filter { input, .. }
-            | C::IndexMembership { input, .. }
-            | C::Grep { input, .. }
-            | C::Window { input, .. }
-            | C::Order { input, .. }
-            | C::VectorSearch { input, .. }
-            | C::TextSearch { input, .. }
-            | C::Variable { input, .. }
-            | C::Distinct { input, .. } => expanded(input),
-            C::EmptyRows
-            | C::InputRows
-            | C::NodeBitmap(_)
-            | C::EdgeBitmap(_)
-            | C::NodeUnique { .. }
-            | C::NodeUniqueBatch { .. }
-            | C::NodeRange(_)
-            | C::EdgeRange(_)
-            | C::NodeAuthoritativeScan(_)
-            | C::EdgeAuthoritativeScan(_)
-            | C::NodePointReads(_)
-            | C::EdgePointReads(_)
-            | C::NodeRuntimeInput(_)
-            | C::EdgeRuntimeInput(_)
-            | C::RuntimeInput(_)
-            | C::NodeFullScan
-            | C::EdgeFullScan
-            | C::NodeLabelBitmap(_)
-            | C::EdgeLabelBitmap(_)
-            | C::NodeVectorSearch { .. }
-            | C::EdgeVectorSearch { .. }
-            | C::NodeTextSearch { .. }
-            | C::EdgeTextSearch { .. }
-            | C::NodeDynamicEquality { .. }
-            | C::EdgeDynamicEquality { .. }
-            | C::NodeDynamicMembership { .. }
-            | C::EdgeDynamicMembership { .. }
-            | C::Union { .. }
-            | C::Intersect { .. } => false,
-        }
-    }
     match cursor {
-        C::NodeAuthoritativeScan(_) | C::EdgeAuthoritativeScan(_) => false,
-        C::Filter { input, .. } | C::Grep { input, .. } => expanded(input) && cursor_served(input),
-        C::IndexMembership { input, plan } => {
-            (plan.residual.is_none() || expanded(input)) && cursor_served(input)
-        }
+        C::NodeAuthoritativeScan(_)
+        | C::EdgeAuthoritativeScan(_)
+        | C::Filter { .. }
+        | C::Grep { .. } => false,
+        C::IndexMembership { input, plan } => plan.residual.is_none() && cursor_served(input),
         C::Union { driver, rest } | C::Intersect { driver, rest } => {
             cursor_served(driver) && rest.iter().all(cursor_served)
         }

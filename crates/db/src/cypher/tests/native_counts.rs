@@ -349,7 +349,7 @@ async fn lowered_counts_match_row_mode_native_and_sql() {
         (
             "MATCH (a:User)-[:FOLLOWS]->(b) WHERE b.region = 'eu' RETURN count(*)",
             none.clone(),
-            Lowered::Always,
+            Lowered::WhenIndexed,
             json!([[20]]),
         ),
         (
@@ -367,7 +367,7 @@ async fn lowered_counts_match_row_mode_native_and_sql() {
         (
             "MATCH (a:User)-[:FOLLOWS]->(b) RETURN count(b.region)",
             none.clone(),
-            Lowered::Always,
+            Lowered::Never,
             json!([[62]]),
         ),
         (
