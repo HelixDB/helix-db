@@ -255,7 +255,7 @@ impl<'a> Cursor<'a> {
             }
             exec::ExecOp::Expand { plan } => {
                 shape.require_rows("expand")?;
-                Node::Expand(expand::Expand::new(plan, input))
+                Node::Expand(Box::new(expand::Expand::new(plan, input)))
             }
             exec::ExecOp::Filter { predicate } => {
                 shape.require_rows("filter")?;

@@ -95,7 +95,7 @@ enum Node<'a> {
     },
     /// Graph expansion, of parents pulled in growing batches whose stored
     /// rows are read together.
-    Expand(expand::Expand<'a>),
+    Expand(Box<expand::Expand<'a>>),
     Map {
         op: &'a exec::ExecOp,
         input: Box<Cursor<'a>>,

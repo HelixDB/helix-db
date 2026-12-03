@@ -368,8 +368,7 @@ impl<'db> ExecutionContext<'db> {
                             (true, Some(EdgeIds::Read(ids))) => Ok(ids.iter().collect()),
                             (true, Some(EdgeIds::Corrupt(value))) => {
                                 Err(bitmap::Bitmap::decode_builtin(value, None)
-                                    .err()
-                                    .expect("a pair row decodes the same every time"))
+                                    .expect_err("a pair row decodes the same every time"))
                             }
                         }
                     })

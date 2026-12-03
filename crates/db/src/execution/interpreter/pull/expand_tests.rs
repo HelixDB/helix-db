@@ -255,7 +255,7 @@ async fn an_input_error_follows_the_rows_of_the_parents_before_it() {
         &knows,
         Box::new(Cursor {
             shape: value::Shape::Rows,
-            node: Node::Expand(inner),
+            node: Node::Expand(Box::new(inner)),
             produced_rows: 0,
             row_mode: false,
             name: "inner expand",
