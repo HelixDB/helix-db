@@ -1,6 +1,7 @@
 //! Shared scalar structure evaluated with the native frontend's resolved
 //! operations. No AST reconstruction or lowering occurs in the row loop.
 use super::*;
+use crate::error::{EvaluationError, EvaluationOperand, IntegerOperation};
 use helix_planner::ir::native;
 use std::cmp::Ordering;
 
@@ -154,39 +155,49 @@ impl<'db> ExecutionContext<'db> {
                     }
                     U::Negate => {
                         if let Some(value) = value.as_i64() {
-                            return value.checked_neg().map(DbPropertyValue::I64).ok_or_else(
-                                || HelixDbError::Query("neg expression overflows i64".into()),
+                            return value.checked_neg().map(DbPropertyValue::I64).ok_or(
+                                EvaluationError::IntegerOverflow {
+                                    operation: IntegerOperation::Negation,
+                                }
+                                .into(),
                             );
                         }
+                        let found = value.type_name();
                         value
                             .as_f64()
                             .map(|value| DbPropertyValue::F64(-value))
-                            .ok_or_else(|| {
-                                HelixDbError::Query("neg expression must be numeric".into())
-                            })
+                            .ok_or(
+                                EvaluationError::OperandType {
+                                    operand: EvaluationOperand::Negation,
+                                    found,
+                                }
+                                .into(),
+                            )
                     }
                 }
             }
             E::Binary(operation, left, right) => {
                 let left = Box::pin(self.eval_resolved(row, left, resolver)).await?;
                 if *operation == B::IntegerRemainder {
-                    let left = left.as_i64().ok_or_else(|| {
-                        HelixDbError::Query("mod left expression must be i64".into())
+                    let left = left.as_i64().ok_or(EvaluationError::OperandType {
+                        operand: EvaluationOperand::RemainderLeft,
+                        found: left.type_name(),
                     })?;
-                    let right = Box::pin(self.eval_resolved(row, right, resolver))
-                        .await?
-                        .as_i64()
-                        .ok_or_else(|| {
-                            HelixDbError::Query("mod right expression must be i64".into())
-                        })?;
-                    return left
-                        .checked_rem(right)
-                        .map(DbPropertyValue::I64)
-                        .ok_or_else(|| {
-                            HelixDbError::Query(
-                                "mod expression has zero divisor or overflows i64".into(),
-                            )
-                        });
+                    let right = Box::pin(self.eval_resolved(row, right, resolver)).await?;
+                    let right = right.as_i64().ok_or(EvaluationError::OperandType {
+                        operand: EvaluationOperand::RemainderRight,
+                        found: right.type_name(),
+                    })?;
+                    if right == 0 {
+                        return Err(EvaluationError::ZeroDivisor.into());
+                    }
+                    // Only `i64::MIN % -1` overflows once the divisor is nonzero.
+                    return left.checked_rem(right).map(DbPropertyValue::I64).ok_or(
+                        EvaluationError::IntegerOverflow {
+                            operation: IntegerOperation::Remainder,
+                        }
+                        .into(),
+                    );
                 }
                 let right = Box::pin(self.eval_resolved(row, right, resolver)).await?;
                 Ok(match operation {

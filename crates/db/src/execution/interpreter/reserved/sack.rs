@@ -3,7 +3,7 @@ use helix_planner::ir;
 
 use super::super::{stream, ExecutionContext, ExecutionRow, ExecutionValue};
 use crate::encoding::property::property_value::PropertyValue as DbPropertyValue;
-use crate::error::{HelixDbError, Result};
+use crate::error::{EvaluationError, EvaluationOperand, HelixDbError, IntegerOperation, Result};
 
 impl<'db> ExecutionContext<'db> {
     pub(super) fn with_sack(
@@ -71,16 +71,23 @@ fn add_sack_value(
     let Some(sack) = sack else {
         return numeric_sack_value(value)
             .map(|_| value.clone())
-            .ok_or_else(|| non_numeric_sack_error("property", value));
+            .ok_or_else(|| non_numeric_sack_error(EvaluationOperand::SackProperty, value));
     };
     match (numeric_sack_value(sack), numeric_sack_value(value)) {
-        (Some(SackNumber::I64(left)), Some(SackNumber::I64(right))) => left
-            .checked_add(right)
-            .map(DbPropertyValue::I64)
-            .ok_or_else(|| HelixDbError::Query("sack_add overflowed i64".to_string())),
+        (Some(SackNumber::I64(left)), Some(SackNumber::I64(right))) => {
+            left.checked_add(right).map(DbPropertyValue::I64).ok_or(
+                EvaluationError::IntegerOverflow {
+                    operation: IntegerOperation::SackAdd,
+                }
+                .into(),
+            )
+        }
         (Some(left), Some(right)) => Ok(DbPropertyValue::F64(left.as_f64() + right.as_f64())),
-        (None, _) => Err(non_numeric_sack_error("current sack", sack)),
-        (_, None) => Err(non_numeric_sack_error("property", value)),
+        (None, _) => Err(non_numeric_sack_error(EvaluationOperand::CurrentSack, sack)),
+        (_, None) => Err(non_numeric_sack_error(
+            EvaluationOperand::SackProperty,
+            value,
+        )),
     }
 }
 
@@ -118,8 +125,12 @@ fn numeric_sack_value(value: &DbPropertyValue) -> Option<SackNumber> {
     }
 }
 
-fn non_numeric_sack_error(kind: &'static str, value: &DbPropertyValue) -> HelixDbError {
-    HelixDbError::Query(format!("sack_add expected numeric {kind}, got {value:?}"))
+fn non_numeric_sack_error(operand: EvaluationOperand, value: &DbPropertyValue) -> HelixDbError {
+    EvaluationError::OperandType {
+        operand,
+        found: value.type_name(),
+    }
+    .into()
 }
 
 #[cfg(test)]
@@ -144,30 +155,50 @@ mod tests {
 
     #[test]
     fn sack_addition_rejects_overflow_and_non_numeric_values() {
-        assert!(matches!(
-            add_sack_value(
-                Some(&DbPropertyValue::I64(i64::MAX)),
-                &DbPropertyValue::I64(1)
+        let string = || DbPropertyValue::String("bad".to_string());
+        for (sack, value, expected, message) in [
+            (
+                Some(DbPropertyValue::I64(i64::MAX)),
+                DbPropertyValue::I64(1),
+                EvaluationError::IntegerOverflow {
+                    operation: IntegerOperation::SackAdd,
+                },
+                "sack_add overflows i64",
             ),
-            Err(HelixDbError::Query(message)) if message == "sack_add overflowed i64"
-        ));
-        assert!(matches!(
-            add_sack_value(None, &DbPropertyValue::String("bad".to_string())),
-            Err(HelixDbError::Query(message)) if message.contains("numeric property")
-        ));
-        assert!(matches!(
-            add_sack_value(
-                Some(&DbPropertyValue::String("bad".to_string())),
-                &DbPropertyValue::I64(1)
+            (
+                None,
+                string(),
+                EvaluationError::OperandType {
+                    operand: EvaluationOperand::SackProperty,
+                    found: "String",
+                },
+                "sack_add property must be numeric, got String",
             ),
-            Err(HelixDbError::Query(message)) if message.contains("numeric current sack")
-        ));
-        assert!(matches!(
-            add_sack_value(
-                Some(&DbPropertyValue::I64(1)),
-                &DbPropertyValue::String("bad".to_string())
+            (
+                Some(string()),
+                DbPropertyValue::I64(1),
+                EvaluationError::OperandType {
+                    operand: EvaluationOperand::CurrentSack,
+                    found: "String",
+                },
+                "sack_add current sack must be numeric, got String",
             ),
-            Err(HelixDbError::Query(message)) if message.contains("numeric property")
-        ));
+            (
+                Some(DbPropertyValue::I64(1)),
+                string(),
+                EvaluationError::OperandType {
+                    operand: EvaluationOperand::SackProperty,
+                    found: "String",
+                },
+                "sack_add property must be numeric, got String",
+            ),
+        ] {
+            let error = add_sack_value(sack.as_ref(), &value).unwrap_err();
+            assert_eq!(error.to_string(), format!("Query error: {message}"));
+            assert!(
+                matches!(error, HelixDbError::Evaluation(actual) if actual == expected),
+                "{message}"
+            );
+        }
     }
 }

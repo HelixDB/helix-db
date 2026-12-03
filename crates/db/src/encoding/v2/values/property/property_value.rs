@@ -247,6 +247,34 @@ impl PropertyValue {
         }
     }
 
+    /// Stable variant name, used to report a value's type without its content.
+    ///
+    /// ```
+    /// use db::encoding::property::Property;
+    /// assert_eq!(Property::string("name", "secret").value.type_name(), "String");
+    /// assert_eq!(Property::i64("age", 7).value.type_name(), "I64");
+    /// ```
+    #[must_use]
+    pub const fn type_name(&self) -> &'static str {
+        match self {
+            Self::Null => "Null",
+            Self::Bool(_) => "Bool",
+            Self::I64(_) => "I64",
+            Self::DateTime(_) => "DateTime",
+            Self::F64(_) => "F64",
+            Self::F32(_) => "F32",
+            Self::String(_) => "String",
+            Self::Bytes(_) => "Bytes",
+            Self::I64Array(_) => "I64Array",
+            Self::F64Array(_) => "F64Array",
+            Self::F32Array(_) => "F32Array",
+            Self::StringArray(_) => "StringArray",
+            Self::Array(_) => "Array",
+            Self::Object(_) => "Object",
+            Self::DateTimeArray(_) => "DateTimeArray",
+        }
+    }
+
     /// Get as string if this is a String variant
     pub fn as_str(&self) -> Option<&str> {
         let PropertyValue::String(s) = self else {

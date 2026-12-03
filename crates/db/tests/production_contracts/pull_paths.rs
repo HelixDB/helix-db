@@ -860,8 +860,8 @@ async fn batch_conditions_skip_regions_and_steps() {
 }
 
 /// Float-array membership compares numerically against stored integers, and
-/// integer negation or remainder overflow fails the request with a typed
-/// query error instead of wrapping.
+/// integer negation or remainder overflow, or a zero divisor, fails the
+/// request with `arithmetic_error` instead of wrapping.
 #[tokio::test]
 async fn predicate_values_cover_float_membership_and_integer_overflow() {
     let db = HelixDB::open(HelixDbSource::InMemory {
@@ -904,8 +904,12 @@ async fn predicate_values_cover_float_membership_and_integer_overflow() {
             "Query error: neg expression overflows i64",
         ),
         (
+            Expr::val(i64::MIN).modulo(Expr::val(-1_i64)),
+            "Query error: mod expression overflows i64",
+        ),
+        (
             Expr::prop("rank").modulo(Expr::val(0_i64)),
-            "Query error: mod expression has zero divisor or overflows i64",
+            "Query error: mod expression has a zero divisor",
         ),
     ] {
         let error = db
@@ -922,7 +926,7 @@ async fn predicate_values_cover_float_membership_and_integer_overflow() {
             ))
             .await
             .expect_err("integer overflow fails the request");
-        assert_eq!(error.error_code(), QueryErrorCode::InvalidQuery);
+        assert_eq!(error.error_code(), QueryErrorCode::ArithmeticError);
         assert_eq!(error.to_string(), expected);
     }
     db.close().await.expect("predicate fixture closes");
@@ -1121,7 +1125,7 @@ async fn indexed_windows_follow_range_order_and_equality_membership() {
             )
             .await
             .expect_err("an invalid runtime bound fails the request");
-        assert_eq!(error.error_code(), QueryErrorCode::InvalidQuery);
+        assert_eq!(error.error_code(), QueryErrorCode::ArithmeticError);
         assert_eq!(error.to_string(), expected);
     }
     db.close().await.expect("indexed-window fixture closes");

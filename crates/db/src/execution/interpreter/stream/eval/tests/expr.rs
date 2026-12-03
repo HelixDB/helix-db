@@ -1,4 +1,6 @@
 use super::*;
+use crate::error::{EvaluationError, EvaluationOperand, IntegerOperation};
+use helix_ast::error_code::QueryErrorCode;
 
 #[tokio::test]
 async fn resolved_native_semantics_preserve_values_laziness_and_checked_boundaries() {
@@ -55,14 +57,27 @@ async fn resolved_native_semantics_preserve_values_laziness_and_checked_boundari
         )
         .await
         .unwrap());
-    for expression in [
-        Expr::val(1).modulo(Expr::val(0)),
-        Expr::val(i64::MIN).modulo(Expr::val(-1)),
-        Expr::val(i64::MIN).neg_expr(),
+    for (expression, expected) in [
+        (
+            Expr::val(1).modulo(Expr::val(0)),
+            EvaluationError::ZeroDivisor,
+        ),
+        (
+            Expr::val(i64::MIN).modulo(Expr::val(-1)),
+            EvaluationError::IntegerOverflow {
+                operation: IntegerOperation::Remainder,
+            },
+        ),
+        (
+            Expr::val(i64::MIN).neg_expr(),
+            EvaluationError::IntegerOverflow {
+                operation: IntegerOperation::Negation,
+            },
+        ),
     ] {
         assert!(matches!(
             ctx.eval_expr(&row, &expression).await,
-            Err(HelixDbError::Query(_))
+            Err(HelixDbError::Evaluation(actual)) if actual == expected
         ));
     }
     assert!(ctx
@@ -289,4 +304,134 @@ async fn expressions_cover_datetime_else_branch_and_type_error_edges() {
             "Query error: parameter `missing` is not bound"
         );
     }
+}
+
+/// Every operand type failure reports the operand, the value's type and
+/// `type_error`; every failed integer operation reports `arithmetic_error`.
+/// Both are the caller's (HTTP 400), never internal failures.
+#[tokio::test]
+async fn runtime_operand_failures_are_typed_client_errors() {
+    let db = test_support::open_db("stream-eval-operand-failures").await;
+    let id = test_support::add_node_with_properties(
+        &db,
+        "Poison",
+        vec![("iv", PropertyValue::String("bad".into()))],
+    )
+    .await;
+    let ctx = ExecutionContext::new(&db, context::ParamBindings::default());
+    let row = current_node(id);
+    let non_numeric = [
+        (PropertyValue::Null, "Null"),
+        (PropertyValue::Bool(true), "Bool"),
+        (PropertyValue::DateTime(17), "DateTime"),
+        (PropertyValue::String("7".into()), "String"),
+        (PropertyValue::Bytes(vec![7]), "Bytes"),
+        (PropertyValue::I64Array(vec![7]), "I64Array"),
+        (PropertyValue::F64Array(vec![7.0]), "F64Array"),
+        (PropertyValue::F32Array(vec![7.0]), "F32Array"),
+        (PropertyValue::StringArray(vec!["7".into()]), "StringArray"),
+        (
+            PropertyValue::Object(std::collections::BTreeMap::new()),
+            "Object",
+        ),
+    ];
+    let arithmetic: [fn(Expr, Expr) -> Expr; 4] = [
+        Expr::add_expr,
+        Expr::sub_expr,
+        Expr::mul_expr,
+        Expr::div_expr,
+    ];
+    let mut cases = Vec::new();
+    for (value, found) in non_numeric.iter().cloned() {
+        let bad = || Expr::Constant(value.clone());
+        for operator in arithmetic {
+            cases.push((
+                operator(bad(), Expr::val(1)),
+                EvaluationOperand::ArithmeticLeft,
+                found,
+            ));
+            cases.push((
+                operator(Expr::val(1), bad()),
+                EvaluationOperand::ArithmeticRight,
+                found,
+            ));
+        }
+        cases.push((bad().neg_expr(), EvaluationOperand::Negation, found));
+        cases.push((
+            bad().modulo(Expr::val(1)),
+            EvaluationOperand::RemainderLeft,
+            found,
+        ));
+        cases.push((
+            Expr::val(1).modulo(bad()),
+            EvaluationOperand::RemainderRight,
+            found,
+        ));
+    }
+    // A stored string or a missing property (read as Null) fails the same
+    // way; `modulo` also refuses floats, including `+ - * /` results.
+    cases.extend([
+        (
+            Expr::prop("iv").add_expr(Expr::val(1)),
+            EvaluationOperand::ArithmeticLeft,
+            "String",
+        ),
+        (
+            Expr::prop("absent").add_expr(Expr::val(1)),
+            EvaluationOperand::ArithmeticLeft,
+            "Null",
+        ),
+        (
+            Expr::val(1.5).modulo(Expr::val(1)),
+            EvaluationOperand::RemainderLeft,
+            "F64",
+        ),
+        (
+            Expr::val(7).modulo(Expr::val(7).sub_expr(Expr::val(1))),
+            EvaluationOperand::RemainderRight,
+            "F64",
+        ),
+    ]);
+    for (expression, operand, found) in cases {
+        let error = ctx.eval_expr(&row, &expression).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Query error: {operand} must be {}, got {found}",
+                operand.expected()
+            )
+        );
+        assert!(
+            matches!(
+                error,
+                HelixDbError::Evaluation(EvaluationError::OperandType {
+                    operand: actual_operand,
+                    found: actual_found,
+                }) if actual_operand == operand && actual_found == found
+            ),
+            "{expression:?}"
+        );
+        assert_eq!(error.error_code(), QueryErrorCode::TypeError);
+    }
+    for expression in [
+        Expr::val(1).modulo(Expr::val(0)),
+        Expr::val(i64::MIN).modulo(Expr::val(-1)),
+        Expr::val(i64::MIN).neg_expr(),
+    ] {
+        assert_eq!(
+            ctx.eval_expr(&row, &expression)
+                .await
+                .unwrap_err()
+                .error_code(),
+            QueryErrorCode::ArithmeticError
+        );
+    }
+    // Float division by zero follows IEEE 754 rather than failing.
+    assert_eq!(
+        ctx.eval_expr(&row, &Expr::val(1).div_expr(Expr::val(0)))
+            .await
+            .unwrap(),
+        DbPropertyValue::F64(f64::INFINITY)
+    );
+    db.close().await.unwrap();
 }
