@@ -205,13 +205,13 @@ pub struct DbConfig {
     /// Higher values reduce storage operations but may "waste" IDs on restart.
     /// The configured size is applied independently to both node and edge ID
     /// allocators whenever a writer is opened.
-    /// Default: 10,000
+    /// Default: 1,000,000
     id_lease_size: NonZeroU64,
 
     /// Remaining durable IDs at which a proactive lease refill begins.
     ///
     /// This is an absolute count and does not scale with `id_lease_size`.
-    /// Default: 5,000
+    /// Default: 500,000
     id_lease_refill_threshold: u64,
 
     /// SlateDB runtime settings.
@@ -516,7 +516,7 @@ impl DbConfig {
     /// The configured size is applied independently to both node and edge ID
     /// allocators whenever a writer is opened.
     ///
-    /// Default: 10,000
+    /// Default: 1,000,000
     pub fn with_id_lease_size(mut self, size: NonZeroU64) -> Self {
         self.id_lease_size = size;
         self
