@@ -124,7 +124,6 @@ async fn empty_tenant_reclamation_fails_closed() {
         async move {
             let transaction = db
                 .begin(IsolationLevel::Snapshot)
-                .await
                 .expect("reclamation transaction opens");
             if clear {
                 for lane in VectorStorageLane::ALL {
@@ -233,7 +232,6 @@ async fn other_family_targets_fail_closed() {
         .await;
     let transaction = db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("publication transaction opens");
     let resources = VectorPublicationResources {
         cache_registry: Arc::new(VectorCacheRegistry::default()),

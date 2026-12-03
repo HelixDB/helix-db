@@ -143,7 +143,6 @@ async fn explicit_read_iterator_stops_before_unadmitted_keys_and_keeps_prior_dep
     let transaction = db
         .inner_db()
         .begin(slatedb::IsolationLevel::SerializableSnapshot)
-        .await
         .unwrap();
     let keys: Vec<_> = (0..1024)
         .map(|id| GraphEntity::node(id).property_key(DataScope::LegacyUnscoped))

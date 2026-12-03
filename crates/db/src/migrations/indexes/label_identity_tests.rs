@@ -1028,7 +1028,7 @@ async fn public_label_helpers_read_and_write_exact_rows() {
     let (ada, bob, acme) = fixture_nodes(&label_rows(inner.as_ref()).await.1);
     let scope = DataScope::LegacyUnscoped;
     let lookups = || async {
-        let read = inner.begin(IsolationLevel::Snapshot).await.unwrap();
+        let read = inner.begin(IsolationLevel::Snapshot).unwrap();
         (
             crate::search::lookup_node_label_index_scoped(&read, "Person", scope)
                 .await
@@ -1057,14 +1057,11 @@ async fn public_label_helpers_read_and_write_exact_rows() {
             RoaringTreemap::new()
         )
     );
-    let write = inner
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let write = inner.begin(IsolationLevel::SerializableSnapshot).unwrap();
     crate::search::add_to_equality_index_scoped(&write, "$label", "Ghost", 99, scope).unwrap();
     crate::search::add_to_global_edge_label_index_scoped(&write, "HAUNTS", 98, scope).unwrap();
     write.commit().await.unwrap();
-    let read = inner.begin(IsolationLevel::Snapshot).await.unwrap();
+    let read = inner.begin(IsolationLevel::Snapshot).unwrap();
     assert_eq!(
         crate::search::lookup_equality_index_set_scoped(&read, "$label", "Ghost", scope)
             .await
@@ -1078,10 +1075,7 @@ async fn public_label_helpers_read_and_write_exact_rows() {
         RoaringTreemap::from_iter([98])
     );
     drop(read);
-    let write = inner
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let write = inner.begin(IsolationLevel::SerializableSnapshot).unwrap();
     crate::search::remove_from_equality_index_scoped(&write, "$label", "Ghost", 99, scope).unwrap();
     crate::search::remove_from_global_edge_label_index_scoped(&write, "HAUNTS", 98, scope).unwrap();
     write.commit().await.unwrap();
@@ -1092,10 +1086,7 @@ async fn public_label_helpers_read_and_write_exact_rows() {
     assert_eq!(lookups().await, expected);
 
     // `$label` equality writes maintain the exact node label row.
-    let write = inner
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let write = inner.begin(IsolationLevel::SerializableSnapshot).unwrap();
     crate::search::add_to_equality_index_scoped(&write, "$label", "Person", 77, scope).unwrap();
     crate::search::remove_from_equality_index_scoped(&write, "$label", "Person", bob, scope)
         .unwrap();
@@ -1112,7 +1103,7 @@ async fn public_label_helpers_read_and_write_exact_rows() {
 
     // A `$label` prefix scan reads every node label row, and deleting
     // `$label`'s rows deletes them.
-    let read = inner.begin(IsolationLevel::Snapshot).await.unwrap();
+    let read = inner.begin(IsolationLevel::Snapshot).unwrap();
     assert_eq!(
         crate::search::scan_equality_index_property_prefix_limited_filtered_scoped(
             &read, "$label", 10, None, scope,
@@ -1122,10 +1113,7 @@ async fn public_label_helpers_read_and_write_exact_rows() {
         RoaringTreemap::from_iter([ada, 77, acme])
     );
     drop(read);
-    let write = inner
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let write = inner.begin(IsolationLevel::SerializableSnapshot).unwrap();
     crate::search::delete_equality_index_entries_for_property(&write, "$label")
         .await
         .unwrap();
@@ -1636,7 +1624,7 @@ async fn dual_remove(
     row: crate::search::HashLabelRow<'_>,
     member: u64,
 ) -> std::result::Result<(), slatedb::Error> {
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     stage_dual_remove(&transaction, scope, row, member);
     transaction.commit().await.map(|_| ())
 }
@@ -1684,10 +1672,7 @@ async fn a_removal_that_began_before_a_batch_committed_conflicts_after_it() {
     let scope = DataScope::LegacyUnscoped;
     let person = crate::search::HashLabelRow::Node("Person");
 
-    let removal = inner
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let removal = inner.begin(IsolationLevel::SerializableSnapshot).unwrap();
     stage_dual_remove(&removal, scope, person, bob);
     // The batch copies the unscoped node and edge rows, Bob among them.
     assert_eq!(
@@ -1774,10 +1759,7 @@ async fn a_range_step_conflicts_only_with_removals_of_members_it_copies() {
     let (step, next) = step_racing(&writer, session, async {
         dual_remove(&inner, scope, crowd, 1_001).await.unwrap();
         put_node(&inner, 1_007, "Crowd").await;
-        let write = inner
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let write = inner.begin(IsolationLevel::SerializableSnapshot).unwrap();
         let mut addition = BitmapMembershipDelta::default();
         addition.add(1_007);
         let mut merges = Mutation::merge_batch(&write, 2).unwrap();
@@ -2116,7 +2098,7 @@ async fn put_neighbor_rows(db: &Db, rows: u64) {
     }
     put_legacy_row(db, &edge_row("LINK"), &[1, 2]).await;
     for start in (0..rows).step_by(10_000) {
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         for node in start..(start + 10_000).min(rows) {
             Mutation::put(
                 &transaction,

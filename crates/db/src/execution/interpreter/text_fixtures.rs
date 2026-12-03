@@ -78,7 +78,6 @@ pub(crate) async fn seed_active_text_generation_with(
     });
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("Active-text seed transaction opens");
     transaction
         .put(

@@ -3581,7 +3581,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
         let property = scoped_secondary_index_property("User", "status");
 
@@ -3648,7 +3647,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
         let tenant_a =
             crate::encoding::keys::scope::TenantId::from_ulid_str("0000000000000000000000000A")
@@ -3723,7 +3721,6 @@ mod tests {
             let txn = db
                 .inner_db()
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .unwrap();
             stage_shared_bitmap_membership(&txn, &key, 7, present)
                 .unwrap_or_else(|error| panic!("present={present}: {error}"));
@@ -3762,7 +3759,6 @@ mod tests {
                 let txn = db
                     .inner_db()
                     .begin(IsolationLevel::SerializableSnapshot)
-                    .await
                     .expect("transaction starts");
 
                 add_to_equality_index_scoped(&txn, "$label", "User", node_id, scope)
@@ -3792,7 +3788,6 @@ mod tests {
         let read = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("read transaction starts");
         for (scope, node_start, edge_start) in [
             (DataScope::Tenant(tenant_a), 1_000_u64, 10_000_u64),
@@ -3897,7 +3892,6 @@ mod tests {
             let seed = db
                 .inner_db()
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .expect("seed transaction starts");
             add_to_equality_index(&seed, "race", value, 1).expect("seed insert succeeds");
             seed.commit().await.expect("seed transaction commits");
@@ -3905,12 +3899,10 @@ mod tests {
             let insert = db
                 .inner_db()
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .expect("insert transaction starts");
             let remove = db
                 .inner_db()
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .expect("remove transaction starts");
             add_to_equality_index(&insert, "race", value, 2).expect("racing insert buffers");
             remove_from_equality_index(&remove, "race", value, 1).expect("racing removal buffers");
@@ -3927,7 +3919,6 @@ mod tests {
         let read = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("read transaction starts");
         assert_eq!(
             lookup_equality_index(&read, "race", "insert-first")
@@ -3955,7 +3946,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
         let property = scoped_secondary_index_property("User", "score");
 
@@ -4155,7 +4145,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
         let tenant =
             crate::encoding::keys::scope::TenantId::from_ulid_str("0000000000000000000000000A")
@@ -4315,7 +4304,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
         let property = scoped_secondary_index_property("FOLLOWS", "status");
 
@@ -4406,7 +4394,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
         let property = scoped_secondary_index_property("FOLLOWS", "weight");
 
@@ -4669,7 +4656,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
 
         for (value, edge_id) in [
@@ -4814,7 +4800,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
 
         add_to_equality_index(&txn, "status", "active", 1).unwrap();
@@ -4948,7 +4933,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
         let label = label::LabelIdentity::new("FOLLOWS").unwrap();
 
@@ -5021,7 +5005,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
         let tenant_a =
             crate::encoding::keys::scope::TenantId::from_ulid_str("0000000000000000000000000A")

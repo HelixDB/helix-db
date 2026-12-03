@@ -808,7 +808,7 @@ impl IndexOperationDriver for TextIndexDriver {
             IndexOperationProgress::TextBuild(TextBuildProgress::Constructing(
                 TextBuildStage::ScanSource(progress),
             )) => {
-                let source = db.begin(IsolationLevel::Snapshot).await?;
+                let source = db.begin(IsolationLevel::Snapshot)?;
                 match definition {
                     super::TextLifecycleDefinition::Ranked(_) => {
                         scan_source(
@@ -965,7 +965,7 @@ async fn prepare_partition_step_with_scan_tuning(
             "text partition preparation requires an exact claimed operation",
         ));
     };
-    let snapshot = db.begin(IsolationLevel::Snapshot).await?;
+    let snapshot = db.begin(IsolationLevel::Snapshot)?;
     let record = load_operation_index(&snapshot, scope, operation).await?;
     let definition = super::TextLifecycleDefinition::of(record.definition())
         .ok_or_else(|| corruption("text partition preparation loaded another family"))?;
@@ -1252,7 +1252,7 @@ async fn prepare_compaction_step(
             "text compaction preparation requires an exact claimed operation",
         ));
     };
-    let snapshot = db.begin(IsolationLevel::Snapshot).await?;
+    let snapshot = db.begin(IsolationLevel::Snapshot)?;
     let record = load_operation_index(&snapshot, scope, operation).await?;
     let definition = record.definition().clone();
     let (schema, compaction_limits) = match super::TextLifecycleDefinition::of(&definition) {
@@ -1335,7 +1335,7 @@ async fn prepare_compaction_step(
         ));
     }
 
-    let snapshot = db.begin(IsolationLevel::Snapshot).await?;
+    let snapshot = db.begin(IsolationLevel::Snapshot)?;
     let current_record = load_operation_index(&snapshot, scope, operation).await?;
     if current_record.definition() != &definition {
         return Err(corruption(
@@ -1550,7 +1550,7 @@ async fn prepare_manifest_step(
     batch_limits: SearchIndexBatchLimits,
     runtime: &TextStorageRuntime,
 ) -> Result<PreparedTextOperationStep> {
-    let snapshot = db.begin(IsolationLevel::Snapshot).await?;
+    let snapshot = db.begin(IsolationLevel::Snapshot)?;
     let selection = super::manifest::select_page(
         &snapshot,
         scope,
@@ -1642,7 +1642,7 @@ async fn prepare_validation_step(
     limits: SearchIndexBatchLimits,
     runtime: &TextStorageRuntime,
 ) -> Result<PreparedTextOperationStep> {
-    let snapshot = db.begin(IsolationLevel::Snapshot).await?;
+    let snapshot = db.begin(IsolationLevel::Snapshot)?;
     let record = load_operation_index(&snapshot, scope, operation).await?;
     let definition = super::TextLifecycleDefinition::of(record.definition())
         .ok_or_else(|| corruption("text manifest validation loaded another definition family"))?;
@@ -3251,7 +3251,6 @@ mod tests {
         }
         let transaction = db
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("text driver test transaction begins");
         let operation = operation();
         let scope = DataScope::LegacyUnscoped;

@@ -372,7 +372,7 @@ async fn run_inner(entity_count: u64) -> Result<VectorMigrationScaleReport> {
     let item_value = vector::encode_item(&Item::<Cosine>::new(vector));
     let simhash_value = simhash::encode_simhash(simhash_bits);
 
-    let metadata_txn = db.begin(IsolationLevel::Snapshot).await?;
+    let metadata_txn = db.begin(IsolationLevel::Snapshot)?;
     let (legacy_definition_key, legacy_definition_value) =
         migration_parity_legacy_catalog_row(&definition, false)?;
     metadata_txn.put(legacy_definition_key, legacy_definition_value)?;
@@ -424,7 +424,7 @@ async fn run_inner(entity_count: u64) -> Result<VectorMigrationScaleReport> {
     let mut first_entity = 1_u64;
     while first_entity <= entity_count {
         let last_entity = entity_count.min(first_entity.saturating_add(SEED_BATCH_ROWS - 1));
-        let transaction = db.begin(IsolationLevel::Snapshot).await?;
+        let transaction = db.begin(IsolationLevel::Snapshot)?;
         for entity_id in first_entity..=last_entity {
             transaction.put(
                 Key::Data {
@@ -551,7 +551,7 @@ async fn run_inner(entity_count: u64) -> Result<VectorMigrationScaleReport> {
     ));
     current_metadata.entry_point = Some(1);
     current_metadata.count = 0;
-    let directory_metadata_txn = db.begin(IsolationLevel::Snapshot).await?;
+    let directory_metadata_txn = db.begin(IsolationLevel::Snapshot)?;
     directory_metadata_txn.put(
         Key::Data {
             scope,
@@ -579,7 +579,7 @@ async fn run_inner(entity_count: u64) -> Result<VectorMigrationScaleReport> {
     let mut first_entity = 1_u64;
     while first_entity <= entity_count {
         let last_entity = entity_count.min(first_entity.saturating_add(SEED_BATCH_ROWS - 1));
-        let transaction = db.begin(IsolationLevel::Snapshot).await?;
+        let transaction = db.begin(IsolationLevel::Snapshot)?;
         for entity_id in first_entity..=last_entity {
             transaction.put(
                 Key::Data {

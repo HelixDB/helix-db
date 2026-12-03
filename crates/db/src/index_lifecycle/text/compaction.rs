@@ -390,7 +390,7 @@ mod tests {
         let db = Db::open("text-compaction-contracts", Arc::new(InMemory::new()))
             .await
             .expect("text compaction test database opens");
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let operation = test_support::operation();
         let scope = DataScope::LegacyUnscoped;
         let partition = work::TextPartition::Unpartitioned;

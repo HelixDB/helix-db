@@ -636,15 +636,17 @@ dependencies = [
  "futures",
  "helix-ast",
  "helix-cypher",
+ "helix-grep",
  "helix-metrics",
  "helix-planner",
  "helix-value-semantics",
  "insta",
  "libc",
+ "memmap2",
  "object_store 0.12.5",
  "parking_lot",
  "pin-project-lite",
- "rand 0.10.2",
+ "rand 0.10.4",
  "range-cache",
  "rayon",
  "rkyv",
@@ -1048,11 +1050,11 @@ dependencies = [
  "lz4",
  "parking_lot",
  "pin-project",
- "rand 0.10.2",
+ "rand 0.10.4",
  "serde",
  "tracing",
  "twox-hash",
- "zstd",
+ "zstd 0.13.3",
 ]
 
 [[package]]
@@ -1300,7 +1302,7 @@ checksum = "95505c38b4572b2d910cecb0281560f54b440a19336cbbcb27bf6ce6adc6f5a8"
 
 [[package]]
 name = "helix-ast"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bumpalo",
  "chrono",
@@ -1324,6 +1326,7 @@ name = "helix-cypher"
 version = "0.1.0"
 dependencies = [
  "helix-ast",
+ "helix-grep",
  "helix-planner",
  "serde",
  "serde_json",
@@ -1363,6 +1366,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "helix-grep"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+ "serde",
+]
+
+[[package]]
 name = "helix-metrics"
 version = "0.1.1"
 dependencies = [
@@ -1388,6 +1401,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "helix-ast",
+ "helix-grep",
  "helix-value-semantics",
  "serde",
  "serde_json",
@@ -1403,6 +1417,12 @@ name = "hermit-abi"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc0fef456e4baa96da950455cd02c081ca953b141298e41db3fc7e36b1da849c"
+
+[[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "htmlescape"
@@ -2166,7 +2186,7 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "quick-xml 0.41.0",
- "rand 0.10.2",
+ "rand 0.10.4",
  "reqwest 0.13.4",
  "rustls-pki-types",
  "serde",
@@ -2480,7 +2500,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.3",
  "lru-slab",
- "rand 0.10.2",
+ "rand 0.10.4",
  "rand_pcg",
  "ring",
  "rustc-hash",
@@ -2549,9 +2569,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.2"
+version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7f5fa3a058cd35567ef9bfa5e75732bee0f9e4c55fa90477bef2dfcdbc4be80"
+checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
 dependencies = [
  "chacha20",
  "getrandom 0.4.3",
@@ -2594,11 +2614,11 @@ dependencies = [
 
 [[package]]
 name = "rand_xoshiro"
-version = "0.7.0"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f703f4665700daf5512dcca5f43afa6af89f09db47fb56be587f80636bda2d41"
+checksum = "905ba3ffb2d41441ed3382287a8c9d7cde1bdf49c33db808956e9f01ebb13436"
 dependencies = [
- "rand_core 0.9.5",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -3237,8 +3257,8 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slatedb"
-version = "0.17.0"
-source = "git+https://github.com/HelixDB/slatedb.git?rev=918abde5cb9f14ff2d97423370f444016a7f5bda#918abde5cb9f14ff2d97423370f444016a7f5bda"
+version = "0.18.1"
+source = "git+https://github.com/HelixDB/slatedb.git?rev=8ea1a591a93c6d615bd53f449d298e5143a53214#8ea1a591a93c6d615bd53f449d298e5143a53214"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -3262,11 +3282,12 @@ dependencies = [
  "object_store 0.14.2",
  "ouroboros",
  "parking_lot",
- "rand 0.9.5",
+ "rand 0.10.4",
  "serde",
  "serde_json",
  "siphasher",
  "slatedb-common",
+ "slatedb-mirror",
  "slatedb-txn-obj",
  "smallvec",
  "sysinfo",
@@ -3278,18 +3299,22 @@ dependencies = [
  "url",
  "uuid",
  "walkdir",
- "zstd",
+ "zstd 0.14.3",
 ]
 
 [[package]]
 name = "slatedb-common"
-version = "0.17.0"
-source = "git+https://github.com/HelixDB/slatedb.git?rev=918abde5cb9f14ff2d97423370f444016a7f5bda#918abde5cb9f14ff2d97423370f444016a7f5bda"
+version = "0.18.1"
+source = "git+https://github.com/HelixDB/slatedb.git?rev=8ea1a591a93c6d615bd53f449d298e5143a53214#8ea1a591a93c6d615bd53f449d298e5143a53214"
 dependencies = [
+ "async-trait",
+ "bytes",
  "chrono",
  "log",
+ "lru 0.18.1",
  "object_store 0.14.2",
- "rand 0.9.5",
+ "parking_lot",
+ "rand 0.10.4",
  "rand_xoshiro",
  "serde",
  "thread_local",
@@ -3297,9 +3322,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "slatedb-mirror"
+version = "0.18.1"
+source = "git+https://github.com/HelixDB/slatedb.git?rev=8ea1a591a93c6d615bd53f449d298e5143a53214#8ea1a591a93c6d615bd53f449d298e5143a53214"
+dependencies = [
+ "async-trait",
+ "backon",
+ "bytes",
+ "chrono",
+ "futures",
+ "hex",
+ "log",
+ "md-5 0.11.0",
+ "object_store 0.14.2",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "slatedb-common",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "slatedb-txn-obj"
-version = "0.17.0"
-source = "git+https://github.com/HelixDB/slatedb.git?rev=918abde5cb9f14ff2d97423370f444016a7f5bda#918abde5cb9f14ff2d97423370f444016a7f5bda"
+version = "0.18.1"
+source = "git+https://github.com/HelixDB/slatedb.git?rev=8ea1a591a93c6d615bd53f449d298e5143a53214#8ea1a591a93c6d615bd53f449d298e5143a53214"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3570,7 +3618,7 @@ dependencies = [
  "tantivy-bitpacker",
  "tantivy-common",
  "tantivy-fst",
- "zstd",
+ "zstd 0.13.3",
 ]
 
 [[package]]
@@ -3599,7 +3647,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -4046,7 +4094,7 @@ checksum = "bf3923a6f5c4c6382e0b653c4117f48d631ea17f38ed86e2a828e6f7412f5239"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
- "rand 0.10.2",
+ "rand 0.10.4",
  "serde_core",
  "wasm-bindgen",
 ]
@@ -4655,7 +4703,16 @@ version = "0.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e91ee311a569c327171651566e07972200e76fcfe2242a4fa446149a3881c08a"
 dependencies = [
- "zstd-safe",
+ "zstd-safe 7.2.4",
+]
+
+[[package]]
+name = "zstd"
+version = "0.14.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db3ae9bf90af6e40197bef767eeefc46ad6397420fe873830bd85e5fbbfb3c70"
+dependencies = [
+ "zstd-safe 8.2.0",
 ]
 
 [[package]]
@@ -4668,10 +4725,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "zstd-sys"
-version = "2.0.16+zstd.1.5.7"
+name = "zstd-safe"
+version = "8.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91e19ebc2adc8f83e43039e79776e3fda8ca919132d68a1fed6a5faca2683748"
+checksum = "ded520f16b29e1a9b771c722221b2b0a0398c2316d9bb3c42b458a5414d7434b"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.1.2+zstd.1.5.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "481ada9c543b2323cbb7bbdbb5249177fbf0188ed959ed2c15e4b22421c84ed3"
 dependencies = [
  "cc",
  "pkg-config",

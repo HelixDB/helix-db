@@ -1365,7 +1365,6 @@ mod tests {
                     .unwrap();
                 let transaction = db
                     .begin(slatedb::IsolationLevel::SerializableSnapshot)
-                    .await
                     .unwrap();
                 use crate::encoding::v2::values;
                 let scope = DataScope::LegacyUnscoped;

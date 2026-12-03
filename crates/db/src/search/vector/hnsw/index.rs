@@ -1715,7 +1715,7 @@ mod tests {
         index_name: &str,
     ) -> VectorIndex<Cosine> {
         let index = VectorIndex::<Cosine>::new(index_name);
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index
             .create(&txn, VectorIndexConfig::new(index_name, "embedding", 2))
             .await
@@ -1815,7 +1815,7 @@ mod tests {
     #[tokio::test]
     async fn create_rejects_distance_without_stable_durable_semantics() {
         let db = test_inner_db("create_rejects_unbound_vector_distance").await;
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let index = VectorIndex::<CustomDistance>::new("custom");
         let error = index
             .create(&txn, VectorIndexConfig::new("custom", "embedding", 2))
@@ -1831,7 +1831,7 @@ mod tests {
         let db = test_inner_db("invalid_physical_vector_config").await;
         let index = VectorIndex::<Cosine>::new("invalid-config");
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let error = index
             .create(
                 &txn,
@@ -1856,7 +1856,7 @@ mod tests {
             .unwrap();
         txn.commit().await.unwrap();
 
-        let read_txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let read_txn = db.begin(IsolationLevel::Snapshot).unwrap();
         assert!(matches!(
             index.get_metadata(&read_txn).await,
             Err(HelixDbError::InvalidVectorConfig(
@@ -1875,13 +1875,13 @@ mod tests {
         let contradictory_key = contradictory_index.vector_key(VectorKey::IndexMetadata(
             VectorIndexMetadataKey::new(contradictory_index.id()),
         ));
-        let write_txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let write_txn = db.begin(IsolationLevel::Snapshot).unwrap();
         write_txn
             .put(contradictory_key, encode_metadata(&contradictory_metadata))
             .unwrap();
         write_txn.commit().await.unwrap();
 
-        let read_txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let read_txn = db.begin(IsolationLevel::Snapshot).unwrap();
         assert!(matches!(
             contradictory_index.get_metadata(&read_txn).await,
             Err(HelixDbError::InvalidVectorConfig(
@@ -1896,7 +1896,7 @@ mod tests {
         node_id: NodeId,
         vector: &[f32],
     ) {
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index.insert(&txn, node_id, vector).await.unwrap();
         txn.commit().await.unwrap();
     }
@@ -1915,7 +1915,7 @@ mod tests {
         let index = create_test_vector_index(&db, "dimension-bound").await;
         insert_test_vector(&db, &index, 1, &[1.0, 2.0]).await;
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let (vector_key, _) = index
             .resolve_required_canonical_vector_key_counted(
                 &txn,
@@ -1958,7 +1958,7 @@ mod tests {
             .with_scripted_layers(vec![0, 1, 3])
             .unwrap();
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index
             .create(&txn, VectorIndexConfig::new(index.name(), "embedding", 2))
             .await
@@ -1969,7 +1969,7 @@ mod tests {
         insert_test_vector(&db, &index, 11, &[0.0, 1.0]).await;
         insert_test_vector(&db, &index, 12, &[0.5, 0.5]).await;
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         let metadata = index.get_metadata(&txn).await.unwrap().unwrap();
         assert_eq!(metadata.entry_point, Some(12));
@@ -2015,7 +2015,7 @@ mod tests {
             create_test_vector_index(&db, "measured_known_fresh_insert_replays_write_set_idx")
                 .await;
 
-        let seed_txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let seed_txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let seed = index
             .insert_known_fresh_at_layer_measured(&seed_txn, 1, &[1.0, 0.0], 0)
             .await
@@ -2023,7 +2023,7 @@ mod tests {
         assert!(seed.operations() > 0);
         assert!(seed.encoded_bytes() > 0);
         seed_txn.commit().await.unwrap();
-        let planning_txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let planning_txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let planned = index
             .insert_known_fresh_at_layer_measured(&planning_txn, 2, &[0.0, 1.0], 2)
             .await
@@ -2032,7 +2032,7 @@ mod tests {
         assert!(planned.encoded_bytes() > seed.encoded_bytes());
         planning_txn.rollback();
 
-        let replay_txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let replay_txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let replayed = index
             .insert_known_fresh_at_layer_measured(&replay_txn, 2, &[0.0, 1.0], 2)
             .await
@@ -2040,7 +2040,7 @@ mod tests {
         assert_eq!(replayed, planned);
         replay_txn.commit().await.unwrap();
 
-        let read = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let read = db.begin(IsolationLevel::Snapshot).unwrap();
         assert!(index.get_item(&read, 1).await.unwrap().is_some());
         assert!(index.get_item(&read, 2).await.unwrap().is_some());
         assert_eq!(
@@ -2060,7 +2060,7 @@ mod tests {
         for compose in [false, true] {
             let db = test_inner_db(&format!("measured_upsert_composition_{compose}")).await;
             let index = create_test_vector_index(&db, "measured_upsert_composition_idx").await;
-            let seed_txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+            let seed_txn = db.begin(IsolationLevel::Snapshot).unwrap();
             index
                 .stage_known_fresh_at_layer(
                     &MeasuredVectorTransaction::new(&seed_txn),
@@ -2073,7 +2073,7 @@ mod tests {
                 .unwrap();
             seed_txn.commit().await.unwrap();
 
-            let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+            let txn = db.begin(IsolationLevel::Snapshot).unwrap();
             let measured = MeasuredVectorTransaction::new(&txn);
             if compose {
                 index.stage_delete(&measured, 1).await.unwrap();
@@ -2179,12 +2179,12 @@ mod tests {
         assert!(db.get(&guard_key).await.unwrap().is_none());
         insert_test_vector(&db, &index, 1, &[1.0, 0.0]).await;
         assert!(db.get(&guard_key).await.unwrap().is_none());
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index.delete(&txn, 1).await.unwrap();
         txn.commit().await.unwrap();
         assert!(db.get(&guard_key).await.unwrap().is_none());
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         txn.put(
             &guard_key,
             crate::encoding::v2::legacy::vector::transaction_guard::encode_active_txn_guard(),
@@ -2193,7 +2193,7 @@ mod tests {
         txn.commit().await.unwrap();
         assert!(db.get(&guard_key).await.unwrap().is_some());
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index.drop(&txn).await.unwrap();
         txn.commit().await.unwrap();
         assert!(db.get(&guard_key).await.unwrap().is_none());
@@ -2206,7 +2206,7 @@ mod tests {
         let index = VectorIndex::<Cosine>::new("public_vector_index_lifecycle_idx");
         let params = SearchParams::new(3).unwrap().with_ef(8).unwrap();
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         assert!(index.get_metadata(&txn).await.unwrap().is_none());
         assert!(matches!(
             index.search(&txn, &[1.0, 0.0], &params).await,
@@ -2302,7 +2302,7 @@ mod tests {
         insert_test_vector(&db, &index, 1, &[1.0, 0.0]).await;
         insert_test_vector(&db, &index, 2, &[0.0, 1.0]).await;
         insert_test_vector(&db, &index, 3, &[0.8, 0.2]).await;
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         assert!(index.get_item(&txn, 999).await.unwrap().is_none());
         let (results, stats) = index
             .search_with_stats(&txn, &[1.0, 0.0], &params)
@@ -2314,7 +2314,7 @@ mod tests {
         assert!(SearchParams::new(0).is_err());
         drop(txn);
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let metadata_key = index.vector_key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
             index.id(),
         )));
@@ -2326,7 +2326,7 @@ mod tests {
         ));
         drop(txn);
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index.delete(&txn, 2).await.unwrap();
         index.delete(&txn, 2).await.unwrap();
         txn.put(
@@ -2345,7 +2345,7 @@ mod tests {
         index.drop(&txn).await.unwrap();
         txn.commit().await.unwrap();
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         assert!(index.get_metadata(&txn).await.unwrap().is_none());
         assert!(index.get_item(&txn, 1).await.unwrap().is_none());
     }
@@ -2357,7 +2357,7 @@ mod tests {
             .with_scripted_layers(vec![0, 1, 2, 0])
             .unwrap()
             .with_search_seed(0x5EED);
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index
             .create(
                 &txn,
@@ -2379,7 +2379,7 @@ mod tests {
             insert_test_vector(&db, &index, node_id, &vector).await;
         }
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let params = SearchParams::new(4)
             .unwrap()
             .with_ef(16)
@@ -2450,7 +2450,7 @@ mod tests {
     async fn test_layer0_search_modes_cover_sampling_filtering_and_adaptive_bypass() {
         let db = test_inner_db("layer0_search_modes").await;
         let index = VectorIndex::<Cosine>::new("layer0_search_modes_idx");
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index
             .create(
                 &txn,
@@ -2479,7 +2479,7 @@ mod tests {
         }
         txn.commit().await.unwrap();
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let (off_results, off_stats) = index
             .search_with_stats(
                 &txn,
@@ -2605,7 +2605,7 @@ mod tests {
     async fn non_angular_metric_disables_filter_phase_without_disabling_sampling_policy() {
         let db = test_inner_db("euclidean_filter_policy_disabled").await;
         let index = VectorIndex::<Euclidean>::new("euclidean_filter_policy_disabled_idx");
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index
             .create(
                 &txn,
@@ -2623,7 +2623,7 @@ mod tests {
         }
         txn.commit().await.unwrap();
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let (results, stats) = index
             .search_with_stats(
                 &txn,
@@ -2665,7 +2665,7 @@ mod tests {
     #[tokio::test]
     async fn unchanged_canonical_neighbors_flush_without_row_or_reverse_writes() {
         let db = test_inner_db("unchanged_neighbors_have_no_writes").await;
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         let index = VectorIndex::<Cosine>::new("embeddings");
         let key = (0, 99);
@@ -2689,7 +2689,7 @@ mod tests {
     #[tokio::test]
     async fn failed_neighbor_flush_retains_dirty_state_for_exact_retry() {
         let db = test_inner_db("failed_neighbor_flush_retries_exactly").await;
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         let index = VectorIndex::<Cosine>::new("embeddings");
         let row = MutationOpCache::<Cosine>::node_row_id(0, 99);
@@ -2729,7 +2729,7 @@ mod tests {
     #[tokio::test]
     async fn test_stage_neighbors_preserves_first_original_snapshot() {
         let db = test_inner_db("stage_neighbors_preserves_original").await;
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         let index = VectorIndex::<Cosine>::new("embeddings");
         let key = (0, 42);
@@ -2758,7 +2758,7 @@ mod tests {
     #[tokio::test]
     async fn staging_neighbors_canonicalizes_order_and_rejects_invalid_sets_without_writes() {
         let db = test_inner_db("stage_neighbors_validates_canonical_set").await;
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         let index = VectorIndex::<Cosine>::new("embeddings");
         let mut mutation_cache = MutationOpCache::<Cosine>::with_degree_limits(2, 1).unwrap();
@@ -2907,12 +2907,12 @@ mod tests {
             VectorKey::Layer0Neighbors(VectorLayer0NeighborsKey::new(index.id(), node_id))
                 .to_bytes();
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         txn.put(&layer0_key, bytes::Bytes::from_static(b"malformed"))
             .unwrap();
         txn.commit().await.unwrap();
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let err = index
             .resolve_canonical_vector_key_counted::<true>(
                 &txn,
@@ -2939,7 +2939,7 @@ mod tests {
         insert_test_vector(&db, &index, 1, &[1.0, 0.0]).await;
         insert_test_vector(&db, &index, 2, &[0.0, 1.0]).await;
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let mut metadata = index.get_metadata(&txn).await.unwrap().unwrap();
         metadata.entry_point = Some(9_999);
         metadata.max_layer = metadata.max_layer.max(1);
@@ -2951,7 +2951,7 @@ mod tests {
 
         insert_test_vector(&db, &index, 3, &[0.5, 0.5]).await;
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let repaired = index.get_metadata(&txn).await.unwrap().unwrap();
         let entry_point = repaired
             .entry_point
@@ -2975,7 +2975,7 @@ mod tests {
             [0.1f32, 0.9f32],
         ];
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         txn.put(
             b"unrelated_pending_write",
             bytes::Bytes::from_static(b"value"),
@@ -2989,7 +2989,7 @@ mod tests {
         }
         txn.commit().await.unwrap();
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         for node_id in 1..=vectors.len() as NodeId {
             assert!(index.get_item(&txn, node_id).await.unwrap().is_some());
         }
@@ -3013,7 +3013,7 @@ mod tests {
             .with_scripted_layers(vec![0])
             .expect("known-fresh contract uses one deterministic layer");
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index
             .insert_with_contract(
                 &txn,
@@ -3027,7 +3027,7 @@ mod tests {
             .unwrap();
         txn.commit().await.unwrap();
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let item = index
             .get_item(&txn, 1)
             .await
@@ -3055,7 +3055,7 @@ mod tests {
         insert_test_vector(&db, &index, 1, &[1.0, 0.0]).await;
         insert_test_vector(&db, &index, 1, &[0.0, 1.0]).await;
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let item = index
             .get_item(&txn, 1)
             .await
@@ -3078,7 +3078,7 @@ mod tests {
                     let index = VectorIndex::<Cosine>::new(&name)
                         .with_scripted_layers(vec![first_layer, fallback_layer, replacement_layer])
                         .unwrap();
-                    let create = db.begin(IsolationLevel::Snapshot).await.unwrap();
+                    let create = db.begin(IsolationLevel::Snapshot).unwrap();
                     index
                         .create(&create, VectorIndexConfig::new(&name, "embedding", 2))
                         .await
@@ -3087,12 +3087,12 @@ mod tests {
                     index.insert(&create, 1, &[0.0, 1.0]).await.unwrap();
                     create.commit().await.unwrap();
 
-                    let replace = db.begin(IsolationLevel::Snapshot).await.unwrap();
+                    let replace = db.begin(IsolationLevel::Snapshot).unwrap();
                     index.delete(&replace, 0).await.unwrap();
                     index.insert(&replace, 0, &[-1.0, 0.0]).await.unwrap();
                     replace.commit().await.unwrap();
 
-                    let read = db.snapshot().await.unwrap();
+                    let read = db.snapshot().unwrap();
                     let replacement_neighbors =
                         index.load_neighbors_layer0(read.as_ref(), 0).await.unwrap();
                     let fallback_neighbors =
@@ -3124,7 +3124,7 @@ mod tests {
         insert_test_vector(&db, &index, 2, &[0.0, 1.0]).await;
         insert_test_vector(&db, &index, 3, &[0.7, 0.3]).await;
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let node_ids = [1, 2, 999, 2, 3];
         let mut batch_cache = MutationOpCache::<Cosine>::default();
         let mut batch_items = ItemBatch::default();
@@ -3173,7 +3173,7 @@ mod tests {
         let db = test_inner_db("layer0_neighbor_prefetch_loads_rows").await;
         let index = create_test_vector_index(&db, "layer0_neighbor_prefetch_loads_rows_idx").await;
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         {
             let measured = MeasuredVectorTransaction::new(&txn);
             index
@@ -3187,7 +3187,7 @@ mod tests {
         }
         txn.commit().await.unwrap();
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         let mut mutation_cache = MutationOpCache::<Cosine>::default();
         let fetched = index
@@ -3236,7 +3236,7 @@ mod tests {
         let index =
             create_test_vector_index(&db, "layer0_neighbor_prefetch_preserves_staged_idx").await;
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         {
             let measured = MeasuredVectorTransaction::new(&txn);
             index
@@ -3250,7 +3250,7 @@ mod tests {
         }
         txn.commit().await.unwrap();
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         let mut mutation_cache = MutationOpCache::<Cosine>::default();
         install_dirty_test_neighbors(&mut mutation_cache, 0, 1, vec![98], vec![99]);
@@ -3306,7 +3306,7 @@ mod tests {
         let pending_item = cosine_test_item(&[0.0, 1.0]);
         store.insert_upper_vector(11, encode_item(&cached_item));
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         txn.put(
             VectorKey::UpperVector(VectorUpperVectorKey::new(index.id(), 12)).to_bytes(),
             encode_item(&pending_item),
@@ -3396,7 +3396,7 @@ mod tests {
         let fresh_item = cosine_test_item(&[0.0, 1.0]);
         store.insert_upper_vector(node_id, encode_item(&stale_item));
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         txn.put(
             VectorKey::UpperVector(VectorUpperVectorKey::new(index.id(), node_id)).to_bytes(),
             encode_item(&fresh_item),
@@ -3452,7 +3452,7 @@ mod tests {
         insert_test_vector(&db, &index, 1, &[1.0, 0.0]).await;
         insert_test_vector(&db, &index, 2, &[0.0, 1.0]).await;
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let mut metadata = index.get_metadata(&txn).await.unwrap().unwrap();
         metadata.entry_point = Some(8_888);
         metadata.max_layer = metadata.max_layer.max(1);
@@ -3462,11 +3462,11 @@ mod tests {
         }
         txn.commit().await.unwrap();
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index.delete(&txn, 2).await.unwrap();
         txn.commit().await.unwrap();
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let repaired = index.get_metadata(&txn).await.unwrap().unwrap();
         let entry_point = repaired
             .entry_point
@@ -3484,15 +3484,15 @@ mod tests {
 
         let locator_key =
             VectorKey::ReverseEdge(VectorReverseEdgeKey::new(index.id(), 2, 0, 1)).to_bytes();
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         txn.put(&locator_key, bytes::Bytes::new()).unwrap();
         txn.commit().await.unwrap();
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index.delete(&txn, 2).await.unwrap();
         txn.commit().await.unwrap();
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let prefix =
             VectorKey::ReverseEdgePrefix(VectorReverseEdgePrefixKey::new(index.id(), 2)).to_bytes();
         let mut iter = txn.scan_prefix(prefix, ..).await.unwrap();
@@ -3536,7 +3536,7 @@ mod tests {
                 let index = VectorIndex::<Cosine>::new(format!(
                     "neighbor-invariants-m{connections}-beam{construction_beam}"
                 ));
-                let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+                let txn = db.begin(IsolationLevel::Snapshot).unwrap();
                 index
                     .create(
                         &txn,
@@ -3556,7 +3556,7 @@ mod tests {
                 }
                 txn.commit().await.unwrap();
 
-                let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+                let txn = db.begin(IsolationLevel::Snapshot).unwrap();
                 let mut adjacency = BTreeMap::<NodeId, BTreeSet<NodeId>>::new();
                 for node_id in 1..=ENTITY_COUNT {
                     let neighbors = index.load_neighbors_layer0(&txn, node_id).await.unwrap();
@@ -3616,7 +3616,7 @@ mod tests {
         insert_test_vector(&db, &index, 1, &[1.0, 0.0]).await;
         insert_test_vector(&db, &index, 2, &[0.0, 1.0]).await;
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let (canonical_key, _) = index
             .resolve_required_canonical_vector_key_counted(
                 &txn,
@@ -3669,11 +3669,11 @@ mod tests {
             .unwrap();
         txn.commit().await.unwrap();
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index.delete(&txn, 2).await.unwrap();
         txn.commit().await.unwrap();
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         for key in [
             index.vector_key(VectorKey::Layer0Neighbors(VectorLayer0NeighborsKey::new(
                 index.id(),
@@ -3714,7 +3714,7 @@ mod tests {
         insert_test_vector(&db, &index, 1, &[1.0, 0.0]).await;
         insert_test_vector(&db, &index, 2, &[0.0, 1.0]).await;
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let metadata = index.get_metadata(&txn).await.unwrap().unwrap();
         let stale_entry = metadata.entry_point.expect("index should have entry point");
         let (vec_key_opt, _) = index
@@ -3739,7 +3739,7 @@ mod tests {
             vector,
         };
 
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         let mut mutation_cache = MutationOpCache::<Cosine>::default();
         let results = index

@@ -168,13 +168,10 @@ fn public_object_store_cache_settings_expose_their_validated_bounds() {
     assert_eq!(settings.warm(), config::ObjectStoreWarmLevel::L0);
     // A server sizes its open-file limit from this handle budget.
     assert_eq!(settings.max_open_file_handles(), 8);
-    assert_eq!(settings.to_slate_options().max_open_file_handles, 8);
     // A server whose SSTs are already on local disk stops caching its writes.
-    let options = settings.to_slate_options();
-    assert!(options.cache_on_flush && options.cache_on_compaction);
+    assert!(settings.cache_puts());
     let reads_only = settings.clone().with_cache_puts(false);
-    let options = reads_only.to_slate_options();
-    assert!(!options.cache_on_flush && !options.cache_on_compaction);
+    assert!(!reads_only.cache_puts());
     assert_eq!(reads_only.with_cache_puts(true), settings);
 }
 
@@ -12491,11 +12488,9 @@ async fn storage_write_conflict_reports_transaction_conflict_code() {
     .expect("in-memory database opens");
     let first = storage
         .begin(slatedb::IsolationLevel::Snapshot)
-        .await
         .expect("first transaction begins");
     let second = storage
         .begin(slatedb::IsolationLevel::Snapshot)
-        .await
         .expect("second transaction begins");
     first.put(b"key", b"first").expect("first write buffers");
     second.put(b"key", b"second").expect("second write buffers");

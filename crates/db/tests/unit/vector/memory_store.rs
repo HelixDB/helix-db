@@ -133,7 +133,7 @@ async fn managed_lookup_contracts() {
         "vector:memory:resident-snapshot".to_string(),
         DataScope::Tenant(TenantId::from_u128(7)),
     );
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     put_row(
         &txn,
         &keyspace,
@@ -394,7 +394,7 @@ async fn hydration_contracts() {
         "vector:memory:hydration".to_string(),
         DataScope::LegacyUnscoped,
     );
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     put_row(
         &txn,
         &keyspace,
@@ -440,7 +440,7 @@ async fn hydration_contracts() {
         Some(Bytes::from_static(b"vector"))
     );
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     put_row(
         &txn,
         &keyspace,
@@ -463,7 +463,7 @@ async fn hydration_contracts() {
         "vector:memory:bounded".to_string(),
         DataScope::LegacyUnscoped,
     );
-    let txn = bounded_db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = bounded_db.begin(IsolationLevel::Snapshot).unwrap();
     put_row(
         &txn,
         &bounded_keyspace,
@@ -501,7 +501,7 @@ async fn hydration_contracts() {
         VectorMemoryStoreLoadCompletion::BudgetExhausted
     );
 
-    let snapshot = bounded_db.snapshot().await.unwrap();
+    let snapshot = bounded_db.snapshot().unwrap();
     let snapshot_summary =
         VectorMemoryStore::new(bounded_keyspace.scope(), bounded_keyspace.index_id(), 1)
             .load_descriptor_bound_with_budget(
@@ -525,7 +525,7 @@ async fn hydration_contracts() {
         "vector:memory:reader".to_string(),
         DataScope::LegacyUnscoped,
     );
-    let txn = reader_writer.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = reader_writer.begin(IsolationLevel::Snapshot).unwrap();
     put_row(
         &txn,
         &reader_keyspace,
@@ -663,7 +663,7 @@ async fn hydration_contracts() {
         )))
         .to_vec();
     malformed_key.push(0xFE);
-    let txn = malformed_db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = malformed_db.begin(IsolationLevel::Snapshot).unwrap();
     txn.put(malformed_key, Bytes::from_static(b"invalid-hot-row"))
         .unwrap();
     txn.commit().await.unwrap();
@@ -798,7 +798,7 @@ async fn slab_layout_contracts() {
         DataScope::LegacyUnscoped,
     );
     let index_id = keyspace.index_id();
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     put_row(
         &txn,
         &keyspace,

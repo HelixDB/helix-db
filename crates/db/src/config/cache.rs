@@ -51,6 +51,10 @@ pub enum ObjectStoreWarmLevel {
 
 impl ObjectStoreWarmLevel {
     /// Convert to the SlateDB preload level.
+    #[expect(
+        deprecated,
+        reason = "SlateDB 0.18 deprecates CachedObjectStore; Helix still runs its disk tier on it"
+    )]
     pub const fn to_slate_preload(self) -> Option<slatedb::config::PreloadLevel> {
         match self {
             Self::Off => None,
@@ -357,6 +361,10 @@ impl SlateObjectStoreCacheSettings {
     }
 
     /// Convert to the SlateDB API shape used by writer and reader opens.
+    #[expect(
+        deprecated,
+        reason = "SlateDB 0.18 deprecates CachedObjectStore; Helix still runs its disk tier on it"
+    )]
     pub fn to_slate_options(&self) -> slatedb::config::ObjectStoreCacheOptions {
         slatedb::config::ObjectStoreCacheOptions {
             root_folder: Some(self.root.to_path_buf()),
@@ -383,6 +391,24 @@ impl SlateObjectStoreCacheSettings {
     /// Most cache files the object-store tier keeps open at once.
     pub const fn max_open_file_handles(&self) -> usize {
         self.max_open_file_handles.get()
+    }
+
+    /// Byte bound of the object-store tier, if it has one.
+    pub const fn max_cache_size_bytes(&self) -> Option<usize> {
+        match self.max_cache_size_bytes {
+            Some(bytes) => Some(bytes.get()),
+            None => None,
+        }
+    }
+
+    /// Size of one cached part of an object.
+    pub const fn part_size_bytes(&self) -> usize {
+        self.part_size_bytes.get()
+    }
+
+    /// Whether SSTs a writer flushes or compacts are copied into the tier.
+    pub const fn cache_puts(&self) -> bool {
+        self.cache_puts
     }
 
     /// These settings, caching the SSTs a writer flushes or compacts only
@@ -521,6 +547,10 @@ impl SlateRuntimeConfig {
     }
 
     /// Build the writer settings passed to SlateDB.
+    #[expect(
+        deprecated,
+        reason = "SlateDB 0.18 deprecates CachedObjectStore; Helix still runs its disk tier on it"
+    )]
     pub fn to_writer_settings(
         &self,
         object_store_cache: Option<&SlateObjectStoreCacheSettings>,
@@ -537,6 +567,10 @@ impl SlateRuntimeConfig {
     }
 
     /// Build the reader options passed to SlateDB.
+    #[expect(
+        deprecated,
+        reason = "SlateDB 0.18 deprecates CachedObjectStore; Helix still runs its disk tier on it"
+    )]
     pub fn to_reader_options(
         &self,
         object_store_cache: Option<&SlateObjectStoreCacheSettings>,

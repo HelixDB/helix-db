@@ -956,7 +956,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("snapshot transaction begins");
         let key = context.storage_key(keys::DataKeyKind::NodeProperty(keys::NodePropertyKey::new(
             node_id,
@@ -1064,7 +1063,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("snapshot transaction begins");
         context
             .delete_elements::<HelixDbError>(&txn, &[], &[to], |_| Ok(()), &mut index_context)
@@ -1113,7 +1111,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("snapshot transaction begins");
         context
             .ensure_node_exists_in_tx(&txn, bob)

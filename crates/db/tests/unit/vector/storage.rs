@@ -170,7 +170,7 @@ async fn legacy_migration_read_contracts() {
         &definition,
         physical_name,
     ));
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             keyspace.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
@@ -260,7 +260,7 @@ async fn simhash_directory_contracts() {
         "production-vector-storage-simhash-directory".to_string(),
         DataScope::LegacyUnscoped,
     );
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     for (order_code, node_id) in [(17, 1), (23, 2)] {
         transaction
             .put(
@@ -339,7 +339,7 @@ async fn simhash_directory_migration_contracts() {
     metadata.entry_point = Some(first_node_id);
     let current_metadata_value = Bytes::copy_from_slice(&encode_metadata(&metadata));
 
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             &metadata_key,
@@ -486,7 +486,7 @@ async fn simhash_directory_migration_contracts() {
         }
     ));
 
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(&metadata_key, &current_metadata_value)
         .unwrap();
@@ -554,7 +554,7 @@ async fn simhash_directory_migration_contracts() {
         }
     ));
 
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = super::super::VectorWriteRecorder::new();
     let measured = measured.bind(&transaction);
     VectorWriteRows::new(&measured, &keyspace)
@@ -611,7 +611,7 @@ async fn simhash_directory_migration_contracts() {
         }
     ));
 
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction.delete(&metadata_key).unwrap();
     transaction.commit().await.unwrap();
     assert!(matches!(
@@ -627,7 +627,7 @@ async fn simhash_directory_migration_contracts() {
         SimHashDirectoryValidationOutcome::Invalid { .. }
     ));
 
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(&metadata_key, Bytes::from_static(b"corrupt"))
         .unwrap();
@@ -648,7 +648,7 @@ async fn simhash_directory_migration_contracts() {
     let mut invalid_state = metadata.clone();
     invalid_state.entry_point = None;
     invalid_state.max_layer = 1;
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             &metadata_key,
@@ -671,7 +671,7 @@ async fn simhash_directory_migration_contracts() {
 
     let mut wrong_name = metadata.clone();
     wrong_name.config.index_name = "another-physical-name".into();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             &metadata_key,
@@ -694,7 +694,7 @@ async fn simhash_directory_migration_contracts() {
 
     let mut wrong_contract = metadata.clone();
     wrong_contract.config.dimension = 4;
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             &metadata_key,
@@ -717,7 +717,7 @@ async fn simhash_directory_migration_contracts() {
 
     let mut missing_entry_rows = metadata.clone();
     missing_entry_rows.entry_point = Some(99);
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             &metadata_key,
@@ -742,7 +742,7 @@ async fn simhash_directory_migration_contracts() {
         keyspace.index_id(),
         99,
     )));
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(&missing_simhash_key, Bytes::from_static(b"corrupt"))
         .unwrap();
@@ -767,7 +767,7 @@ async fn simhash_directory_migration_contracts() {
             crate::search::vector::simhash::order_code_from_simhash_bits(missing_entry_bits),
             99,
         )));
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(&missing_simhash_key, encode_simhash(missing_entry_bits))
         .unwrap();
@@ -785,7 +785,7 @@ async fn simhash_directory_migration_contracts() {
         SimHashDirectoryValidationOutcome::Invalid { .. }
     ));
 
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(&missing_entry_marker, Bytes::from_static(b"corrupt"))
         .unwrap();
@@ -803,7 +803,7 @@ async fn simhash_directory_migration_contracts() {
         SimHashDirectoryValidationOutcome::Invalid { .. }
     ));
 
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             &metadata_key,
@@ -829,7 +829,7 @@ async fn simhash_directory_migration_contracts() {
         .unwrap(),
         CanonicalVectorDirectoryBackfillOutcome::Invalid { .. }
     ));
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(&second_marker_key, encode_simhash_directory_marker_v1())
         .unwrap();
@@ -894,7 +894,7 @@ async fn simhash_directory_migration_contracts() {
         SimHashDirectoryValidationOutcome::Oversized { .. }
     ));
 
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(&first_marker_key, Bytes::from_static(b"corrupt"))
         .unwrap();
@@ -911,7 +911,7 @@ async fn simhash_directory_migration_contracts() {
         .unwrap(),
         SimHashDirectoryValidationOutcome::Invalid { .. }
     ));
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(&first_marker_key, encode_simhash_directory_marker_v1())
         .unwrap();
@@ -925,7 +925,7 @@ async fn simhash_directory_migration_contracts() {
         &definition,
         empty_directory.physical_name(),
     ));
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             empty_directory.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
@@ -1024,7 +1024,7 @@ async fn simhash_directory_migration_contracts() {
     let missing_marker_key = missing_canonical.key(VectorKey::SimHashDirectory(
         VectorSimHashDirectoryKey::new(missing_canonical.index_id(), 1, 1),
     ));
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(&missing_marker_key, encode_simhash_directory_marker_v1())
         .unwrap();
@@ -1042,7 +1042,7 @@ async fn simhash_directory_migration_contracts() {
             .unwrap(),
         SimHashDirectoryValidationOutcome::Invalid { .. }
     ));
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             missing_canonical.key(VectorKey::Vector(VectorItemKey::new(
@@ -1072,7 +1072,7 @@ async fn simhash_directory_migration_contracts() {
         "production-directory-corrupt-marker".into(),
         DataScope::LegacyUnscoped,
     );
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             corrupt.key(VectorKey::SimHashDirectory(VectorSimHashDirectoryKey::new(
@@ -1108,7 +1108,7 @@ async fn simhash_directory_migration_contracts() {
         ))
         .to_vec();
     malformed_directory_key.push(0xff);
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             Bytes::from(malformed_directory_key),
@@ -1134,7 +1134,7 @@ async fn simhash_directory_migration_contracts() {
         "production-directory-invalid-payload".into(),
         DataScope::LegacyUnscoped,
     );
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             invalid_payload.key(VectorKey::Vector(VectorItemKey::new(
@@ -1170,7 +1170,7 @@ async fn simhash_directory_migration_contracts() {
         )))
         .to_vec();
     malformed_canonical_key.push(0xff);
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             Bytes::from(malformed_canonical_key),
@@ -1213,7 +1213,7 @@ async fn legacy_validation_scan_contracts() {
         &definition,
         physical_name,
     ));
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             keyspace.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
@@ -1343,7 +1343,7 @@ async fn legacy_validation_scan_contracts() {
         "production-legacy-validation-corrupt".into(),
         DataScope::LegacyUnscoped,
     );
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             corrupt.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
@@ -1376,7 +1376,7 @@ async fn legacy_validation_scan_contracts() {
         mismatch_name,
     ));
     mismatch_metadata.config.dimension = 4;
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             mismatch.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
@@ -1446,7 +1446,7 @@ async fn legacy_validation_entry_point_contracts() {
         ));
         metadata.entry_point = Some(1);
         metadata.count = 1;
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction
             .put(
                 keyspace.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
@@ -1529,7 +1529,7 @@ async fn legacy_validation_entry_point_contracts() {
         &definition,
         physical_name,
     ));
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             keyspace.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
@@ -1628,7 +1628,7 @@ async fn row_contracts() {
         "embedding",
         3,
     ));
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             legacy_keyspace.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
@@ -1654,7 +1654,7 @@ async fn row_contracts() {
         "production-legacy-vector-mismatch".to_string(),
         DataScope::LegacyUnscoped,
     );
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             mismatch_keyspace.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
@@ -1679,7 +1679,7 @@ async fn row_contracts() {
         "production-legacy-vector-corrupt".to_string(),
         DataScope::LegacyUnscoped,
     );
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             corrupt_keyspace.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
@@ -1702,7 +1702,7 @@ async fn row_contracts() {
         "production-typed-vector-rows:foreign".to_string(),
         keyspace.scope(),
     );
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let writes = VectorWriteRows::new(&measured, &keyspace);
     assert!(!writes.metadata_exists().await.unwrap());
@@ -2081,7 +2081,7 @@ async fn corruption_contracts() {
         keyspace.index_id(),
     )));
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let rows = VectorRows::new(&measured, &keyspace);
     measured
@@ -2202,7 +2202,7 @@ async fn batch_read_contracts() {
     // Long enough for 33 runs of 32 keys, more than the 16 in flight.
     let batch_len = 1_029;
     let present = |node_id: NodeId| !node_id.is_multiple_of(3);
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     (1..=batch_len as NodeId)
         .filter(|node_id| present(*node_id))
         .for_each(|node_id| {

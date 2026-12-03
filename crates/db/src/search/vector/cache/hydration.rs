@@ -48,7 +48,7 @@ impl VectorCacheSnapshotSource<'_> {
     /// Pins the node's latest visible state.
     async fn snapshot(self) -> Result<Arc<slatedb::DbSnapshot>> {
         Ok(match self {
-            Self::Writer(db) => db.snapshot().await?,
+            Self::Writer(db) => db.snapshot()?,
             Self::Reader(reader) => reader.snapshot().await?,
         })
     }
@@ -505,14 +505,14 @@ mod tests {
             ))),
         }
         .to_bytes();
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction
             .put(first_key, Bytes::from_static(b"first"))
             .unwrap();
         transaction.commit().await.unwrap();
 
         let registry = VectorCacheRegistry::default();
-        let first_snapshot = db.snapshot().await.unwrap();
+        let first_snapshot = db.snapshot().unwrap();
         hydrate_active_generations(
             VectorCacheSnapshotSource::Writer(&db),
             scope,
@@ -538,12 +538,12 @@ mod tests {
             ))),
         }
         .to_bytes();
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction
             .put(second_key, Bytes::from_static(b"second"))
             .unwrap();
         transaction.commit().await.unwrap();
-        let second_snapshot = db.snapshot().await.unwrap();
+        let second_snapshot = db.snapshot().unwrap();
         hydrate_active_generations(
             VectorCacheSnapshotSource::Writer(&db),
             scope,
@@ -596,7 +596,7 @@ mod tests {
             }
             .to_bytes()
         };
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction
             .put(upper_vector(71, 1), Bytes::from_static(b"first"))
             .unwrap();
@@ -655,7 +655,7 @@ mod tests {
             "an unchanged reader sequence retains the published store"
         );
 
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction
             .put(upper_vector(71, 2), Bytes::from_static(b"second"))
             .unwrap();
@@ -740,7 +740,7 @@ mod tests {
         db.put(b"unrelated-graph-row", Bytes::from_static(b"row"))
             .await
             .unwrap();
-        let newer_seq = db.snapshot().await.unwrap().seq();
+        let newer_seq = db.snapshot().unwrap().seq();
         assert!(newer_seq > first.store().visible_seq());
         hydrate().await.unwrap();
         assert!(
@@ -759,7 +759,7 @@ mod tests {
             .iter()
             .filter_map(|write| registry.prepare_commit(write))
             .collect::<Vec<_>>();
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction
             .put(upper_vector(2), Bytes::from_static(b"second"))
             .unwrap();
@@ -832,7 +832,7 @@ mod tests {
             ))),
         }
         .to_bytes();
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction.put(mapping_key, mapping).unwrap();
         transaction
             .put(vector_key, Bytes::from_static(b"partitioned"))
@@ -886,7 +886,7 @@ mod tests {
         let row_bytes = super::super::store::isolated_upper_row_admission_bytes(
             u64::try_from(value.len()).unwrap(),
         );
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction.put(low_key, value.clone()).unwrap();
         transaction.put(high_key, value.clone()).unwrap();
         transaction.commit().await.unwrap();
@@ -941,7 +941,7 @@ mod tests {
             ))),
         }
         .to_bytes();
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction
             .put(first_key, Bytes::from_static(b"first-scope"))
             .unwrap();
@@ -1026,7 +1026,7 @@ mod tests {
             partition: value_partition,
             physical_index_id,
         });
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction.put(mapping_key, mapping).unwrap();
         transaction.commit().await.unwrap();
 

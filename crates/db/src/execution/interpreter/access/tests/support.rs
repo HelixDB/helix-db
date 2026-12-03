@@ -338,7 +338,6 @@ pub(in crate::execution::interpreter) async fn seed_vector_index<D: search::vect
     let transaction = db
         .inner_db()
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("active generation seed transaction starts");
     let index_id = crate::index_lifecycle::repository::allocate_index_id(&transaction)
         .await
@@ -427,7 +426,6 @@ pub(super) async fn seed_text_manifest(
     let txn = db
         .inner_db()
         .begin(IsolationLevel::Snapshot)
-        .await
         .expect("manifest transaction starts");
     txn.put(
         search::make_text_index_manifest_key(index_name),
@@ -478,7 +476,6 @@ pub(in crate::execution::interpreter) async fn seed_managed_text_index(
     let transaction = db
         .inner_db()
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("managed text fixture transaction starts");
     let index_id = crate::index_lifecycle::repository::allocate_index_id(&transaction)
         .await

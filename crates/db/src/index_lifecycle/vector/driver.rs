@@ -3632,7 +3632,7 @@ async fn scan_source<D: Distance>(
     batch_reads: crate::batch_reads::BatchReads,
     build_session: &mut CheckedOutSession<D>,
 ) -> Result<VectorStepResult> {
-    let planning = db.begin(IsolationLevel::Snapshot).await?;
+    let planning = db.begin(IsolationLevel::Snapshot)?;
     // Source rows are read untracked, from the planning snapshot; see
     // "Build source reads" in [`crate::index_lifecycle::queue`]. A blocker
     // is durable, so each one first reads its row through `transaction`: a
@@ -3978,7 +3978,7 @@ async fn try_start_presearch<D: Distance + 'static>(
         .iter()
         .map(|effect| effect.entity_id.get())
         .collect::<foldhash::HashSet<_>>();
-    let snapshot = db.begin(slatedb::IsolationLevel::Snapshot).await?;
+    let snapshot = db.begin(slatedb::IsolationLevel::Snapshot)?;
     index
         .start_presearch(snapshot, jobs, changed, workers, session)
         .await
@@ -4674,7 +4674,7 @@ async fn validate_mappings_or_finish<D: Distance>(
         match index.get_metadata(transaction).await? {
             Some(metadata) => validate_metadata_config(&metadata.config, &expected)?,
             None => {
-                let planning = db.begin(IsolationLevel::Snapshot).await?;
+                let planning = db.begin(IsolationLevel::Snapshot)?;
                 let planning_write = MeasuredVectorTransaction::new(&planning);
                 let checkpoint = planning_write.checkpoint();
                 index.stage_create(&planning_write, expected).await?;
@@ -5729,10 +5729,7 @@ mod tests {
         bootstrap_writer(&db).await.expect("database bootstraps");
         let labels = ["Document", "Note", "Image"];
         let label_of = |id: u64| labels[usize::try_from(id % 3).expect("label index fits")];
-        let transaction = db
-            .begin(IsolationLevel::Snapshot)
-            .await
-            .expect("sources begin");
+        let transaction = db.begin(IsolationLevel::Snapshot).expect("sources begin");
         for id in 0..192_u64 {
             let mut row = properties([id as f32, 1.0, 0.0], None);
             row[0] = Property::new("$label", PropertyValue::String(label_of(id).into()));
@@ -5864,10 +5861,7 @@ mod tests {
             }
             // After the stage, Document 2 becomes Other and Document 4 is
             // deleted.
-            let transaction = db
-                .begin(IsolationLevel::Snapshot)
-                .await
-                .expect("write begins");
+            let transaction = db.begin(IsolationLevel::Snapshot).expect("write begins");
             crate::index_lifecycle::label_source::testing::stage_labels(
                 &transaction,
                 scope,
@@ -6000,7 +5994,6 @@ mod tests {
         .expect("single-operation cleanup limits validate");
         let limited_cleanup_transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("limited vector cleanup transaction opens");
         let PhysicalCleanupOutcome::Progress {
             counters,
@@ -6036,7 +6029,6 @@ mod tests {
         // not read the one before its position, which is still stored here.
         let resumed_cleanup_transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("resumed vector cleanup transaction opens");
         let PhysicalCleanupOutcome::Progress {
             counters: resumed,
@@ -6062,7 +6054,6 @@ mod tests {
 
         let cleanup_transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("vector cleanup transaction opens");
         let PhysicalCleanupOutcome::Progress {
             counters,
@@ -6518,7 +6509,6 @@ mod tests {
         let simhash_bits = 0_u64;
         let transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("legacy magnitude seed transaction opens");
         transaction
             .put(legacy_key, legacy_value)
@@ -6683,7 +6673,6 @@ mod tests {
                 .expect("legacy catalog row encodes");
         let transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("legacy seed transaction opens");
         transaction
             .put(legacy_key.clone(), legacy_value)

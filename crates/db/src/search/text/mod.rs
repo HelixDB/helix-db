@@ -3647,7 +3647,7 @@ mod tests {
         );
 
         assert!(load_manifest(&db, "missing").await.unwrap().is_none());
-        let tx = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let tx = db.begin(IsolationLevel::Snapshot).unwrap();
         tx.put(
             make_text_index_manifest_key_scoped(DataScope::LegacyUnscoped, &node_name),
             Bytes::from(serde_json::to_vec(&node_manifest).unwrap()),
@@ -3701,7 +3701,7 @@ mod tests {
             1
         );
 
-        let tx = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let tx = db.begin(IsolationLevel::Snapshot).unwrap();
         tx.put(
             make_text_index_manifest_key_scoped(DataScope::LegacyUnscoped, "malformed"),
             Bytes::from_static(b"not-json"),
@@ -3753,7 +3753,7 @@ mod tests {
         let mut manifest = left;
         manifest.splits.push(right.primary_split_ref().clone());
 
-        let tx = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let tx = db.begin(IsolationLevel::Snapshot).unwrap();
         for (entity_id, state) in [
             (1, TextIndexLiveState::live(1)),
             (2, TextIndexLiveState::live(1)),
@@ -3824,7 +3824,7 @@ mod tests {
             vec![1, 2]
         );
 
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         for (entity_id, state) in [
             (1, TextIndexLiveState::dead(1)),
             (2, TextIndexLiveState::live(1)),
@@ -3878,7 +3878,7 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction
             .put(
                 make_text_index_live_state_key_scoped(DataScope::LegacyUnscoped, &index_name, 1),
@@ -3951,7 +3951,7 @@ mod tests {
             .unwrap();
         let node_definition = TextIndexDefinition::new_node("Doc", "body").unwrap();
         let edge_definition = TextIndexDefinition::new_edge("MENTIONS", "body").unwrap();
-        let tx = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let tx = db.begin(IsolationLevel::Snapshot).unwrap();
         tx.put(Bytes::from_static(&[0x02]), Bytes::new()).unwrap();
         tx.put(
             keys::DataKey::Data {
@@ -4012,7 +4012,7 @@ mod tests {
             vec![TextDocumentInput::new(10, "alpha\nedge")]
         );
 
-        let tx = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let tx = db.begin(IsolationLevel::Snapshot).unwrap();
         tx.put(
             keys::DataKey::Data {
                 scope: DataScope::LegacyUnscoped,

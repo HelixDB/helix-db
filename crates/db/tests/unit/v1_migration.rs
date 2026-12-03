@@ -220,7 +220,6 @@ async fn populate_legacy_vector<D: crate::search::vector::Distance>(
     );
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("current vector metadata transaction opens");
     transaction
         .put(
@@ -244,7 +243,6 @@ async fn populate_legacy_vector<D: crate::search::vector::Distance>(
 
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("legacy vector population transaction opens");
     index
         .insert(&transaction, entity_id, vector)
@@ -261,7 +259,6 @@ async fn populate_legacy_vector<D: crate::search::vector::Distance>(
         .expect("populated legacy metadata exists");
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("legacy metadata transcode transaction opens");
     transaction
         .put(
@@ -287,7 +284,6 @@ async fn seed_populated_v1(
     let raw = raw(database, store).await;
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("populated V1 transaction opens");
 
     for (node_id, properties) in [

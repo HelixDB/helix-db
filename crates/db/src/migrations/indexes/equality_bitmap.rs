@@ -180,7 +180,7 @@ pub(crate) async fn migrate_v3_to_v4(db: &Db) -> Result<()> {
     trip(EqualityBitmapMigrationFailpoint::VerificationAfter)?;
 
     trip(EqualityBitmapMigrationFailpoint::PublicationBefore)?;
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     // The label identity migration moves the version on later in the writer
     // open, and its background copy publishes the current version once it has
     // moved this store's hash-keyed label rows.
@@ -255,7 +255,7 @@ pub(crate) async fn make_legacy_equality_fixture(db: &Db, version: u16) -> Resul
         copy_bitmap_generation_to_legacy_entries(db, generation).await?;
     }
 
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     transaction.delete(Bytes::from_static(
         b"\xFFkv_migration_ready:index_storage_v4_cleanup",
     ))?;
@@ -305,7 +305,7 @@ async fn copy_bitmap_generation_to_legacy_entries(
             if batch.is_empty() {
                 break;
             }
-            let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+            let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
             for entity_id in batch {
                 let entity_id = index_lifecycle::IndexEntityId::new(entity_id);
                 transaction.put(
@@ -444,7 +444,7 @@ async fn rebuild_active_generation(db: &Db, generation: &EqualityGeneration) -> 
         }
 
         trip(EqualityBitmapMigrationFailpoint::BatchBefore)?;
-        let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
         for (key, ids) in additions {
             transaction.merge(key, SecondaryEqualityBitmapValue::new(ids).encode())?;
         }
@@ -643,7 +643,7 @@ async fn restart_building_generation(db: &Db, building: &BuildingEqualityGenerat
         kind: ScopedKey::operation(building.operation_id),
     }
     .to_bytes();
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let operation_bytes = transaction.get(&operation_key).await?;
     let Some(operation_bytes) = operation_bytes else {
         return Err(corruption(
@@ -707,7 +707,7 @@ async fn restart_building_generation(db: &Db, building: &BuildingEqualityGenerat
 
 async fn clear_prefix(db: &Db, prefix: &Bytes) -> Result<()> {
     loop {
-        let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
         let mut rows = transaction.scan_prefix(prefix, ..).await?;
         let mut keys = Vec::with_capacity(MIGRATION_BATCH_SIZE);
         while keys.len() < MIGRATION_BATCH_SIZE {
@@ -748,7 +748,7 @@ async fn clear_all_v3_nonunique_equality_rows(db: &Db) -> Result<()> {
 }
 
 async fn delete_v3_equality_keys(db: &Db, keys: Vec<Bytes>) -> Result<()> {
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     for key in keys {
         transaction.delete(key)?;
     }
@@ -758,7 +758,7 @@ async fn delete_v3_equality_keys(db: &Db, keys: Vec<Bytes>) -> Result<()> {
 }
 
 async fn verify_v3_equality_absent_and_publish_cleanup(db: &Db) -> Result<()> {
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let mut rows = transaction.scan(..).await?;
     while let Some(row) = rows.next().await? {
         if is_v3_nonunique_equality_key(&row.key) {
@@ -979,7 +979,7 @@ mod tests {
     }
 
     async fn put_graph_entity(db: &Db, scope: DataScope, entity_id: u64, email: &str) {
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction
             .put(
                 GraphKey::Data {
@@ -1004,7 +1004,7 @@ mod tests {
     }
 
     async fn put_edge_graph_entity(db: &Db, scope: DataScope, entity_id: u64, kind: &str) {
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction
             .put(
                 GraphKey::Data {
@@ -1198,10 +1198,7 @@ mod tests {
                 put_edge_graph_entity(&db, edge.scope, edge_id, "shared").await;
                 put_v3_edge_entry(&db, &edge, edge_id, "shared").await;
             }
-            let transaction = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
+            let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             crate::migrations::stage_reader_compatible_storage_schema_for_tests(&transaction)
                 .unwrap();
             transaction.commit().await.unwrap();
@@ -1244,10 +1241,7 @@ mod tests {
                 )
                 .await;
             }
-            let transaction = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
+            let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             crate::migrations::stage_reader_compatible_storage_schema_for_tests(&transaction)
                 .unwrap();
             transaction.commit().await.unwrap();
@@ -1331,10 +1325,7 @@ mod tests {
             )
             .await;
         }
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         crate::migrations::stage_reader_compatible_storage_schema_for_tests(&transaction).unwrap();
         transaction.commit().await.unwrap();
         db.flush().await.unwrap();
@@ -1591,10 +1582,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         crate::migrations::stage_index_storage_v4_cleanup_ready(&transaction).unwrap();
         transaction.commit().await.unwrap();
         let tenant =
@@ -1639,10 +1627,7 @@ mod tests {
             Property::string("$label", "User"),
             Property::string("email", "shared"),
         ]);
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         for entity_id in 0..ENTITY_COUNT {
             transaction
                 .put(

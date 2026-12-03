@@ -338,7 +338,7 @@ async fn publish(
 /// and strong and eventual searches over it return exactly them.
 async fn assert_published(db: &HelixDB, model: &Model, rng: &mut Rng, context: &str) {
     assert!(queue(db, QueueFamily::Vector).await.is_none(), "{context}");
-    let snapshot = db.inner_db().snapshot().await.unwrap();
+    let snapshot = db.inner_db().snapshot().unwrap();
     let namespaces = vector_namespaces(db, snapshot.as_ref())
         .await
         .expect("the vector index is Active");
@@ -640,7 +640,7 @@ async fn direct_run<D: Distance>(seed: u64, applied: &mut BTreeMap<String, u64>)
             &vector::ValidatedVectorGenerationHandle::create_current::<D>(identity).unwrap(),
         )
     });
-    let create = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let create = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&create);
     for index in &indexes {
         index
@@ -676,8 +676,8 @@ async fn direct_run<D: Distance>(seed: u64, applied: &mut BTreeMap<String, u64>)
             1 | 2 => Planner::Discarding,
             _ => Planner::Session,
         };
-        let planning = db.begin(IsolationLevel::Snapshot).await.unwrap();
-        let commit = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let planning = db.begin(IsolationLevel::Snapshot).unwrap();
+        let commit = db.begin(IsolationLevel::Snapshot).unwrap();
         let recorder = VectorWriteRecorder::new();
         let write = recorder.bind(&planning);
         let entities = 1 + rng.below(3);
@@ -730,7 +730,7 @@ async fn direct_run<D: Distance>(seed: u64, applied: &mut BTreeMap<String, u64>)
         }
 
         let context = format!("{name}, attempt {attempt}");
-        let snapshot = db.snapshot().await.unwrap();
+        let snapshot = db.snapshot().unwrap();
         for (slot, index) in direct.indexes.iter().enumerate() {
             let namespace = Namespace::read(snapshot.as_ref(), DIRECT_PHYSICAL[slot]).await;
             let violations = namespace.violations(&history);

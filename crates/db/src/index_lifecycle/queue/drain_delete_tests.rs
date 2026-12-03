@@ -328,7 +328,6 @@ async fn an_enqueue_begun_before_the_delete_committed_still_commits_above_it() {
     let producer = db
         .inner_db()
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .unwrap();
     let late = vector(first + 1_000, &[3.0, 3.0]);
     QueueStore::new(
@@ -727,10 +726,7 @@ async fn storage_deletes_only_when_the_read_and_the_ledger_both_drain() {
         let map = &map;
         let stored = &stored;
         async move {
-            let transaction = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
+            let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             map.stage_acknowledge(
                 &transaction,
                 &backlog,
@@ -773,10 +769,7 @@ async fn storage_deletes_only_when_the_read_and_the_ledger_both_drain() {
         StagedAcknowledgement::Removal
     );
     // A delete is what commits: the key's newest entry is a tombstone.
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     assert_eq!(
         map.stage_acknowledge(
             &transaction,
@@ -806,10 +799,7 @@ async fn storage_deletes_only_when_the_read_and_the_ledger_both_drain() {
     let stored = rows.read(&db, row_target).await.unwrap().unwrap();
     let drained = ledger();
     charge(&drained, row_target, &row_operations);
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     assert_eq!(
         rows.stage_acknowledge(
             &transaction,
@@ -853,7 +843,6 @@ async fn a_writer_open_tombstones_queues_drained_by_removals() {
         let transaction = db
             .inner_db()
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .unwrap();
         transaction
             .merge_disjoint_tokens(target.key(), tokens, bytes)

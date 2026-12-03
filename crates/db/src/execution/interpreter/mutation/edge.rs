@@ -709,7 +709,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("snapshot transaction begins");
         let error = context
             .set_edge_property(
@@ -746,7 +745,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("snapshot transaction begins");
         txn.delete(GraphEntity::edge(edge_id).property_key(context.tenant_scope))
             .expect("the property row delete is staged");
@@ -784,7 +782,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("snapshot transaction begins");
 
         context
@@ -834,7 +831,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("snapshot transaction begins");
         context
             .set_edge_property(

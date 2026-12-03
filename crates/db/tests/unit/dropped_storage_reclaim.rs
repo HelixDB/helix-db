@@ -705,11 +705,10 @@ async fn compactions_retain_dropped_rows_an_older_reader_can_see() {
     }
     create_index(&db, "Gone").await;
     let slate = writer(&db).db();
-    let snapshot = slate.snapshot().await.expect("the snapshot opens");
+    let snapshot = slate.snapshot().expect("the snapshot opens");
     let snapshot_rows = rows(snapshot.as_ref()).await;
     let transaction = slate
         .begin(IsolationLevel::Snapshot)
-        .await
         .expect("the transaction begins");
     let transaction_rows = rows(&transaction).await;
     drop_index(&db, "Gone").await;
@@ -2088,11 +2087,7 @@ async fn a_reclaim_discards_exactly_the_dropped_families(
     }
     // No compaction discards a row a reader older than the drops can see, so
     // until this snapshot closes every dropped row and every entry stays.
-    let older = writer(&db)
-        .db()
-        .snapshot()
-        .await
-        .expect("the snapshot opens");
+    let older = writer(&db).db().snapshot().expect("the snapshot opens");
     for spec in family("Gone") {
         applied(&db, dropped_scope, g().drop_index(spec)).await;
     }
@@ -2385,11 +2380,7 @@ async fn a_compaction_that_kept_the_rows_restarts_the_proof() {
         add(&db, "Gone", seed).await;
     }
     create_index(&db, "Gone").await;
-    let older = writer(&db)
-        .db()
-        .snapshot()
-        .await
-        .expect("the snapshot opens");
+    let older = writer(&db).db().snapshot().expect("the snapshot opens");
     drop_index(&db, "Gone").await;
     let prefixes = armed_prefixes(&db).await;
     let entries = stored_entries(&db).await;
@@ -3095,11 +3086,7 @@ async fn an_idle_reclaim_that_retains_the_rows_is_not_repeated() {
         add(&db, "Gone", seed).await;
     }
     create_index(&db, "Gone").await;
-    let older = writer(&db)
-        .db()
-        .snapshot()
-        .await
-        .expect("the snapshot opens");
+    let older = writer(&db).db().snapshot().expect("the snapshot opens");
     drop_index(&db, "Gone").await;
     let prefixes = armed_prefixes(&db).await;
     let held = owned_rows(&db).await;

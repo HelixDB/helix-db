@@ -310,7 +310,6 @@ async fn reuses_only_the_exact_committed_checkpoint_and_bounds_the_budget() {
     };
     let transaction = db
         .begin(IsolationLevel::Snapshot)
-        .await
         .expect("contract step transaction opens");
     assert!(matches!(
         step_build::<Euclidean>(

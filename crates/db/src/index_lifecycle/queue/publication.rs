@@ -1078,7 +1078,7 @@ impl QueuePublisher {
             .take(capacity.get().min(MAX_DISCARDED_OPERATIONS))
             .map(QueuedOperation::id)
             .collect::<Vec<_>>();
-        let transaction = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        let transaction = self.db.begin(IsolationLevel::SerializableSnapshot)?;
         let mut changes = QueueChanges::default();
         let staged = self.store.stage_acknowledge(
             &transaction,
@@ -1236,7 +1236,7 @@ impl QueuePublisher {
         if selection.is_empty() {
             return Ok(PublicationOutcome::Stalled);
         }
-        let transaction = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        let transaction = self.db.begin(IsolationLevel::SerializableSnapshot)?;
         let Some(handle) = load_generation_record(&transaction, target)
             .await?
             .and_then(|record| ActiveIndexHandle::try_from_record(target.scope, &record))
@@ -1860,7 +1860,7 @@ impl QueuePublisher {
         if selection.is_empty() {
             return Ok(PublicationOutcome::Stalled);
         }
-        let transaction = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        let transaction = self.db.begin(IsolationLevel::SerializableSnapshot)?;
         let Some(handle) = load_generation_record(&transaction, target)
             .await?
             .and_then(|record| ActiveIndexHandle::try_from_record(target.scope, &record))
@@ -2006,7 +2006,7 @@ impl QueuePublisher {
             return Ok(PublicationOutcome::Stalled);
         }
         let started = Instant::now();
-        let transaction = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        let transaction = self.db.begin(IsolationLevel::SerializableSnapshot)?;
         let Some(handle) = load_generation_record(&transaction, target)
             .await?
             .and_then(|record| ActiveIndexHandle::try_from_record(target.scope, &record))

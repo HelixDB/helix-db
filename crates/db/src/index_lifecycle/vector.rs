@@ -626,7 +626,7 @@ mod tests {
         )
         .unwrap();
         let index = VectorIndex::<D>::from_generation(&generation);
-        let create = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let create = db.begin(IsolationLevel::Snapshot).unwrap();
         index
             .create(
                 &create,
@@ -647,10 +647,7 @@ mod tests {
             property("$label", PropertyValue::String("Document".to_string())),
             property("embedding", PropertyValue::F32Array(vec![1.0, 2.0, 3.0])),
         ];
-        let insert = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let insert = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         maintain_entities(
             &db,
             &insert,
@@ -668,10 +665,7 @@ mod tests {
         insert.commit().await.unwrap();
         assert!(index.get_item(&db, 9).await.unwrap().is_some());
 
-        let delete = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let delete = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         maintain_entities(
             &db,
             &delete,
@@ -898,7 +892,7 @@ mod tests {
         >(&active, physical_index_id)
         .unwrap();
         let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
-        let create = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let create = db.begin(IsolationLevel::Snapshot).unwrap();
         index
             .create(
                 &create,
@@ -925,10 +919,7 @@ mod tests {
         let second = document([0.0, 1.0, 0.0]);
         let third = document([0.0, 0.0, 1.0]);
         let replacement = document([1.0, 1.0, 1.0]);
-        let insert = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let insert = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         maintain_entities(
             &db,
             &insert,
@@ -945,10 +936,7 @@ mod tests {
         insert.commit().await.unwrap();
         assert_eq!(index.get_metadata(&db).await.unwrap().unwrap().count, 3);
 
-        let change = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let change = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         maintain_entities(
             &db,
             &change,
@@ -999,10 +987,7 @@ mod tests {
         let mutations = VectorMutationSet {
             targets: vec![target],
         };
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
 
         maintain_entities(
             &db,
@@ -1057,10 +1042,7 @@ mod tests {
                 .expect("label and tenant project a partition"),
         )
         .unwrap();
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
 
         maintain_entities(
             &db,
@@ -1119,10 +1101,7 @@ mod tests {
             property("account_id", PropertyValue::I64(7)),
             property("embedding", PropertyValue::F32Array(vec![1.0, 2.0, 3.0])),
         ];
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
 
         assert!(matches!(
             maintain_entities(
@@ -1181,10 +1160,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         let mutations = VectorMutationSet {
             targets: vec![target],
         };
@@ -1222,7 +1198,7 @@ mod tests {
         >(&active, physical_index_id)
         .unwrap();
         let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
-        let create = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let create = db.begin(IsolationLevel::Snapshot).unwrap();
         index
             .create(
                 &create,
@@ -1239,10 +1215,7 @@ mod tests {
             property("account_id", PropertyValue::I64(7)),
             property("embedding", PropertyValue::F32Array(vec![1.0, 2.0, 3.0])),
         ];
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         let mutations = VectorMutationSet {
             targets: vec![target],
         };
@@ -1287,10 +1260,7 @@ mod tests {
             .unwrap();
         let partition =
             VectorTenantPartition::try_from_partition(document.partition().clone()).unwrap();
-        let mapping = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let mapping = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         repository::stage_vector_partition_mapping(
             &mapping,
             DataScope::LegacyUnscoped,
@@ -1302,10 +1272,7 @@ mod tests {
         .await
         .unwrap();
         mapping.commit().await.unwrap();
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         let mutations = VectorMutationSet {
             targets: vec![target],
         };
@@ -1347,10 +1314,7 @@ mod tests {
         let first = properties(7, vec![1.0, 2.0, 3.0]);
         let second = properties(8, vec![3.0, 2.0, 1.0]);
 
-        let insert = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let insert = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         maintain_entities(
             &db,
             &insert,
@@ -1390,12 +1354,9 @@ mod tests {
         let first_index =
             VectorIndex::<vector::distance::Euclidean>::from_generation(&first_generation);
         assert!(first_index.get_item(&db, 19).await.unwrap().is_some());
-        let retained_snapshot = db.snapshot().await.unwrap();
+        let retained_snapshot = db.snapshot().unwrap();
 
-        let update = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let update = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         maintain_entities(
             &db,
             &update,
@@ -1555,10 +1516,7 @@ mod tests {
                 .chain((100..).zip(&fillers))
                 .collect(),
         ] {
-            let insert = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
+            let insert = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             maintain_entities(
                 &db,
                 &insert,
@@ -1580,10 +1538,7 @@ mod tests {
         assert!(stale_index.get_item(&db, 19).await.unwrap().is_some());
         let destination = physical_rows(&db, moved_physical).await;
 
-        let update = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let update = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         maintain_entities(
             &db,
             &update,
@@ -1627,10 +1582,7 @@ mod tests {
         let partition =
             VectorTenantPartition::try_from_partition(document.partition().clone()).unwrap();
 
-        let insert = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let insert = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         let insert_cache_writes = VectorCacheWriteSet::default();
         maintain_entities(
             &db,
@@ -1662,10 +1614,7 @@ mod tests {
         let first_index =
             VectorIndex::<vector::distance::Euclidean>::from_generation(&first_generation);
 
-        let delete_non_last = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let delete_non_last = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         maintain_entities(
             &db,
             &delete_non_last,
@@ -1698,12 +1647,9 @@ mod tests {
             .unwrap(),
             Some(first_physical)
         );
-        let retained_snapshot = db.snapshot().await.unwrap();
+        let retained_snapshot = db.snapshot().unwrap();
 
-        let delete_last = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let delete_last = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         maintain_entities(
             &db,
             &delete_last,
@@ -1745,10 +1691,7 @@ mod tests {
             assert!(rows.next().await.unwrap().is_none(), "residue in {lane:?}");
         }
 
-        let reinsert = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let reinsert = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         maintain_entities(
             &db,
             &reinsert,
@@ -1804,10 +1747,7 @@ mod tests {
             .unwrap();
         let partition =
             VectorTenantPartition::try_from_partition(document.partition().clone()).unwrap();
-        let insert = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let insert = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         maintain_entities(
             &db,
             &insert,
@@ -1856,10 +1796,7 @@ mod tests {
         .await
         .unwrap();
 
-        let delete = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let delete = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         let error = maintain_entities(
             &db,
             &delete,
@@ -1911,10 +1848,7 @@ mod tests {
             .unwrap();
         let partition =
             VectorTenantPartition::try_from_partition(document.partition().clone()).unwrap();
-        let seed = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let seed = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         maintain_entities(
             &db,
             &seed,
@@ -1942,10 +1876,7 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        let delete = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let delete = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         maintain_entities(
             &db,
             &delete,
@@ -1960,10 +1891,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let racing_insert = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let racing_insert = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         maintain_entities(
             &db,
             &racing_insert,
@@ -1983,10 +1911,7 @@ mod tests {
         let conflict = racing_insert.commit().await.unwrap_err();
         assert_eq!(conflict.kind(), slatedb::ErrorKind::Transaction);
 
-        let retry = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let retry = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         maintain_entities(
             &db,
             &retry,

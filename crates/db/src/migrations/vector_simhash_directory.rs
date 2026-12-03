@@ -284,7 +284,7 @@ pub(super) async fn run(
 
 async fn ensure_job(db: &Db, scope: DataScope) -> Result<()> {
     let key = job_key(scope);
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     if transaction.get(&key).await?.is_none() {
         Mutation::put(&transaction, &key, encode_json(&MigrationJob::initial())?)?;
         transaction.commit().await?;
@@ -296,7 +296,7 @@ async fn ensure_job(db: &Db, scope: DataScope) -> Result<()> {
 
 async fn record_resume(db: &Db, scope: DataScope) -> Result<()> {
     let key = job_key(scope);
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let Some(value) = transaction.get(&key).await? else {
         return Err(corruption(
             "VectorSimHashDirectoryV1 migration job disappeared",
@@ -347,7 +347,7 @@ async fn process_once(
         MigrationState::Preflight { target, .. }
         | MigrationState::Backfill { target, .. }
         | MigrationState::Verify { target, .. } => {
-            let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+            let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
             let record = load_target_record(&transaction, scope, &target).await?;
             let ValidatedDynamicIndexDefinition::Vector(definition) = record.definition() else {
                 return Err(corruption("SimHash-directory target changed index family"));
@@ -386,7 +386,7 @@ async fn select_target(
     after_index_key: Option<MigrationResumeKey>,
 ) -> Result<()> {
     let started = std::time::Instant::now();
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let prefix = IndexKey::data_prefix(scope, ScopedKey::logical_prefix(RecordKind::IndexRecord));
     let mut rows = transaction
         .scan(scan_bounds_for_prefix(&prefix, after_index_key.as_ref()))
@@ -537,7 +537,7 @@ async fn preflight<D: Distance>(
     existing_markers: u64,
 ) -> Result<()> {
     let started = std::time::Instant::now();
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let (record, definition, index) = target_index::<D>(&transaction, scope, &target).await?;
     validate_reservation(&transaction, &record, &target).await?;
     let outcome = index
@@ -626,7 +626,7 @@ async fn backfill<D: Distance>(
     marker_writes: u64,
 ) -> Result<()> {
     let started = std::time::Instant::now();
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let (record, definition, index) = target_index::<D>(&transaction, scope, &target).await?;
     validate_reservation(&transaction, &record, &target).await?;
     let outcome = index
@@ -742,7 +742,7 @@ async fn verify<D: Distance>(
     verified_markers: u64,
 ) -> Result<()> {
     let started = std::time::Instant::now();
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let (record, definition, index) = target_index::<D>(&transaction, scope, &target).await?;
     validate_reservation(&transaction, &record, &target).await?;
     let outcome = index
@@ -840,7 +840,7 @@ async fn publish(db: &Db, scope: DataScope, mut job: MigrationJob) -> Result<()>
         ));
     }
     let started = std::time::Instant::now();
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let record = load_target_record(&transaction, scope, &target).await?;
     validate_reservation(&transaction, &record, &target).await?;
     let next_record = record
@@ -1434,7 +1434,6 @@ mod tests {
         let index = VectorIndex::<D>::from_generation(&validated);
         let create = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("create transaction opens");
         index
             .create(
@@ -1447,7 +1446,6 @@ mod tests {
         for (entity_id, vector) in vectors {
             let insert = db
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .expect("insert transaction opens");
             index
                 .insert(&insert, *entity_id, vector)
@@ -1476,7 +1474,6 @@ mod tests {
         .expect("completed build operation validates");
         let transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("catalog transaction opens");
         transaction
             .put(
@@ -1567,7 +1564,6 @@ mod tests {
             .expect("fixture has a missing marker");
         let transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("marker transaction opens");
         let recorder = VectorWriteRecorder::new();
         fixture

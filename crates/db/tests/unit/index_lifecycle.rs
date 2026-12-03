@@ -668,7 +668,6 @@ async fn mutate_secondary_entity(
     let after = after.map_or_else(Vec::new, secondary_properties);
     let transaction = db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("graph mutation transaction opens");
     let mutations = load_mutation_set(&transaction, DataScope::LegacyUnscoped)
         .await

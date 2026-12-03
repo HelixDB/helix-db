@@ -84,7 +84,7 @@ pub(crate) async fn advance_storage_version(
     to: IndexStorageVersion,
     also: impl FnOnce(&DbTransaction) -> Result<()>,
 ) -> Result<IndexStorageVersion> {
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let observed = storage_version(&transaction).await.and_then(|version| {
         if version >= to || from.contains(&version) {
             return Ok(version);
@@ -142,7 +142,7 @@ pub(crate) async fn stored_storage_version(
 
 /// Initializes a pristine managed database without entering a migration path.
 pub(crate) async fn bootstrap_managed_writer(db: &Db) -> Result<()> {
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let mut rows = transaction.scan(..).await?;
     if rows.next().await?.is_some() {
         transaction.rollback();
@@ -163,7 +163,7 @@ pub(crate) async fn bootstrap_managed_writer(db: &Db) -> Result<()> {
 /// writer of this binary files label rows under both keys and takes the
 /// copy's steps, so a failover writer serves it and finishes the copy.
 pub(crate) async fn require_current_managed_writer(db: &Db) -> Result<()> {
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let marker_key = global_key(GlobalKey::StorageVersion);
     let logical_key = global_key(GlobalKey::LogicalIndexIdWatermark);
     let vector_key = global_key(GlobalKey::VectorPhysicalIdWatermark);
@@ -226,7 +226,7 @@ pub(crate) async fn require_current_managed_writer(db: &Db) -> Result<()> {
 
 /// Validates all durable bootstrap state before tenant migration may write.
 async fn preflight_writer_bootstrap(db: &Db) -> Result<WriterBootstrapPlan> {
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let marker_key = global_key(GlobalKey::StorageVersion);
     let logical_key = global_key(GlobalKey::LogicalIndexIdWatermark);
     let vector_key = global_key(GlobalKey::VectorPhysicalIdWatermark);
@@ -302,7 +302,7 @@ async fn preflight_writer_bootstrap(db: &Db) -> Result<WriterBootstrapPlan> {
 }
 
 async fn initialize_writer_bootstrap(db: &Db) -> Result<()> {
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let marker_key = global_key(GlobalKey::StorageVersion);
     let logical_key = global_key(GlobalKey::LogicalIndexIdWatermark);
     let vector_key = global_key(GlobalKey::VectorPhysicalIdWatermark);

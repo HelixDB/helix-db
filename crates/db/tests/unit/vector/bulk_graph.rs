@@ -191,7 +191,7 @@ async fn store<D: Distance>(
     source: &[(NodeId, Vec<f32>, u16)],
     config: &VectorIndexConfig,
 ) {
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     (0..graph.len() as u32)
         .filter(|node| !graph.is_unlinked(*node))
@@ -214,7 +214,7 @@ async fn store_serially<D: Distance>(
     source: &[(NodeId, Vec<f32>, u16)],
     config: &VectorIndexConfig,
 ) {
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     index.stage_create(&measured, config.clone()).await.unwrap();
     let mut session = VectorBuildSession::new(NonZeroU64::new(1 << 26).unwrap());
@@ -617,7 +617,7 @@ async fn a_serial_beam_enters_each_entry_point_once() {
     };
     let db = database("bulk-graph-serial-beam-starts").await;
     store_serially(&db, &index, &source, &config).await;
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     let origin = UnalignedVector::<f32>::from_slice(&[0.0, 0.0]);
     let query = Item::<Euclidean> {
@@ -803,7 +803,7 @@ async fn link_changes_restage_stored_rows_to_the_unlinked_graph() {
     // unlinked, and a change is restaged only for a source already stored.
     let restaged = database("bulk-graph-restaged").await;
     for node in 0..graph.len() as u32 {
-        let transaction = restaged.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = restaged.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);
         if node % 3 == 1 {
             let mut changes = Vec::new();
@@ -837,7 +837,7 @@ async fn link_changes_restage_stored_rows_to_the_unlinked_graph() {
             .unwrap();
     }
     let unlinked = (0..graph.len() as u32).filter(|node| node % 3 == 1).count();
-    let transaction = restaged.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = restaged.begin(IsolationLevel::Snapshot).unwrap();
     index
         .stage_bulk_metadata(
             &MeasuredVectorTransaction::new(&transaction),
@@ -1400,7 +1400,7 @@ async fn staging_rejects_a_vector_of_another_dimension() {
     let graph = built::<Euclidean>(&source, &config, ONE_THREAD);
     let index = index::<Euclidean>(3);
     let db = database("bulk-graph-dimension").await;
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     assert!(index
         .stage_bulk_node(&measured, &graph, 0, &[1.0, 2.0])
@@ -1421,7 +1421,7 @@ async fn an_emptied_graph_stages_no_metadata() {
     graph.unlink(1, &mut changes).unwrap();
     let index = index::<Euclidean>(3);
     let db = database("bulk-graph-emptied").await;
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     index
         .stage_bulk_metadata(&measured, &graph, config)
@@ -1558,7 +1558,7 @@ async fn write_serially<D: Distance>(
     index: &VectorIndex<D>,
     writes: &[SerialWrite],
 ) {
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     let mut session = VectorBuildSession::new(NonZeroU64::new(1 << 26).unwrap());
     for write in writes {

@@ -764,7 +764,6 @@ async fn uncertain_acknowledgements_reconcile() {
     let transaction = db
         .inner_db()
         .begin(slatedb::IsolationLevel::SerializableSnapshot)
-        .await
         .expect("acknowledgement transaction opens");
     let mut changes = crate::index_lifecycle::queue::shared::QueueChanges::default();
     publisher

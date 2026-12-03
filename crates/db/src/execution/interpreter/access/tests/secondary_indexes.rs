@@ -2416,7 +2416,6 @@ async fn regression_node_dynamic_equality_never_falls_back_to_colliding_legacy_p
     let transaction = db
         .inner_db()
         .begin(slatedb::IsolationLevel::SerializableSnapshot)
-        .await
         .unwrap();
     crate::search::add_to_equality_index_scoped(
         &transaction,
@@ -2475,7 +2474,6 @@ async fn regression_edge_dynamic_equality_never_falls_back_to_colliding_legacy_p
     let transaction = db
         .inner_db()
         .begin(slatedb::IsolationLevel::SerializableSnapshot)
-        .await
         .unwrap();
     crate::search::add_to_edge_equality_index_scoped(
         &transaction,
@@ -2675,7 +2673,6 @@ async fn regression_dynamic_range_never_falls_back_to_colliding_legacy_property_
     let transaction = db
         .inner_db()
         .begin(slatedb::IsolationLevel::SerializableSnapshot)
-        .await
         .unwrap();
     crate::search::add_to_range_index_with_direction_scoped(
         &transaction,

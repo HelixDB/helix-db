@@ -1184,7 +1184,7 @@ mod tests {
         let db = Db::open("text-validation-empty-contracts", Arc::new(InMemory::new()))
             .await
             .expect("text validation test database opens");
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let operation = test_support::operation();
         let definition = ValidatedTextIndexDefinition::try_from_runtime(
             &crate::config::TextIndexDefinition::new_node("Document", "body").unwrap(),
@@ -1322,7 +1322,7 @@ mod tests {
         let db = Db::open("text-validation-page-contracts", Arc::new(InMemory::new()))
             .await
             .expect("text page validation test database opens");
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let operation = test_support::operation();
         let definition = ValidatedTextIndexDefinition::try_from_runtime(
             &crate::config::TextIndexDefinition::new_node("Document", "body").unwrap(),

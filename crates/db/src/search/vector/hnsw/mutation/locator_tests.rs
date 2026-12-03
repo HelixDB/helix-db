@@ -209,7 +209,7 @@ async fn create<D: Distance>(name: &str) -> (slatedb::Db, VectorIndex<D>) {
     let index = VectorIndex::<D>::from_generation(
         &ValidatedVectorGenerationHandle::create_current::<D>(identity).unwrap(),
     );
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
         .stage_create(
             &MeasuredVectorTransaction::new(&txn),
@@ -232,7 +232,7 @@ async fn build<D: Distance>(
     rng: &mut StdRng,
     nodes: NodeId,
 ) -> BTreeMap<NodeId, [f32; 2]> {
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let mut session = VectorBuildSession::<D>::new(NonZeroU64::new(1 << 34).unwrap());
     let mut points = BTreeMap::new();
@@ -265,7 +265,7 @@ async fn check<D: Distance>(
     rng: &mut StdRng,
     context: &str,
 ) {
-    let snapshot = db.snapshot().await.unwrap();
+    let snapshot = db.snapshot().unwrap();
     Graph::read(index, snapshot.as_ref())
         .await
         .assert_valid(&points.keys().copied().collect(), context);
@@ -306,7 +306,7 @@ async fn stray_run<D: Distance>(seed: u64, planner: Planner) {
         let current = points.get(&node).copied();
         let strays = match current {
             Some(_) => {
-                let snapshot = db.snapshot().await.unwrap();
+                let snapshot = db.snapshot().unwrap();
                 let graph = Graph::read(&index, snapshot.as_ref()).await;
                 let others = points
                     .keys()
@@ -321,7 +321,7 @@ async fn stray_run<D: Distance>(seed: u64, planner: Planner) {
                     }
                 };
                 let strays = vec![unlinked, (0, GHOST), (ABOVE, others[0])];
-                let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+                let txn = db.begin(IsolationLevel::Snapshot).unwrap();
                 let measured = MeasuredVectorTransaction::new(&txn);
                 let rows = VectorWriteRows::new(&measured, index.row_keyspace());
                 for (layer, source) in &strays {
@@ -340,7 +340,7 @@ async fn stray_run<D: Distance>(seed: u64, planner: Planner) {
             }
         };
         let layer = random_layer(&mut rng);
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         match (planner, delete) {
             (Planner::Session, true) => index
@@ -415,7 +415,7 @@ async fn bounded_one_off_run<D: Distance>() -> [usize; 2] {
     let mut deleted = BTreeSet::new();
     let mut evicted = [0, 0];
     for op in 0..OPS {
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         let mut metadata = index.get_metadata(&measured).await.unwrap().unwrap();
         let degree_limits = MutationDegreeLimits::try_from_metadata(&metadata).unwrap();
@@ -562,7 +562,7 @@ async fn commit_self_link<D: Distance>(
         .map(|(_, _, target)| *target)
         .chain([node])
         .collect::<Vec<_>>();
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let rows = VectorWriteRows::new(&measured, index.row_keyspace());
     match layer {
@@ -579,7 +579,7 @@ async fn commit_without_locators<D: Distance>(
     index: &VectorIndex<D>,
     links: &BTreeSet<Link>,
 ) {
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let rows = VectorWriteRows::new(&measured, index.row_keyspace());
     links
@@ -610,7 +610,7 @@ async fn re_embed<D: Distance>(
         .max()
         .unwrap();
     let mut session = VectorBuildSession::<D>::new(NonZeroU64::new(1 << 20).unwrap());
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     index
         .stage_upsert_at_layer_with_session(&measured, node, &point, layer, &mut session)
@@ -632,7 +632,7 @@ async fn released_unlocated_run<D: Distance>() {
     let mut points = build(&db, &index, &mut rng, 160).await;
     // This build leaves no one-way link; the relinks of deletes do.
     let mut session = VectorBuildSession::<D>::new(NonZeroU64::new(1 << 20).unwrap());
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     for node in (5..=160).step_by(5) {
         index
@@ -644,7 +644,7 @@ async fn released_unlocated_run<D: Distance>() {
         points.remove(&node);
     }
     txn.commit().await.unwrap();
-    let built = Graph::read(&index, db.snapshot().await.unwrap().as_ref()).await;
+    let built = Graph::read(&index, db.snapshot().unwrap().as_ref()).await;
     built.assert_valid(&points.keys().copied().collect(), &format!("{name}: built"));
     let incoming = |graph: &Graph, node: NodeId| {
         graph
@@ -671,7 +671,7 @@ async fn released_unlocated_run<D: Distance>() {
     re_embed(&db, &index, &built, &mut points, mirrored)
         .await
         .unwrap();
-    let moved = Graph::read(&index, db.snapshot().await.unwrap().as_ref()).await;
+    let moved = Graph::read(&index, db.snapshot().unwrap().as_ref()).await;
     // The re-embedding's delete reaches every source through the node's own
     // rows, and each link its insert restores is back at its baseline, so
     // the flush stages no locator for it.
@@ -709,7 +709,7 @@ async fn released_unlocated_run<D: Distance>() {
     re_embed(&db, &index, &moved, &mut points, target)
         .await
         .unwrap_or_else(|error| panic!("{name}: re-embedding {target}: {error}"));
-    let re_embedded = Graph::read(&index, db.snapshot().await.unwrap().as_ref()).await;
+    let re_embedded = Graph::read(&index, db.snapshot().unwrap().as_ref()).await;
     assert_eq!(
         self_links(&re_embedded),
         BTreeSet::new(),
@@ -717,7 +717,7 @@ async fn released_unlocated_run<D: Distance>() {
     );
 
     let mut session = VectorBuildSession::<D>::new(NonZeroU64::new(1 << 20).unwrap());
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     index
         .stage_delete_with_build_session(&measured, target, &mut session)
@@ -726,7 +726,7 @@ async fn released_unlocated_run<D: Distance>() {
     session.flush_all(&measured).unwrap();
     txn.commit().await.unwrap();
     points.remove(&target);
-    let snapshot = db.snapshot().await.unwrap();
+    let snapshot = db.snapshot().unwrap();
     let deleted = Graph::read(&index, snapshot.as_ref()).await;
     // A relink's pruning may drop a one-way link incidentally; every other
     // link to the node goes with the delete.
@@ -791,7 +791,7 @@ async fn self_linked_node_run<D: Distance>() {
     let name = format!("self-linked-node-{}", D::name());
     let (db, index) = create::<D>(&name).await;
     let mut points = build(&db, &index, &mut rng, 60).await;
-    let built = Graph::read(&index, db.snapshot().await.unwrap().as_ref()).await;
+    let built = Graph::read(&index, db.snapshot().unwrap().as_ref()).await;
     let node = built
         .rows
         .iter()
@@ -809,13 +809,13 @@ async fn self_linked_node_run<D: Distance>() {
     for (layer, _, _) in &damaged {
         commit_self_link(&db, &index, &built, *layer, node).await;
     }
-    let graph = Graph::read(&index, db.snapshot().await.unwrap().as_ref()).await;
+    let graph = Graph::read(&index, db.snapshot().unwrap().as_ref()).await;
     assert_eq!(self_links(&graph), damaged, "{name}: damage committed");
     let live = points.keys().copied().collect::<BTreeSet<_>>();
     graph.assert_faults(&live, &damaged, &BTreeSet::new(), &name);
 
     // An insert at the node's own point loads every one of its rows.
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let layer = damaged.iter().map(|(layer, _, _)| *layer).max().unwrap();
     index
@@ -824,7 +824,7 @@ async fn self_linked_node_run<D: Distance>() {
         .unwrap_or_else(|error| panic!("{name}: inserting beside {node}: {error}"));
     txn.commit().await.unwrap();
     points.insert(61, points[&node]);
-    let inserted = Graph::read(&index, db.snapshot().await.unwrap().as_ref()).await;
+    let inserted = Graph::read(&index, db.snapshot().unwrap().as_ref()).await;
     assert!(
         self_links(&inserted).is_subset(&damaged),
         "{name}: the insert links no node to itself"
@@ -833,14 +833,14 @@ async fn self_linked_node_run<D: Distance>() {
     re_embed(&db, &index, &inserted, &mut points, node)
         .await
         .unwrap_or_else(|error| panic!("{name}: re-embedding {node}: {error}"));
-    let moved = Graph::read(&index, db.snapshot().await.unwrap().as_ref()).await;
+    let moved = Graph::read(&index, db.snapshot().unwrap().as_ref()).await;
     // A row the re-embedding stages unchanged keeps its stored self-link.
     let kept = self_links(&moved);
     assert!(kept.is_subset(&damaged), "{name}: re-embedded {node}");
     let live = points.keys().copied().collect::<BTreeSet<_>>();
     moved.assert_faults(&live, &kept, &BTreeSet::new(), &name);
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     index
         .stage_delete(&measured, node)
@@ -883,7 +883,7 @@ async fn damaged_run<D: Distance>(seed: u64, planner: Planner) {
     let mut points = build(&db, &index, &mut rng, NODES).await;
     let mut session = VectorBuildSession::<D>::new(NonZeroU64::new(1 << 20).unwrap());
     for op in 0..OPS {
-        let graph = Graph::read(&index, db.snapshot().await.unwrap().as_ref()).await;
+        let graph = Graph::read(&index, db.snapshot().unwrap().as_ref()).await;
         let rows = graph.rows.iter().copied().collect::<Vec<_>>();
         let (layer, self_linked) = rows[rng.random_range(0..rows.len())];
         commit_self_link(&db, &index, &graph, layer, self_linked).await;
@@ -900,7 +900,7 @@ async fn damaged_run<D: Distance>(seed: u64, planner: Planner) {
                 .collect(),
         )
         .await;
-        let before = self_links(&Graph::read(&index, db.snapshot().await.unwrap().as_ref()).await);
+        let before = self_links(&Graph::read(&index, db.snapshot().unwrap().as_ref()).await);
 
         let node = match rng.random_range(0..4_u8) {
             0 => self_linked,
@@ -921,7 +921,7 @@ async fn damaged_run<D: Distance>(seed: u64, planner: Planner) {
              unlocated links to {unlocated})",
             if delete { "delete" } else { "upsert" }
         );
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         match (planner, delete) {
             (Planner::Session, true) => {
@@ -959,7 +959,7 @@ async fn damaged_run<D: Distance>(seed: u64, planner: Planner) {
         } else {
             points.insert(node, point);
         }
-        let after = Graph::read(&index, db.snapshot().await.unwrap().as_ref()).await;
+        let after = Graph::read(&index, db.snapshot().unwrap().as_ref()).await;
         let created = self_links(&after)
             .difference(&before)
             .copied()
@@ -994,7 +994,7 @@ async fn stale_entry_point_run<D: Distance>() {
     let name = format!("stale-entry-point-{}", D::name());
     let (db, index) = create::<D>(&name).await;
     let mut points = build(&db, &index, &mut rng, 60).await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let mut metadata = index.get_metadata(&measured).await.unwrap().unwrap();
     assert!(metadata.max_layer > 0, "{name}: the build has upper layers");
@@ -1005,7 +1005,7 @@ async fn stale_entry_point_run<D: Distance>() {
     // The item the insert stages makes the entry point look live, so no
     // repair replaces it before the traversals start there.
     let point = random_point(&mut rng);
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     index
         .stage_upsert_at_layer(&measured, GHOST, &point, 0)
@@ -1013,7 +1013,7 @@ async fn stale_entry_point_run<D: Distance>() {
         .unwrap_or_else(|error| panic!("{name}: inserting {GHOST}: {error}"));
     txn.commit().await.unwrap();
     points.insert(GHOST, point);
-    let graph = Graph::read(&index, db.snapshot().await.unwrap().as_ref()).await;
+    let graph = Graph::read(&index, db.snapshot().unwrap().as_ref()).await;
     assert_eq!(self_links(&graph), BTreeSet::new(), "{name}");
     assert!(
         graph
@@ -1041,8 +1041,8 @@ async fn inserting_node_run<D: Distance>() {
     let name = format!("inserting-node-{}", D::name());
     let (db, index) = create::<D>(&name).await;
     build(&db, &index, &mut rng, 60).await;
-    let graph = Graph::read(&index, db.snapshot().await.unwrap().as_ref()).await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let graph = Graph::read(&index, db.snapshot().unwrap().as_ref()).await;
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let mut cache = MutationOpCache::<D>::default();
 

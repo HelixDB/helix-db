@@ -250,7 +250,7 @@ impl ServerConfig {
     ///     else {
     ///         panic!("a hybrid cache builds hybrid tiers");
     ///     };
-    ///     object_store.to_slate_options().cache_on_flush
+    ///     object_store.cache_puts()
     /// };
     /// // SSTs written to a local data directory are not copied into the cache.
     /// assert!(!caches_sst_writes(StorageConfig::Disk {
@@ -570,6 +570,10 @@ impl HybridCache {
     /// let too_small = HybridCache::try_new(&root, memory, NonZeroUsize::new(1024).unwrap());
     /// assert!(matches!(too_small, Err(ServerConfigError::CacheDiskOutOfRange { .. })));
     /// ```
+    #[expect(
+        deprecated,
+        reason = "SlateDB 0.18 deprecates CachedObjectStore; Helix still runs its disk tier on it"
+    )]
     pub fn try_new(
         root: impl Into<PathBuf>,
         memory_bytes: NonZeroUsize,
@@ -1825,11 +1829,10 @@ mod tests {
         assert_eq!(slate_db.disk_partitions(), 24_576);
         assert_eq!(object_store.root(), root.join("object-store"));
         assert_eq!(object_store.warm(), db::config::ObjectStoreWarmLevel::Off);
-        let options = object_store.to_slate_options();
-        assert_eq!(options.max_cache_size_bytes, Some(4 * 1024 * MIB));
-        assert_eq!(options.part_size_bytes, 4 * MIB);
-        assert_eq!(options.max_open_file_handles, 1000);
-        assert!(options.cache_on_flush && options.cache_on_compaction);
+        assert_eq!(object_store.max_cache_size_bytes(), Some(4 * 1024 * MIB));
+        assert_eq!(object_store.part_size_bytes(), 4 * MIB);
+        assert_eq!(object_store.max_open_file_handles(), 1000);
+        assert!(object_store.cache_puts());
         assert_eq!(
             object_store.vector_part_warm(),
             db::config::VectorPartWarm::Background
@@ -1894,15 +1897,11 @@ mod tests {
         else {
             panic!("hybrid cache builds hybrid SlateDB and FTS tiers");
         };
-        let object_store_bytes = object_store
-            .to_slate_options()
-            .max_cache_size_bytes
-            .unwrap();
+        let object_store_bytes = object_store.max_cache_size_bytes().unwrap();
         assert_eq!(slate_db.memory_bytes(), 128 * MIB);
         assert_eq!(object_store_bytes, disk_bytes / 2);
-        let options = object_store.to_slate_options();
         assert!(
-            !options.cache_on_flush && !options.cache_on_compaction,
+            !object_store.cache_puts(),
             "SSTs written to HELIX_DATA_DIR are not copied into the cache"
         );
         assert_eq!(slate_db.disk().bytes(), 384 * MIB);
@@ -1948,17 +1947,16 @@ mod tests {
             (2048 * MIB, 4 * MIB),
             (MAX_CACHE_DISK_BYTES, 4 * MIB),
         ] {
-            let options = HybridCache::try_new(
+            let object_store = HybridCache::try_new(
                 directory.path().join(disk_bytes.to_string()),
                 NonZeroUsize::new(MIB).unwrap(),
                 NonZeroUsize::new(disk_bytes).unwrap(),
             )
             .unwrap()
-            .object_store
-            .to_slate_options();
-            assert_eq!(options.part_size_bytes, part_bytes, "{disk_bytes}");
+            .object_store;
+            assert_eq!(object_store.part_size_bytes(), part_bytes, "{disk_bytes}");
             assert!(
-                options.max_cache_size_bytes.unwrap() / part_bytes >= OBJECT_STORE_MIN_PARTS,
+                object_store.max_cache_size_bytes().unwrap() / part_bytes >= OBJECT_STORE_MIN_PARTS,
                 "a {disk_bytes}-byte budget leaves the tier at least {OBJECT_STORE_MIN_PARTS} parts"
             );
         }

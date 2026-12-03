@@ -166,10 +166,7 @@ async fn queued_ids(reader: &(impl slatedb::DbReadOps + Sync)) -> Vec<u128> {
 }
 
 async fn commit(db: &Db, operands: Vec<QueueOperand>) {
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     for operand in operands {
         stage(&transaction, operand).await;
     }
@@ -187,14 +184,8 @@ async fn competing_same_entity_enqueues_conflict_but_distinct_entities_commit() 
     )
     .await;
 
-    let first = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
-    let second = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let first = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+    let second = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     stage(&first, enqueue(&[text_operation(1, 10, Some("a"))])).await;
     stage(&second, enqueue(&[text_operation(2, 10, Some("b"))])).await;
     first
@@ -207,14 +198,8 @@ async fn competing_same_entity_enqueues_conflict_but_distinct_entities_commit() 
         .expect_err("same entity must serialize");
     assert_eq!(conflict.kind(), slatedb::ErrorKind::Transaction);
 
-    let left = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
-    let right = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let left = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+    let right = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     stage(&left, enqueue(&[text_operation(3, 11, Some("c"))])).await;
     stage(&right, enqueue(&[text_operation(4, 12, Some("d"))])).await;
     right.commit().await.expect("distinct entity commits");
@@ -223,14 +208,8 @@ async fn competing_same_entity_enqueues_conflict_but_distinct_entities_commit() 
         .expect("disjoint entity commits concurrently");
 
     // Two acknowledgements of one exact operation ID conflict.
-    let ack_one = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
-    let ack_two = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let ack_one = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+    let ack_two = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     stage(&ack_one, acknowledge(&[1])).await;
     stage(&ack_two, acknowledge(&[1, 3])).await;
     ack_one.commit().await.unwrap();
@@ -256,14 +235,8 @@ async fn older_acknowledgement_and_newer_enqueue_commit_in_either_order() {
         .await;
         commit(&db, vec![enqueue(&[text_operation(1, 7, Some("old"))])]).await;
 
-        let ack = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
-        let newer = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let ack = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+        let newer = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         stage(&ack, acknowledge(&[1])).await;
         stage(&newer, enqueue(&[text_operation(2, 7, Some("new"))])).await;
         if ack_first {
@@ -291,10 +264,7 @@ async fn producer_staging_registers_no_queue_read_and_resolves_nothing() {
     db.flush().await.unwrap();
 
     let resolved_before = merge.resolved();
-    let producer = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let producer = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     stage(&producer, enqueue(&[text_operation(2, 2, Some("x"))])).await;
     stage(&producer, enqueue(&[text_operation(3, 3, Some("y"))])).await;
     // A concurrent disjoint writer and a worker ACK commit first; a read
@@ -331,7 +301,7 @@ async fn flush_reopen_snapshots_and_reader_replay_preserve_order() {
         ])],
     )
     .await;
-    let early = db.snapshot().await.unwrap();
+    let early = db.snapshot().unwrap();
     db.flush_with_options(config::FlushOptions {
         flush_type: config::FlushType::MemTable,
     })
@@ -485,7 +455,7 @@ async fn multi_level_compaction_preserves_order_resets_and_acknowledgements() {
     )
     .await;
     compact_l0(&admin, 0).await;
-    let oldest = db.snapshot().await.unwrap();
+    let oldest = db.snapshot().unwrap();
 
     // Upper runs: ACK(1), a newer same-entity operation, and a reset of ID 2
     // composed without the older base.
@@ -505,7 +475,7 @@ async fn multi_level_compaction_preserves_order_resets_and_acknowledgements() {
     .await;
     compact_l0(&admin, 1).await;
     assert_eq!(compacted_ids(&store).await, vec![3, 2]);
-    let intermediate = db.snapshot().await.unwrap();
+    let intermediate = db.snapshot().unwrap();
 
     flushed_commit(
         &db,
@@ -609,7 +579,7 @@ async fn acknowledged_removals_stay_bounded_above_an_uncompacted_bottom_run() {
 
     flushed_commit(&db, vec![enqueue(&[text_operation(LIVE, 1, Some("live"))])]).await;
     compact_l0(&admin, 0).await;
-    let mut snapshots = vec![db.snapshot().await.unwrap()];
+    let mut snapshots = vec![db.snapshot().unwrap()];
     for round in 0..ROUNDS {
         let ids = (0..PER_ROUND)
             .map(|offset| LIVE + 1 + round * PER_ROUND + offset)
@@ -651,7 +621,7 @@ async fn acknowledged_removals_stay_bounded_above_an_uncompacted_bottom_run() {
                 vec![enqueue(&[text_operation(SPLIT, 0, Some("split"))])],
             )
             .await;
-            snapshots.push(db.snapshot().await.unwrap());
+            snapshots.push(db.snapshot().unwrap());
         }
     }
     assert_eq!(sorted_runs(&admin).await, vec![0, 1]);
@@ -1145,10 +1115,7 @@ async fn latest_reads_of_rows_decode_only_the_operations_they_select() {
         }
         .to_bytes()
     };
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     for (sequence, operation) in operations.iter().enumerate() {
         transaction
             .put(

@@ -434,7 +434,6 @@ mod tests {
         let transaction = db
             .inner_db()
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .unwrap();
         let index_id = crate::index_lifecycle::repository::allocate_index_id(&transaction)
             .await
@@ -511,7 +510,6 @@ mod tests {
         let transaction = db
             .inner_db()
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .unwrap();
         let index_id = crate::index_lifecycle::repository::allocate_index_id(&transaction)
             .await
