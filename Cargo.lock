@@ -4908,7 +4908,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 [[package]]
 name = "slatedb"
 version = "0.18.1"
-source = "git+https://github.com/HelixDB/slatedb.git?rev=8ea1a591a93c6d615bd53f449d298e5143a53214#8ea1a591a93c6d615bd53f449d298e5143a53214"
+source = "git+https://github.com/HelixDB/slatedb.git?rev=573d1248bba85107fe0f330847d0730c27b8d7d4#573d1248bba85107fe0f330847d0730c27b8d7d4"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -4955,7 +4955,7 @@ dependencies = [
 [[package]]
 name = "slatedb-common"
 version = "0.18.1"
-source = "git+https://github.com/HelixDB/slatedb.git?rev=8ea1a591a93c6d615bd53f449d298e5143a53214#8ea1a591a93c6d615bd53f449d298e5143a53214"
+source = "git+https://github.com/HelixDB/slatedb.git?rev=573d1248bba85107fe0f330847d0730c27b8d7d4#573d1248bba85107fe0f330847d0730c27b8d7d4"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4974,7 +4974,7 @@ dependencies = [
 [[package]]
 name = "slatedb-mirror"
 version = "0.18.1"
-source = "git+https://github.com/HelixDB/slatedb.git?rev=8ea1a591a93c6d615bd53f449d298e5143a53214#8ea1a591a93c6d615bd53f449d298e5143a53214"
+source = "git+https://github.com/HelixDB/slatedb.git?rev=573d1248bba85107fe0f330847d0730c27b8d7d4#573d1248bba85107fe0f330847d0730c27b8d7d4"
 dependencies = [
  "async-trait",
  "backon",
@@ -4997,7 +4997,7 @@ dependencies = [
 [[package]]
 name = "slatedb-txn-obj"
 version = "0.18.1"
-source = "git+https://github.com/HelixDB/slatedb.git?rev=8ea1a591a93c6d615bd53f449d298e5143a53214#8ea1a591a93c6d615bd53f449d298e5143a53214"
+source = "git+https://github.com/HelixDB/slatedb.git?rev=573d1248bba85107fe0f330847d0730c27b8d7d4#573d1248bba85107fe0f330847d0730c27b8d7d4"
 dependencies = [
  "async-trait",
  "bytes",
