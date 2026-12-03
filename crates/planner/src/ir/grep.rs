@@ -6,9 +6,12 @@
 //! - Rows keep their input order, duplicates, bindings and annotations. A row
 //!   is kept when its element has label `label` and a String `property` with
 //!   at least one match; kept rows gain `$match_count` and `$matches`.
-//! - Literal pattern text is validated here, at plan time. Text supplied by an
-//!   expression (a request parameter) is validated when the step runs, with the
-//!   same matcher and the same `invalid_grep_pattern` code.
+//! - Literal pattern text is validated here, at plan time. Native lowering
+//!   first replaces a bound request parameter with its value, so a bound
+//!   pattern is literal text here too and an invalid one fails planning,
+//!   whatever rows reach the step. Text still supplied by an expression (an
+//!   unbound or `for_each` late-bound parameter) is validated when the step
+//!   runs, with the same matcher and the same `invalid_grep_pattern` code.
 //! - The step reads only the rows it is given: no index, no catalog lookup.
 //!
 //! ```
@@ -82,8 +85,8 @@ pub enum GrepPatternKind {
 pub enum GrepPatternText {
     /// Literal text, validated at plan time.
     Text(String),
-    /// Runtime expression, evaluated once per step execution and validated
-    /// then.
+    /// Runtime expression (a parameter not bound at plan time), evaluated
+    /// once per step execution and validated then.
     Expr(SearchQueryExprPlan),
 }
 

@@ -128,13 +128,9 @@ fn invalid_literal_patterns_fail_planning_with_the_grep_code() {
 fn bound_invalid_parameter_patterns_are_errors_not_panics() {
     let predicate = Predicate::matches("text", GrepPattern::regex_param("pattern"));
     for (shape, root) in shapes(predicate) {
-        let result = plan(root, &bound("("));
-        if shape == "branch condition" {
-            // Branch conditions are not specialized; execution checks them.
-            assert!(result.is_ok(), "{shape}: {result:?}");
-            continue;
-        }
-        let error = result.expect_err("invalid bound pattern must not plan");
+        // Every shape, branch conditions included, specializes the bound
+        // pattern and checks it at plan time.
+        let error = plan(root, &bound("(")).expect_err("invalid bound pattern must not plan");
         assert!(
             matches!(error, PlannerError::InvalidGrepPattern { .. }),
             "{shape}: {error:?}"

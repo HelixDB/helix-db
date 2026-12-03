@@ -4,6 +4,7 @@ use helix_ast::traversal::AstNode;
 
 use super::super::super::scope::NativeAstScope;
 use super::super::scoped_required_expr_from_ast;
+use crate::planning::selected::native::parameter_specialization;
 use crate::{context, error, ir, logical};
 
 pub(super) enum ScopedBranchRoot {
@@ -54,7 +55,10 @@ pub(super) fn branch_from_ast(
                 &then_traversal.root,
                 NativeAstScope::SubTraversal,
             )?;
-            let condition = ir::PredicatePlan::new(condition.clone())?;
+            // Bound parameters are specialized like a `where` filter's, so an
+            // invalid bound pattern fails planning, not the first row.
+            let condition =
+                ir::PredicatePlan::new(parameter_specialization::predicate(ctx, condition)?)?;
             let plan = match else_traversal {
                 Some(else_traversal) => ir::BranchPlan::ChooseElse {
                     condition,

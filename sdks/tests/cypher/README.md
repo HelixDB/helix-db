@@ -19,7 +19,8 @@ read them through a join, reject a connected-node delete, update with `RETURNING
 aggregate empty input (where `SUM` is null), and reject a subquery at compile time.
 The last two cases cover the `=~` regular-expression operator: full-match,
 `(?i)` and Unicode semantics with null and non-string operands, and an invalid
-pattern parameter that must fail with `argument_error:runtime:invalid_regex`.
+pattern parameter that must fail before execution with
+`syntax_error:compile:invalid_regex`, as an invalid literal pattern does.
 Aggregate results above the JavaScript safe-integer range must retain their
 lossless tags through every client. Graph IDs
 are compared using fixture identities only after checking canonical unsigned

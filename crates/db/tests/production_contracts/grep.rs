@@ -414,9 +414,9 @@ async fn grep_annotations_order_and_project_like_row_properties() {
     db.close().await.expect("grep fixture closes");
 }
 
-/// Literal patterns fail planning and parameter patterns fail execution with
-/// the same code, even when no row reaches the step; a valid parameter
-/// pattern runs like a literal one.
+/// Literal and bound parameter patterns fail planning with the same code,
+/// even when no row reaches the step; a valid parameter pattern runs like a
+/// literal one.
 #[tokio::test]
 async fn grep_patterns_are_validated_with_one_error_code() {
     let db = open("grep-pattern-errors").await;

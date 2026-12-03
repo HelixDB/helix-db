@@ -7,17 +7,24 @@ use crate::{error, ir};
 
 /// Convert AST repeat stop settings into the repeat IR contract.
 ///
+/// `plan_predicate` lowers the `until` predicate. It runs only after `times`
+/// is validated, so an invalid count is reported before any predicate error.
+///
 /// ```
 /// use helix_planner::{ir, planning::control_flow};
 ///
+/// let plan = |predicate: &helix_ast::expr::Predicate| {
+///     Ok(ir::PredicatePlan::new(predicate.clone())?)
+/// };
 /// assert!(matches!(
-///     control_flow::repeat_stop(Some(2), None).unwrap(),
+///     control_flow::repeat_stop(Some(2), None, plan).unwrap(),
 ///     ir::RepeatStopPlan::Times { .. }
 /// ));
 /// ```
 pub fn repeat_stop(
     times: Option<usize>,
-    until: Option<Predicate>,
+    until: Option<&Predicate>,
+    plan_predicate: impl FnOnce(&Predicate) -> Result<ir::PredicatePlan, error::PlannerError>,
 ) -> Result<ir::RepeatStopPlan, error::PlannerError> {
     match (times, until) {
         (None, None) => Ok(ir::RepeatStopPlan::MaxDepthOnly),
@@ -25,26 +32,31 @@ pub fn repeat_stop(
             count: positive_repeat_count(error::RepeatCountField::Times, count)?,
         }),
         (None, Some(predicate)) => Ok(ir::RepeatStopPlan::Until {
-            predicate: ir::PredicatePlan::new(predicate)?,
+            predicate: plan_predicate(predicate)?,
         }),
         (Some(count), Some(predicate)) => Ok(ir::RepeatStopPlan::TimesOrUntil {
             count: positive_repeat_count(error::RepeatCountField::Times, count)?,
-            predicate: ir::PredicatePlan::new(predicate)?,
+            predicate: plan_predicate(predicate)?,
         }),
     }
 }
 
 /// Convert AST repeat emit settings into the repeat IR contract.
+///
+/// `plan_predicate` lowers the `emit_if` predicate. It runs only when the emit
+/// mode accepts a predicate, so an invalid mode is reported before any
+/// predicate error.
 pub fn repeat_emit(
     emit: EmitBehavior,
-    predicate: Option<Predicate>,
+    predicate: Option<&Predicate>,
+    plan_predicate: impl FnOnce(&Predicate) -> Result<ir::PredicatePlan, error::PlannerError>,
 ) -> Result<ir::RepeatEmitPlan, error::PlannerError> {
     match (emit, predicate) {
         (EmitBehavior::None, None) => Ok(ir::RepeatEmitPlan::None),
         (EmitBehavior::Before, None) => Ok(ir::RepeatEmitPlan::Before),
         (EmitBehavior::After, None) => Ok(ir::RepeatEmitPlan::After),
         (EmitBehavior::After, Some(predicate)) => Ok(ir::RepeatEmitPlan::AfterIf {
-            predicate: ir::PredicatePlan::new(predicate)?,
+            predicate: plan_predicate(predicate)?,
         }),
         (EmitBehavior::All, None) => Ok(ir::RepeatEmitPlan::All),
         (emit, Some(_)) => Err(error::PlannerError::InvalidRepeatEmit { emit }),
@@ -58,10 +70,15 @@ pub fn repeat_plan<T>(
 ) -> Result<ir::RepeatPlan<T>, error::PlannerError> {
     Ok(ir::RepeatPlan {
         body: Box::new(body),
-        stop: repeat_stop(config.times, config.until.clone())?,
-        emit: repeat_emit(config.emit, config.emit_predicate.clone())?,
+        stop: repeat_stop(config.times, config.until.as_ref(), plan_predicate)?,
+        emit: repeat_emit(config.emit, config.emit_predicate.as_ref(), plan_predicate)?,
         max_depth: positive_repeat_count(error::RepeatCountField::MaxDepth, config.max_depth)?,
     })
+}
+
+/// Lower a repeat predicate as-is, with no parameter specialization.
+fn plan_predicate(predicate: &Predicate) -> Result<ir::PredicatePlan, error::PlannerError> {
+    Ok(ir::PredicatePlan::new(predicate.clone())?)
 }
 
 fn positive_repeat_count(
@@ -89,23 +106,23 @@ mod tests {
     #[test]
     fn repeat_stop_encodes_count_and_predicate_variants() {
         assert!(matches!(
-            repeat_stop(None, None).unwrap(),
+            repeat_stop(None, None, plan_predicate).unwrap(),
             ir::RepeatStopPlan::MaxDepthOnly
         ));
         assert!(matches!(
-            repeat_stop(Some(2), None).unwrap(),
+            repeat_stop(Some(2), None, plan_predicate).unwrap(),
             ir::RepeatStopPlan::Times { .. }
         ));
         assert!(matches!(
-            repeat_stop(None, Some(Predicate::eq("done", true))).unwrap(),
+            repeat_stop(None, Some(&Predicate::eq("done", true)), plan_predicate).unwrap(),
             ir::RepeatStopPlan::Until { .. }
         ));
         assert!(matches!(
-            repeat_stop(Some(2), Some(Predicate::eq("done", true))).unwrap(),
+            repeat_stop(Some(2), Some(&Predicate::eq("done", true)), plan_predicate).unwrap(),
             ir::RepeatStopPlan::TimesOrUntil { .. }
         ));
 
-        let invalid = repeat_stop(Some(0), None).unwrap_err();
+        let invalid = repeat_stop(Some(0), None, plan_predicate).unwrap_err();
         assert!(matches!(
             invalid,
             error::PlannerError::InvalidRepeatCount {
@@ -118,31 +135,63 @@ mod tests {
     #[test]
     fn repeat_emit_encodes_emit_modes_and_rejects_invalid_predicates() {
         assert!(matches!(
-            repeat_emit(EmitBehavior::None, None).unwrap(),
+            repeat_emit(EmitBehavior::None, None, plan_predicate).unwrap(),
             ir::RepeatEmitPlan::None
         ));
         assert!(matches!(
-            repeat_emit(EmitBehavior::Before, None).unwrap(),
+            repeat_emit(EmitBehavior::Before, None, plan_predicate).unwrap(),
             ir::RepeatEmitPlan::Before
         ));
         assert!(matches!(
-            repeat_emit(EmitBehavior::After, None).unwrap(),
+            repeat_emit(EmitBehavior::After, None, plan_predicate).unwrap(),
             ir::RepeatEmitPlan::After
         ));
         assert!(matches!(
-            repeat_emit(EmitBehavior::After, Some(Predicate::eq("emit", true))).unwrap(),
+            repeat_emit(
+                EmitBehavior::After,
+                Some(&Predicate::eq("emit", true)),
+                plan_predicate
+            )
+            .unwrap(),
             ir::RepeatEmitPlan::AfterIf { .. }
         ));
         assert!(matches!(
-            repeat_emit(EmitBehavior::All, None).unwrap(),
+            repeat_emit(EmitBehavior::All, None, plan_predicate).unwrap(),
             ir::RepeatEmitPlan::All
         ));
         assert!(matches!(
-            repeat_emit(EmitBehavior::Before, Some(Predicate::eq("emit", true))),
+            repeat_emit(
+                EmitBehavior::Before,
+                Some(&Predicate::eq("emit", true)),
+                plan_predicate
+            ),
             Err(error::PlannerError::InvalidRepeatEmit {
                 emit: EmitBehavior::Before
             })
         ));
+    }
+
+    #[test]
+    fn invalid_count_and_emit_mode_are_reported_without_lowering_the_predicate() {
+        let predicate = Predicate::eq("done", true);
+        let unreachable = |_: &Predicate| -> Result<ir::PredicatePlan, error::PlannerError> {
+            unreachable!("predicate lowered before the count or emit mode was checked")
+        };
+        assert!(matches!(
+            repeat_stop(Some(0), Some(&predicate), unreachable),
+            Err(error::PlannerError::InvalidRepeatCount {
+                field: error::RepeatCountField::Times,
+                actual: 0,
+            })
+        ));
+        [EmitBehavior::None, EmitBehavior::Before, EmitBehavior::All]
+            .into_iter()
+            .for_each(|emit| {
+                assert_eq!(
+                    repeat_emit(emit, Some(&predicate), unreachable),
+                    Err(error::PlannerError::InvalidRepeatEmit { emit })
+                );
+            });
     }
 
     #[test]

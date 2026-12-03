@@ -251,9 +251,13 @@ Patterns use the Rust regex syntax of the native grep step and `matches`
 predicate: linear time, no look-around or backreferences, and Unicode-aware.
 `(?i)` ignores case and `(?s)` lets `.` match a newline. A Cypher string
 writes one backslash as `\\`, so `'NCT\\d{8}'` is the pattern `NCT\d{8}`. A
-literal pattern that is not a valid regular expression, or is longer than
-4 KiB, is a `syntax_error` with detail `invalid_regex`. A parameter or computed
-pattern is checked when a row evaluates it, and an invalid one fails with
+pattern that is not a valid regular expression, or is longer than 4 KiB, is a
+`syntax_error` with detail `invalid_regex` when it is a literal or a string
+parameter, directly, as a map parameter's property, or through a variable
+projected from either (`WITH $p AS p`, `WITH '(' AS p`).
+The statement fails before any row is read, so the error does not depend on
+the data. A pattern computed from other values, such as `$p + ''` or a
+property, is checked when a row evaluates it, and an invalid one fails with
 `argument_error` and `invalid_regex`.
 
 ## What is not supported
@@ -304,8 +308,6 @@ Some of these fail as ordinary compile errors instead:
   such as `{email: $email}`.
 - An unrecognized function name is a `syntax_error` (`unknown_function`). That
   includes `elementId()`; use `id()`.
-- Regular-expression matching with `=~` is a `syntax_error` (`unexpected_syntax`).
-  Use `STARTS WITH`, `ENDS WITH`, or `CONTAINS`.
 - A statement that is also invalid openCypher reports the standard error, such as
   `variable_already_bound` for a `CREATE` that redeclares a variable.
 
