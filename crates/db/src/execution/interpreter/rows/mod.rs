@@ -15,6 +15,7 @@ mod lookup_cursor;
 mod matches;
 pub(in crate::execution::interpreter) mod memory;
 mod mutations;
+mod native_counts;
 mod projection;
 mod projection_chain;
 mod property_conversion;
@@ -146,6 +147,7 @@ impl ExecutionContext<'_> {
         limits: Limits,
     ) -> Result<output::AdmittedResponse> {
         let diagnostics = &plan.metrics;
+        let counts = plan.native_counts();
         let plan = plan.program();
         let budget = self.row_budget().clone();
         let width = plan.query().width();
@@ -166,6 +168,10 @@ impl ExecutionContext<'_> {
         )?;
         let mut rows = input.finish();
         let mut preprojected = None;
+        if let Some(counts) = counts {
+            rows = self.native_count_row(counts, plan, width).await?;
+            preprojected = Some(ConsumedProjection::Complete(1));
+        }
         for (index, operator) in plan.query().operators().iter().enumerate() {
             self.check_execution_deadline()?;
             if matches!(preprojected,Some(ConsumedProjection::Complete(completed)) if index<=completed)

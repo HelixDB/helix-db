@@ -23,6 +23,8 @@ pub use input_window::InputWindow;
 mod layout;
 pub use layout::{RowCell, RowLayout, RowLayoutMode, RowProgram, RowProgramQuery};
 mod consumers;
+mod native_counts;
+pub use native_counts::NativeCounts;
 mod pipeline;
 mod planning;
 mod projection;
