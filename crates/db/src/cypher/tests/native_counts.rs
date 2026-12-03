@@ -522,3 +522,50 @@ async fn lowered_counts_see_their_own_snapshot_and_report_errors() {
     );
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn lowered_counts_stay_in_their_tenant_scope() {
+    use crate::encoding::keys::scope::TenantId;
+    let source = crate::HelixDbSource::InMemory {
+        database: "native-counts-tenants".into(),
+    };
+    let config = source
+        .embedded_default_config()
+        .with_query_telemetry(crate::config::QueryTelemetry::Disabled);
+    let db = HelixDB::open_with_config(source, config).await.unwrap();
+    let tenant = DataScope::Tenant(TenantId::from_u128(7));
+    let run = |text: &'static str, scope| {
+        execute(
+            &db,
+            Request::new(text),
+            scope,
+            crate::query_service::QueryMode::Execute,
+            ExecutionControl::from_timeout(DEFAULT_TIMEOUT),
+            Limits::default(),
+        )
+    };
+    run(
+        "UNWIND range(1, 3) AS i CREATE (:User)-[:FOLLOWS]->(:User)",
+        DataScope::LegacyUnscoped,
+    )
+    .await
+    .unwrap();
+    run(
+        "UNWIND range(1, 5) AS i CREATE (:User)-[:FOLLOWS]->(:User)",
+        tenant,
+    )
+    .await
+    .unwrap();
+    for (scope, users, follows) in [(DataScope::LegacyUnscoped, 6, 3), (tenant, 10, 5)] {
+        for (text, expected) in [
+            ("MATCH (n:User) RETURN count(*)", users),
+            ("MATCH (n) RETURN count(n)", users),
+            ("MATCH ()-[r:FOLLOWS]->() RETURN count(r)", follows),
+            ("MATCH (n:User)-[:FOLLOWS]->(m) RETURN count(m)", follows),
+        ] {
+            let response = run(text, scope).await.unwrap();
+            assert_eq!(response.rows, vec![vec![json!(expected)]], "{text}");
+        }
+    }
+    db.close().await.unwrap();
+}
