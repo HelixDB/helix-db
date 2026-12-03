@@ -145,6 +145,47 @@ impl<'a> InFlightChild<'a> {
     }
 }
 
+/// Reads counted in the database's in-flight test counters from when the
+/// stream takes each until it finishes or is dropped. A type, not a mapping
+/// closure, which would not be general over the lifetimes the reads borrow.
+#[cfg(test)]
+pub(super) struct CountedReads<'a, I> {
+    pub(super) db: &'a crate::HelixDBInner,
+    pub(super) reads: I,
+}
+
+#[cfg(test)]
+impl<'a, I: Iterator> Iterator for CountedReads<'a, I> {
+    type Item = CountedRead<'a, I::Item>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let read = Box::pin(self.reads.next()?);
+        Some(CountedRead {
+            _in_flight: InFlightChild::start(self.db),
+            read,
+        })
+    }
+}
+
+/// One read of [`CountedReads`], counted while it lives.
+#[cfg(test)]
+pub(super) struct CountedRead<'a, F> {
+    _in_flight: InFlightChild<'a>,
+    read: std::pin::Pin<Box<F>>,
+}
+
+#[cfg(test)]
+impl<F: std::future::Future> std::future::Future for CountedRead<'_, F> {
+    type Output = F::Output;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        self.get_mut().read.as_mut().poll(cx)
+    }
+}
+
 #[cfg(test)]
 impl Drop for InFlightChild<'_> {
     fn drop(&mut self) {

@@ -410,6 +410,11 @@ impl<'db> ExecutionContext<'db> {
     /// per key rather than every entry of its span. Values are admitted to
     /// the row budget as point-get values are; every entry the scan reads is
     /// recorded as a scanned row.
+    ///
+    /// Several keys fail with an invariant violation inside a write
+    /// transaction: its scan would record the whole range as read, so another
+    /// request's commit to any key in it would fail this one's. Point gets
+    /// record only the keys they read.
     pub(in crate::execution::interpreter) async fn read_sorted(
         &self,
         keys: &[Bytes],
@@ -423,6 +428,11 @@ impl<'db> ExecutionContext<'db> {
             [key] => return Ok(vec![self.get_raw(key).await?]),
             [first, .., last] => (first.clone(), last.clone()),
         };
+        if self.active_write_tx().is_some() {
+            return Err(HelixDbError::InvariantViolation(
+                "sorted read scanned inside a write transaction".to_string(),
+            ));
+        }
         self.check_execution_deadline()?;
         if let Some(budget) = &self.row_memory {
             budget.record_reads(crate::cypher::StorageReadUsage {
@@ -436,10 +446,9 @@ impl<'db> ExecutionContext<'db> {
             cache_blocks: true,
             ..Default::default()
         };
-        let mut iter = match (self.active_write_tx(), self.request_read_view()) {
-            (Some(active), _) => active.txn.scan_with_options(first..=last, &options).await?,
-            (None, Some(view)) => view.scan_with_options(first..=last, &options).await?,
-            (None, None) => outside_request_view!(
+        let mut iter = match self.request_read_view() {
+            Some(view) => view.scan_with_options(first..=last, &options).await?,
+            None => outside_request_view!(
                 relaxed: {
                     match self.db.storage() {
                         HelixStorage::Reader(reader) => {
@@ -707,27 +716,23 @@ mod tests {
         db.close().await.unwrap();
     }
 
-    /// A sorted read in a write transaction sees the transaction's own
-    /// writes and deletes, as its point gets do.
+    /// A sorted read of several keys refuses a write transaction, whose scan
+    /// would record its whole range as read; one key is a point get there.
     #[tokio::test]
-    async fn sorted_reads_see_their_write_transaction() {
+    async fn sorted_reads_refuse_a_write_transaction() {
         let (db, key) = sorted_fixture("storage-sorted-reads-write-tx").await;
         let mut ctx = ExecutionContext::new(&db, context::ParamBindings::default());
         ctx.enable_request_write_scope().await.unwrap();
         let txn = &ctx.active_write_tx().unwrap().txn;
         txn.put(key(3), Bytes::from_static(b"staged")).unwrap();
-        txn.delete(key(4)).unwrap();
         assert_eq!(
-            ctx.read_sorted(&[key(2), key(3), key(4), key(5)])
-                .await
-                .unwrap(),
-            vec![
-                Some(Bytes::from("2")),
-                Some(Bytes::from_static(b"staged")),
-                None,
-                Some(Bytes::from("5")),
-            ]
+            ctx.read_sorted(&[key(3)]).await.unwrap(),
+            vec![Some(Bytes::from_static(b"staged"))]
         );
+        assert!(matches!(
+            ctx.read_sorted(&[key(2), key(3)]).await,
+            Err(HelixDbError::InvariantViolation(_))
+        ));
         ctx.abort_request_write_scope();
         db.close().await.unwrap();
     }

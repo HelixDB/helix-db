@@ -75,11 +75,17 @@ async fn growing_batches_pull_fewer_than_twice_the_needed_parents() {
     db.close().await.unwrap();
 }
 
-/// A batch that expands to more IDs than the bound halves the next one,
-/// down to one parent; one within it doubles the next.
+/// A batch expands its parents only while their IDs fit the bound: the
+/// parents past it lead the next batch, which holds as many parents as fit.
+/// After a run of parents with no neighbors, the cursor still holds no more
+/// IDs than the bound, and it emits the materialized expansion's rows.
 #[tokio::test]
-async fn batches_of_many_ids_halve_the_next_batch() {
-    let db = test_support::open_db("pull-expand-halving-batches").await;
+async fn batches_expand_their_parents_only_within_the_id_bound() {
+    let db = test_support::open_db("pull-expand-bounded-batches").await;
+    let mut empty = Vec::new();
+    for index in 0..12 {
+        empty.push(test_support::add_user(&db, &format!("empty-{index}")).await);
+    }
     let mut nodes = Vec::new();
     for index in 0..8 {
         nodes.push(test_support::add_user(&db, &format!("node-{index}")).await);
@@ -91,25 +97,90 @@ async fn batches_of_many_ids_halve_the_next_batch() {
             test_support::add_edge(&db, *node, target, "KNOWS").await;
         }
     }
-    let plan = plan(ir::ExpandLabelPlan::Any, ir::ExpandOutput::Nodes);
-    let mut ctx = ExecutionContext::new(&db, context::ParamBindings::default());
-    let mut expand = expansion(&plan, rows(&nodes));
-    expand.batch_ids = 6;
-    let mut sizes = Vec::new();
-    loop {
-        let before = ctx.pull_work.snapshot().expansion_parents;
-        let (pulled, error) = pull(&mut ctx, &mut expand, 1).await;
-        assert!(error.is_none());
-        if pulled.is_empty() {
-            break;
+    let parents = rows(&[empty, nodes].concat());
+    for output in [ir::ExpandOutput::Nodes, ir::ExpandOutput::Edges] {
+        let plan = plan(ir::ExpandLabelPlan::Any, output);
+        let mut ctx = ExecutionContext::new(&db, context::ParamBindings::default());
+        let expected = ctx
+            .expand(ExecutionValue::Stream(parents.clone()), &plan)
+            .await
+            .unwrap();
+        let mut expand = expansion(&plan, parents.clone());
+        expand.batch_ids = 6;
+        let mut sizes = Vec::new();
+        let mut emitted = Vec::new();
+        loop {
+            let before = ctx.pull_work.snapshot().expansion_parents;
+            let (pulled, error) = pull(&mut ctx, &mut expand, 1).await;
+            assert!(error.is_none());
+            if pulled.is_empty() {
+                break;
+            }
+            emitted.extend(pulled);
+            let read = ctx.pull_work.snapshot().expansion_parents - before;
+            if read > 0 {
+                sizes.push(read);
+            }
+            // The emitted row, its parent's rest and the batch's later parents.
+            let held = 1
+                + expand.current.as_ref().map_or(0, |(_, ids)| ids.len())
+                + expand
+                    .parents
+                    .as_slice()
+                    .iter()
+                    .map(|(_, ids)| ids.as_ref().map_or(0, Vec::len))
+                    .sum::<usize>();
+            assert!(held <= 6, "{output:?} holds {held} IDs");
         }
-        let read = ctx.pull_work.snapshot().expansion_parents - before;
-        if read > 0 {
-            sizes.push(read);
-        }
+        assert_eq!(ExecutionValue::Stream(emitted), expected, "{output:?}");
+        // Batches of 1, 2 and 4 empty parents, then one of 8 that expands its
+        // other 5 and the first node, and holds the next two for the next
+        // batch. Each node then fits a batch alone: two hold a node past it.
+        assert_eq!(sizes, vec![15, 2, 1, 2, 1, 2, 1, 1], "{output:?}");
     }
-    // Four IDs double the next batch; eight halve it.
-    assert_eq!(sizes, vec![1, 2, 1, 2, 1, 1]);
+    db.close().await.unwrap();
+}
+
+/// A batch's parents past the bound are expanded by the next batches before
+/// the input's error is raised.
+#[tokio::test]
+async fn parents_past_the_bound_expand_before_an_input_error() {
+    let (db, nodes) = ring("pull-expand-bound-before-input-error", 8).await;
+    corrupt(&db, nodes[6]).await;
+    let any = plan(ir::ExpandLabelPlan::Any, ir::ExpandOutput::Nodes);
+    let knows = plan(
+        ir::ExpandLabelPlan::Label(test_support::name("KNOWS")),
+        ir::ExpandOutput::Nodes,
+    );
+    let mut ctx = ExecutionContext::new(&db, context::ParamBindings::default());
+    // The inner expansion yields the neighbors of 0 to 5, then fails at 6.
+    // The outer one, bounded to two IDs a batch, pulls 1, then 2 and 3, then
+    // 4, 5 and 6 and the error. 6 is past the bound of that batch, so the
+    // next batch expands it before the error is raised.
+    let inner = expansion(&any, rows(&nodes));
+    let mut outer = Expand::new(
+        &knows,
+        Box::new(Cursor {
+            shape: value::Shape::Rows,
+            node: Node::Expand(Box::new(inner)),
+            produced_rows: 0,
+            row_mode: false,
+            name: "inner expand",
+        }),
+    );
+    outer.batch_ids = 2;
+    let (pulled, error) = pull(&mut ctx, &mut outer, usize::MAX).await;
+    assert_eq!(
+        pulled
+            .iter()
+            .map(|row| row.current.clone())
+            .collect::<Vec<_>>(),
+        nodes[2..8]
+            .iter()
+            .map(|id| Some(ElementRef::Node(*id)))
+            .collect::<Vec<_>>()
+    );
+    assert!(matches!(error, Some(HelixDbError::Encoding(_))));
     db.close().await.unwrap();
 }
 

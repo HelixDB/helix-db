@@ -10,9 +10,14 @@
 //!   (1, 2, 4, ..., 1024). A consumer that stops within the rows of the first
 //!   `n` parents therefore pulls fewer than `2n` parents in about `log2 n`
 //!   batches, and a long expansion reaches full batches after ten.
-//! - A batch whose parents expand to more than [`BATCH_IDS`] IDs halves the
-//!   next batch instead, down to one parent, so a run of high-degree parents
-//!   holds about as many IDs at once as the largest of them.
+//! - A batch expands its parents in order only while their IDs total at most
+//!   [`BATCH_IDS`], and always its first parent. The parents past that bound
+//!   lead the next batch, which holds as many parents as the cut one
+//!   expanded. So the cursor holds at most [`BATCH_IDS`] expanded IDs at once,
+//!   or one parent's when it alone has more, whatever the parents' degrees.
+//!   A batch reads the stored rows of all its parents before the bound is
+//!   known (adjacency and label rows are compressed bitmaps), and the rows of
+//!   the parents past it are read again by the next batch.
 //! - Under a row-memory budget every batch holds one parent, so the cursor
 //!   holds one parent's rows at a time.
 //! - Errors keep their per-parent order: rows of the parents before the first
@@ -26,7 +31,8 @@ use access::expand::EdgeOutputExpansionLabel;
 /// Parents of the largest batch.
 const BATCH_ROWS: usize = access::expand::EXPANSION_BATCH_ROWS;
 
-/// IDs one batch expands to above which the next batch halves.
+/// Most IDs one batch expands its parents to, unless its first parent alone
+/// has more.
 const BATCH_IDS: usize = 64 * 1024;
 
 /// What follows the expanded parents of the last batch.
@@ -49,11 +55,14 @@ pub(super) struct Expand<'a> {
     current: Option<(ExecutionRow, std::vec::IntoIter<u64>)>,
     /// Expanded parents of the last batch not yet emitted, in order.
     parents: std::vec::IntoIter<(ExecutionRow, Result<Vec<u64>>)>,
+    /// Parents pulled but past the bound of the batch that read them, in
+    /// order: the next batches take them before pulling more.
+    pending: Vec<ExecutionRow>,
+    /// What follows the last pulled parent.
     after: After,
-    /// Parents the next batch pulls.
+    /// Parents the next batch holds.
     batch_rows: usize,
-    /// IDs a batch expands to above which the next one halves:
-    /// [`BATCH_IDS`], lower in tests.
+    /// Most IDs a batch expands to: [`BATCH_IDS`], lower in tests.
     batch_ids: usize,
 }
 
@@ -65,6 +74,7 @@ impl<'a> Expand<'a> {
             label: None,
             current: None,
             parents: Vec::new().into_iter(),
+            pending: Vec::new(),
             after: After::Pull,
             batch_rows: 1,
             batch_ids: BATCH_IDS,
@@ -91,49 +101,59 @@ impl<'a> Expand<'a> {
                 self.current = Some((parent, ids?.into_iter()));
                 continue;
             }
-            match std::mem::replace(&mut self.after, After::Done) {
-                After::Pull => {}
-                After::Done => return Ok(None),
-                After::Fail(error) => return Err(error),
-            }
-            if self.label.is_none() {
-                self.label = Some(match self.plan.output {
-                    ir::ExpandOutput::Nodes => None,
-                    ir::ExpandOutput::Edges => {
-                        Box::pin(ctx.edge_output_label(&self.plan.label)).await?
-                    }
-                });
-            }
-            let mut batch = Vec::with_capacity(self.batch_rows);
-            let pulled = self.pull(ctx, &mut batch).await;
-            self.after = match pulled {
-                Ok(true) => After::Pull,
-                Ok(false) => After::Done,
-                Err(error) => After::Fail(error),
+            let mut batch = if self.pending.is_empty() {
+                match std::mem::replace(&mut self.after, After::Done) {
+                    After::Pull => {}
+                    After::Done => return Ok(None),
+                    After::Fail(error) => return Err(error),
+                }
+                if self.label.is_none() {
+                    self.label = Some(match self.plan.output {
+                        ir::ExpandOutput::Nodes => None,
+                        ir::ExpandOutput::Edges => {
+                            Box::pin(ctx.edge_output_label(&self.plan.label)).await?
+                        }
+                    });
+                }
+                let mut batch = Vec::with_capacity(self.batch_rows);
+                let pulled = self.pull(ctx, &mut batch).await;
+                self.after = match pulled {
+                    Ok(true) => After::Pull,
+                    Ok(false) => After::Done,
+                    Err(error) => After::Fail(error),
+                };
+                if batch.is_empty() {
+                    continue;
+                }
+                batch
+            } else {
+                let take = self.pending.len().min(self.batch_rows);
+                self.pending.drain(..take).collect()
             };
-            if batch.is_empty() {
-                continue;
-            }
             let expanded = Box::pin(ctx.expansion_batch(
                 &batch,
                 self.plan,
                 self.label.as_ref().and_then(Option::as_ref),
+                Some(self.batch_ids),
             ))
             .await?;
-            let ids = expanded
-                .iter()
-                .map(|ids| ids.as_ref().map_or(0, Vec::len))
-                .sum::<usize>();
+            assert!(
+                (1..=batch.len()).contains(&expanded.len()),
+                "a batch expands its first parent and no parent it does not hold"
+            );
+            let mut past = batch.split_off(expanded.len());
+            self.batch_rows = match ctx.row_memory {
+                Some(_) => 1,
+                None if past.is_empty() => self.batch_rows.saturating_mul(2).min(BATCH_ROWS),
+                None => batch.len(),
+            };
+            past.append(&mut self.pending);
+            self.pending = past;
             self.parents = batch
                 .into_iter()
                 .zip(expanded)
                 .collect::<Vec<_>>()
                 .into_iter();
-            self.batch_rows = match ctx.row_memory {
-                Some(_) => 1,
-                None if ids > self.batch_ids => (self.batch_rows / 2).max(1),
-                None => self.batch_rows.saturating_mul(2).min(BATCH_ROWS),
-            };
             ctx.check_execution_deadline()?;
         }
     }

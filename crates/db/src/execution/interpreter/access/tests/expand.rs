@@ -331,7 +331,7 @@ mod whole_value {
                     };
                     for row in rows.iter().take(60) {
                         let alone = context
-                            .expansion_batch(std::slice::from_ref(row), &plan, label.as_ref())
+                            .expansion_batch(std::slice::from_ref(row), &plan, label.as_ref(), None)
                             .await
                             .unwrap()
                             .pop()
@@ -440,7 +440,7 @@ mod whole_value {
                 .map(|id| ExecutionRow::current(element(*id)))
                 .collect::<Vec<_>>();
             let expanded = context
-                .expansion_batch(&rows, &plan, label.as_ref())
+                .expansion_batch(&rows, &plan, label.as_ref(), None)
                 .await
                 .unwrap();
             assert!(expanded.iter().all(|ids| !ids.as_ref().unwrap().is_empty()));
@@ -518,7 +518,7 @@ mod whole_value {
                 ir::ExpandOutput::Edges => context.edge_output_label(&plan.label).await.unwrap(),
             };
             let expanded = context
-                .expansion_batch(&rows, &plan, edge_label.as_ref())
+                .expansion_batch(&rows, &plan, edge_label.as_ref(), None)
                 .await
                 .unwrap();
             assert_eq!(expanded[0].as_ref().unwrap().len(), 1, "{plan:?}");
@@ -533,6 +533,218 @@ mod whole_value {
                     .await,
                 Err(HelixDbError::Encoding(_))
             ));
+        }
+        db.close().await.unwrap();
+    }
+
+    /// A pair row that does not decode fails its node's edge expansion
+    /// alone, as a corrupt adjacency or label row does.
+    #[tokio::test]
+    async fn a_corrupt_pair_row_fails_only_its_own_edge_expansion() {
+        let db = test_support::open_db("access-expand-corrupt-pair").await;
+        let nodes = [
+            test_support::add_user(&db, "a").await,
+            test_support::add_user(&db, "b").await,
+            test_support::add_user(&db, "c").await,
+        ];
+        for (from, to) in [(0, 1), (1, 2), (2, 0)] {
+            test_support::add_edge(&db, nodes[from], nodes[to], "KNOWS").await;
+        }
+        let context = ExecutionContext::new(&db, context::ParamBindings::default());
+        db.inner_db()
+            .put(
+                context.storage_key(keys::DataKeyKind::EdgePairIndex(
+                    keys::EdgePairIndexKey::new(nodes[1], nodes[2]),
+                )),
+                bytes::Bytes::from_static(b"corrupt"),
+            )
+            .await
+            .unwrap();
+        let rows = nodes
+            .iter()
+            .map(|id| ExecutionRow::current(ElementRef::Node(*id)))
+            .collect::<Vec<_>>();
+        for label in [
+            ir::ExpandLabelPlan::Any,
+            ir::ExpandLabelPlan::Label(test_support::name("KNOWS")),
+        ] {
+            let plan = ir::ExpandPlan {
+                direction: ir::ExpandDirection::Out,
+                label,
+                output: ir::ExpandOutput::Edges,
+            };
+            let edge_label = context.edge_output_label(&plan.label).await.unwrap();
+            let expanded = context
+                .expansion_batch(&rows, &plan, edge_label.as_ref(), None)
+                .await
+                .unwrap();
+            assert_eq!(expanded[0].as_ref().unwrap().len(), 1, "{plan:?}");
+            assert!(
+                matches!(expanded[1], Err(HelixDbError::Encoding(_))),
+                "{plan:?}"
+            );
+            assert_eq!(expanded[2].as_ref().unwrap().len(), 1, "{plan:?}");
+            assert!(matches!(
+                context
+                    .expand(ExecutionValue::Stream(rows.clone()), &plan)
+                    .await,
+                Err(HelixDbError::Encoding(_))
+            ));
+        }
+        db.close().await.unwrap();
+    }
+
+    /// Rows of scattered parents are read concurrently, up to the request's
+    /// index-read bound.
+    #[tokio::test]
+    async fn scattered_rows_are_read_concurrently_up_to_the_bound() {
+        use std::sync::atomic::Ordering;
+
+        let db = test_support::open_db("access-expand-concurrency").await;
+        let bound = crate::execution::interpreter::access::PARALLEL_INDEX_READS.get();
+        let gap = super::super::super::expand::DENSE_ID_GAP;
+        // Absent parents far apart: each is one point get.
+        let rows = (0..4 * u64::try_from(bound).unwrap())
+            .map(|index| ExecutionRow::current(ElementRef::Node(1 + index * 10 * gap)))
+            .collect::<Vec<_>>();
+        let peak = &db.inner.peak_index_child_reads;
+        peak.store(0, Ordering::SeqCst);
+        let context = ExecutionContext::new(&db, context::ParamBindings::default());
+        let expanded = context
+            .expand(
+                ExecutionValue::Stream(rows),
+                &ir::ExpandPlan {
+                    direction: ir::ExpandDirection::Out,
+                    label: ir::ExpandLabelPlan::Any,
+                    output: ir::ExpandOutput::Nodes,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(expanded, ExecutionValue::Stream(Vec::new()));
+        assert_eq!(peak.load(Ordering::SeqCst), bound);
+        db.close().await.unwrap();
+    }
+
+    /// One node's pairs lie apart by their target IDs: pairs to nearby
+    /// targets are read by one scan, pairs to scattered targets by point
+    /// gets, though all lead with the same node.
+    #[tokio::test]
+    async fn one_nodes_pairs_are_read_as_their_targets_lie() {
+        let db = test_support::open_db("access-expand-one-node-pairs").await;
+        let gap = usize::try_from(super::super::super::expand::DENSE_ID_GAP).unwrap();
+        let hub = test_support::add_user(&db, "hub").await;
+        let mut targets = Vec::new();
+        for index in 0..4 * (gap + 2) {
+            targets.push(test_support::add_user(&db, &format!("target-{index}")).await);
+        }
+        for (index, target) in targets.iter().enumerate() {
+            test_support::add_edge(&db, hub, *target, "KNOWS").await;
+            if index % (gap + 2) == 0 {
+                test_support::add_edge(&db, hub, *target, "LIKES").await;
+            }
+        }
+        // One label row point get, then the pairs: one scan, or a point get each.
+        for (label, pairs, expected) in [("KNOWS", targets.len(), (1, 1)), ("LIKES", 4, (0, 5))] {
+            let plan = ir::ExpandPlan {
+                direction: ir::ExpandDirection::Out,
+                label: ir::ExpandLabelPlan::Label(test_support::name(label)),
+                output: ir::ExpandOutput::Edges,
+            };
+            let mut context = ExecutionContext::new(&db, context::ParamBindings::default());
+            let budget = crate::query_resources::Budget::new(1024 * 1024);
+            context.row_memory = Some(budget.clone());
+            context.enable_request_read_view().await.unwrap();
+            let edge_label = context.edge_output_label(&plan.label).await.unwrap();
+            let before = budget.reads();
+            let expanded = context
+                .expansion_batch(
+                    &[ExecutionRow::current(ElementRef::Node(hub))],
+                    &plan,
+                    edge_label.as_ref(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(expanded[0].as_ref().unwrap().len(), pairs, "{label}");
+            let after = budget.reads();
+            assert_eq!(
+                (
+                    after.scans - before.scans,
+                    after.point_gets - before.point_gets
+                ),
+                expected,
+                "{label}"
+            );
+            drop((expanded, edge_label));
+            context.close_request_read_view().unwrap();
+        }
+        db.close().await.unwrap();
+    }
+
+    /// Inside a write transaction an expansion reads only its parents' rows,
+    /// even nearby ones: another request's commit to a node between them
+    /// leaves the transaction free to commit, and one to a parent does not.
+    #[tokio::test]
+    async fn expansion_in_a_write_transaction_conflicts_only_on_rows_it_read() {
+        use crate::transaction::Mutation as _;
+
+        let db = test_support::open_db("access-expand-write-conflicts").await;
+        let mut nodes = Vec::new();
+        for index in 0..10 {
+            nodes.push(test_support::add_user(&db, &format!("node-{index}")).await);
+        }
+        for pair in nodes.windows(2) {
+            test_support::add_edge(&db, pair[0], pair[1], "KNOWS").await;
+        }
+        let rows = nodes
+            .iter()
+            .step_by(2)
+            .map(|id| ExecutionRow::current(ElementRef::Node(*id)))
+            .collect::<Vec<_>>();
+        for (label, from, conflicts) in [
+            (ir::ExpandLabelPlan::Any, nodes[5], false),
+            (
+                ir::ExpandLabelPlan::Label(test_support::name("KNOWS")),
+                nodes[5],
+                false,
+            ),
+            (ir::ExpandLabelPlan::Any, nodes[4], true),
+        ] {
+            let plan = ir::ExpandPlan {
+                direction: ir::ExpandDirection::Out,
+                label,
+                output: ir::ExpandOutput::Nodes,
+            };
+            let mut context = ExecutionContext::new(&db, context::ParamBindings::default());
+            context.enable_request_write_scope().await.unwrap();
+            let expanded = context
+                .expand(ExecutionValue::Stream(rows.clone()), &plan)
+                .await
+                .unwrap();
+            assert_eq!(
+                expanded,
+                ExecutionValue::Stream(
+                    rows.iter()
+                        .zip(nodes.iter().skip(1).step_by(2))
+                        .map(|(row, next)| {
+                            let mut row = row.clone();
+                            row.set_current(ElementRef::Node(*next));
+                            row
+                        })
+                        .collect()
+                ),
+                "{plan:?}"
+            );
+            test_support::add_edge(&db, from, nodes[9], "LIKES").await;
+            context
+                .active_write_tx()
+                .unwrap()
+                .txn
+                .put(b"access-expand-write-conflicts", b"staged")
+                .unwrap();
+            let committed = context.commit_request_write_scope().await;
+            assert_eq!(committed.is_err(), conflicts, "{plan:?} {committed:?}");
         }
         db.close().await.unwrap();
     }

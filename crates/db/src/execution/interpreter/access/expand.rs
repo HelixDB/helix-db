@@ -8,8 +8,9 @@
 //! exactly as expanding each alone would, in parent order and each parent's
 //! neighbour order, while reading the batch's stored rows together: one
 //! adjacency, label or endpoint row per distinct parent, then one edge pair
-//! row per distinct pair. Rows of nearby IDs are read by one forward scan,
-//! rows of scattered IDs by concurrent point gets (see [`Spread`]).
+//! row per distinct pair. Rows of nearby keys are read by one forward scan,
+//! rows of scattered keys, and every row inside a write transaction, by
+//! concurrent point gets (see [`Spread`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -48,11 +49,11 @@ enum Spread {
 }
 
 impl Spread {
-    /// The spread of `count` keys whose leading IDs run from `first` to
-    /// `last`, both inclusive.
-    fn of(first: u64, last: u64, count: usize) -> Self {
+    /// The spread of `count` keys whose IDs lie `span` apart in all: the sum
+    /// of the distances between consecutive keys.
+    fn of(span: u64, count: usize) -> Self {
         let gaps = u64::try_from(count.saturating_sub(1)).unwrap_or(u64::MAX);
-        if gaps > 0 && last.saturating_sub(first) <= gaps.saturating_mul(DENSE_ID_GAP) {
+        if gaps > 0 && span <= gaps.saturating_mul(DENSE_ID_GAP) {
             Self::Dense
         } else {
             Self::Sparse
@@ -171,7 +172,9 @@ impl<'db> ExecutionContext<'db> {
             if window.is_empty() {
                 return Ok(ExecutionValue::Stream(expanded));
             }
-            let parents = self.expansion_batch(&window, plan, label.as_ref()).await?;
+            let parents = self
+                .expansion_batch(&window, plan, label.as_ref(), None)
+                .await?;
             for (row, ids) in window.iter().zip(parents) {
                 for id in ids? {
                     self.check_execution_deadline()?;
@@ -219,11 +222,18 @@ impl<'db> ExecutionContext<'db> {
     ///
     /// Each distinct stored row the batch needs is read once, and all of one
     /// kind together. A storage error fails the whole batch.
+    ///
+    /// With `max_ids`, only the leading parents whose expansions total at most
+    /// `max_ids` IDs expand, and always the first: the result then holds one
+    /// item per leading parent, and the caller expands the rest again. A node
+    /// parent of edge output counts its neighbor pairs, which its pair rows
+    /// are read by. Without it, every parent expands.
     pub(in crate::execution::interpreter) async fn expansion_batch(
         &self,
         rows: &[ExecutionRow],
         plan: &ir::ExpandPlan,
         label: Option<&EdgeOutputExpansionLabel<'_>>,
+        max_ids: Option<usize>,
     ) -> Result<Vec<Result<Vec<u64>>>> {
         self.check_execution_deadline()?;
         #[cfg(test)]
@@ -260,34 +270,33 @@ impl<'db> ExecutionContext<'db> {
                         )))
                     })
                     .await?;
-                Ok(rows
-                    .iter()
-                    .map(|row| match row.current {
-                        Some(ElementRef::Node(id)) => {
-                            let neighbors = self.decode_neighbors(&neighbors, id)?;
-                            Ok(match (neighbors.outgoing(), neighbors.incoming()) {
-                                (Some(outgoing), Some(incoming)) => {
-                                    (outgoing | incoming).into_iter().collect()
-                                }
-                                (Some(ids), None) | (None, Some(ids)) => ids.iter().collect(),
-                                (None, None) => Vec::new(),
-                            })
-                        }
-                        Some(ElementRef::Edge(id)) => {
-                            let Some(value) = endpoints.get(&id) else {
-                                return Ok(Vec::new());
-                            };
-                            let value = values::edge_endpoints::EdgeEndpointsValue::decode(value)?;
-                            Ok(edge_endpoint_ids(
-                                row,
-                                value.source(),
-                                value.target(),
-                                plan.direction,
-                            ))
-                        }
-                        None => Ok(Vec::new()),
-                    })
-                    .collect())
+                let expanded = rows.iter().map(|row| match row.current {
+                    Some(ElementRef::Node(id)) => {
+                        let neighbors = self.decode_neighbors(&neighbors, id)?;
+                        Ok(match (neighbors.outgoing(), neighbors.incoming()) {
+                            (Some(outgoing), Some(incoming)) => {
+                                (outgoing | incoming).into_iter().collect()
+                            }
+                            (Some(ids), None) | (None, Some(ids)) => ids.iter().collect(),
+                            (None, None) => Vec::new(),
+                        })
+                    }
+                    Some(ElementRef::Edge(id)) => {
+                        let Some(value) = endpoints.get(&id) else {
+                            return Ok(Vec::new());
+                        };
+                        let value = values::edge_endpoints::EdgeEndpointsValue::decode(value)?;
+                        Ok(edge_endpoint_ids(
+                            row,
+                            value.source(),
+                            value.target(),
+                            plan.direction,
+                        ))
+                    }
+                    None => Ok(Vec::new()),
+                });
+                // The parent past the bound is expanded, then dropped.
+                Ok(leading(expanded, max_ids, |ids| ids.as_ref().map_or(0, Vec::len)).collect())
             }
             ir::ExpandOutput::Edges => {
                 let Some(label) = label else {
@@ -304,11 +313,28 @@ impl<'db> ExecutionContext<'db> {
                     .read_neighbor_rows(nodes.clone(), plan.direction, label_plan)
                     .await?;
                 // The neighbors of each node whose rows decode.
-                let decoded = nodes
+                let mut decoded = nodes
                     .iter()
                     .filter_map(|id| Some((*id, self.decode_neighbors(&neighbors, *id).ok()?)))
                     .collect::<BTreeMap<_, _>>();
                 let both = plan.direction == ir::ExpandDirection::Both;
+                // Only the leading parents within the bound read pair rows.
+                let parents = leading(rows.iter(), max_ids, |row| match row.current {
+                    Some(ElementRef::Node(id)) => decoded
+                        .get(&id)
+                        .map_or(0, |neighbors| node_pairs(id, neighbors, both).count()),
+                    Some(ElementRef::Edge(_)) | None => 0,
+                })
+                .count();
+                let rows = &rows[..parents];
+                let leading_nodes = rows
+                    .iter()
+                    .filter_map(|row| match row.current {
+                        Some(ElementRef::Node(id)) => Some(id),
+                        Some(ElementRef::Edge(_)) | None => None,
+                    })
+                    .collect::<BTreeSet<_>>();
+                decoded.retain(|node, _| leading_nodes.contains(node));
                 let mut wanted = decoded.iter().flat_map(|(node, neighbors)| {
                     node_pairs(*node, neighbors, both).map(move |pair| (*node, pair))
                 });
@@ -476,7 +502,7 @@ impl<'db> ExecutionContext<'db> {
         key: impl Fn(u64) -> Option<Bytes>,
     ) -> Result<Rows<u64>> {
         let spread = match (ids.first(), ids.last()) {
-            (Some(first), Some(last)) => Spread::of(*first, *last, ids.len()),
+            (Some(first), Some(last)) => Spread::of(last - first, ids.len()),
             _ => Spread::Sparse,
         };
         let mut keyed = ids
@@ -503,10 +529,17 @@ impl<'db> ExecutionContext<'db> {
         self.pull_work
             .pair_reads
             .fetch_add(pairs.len(), std::sync::atomic::Ordering::Relaxed);
-        let spread = match (pairs.first(), pairs.last()) {
-            (Some((first, _)), Some((last, _))) => Spread::of(*first, *last, pairs.len()),
-            _ => Spread::Sparse,
-        };
+        // A pair key leads with its from ID, so the pairs of one node lie
+        // apart by their to IDs: the rows between are that node's pairs to
+        // the IDs between. Pairs of different nodes lie apart by their from IDs.
+        let span = pairs
+            .windows(2)
+            .map(|pair| match (pair[0], pair[1]) {
+                ((from, previous), (next, to)) if from == next => to - previous,
+                ((from, _), (next, _)) => next - from,
+            })
+            .fold(0, u64::saturating_add);
+        let spread = Spread::of(span, pairs.len());
         // Pair keys order as their pairs do.
         let keys = pairs
             .iter()
@@ -531,6 +564,13 @@ impl<'db> ExecutionContext<'db> {
         spread: Spread,
         stored: Stored,
     ) -> Result<Vec<Option<Bytes>>> {
+        // A scan in a write transaction records its whole range as read, so
+        // another request's commit to any key in it, read or not, would fail
+        // this request's commit. Point gets record only the keys they read.
+        let spread = match self.active_write_tx() {
+            Some(_) => Spread::Sparse,
+            None => spread,
+        };
         match (spread, stored) {
             (Spread::Dense, _) => return self.read_sorted(keys).await,
             (Spread::Sparse, Stored::Whole) => return self.multi_get_raw(keys).await,
@@ -548,6 +588,13 @@ impl<'db> ExecutionContext<'db> {
             for key in chunk {
                 reads.push(self.get_raw(key));
             }
+            let reads = reads.into_iter();
+            // Tests count a read in flight from when the stream takes it.
+            #[cfg(test)]
+            let reads = super::secondary_set::CountedReads {
+                db: &self.db.inner,
+                reads,
+            };
             values.extend(
                 futures::stream::iter(reads)
                     .buffered(1 + extra.taken)
@@ -589,6 +636,26 @@ fn edge_endpoint_ids(
             }
         }
     }
+}
+
+/// The leading `items` whose `ids` total at most `max_ids`, and always the
+/// first; every item without a bound, whose `ids` are then not counted.
+fn leading<T>(
+    items: impl Iterator<Item = T>,
+    max_ids: Option<usize>,
+    ids: impl Fn(&T) -> usize,
+) -> impl Iterator<Item = T> {
+    // The IDs of the items taken so far, none before the first.
+    let mut taken = None::<usize>;
+    items.map_while(move |item| {
+        let Some(max_ids) = max_ids else {
+            return Some(item);
+        };
+        let total = taken.unwrap_or(0).saturating_add(ids(&item));
+        let fits = taken.is_none() || total <= max_ids;
+        taken = Some(total);
+        fits.then_some(item)
+    })
 }
 
 /// The `(from, to)` edge pairs of `node`'s neighbors. With both directions
