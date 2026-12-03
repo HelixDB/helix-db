@@ -635,7 +635,7 @@ mod tests {
         let db = test_support::open_db(name).await;
         let key = |index: usize| Bytes::from(format!("storage/sorted/{index:04}"));
         let writer = writer_from_storage(&db).unwrap();
-        for index in (0..200).filter(|index| index % 3 != 0) {
+        for index in (0..200).filter(|index: &usize| !index.is_multiple_of(3)) {
             writer
                 .db()
                 .put(key(index), Bytes::from(index.to_string()))
@@ -658,7 +658,7 @@ mod tests {
         ctx.row_memory = Some(budget.clone());
         ctx.enable_request_read_view().await.unwrap();
         let expected = |index: &usize| {
-            (index % 3 != 0 && *index < 200).then(|| Bytes::from(index.to_string()))
+            (!index.is_multiple_of(3) && *index < 200).then(|| Bytes::from(index.to_string()))
         };
         for (wanted, most_entries) in [
             (vec![1, 2], 2),
