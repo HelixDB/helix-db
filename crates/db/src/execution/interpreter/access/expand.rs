@@ -84,6 +84,14 @@ impl<T: Ord> Rows<T> {
     }
 }
 
+/// One node's edge IDs from its pair rows.
+enum EdgeIds {
+    /// The IDs of every pair row read so far.
+    Read(roaring::RoaringTreemap),
+    /// A pair row that does not decode: the node's expansion fails.
+    Corrupt(Bytes),
+}
+
 /// A batch's neighbor rows, as one expansion reads them.
 enum NeighborRows {
     /// Adjacency rows, of edges with any label, of which the expansion takes
@@ -301,41 +309,69 @@ impl<'db> ExecutionContext<'db> {
                     .filter_map(|id| Some((*id, self.decode_neighbors(&neighbors, *id).ok()?)))
                     .collect::<BTreeMap<_, _>>();
                 let both = plan.direction == ir::ExpandDirection::Both;
-                let pairs = decoded
-                    .iter()
-                    .flat_map(|(node, neighbors)| node_pairs(*node, neighbors, both))
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                let pair_rows = self.read_pair_rows(pairs).await?;
+                let mut wanted = decoded.iter().flat_map(|(node, neighbors)| {
+                    node_pairs(*node, neighbors, both).map(move |pair| (*node, pair))
+                });
+                // Pair rows are read a chunk at a time, so a node of many edges
+                // holds its edge IDs, not every pair row and key at once.
+                let mut edge_ids = BTreeMap::<u64, EdgeIds>::new();
+                loop {
+                    let chunk = wanted
+                        .by_ref()
+                        .take(EXPANSION_BATCH_ROWS)
+                        .collect::<Vec<_>>();
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    let pairs = chunk
+                        .iter()
+                        .map(|(_, pair)| *pair)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    let pair_rows = self.read_pair_rows(pairs).await?;
+                    for (node, pair) in chunk {
+                        let entry = edge_ids
+                            .entry(node)
+                            .or_insert_with(|| EdgeIds::Read(roaring::RoaringTreemap::new()));
+                        let (EdgeIds::Read(ids), Some(value)) = (&mut *entry, pair_rows.get(&pair))
+                        else {
+                            continue;
+                        };
+                        let Ok(edges) =
+                            bitmap::Bitmap::decode_builtin(value, self.row_memory.as_ref())
+                        else {
+                            *entry = EdgeIds::Corrupt(value.clone());
+                            continue;
+                        };
+                        match filter {
+                            Some(filter) => {
+                                ids.extend(edges.iter().filter(|edge| filter.contains(*edge)))
+                            }
+                            None => ids.extend(edges.iter()),
+                        }
+                    }
+                }
                 Ok(rows
                     .iter()
                     .map(|row| {
                         let Some(ElementRef::Node(id)) = row.current else {
                             return Ok(Vec::new());
                         };
-                        let Some(neighbors) = decoded.get(&id) else {
-                            // Decoding the rows that failed again raises their error.
-                            return Err(self
+                        // Decoding a row that failed again raises its error.
+                        match (decoded.contains_key(&id), edge_ids.get(&id)) {
+                            (false, _) => Err(self
                                 .decode_neighbors(&neighbors, id)
                                 .err()
-                                .expect("a node's rows decode the same every time"));
-                        };
-                        let mut ids = roaring::RoaringTreemap::new();
-                        for pair in node_pairs(id, neighbors, both) {
-                            let Some(value) = pair_rows.get(&pair) else {
-                                continue;
-                            };
-                            let edges =
-                                bitmap::Bitmap::decode_builtin(value, self.row_memory.as_ref())?;
-                            match filter {
-                                Some(filter) => {
-                                    ids.extend(edges.iter().filter(|edge| filter.contains(*edge)))
-                                }
-                                None => ids.extend(edges.iter()),
+                                .expect("a node's rows decode the same every time")),
+                            (true, None) => Ok(Vec::new()),
+                            (true, Some(EdgeIds::Read(ids))) => Ok(ids.iter().collect()),
+                            (true, Some(EdgeIds::Corrupt(value))) => {
+                                Err(bitmap::Bitmap::decode_builtin(value, None)
+                                    .err()
+                                    .expect("a pair row decodes the same every time"))
                             }
                         }
-                        Ok(ids.into_iter().collect())
                     })
                     .collect())
             }
@@ -461,7 +497,8 @@ impl<'db> ExecutionContext<'db> {
         Ok(Rows { items: ids, values })
     }
 
-    /// The edge pair rows of `pairs` (ascending, distinct).
+    /// The edge pair rows of `pairs` (ascending, distinct): at most
+    /// [`EXPANSION_BATCH_ROWS`] of them.
     async fn read_pair_rows(&self, pairs: Vec<(u64, u64)>) -> Result<Rows<(u64, u64)>> {
         #[cfg(test)]
         self.pull_work
@@ -504,16 +541,21 @@ impl<'db> ExecutionContext<'db> {
         let extra = self
             .shared_index_reads
             .take(keys.len().clamp(1, super::PARALLEL_INDEX_READS.get()) - 1);
-        // Collected first: a mapped stream's closure would not be general
-        // over the key borrow the request future holds.
-        let mut reads = Vec::with_capacity(keys.len());
-        for key in keys {
-            reads.push(self.get_raw(key));
+        let mut values = Vec::with_capacity(keys.len());
+        // A chunk's reads are created up front: a mapped stream's closure
+        // would not be general over the key borrow the request future holds.
+        for chunk in keys.chunks(EXPANSION_BATCH_ROWS) {
+            let mut reads = Vec::with_capacity(chunk.len());
+            for key in chunk {
+                reads.push(self.get_raw(key));
+            }
+            values.extend(
+                futures::stream::iter(reads)
+                    .buffered(1 + extra.taken)
+                    .try_collect::<Vec<_>>()
+                    .await?,
+            );
         }
-        let values = futures::stream::iter(reads)
-            .buffered(1 + extra.taken)
-            .try_collect::<Vec<_>>()
-            .await?;
         drop(extra);
         Ok(values)
     }

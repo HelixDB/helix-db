@@ -75,6 +75,44 @@ async fn growing_batches_pull_fewer_than_twice_the_needed_parents() {
     db.close().await.unwrap();
 }
 
+/// A batch that expands to more IDs than the bound halves the next one,
+/// down to one parent; one within it doubles the next.
+#[tokio::test]
+async fn batches_of_many_ids_halve_the_next_batch() {
+    let db = test_support::open_db("pull-expand-halving-batches").await;
+    let mut nodes = Vec::new();
+    for index in 0..8 {
+        nodes.push(test_support::add_user(&db, &format!("node-{index}")).await);
+    }
+    // Every node knows the four after it.
+    for (index, node) in nodes.iter().enumerate() {
+        for step in 1..=4 {
+            let target = nodes[(index + step) % nodes.len()];
+            test_support::add_edge(&db, *node, target, "KNOWS").await;
+        }
+    }
+    let plan = plan(ir::ExpandLabelPlan::Any, ir::ExpandOutput::Nodes);
+    let mut ctx = ExecutionContext::new(&db, context::ParamBindings::default());
+    let mut expand = expansion(&plan, rows(&nodes));
+    expand.batch_ids = 6;
+    let mut sizes = Vec::new();
+    loop {
+        let before = ctx.pull_work.snapshot().expansion_parents;
+        let (pulled, error) = pull(&mut ctx, &mut expand, 1).await;
+        assert!(error.is_none());
+        if pulled.is_empty() {
+            break;
+        }
+        let read = ctx.pull_work.snapshot().expansion_parents - before;
+        if read > 0 {
+            sizes.push(read);
+        }
+    }
+    // Four IDs double the next batch; eight halve it.
+    assert_eq!(sizes, vec![1, 2, 1, 2, 1, 1]);
+    db.close().await.unwrap();
+}
+
 /// Under a row-memory budget each batch holds one parent.
 #[tokio::test]
 async fn budgeted_batches_hold_one_parent() {

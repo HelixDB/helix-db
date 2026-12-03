@@ -10,6 +10,9 @@
 //!   (1, 2, 4, ..., 1024). A consumer that stops within the rows of the first
 //!   `n` parents therefore pulls fewer than `2n` parents in about `log2 n`
 //!   batches, and a long expansion reaches full batches after ten.
+//! - A batch whose parents expand to more than [`BATCH_IDS`] IDs halves the
+//!   next batch instead, down to one parent, so a run of high-degree parents
+//!   holds about as many IDs at once as the largest of them.
 //! - Under a row-memory budget every batch holds one parent, so the cursor
 //!   holds one parent's rows at a time.
 //! - Errors keep their per-parent order: rows of the parents before the first
@@ -22,6 +25,9 @@ use access::expand::EdgeOutputExpansionLabel;
 
 /// Parents of the largest batch.
 const BATCH_ROWS: usize = access::expand::EXPANSION_BATCH_ROWS;
+
+/// IDs one batch expands to above which the next batch halves.
+const BATCH_IDS: usize = 64 * 1024;
 
 /// What follows the expanded parents of the last batch.
 enum After {
@@ -46,6 +52,9 @@ pub(super) struct Expand<'a> {
     after: After,
     /// Parents the next batch pulls.
     batch_rows: usize,
+    /// IDs a batch expands to above which the next one halves:
+    /// [`BATCH_IDS`], lower in tests.
+    batch_ids: usize,
 }
 
 impl<'a> Expand<'a> {
@@ -58,6 +67,7 @@ impl<'a> Expand<'a> {
             parents: Vec::new().into_iter(),
             after: After::Pull,
             batch_rows: 1,
+            batch_ids: BATCH_IDS,
         }
     }
 
@@ -110,6 +120,10 @@ impl<'a> Expand<'a> {
                 self.label.as_ref().and_then(Option::as_ref),
             ))
             .await?;
+            let ids = expanded
+                .iter()
+                .map(|ids| ids.as_ref().map_or(0, Vec::len))
+                .sum::<usize>();
             self.parents = batch
                 .into_iter()
                 .zip(expanded)
@@ -117,6 +131,7 @@ impl<'a> Expand<'a> {
                 .into_iter();
             self.batch_rows = match ctx.row_memory {
                 Some(_) => 1,
+                None if ids > self.batch_ids => (self.batch_rows / 2).max(1),
                 None => self.batch_rows.saturating_mul(2).min(BATCH_ROWS),
             };
             ctx.check_execution_deadline()?;
