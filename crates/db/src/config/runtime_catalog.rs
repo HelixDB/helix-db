@@ -281,10 +281,7 @@ pub(crate) fn dynamic_index_definition_from_drop_spec(
                 .ok_or_else(|| {
                     HelixDbError::IndexNotFound(format!(
                         "substring index `{}:{}:{}`",
-                        match identity.element_kind() {
-                            index_lifecycle::IndexElementKind::Node => catalog::ElementKind::Node,
-                            index_lifecycle::IndexElementKind::Edge => catalog::ElementKind::Edge,
-                        },
+                        catalog::ElementKind::from(identity.element_kind()),
                         identity.label(),
                         identity.property()
                     ))

@@ -4492,8 +4492,8 @@ pub(crate) async fn lookup_active_equality_generation(
     .map(crate::query_resources::bitmap::Bitmap::into_unbudgeted)
 }
 
-/// Owners of `values` in one Active unique node equality generation, read
-/// unbudgeted (see [`exact::lookup_active_unique_equality_batch_admitted`]).
+/// Owners of `values` in one Active unique node or edge equality generation,
+/// read unbudgeted (see [`exact::lookup_active_unique_equality_batch_admitted`]).
 #[cfg(test)]
 pub(crate) async fn lookup_active_unique_equality_batch(
     reader: &(impl DbReadOps + Sync),

@@ -11,8 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::utils::{ConfigError, ConfigResult};
 use crate::index_lifecycle::{
-    IndexElementKind, SubstringSource, ValidatedDynamicIndexDefinition,
-    ValidatedSubstringIndexDefinition,
+    SubstringSource, ValidatedDynamicIndexDefinition, ValidatedSubstringIndexDefinition,
 };
 use crate::search::vector::{
     CollisionThreshold, Connections, ConstructionBeamWidth, FailureProbability, Layer0Connections,
@@ -1007,10 +1006,7 @@ impl RuntimeIndexCatalog {
             .substring
             .extend(self.substring_indexes.iter().filter_map(|definition| {
                 let key = catalog::SubstringIndexKey::try_new(
-                    match definition.element_kind() {
-                        IndexElementKind::Node => catalog::ElementKind::Node,
-                        IndexElementKind::Edge => catalog::ElementKind::Edge,
-                    },
+                    definition.element_kind().into(),
                     definition.label().as_str(),
                     match definition.source() {
                         SubstringSource::Property(property) => catalog::SubstringSource::Property(

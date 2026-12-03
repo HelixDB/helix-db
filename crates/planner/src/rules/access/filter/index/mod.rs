@@ -117,7 +117,8 @@ fn derive_required_index_access_filter(
             |source| logical::AccessPath::Node(logical::NodeAccessPath::new(source)),
             filter.access(),
         ),
-        // Edge equality indexes are never unique.
+        // Unique edge equality indexes do not serve reads yet; see
+        // `EdgeIndexFamily::equality_index`.
         logical::AccessPath::Edge(_) => AccessFilterRewrite::NotApplicable,
     };
     let full = || match filter.access() {

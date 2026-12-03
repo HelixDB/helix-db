@@ -128,8 +128,10 @@ impl<'de> Deserialize<'de> for ExecNodeUniqueEqualityIndex {
 
 /// Edge equality index validated by the edge catalog contract.
 ///
-/// Edge equality indexes are currently always non-unique; the distinct wrapper
-/// prevents a future node/edge metadata mix-up at bitmap call sites.
+/// Planning selects only non-unique edge indexes for reads (unique edge
+/// indexes enforce writes but do not serve reads yet), and the executor
+/// rejects a unique edge index behind this wrapper. The distinct wrapper
+/// prevents a node/edge metadata mix-up at bitmap call sites.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ExecEdgeNonUniqueEqualityIndex(catalog::EdgeEqualityIndexMeta);
