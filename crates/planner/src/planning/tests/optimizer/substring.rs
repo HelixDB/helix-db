@@ -152,6 +152,101 @@ fn grep_steps_keep_their_step_behind_a_substring_access() {
 }
 
 #[test]
+fn a_filter_no_index_serves_joins_the_grep_step_behind_it() {
+    let regex = || GrepPattern::regex(r"ERR-\d{4}");
+    let matches = || Predicate::matches("payload", regex());
+    let status = || Predicate::gte("status", 500);
+    let plan = executable_traversal(
+        g().n_with_label("Resource")
+            .where_(status())
+            .grep("Resource", "payload", regex()),
+        ctx(indexes()),
+    );
+    let [ExecAccessPlan::Node(ExecNodeAccessPlan::Substring {
+        scope: crate::exec::ExecNodeSubstringScope::Label(_),
+        residual,
+        ..
+    })] = substring_accesses(&plan)[..]
+    else {
+        panic!("one substring access: {:?}", plan.steps());
+    };
+    // The filter's conjuncts first, then the step's pattern.
+    assert_eq!(
+        residual.predicate(),
+        &Predicate::and(vec![status(), matches()])
+    );
+    assert!(plan
+        .steps()
+        .iter()
+        .any(|step| matches!(step.op, ExecOp::Grep { .. })));
+    assert!(!plan
+        .steps()
+        .iter()
+        .any(|step| matches!(step.op, ExecOp::Filter { .. })));
+
+    // An equality index narrows the scope; its residual joins the step.
+    let plan = executable_traversal(
+        g().n_with_label("Resource")
+            .where_(Predicate::and(vec![
+                Predicate::eq("tenant", "t0"),
+                status(),
+            ]))
+            .grep("Resource", "payload", regex()),
+        ctx(indexes()),
+    );
+    let [ExecAccessPlan::Node(ExecNodeAccessPlan::Substring {
+        scope: crate::exec::ExecNodeSubstringScope::Set(_),
+        residual,
+        ..
+    })] = substring_accesses(&plan)[..]
+    else {
+        panic!("one substring access over an index set: {:?}", plan.steps());
+    };
+    assert_eq!(
+        residual.predicate(),
+        &Predicate::and(vec![status(), matches()])
+    );
+
+    // The count counts the step over the same substring rows.
+    let plan = executable_traversal(
+        g().n_with_label("Resource")
+            .where_(status())
+            .grep("Resource", "payload", regex())
+            .count(),
+        ctx(indexes()),
+    );
+    let crate::exec::ExecCountCursorPlan::Grep { input, .. } = count_cursor(&plan) else {
+        panic!("a grep count: {:?}", plan.steps());
+    };
+    assert!(matches!(
+        input.as_ref(),
+        crate::exec::ExecCountCursorPlan::NodeSubstring { .. }
+    ));
+
+    // A grep of another label, a filter that can fail on a row's value, or
+    // a step that is not right behind the filter leaves the plan alone.
+    for traversal in [
+        g().n_with_label("Resource")
+            .where_(status())
+            .grep("Other", "payload", regex()),
+        g().n_with_label("Resource")
+            .where_(Predicate::compare(
+                helix_ast::expr::Expr::prop("status").add(helix_ast::expr::Expr::val(1)),
+                helix_ast::expr::CompareOp::Gt,
+                helix_ast::expr::Expr::val(0),
+            ))
+            .grep("Resource", "payload", regex()),
+        g().n_with_label("Resource")
+            .where_(status())
+            .limit(10)
+            .grep("Resource", "payload", regex()),
+    ] {
+        let plan = executable_traversal(traversal, ctx(indexes()));
+        assert!(substring_accesses(&plan).is_empty(), "{:?}", plan.steps());
+    }
+}
+
+#[test]
 fn edge_filters_read_through_substring_accesses() {
     let plan = executable_traversal(
         g().e_with_label("CALLS").where_(Predicate::matches(

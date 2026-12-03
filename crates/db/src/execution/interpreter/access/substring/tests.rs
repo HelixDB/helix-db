@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use helix_ast::batch;
+use helix_ast::error_code::QueryErrorCode;
 use helix_ast::expr::Predicate;
 use helix_ast::grep::GrepPattern;
 use helix_ast::query::{QueryRequest, QueryValue};
@@ -692,6 +693,46 @@ async fn an_invalid_parameter_pattern_fails_as_the_scan_fails() {
     fixture.db.close().await.unwrap();
 }
 
+/// A grep behind a filter no index serves fails with an invalid pattern as
+/// it fails without the index, and not at all when the filter keeps no row.
+async fn filtered_invalid_greps(db: &HelixDB) -> Vec<Result<serde_json::Value, QueryErrorCode>> {
+    let mut answers = Vec::new();
+    for filter in [Predicate::has_key("payload"), Predicate::has_key("absent")] {
+        let grep = resources().where_(filter).grep(
+            "Resource",
+            "payload",
+            GrepPattern::regex_param("pattern"),
+        );
+        for request in [
+            batch::read_batch().var_as("rows", grep.clone()),
+            batch::read_batch().var_as("rows", grep.count()),
+        ] {
+            answers.push(
+                db.query(
+                    QueryRequest::read(request.returning(["rows"]))
+                        .with_parameter_value("pattern", QueryValue::String("(".to_owned())),
+                )
+                .await
+                .map_err(|error| error.error_code()),
+            );
+        }
+    }
+    answers
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_grep_pattern_behind_a_filter_fails_as_the_scan_fails() {
+    let mut fixture = fixture("substring-invalid-filtered-grep").await;
+    let (source, _) = index(&mut fixture).await;
+    let scanned = filtered_invalid_greps(&fixture.db).await;
+    assert!(scanned[0].is_err(), "{scanned:?}");
+    fixture
+        .db
+        .install_substring_test_indexes(source, [resource_key()]);
+    assert_eq!(filtered_invalid_greps(&fixture.db).await, scanned);
+    fixture.db.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_split_of_another_schema_is_corruption_not_an_empty_result() {
     let mut fixture = fixture("substring-corrupt-split").await;
@@ -741,24 +782,53 @@ async fn a_split_of_another_schema_is_corruption_not_an_empty_result() {
 async fn grep_steps_keep_their_rows_and_matches_with_the_index() {
     let mut fixture = fixture("substring-grep-step").await;
     let (source, generation) = index(&mut fixture).await;
+    // Behind the label, and behind a filter no index serves, which joins
+    // the step's pattern.
     let greps = || {
         [
             GrepPattern::regex(r"ERR-\d{4}"),
             GrepPattern::literal("timeout").case_insensitive(),
             GrepPattern::regex(r"[0-9a-f]{8}-"),
+            GrepPattern::literal("refused by"),
         ]
-        .map(|pattern| resources().grep("Resource", "payload", pattern))
+        .into_iter()
+        .flat_map(|pattern| {
+            [
+                resources().grep("Resource", "payload", pattern.clone()),
+                resources()
+                    .where_(Predicate::has_key("payload"))
+                    .grep("Resource", "payload", pattern),
+            ]
+        })
+        .collect::<Vec<_>>()
     };
     let mut scanned = Vec::new();
     for grep in greps() {
-        scanned.push(read(&fixture.db, grep, &[]).await);
+        scanned.push((
+            read(&fixture.db, grep.clone(), &[]).await,
+            read(&fixture.db, grep.count(), &[]).await,
+        ));
     }
     fixture
         .db
         .install_substring_test_indexes(source, [resource_key()]);
-    for (grep, scanned) in greps().into_iter().zip(scanned) {
-        assert_eq!(read(&fixture.db, grep, &[]).await, scanned);
+    for (grep, (rows, count)) in greps().into_iter().zip(scanned) {
+        assert_eq!(read(&fixture.db, grep.clone(), &[]).await, rows);
+        assert_eq!(read(&fixture.db, grep.count(), &[]).await, count);
+        assert_eq!(count, serde_json::json!(ids(&rows).len()));
     }
+    // A rare pattern behind the filter reads the index for rows and count.
+    let filtered = || {
+        resources().where_(Predicate::has_key("payload")).grep(
+            "Resource",
+            "payload",
+            GrepPattern::literal("refused by"),
+        )
+    };
+    let opens = generation.opens.load(Ordering::Relaxed);
+    read(&fixture.db, filtered(), &[]).await;
+    read(&fixture.db, filtered().count(), &[]).await;
+    assert_eq!(generation.opens.load(Ordering::Relaxed), opens + 2);
     assert!(generation.opens.load(Ordering::Relaxed) > 0);
     fixture.db.close().await.unwrap();
 }
