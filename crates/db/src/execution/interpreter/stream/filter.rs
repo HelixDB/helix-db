@@ -3,7 +3,8 @@
 //! Both operators keep rows in input order with their paths, bindings, and
 //! sacks. Rows that need a predicate are evaluated in bounded batches whose
 //! stored records are read with one multi-get per batch instead of one serial
-//! read per row.
+//! read per row; dispatch batches [`RECORD_BATCH_ROWS`] rows and a pull
+//! cursor grows its batches up to that (see `pull::retain`).
 //!
 //! Index membership decides nodes from a set read from indexes and evaluates
 //! a predicate only for rows the set cannot decide, plus the residual
@@ -262,51 +263,72 @@ impl<'db> ExecutionContext<'db> {
         }
     }
 
-    /// Keep rows in order, evaluating a predicate only where `decide` asks.
-    ///
-    /// Each batch prefetches the records of rows whose predicate always reads
-    /// them, so a batch reads each record at most once.
-    ///
-    /// `decide` answers with the few predicates of one plan (the whole
-    /// predicate and a residual), so whether a predicate always reads the
-    /// record is computed once per distinct predicate reference, not per row.
+    /// Keep rows in order, evaluating a predicate only where `decide` asks,
+    /// in batches of [`RECORD_BATCH_ROWS`] rows (see [`Self::retain_batch`]).
     pub(in crate::execution::interpreter) async fn retain_rows<'p>(
         &self,
         rows: Vec<ExecutionRow>,
         decide: impl Fn(&ExecutionRow) -> RowDecision<'p>,
     ) -> Result<Vec<ExecutionRow>> {
         let mut kept = Vec::new();
-        let mut always_reads = Vec::<(&'p ir::PredicatePlan, bool)>::new();
         let mut rows = rows.into_iter().map(|row| (decide(&row), row));
         loop {
             let batch = rows.by_ref().take(RECORD_BATCH_ROWS).collect::<Vec<_>>();
             if batch.is_empty() {
                 return Ok(kept);
             }
-            let mut resolver = RowValueResolver::new(self);
-            resolver
-                .prefetch(
-                    batch
-                        .iter()
-                        .filter(|(decision, _)| {
-                            let RowDecision::Evaluate(predicate) = decision else {
-                                return false;
-                            };
-                            always_reads
-                                .iter()
-                                .find(|(known, _)| core::ptr::eq(*known, *predicate))
-                                .map(|(_, reads)| *reads)
-                                .unwrap_or_else(|| {
-                                    let reads = always_reads_element_record(predicate.predicate());
-                                    always_reads.push((predicate, reads));
-                                    reads
-                                })
-                        })
-                        .filter_map(|(_, row)| row.current.as_ref()),
-                )
-                .await?;
-            kept.extend(self.select_native_rows(batch, resolver).await?);
+            self.retain_batch(batch, &mut kept).await?;
         }
+    }
+
+    /// Append the rows of one batch whose decision holds to `kept`, in order.
+    ///
+    /// The batch first prefetches, with one multi-get, the records of rows
+    /// whose predicate always reads them, so it reads each record at most
+    /// once and never one that per-row evaluation would skip. Whether a
+    /// predicate always reads the record is computed once per distinct
+    /// predicate reference (a plan's whole predicate and its residual), not
+    /// per row. A batch with at most one such record skips the multi-get: its
+    /// row reads the record with a point get, which costs less than a one-key
+    /// multi-get on cold storage.
+    ///
+    /// Errors of the multi-get (storage, deadline, row-memory budget) fail
+    /// the batch before any of its rows. Every other error keeps its per-row
+    /// order: prefetched records are validated at their first lookup, so a
+    /// corrupt record fails the first row that reads it, and on an error
+    /// `kept` holds exactly the rows kept before the first failing row, so a
+    /// lazy caller can emit them before raising it.
+    pub(in crate::execution::interpreter) async fn retain_batch<'p>(
+        &self,
+        batch: Vec<(RowDecision<'p>, ExecutionRow)>,
+        kept: &mut Vec<ExecutionRow>,
+    ) -> Result<()> {
+        let mut always_reads = Vec::<(&'p ir::PredicatePlan, bool)>::new();
+        let records = batch
+            .iter()
+            .filter(|(decision, _)| {
+                let RowDecision::Evaluate(predicate) = decision else {
+                    return false;
+                };
+                always_reads
+                    .iter()
+                    .find(|(known, _)| core::ptr::eq(*known, *predicate))
+                    .map(|(_, reads)| *reads)
+                    .unwrap_or_else(|| {
+                        let reads = always_reads_element_record(predicate.predicate());
+                        always_reads.push((predicate, reads));
+                        reads
+                    })
+            })
+            .filter_map(|(_, row)| row.current.as_ref())
+            .collect::<Vec<_>>();
+        let mut resolver = RowValueResolver::new(self);
+        if records.len() > 1 {
+            resolver
+                .prefetch(records, super::eval::Validation::AtFirstLookup)
+                .await?;
+        }
+        self.select_native_rows(batch, resolver, kept).await
     }
 }
 

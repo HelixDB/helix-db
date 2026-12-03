@@ -15,9 +15,11 @@ use crate::encoding::v2::values::property::view;
 /// Resolved values are deliberately not cached because virtual properties belong to
 /// the row or binding that requested them.
 ///
-/// A batch owner's read errors, and decode errors in prefetched current-element
-/// records, precede row evaluation. Endpoint node records are validated at their
-/// first lookup, preserving their decode-error order relative to expressions.
+/// A batch owner's read errors precede row evaluation, and so do decode errors
+/// in current-element records prefetched with [`Validation::OnLoad`]. Records
+/// prefetched with [`Validation::AtFirstLookup`] and endpoint node records are
+/// validated at their first lookup, preserving their decode-error order
+/// relative to expressions and earlier rows.
 ///
 /// A batch operator prefetches with [`Self::prefetch_rows`], so rows sharing an element
 /// read it once.
@@ -233,13 +235,17 @@ impl<'ctx, 'db> RowValueResolver<'ctx, 'db> {
         decode_blob(self.context, &mut self.buffers, value)
     }
 
-    /// Load the stored records of `elements` with one multi-get.
+    /// Load the stored records of `elements` with one multi-get, validating
+    /// them as `validation` says.
     ///
     /// Elements already visited by this resolver and repeated elements are
     /// read once, so a batch of rows costs one read per distinct element.
+    /// Read errors of the multi-get (storage, deadline, row-memory budget)
+    /// fail the prefetch.
     pub(in crate::execution::interpreter::stream) async fn prefetch<'e>(
         &mut self,
         elements: impl IntoIterator<Item = &'e ElementRef>,
+        validation: Validation,
     ) -> Result<()> {
         let missing = elements
             .into_iter()
@@ -257,7 +263,11 @@ impl<'ctx, 'db> RowValueResolver<'ctx, 'db> {
         for (element, value) in missing.into_iter().zip(values) {
             #[cfg(test)]
             self.context.record_property_get();
-            let blob = decode_blob(self.context, &mut self.buffers, value)?;
+            let blob = match (validation, value) {
+                (Validation::OnLoad, value) => decode_blob(self.context, &mut self.buffers, value)?,
+                (Validation::AtFirstLookup, None) => CachedPropertyBlob::Missing,
+                (Validation::AtFirstLookup, Some(value)) => CachedPropertyBlob::Prefetched(value),
+            };
             self.property_blobs.insert(element, blob);
         }
         Ok(())
@@ -299,7 +309,7 @@ impl<'ctx, 'db> RowValueResolver<'ctx, 'db> {
             }
         }
         self.prefetch_edge_endpoints(&edges).await?;
-        self.prefetch(records).await?;
+        self.prefetch(records, Validation::OnLoad).await?;
         // Deduplicate in place to avoid set-building and sort scratch allocations
         // when many rows select the same endpoint nodes.
         let mut nodes = Vec::with_capacity(endpoints.len());
@@ -513,12 +523,26 @@ pub(in crate::execution::interpreter::stream) fn record_read<'r>(
     PropertySource::of(element, virtual_properties, property).record()
 }
 
+/// When [`RowValueResolver::prefetch`] validates the records it loads.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::execution::interpreter::stream) enum Validation {
+    /// While loading: a corrupt record fails the prefetch, before any row
+    /// is evaluated.
+    OnLoad,
+    /// At each record's first lookup: a corrupt record fails the first row
+    /// that reads it, after the rows evaluated before it, as a lazy read
+    /// would.
+    AtFirstLookup,
+}
+
 enum CachedPropertyBlob {
     Missing,
     /// A record the caller already read, accounted for and validated when
     /// first read.
     Scanned(storage::ScannedRecord),
-    /// An endpoint node fetched in a batch, validated at its first lookup.
+    /// A record fetched in a batch, validated at its first lookup: an
+    /// endpoint node, or a record prefetched with
+    /// [`Validation::AtFirstLookup`].
     Prefetched(bytes::Bytes),
     Row(view::Row),
 }

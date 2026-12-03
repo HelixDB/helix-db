@@ -99,9 +99,14 @@ impl<'db> ExecutionContext<'db> {
     {
         self.check_execution_deadline()?;
         #[cfg(test)]
-        self.pull_work
-            .multi_get_keys
-            .fetch_add(keys.len(), std::sync::atomic::Ordering::Relaxed);
+        {
+            self.pull_work
+                .multi_gets
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.pull_work
+                .multi_get_keys
+                .fetch_add(keys.len(), std::sync::atomic::Ordering::Relaxed);
+        }
         let Some(cache) = self.request_read_cache() else {
             return self.multi_get_uncached(keys).await;
         };

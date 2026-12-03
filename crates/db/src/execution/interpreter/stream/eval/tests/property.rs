@@ -75,7 +75,10 @@ async fn row_property_reads_id_stored_properties_and_missing_values() {
     }
     // Earlier uses copy the cached record, the last use moves it out, and a
     // use after that reads the record again.
-    resolver.prefetch([&ElementRef::Node(id)]).await.unwrap();
+    resolver
+        .prefetch([&ElementRef::Node(id)], Validation::OnLoad)
+        .await
+        .unwrap();
     let copied = resolver.row_properties(&row, false).await.unwrap();
     assert!(!copied.is_empty());
     assert_eq!(resolver.row_properties(&row, true).await.unwrap(), copied);
@@ -441,11 +444,16 @@ async fn resolver_reads_every_stored_shape_exactly_as_the_full_row_decoder() {
         "missing.path",
     ];
     let ctx = ExecutionContext::new(&db, context::ParamBindings::default());
-    let mut batch = RowValueResolver::new(&ctx);
     let elements = (1..=shapes.len() as u64)
         .map(ElementRef::Node)
         .collect::<Vec<_>>();
-    batch.prefetch(&elements).await.unwrap();
+    // Records validated on load or at their first lookup read the same.
+    let mut batches = Vec::new();
+    for validation in [Validation::OnLoad, Validation::AtFirstLookup] {
+        let mut batch = RowValueResolver::new(&ctx);
+        batch.prefetch(&elements, validation).await.unwrap();
+        batches.push(batch);
+    }
     for (id, properties) in (1_u64..).zip(&shapes) {
         let stored = db
             .inner_db()
@@ -463,17 +471,21 @@ async fn resolver_reads_every_stored_shape_exactly_as_the_full_row_decoder() {
         for path in paths {
             let expected = decoded_value(&decoded, path);
             let alone = ctx.row_property(&row, &name(path)).await.unwrap();
-            let batched = batch.row_property(&row, &name(path)).await.unwrap();
             assert!(same_values(&alone, &expected), "{id} {path}: {alone:?}");
-            assert!(same_values(&batched, &expected), "{id} {path}: {batched:?}");
+            for batch in &mut batches {
+                let batched = batch.row_property(&row, &name(path)).await.unwrap();
+                assert!(same_values(&batched, &expected), "{id} {path}: {batched:?}");
+            }
         }
-        for last_use in [false, true] {
-            let all = batch.row_properties(&row, last_use).await.unwrap();
-            assert_eq!(all.len(), decoded.len());
-            assert!(all
-                .iter()
-                .zip(&decoded)
-                .all(|(left, right)| left.same_v1_representation(right)));
+        for batch in &mut batches {
+            for last_use in [false, true] {
+                let all = batch.row_properties(&row, last_use).await.unwrap();
+                assert_eq!(all.len(), decoded.len());
+                assert!(all
+                    .iter()
+                    .zip(&decoded)
+                    .all(|(left, right)| left.same_v1_representation(right)));
+            }
         }
     }
     db.close().await.unwrap();
@@ -532,9 +544,25 @@ async fn resolver_rejects_corrupt_rows_lazily_with_the_decoder_error() {
             }
         }
         let mut resolver = RowValueResolver::new(&ctx);
-        match (&expected, resolver.prefetch([&ElementRef::Node(id)]).await) {
+        match (
+            &expected,
+            resolver
+                .prefetch([&ElementRef::Node(id)], Validation::OnLoad)
+                .await,
+        ) {
             (Ok(_), Ok(())) => {}
             (Err(_), Err(HelixDbError::Encoding(_))) => rejected += 1,
+            (expected, actual) => panic!("{id}: {expected:?} vs {actual:?}"),
+        }
+        // Validated at its first lookup, the record loads and the lookup
+        // fails as a lazy read does.
+        let mut resolver = RowValueResolver::new(&ctx);
+        resolver
+            .prefetch([&ElementRef::Node(id)], Validation::AtFirstLookup)
+            .await
+            .unwrap();
+        match (&expected, resolver.row_property(&row, &name("name")).await) {
+            (Ok(_), Ok(_)) | (Err(_), Err(HelixDbError::Encoding(_))) => {}
             (expected, actual) => panic!("{id}: {expected:?} vs {actual:?}"),
         }
     }
@@ -546,9 +574,31 @@ async fn resolver_rejects_corrupt_rows_lazily_with_the_decoder_error() {
         .unwrap();
     let mut resolver = RowValueResolver::new(&ctx);
     assert!(resolver
-        .prefetch([&ElementRef::Node(1), &ElementRef::Node(100)])
+        .prefetch(
+            [&ElementRef::Node(1), &ElementRef::Node(100)],
+            Validation::OnLoad
+        )
         .await
         .is_err());
+    // Validated at first lookup, only the corrupt record's row fails.
+    let mut resolver = RowValueResolver::new(&ctx);
+    resolver
+        .prefetch(
+            [&ElementRef::Node(1), &ElementRef::Node(100)],
+            Validation::AtFirstLookup,
+        )
+        .await
+        .unwrap();
+    assert!(resolver
+        .row_property(&current_node(1), &name("name"))
+        .await
+        .is_ok());
+    assert!(matches!(
+        resolver
+            .row_property(&current_node(100), &name("name"))
+            .await,
+        Err(HelixDbError::Encoding(_))
+    ));
     // An empty stored row has no properties and is never validated.
     db.inner_db()
         .put(node_property_key(200), bytes::Bytes::new())
@@ -837,7 +887,10 @@ async fn budgeted_resolvers_release_record_charges_once_loaded() {
     ctx.row_memory = Some(budget.clone());
     let mut resolver = RowValueResolver::new(&ctx);
     resolver
-        .prefetch(&[ElementRef::Node(1), ElementRef::Node(2)])
+        .prefetch(
+            &[ElementRef::Node(1), ElementRef::Node(2)],
+            Validation::OnLoad,
+        )
         .await
         .unwrap();
     assert!(budget.peak() >= 2 * 4096, "{}", budget.peak());
