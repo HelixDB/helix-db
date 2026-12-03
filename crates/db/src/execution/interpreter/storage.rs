@@ -20,6 +20,11 @@ use crate::{HelixStorage, HelixWriter};
 /// about the cost of one seek in steps.
 const SORTED_READ_SKIPS: usize = 16;
 
+/// Steps a sorted read may spend per key it has read, a seek costing
+/// [`SORTED_READ_SKIPS`] steps, before it stops: past this the rows between
+/// its keys cost more than a point get per key, which also runs concurrently.
+const SORTED_READ_STEPS_PER_KEY: usize = 8;
+
 impl<'db> Interpreter<'db> {
     pub(in crate::execution::interpreter) fn ensure_writer(&self) -> Result<()> {
         writer_from_storage(self.db)
@@ -398,8 +403,8 @@ impl<'db> ExecutionContext<'db> {
         )
     }
 
-    /// Reads the values of `keys`, full storage keys in strictly ascending
-    /// order, in this request's view: `None` for an absent key.
+    /// Reads the values of the leading `keys`, full storage keys in strictly
+    /// ascending order, in this request's view: `None` for an absent key.
     ///
     /// One key costs one point get. More keys cost one forward scan from the
     /// first key to the last, which resolves merge-backed rows (adjacency,
@@ -410,6 +415,11 @@ impl<'db> ExecutionContext<'db> {
     /// per key rather than every entry of its span. Values are admitted to
     /// the row budget as point-get values are; every entry the scan reads is
     /// recorded as a scanned row.
+    ///
+    /// The scan stops before a key once its steps and seeks cost more than
+    /// [`SORTED_READ_STEPS_PER_KEY`] steps per key read: the result then holds
+    /// the values of the keys before it, at least one, and the caller reads
+    /// the rest another way.
     ///
     /// Several keys fail with an invariant violation inside a write
     /// transaction: its scan would record the whole range as read, so another
@@ -475,7 +485,12 @@ impl<'db> ExecutionContext<'db> {
         let mut entry = iter.next().await?;
         scanned(&entry);
         let mut values = Vec::with_capacity(keys.len());
+        // Steps over unwanted entries so far, a seek counting as many.
+        let mut cost = 0;
         for key in keys {
+            if cost > SORTED_READ_STEPS_PER_KEY * values.len() {
+                break;
+            }
             self.check_execution_deadline()?;
             let mut skipped = 0;
             let value = loop {
@@ -494,8 +509,10 @@ impl<'db> ExecutionContext<'db> {
                         if skipped == SORTED_READ_SKIPS {
                             iter.seek(key).await?;
                             skipped = 0;
+                            cost += SORTED_READ_SKIPS;
                         } else {
                             skipped += 1;
+                            cost += 1;
                         }
                         entry = iter.next().await?;
                         scanned(&entry);
@@ -655,10 +672,11 @@ mod tests {
     }
 
     /// A sorted read of several keys is one scan that returns each key's
-    /// value, or `None`, whether its keys are adjacent, absent, past every
-    /// stored entry, or separated by more entries than it steps over: it
-    /// then seeks, so it reads far fewer entries than the keys span. One key
-    /// is one point get, and no keys read nothing.
+    /// value, or `None`, whether its keys are adjacent, absent or past every
+    /// stored entry. Separated by more entries than it steps over, it seeks,
+    /// so it reads far fewer entries than the keys span, and it stops once
+    /// its steps and seeks cost more than its allowance per key read. One
+    /// key is one point get, and no keys read nothing.
     #[tokio::test]
     async fn sorted_reads_step_over_near_entries_and_seek_past_far_ones() {
         let (db, key) = sorted_fixture("storage-sorted-reads").await;
@@ -669,16 +687,18 @@ mod tests {
         let expected = |index: &usize| {
             (!index.is_multiple_of(3) && *index < 200).then(|| Bytes::from(index.to_string()))
         };
-        for (wanted, most_entries) in [
-            (vec![1, 2], 2),
-            (vec![0, 1, 3, 4], 3),
-            (vec![3, 6, 9], 4),
-            // Two keys, then a seek past the stored entries.
-            (vec![2, 500, 600], SORTED_READ_SKIPS + 2),
-            // Two seeks instead of the 130 entries between the keys.
-            (vec![1, 100, 101, 199], 2 * (SORTED_READ_SKIPS + 3)),
+        for (wanted, read, most_entries) in [
+            (vec![1, 2], 2, 2),
+            (vec![0, 1, 3, 4], 4, 3),
+            (vec![3, 6, 9], 3, 4),
+            // Two keys, the second after a seek past the stored entries,
+            // which spends the allowance of two keys.
+            (vec![2, 500, 600], 2, SORTED_READ_SKIPS + 2),
+            // A seek instead of the 65 entries between the first two keys,
+            // then the scan stops.
+            (vec![1, 100, 101, 199], 2, SORTED_READ_SKIPS + 4),
             // Every stored entry once.
-            ((0..200).collect(), 133),
+            ((0..200).collect(), 200, 133),
         ] {
             let keys = wanted.iter().map(|index| key(*index)).collect::<Vec<_>>();
             let before = budget.reads();
@@ -686,7 +706,7 @@ mod tests {
             let after = budget.reads();
             assert_eq!(
                 values,
-                wanted.iter().map(expected).collect::<Vec<_>>(),
+                wanted.iter().take(read).map(expected).collect::<Vec<_>>(),
                 "{wanted:?}"
             );
             assert_eq!(after.scans - before.scans, 1, "{wanted:?}");

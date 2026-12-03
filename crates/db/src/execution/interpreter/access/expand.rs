@@ -9,8 +9,9 @@
 //! neighbour order, while reading the batch's stored rows together: one
 //! adjacency, label or endpoint row per distinct parent, then one edge pair
 //! row per distinct pair. Rows of nearby keys are read by one forward scan,
-//! rows of scattered keys, and every row inside a write transaction, by
-//! concurrent point gets (see [`Spread`]).
+//! rows of scattered keys, those past a scan that steps over too many rows,
+//! and every row inside a write transaction, by concurrent point gets (see
+//! [`Spread`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -529,17 +530,14 @@ impl<'db> ExecutionContext<'db> {
         self.pull_work
             .pair_reads
             .fetch_add(pairs.len(), std::sync::atomic::Ordering::Relaxed);
-        // A pair key leads with its from ID, so the pairs of one node lie
-        // apart by their to IDs: the rows between are that node's pairs to
-        // the IDs between. Pairs of different nodes lie apart by their from IDs.
-        let span = pairs
-            .windows(2)
-            .map(|pair| match (pair[0], pair[1]) {
-                ((from, previous), (next, to)) if from == next => to - previous,
-                ((from, _), (next, _)) => next - from,
-            })
-            .fold(0, u64::saturating_add);
-        let spread = Spread::of(span, pairs.len());
+        // Pair keys lead with their from IDs. The rows between pairs of one
+        // node are its pairs to the IDs between, of the expansion's label or
+        // not: their number is unknown here, so a scan that steps over many
+        // hands the rest to point gets (see [`ExecutionContext::read_sorted`]).
+        let spread = match (pairs.first(), pairs.last()) {
+            (Some((first, _)), Some((last, _))) => Spread::of(last - first, pairs.len()),
+            _ => Spread::Sparse,
+        };
         // Pair keys order as their pairs do.
         let keys = pairs
             .iter()
@@ -571,16 +569,25 @@ impl<'db> ExecutionContext<'db> {
             Some(_) => Spread::Sparse,
             None => spread,
         };
-        match (spread, stored) {
-            (Spread::Dense, _) => return self.read_sorted(keys).await,
-            (Spread::Sparse, Stored::Whole) => return self.multi_get_raw(keys).await,
-            (Spread::Sparse, Stored::Merged) => {}
+        // A scan that steps over too many rows between its keys stops, and
+        // the keys it did not read are read as scattered ones.
+        let mut values = match spread {
+            Spread::Dense => self.read_sorted(keys).await?,
+            Spread::Sparse => Vec::with_capacity(keys.len()),
+        };
+        let keys = &keys[values.len()..];
+        match (keys, stored) {
+            ([], _) => return Ok(values),
+            (_, Stored::Whole) => {
+                values.extend(self.multi_get_raw(keys).await?);
+                return Ok(values);
+            }
+            (_, Stored::Merged) => {}
         }
         // The extra concurrent reads come from the request's shared allowance.
         let extra = self
             .shared_index_reads
             .take(keys.len().clamp(1, super::PARALLEL_INDEX_READS.get()) - 1);
-        let mut values = Vec::with_capacity(keys.len());
         // A chunk's reads are created up front: a mapped stream's closure
         // would not be general over the key borrow the request future holds.
         for chunk in keys.chunks(EXPANSION_BATCH_ROWS) {

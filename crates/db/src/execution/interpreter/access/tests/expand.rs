@@ -626,26 +626,28 @@ mod whole_value {
         db.close().await.unwrap();
     }
 
-    /// One node's pairs lie apart by their target IDs: pairs to nearby
-    /// targets are read by one scan, pairs to scattered targets by point
-    /// gets, though all lead with the same node.
+    /// One node's pairs to nearby targets are read by one scan. Its pairs to
+    /// scattered targets, between which lie its pairs of another label, are
+    /// scanned only until stepping over those costs more than point gets:
+    /// the rest are point gets.
     #[tokio::test]
     async fn one_nodes_pairs_are_read_as_their_targets_lie() {
         let db = test_support::open_db("access-expand-one-node-pairs").await;
         let gap = usize::try_from(super::super::super::expand::DENSE_ID_GAP).unwrap();
         let hub = test_support::add_user(&db, "hub").await;
         let mut targets = Vec::new();
-        for index in 0..4 * (gap + 2) {
+        for index in 0..4 * (4 * gap) {
             targets.push(test_support::add_user(&db, &format!("target-{index}")).await);
         }
         for (index, target) in targets.iter().enumerate() {
             test_support::add_edge(&db, hub, *target, "KNOWS").await;
-            if index % (gap + 2) == 0 {
+            if index % (4 * gap) == 0 {
                 test_support::add_edge(&db, hub, *target, "LIKES").await;
             }
         }
-        // One label row point get, then the pairs: one scan, or a point get each.
-        for (label, pairs, expected) in [("KNOWS", targets.len(), (1, 1)), ("LIKES", 4, (0, 5))] {
+        // One label row point get, then the pairs: one scan, or one scan that
+        // seeks to the second pair and stops, then a point get for each other.
+        for (label, pairs, expected) in [("KNOWS", targets.len(), (1, 1)), ("LIKES", 4, (1, 3))] {
             let plan = ir::ExpandPlan {
                 direction: ir::ExpandDirection::Out,
                 label: ir::ExpandLabelPlan::Label(test_support::name(label)),
