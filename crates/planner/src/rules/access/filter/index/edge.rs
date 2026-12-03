@@ -40,6 +40,14 @@ impl shared::AccessFilterIndexFamily for EdgeIndexFamily {
         logical::EdgeAccessPath::new(source)
     }
 
+    /// Only non-unique edge equality indexes serve reads.
+    ///
+    /// Edge read plans (`ExecEdgeNonUniqueEqualityIndex`, bitmap point and
+    /// batch reads) assume the non-unique bitmap lane, and the executor
+    /// rejects a unique edge index behind them as catalog corruption. Until
+    /// edge plans gain unique variants, a filter on a unique edge index plans
+    /// as a label scan, which is exact. The index still enforces uniqueness on
+    /// every write and stays in the catalog for DROP and missing-index checks.
     fn equality_index(
         indexes: &catalog::IndexCatalogSnapshot,
         label: &str,
@@ -48,6 +56,7 @@ impl shared::AccessFilterIndexFamily for EdgeIndexFamily {
         indexes
             .edge_eq
             .get(&(label, property) as &dyn catalog::ScopedPropertyKeyView)
+            .filter(|index| index.uniqueness == catalog::IndexUniqueness::NonUnique)
             .cloned()
     }
 
@@ -200,6 +209,44 @@ mod tests {
         assert_eq!(
             shared::index_source_for_atom::<EdgeIndexFamily>(&label, &range, &indexes),
             Err(MissingAccessIndex::Range)
+        );
+    }
+
+    #[test]
+    fn unique_edge_equality_indexes_do_not_serve_reads_yet() {
+        let label = ir::NonEmptyString::new("PAID").unwrap();
+        let key = catalog::ScopedPropertyKey::try_new("PAID", "eventId").unwrap();
+        let mut indexes = catalog::IndexCatalogSnapshot::default().with_edge_eq(key.clone());
+        let equality = AccessFilterIndexAtom::Equality {
+            property: ir::NonEmptyString::new("eventId").unwrap(),
+            domain: super::super::super::atoms::AccessEqualityDomain::One(ir::IndexValue::Param(
+                ir::NonEmptyString::new("eventId").unwrap(),
+            )),
+        };
+        assert!(
+            shared::index_source_for_atom::<EdgeIndexFamily>(&label, &equality, &indexes).is_ok()
+        );
+
+        let unique = indexes.edge_eq[&key]
+            .clone()
+            .with_uniqueness(catalog::IndexUniqueness::Unique);
+        indexes.edge_eq.insert(key, unique);
+        assert_eq!(
+            shared::index_source_for_atom::<EdgeIndexFamily>(&label, &equality, &indexes),
+            Err(MissingAccessIndex::Equality)
+        );
+        let path = logical::EdgeAccessPath::new(source(ir::EdgeAccessPlan::LabelScan { label }));
+        assert_eq!(
+            index_filter(
+                &path,
+                &helix_ast::expr::Predicate::eq("eventId", "evt-1"),
+                &analysis::FeasibleLabelScope::Unscoped,
+                &indexes,
+                &context::PlannerLimits::default(),
+            ),
+            AccessFilterIndexApplication::NotApplicable(AccessFilterIndexRejection::MissingIndex(
+                MissingAccessIndex::Equality
+            ))
         );
     }
 

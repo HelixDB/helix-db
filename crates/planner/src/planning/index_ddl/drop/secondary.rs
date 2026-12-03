@@ -12,11 +12,7 @@ pub(super) fn node_equality(
 ) -> Result<ir::IndexDdlDropSpec, error::PlannerError> {
     Ok(ir::IndexDdlDropSpec::NodeEquality {
         key: shared::scoped_property_key(label, property)?,
-        uniqueness: if unique {
-            crate::catalog::IndexUniqueness::Unique
-        } else {
-            crate::catalog::IndexUniqueness::NonUnique
-        },
+        uniqueness: shared::index_uniqueness(unique),
     })
 }
 
@@ -33,9 +29,11 @@ pub(super) fn node_range(
 pub(super) fn edge_equality(
     label: &str,
     property: &str,
+    unique: bool,
 ) -> Result<ir::IndexDdlDropSpec, error::PlannerError> {
     Ok(ir::IndexDdlDropSpec::EdgeEquality {
         key: shared::scoped_property_key(label, property)?,
+        uniqueness: shared::index_uniqueness(unique),
     })
 }
 

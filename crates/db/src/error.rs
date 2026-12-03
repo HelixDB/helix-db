@@ -6,6 +6,8 @@ use crate::search::vector::{
     VectorConfigError, VectorDistanceMetric, VectorItemDecodeError, VectorValidationError,
 };
 use helix_ast::error_code;
+/// Whether a unique-index error names a node or an edge.
+pub use helix_planner::catalog::ElementKind;
 use slatedb::ErrorKind;
 
 /// Index family whose canonical lifecycle authority is unavailable.
@@ -573,34 +575,57 @@ pub enum HelixDbError {
     #[error("index_not_found: {0}")]
     IndexNotFound(String),
 
-    /// Unique node equality constraint violation.
+    /// A unique node or edge equality index already holds the value for
+    /// another element of the label.
+    ///
+    /// ```
+    /// use db::error::{ElementKind, HelixDbError};
+    ///
+    /// let error = HelixDbError::UniqueConstraintViolation {
+    ///     element: ElementKind::Edge,
+    ///     label: "PAID".to_string(),
+    ///     property: "eventId".to_string(),
+    ///     value: "<hashed secondary value>".to_string(),
+    ///     existing_id: 5,
+    ///     attempted_id: 7,
+    /// };
+    /// assert_eq!(
+    ///     error.to_string(),
+    ///     "Unique constraint violated for PAID.eventId on value <hashed secondary value>: \
+    ///      existing edge 5, attempted edge 7"
+    /// );
+    /// ```
     #[error(
-        "Unique constraint violated for {label}.{property} on value {value}: existing node {existing_node_id}, attempted node {attempted_node_id}"
+        "Unique constraint violated for {label}.{property} on value {value}: existing {element} {existing_id}, attempted {element} {attempted_id}"
     )]
     UniqueConstraintViolation {
+        /// Whether the unique index covers nodes or edges.
+        element: ElementKind,
         /// Label scope for the unique index.
         label: String,
         /// Indexed property name.
         property: String,
         /// Conflicting value.
         value: String,
-        /// Existing node already owning the value.
-        existing_node_id: u64,
-        /// Node attempting to claim the value.
-        attempted_node_id: u64,
+        /// Existing node or edge already owning the value.
+        existing_id: u64,
+        /// Node or edge attempting to claim the value.
+        attempted_id: u64,
     },
 
-    /// Unsupported property type for unique node equality enforcement.
+    /// A unique node or edge equality index cannot hold the value's type.
     #[error(
-        "Unique node equality index {label}.{property} does not support value type {value_type} on node {node_id}"
+        "Unique {element} equality index {label}.{property} does not support value type {value_type} on {element} {entity_id}"
     )]
     UnsupportedUniqueIndexValueType {
+        /// Whether the unique index covers nodes or edges.
+        element: ElementKind,
         /// Label scope for the unique index.
         label: String,
         /// Indexed property name.
         property: String,
-        /// Node carrying the unsupported value.
-        node_id: u64,
+        /// Node or edge carrying the unsupported value.
+        entity_id: u64,
         /// Unsupported property value type.
         value_type: String,
     },
@@ -1241,19 +1266,42 @@ mod tests {
             ),
             (
                 HelixDbError::UniqueConstraintViolation {
+                    element: ElementKind::Node,
                     label: "User".to_string(),
                     property: "email".to_string(),
                     value: "value".to_string(),
-                    existing_node_id: 1,
-                    attempted_node_id: 2,
+                    existing_id: 1,
+                    attempted_id: 2,
+                },
+                Code::UniqueConstraintViolation,
+            ),
+            (
+                HelixDbError::UniqueConstraintViolation {
+                    element: ElementKind::Edge,
+                    label: "PAID".to_string(),
+                    property: "eventId".to_string(),
+                    value: "value".to_string(),
+                    existing_id: 1,
+                    attempted_id: 2,
                 },
                 Code::UniqueConstraintViolation,
             ),
             (
                 HelixDbError::UnsupportedUniqueIndexValueType {
+                    element: ElementKind::Node,
                     label: "User".to_string(),
                     property: "email".to_string(),
-                    node_id: 1,
+                    entity_id: 1,
+                    value_type: "array".to_string(),
+                },
+                Code::UnsupportedUniqueIndexValueType,
+            ),
+            (
+                HelixDbError::UnsupportedUniqueIndexValueType {
+                    element: ElementKind::Edge,
+                    label: "PAID".to_string(),
+                    property: "eventId".to_string(),
+                    entity_id: 1,
                     value_type: "array".to_string(),
                 },
                 Code::UnsupportedUniqueIndexValueType,
@@ -1353,24 +1401,49 @@ mod tests {
         }
         assert_eq!(
             HelixDbError::UniqueConstraintViolation {
+                element: ElementKind::Node,
                 label: "User".to_string(),
                 property: "email".to_string(),
                 value: "\"a@example.com\"".to_string(),
-                existing_node_id: 1,
-                attempted_node_id: 2,
+                existing_id: 1,
+                attempted_id: 2,
             }
             .to_string(),
             "Unique constraint violated for User.email on value \"a@example.com\": existing node 1, attempted node 2"
         );
         assert_eq!(
+            HelixDbError::UniqueConstraintViolation {
+                element: ElementKind::Edge,
+                label: "PAID".to_string(),
+                property: "eventId".to_string(),
+                value: "\"evt-1\"".to_string(),
+                existing_id: 5,
+                attempted_id: 7,
+            }
+            .to_string(),
+            "Unique constraint violated for PAID.eventId on value \"evt-1\": existing edge 5, attempted edge 7"
+        );
+        assert_eq!(
             HelixDbError::UnsupportedUniqueIndexValueType {
+                element: ElementKind::Node,
                 label: "User".to_string(),
                 property: "email".to_string(),
-                node_id: 3,
+                entity_id: 3,
                 value_type: "F64".to_string(),
             }
             .to_string(),
             "Unique node equality index User.email does not support value type F64 on node 3"
+        );
+        assert_eq!(
+            HelixDbError::UnsupportedUniqueIndexValueType {
+                element: ElementKind::Edge,
+                label: "PAID".to_string(),
+                property: "eventId".to_string(),
+                entity_id: 9,
+                value_type: "F64".to_string(),
+            }
+            .to_string(),
+            "Unique edge equality index PAID.eventId does not support value type F64 on edge 9"
         );
         assert_eq!(
             HelixDbError::InvalidDimension {

@@ -25,7 +25,11 @@ pub(in crate::planning) fn index_ddl_drop_spec(
             property,
             direction,
         } => secondary::node_range(label, property, *direction),
-        IndexSpec::EdgeEquality { label, property } => secondary::edge_equality(label, property),
+        IndexSpec::EdgeEquality {
+            label,
+            property,
+            unique,
+        } => secondary::edge_equality(label, property, *unique),
         IndexSpec::EdgeRange {
             label,
             property,

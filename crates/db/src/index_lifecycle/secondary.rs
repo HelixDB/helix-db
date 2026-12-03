@@ -1092,11 +1092,12 @@ async fn claim_while_building(
                     });
             if owner_value.as_ref() == Some(new_value) {
                 return Err(HelixDbError::UniqueConstraintViolation {
+                    element: target.definition.element_kind().into(),
                     label: target.definition.label().as_str().to_string(),
                     property: target.definition.property().as_str().to_string(),
                     value: "<hashed secondary value>".to_string(),
-                    existing_node_id: owner.get(),
-                    attempted_node_id: entity.id.get(),
+                    existing_id: owner.get(),
+                    attempted_id: entity.id.get(),
                 });
             }
             // Every write that moves a claimed or reconciled entity records
@@ -3536,11 +3537,12 @@ async fn apply_active_change(
                     decode_secondary_entry_value(target.index_id, target.generation, lane, &value)?;
                 if owner != entity_id {
                     return Err(HelixDbError::UniqueConstraintViolation {
+                        element: target.definition.element_kind().into(),
                         label: target.definition.label().as_str().to_string(),
                         property: target.definition.property().as_str().to_string(),
                         value: "<hashed secondary value>".to_string(),
-                        existing_node_id: owner.get(),
-                        attempted_node_id: entity_id.get(),
+                        existing_id: owner.get(),
+                        attempted_id: entity_id.get(),
                     });
                 }
             }
@@ -3625,11 +3627,12 @@ fn apply_active_change_from_overlay(
                 )?;
                 if owner != entity_id {
                     return Err(HelixDbError::UniqueConstraintViolation {
+                        element: target.definition.element_kind().into(),
                         label: target.definition.label().as_str().to_string(),
                         property: target.definition.property().as_str().to_string(),
                         value: "<hashed secondary value>".to_string(),
-                        existing_node_id: owner.get(),
-                        attempted_node_id: entity_id.get(),
+                        existing_id: owner.get(),
+                        attempted_id: entity_id.get(),
                     });
                 }
             }
@@ -4440,9 +4443,10 @@ fn mutation_value_error(
     match error {
         SecondaryValueError::UnsupportedEquality(value_type) if definition.unique() => {
             HelixDbError::UnsupportedUniqueIndexValueType {
+                element: definition.element_kind().into(),
                 label: definition.label().as_str().to_string(),
                 property: definition.property().as_str().to_string(),
-                node_id: entity_id.get(),
+                entity_id: entity_id.get(),
                 value_type: value_type.to_string(),
             }
         }
@@ -5118,7 +5122,12 @@ fn definition_lane(definition: &ValidatedSecondaryIndexDefinition) -> SecondaryE
             direction: RangeIndexDirection::Desc,
             ..
         } => SecondaryEntryLane::NodeRangeDescending,
-        ValidatedSecondaryIndexDefinition::EdgeEquality { .. } => SecondaryEntryLane::EdgeEquality,
+        ValidatedSecondaryIndexDefinition::EdgeEquality { unique: false, .. } => {
+            SecondaryEntryLane::EdgeEquality
+        }
+        ValidatedSecondaryIndexDefinition::EdgeEquality { unique: true, .. } => {
+            SecondaryEntryLane::EdgeUniqueEquality
+        }
         ValidatedSecondaryIndexDefinition::EdgeRange {
             direction: RangeIndexDirection::Asc,
             ..
@@ -5136,7 +5145,7 @@ pub(crate) fn definition_uses_equality_bitmap(
     matches!(
         definition,
         ValidatedSecondaryIndexDefinition::NodeEquality { unique: false, .. }
-            | ValidatedSecondaryIndexDefinition::EdgeEquality { .. }
+            | ValidatedSecondaryIndexDefinition::EdgeEquality { unique: false, .. }
     )
 }
 
@@ -5875,8 +5884,9 @@ mod tests {
         assert!(matches!(
             runtime.flush(&transaction, &mutations).await,
             Err(HelixDbError::UniqueConstraintViolation {
-                existing_node_id: 2,
-                attempted_node_id: 3,
+                element: helix_planner::catalog::ElementKind::Node,
+                existing_id: 2,
+                attempted_id: 3,
                 ..
             })
         ));
@@ -5953,48 +5963,55 @@ mod tests {
             db.close().await.expect("equality read fixture closes");
         }
 
-        let db = test_db("secondary-read-node-unique-equality").await;
-        let handle = active_read_handle(
-            &db,
-            SecondaryIndexDefinition::node_unique_equality("User", "value").unwrap(),
-        )
-        .await;
-        put_read_entry(&db, &handle, "only", 7).await;
-        assert_eq!(
-            lookup_active_equality_generation(
+        for (database, definition) in [
+            (
+                "secondary-read-node-unique-equality",
+                SecondaryIndexDefinition::node_unique_equality("User", "value").unwrap(),
+            ),
+            (
+                "secondary-read-edge-unique-equality",
+                SecondaryIndexDefinition::edge_unique_equality("FOLLOWS", "value").unwrap(),
+            ),
+        ] {
+            let db = test_db(database).await;
+            let handle = active_read_handle(&db, definition).await;
+            put_read_entry(&db, &handle, "only", 7).await;
+            assert_eq!(
+                lookup_active_equality_generation(
+                    &db,
+                    &handle,
+                    &PropertyValue::String("only".to_string()),
+                )
+                .await
+                .expect("managed unique equality point-loads")
+                .into_iter()
+                .collect::<Vec<_>>(),
+                vec![7]
+            );
+            assert_eq!(
+                lookup_active_equality_point_literal(
+                    &db,
+                    &handle,
+                    &PropertyValue::String("only".to_string()),
+                )
+                .await
+                .expect("exact unique owner point read succeeds")
+                .into_iter()
+                .collect::<Vec<_>>(),
+                vec![7]
+            );
+            assert!(lookup_active_equality_point_literal(
                 &db,
                 &handle,
-                &PropertyValue::String("only".to_string()),
+                &PropertyValue::String("missing".to_string()),
             )
             .await
-            .expect("managed unique equality point-loads")
-            .into_iter()
-            .collect::<Vec<_>>(),
-            vec![7]
-        );
-        assert_eq!(
-            lookup_active_equality_point_literal(
-                &db,
-                &handle,
-                &PropertyValue::String("only".to_string()),
-            )
-            .await
-            .expect("exact unique owner point read succeeds")
-            .into_iter()
-            .collect::<Vec<_>>(),
-            vec![7]
-        );
-        assert!(lookup_active_equality_point_literal(
-            &db,
-            &handle,
-            &PropertyValue::String("missing".to_string()),
-        )
-        .await
-        .expect("missing exact unique owner is empty")
-        .is_empty());
-        db.close()
-            .await
-            .expect("unique equality read fixture closes");
+            .expect("missing exact unique owner is empty")
+            .is_empty());
+            db.close()
+                .await
+                .expect("unique equality read fixture closes");
+        }
     }
 
     #[tokio::test]
@@ -6880,10 +6897,41 @@ mod tests {
                 SecondaryValueError::UnsupportedEquality("Object"),
             ),
             HelixDbError::UnsupportedUniqueIndexValueType {
-                node_id: 8,
+                element: helix_planner::catalog::ElementKind::Node,
+                entity_id: 8,
                 value_type,
                 ..
             } if value_type == "Object"
+        ));
+
+        let edge_unique =
+            validated(SecondaryIndexDefinition::edge_unique_equality("PAID", "value").unwrap());
+        let ValidatedDynamicIndexDefinition::Secondary(edge_unique) = edge_unique else {
+            unreachable!("secondary fixture is type-checked")
+        };
+        assert_eq!(
+            mutation_value_error(
+                &edge_unique,
+                IndexEntityId::new(9),
+                SecondaryValueError::UnsupportedEquality("Object"),
+            )
+            .to_string(),
+            "Unique edge equality index PAID.value does not support value type Object on edge 9"
+        );
+        let edge_plain =
+            validated(SecondaryIndexDefinition::edge_equality("PAID", "value").unwrap());
+        let ValidatedDynamicIndexDefinition::Secondary(edge_plain) = edge_plain else {
+            unreachable!("secondary fixture is type-checked")
+        };
+        assert!(matches!(
+            mutation_value_error(
+                &edge_plain,
+                IndexEntityId::new(9),
+                SecondaryValueError::UnsupportedEquality("Object"),
+            ),
+            HelixDbError::SecondaryIndexValue(SecondaryIndexValueError::UnsupportedEqualityValue {
+                value_type: "Object"
+            })
         ));
     }
 
@@ -7582,6 +7630,11 @@ mod tests {
                 SecondaryEntryLane::EdgeEquality,
             ),
             (
+                SecondaryIndexDefinition::edge_unique_equality("PAID", "eventId")
+                    .expect("edge unique definition"),
+                SecondaryEntryLane::EdgeUniqueEquality,
+            ),
+            (
                 SecondaryIndexDefinition::edge_range("RATED", "weight")
                     .expect("edge ascending range definition"),
                 SecondaryEntryLane::EdgeRangeAscending,
@@ -7615,7 +7668,7 @@ mod tests {
                 definition,
                 ValidatedDynamicIndexDefinition::Secondary(
                     ValidatedSecondaryIndexDefinition::NodeEquality { unique: false, .. }
-                        | ValidatedSecondaryIndexDefinition::EdgeEquality { .. }
+                        | ValidatedSecondaryIndexDefinition::EdgeEquality { unique: false, .. }
                 )
             );
             let rows = generation_rows(
@@ -13420,74 +13473,92 @@ mod tests {
 
     #[tokio::test]
     async fn unique_build_and_active_mutation_report_exact_conflicting_entity_ids() {
-        let db = test_db("secondary-unique-build-conflict").await;
-        let scope = DataScope::LegacyUnscoped;
-        let definition = validated(
-            SecondaryIndexDefinition::node_unique_equality("User", "email")
-                .expect("unique definition"),
-        );
-        let duplicate = user_properties("duplicate@example.com");
-        put_source(&db, scope, IndexElementKind::Node, 0, &duplicate).await;
-        put_source(&db, scope, IndexElementKind::Node, 1, &duplicate).await;
-        let (operation_id, _, _) = create_build(&db, scope, &definition, 1).await;
-        let driver = SecondaryIndexDriver::new(Arc::new(IndexScopeGates::default()));
-        let mut claim_sequence = 1;
+        for (kind, definition) in [
+            (
+                IndexElementKind::Node,
+                SecondaryIndexDefinition::node_unique_equality("User", "email"),
+            ),
+            (
+                IndexElementKind::Edge,
+                SecondaryIndexDefinition::edge_unique_equality("User", "email"),
+            ),
+        ] {
+            let db = test_db("secondary-unique-build-conflict").await;
+            let scope = DataScope::LegacyUnscoped;
+            let definition = validated(definition.expect("unique definition"));
+            let duplicate = user_properties("duplicate@example.com");
+            put_source(&db, scope, kind, 0, &duplicate).await;
+            put_source(&db, scope, kind, 1, &duplicate).await;
+            let (operation_id, _, _) = create_build(&db, scope, &definition, 1).await;
+            let driver = SecondaryIndexDriver::new(Arc::new(IndexScopeGates::default()));
+            let mut claim_sequence = 1;
 
-        assert_eq!(
-            drive_to_terminal(&db, &driver, operation_id, &mut claim_sequence).await,
-            CommittedOperationStep::Blocked
-        );
-        let operation = read_operation(&db, scope, operation_id)
-            .await
-            .expect("blocked unique operation is readable")
-            .expect("blocked unique operation exists");
-        assert!(matches!(
-            operation.execution_state(),
-            IndexOperationExecutionState::Blocked(
-                IndexOperationBlocker::UniquenessViolation {
-                    first_entity_id,
-                    second_entity_id,
-                }
-            ) if first_entity_id.get() == 0 && second_entity_id.get() == 1
-        ));
-        assert!(matches!(
-            read_index(&db, scope, &definition).await.state(),
-            IndexStateV2::Building { .. }
-        ));
-        db.close().await.expect("secondary test database closes");
+            assert_eq!(
+                drive_to_terminal(&db, &driver, operation_id, &mut claim_sequence).await,
+                CommittedOperationStep::Blocked,
+                "{kind:?}"
+            );
+            let operation = read_operation(&db, scope, operation_id)
+                .await
+                .expect("blocked unique operation is readable")
+                .expect("blocked unique operation exists");
+            assert!(matches!(
+                operation.execution_state(),
+                IndexOperationExecutionState::Blocked(
+                    IndexOperationBlocker::UniquenessViolation {
+                        first_entity_id,
+                        second_entity_id,
+                    }
+                ) if first_entity_id.get() == 0 && second_entity_id.get() == 1
+            ));
+            assert!(matches!(
+                read_index(&db, scope, &definition).await.state(),
+                IndexStateV2::Building { .. }
+            ));
+            db.close().await.expect("secondary test database closes");
 
-        let db = test_db("secondary-unique-active-conflict").await;
-        put_source(&db, scope, IndexElementKind::Node, 0, &duplicate).await;
-        let (operation_id, _, _) = create_build(&db, scope, &definition, 0).await;
-        let driver = SecondaryIndexDriver::new(Arc::new(IndexScopeGates::default()));
-        let mut claim_sequence = 1;
-        assert_eq!(
-            drive_to_terminal(&db, &driver, operation_id, &mut claim_sequence).await,
-            CommittedOperationStep::Completed
-        );
-        assert!(matches!(
+            let db = test_db("secondary-unique-active-conflict").await;
+            put_source(&db, scope, kind, 0, &duplicate).await;
+            let (operation_id, _, _) = create_build(&db, scope, &definition, 0).await;
+            let driver = SecondaryIndexDriver::new(Arc::new(IndexScopeGates::default()));
+            let mut claim_sequence = 1;
+            assert_eq!(
+                drive_to_terminal(&db, &driver, operation_id, &mut claim_sequence).await,
+                CommittedOperationStep::Completed,
+                "{kind:?}"
+            );
+            let conflict = mutate_source(&db, &driver, scope, kind, 1, &[], &duplicate).await;
+            assert!(
+                matches!(
+                    &conflict,
+                    Err(HelixDbError::UniqueConstraintViolation {
+                        element,
+                        existing_id: 0,
+                        attempted_id: 1,
+                        ..
+                    }) if *element == kind.into()
+                ),
+                "{conflict:?}"
+            );
+            assert!(db
+                .get(source_key(scope, kind, 1))
+                .await
+                .expect("conflicting source row lookup succeeds")
+                .is_none());
+            // A distinct value on a second entity commits beside the first.
             mutate_source(
                 &db,
                 &driver,
                 scope,
-                IndexElementKind::Node,
+                kind,
                 1,
                 &[],
-                &duplicate
+                &user_properties("distinct@example.com"),
             )
-            .await,
-            Err(HelixDbError::UniqueConstraintViolation {
-                existing_node_id: 0,
-                attempted_node_id: 1,
-                ..
-            })
-        ));
-        assert!(db
-            .get(source_key(scope, IndexElementKind::Node, 1))
             .await
-            .expect("conflicting source row lookup succeeds")
-            .is_none());
-        db.close().await.expect("secondary test database closes");
+            .expect("a distinct unique value commits");
+            db.close().await.expect("secondary test database closes");
+        }
     }
 
     fn unique_email_definition() -> ValidatedDynamicIndexDefinition {
@@ -13501,10 +13572,10 @@ mod tests {
         matches!(
             result,
             Err(HelixDbError::UniqueConstraintViolation {
-                existing_node_id,
-                attempted_node_id,
+                existing_id,
+                attempted_id,
                 ..
-            }) if *existing_node_id == existing && *attempted_node_id == attempted
+            }) if *existing_id == existing && *attempted_id == attempted
         )
     }
 
@@ -13681,71 +13752,75 @@ mod tests {
     /// transactions both read its entry, so only the first commits.
     #[tokio::test]
     async fn concurrent_writers_claiming_one_value_during_a_build_admit_exactly_one() {
-        let db = test_db("secondary-unique-build-concurrent-claims").await;
-        let scope = DataScope::LegacyUnscoped;
-        let definition = unique_email_definition();
-        put_source(
-            &db,
-            scope,
-            IndexElementKind::Node,
-            0,
-            &user_properties("seed@example.com"),
-        )
-        .await;
-        let (operation_id, _, _) = create_build(&db, scope, &definition, 0).await;
-        let driver = SecondaryIndexDriver::new(Arc::new(IndexScopeGates::default()));
-        let mut claim_sequence = 1;
-        drive_until_catch_up(&db, &driver, operation_id, &mut claim_sequence).await;
-        let shared = user_properties("shared@example.com");
-        let mut staged = delta_ledger::StagedBuildDeltas::default();
-        let first = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .expect("first writer begins");
-        let second = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .expect("second writer begins");
-        for (transaction, entity_id) in [(&first, 1), (&second, 2)] {
-            let mutations = load_mutation_set(transaction, scope)
+        for (kind, definition) in [
+            (IndexElementKind::Node, unique_email_definition()),
+            (
+                IndexElementKind::Edge,
+                validated(
+                    SecondaryIndexDefinition::edge_unique_equality("User", "email")
+                        .expect("unique edge definition"),
+                ),
+            ),
+        ] {
+            let db = test_db("secondary-unique-build-concurrent-claims").await;
+            let scope = DataScope::LegacyUnscoped;
+            put_source(&db, scope, kind, 0, &user_properties("seed@example.com")).await;
+            let (operation_id, _, _) = create_build(&db, scope, &definition, 0).await;
+            let driver = SecondaryIndexDriver::new(Arc::new(IndexScopeGates::default()));
+            let mut claim_sequence = 1;
+            drive_until_catch_up(&db, &driver, operation_id, &mut claim_sequence).await;
+            let shared = user_properties("shared@example.com");
+            let mut staged = delta_ledger::StagedBuildDeltas::default();
+            let first = db
+                .begin(IsolationLevel::SerializableSnapshot)
                 .await
-                .expect("mutation catalog loads");
-            staged.append(
-                maintain_entity(
-                    transaction,
-                    scope,
-                    &mutations,
-                    IndexElementKind::Node,
-                    entity_id,
-                    &[],
-                    &shared,
-                )
+                .expect("first writer begins");
+            let second = db
+                .begin(IsolationLevel::SerializableSnapshot)
                 .await
-                .expect("each writer's snapshot shows the value free"),
+                .expect("second writer begins");
+            for (transaction, entity_id) in [(&first, 1), (&second, 2)] {
+                let mutations = load_mutation_set(transaction, scope)
+                    .await
+                    .expect("mutation catalog loads");
+                staged.append(
+                    maintain_entity(
+                        transaction,
+                        scope,
+                        &mutations,
+                        kind,
+                        entity_id,
+                        &[],
+                        &shared,
+                    )
+                    .await
+                    .expect("each writer's snapshot shows the value free"),
+                );
+                transaction
+                    .put(
+                        source_key(scope, kind, entity_id),
+                        encode_properties(&shared),
+                    )
+                    .expect("source row stages");
+            }
+            first.commit().await.expect("the first claim commits");
+            assert!(
+                second.commit().await.is_err(),
+                "{kind:?}: the second claim conflicts with the first"
             );
-            transaction
-                .put(
-                    source_key(scope, IndexElementKind::Node, entity_id),
-                    encode_properties(&shared),
-                )
-                .expect("source row stages");
+            driver.scope_gates.delta_ledgers().record(staged);
+            assert!(rejects_duplicate(
+                &mutate_source(&db, &driver, scope, kind, 2, &[], &shared).await,
+                1,
+                2
+            ));
+            assert_eq!(
+                drive_to_terminal(&db, &driver, operation_id, &mut claim_sequence).await,
+                CommittedOperationStep::Completed,
+                "{kind:?}"
+            );
+            db.close().await.expect("secondary test database closes");
         }
-        first.commit().await.expect("the first claim commits");
-        assert!(
-            second.commit().await.is_err(),
-            "the second claim conflicts with the first"
-        );
-        driver.scope_gates.delta_ledgers().record(staged);
-        assert!(rejects_duplicate(
-            &mutate_source(&db, &driver, scope, IndexElementKind::Node, 2, &[], &shared).await,
-            1,
-            2
-        ));
-        assert_eq!(
-            drive_to_terminal(&db, &driver, operation_id, &mut claim_sequence).await,
-            CommittedOperationStep::Completed
-        );
-        db.close().await.expect("secondary test database closes");
     }
 
     /// A claim whose owner moved off the value without releasing it, as a
@@ -14280,89 +14355,99 @@ mod tests {
     /// ends equal to the source.
     #[tokio::test]
     async fn unique_claims_during_a_build_match_a_uniqueness_model() {
-        let db = test_db("secondary-unique-build-model").await;
-        let scope = DataScope::LegacyUnscoped;
-        let definition = unique_email_definition();
-        let pool = (0..5)
-            .map(|value| user_properties(&format!("value-{value}@example.com")))
-            .collect::<Vec<_>>();
-        let mut sources = BTreeMap::new();
-        for entity_id in 0..3_u64 {
-            let properties = pool[usize::try_from(entity_id).expect("small id")].clone();
-            put_source(&db, scope, IndexElementKind::Node, entity_id, &properties).await;
-            sources.insert(entity_id, properties);
-        }
-        let (operation_id, index_id, generation) = create_build(&db, scope, &definition, 2).await;
-        let driver = SecondaryIndexDriver::new(Arc::new(IndexScopeGates::default()));
-        let mut claim_sequence = 1;
-        drive_until_catch_up(&db, &driver, operation_id, &mut claim_sequence).await;
+        for (kind, definition) in [
+            (IndexElementKind::Node, unique_email_definition()),
+            (
+                IndexElementKind::Edge,
+                validated(
+                    SecondaryIndexDefinition::edge_unique_equality("User", "email")
+                        .expect("unique edge definition"),
+                ),
+            ),
+        ] {
+            let db = test_db("secondary-unique-build-model").await;
+            let scope = DataScope::LegacyUnscoped;
+            let pool = (0..5)
+                .map(|value| user_properties(&format!("value-{value}@example.com")))
+                .collect::<Vec<_>>();
+            let mut sources = BTreeMap::new();
+            for entity_id in 0..3_u64 {
+                let properties = pool[usize::try_from(entity_id).expect("small id")].clone();
+                put_source(&db, scope, kind, entity_id, &properties).await;
+                sources.insert(entity_id, properties);
+            }
+            let (operation_id, index_id, generation) =
+                create_build(&db, scope, &definition, 2).await;
+            let driver = SecondaryIndexDriver::new(Arc::new(IndexScopeGates::default()));
+            let mut claim_sequence = 1;
+            drive_until_catch_up(&db, &driver, operation_id, &mut claim_sequence).await;
 
-        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
-        let mut next = |bound: u64| {
-            seed = seed
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (seed >> 33) % bound
-        };
-        let mut activated = false;
-        for step in 0..80 {
-            let entity_id = next(6);
-            let choice = next(6);
-            let before = sources.get(&entity_id).cloned().unwrap_or_default();
-            let after = match usize::try_from(choice).expect("small choice") {
-                5 => Vec::new(),
-                value => pool[value].clone(),
+            let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+            let mut next = |bound: u64| {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (seed >> 33) % bound
             };
-            let holder = sources
-                .iter()
-                .find(|(other, properties)| **other != entity_id && **properties == after)
-                .map(|(other, _)| *other);
-            let result = mutate_source(
+            let mut activated = false;
+            for step in 0..80 {
+                let entity_id = next(6);
+                let choice = next(6);
+                let before = sources.get(&entity_id).cloned().unwrap_or_default();
+                let after = match usize::try_from(choice).expect("small choice") {
+                    5 => Vec::new(),
+                    value => pool[value].clone(),
+                };
+                let holder = sources
+                    .iter()
+                    .find(|(other, properties)| **other != entity_id && **properties == after)
+                    .map(|(other, _)| *other);
+                let result =
+                    mutate_source(&db, &driver, scope, kind, entity_id, &before, &after).await;
+                match holder.filter(|_| !after.is_empty()) {
+                    Some(existing) => {
+                        assert!(
+                            rejects_duplicate(&result, existing, entity_id),
+                            "step {step}: {result:?}"
+                        );
+                    }
+                    None => {
+                        result.unwrap_or_else(|error| panic!("step {step}: {error:?}"));
+                        if after.is_empty() {
+                            sources.remove(&entity_id);
+                        } else {
+                            sources.insert(entity_id, after);
+                        }
+                    }
+                }
+                if !activated && step % 3 == 0 {
+                    match drive_one(&db, &driver, operation_id, &mut claim_sequence).await {
+                        CommittedOperationStep::Progressed => {}
+                        CommittedOperationStep::Completed => activated = true,
+                        other @ (CommittedOperationStep::TransientFailure
+                        | CommittedOperationStep::Blocked) => {
+                            panic!("step {step}: the build must not stall: {other:?}")
+                        }
+                    }
+                }
+            }
+            if !activated {
+                assert_eq!(
+                    drive_to_terminal(&db, &driver, operation_id, &mut claim_sequence).await,
+                    CommittedOperationStep::Completed
+                );
+            }
+            assert_generation_equals_source(
                 &db,
-                &driver,
                 scope,
-                IndexElementKind::Node,
-                entity_id,
-                &before,
-                &after,
+                &definition,
+                index_id,
+                generation,
+                &sources,
             )
             .await;
-            match holder.filter(|_| !after.is_empty()) {
-                Some(existing) => {
-                    assert!(
-                        rejects_duplicate(&result, existing, entity_id),
-                        "step {step}: {result:?}"
-                    );
-                }
-                None => {
-                    result.unwrap_or_else(|error| panic!("step {step}: {error:?}"));
-                    if after.is_empty() {
-                        sources.remove(&entity_id);
-                    } else {
-                        sources.insert(entity_id, after);
-                    }
-                }
-            }
-            if !activated && step % 3 == 0 {
-                match drive_one(&db, &driver, operation_id, &mut claim_sequence).await {
-                    CommittedOperationStep::Progressed => {}
-                    CommittedOperationStep::Completed => activated = true,
-                    other @ (CommittedOperationStep::TransientFailure
-                    | CommittedOperationStep::Blocked) => {
-                        panic!("step {step}: the build must not stall: {other:?}")
-                    }
-                }
-            }
+            db.close().await.expect("secondary test database closes");
         }
-        if !activated {
-            assert_eq!(
-                drive_to_terminal(&db, &driver, operation_id, &mut claim_sequence).await,
-                CommittedOperationStep::Completed
-            );
-        }
-        assert_generation_equals_source(&db, scope, &definition, index_id, generation, &sources)
-            .await;
-        db.close().await.expect("secondary test database closes");
     }
 
     #[tokio::test]

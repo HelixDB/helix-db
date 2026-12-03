@@ -235,11 +235,12 @@ mod tests {
         for (error, code) in [
             (
                 HelixDbError::UniqueConstraintViolation {
+                    element: db::error::ElementKind::Node,
                     label: "User".to_string(),
                     property: "email".to_string(),
                     value: "<hashed secondary value>".to_string(),
-                    existing_node_id: 1,
-                    attempted_node_id: 2,
+                    existing_id: 1,
+                    attempted_id: 2,
                 },
                 "unique_constraint_violation",
             ),

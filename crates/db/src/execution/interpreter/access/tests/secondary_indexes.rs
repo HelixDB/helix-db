@@ -106,8 +106,11 @@ async fn seed_active_secondary_generation(
         ValidatedSecondaryIndexDefinition::NodeEquality { unique: false, .. } => {
             Some(IndexElementKind::Node)
         }
-        ValidatedSecondaryIndexDefinition::EdgeEquality { .. } => Some(IndexElementKind::Edge),
+        ValidatedSecondaryIndexDefinition::EdgeEquality { unique: false, .. } => {
+            Some(IndexElementKind::Edge)
+        }
         ValidatedSecondaryIndexDefinition::NodeEquality { unique: true, .. }
+        | ValidatedSecondaryIndexDefinition::EdgeEquality { unique: true, .. }
         | ValidatedSecondaryIndexDefinition::NodeRange { .. }
         | ValidatedSecondaryIndexDefinition::EdgeRange { .. } => None,
     };
@@ -146,6 +149,9 @@ async fn seed_active_secondary_generation(
         ValidatedSecondaryIndexDefinition::NodeEquality { unique: true, .. } => {
             SecondaryEntryLane::NodeUniqueEquality
         }
+        ValidatedSecondaryIndexDefinition::EdgeEquality { unique: true, .. } => {
+            SecondaryEntryLane::EdgeUniqueEquality
+        }
         ValidatedSecondaryIndexDefinition::NodeRange {
             direction: crate::config::RangeIndexDirection::Asc,
             ..
@@ -155,7 +161,7 @@ async fn seed_active_secondary_generation(
             ..
         } => SecondaryEntryLane::NodeRangeDescending,
         ValidatedSecondaryIndexDefinition::NodeEquality { unique: false, .. }
-        | ValidatedSecondaryIndexDefinition::EdgeEquality { .. } => {
+        | ValidatedSecondaryIndexDefinition::EdgeEquality { unique: false, .. } => {
             unreachable!("nonunique equality fixtures return after writing their bitmap")
         }
         ValidatedSecondaryIndexDefinition::EdgeRange {
@@ -2293,9 +2299,9 @@ async fn regression_unique_equality_uses_exact_cross_numeric_semantics_above_two
     assert!(matches!(
         equal_float,
         Err(HelixDbError::UniqueConstraintViolation {
-            existing_node_id,
+            existing_id,
             ..
-        }) if existing_node_id == exact_owner
+        }) if existing_id == exact_owner
     ));
 
     let reverse_config = test_support::in_memory_config("access-exact-cross-numeric-distinct")

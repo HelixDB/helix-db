@@ -68,6 +68,9 @@ pub enum IndexSpec {
         label: String,
         /// Indexed property.
         property: String,
+        /// Unique index: at most one edge of the label holds each value.
+        #[serde(default)]
+        unique: bool,
     },
     /// Edge range index.
     EdgeRange {
@@ -190,6 +193,35 @@ impl IndexSpec {
         Self::EdgeEquality {
             label: label.into(),
             property: property.into(),
+            unique: false,
+        }
+    }
+
+    /// Unique edge equality index: at most one edge of the label holds each
+    /// non-null value of the property, across every pair of endpoints.
+    ///
+    /// ```
+    /// use helix_ast::index::IndexSpec;
+    ///
+    /// let spec = IndexSpec::edge_unique_equality("PAID", "event_id");
+    /// assert_eq!(
+    ///     serde_json::to_value(&spec).unwrap(),
+    ///     serde_json::json!({
+    ///         "edge_equality": {"label": "PAID", "property": "event_id", "unique": true}
+    ///     })
+    /// );
+    /// // `unique` defaults to false when absent.
+    /// let plain: IndexSpec = serde_json::from_value(serde_json::json!({
+    ///     "edge_equality": {"label": "PAID", "property": "event_id"}
+    /// }))
+    /// .unwrap();
+    /// assert_eq!(plain, IndexSpec::edge_equality("PAID", "event_id"));
+    /// ```
+    pub fn edge_unique_equality(label: impl Into<String>, property: impl Into<String>) -> Self {
+        Self::EdgeEquality {
+            label: label.into(),
+            property: property.into(),
+            unique: true,
         }
     }
 

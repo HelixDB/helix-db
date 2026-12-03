@@ -432,6 +432,32 @@ mod tests {
             hex(&encoded),
             @"010500000000000000010000000000000002010000000000000003"
         );
+
+        let edge_unique = SecondaryEntryValue {
+            lane: SecondaryEntryLane::EdgeUniqueEquality,
+            ..value
+        };
+        let encoded = encode_entry(&edge_unique).unwrap();
+        assert_eq!(
+            decode_entry(SecondaryEntryLane::EdgeUniqueEquality, &encoded).unwrap(),
+            edge_unique
+        );
+        for lane in [
+            SecondaryEntryLane::EdgeEquality,
+            SecondaryEntryLane::NodeUniqueEquality,
+            SecondaryEntryLane::NodeEquality,
+        ] {
+            assert!(decode_entry(lane, &encoded).is_err());
+        }
+        assert!(decode_entry(
+            SecondaryEntryLane::EdgeUniqueEquality,
+            &encode_entry(&value).unwrap()
+        )
+        .is_err());
+        insta::assert_snapshot!(
+            hex(&encoded),
+            @"010500000000000000010000000000000002080000000000000003"
+        );
     }
 }
 

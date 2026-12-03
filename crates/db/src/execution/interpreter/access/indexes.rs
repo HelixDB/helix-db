@@ -965,8 +965,11 @@ async fn lookup_managed_active_point_exact(
         crate::index_lifecycle::ValidatedSecondaryIndexDefinition::NodeEquality {
             unique: actual,
             ..
+        }
+        | crate::index_lifecycle::ValidatedSecondaryIndexDefinition::EdgeEquality {
+            unique: actual,
+            ..
         } => *actual == unique,
-        crate::index_lifecycle::ValidatedSecondaryIndexDefinition::EdgeEquality { .. } => !unique,
         crate::index_lifecycle::ValidatedSecondaryIndexDefinition::NodeRange { .. }
         | crate::index_lifecycle::ValidatedSecondaryIndexDefinition::EdgeRange { .. } => false,
     };
@@ -1325,6 +1328,30 @@ pub(super) mod tests {
             &edge_equality,
             &value,
             true,
+        )
+        .await
+        .is_err());
+
+        let edge_unique = secondary_handle(
+            crate::config::SecondaryIndexDefinition::edge_unique_equality("FOLLOWS", "status")
+                .expect("edge unique definition validates"),
+        );
+        assert!(lookup_managed_active_point_exact(
+            None,
+            &crate::index_lifecycle::repository::LiveView::writer(db.inner_db().as_ref()),
+            &edge_unique,
+            &value,
+            true,
+        )
+        .await
+        .expect("matching unique edge lane reads literally")
+        .is_empty());
+        assert!(lookup_managed_active_point_exact(
+            None,
+            &crate::index_lifecycle::repository::LiveView::writer(db.inner_db().as_ref()),
+            &edge_unique,
+            &value,
+            false,
         )
         .await
         .is_err());

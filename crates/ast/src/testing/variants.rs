@@ -621,6 +621,12 @@ pub fn index_specs() -> Vec<IndexSpec> {
         IndexSpec::EdgeEquality {
             label: String::from("R"),
             property: String::from("k"),
+            unique: false,
+        },
+        IndexSpec::EdgeEquality {
+            label: String::from("R"),
+            property: String::from("id"),
+            unique: true,
         },
         IndexSpec::EdgeRange {
             label: String::from("R"),

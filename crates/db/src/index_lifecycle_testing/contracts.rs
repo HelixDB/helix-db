@@ -4938,13 +4938,18 @@ fn public_boundary_read_plan(
                     ),
                 ))
             }
-            ValidatedSecondaryIndexDefinition::EdgeEquality { .. } => {
+            ValidatedSecondaryIndexDefinition::EdgeEquality { unique, .. } => {
                 public_boundary_edge_read_plan(exec::ExecEdgeAccessPlan::exact_equality(
                     catalog::EdgeEqualityIndexMeta::new(public_name(&format!(
                         "edge_eq:{}:{}",
                         shape.label(),
                         shape.property()
-                    ))),
+                    )))
+                    .with_uniqueness(if *unique {
+                        catalog::IndexUniqueness::Unique
+                    } else {
+                        catalog::IndexUniqueness::NonUnique
+                    }),
                     catalog::ScopedPropertyKey::try_new(shape.label(), shape.property())
                         .expect("public-boundary edge equality key validates"),
                     ir::IndexValue::Literal(

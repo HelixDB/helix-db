@@ -753,11 +753,12 @@ async fn failure_classes_map_to_the_documented_http_and_grpc_statuses() {
             class: QueryFailureClass::StateConflict,
             error: || {
                 QueryServiceError::Db(HelixDbError::UniqueConstraintViolation {
+                    element: db::error::ElementKind::Node,
                     label: "User".to_string(),
                     property: "email".to_string(),
                     value: "<hashed secondary value>".to_string(),
-                    existing_node_id: 1,
-                    attempted_node_id: 2,
+                    existing_id: 1,
+                    attempted_id: 2,
                 })
             },
             http_status: StatusCode::CONFLICT,

@@ -621,7 +621,7 @@ fn secondary_lane_matches_identity(
         ) | (
             IndexIdentityFamily::SecondaryEquality,
             IndexElementKind::Edge,
-            SecondaryEntryLane::EdgeEquality,
+            SecondaryEntryLane::EdgeEquality | SecondaryEntryLane::EdgeUniqueEquality,
         ) | (
             IndexIdentityFamily::SecondaryRange,
             IndexElementKind::Node,
