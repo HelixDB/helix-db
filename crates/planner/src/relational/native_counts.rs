@@ -15,8 +15,9 @@
 //!   ORDER BY, SKIP or LIMIT of its own. Later clauses see only the counts.
 //! - The MATCH binds one node, two distinct nodes joined by one directed
 //!   relationship of at most one type, or such a relationship between two
-//!   unconstrained nodes. It names no path and constrains no relationship
-//!   property.
+//!   unconstrained nodes, and no other node. It names no path and constrains
+//!   no relationship property. When both endpoints are constrained, the count
+//!   walks from whichever endpoint the native planner costs cheaper.
 //! - Every pattern property and WHERE conjunct tests stored properties of one
 //!   node with an operator whose native truth is its Cypher truth on every
 //!   stored value: `=` with a non-null scalar; `<`, `<=`, `>`, `>=` with a
@@ -216,15 +217,22 @@ pub fn lower(query: &Query, ctx: &context::PlannerContext) -> Option<NativeCount
             nodes.get_mut(&slot)?.predicates.push(translated);
         }
     }
-    let shape = match pattern.relationships.as_slice() {
-        [] => Shape::Node(pattern.single_node()?),
+    let shapes = match pattern.relationships.as_slice() {
+        [] => vec![Shape::Node(pattern.single_node()?)],
         [relationship] => {
             let kind = match relationship.types.as_slice() {
                 [] => None,
                 [kind] => Some(kind.clone()),
                 _ => return None,
             };
-            if !relationship.properties.is_empty() || relationship.from == relationship.to {
+            // Another node, such as a comma-separated part of the MATCH,
+            // multiplies the rows the relationship alone would count.
+            if !relationship.properties.is_empty()
+                || relationship.from == relationship.to
+                || nodes
+                    .keys()
+                    .any(|slot| *slot != relationship.from && *slot != relationship.to)
+            {
                 return None;
             }
             let outgoing = match relationship.direction {
@@ -232,83 +240,96 @@ pub fn lower(query: &Query, ctx: &context::PlannerContext) -> Option<NativeCount
                 Direction::Incoming => false,
                 Direction::Undirected => return None,
             };
-            let (from, to) = (&nodes[&relationship.from], &nodes[&relationship.to]);
-            match (from.unconstrained(), to.unconstrained()) {
-                (true, true) => Shape::Edges {
+            let expand = |anchor, target, outgoing| Shape::Expand {
+                anchor,
+                target,
+                relationship: relationship.slot,
+                kind: kind.clone(),
+                outgoing,
+            };
+            let (from, to) = (relationship.from, relationship.to);
+            match (nodes[&from].unconstrained(), nodes[&to].unconstrained()) {
+                (true, true) => vec![Shape::Edges {
                     relationship: relationship.slot,
                     kind,
-                },
-                (false, true) | (false, false) => Shape::Expand {
-                    anchor: relationship.from,
-                    target: relationship.to,
-                    relationship: relationship.slot,
-                    kind,
-                    outgoing,
-                },
-                (true, false) => Shape::Expand {
-                    anchor: relationship.to,
-                    target: relationship.from,
-                    relationship: relationship.slot,
-                    kind,
-                    outgoing: !outgoing,
-                },
+                }],
+                (false, true) => vec![expand(from, to, outgoing)],
+                (true, false) => vec![expand(to, from, !outgoing)],
+                // The native planner never reverses a traversal, so both
+                // anchors are planned and the cheaper one is kept.
+                (false, false) => vec![expand(from, to, outgoing), expand(to, from, !outgoing)],
             }
         }
         _ => return None,
     };
-    let traversals = items
-        .iter()
-        .map(|item| {
-            let Expression::Aggregate {
-                function: Aggregate::Count,
-                argument,
-                distinct,
-            } = &item.expression
-            else {
-                return None;
-            };
-            // The extra predicate a counted property adds to its node.
-            let counted = match argument.as_deref() {
-                None => None,
-                Some(Expression::Slot(slot)) => {
-                    // Every row binds a different node or relationship here.
-                    let distinct_rows = match &shape {
-                        Shape::Node(node) => node == slot,
-                        Shape::Expand { relationship, .. } | Shape::Edges { relationship, .. } => {
-                            relationship == slot
-                        }
-                    };
-                    if !pattern.slots().contains(slot) || (*distinct && !distinct_rows) {
-                        return None;
-                    }
-                    None
-                }
-                Some(Expression::Property(value, key)) if !distinct => {
-                    let Expression::Slot(slot) = value.as_ref() else {
-                        return None;
-                    };
-                    if !nodes.contains_key(slot) || key.starts_with('$') {
-                        return None;
-                    }
-                    Some((*slot, Predicate::is_not_null(key.clone())))
-                }
-                Some(_) => return None,
-            };
-            traversal(&shape, &nodes, counted)
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let returns = (0..traversals.len())
+    let returns = (0..items.len())
         .map(|index| ir::NonEmptyString::new(format!("count{index}")).expect("nonempty name"))
         .collect::<Vec<_>>();
-    let batch = returns
+    let plan = shapes
         .iter()
-        .zip(traversals)
-        .fold(
-            helix_ast::batch::ReadBatch::new(),
-            |batch, (name, count)| batch.var_as(name.as_ref(), count),
-        )
-        .returning(returns.iter().map(|name| name.as_ref().to_owned()));
-    let plan = planning::plan_read_batch(&batch, ctx).ok()?;
+        .map(|shape| {
+            let traversals = items
+                .iter()
+                .map(|item| {
+                    let Expression::Aggregate {
+                        function: Aggregate::Count,
+                        argument,
+                        distinct,
+                    } = &item.expression
+                    else {
+                        return None;
+                    };
+                    // The extra predicate a counted property adds to its node.
+                    let counted = match argument.as_deref() {
+                        None => None,
+                        Some(Expression::Slot(slot)) => {
+                            // Every row binds a different node or relationship here.
+                            let distinct_rows = match shape {
+                                Shape::Node(node) => node == slot,
+                                Shape::Expand { relationship, .. }
+                                | Shape::Edges { relationship, .. } => relationship == slot,
+                            };
+                            if !pattern.slots().contains(slot) || (*distinct && !distinct_rows) {
+                                return None;
+                            }
+                            None
+                        }
+                        Some(Expression::Property(value, key)) if !distinct => {
+                            let Expression::Slot(slot) = value.as_ref() else {
+                                return None;
+                            };
+                            if !nodes.contains_key(slot) || key.starts_with('$') {
+                                return None;
+                            }
+                            Some((*slot, Predicate::is_not_null(key.clone())))
+                        }
+                        Some(_) => return None,
+                    };
+                    traversal(shape, &nodes, counted)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let batch = returns
+                .iter()
+                .zip(traversals)
+                .fold(
+                    helix_ast::batch::ReadBatch::new(),
+                    |batch, (name, count)| batch.var_as(name.as_ref(), count),
+                )
+                .returning(returns.iter().map(|name| name.as_ref().to_owned()));
+            planning::plan_read_batch(&batch, ctx).ok()
+        })
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .min_by_key(|plan| {
+            crate::optimizer::ordering::cost_key(
+                plan.steps()
+                    .iter()
+                    .fold(crate::cost::CostVector::ZERO, |cost, step| {
+                        cost.serial(step.cost)
+                    }),
+            )
+        })?;
+    // Only the cheaper anchor counts: the other can be far slower than row mode.
     plan.steps()
         .iter()
         .all(|step| matches!(&step.op, exec::ExecOp::Count { plan } if served(plan)))

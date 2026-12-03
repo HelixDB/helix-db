@@ -248,6 +248,35 @@ fn residual_predicates_stay_in_row_mode_and_expansions_lower() {
 }
 
 #[test]
+fn constrained_endpoints_anchor_on_the_cheaper_side() {
+    let indexed = context(true);
+    // The unique lookup anchors the walk, whichever endpoint it constrains;
+    // walking every User's adjacency to test the other endpoint is far slower.
+    for text in [
+        "MATCH (n:User)-[:FOLLOWS]->(m:User) WHERE m.email = 'a@b' RETURN count(*)",
+        "MATCH (n:User)<-[:FOLLOWS]-(m:User) WHERE m.email = 'a@b' RETURN count(n)",
+        "MATCH (m:User {email: 'a@b'})-[:FOLLOWS]->(n:User) RETURN count(*)",
+        "MATCH (n:User)-[r:FOLLOWS]->(m:User) WHERE n.region = 'eu' AND m.email = 'a@b' \
+         RETURN count(r)",
+    ] {
+        let plans = cypher(text, &indexed).unwrap_or_else(|| panic!("{text}"));
+        let [plan] = plans.as_slice() else {
+            panic!("{text}: {plans:?}");
+        };
+        let mut cursor = cursor(plan);
+        while let exec::ExecCountCursorPlan::IndexMembership { input, .. }
+        | exec::ExecCountCursorPlan::Expand { input, .. } = cursor
+        {
+            cursor = input;
+        }
+        assert!(
+            matches!(cursor, exec::ExecCountCursorPlan::NodeUnique { .. }),
+            "{text}: {plan:?}"
+        );
+    }
+}
+
+#[test]
 fn semantics_native_counts_cannot_match_stay_in_row_mode() {
     let indexed = context(true);
     let lowered = [
@@ -286,6 +315,10 @@ fn semantics_native_counts_cannot_match_stay_in_row_mode() {
         "MATCH (a:User)-[:FOLLOWS]->(a) RETURN count(*)",
         "MATCH (a:User)-[:FOLLOWS]->(b)-[:FOLLOWS]->(c) RETURN count(*)",
         "MATCH (a:User), (b:User) RETURN count(*)",
+        // Another comma-separated node multiplies the relationship's rows.
+        "MATCH (a:User)-[:FOLLOWS]->(b), (c:User) RETURN count(*)",
+        "MATCH ()-[r:FOLLOWS]->(), (c:User) RETURN count(r)",
+        "MATCH (a:User)-[:FOLLOWS]->(b), (c) WHERE c.email = 'a@b' RETURN count(*)",
         "MATCH p = (a:User)-[:FOLLOWS]->(b) RETURN count(p)",
         "MATCH (a:User)-[r:FOLLOWS]->(b) WHERE r.since = 1 RETURN count(*)",
         // An expanded endpoint repeats across rows.

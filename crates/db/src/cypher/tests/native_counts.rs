@@ -376,6 +376,85 @@ async fn lowered_counts_match_row_mode_native_and_sql() {
             Lowered::Always,
             json!([[64]]),
         ),
+        // A counted property is a residual test even with a range index.
+        (
+            "MATCH (n:User) RETURN count(*), count(n.age), count(n.k)",
+            none.clone(),
+            Lowered::Never,
+            json!([[68, 60, 6]]),
+        ),
+        // Native ordering of booleans is not Cypher's. A range index rejects
+        // boolean values, so only a residual filter could test this.
+        (
+            "MATCH (n:User) WHERE n.k >= true RETURN count(n)",
+            none.clone(),
+            Lowered::Never,
+            json!([[1]]),
+        ),
+        // A repeated endpoint adds no rows; another node multiplies them.
+        (
+            "MATCH (a:User)-[:FOLLOWS]->(b), (a) RETURN count(*)",
+            none.clone(),
+            Lowered::Always,
+            json!([[62]]),
+        ),
+        (
+            "MATCH (a:User)-[:FOLLOWS]->(b), (c:User) RETURN count(*)",
+            none.clone(),
+            Lowered::Never,
+            json!([[4216]]),
+        ),
+        (
+            "MATCH ()-[r:FOLLOWS]->(), (c:User) RETURN count(r)",
+            none.clone(),
+            Lowered::Never,
+            json!([[4284]]),
+        ),
+        (
+            "MATCH (a:User)-[:FOLLOWS]->(b), (c:Missing) RETURN count(*)",
+            none.clone(),
+            Lowered::Never,
+            json!([[0]]),
+        ),
+        (
+            "MATCH (a)-[r:LIKES]->(b), (c) WHERE c.region = 'eu' RETURN count(r)",
+            none.clone(),
+            Lowered::Never,
+            json!([[44]]),
+        ),
+        // A self-loop pattern binds one node at both ends.
+        (
+            "MATCH (a:User)-[:FOLLOWS]->(a) RETURN count(*)",
+            none.clone(),
+            Lowered::Never,
+            json!([[1]]),
+        ),
+        (
+            "MATCH (a)-[r]->(a) RETURN count(r)",
+            none.clone(),
+            Lowered::Never,
+            json!([[1]]),
+        ),
+        // Both endpoints constrained: the indexed endpoint anchors the walk.
+        (
+            "MATCH (a:User)-[:FOLLOWS]->(b:User) WHERE b.email = 'u7' RETURN count(*)",
+            none.clone(),
+            Lowered::WhenIndexed,
+            json!([[1]]),
+        ),
+        (
+            "MATCH (a:User)<-[:FOLLOWS]-(b:User) WHERE b.email = 'u7' RETURN count(a)",
+            none.clone(),
+            Lowered::WhenIndexed,
+            json!([[1]]),
+        ),
+        (
+            "MATCH (a:User)-[r:FOLLOWS]->(b:User) WHERE a.region = 'eu' AND b.email = 'u7' \
+             RETURN count(r), count(*)",
+            none.clone(),
+            Lowered::WhenIndexed,
+            json!([[1, 1]]),
+        ),
         // Row mode decides how often an undirected pattern matches a self-loop.
         (
             "MATCH (a:User)-[:FOLLOWS]-(b) RETURN count(*)",
@@ -465,6 +544,14 @@ async fn lowered_counts_match_row_mode_native_and_sql() {
             ("SELECT count(*) FROM User WHERE age >= 10 AND age < 20", 10),
             ("SELECT count(*) FROM User WHERE region LIKE 'e%'", 21),
             ("SELECT count(email) FROM User", 60),
+            (
+                "SELECT count(*) FROM User a JOIN User b ON b.id = a.follows CROSS JOIN User c",
+                61 * 68,
+            ),
+            (
+                "SELECT count(*) FROM User a JOIN User b ON b.id = a.follows WHERE b.email = 'u7'",
+                1,
+            ),
         ] {
             let response = db.sql(sql::request::Request::new(text)).await.unwrap();
             assert_eq!(response.rows, vec![vec![json!(expected)]], "{text}");
