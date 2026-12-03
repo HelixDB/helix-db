@@ -1623,142 +1623,216 @@ async fn health_counts_the_index_entities_the_worker_holds_back() {
     grpc.close().await.unwrap();
 }
 
-/// A duplicate unique value is a definitive conflict on every transport: HTTP
-/// 409 with `retryable: false`, gRPC `FAILED_PRECONDITION` with the public
-/// code, and a Cypher 409. None of the rejected writes commits anything.
+/// A duplicate unique node or edge value is a definitive conflict on every
+/// transport: HTTP 409 with `retryable: false`, gRPC `FAILED_PRECONDITION`
+/// with the public code, and a Cypher 409. None of the rejected writes
+/// commits anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn duplicate_unique_values_are_definitive_conflicts_on_every_transport() {
-    let db = fresh_database("transport-unique-conflict").await;
-    let receipt = write_retrying(&db, || {
-        QueryRequest::write(
-            batch::write_batch()
-                .var_as(
-                    "index",
-                    traversal::g().create_index_if_not_exists(IndexSpec::node_unique_equality(
-                        "User", "email",
-                    )),
-                )
-                .returning(["index"]),
-        )
-    })
-    .await;
-    let operation = operation_id(&receipt).expect("the unique index build was accepted");
-    tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            let status = db
-                .query(QueryRequest::read(
-                    batch::read_batch()
-                        .var_as("status", traversal::g().get_index_operation(&operation))
-                        .returning(["status"]),
-                ))
-                .await
-                .unwrap();
-            match status["status"]["status"].as_str() {
-                Some("succeeded") => break,
-                Some("queued" | "running") => tokio::time::sleep(Duration::from_millis(10)).await,
-                other => panic!("the unique index build did not succeed: {other:?}"),
+    for element in [
+        helix_planner::catalog::ElementKind::Node,
+        helix_planner::catalog::ElementKind::Edge,
+    ] {
+        let db = fresh_database(&format!("transport-unique-conflict-{element}")).await;
+        let spec = match element {
+            helix_planner::catalog::ElementKind::Node => {
+                IndexSpec::node_unique_equality("User", "email")
             }
-        }
-    })
-    .await
-    .expect("the unique index activates");
-    let add_user = |name: &str| {
-        QueryRequest::write(
-            batch::write_batch()
-                .var_as(
-                    "user",
-                    traversal::g().add_n(
-                        "User",
-                        vec![
-                            (
-                                "email",
-                                helix_ast::value::PropertyInput::from("taken@example.com"),
-                            ),
-                            ("name", helix_ast::value::PropertyInput::from(name)),
-                        ],
-                    ),
-                )
-                .returning(["user"]),
-        )
-    };
-    write_retrying(&db, || add_user("first")).await;
-    let users = || async {
-        db.query(QueryRequest::read(
-            batch::read_batch()
-                .var_as("count", traversal::g().n_with_label("User").count())
-                .returning(["count"]),
-        ))
-        .await
-        .unwrap()["count"]
-            .clone()
-    };
-
-    let router = http::router(ServerState::new(
-        Arc::clone(&db),
-        None,
-        crate::StorageConfig::Memory,
-    ));
-    let response = router
-        .clone()
-        .oneshot(
-            HttpRequest::post("/v2/query")
-                .header("content-type", "application/json")
-                .body(Body::from(simd_json::to_vec(&add_user("http")).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    let body: serde_json::Value = serde_json::from_slice(
-        &to_bytes(response.into_body(), MAX_QUERY_BODY_BYTES)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(body["error"], "unique_constraint_violation");
-    assert_eq!(body["retryable"], false);
-    assert!(!body["msg"].as_str().unwrap().contains("taken@example.com"));
-
-    let response = router
-        .oneshot(
-            HttpRequest::post("/v2/cypher")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&db::cypher::Request::new(
-                        "CREATE (:User {email: 'taken@example.com', name: 'cypher'})",
+            helix_planner::catalog::ElementKind::Edge => {
+                IndexSpec::edge_unique_equality("PAID", "email")
+            }
+        };
+        let receipt = write_retrying(&db, || {
+            QueryRequest::write(
+                batch::write_batch()
+                    .var_as(
+                        "index",
+                        traversal::g().create_index_if_not_exists(spec.clone()),
+                    )
+                    .returning(["index"]),
+            )
+        })
+        .await;
+        let operation = operation_id(&receipt).expect("the unique index build was accepted");
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let status = db
+                    .query(QueryRequest::read(
+                        batch::read_batch()
+                            .var_as("status", traversal::g().get_index_operation(&operation))
+                            .returning(["status"]),
                     ))
-                    .unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    let body: serde_json::Value = serde_json::from_slice(
-        &to_bytes(response.into_body(), MAX_QUERY_BODY_BYTES)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(body["error"], "unique_constraint_violation");
-    assert_eq!(body["retryable"], false);
-
-    let mut grpc = GrpcAdapter::start(Arc::clone(&db)).await;
-    let status = grpc
-        .raw_query(QueryJsonRequest {
-            body: simd_json::to_vec(&add_user("grpc")).unwrap().into(),
-            warm_only: false,
-            require_writer: false,
-            await_durable: Some(true),
+                    .await
+                    .unwrap();
+                match status["status"]["status"].as_str() {
+                    Some("succeeded") => break,
+                    Some("queued" | "running") => {
+                        tokio::time::sleep(Duration::from_millis(10)).await
+                    }
+                    other => panic!("the unique index build did not succeed: {other:?}"),
+                }
+            }
         })
         .await
-        .unwrap_err();
-    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
-    assert_eq!(
-        status.metadata().get("helix-error-code").unwrap(),
-        "unique_constraint_violation"
-    );
+        .expect("the unique index activates");
+        let properties = |name: &str| {
+            vec![
+                (
+                    "email",
+                    helix_ast::value::PropertyInput::from("taken@example.com"),
+                ),
+                ("name", helix_ast::value::PropertyInput::from(name)),
+            ]
+        };
+        let add: Box<dyn Fn(&str) -> QueryRequest> = match element {
+            helix_planner::catalog::ElementKind::Node => Box::new(move |name| {
+                QueryRequest::write(
+                    batch::write_batch()
+                        .var_as("user", traversal::g().add_n("User", properties(name)))
+                        .returning(["user"]),
+                )
+            }),
+            helix_planner::catalog::ElementKind::Edge => {
+                let accounts = write_retrying(&db, || {
+                    QueryRequest::write(
+                        batch::write_batch()
+                            .var_as(
+                                "accounts",
+                                traversal::g()
+                                    .add_n(
+                                        "Account",
+                                        Vec::<(&str, helix_ast::value::PropertyInput)>::new(),
+                                    )
+                                    .id(),
+                            )
+                            .var_as(
+                                "more",
+                                traversal::g()
+                                    .add_n(
+                                        "Account",
+                                        Vec::<(&str, helix_ast::value::PropertyInput)>::new(),
+                                    )
+                                    .id(),
+                            )
+                            .returning(["accounts", "more"]),
+                    )
+                })
+                .await;
+                let from = accounts["accounts"][0].as_u64().unwrap();
+                let to = accounts["more"][0].as_u64().unwrap();
+                Box::new(move |name| {
+                    QueryRequest::write(
+                        batch::write_batch()
+                            .var_as(
+                                "paid",
+                                traversal::g().n(helix_ast::graph::NodeRef::id(from)).add_e(
+                                    "PAID",
+                                    helix_ast::graph::NodeRef::id(to),
+                                    properties(name),
+                                ),
+                            )
+                            .returning(["paid"]),
+                    )
+                })
+            }
+        };
+        write_retrying(&db, || add("first")).await;
+        let held = || async {
+            let counted = match element {
+                helix_planner::catalog::ElementKind::Node => {
+                    traversal::g().n_with_label("User").count()
+                }
+                helix_planner::catalog::ElementKind::Edge => {
+                    traversal::g().e_with_label("PAID").count()
+                }
+            };
+            db.query(QueryRequest::read(
+                batch::read_batch()
+                    .var_as("count", counted)
+                    .returning(["count"]),
+            ))
+            .await
+            .unwrap()["count"]
+                .clone()
+        };
 
-    assert_eq!(users().await, serde_json::json!(1));
-    grpc.close().await.unwrap();
+        let router = http::router(ServerState::new(
+            Arc::clone(&db),
+            None,
+            crate::StorageConfig::Memory,
+        ));
+        let response = router
+            .clone()
+            .oneshot(
+                HttpRequest::post("/v2/query")
+                    .header("content-type", "application/json")
+                    .body(Body::from(simd_json::to_vec(&add("http")).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{element}");
+        let body: serde_json::Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), MAX_QUERY_BODY_BYTES)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["error"], "unique_constraint_violation");
+        assert_eq!(body["retryable"], false);
+        let message = body["msg"].as_str().unwrap();
+        assert!(!message.contains("taken@example.com"), "{message}");
+        assert!(
+            message.contains(&format!("existing {element} ")),
+            "{message}"
+        );
+
+        let cypher = match element {
+            helix_planner::catalog::ElementKind::Node => {
+                "CREATE (:User {email: 'taken@example.com', name: 'cypher'})"
+            }
+            helix_planner::catalog::ElementKind::Edge => {
+                "CREATE (:Account)-[:PAID {email: 'taken@example.com', name: 'cypher'}]->(:Account)"
+            }
+        };
+        let response = router
+            .oneshot(
+                HttpRequest::post("/v2/cypher")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&db::cypher::Request::new(cypher)).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{element}");
+        let body: serde_json::Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), MAX_QUERY_BODY_BYTES)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["error"], "unique_constraint_violation");
+        assert_eq!(body["retryable"], false);
+
+        let mut grpc = GrpcAdapter::start(Arc::clone(&db)).await;
+        let status = grpc
+            .raw_query(QueryJsonRequest {
+                body: simd_json::to_vec(&add("grpc")).unwrap().into(),
+                warm_only: false,
+                require_writer: false,
+                await_durable: Some(true),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{element}");
+        assert_eq!(
+            status.metadata().get("helix-error-code").unwrap(),
+            "unique_constraint_violation"
+        );
+
+        assert_eq!(held().await, serde_json::json!(1), "{element}");
+        grpc.close().await.unwrap();
+    }
 }

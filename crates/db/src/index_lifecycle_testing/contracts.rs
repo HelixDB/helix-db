@@ -1604,89 +1604,114 @@ pub(super) async fn run_mutations() {
     run_partitioned_search_edge_tenant_moves().await;
 }
 
-/// Proves a duplicate written at the activation boundary of a unique build
-/// fails at write time, leaving no delta, and the build still activates.
-/// A duplicate already in the source blocks, repairs, and retries in
-/// `run_secondary_mutation_interleaving`.
+/// Proves a duplicate written at the activation boundary of a unique node or
+/// edge build fails at write time, leaving no delta, and the build still
+/// activates. A duplicate already in the source blocks, repairs, and retries
+/// in `run_secondary_mutation_interleaving`.
 async fn run_unique_activation_conflict_rejection() {
-    let db = HelixDB::open_for_index_lifecycle_testing(
-        HelixDbSource::InMemory {
-            database: "index-lifecycle-unique-activation-conflict".to_string(),
-        },
-        contract_config(),
-        LifecycleTestScheduling::Explicit,
-    )
-    .await
-    .expect("unique activation-conflict writer opens");
-    let controller = LifecycleTestController::new();
-    let scope = DataScope::LegacyUnscoped;
-    let entity_ids = allocate_node_ids(&db, 2).await;
-    let duplicate = "activation-duplicate";
-    let first = vec![
-        Property::string("$label", "ActivationUnique"),
-        Property::string("value", duplicate),
-    ];
-    let second = vec![
-        Property::string("$label", "ActivationUnique"),
-        Property::string("value", "activation-distinct"),
-    ];
-    put_source(&db, scope, entity_ids.start, &first).await;
-    put_source(&db, scope, entity_ids.start + 1, &second).await;
-    let definition: ValidatedDynamicIndexDefinition =
-        SecondaryIndexDefinition::node_unique_equality("ActivationUnique", "value")
-            .expect("activation unique definition validates")
-            .try_into()
-            .expect("activation unique definition converts");
-    let IndexDdlReceipt::Accepted { operation_id, .. } = controller
-        .create_index(
-            &db,
-            scope,
-            definition.clone(),
-            ir::IndexCreateMode::ErrorIfExists,
+    for kind in [IndexElementKind::Node, IndexElementKind::Edge] {
+        let db = HelixDB::open_for_index_lifecycle_testing(
+            HelixDbSource::InMemory {
+                database: format!("index-lifecycle-unique-activation-conflict-{kind:?}"),
+            },
+            contract_config(),
+            LifecycleTestScheduling::Explicit,
         )
         .await
-        .expect("activation unique build is accepted")
-    else {
-        panic!("fresh activation unique build must enqueue");
-    };
-    drive_until_stage(
-        &db,
-        &controller,
-        scope,
-        operation_id,
-        IndexOperationStage::Activate,
-    )
-    .await;
+        .expect("unique activation-conflict writer opens");
+        let controller = LifecycleTestController::new();
+        let scope = DataScope::LegacyUnscoped;
+        let entity_ids = match kind {
+            IndexElementKind::Node => allocate_node_ids(&db, 2).await,
+            IndexElementKind::Edge => allocate_edge_ids(&db, 2).await,
+        };
+        let duplicate = "activation-duplicate";
+        let first = vec![
+            Property::string("$label", "ActivationUnique"),
+            Property::string("value", duplicate),
+        ];
+        let second = vec![
+            Property::string("$label", "ActivationUnique"),
+            Property::string("value", "activation-distinct"),
+        ];
+        for (entity_id, properties) in [(entity_ids.start, &first), (entity_ids.start + 1, &second)]
+        {
+            match kind {
+                IndexElementKind::Node => put_source(&db, scope, entity_id, properties).await,
+                IndexElementKind::Edge => put_edge_source(&db, scope, entity_id, properties).await,
+            }
+        }
+        let definition: ValidatedDynamicIndexDefinition = match kind {
+            IndexElementKind::Node => {
+                SecondaryIndexDefinition::node_unique_equality("ActivationUnique", "value")
+            }
+            IndexElementKind::Edge => {
+                SecondaryIndexDefinition::edge_unique_equality("ActivationUnique", "value")
+            }
+        }
+        .expect("activation unique definition validates")
+        .try_into()
+        .expect("activation unique definition converts");
+        let IndexDdlReceipt::Accepted { operation_id, .. } = controller
+            .create_index(
+                &db,
+                scope,
+                definition.clone(),
+                ir::IndexCreateMode::ErrorIfExists,
+            )
+            .await
+            .expect("activation unique build is accepted")
+        else {
+            panic!("fresh activation unique build must enqueue");
+        };
+        drive_until_stage(
+            &db,
+            &controller,
+            scope,
+            operation_id,
+            IndexOperationStage::Activate,
+        )
+        .await;
 
-    let conflicting = vec![
-        Property::string("$label", "ActivationUnique"),
-        Property::string("value", duplicate),
-    ];
-    assert!(
-        matches!(
-            mutate_source(&db, scope, entity_ids.start + 1, &second, &conflicting).await,
-            Err(HelixDbError::UniqueConstraintViolation { .. })
-        ),
-        "an activation-boundary duplicate fails at write time"
-    );
-    assert_build_deltas_empty(&db, scope, &definition).await;
-    assert!(matches!(
-        drive_to_terminal(&db, &controller, scope, operation_id).await,
-        IndexOperationStatus::Succeeded { .. }
-    ));
-    assert_equality(&db, scope, &definition, duplicate, [entity_ids.start]).await;
-    assert_equality(
-        &db,
-        scope,
-        &definition,
-        "activation-distinct",
-        [entity_ids.start + 1],
-    )
-    .await;
-    assert_build_deltas_empty(&db, scope, &definition).await;
-    db.close()
-        .await
-        .expect("unique activation-conflict writer closes");
+        let conflicting = vec![
+            Property::string("$label", "ActivationUnique"),
+            Property::string("value", duplicate),
+        ];
+        let conflict = match kind {
+            IndexElementKind::Node => {
+                mutate_source(&db, scope, entity_ids.start + 1, &second, &conflicting).await
+            }
+            IndexElementKind::Edge => {
+                mutate_edge_source(&db, scope, entity_ids.start + 1, &second, &conflicting).await
+            }
+        };
+        assert!(
+            matches!(
+                &conflict,
+                Err(HelixDbError::UniqueConstraintViolation { element, .. })
+                    if *element == kind.into()
+            ),
+            "{kind:?}: an activation-boundary duplicate fails at write time: {conflict:?}"
+        );
+        assert_build_deltas_empty(&db, scope, &definition).await;
+        assert!(matches!(
+            drive_to_terminal(&db, &controller, scope, operation_id).await,
+            IndexOperationStatus::Succeeded { .. }
+        ));
+        assert_equality(&db, scope, &definition, duplicate, [entity_ids.start]).await;
+        assert_equality(
+            &db,
+            scope,
+            &definition,
+            "activation-distinct",
+            [entity_ids.start + 1],
+        )
+        .await;
+        assert_build_deltas_empty(&db, scope, &definition).await;
+        db.close()
+            .await
+            .expect("unique activation-conflict writer closes");
+    }
 }
 
 /// Runs late insert, update, and delete races at every family validation boundary.
