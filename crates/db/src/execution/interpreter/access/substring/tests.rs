@@ -451,6 +451,106 @@ async fn candidates_return_exactly_the_rows_of_a_scan() {
     fixture.db.close().await.unwrap();
 }
 
+/// Counts read the rows the row path reads: index candidates when the index
+/// serves the filter, each one verified, so a count is the length of its
+/// rows. The needles are rare: `ERR-9...` is only in pending resources,
+/// `fresh timeout` in rewritten ones, half of them pending, and a stale
+/// document of each rewritten resource still holds its old text.
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_read_the_index_and_count_exactly_the_rows() {
+    let mut fixture = fixture("substring-counts").await;
+    let (source, generation) = index(&mut fixture).await;
+    fixture
+        .db
+        .install_substring_test_indexes(source, [resource_key()]);
+    let shapes = [
+        (
+            resources().where_(Predicate::contains("payload", "refused by")),
+            vec![],
+        ),
+        (
+            resources().where_(Predicate::matches(
+                "payload",
+                GrepPattern::regex(r"ERR-9\d{3}"),
+            )),
+            vec![],
+        ),
+        (
+            resources().where_(Predicate::matches(
+                "payload",
+                GrepPattern::literal_param("needle"),
+            )),
+            vec![("needle", "fresh timeout")],
+        ),
+        (
+            resources().grep("Resource", "payload", GrepPattern::literal("refused by")),
+            vec![],
+        ),
+        (
+            resources().grep(
+                "Resource",
+                "payload",
+                GrepPattern::regex_param("pattern").case_insensitive(),
+            ),
+            vec![("pattern", r"err-9\d{3}")],
+        ),
+    ];
+    for (rows, params) in shapes {
+        let before = generation.opens.load(Ordering::Relaxed);
+        let expected = ids(&read(&fixture.db, rows.clone(), &params).await).len();
+        let read_rows = generation.opens.load(Ordering::Relaxed);
+        assert!(read_rows > before, "rows read the index: {rows:?}");
+        assert!(expected > 0, "{rows:?}");
+        let count = read(&fixture.db, rows.clone().count(), &params).await;
+        assert_eq!(count, serde_json::json!(expected), "{rows:?}");
+        assert!(
+            generation.opens.load(Ordering::Relaxed) > read_rows,
+            "the count reads the index: {rows:?}"
+        );
+        // A window counts within the same rows.
+        let limited = read(&fixture.db, rows.clone().limit(3).count(), &params).await;
+        assert_eq!(limited, serde_json::json!(expected.min(3)), "{rows:?}");
+    }
+    // Pending resources only: every one is counted though no split holds it.
+    let pending = read(
+        &fixture.db,
+        resources()
+            .where_(Predicate::contains("payload", "late timeout"))
+            .count(),
+        &[],
+    )
+    .await;
+    assert_eq!(pending, serde_json::json!(15));
+    fixture.db.close().await.unwrap();
+}
+
+/// Without an Active generation of the planned definition (a build not yet
+/// done, a drop, a recreate) a count verifies its scope, as rows do.
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_without_a_serving_generation_verify_their_scope() {
+    let mut fixture = fixture("substring-counts-fallback").await;
+    let (source, generation) = index(&mut fixture).await;
+    let predicate = || Predicate::contains("payload", "refused by");
+    let scanned = read(&fixture.db, resources().where_(predicate()).count(), &[]).await;
+    fixture
+        .db
+        .install_substring_test_indexes(source.clone(), [resource_key()]);
+    let mut recreated = meta(&resource_key());
+    recreated.index_id = helix_planner::ir::NonEmptyString::new("substring:recreated").unwrap();
+    source.activate(&resource_key(), recreated, Arc::clone(&generation));
+    assert_eq!(
+        read(&fixture.db, resources().where_(predicate()).count(), &[]).await,
+        scanned
+    );
+    source.deactivate(&resource_key());
+    assert_eq!(
+        read(&fixture.db, resources().where_(predicate()).count(), &[]).await,
+        scanned
+    );
+    assert_eq!(generation.opens.load(Ordering::Relaxed), 0);
+    fixture.db.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_small_limit_is_served_by_the_prefix_without_reading_the_index() {
     let mut fixture = fixture("substring-prefix").await;
@@ -537,11 +637,18 @@ async fn a_write_request_verifies_its_scope_and_sees_its_own_writes() {
                     "found",
                     resources().where_(Predicate::contains("payload", "needle qqxx")),
                 )
-                .returning(["created", "found"]),
+                .var_as(
+                    "counted",
+                    resources()
+                        .where_(Predicate::contains("payload", "needle qqxx"))
+                        .count(),
+                )
+                .returning(["created", "found", "counted"]),
         ))
         .await
         .expect("write request succeeds");
     assert_eq!(ids(&created["found"]), ids(&created["created"]));
+    assert_eq!(created["counted"], serde_json::json!(1));
     assert_eq!(generation.opens.load(Ordering::Relaxed), 0);
     fixture.db.close().await.unwrap();
 }
@@ -694,8 +801,16 @@ async fn edge_filters_return_the_rows_of_a_scan() {
             read(&db, calls().where_(predicate.clone()), &[]).await,
             scanned
         );
+        let opens = generation.opens.load(Ordering::Relaxed);
+        assert_eq!(
+            read(&db, calls().where_(predicate.clone()).count(), &[]).await,
+            serde_json::json!(ids(&scanned).len())
+        );
+        assert!(
+            generation.opens.load(Ordering::Relaxed) > opens,
+            "an edge count reads the index: {predicate:?}"
+        );
     }
-    assert!(generation.opens.load(Ordering::Relaxed) > 0);
     db.close().await.unwrap();
 }
 

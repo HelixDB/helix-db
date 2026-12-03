@@ -178,6 +178,28 @@ impl<'a> Program<'a> {
                 apply(input, exec::ExecOp::IndexMembership { plan: plan.clone() })
             }
             C::Grep { input, plan } => apply(input, exec::ExecOp::Grep { plan: plan.clone() }),
+            C::NodeSubstring {
+                scope,
+                query,
+                residual,
+            } => source(exec::ExecAccessPlan::Node(
+                exec::ExecNodeAccessPlan::Substring {
+                    scope: scope.clone(),
+                    query: query.clone(),
+                    residual: residual.clone(),
+                },
+            )),
+            C::EdgeSubstring {
+                scope,
+                query,
+                residual,
+            } => source(exec::ExecAccessPlan::Edge(
+                exec::ExecEdgeAccessPlan::Substring {
+                    scope: scope.clone(),
+                    query: query.clone(),
+                    residual: residual.clone(),
+                },
+            )),
             C::Expand { input, plan } => apply(input, exec::ExecOp::Expand { plan: plan.clone() }),
             C::Order { input, plan } => apply(input, exec::ExecOp::Order { plan: plan.clone() }),
             C::VectorSearch { input, plan } => {

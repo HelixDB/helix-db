@@ -207,10 +207,113 @@ fn every_terminal_over_a_substring_filter_plans() {
     ] {
         assert_eq!(substring_accesses(&plan).len(), 1, "{:?}", plan.steps());
     }
-    // Counts read the scope with the residual: count cursors have no
-    // substring leaf yet.
-    let count = executable_traversal(source().count(), ctx(indexes()));
-    assert!(substring_accesses(&count).is_empty());
+}
+
+/// The count cursor of a plan's one count step.
+fn count_cursor(plan: &ExecutablePlan) -> &crate::exec::ExecCountCursorPlan {
+    let [crate::exec::ExecCountPlan::Stream(stream)] = plan
+        .steps()
+        .iter()
+        .filter_map(|step| match &step.op {
+            ExecOp::Count { plan } => Some(plan.as_ref()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("one streamed count: {:?}", plan.steps());
+    };
+    &stream.cursor
+}
+
+#[test]
+fn counts_read_the_substring_rows_the_row_path_reads() {
+    use crate::exec::ExecCountCursorPlan as C;
+    let resources = || g().n_with_label("Resource");
+    let regex = || GrepPattern::regex(r"ERR-\d{4}");
+    let filters = [
+        (resources().where_(contains()).count(), contains()),
+        (
+            resources()
+                .where_(Predicate::matches("payload", regex()))
+                .count(),
+            Predicate::matches("payload", regex()),
+        ),
+        (
+            resources()
+                .where_(Predicate::matches(
+                    "payload",
+                    GrepPattern::literal_param("needle"),
+                ))
+                .count(),
+            Predicate::matches("payload", GrepPattern::literal_param("needle")),
+        ),
+    ];
+    for (traversal, predicate) in filters {
+        let plan = executable_traversal(traversal, ctx(indexes()));
+        let C::NodeSubstring {
+            scope: crate::exec::ExecNodeSubstringScope::Label(label),
+            residual,
+            ..
+        } = count_cursor(&plan)
+        else {
+            panic!("a substring count: {:?}", plan.steps());
+        };
+        assert_eq!(label.as_ref(), "Resource");
+        assert_eq!(residual.predicate(), &predicate);
+    }
+
+    // A grep step keeps its step over the substring rows.
+    let plan = executable_traversal(
+        resources().grep("Resource", "payload", regex()).count(),
+        ctx(indexes()),
+    );
+    let C::Grep { input, .. } = count_cursor(&plan) else {
+        panic!("a grep count: {:?}", plan.steps());
+    };
+    assert!(
+        matches!(input.as_ref(), C::NodeSubstring { .. }),
+        "{input:?}"
+    );
+
+    // A prefiltered scope is an index set; a window counts within it.
+    let plan = executable_traversal(
+        resources()
+            .where_(Predicate::and(vec![
+                Predicate::eq("tenant", "t0"),
+                contains(),
+            ]))
+            .limit(5)
+            .count(),
+        ctx(indexes()),
+    );
+    assert!(matches!(
+        count_cursor(&plan),
+        C::NodeSubstring {
+            scope: crate::exec::ExecNodeSubstringScope::Set(_),
+            ..
+        }
+    ));
+
+    let plan = executable_traversal(
+        g().e_with_label("CALLS")
+            .where_(Predicate::contains("note", "timeout"))
+            .count(),
+        ctx(indexes()),
+    );
+    assert!(matches!(
+        count_cursor(&plan),
+        C::EdgeSubstring {
+            scope: crate::exec::ExecEdgeSubstringScope::Label(_),
+            ..
+        }
+    ));
+
+    // Without a substring index the count filters the label as before.
+    let plan = executable_traversal(
+        resources().where_(contains()).count(),
+        ctx(IndexCatalogSnapshot::default()),
+    );
+    assert!(matches!(count_cursor(&plan), C::Filter { .. }));
 }
 
 fn all_strings(element: crate::catalog::ElementKind, label: &str) -> IndexCatalogSnapshot {

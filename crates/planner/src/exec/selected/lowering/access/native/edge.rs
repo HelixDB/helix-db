@@ -144,18 +144,9 @@ impl ExecutableDagBuilder<'_> {
             // One access step returns exactly the scope rows the residual
             // accepts, in the scope's order, as `ScanThenFilter` does.
             ir::EdgeAccessPlan::SubstringFilter(filter) => {
-                let scope = match filter.scope().as_ref() {
-                    ir::EdgeAccessPlan::LabelScan { label } => {
-                        exec::ExecEdgeSubstringScope::Label(label.clone())
-                    }
-                    scope => exec::ExecEdgeSubstringScope::Set(
-                        exec::edge_secondary_set(scope)
-                            .expect("a substring scope is a label scan or an index-only set"),
-                    ),
-                };
                 let exec_access = read_limit.apply_to(exec::ExecAccessPlan::Edge(
                     exec::ExecEdgeAccessPlan::Substring {
-                        scope,
+                        scope: exec::ExecEdgeSubstringScope::of(filter.scope().as_ref()),
                         query: filter.query().clone(),
                         residual: filter.residual().clone(),
                     },

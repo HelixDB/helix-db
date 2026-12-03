@@ -512,13 +512,14 @@ fn node_count_plans(
                 window,
             })
         }
-        // Counted as the scan of its scope it is equal to: count cursors
-        // have no substring candidate leaf.
+        // Counted from the rows the row path returns: substring-index
+        // candidates when they cost less than the scope, each verified.
         ir::NodeAccessPlan::SubstringFilter(filter) => {
             exec::ExecCountPlan::Stream(exec::ExecCountStreamPlan {
-                cursor: exec::ExecCountCursorPlan::Filter {
-                    input: Box::new(node_cursor(filter.scope().as_ref(), rule)?),
-                    predicate: filter.residual().clone(),
+                cursor: exec::ExecCountCursorPlan::NodeSubstring {
+                    scope: exec::ExecNodeSubstringScope::of(filter.scope().as_ref()),
+                    query: filter.query().clone(),
+                    residual: filter.residual().clone(),
                 },
                 window,
             })
@@ -639,13 +640,14 @@ fn edge_count_plans(
                 window,
             })
         }
-        // Counted as the scan of its scope it is equal to: count cursors
-        // have no substring candidate leaf.
+        // Counted from the rows the row path returns: substring-index
+        // candidates when they cost less than the scope, each verified.
         ir::EdgeAccessPlan::SubstringFilter(filter) => {
             exec::ExecCountPlan::Stream(exec::ExecCountStreamPlan {
-                cursor: exec::ExecCountCursorPlan::Filter {
-                    input: Box::new(edge_cursor(filter.scope().as_ref(), rule)?),
-                    predicate: filter.residual().clone(),
+                cursor: exec::ExecCountCursorPlan::EdgeSubstring {
+                    scope: exec::ExecEdgeSubstringScope::of(filter.scope().as_ref()),
+                    query: filter.query().clone(),
+                    residual: filter.residual().clone(),
                 },
                 window,
             })
@@ -2124,6 +2126,34 @@ fn cursor_cost(
         exec::ExecCountCursorPlan::Filter { input, .. }
         | exec::ExecCountCursorPlan::Grep { input, .. } => cursor_cost(input, stats, storage)
             .serial(storage.stored_predicate_filter(storage.default_unknown_scan_rows)),
+        // Priced as the scan of its scope it may choose at runtime: the index
+        // only ever spares rows.
+        exec::ExecCountCursorPlan::NodeSubstring { scope, .. } => match scope {
+            exec::ExecNodeSubstringScope::Label(label) => storage.range_scan(
+                stats
+                    .node_label_cardinality
+                    .get(label)
+                    .copied()
+                    .map_or(storage.default_unknown_scan_rows, cost::EstimatedRows::rows),
+            ),
+            exec::ExecNodeSubstringScope::Set(_) => {
+                storage.bitmap_equality_lookup(storage.default_equality_index_rows)
+            }
+        }
+        .serial(storage.stored_predicate_filter(storage.default_unknown_scan_rows)),
+        exec::ExecCountCursorPlan::EdgeSubstring { scope, .. } => match scope {
+            exec::ExecEdgeSubstringScope::Label(label) => storage.range_scan(
+                stats
+                    .edge_label_cardinality
+                    .get(label)
+                    .copied()
+                    .map_or(storage.default_unknown_scan_rows, cost::EstimatedRows::rows),
+            ),
+            exec::ExecEdgeSubstringScope::Set(_) => {
+                storage.bitmap_equality_lookup(storage.default_equality_index_rows)
+            }
+        }
+        .serial(storage.stored_predicate_filter(storage.default_unknown_scan_rows)),
         exec::ExecCountCursorPlan::IndexMembership { input, plan } => {
             // A count cursor proves no bound on its input and prices every
             // operator at the unknown-input default; an index set holds the
@@ -2215,6 +2245,8 @@ fn count_id_set(cursor: &exec::ExecCountCursorPlan) -> bool {
             | C::Filter { .. }
             | C::IndexMembership { .. }
             | C::Grep { .. }
+            | C::NodeSubstring { .. }
+            | C::EdgeSubstring { .. }
             | C::Window { .. }
             | C::Order { .. }
             | C::Expand { .. }
