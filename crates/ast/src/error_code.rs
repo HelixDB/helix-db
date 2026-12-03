@@ -181,6 +181,15 @@ pub enum QueryErrorCode {
     InvalidQuery,
     /// The query reads a parameter the request did not bind.
     UnboundParameter,
+    /// A value read at runtime has the wrong type for its use, such as a
+    /// missing, `null` or string operand of arithmetic. The query is invalid
+    /// for this data. Cypher reports the same condition with the same
+    /// `type_error` category.
+    TypeError,
+    /// Integer arithmetic failed at runtime: a zero divisor or a result
+    /// outside the signed 64-bit range. Cypher reports the same condition
+    /// with the same `arithmetic_error` category.
+    ArithmeticError,
     /// The operation requires a writer database handle.
     WriterModeRequired,
     /// The operation requires a standalone reader database handle.
@@ -386,7 +395,9 @@ impl QueryErrorCode {
             | Self::InvalidVectorComponent
             | Self::VectorComponentMagnitudeExceeded
             | Self::ZeroNormCosineVector
-            | Self::InvalidGrepPattern => QueryFailureClass::InvalidRequest,
+            | Self::InvalidGrepPattern
+            | Self::TypeError
+            | Self::ArithmeticError => QueryFailureClass::InvalidRequest,
             Self::InternalPlannerError
             | Self::UnsupportedEdgeAllTarget
             | Self::NonLiteralIndexExpression
@@ -536,6 +547,8 @@ impl QueryErrorCode {
         Self::InvalidVectorConfiguration,
         Self::InvalidQuery,
         Self::UnboundParameter,
+        Self::TypeError,
+        Self::ArithmeticError,
         Self::WriterModeRequired,
         Self::ReaderModeRequired,
         Self::IndexAlreadyExists,
@@ -636,6 +649,8 @@ impl QueryErrorCode {
             Self::InvalidVectorConfiguration => "invalid_vector_configuration",
             Self::InvalidQuery => "invalid_query",
             Self::UnboundParameter => "unbound_parameter",
+            Self::TypeError => "type_error",
+            Self::ArithmeticError => "arithmetic_error",
             Self::WriterModeRequired => "writer_mode_required",
             Self::ReaderModeRequired => "reader_mode_required",
             Self::IndexAlreadyExists => "index_already_exists",
@@ -774,6 +789,8 @@ mod tests {
             (QueryErrorCode::IndexNotFound, Class::NotFound),
             (QueryErrorCode::UnboundParameter, Class::InvalidRequest),
             (QueryErrorCode::InvalidGrepPattern, Class::InvalidRequest),
+            (QueryErrorCode::TypeError, Class::InvalidRequest),
+            (QueryErrorCode::ArithmeticError, Class::InvalidRequest),
             (
                 QueryErrorCode::InvalidVectorDimension,
                 Class::InvalidRequest,
