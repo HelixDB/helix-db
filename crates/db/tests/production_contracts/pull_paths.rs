@@ -1125,7 +1125,7 @@ async fn indexed_windows_follow_range_order_and_equality_membership() {
             )
             .await
             .expect_err("an invalid runtime bound fails the request");
-        assert_eq!(error.error_code(), QueryErrorCode::ArithmeticError);
+        assert_eq!(error.error_code(), QueryErrorCode::InvalidQuery);
         assert_eq!(error.to_string(), expected);
     }
     db.close().await.expect("indexed-window fixture closes");
