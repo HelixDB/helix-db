@@ -155,49 +155,54 @@ impl<'db> ExecutionContext<'db> {
                     }
                     U::Negate => {
                         if let Some(value) = value.as_i64() {
-                            return value.checked_neg().map(DbPropertyValue::I64).ok_or(
-                                EvaluationError::IntegerOverflow {
+                            let Some(negated) = value.checked_neg() else {
+                                return Err(EvaluationError::IntegerOverflow {
                                     operation: IntegerOperation::Negation,
                                 }
-                                .into(),
-                            );
+                                .into());
+                            };
+                            return Ok(DbPropertyValue::I64(negated));
                         }
-                        let found = value.type_name();
-                        value
-                            .as_f64()
-                            .map(|value| DbPropertyValue::F64(-value))
-                            .ok_or(
-                                EvaluationError::OperandType {
-                                    operand: EvaluationOperand::Negation,
-                                    found,
-                                }
-                                .into(),
-                            )
+                        let Some(value) = value.as_f64() else {
+                            return Err(EvaluationError::OperandType {
+                                operand: EvaluationOperand::Negation,
+                                found: value.type_name(),
+                            }
+                            .into());
+                        };
+                        Ok(DbPropertyValue::F64(-value))
                     }
                 }
             }
             E::Binary(operation, left, right) => {
                 let left = Box::pin(self.eval_resolved(row, left, resolver)).await?;
                 if *operation == B::IntegerRemainder {
-                    let left = left.as_i64().ok_or(EvaluationError::OperandType {
-                        operand: EvaluationOperand::RemainderLeft,
-                        found: left.type_name(),
-                    })?;
+                    let Some(dividend) = left.as_i64() else {
+                        return Err(EvaluationError::OperandType {
+                            operand: EvaluationOperand::RemainderLeft,
+                            found: left.type_name(),
+                        }
+                        .into());
+                    };
                     let right = Box::pin(self.eval_resolved(row, right, resolver)).await?;
-                    let right = right.as_i64().ok_or(EvaluationError::OperandType {
-                        operand: EvaluationOperand::RemainderRight,
-                        found: right.type_name(),
-                    })?;
-                    if right == 0 {
+                    let Some(divisor) = right.as_i64() else {
+                        return Err(EvaluationError::OperandType {
+                            operand: EvaluationOperand::RemainderRight,
+                            found: right.type_name(),
+                        }
+                        .into());
+                    };
+                    if divisor == 0 {
                         return Err(EvaluationError::ZeroDivisor.into());
                     }
                     // Only `i64::MIN % -1` overflows once the divisor is nonzero.
-                    return left.checked_rem(right).map(DbPropertyValue::I64).ok_or(
-                        EvaluationError::IntegerOverflow {
+                    let Some(remainder) = dividend.checked_rem(divisor) else {
+                        return Err(EvaluationError::IntegerOverflow {
                             operation: IntegerOperation::Remainder,
                         }
-                        .into(),
-                    );
+                        .into());
+                    };
+                    return Ok(DbPropertyValue::I64(remainder));
                 }
                 let right = Box::pin(self.eval_resolved(row, right, resolver)).await?;
                 Ok(match operation {

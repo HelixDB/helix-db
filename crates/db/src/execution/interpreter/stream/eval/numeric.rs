@@ -10,14 +10,21 @@ impl<'db> ExecutionContext<'db> {
         right: DbPropertyValue,
         op: impl FnOnce(f64, f64) -> f64,
     ) -> Result<DbPropertyValue> {
-        let numeric = |value: DbPropertyValue, operand| {
-            value.as_f64().ok_or(EvaluationError::OperandType {
-                operand,
-                found: value.type_name(),
-            })
+        // Each error is built only on the failing row: this runs per row.
+        let Some(left_number) = left.as_f64() else {
+            return Err(EvaluationError::OperandType {
+                operand: EvaluationOperand::ArithmeticLeft,
+                found: left.type_name(),
+            }
+            .into());
         };
-        let left = numeric(left, EvaluationOperand::ArithmeticLeft)?;
-        let right = numeric(right, EvaluationOperand::ArithmeticRight)?;
-        Ok(DbPropertyValue::F64(op(left, right)))
+        let Some(right_number) = right.as_f64() else {
+            return Err(EvaluationError::OperandType {
+                operand: EvaluationOperand::ArithmeticRight,
+                found: right.type_name(),
+            }
+            .into());
+        };
+        Ok(DbPropertyValue::F64(op(left_number, right_number)))
     }
 }

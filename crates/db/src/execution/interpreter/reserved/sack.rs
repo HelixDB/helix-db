@@ -74,14 +74,15 @@ fn add_sack_value(
             .ok_or_else(|| non_numeric_sack_error(EvaluationOperand::SackProperty, value));
     };
     match (numeric_sack_value(sack), numeric_sack_value(value)) {
-        (Some(SackNumber::I64(left)), Some(SackNumber::I64(right))) => {
-            left.checked_add(right).map(DbPropertyValue::I64).ok_or(
+        (Some(SackNumber::I64(left)), Some(SackNumber::I64(right))) => left
+            .checked_add(right)
+            .map(DbPropertyValue::I64)
+            .ok_or_else(|| {
                 EvaluationError::IntegerOverflow {
                     operation: IntegerOperation::SackAdd,
                 }
-                .into(),
-            )
-        }
+                .into()
+            }),
         (Some(left), Some(right)) => Ok(DbPropertyValue::F64(left.as_f64() + right.as_f64())),
         (None, _) => Err(non_numeric_sack_error(EvaluationOperand::CurrentSack, sack)),
         (_, None) => Err(non_numeric_sack_error(
