@@ -563,6 +563,36 @@ impl<'db> ExecutionContext<'db> {
         )
     }
 
+    /// Where the store this request reads files its label rows, as
+    /// [`Self::lookup_neighbors_by_label`] reads them.
+    pub(in crate::execution::interpreter) fn label_row_layout(
+        &self,
+    ) -> Result<crate::index_lifecycle::repository::LabelRowLayout> {
+        if let Some(active) = self.active_write_tx() {
+            return Ok(active.txn.compatibility().label_rows());
+        }
+        if let Some(view) = self.request_read_view() {
+            return Ok(view.compatibility().label_rows());
+        }
+        outside_request_view!(
+            relaxed: {
+                Ok(match self.db.storage() {
+                    HelixStorage::Reader(_) => {
+                        self.db.reader_storage_compatibility_for_tests().label_rows()
+                    }
+                    HelixStorage::Writer(writer) => {
+                        crate::index_lifecycle::repository::LiveView::writer(writer.db())
+                            .compatibility()
+                            .label_rows()
+                    }
+                })
+            },
+            closed: Err(HelixDbError::InvariantViolation(
+                "label row layout escaped its request read view".to_string(),
+            )),
+        )
+    }
+
     /// Opposite endpoints of `node_id`'s `label` edges in `direction`.
     pub(in crate::execution::interpreter) async fn lookup_neighbors_by_label(
         &self,

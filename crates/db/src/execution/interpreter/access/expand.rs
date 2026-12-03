@@ -3,70 +3,170 @@
 //! This module owns traversal expansion from current node rows to neighboring
 //! node rows or concrete edge rows. Access dispatch and index/search lookup stay
 //! in sibling modules.
+//!
+//! Contract: [`ExecutionContext::expansion_batch`] expands a batch of parents
+//! exactly as expanding each alone would, in parent order and each parent's
+//! neighbour order, while reading the batch's stored rows together: one
+//! adjacency, label or endpoint row per distinct parent, then one edge pair
+//! row per distinct pair. Rows of nearby IDs are read by one forward scan,
+//! rows of scattered IDs by concurrent point gets (see [`Spread`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use futures::{FutureExt as _, StreamExt as _};
+use bytes::Bytes;
+use futures::{StreamExt as _, TryStreamExt as _};
 use helix_planner::ir;
 
 use super::super::*;
 use crate::encoding::keys;
-#[cfg(test)]
+use crate::encoding::keys::indexes::EdgeDirection;
 use crate::encoding::v2::values;
 use crate::query_resources::adjacency;
 use crate::query_resources::bitmap;
 
-/// Parents one expansion window reads before dropping them: a record batch.
-const EXPANSION_WINDOW_ROWS: usize = helix_planner::cost::RECORD_BATCH_ROWS as usize;
+/// Most parents one expansion batch reads together. Node and edge rows lie in
+/// ID order, so the larger a batch of unordered parents, the closer its IDs.
+pub(in crate::execution::interpreter) const EXPANSION_BATCH_ROWS: usize = 1024;
+
+/// Largest average distance between the sorted IDs of one read at which one
+/// forward scan reads their rows. Node and edge IDs are allocated in order,
+/// so the rows between nearby IDs are few: the scan steps over them, about a
+/// row or two per ID, within the entries a sorted read steps over before it
+/// seeks. Farther apart, it would seek per key, which costs more than the
+/// point get that replaces it.
+pub(super) const DENSE_ID_GAP: u64 = 8;
+
+/// How the keys of one read lie in the keyspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spread {
+    /// Close together: one forward scan reads them (see
+    /// [`ExecutionContext::read_sorted`]).
+    Dense,
+    /// Far apart: concurrent point gets read them, up to the request's shared
+    /// index-read allowance.
+    Sparse,
+}
+
+impl Spread {
+    /// The spread of `count` keys whose leading IDs run from `first` to
+    /// `last`, both inclusive.
+    fn of(first: u64, last: u64, count: usize) -> Self {
+        let gaps = u64::try_from(count.saturating_sub(1)).unwrap_or(u64::MAX);
+        if gaps > 0 && last.saturating_sub(first) <= gaps.saturating_mul(DENSE_ID_GAP) {
+            Self::Dense
+        } else {
+            Self::Sparse
+        }
+    }
+}
+
+/// How a keyspace stores its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    /// As merge operands: adjacency, label and pair rows. A multi-get
+    /// restarts every merge it meets as a point get, so scattered keys take
+    /// concurrent point gets, which resolve each merge chain in one pass.
+    Merged,
+    /// As whole values: edge endpoints. Scattered keys take one multi-get.
+    Whole,
+}
+
+/// Stored rows of a batch's distinct items, in ascending item order.
+struct Rows<T> {
+    items: Vec<T>,
+    values: Vec<Option<Bytes>>,
+}
+
+impl<T: Ord> Rows<T> {
+    fn get(&self, item: &T) -> Option<&Bytes> {
+        let position = self.items.binary_search(item).ok()?;
+        self.values[position].as_ref()
+    }
+}
+
+/// A batch's neighbor rows, as one expansion reads them.
+enum NeighborRows {
+    /// Adjacency rows, of edges with any label, of which the expansion takes
+    /// `direction`.
+    Any {
+        rows: Rows<u64>,
+        direction: ir::ExpandDirection,
+    },
+    /// Label rows of each read direction.
+    Labeled {
+        outgoing: Option<Rows<u64>>,
+        incoming: Option<Rows<u64>>,
+    },
+}
+
+/// One node's decoded neighbor rows, admitted while held.
+enum Neighbors {
+    /// No stored row.
+    Absent,
+    /// Its adjacency row, of which the expansion takes `direction`.
+    Adjacency {
+        edges: adjacency::Adjacency,
+        direction: ir::ExpandDirection,
+    },
+    /// Its label rows of each read direction.
+    Labeled {
+        outgoing: Option<bitmap::Bitmap>,
+        incoming: Option<bitmap::Bitmap>,
+    },
+}
+
+impl Neighbors {
+    /// Targets of the node's outgoing edges, when the expansion reads them.
+    fn outgoing(&self) -> Option<&roaring::RoaringTreemap> {
+        match self {
+            Self::Absent => None,
+            Self::Adjacency { edges, direction } => {
+                (*direction != ir::ExpandDirection::In).then_some(&edges.nxts_out)
+            }
+            Self::Labeled { outgoing, .. } => outgoing.as_deref(),
+        }
+    }
+
+    /// Sources of the node's incoming edges, when the expansion reads them.
+    fn incoming(&self) -> Option<&roaring::RoaringTreemap> {
+        match self {
+            Self::Absent => None,
+            Self::Adjacency { edges, direction } => {
+                (*direction != ir::ExpandDirection::Out).then_some(&edges.nxts_in)
+            }
+            Self::Labeled { incoming, .. } => incoming.as_deref(),
+        }
+    }
+}
 
 impl<'db> ExecutionContext<'db> {
     /// Expands every input row, in parent order and each parent's neighbour
     /// order.
     ///
-    /// Parents' neighbour reads overlap, up to the request's shared index-read
-    /// budget, so a cold scope of many parents waits for a few reads in turn
-    /// rather than one per parent. Each parent keeps its own point reads:
-    /// adjacency values are merge operands, which SlateDB resolves one key at
-    /// a time even inside a multi-get. Parents are taken a record batch at a
-    /// time and dropped once expanded, so the input is freed as the output
-    /// grows. The first failing parent in order fails the expansion.
+    /// Parents are taken a batch at a time and dropped once expanded, so the
+    /// input is freed as the output grows. Each batch reads its rows
+    /// together (see [`Self::expansion_batch`]). The first failing parent in
+    /// order fails the expansion.
     pub(in crate::execution::interpreter) async fn expand(
         &self,
         input: ExecutionValue,
         plan: &ir::ExpandPlan,
     ) -> Result<ExecutionValue> {
-        let this = self;
-        let mut rows = this.stream_rows(input, "expand")?.into_iter();
+        let mut rows = self.stream_rows(input, "expand")?.into_iter();
         let label = match plan.output {
             ir::ExpandOutput::Nodes => None,
-            ir::ExpandOutput::Edges => this.edge_output_label(&plan.label).await?,
+            ir::ExpandOutput::Edges => self.edge_output_label(&plan.label).await?,
         };
-        let label = label.as_ref();
         let mut expanded = Vec::new();
         loop {
-            let window = rows
-                .by_ref()
-                .take(EXPANSION_WINDOW_ROWS)
-                .collect::<Vec<_>>();
+            let window = rows.by_ref().take(EXPANSION_BATCH_ROWS).collect::<Vec<_>>();
             if window.is_empty() {
                 return Ok(ExecutionValue::Stream(expanded));
             }
-            let mut parents = this.read_children(
-                window.iter().collect(),
-                super::PARALLEL_INDEX_READS,
-                |row, _| {
-                    async move {
-                        this.expansion_ids(row, plan, label)
-                            .await
-                            .map(|ids| (row, ids))
-                    }
-                    .boxed()
-                },
-            );
-            while let Some(parent) = parents.next().await {
-                let (row, ids) = parent?;
-                for id in ids {
-                    this.check_execution_deadline()?;
+            let parents = self.expansion_batch(&window, plan, label.as_ref()).await?;
+            for (row, ids) in window.iter().zip(parents) {
+                for id in ids? {
+                    self.check_execution_deadline()?;
                     let mut next = row.clone();
                     next.set_current(match plan.output {
                         ir::ExpandOutput::Nodes => ElementRef::Node(id),
@@ -99,81 +199,145 @@ impl<'db> ExecutionContext<'db> {
         .await
     }
 
-    /// Prepares only one parent's ordered identifiers. Edge order requires every
-    /// neighbor pair for this parent; rows and subsequent parents remain lazy.
-    pub(in crate::execution::interpreter) async fn expansion_ids(
+    /// Expands each of `rows` as expanding it alone would: the IDs it expands
+    /// to in order, or the error decoding one of its stored rows raises.
+    ///
+    /// A node parent expands to its neighbors (node output) or the IDs of its
+    /// edges (edge output) in the plan's direction and label, ascending and
+    /// without repeats. An edge parent expands to its endpoint in the plan's
+    /// direction, both endpoints keeping the path's order; edge output takes
+    /// node parents only. Other rows, absent elements and an absent edge
+    /// label expand to nothing.
+    ///
+    /// Each distinct stored row the batch needs is read once, and all of one
+    /// kind together. A storage error fails the whole batch.
+    pub(in crate::execution::interpreter) async fn expansion_batch(
         &self,
-        row: &ExecutionRow,
+        rows: &[ExecutionRow],
         plan: &ir::ExpandPlan,
         label: Option<&EdgeOutputExpansionLabel<'_>>,
-    ) -> Result<std::vec::IntoIter<u64>> {
+    ) -> Result<Vec<Result<Vec<u64>>>> {
         self.check_execution_deadline()?;
         #[cfg(test)]
         self.pull_work
             .expansion_parents
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(rows.len(), std::sync::atomic::Ordering::Relaxed);
+        let nodes = rows
+            .iter()
+            .filter_map(|row| match row.current {
+                Some(ElementRef::Node(id)) => Some(id),
+                Some(ElementRef::Edge(_)) | None => None,
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
         match plan.output {
             ir::ExpandOutput::Nodes => {
-                let ids = match row.current.as_ref() {
-                    Some(ElementRef::Node(node_id)) => match &plan.label {
-                        ir::ExpandLabelPlan::Any => {
-                            self.expand_any_edges(*node_id, plan.direction).await?
-                        }
-                        ir::ExpandLabelPlan::Label(label) => {
-                            self.expand_labeled_edges(*node_id, plan.direction, label)
-                                .await?
-                        }
-                    },
-                    Some(ElementRef::Edge(edge_id)) => {
-                        let Some((from, to)) = self.get_edge_endpoints(*edge_id).await? else {
-                            return Ok(Vec::new().into_iter());
-                        };
-                        match plan.direction {
-                            ir::ExpandDirection::Out => vec![to],
-                            ir::ExpandDirection::In => vec![from],
-                            ir::ExpandDirection::Both => {
-                                let previous_node =
-                                    row.path.elements().iter().rev().find_map(|element| {
-                                        match element {
-                                            ElementRef::Node(id) => Some(*id),
-                                            ElementRef::Edge(_) => None,
-                                        }
-                                    });
-                                match previous_node {
-                                    Some(previous) if previous == from => vec![to],
-                                    Some(previous) if previous == to => vec![from],
-                                    _ if from == to => vec![from],
-                                    _ => vec![from, to],
+                let edges = rows
+                    .iter()
+                    .filter_map(|row| match row.current {
+                        Some(ElementRef::Edge(id)) => Some(id),
+                        Some(ElementRef::Node(_)) | None => None,
+                    })
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                let neighbors = self
+                    .read_neighbor_rows(nodes, plan.direction, &plan.label)
+                    .await?;
+                let endpoints = self
+                    .read_rows_by_id(edges, Stored::Whole, |id| {
+                        Some(self.storage_key(keys::DataKeyKind::EdgeEndpoints(
+                            keys::EdgeEndpointsKey::new(id),
+                        )))
+                    })
+                    .await?;
+                Ok(rows
+                    .iter()
+                    .map(|row| match row.current {
+                        Some(ElementRef::Node(id)) => {
+                            let neighbors = self.decode_neighbors(&neighbors, id)?;
+                            Ok(match (neighbors.outgoing(), neighbors.incoming()) {
+                                (Some(outgoing), Some(incoming)) => {
+                                    (outgoing | incoming).into_iter().collect()
                                 }
-                            }
+                                (Some(ids), None) | (None, Some(ids)) => ids.iter().collect(),
+                                (None, None) => Vec::new(),
+                            })
                         }
-                    }
-                    None => return Ok(Vec::new().into_iter()),
-                };
-                Ok(ids.into_iter())
+                        Some(ElementRef::Edge(id)) => {
+                            let Some(value) = endpoints.get(&id) else {
+                                return Ok(Vec::new());
+                            };
+                            let value = values::edge_endpoints::EdgeEndpointsValue::decode(value)?;
+                            Ok(edge_endpoint_ids(
+                                row,
+                                value.source(),
+                                value.target(),
+                                plan.direction,
+                            ))
+                        }
+                        None => Ok(Vec::new()),
+                    })
+                    .collect())
             }
             ir::ExpandOutput::Edges => {
-                let Some(ElementRef::Node(node_id)) = row.current.as_ref() else {
-                    return Ok(Vec::new().into_iter());
+                let Some(label) = label else {
+                    return Ok(rows.iter().map(|_| Ok(Vec::new())).collect());
                 };
-                let ids = match label {
-                    None => return Ok(Vec::new().into_iter()),
-                    Some(EdgeOutputExpansionLabel::Any) => {
-                        self.expand_any_edge_ids(*node_id, plan.direction, 512)
-                            .await?
-                    }
-                    Some(EdgeOutputExpansionLabel::Label { label, edge_ids }) => {
-                        self.expand_labeled_edge_ids(
-                            *node_id,
-                            plan.direction,
-                            label,
-                            Some(edge_ids),
-                            512,
-                        )
-                        .await?
-                    }
+                let (label_plan, filter) = match label {
+                    EdgeOutputExpansionLabel::Any => (&ir::ExpandLabelPlan::Any, None),
+                    EdgeOutputExpansionLabel::Label { label, edge_ids } => (
+                        &ir::ExpandLabelPlan::Label((*label).clone()),
+                        Some(edge_ids),
+                    ),
                 };
-                Ok(ids.into_iter().collect::<Vec<_>>().into_iter())
+                let neighbors = self
+                    .read_neighbor_rows(nodes.clone(), plan.direction, label_plan)
+                    .await?;
+                // The neighbors of each node whose rows decode.
+                let decoded = nodes
+                    .iter()
+                    .filter_map(|id| Some((*id, self.decode_neighbors(&neighbors, *id).ok()?)))
+                    .collect::<BTreeMap<_, _>>();
+                let both = plan.direction == ir::ExpandDirection::Both;
+                let pairs = decoded
+                    .iter()
+                    .flat_map(|(node, neighbors)| node_pairs(*node, neighbors, both))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                let pair_rows = self.read_pair_rows(pairs).await?;
+                Ok(rows
+                    .iter()
+                    .map(|row| {
+                        let Some(ElementRef::Node(id)) = row.current else {
+                            return Ok(Vec::new());
+                        };
+                        let Some(neighbors) = decoded.get(&id) else {
+                            // Decoding the rows that failed again raises their error.
+                            return Err(self
+                                .decode_neighbors(&neighbors, id)
+                                .err()
+                                .expect("a node's rows decode the same every time"));
+                        };
+                        let mut ids = roaring::RoaringTreemap::new();
+                        for pair in node_pairs(id, neighbors, both) {
+                            let Some(value) = pair_rows.get(&pair) else {
+                                continue;
+                            };
+                            let edges =
+                                bitmap::Bitmap::decode_builtin(value, self.row_memory.as_ref())?;
+                            match filter {
+                                Some(filter) => {
+                                    ids.extend(edges.iter().filter(|edge| filter.contains(*edge)))
+                                }
+                                None => ids.extend(edges.iter()),
+                            }
+                        }
+                        Ok(ids.into_iter().collect())
+                    })
+                    .collect())
             }
         }
     }
@@ -192,107 +356,219 @@ impl<'db> ExecutionContext<'db> {
         }
     }
 
-    async fn expand_any_edges(
+    /// The neighbor rows of `nodes` (ascending, distinct) that expanding in
+    /// `direction` across `label` edges reads.
+    async fn read_neighbor_rows(
         &self,
-        node_id: u64,
+        nodes: Vec<u64>,
         direction: ir::ExpandDirection,
-    ) -> Result<Vec<u64>> {
-        let key = keys::DataKey::Data {
-            scope: self.tenant_scope,
-            kind: keys::DataKeyKind::Adjacency(keys::AdjacencyKey::new(node_id)),
-        }
-        .to_bytes();
-        let Some(value) = self.get_raw(&key).await? else {
-            return Ok(Vec::new());
+        label: &ir::ExpandLabelPlan,
+    ) -> Result<NeighborRows> {
+        let ir::ExpandLabelPlan::Label(label) = label else {
+            return Ok(NeighborRows::Any {
+                rows: self
+                    .read_rows_by_id(nodes, Stored::Merged, |id| {
+                        Some(
+                            self.storage_key(keys::DataKeyKind::Adjacency(
+                                keys::AdjacencyKey::new(id),
+                            )),
+                        )
+                    })
+                    .await?,
+                direction,
+            });
         };
-        let edges = adjacency::Adjacency::decode(&value, self.row_memory.as_ref())?;
-        let mut out = BTreeSet::new();
-        match direction {
-            ir::ExpandDirection::Out | ir::ExpandDirection::Both => out.extend(edges.iter_out()),
-            ir::ExpandDirection::In => {}
-        }
-        match direction {
-            ir::ExpandDirection::In | ir::ExpandDirection::Both => out.extend(edges.iter_in()),
-            ir::ExpandDirection::Out => {}
-        }
-        Ok(out.into_iter().collect())
-    }
-
-    async fn expand_any_edge_ids(
-        &self,
-        node_id: u64,
-        direction: ir::ExpandDirection,
-        batch_size: usize,
-    ) -> Result<bitmap::Bitmap> {
-        Box::pin(super::EdgeCursor::new(
-            self,
-            node_id,
-            direction,
-            &ir::ExpandLabelPlan::Any,
-            None,
-            batch_size,
-        ))
-        .await?
-        .collect(self, None)
-        .await
-    }
-
-    async fn expand_labeled_edges(
-        &self,
-        node_id: u64,
-        direction: ir::ExpandDirection,
-        label: &ir::NonEmptyString,
-    ) -> Result<Vec<u64>> {
-        let mut out = BTreeSet::new();
-        match direction {
+        let layout = self.label_row_layout()?;
+        let read = async |index_direction| {
+            self.read_rows_by_id(nodes.clone(), Stored::Merged, |id| {
+                crate::search::neighbor_label_row_key(
+                    layout,
+                    index_direction,
+                    id,
+                    label.as_ref(),
+                    self.tenant_scope,
+                )
+            })
+            .await
+        };
+        let outgoing = match direction {
             ir::ExpandDirection::Out | ir::ExpandDirection::Both => {
-                out.extend(
-                    self.lookup_neighbors_by_label(
-                        crate::encoding::indexes::EdgeDirection::Out,
-                        node_id,
-                        label.as_ref(),
-                    )
-                    .await?,
-                );
+                Some(read(EdgeDirection::Out).await?)
             }
-            ir::ExpandDirection::In => {}
-        }
-        match direction {
+            ir::ExpandDirection::In => None,
+        };
+        let incoming = match direction {
             ir::ExpandDirection::In | ir::ExpandDirection::Both => {
-                out.extend(
-                    self.lookup_neighbors_by_label(
-                        crate::encoding::indexes::EdgeDirection::In,
-                        node_id,
-                        label.as_ref(),
-                    )
-                    .await?,
-                );
+                Some(read(EdgeDirection::In).await?)
             }
-            ir::ExpandDirection::Out => {}
-        }
-        Ok(out.into_iter().collect())
+            ir::ExpandDirection::Out => None,
+        };
+        Ok(NeighborRows::Labeled { outgoing, incoming })
     }
 
-    async fn expand_labeled_edge_ids(
-        &self,
-        node_id: u64,
-        direction: ir::ExpandDirection,
-        label: &ir::NonEmptyString,
-        label_edge_ids: Option<&roaring::RoaringTreemap>,
-        batch_size: usize,
-    ) -> Result<bitmap::Bitmap> {
-        Box::pin(super::EdgeCursor::new(
-            self,
-            node_id,
-            direction,
-            &ir::ExpandLabelPlan::Label(label.clone()),
-            None,
-            batch_size,
-        ))
-        .await?
-        .collect(self, label_edge_ids)
-        .await
+    /// Decodes `node`'s neighbors from a batch's rows: an absent row has none.
+    fn decode_neighbors(&self, rows: &NeighborRows, node: u64) -> Result<Neighbors> {
+        let budget = self.row_memory.as_ref();
+        let labeled = |rows: &Option<Rows<u64>>| {
+            rows.as_ref()
+                .map(|rows| match rows.get(&node) {
+                    Some(value) => bitmap::Bitmap::decode_builtin(value, budget),
+                    None => bitmap::Bitmap::empty(budget),
+                })
+                .transpose()
+        };
+        Ok(match rows {
+            NeighborRows::Any { rows, direction } => match rows.get(&node) {
+                Some(value) => Neighbors::Adjacency {
+                    edges: adjacency::Adjacency::decode(value, budget)?,
+                    direction: *direction,
+                },
+                None => Neighbors::Absent,
+            },
+            NeighborRows::Labeled { outgoing, incoming } => Neighbors::Labeled {
+                outgoing: labeled(outgoing)?,
+                incoming: labeled(incoming)?,
+            },
+        })
     }
+
+    /// The rows of `ids` (ascending, distinct), stored as `stored`, `key`
+    /// naming each ID's row: `None` when it can have none.
+    async fn read_rows_by_id(
+        &self,
+        ids: Vec<u64>,
+        stored: Stored,
+        key: impl Fn(u64) -> Option<Bytes>,
+    ) -> Result<Rows<u64>> {
+        let spread = match (ids.first(), ids.last()) {
+            (Some(first), Some(last)) => Spread::of(*first, *last, ids.len()),
+            _ => Spread::Sparse,
+        };
+        let mut keyed = ids
+            .iter()
+            .enumerate()
+            .filter_map(|(position, id)| Some((key(*id)?, position)))
+            .collect::<Vec<_>>();
+        // A row key need not order as its ID does (a retired hash key leads
+        // with the label hash), so the read takes the keys sorted.
+        keyed.sort_unstable();
+        let keys = keyed.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
+        let mut values = vec![None; ids.len()];
+        let read = self.read_keys(&keys, spread, stored).await?;
+        for ((_, position), value) in keyed.into_iter().zip(read) {
+            values[position] = value;
+        }
+        Ok(Rows { items: ids, values })
+    }
+
+    /// The edge pair rows of `pairs` (ascending, distinct).
+    async fn read_pair_rows(&self, pairs: Vec<(u64, u64)>) -> Result<Rows<(u64, u64)>> {
+        #[cfg(test)]
+        self.pull_work
+            .pair_reads
+            .fetch_add(pairs.len(), std::sync::atomic::Ordering::Relaxed);
+        let spread = match (pairs.first(), pairs.last()) {
+            (Some((first, _)), Some((last, _))) => Spread::of(*first, *last, pairs.len()),
+            _ => Spread::Sparse,
+        };
+        // Pair keys order as their pairs do.
+        let keys = pairs
+            .iter()
+            .map(|(from, to)| {
+                self.storage_key(keys::DataKeyKind::EdgePairIndex(
+                    keys::EdgePairIndexKey::new(*from, *to),
+                ))
+            })
+            .collect::<Vec<_>>();
+        let values = self.read_keys(&keys, spread, Stored::Merged).await?;
+        Ok(Rows {
+            items: pairs,
+            values,
+        })
+    }
+
+    /// The values of `keys` (strictly ascending), read as their `spread` and
+    /// `stored` form suit.
+    async fn read_keys(
+        &self,
+        keys: &[Bytes],
+        spread: Spread,
+        stored: Stored,
+    ) -> Result<Vec<Option<Bytes>>> {
+        match (spread, stored) {
+            (Spread::Dense, _) => return self.read_sorted(keys).await,
+            (Spread::Sparse, Stored::Whole) => return self.multi_get_raw(keys).await,
+            (Spread::Sparse, Stored::Merged) => {}
+        }
+        // The extra concurrent reads come from the request's shared allowance.
+        let extra = self
+            .shared_index_reads
+            .take(keys.len().clamp(1, super::PARALLEL_INDEX_READS.get()) - 1);
+        // Collected first: a mapped stream's closure would not be general
+        // over the key borrow the request future holds.
+        let mut reads = Vec::with_capacity(keys.len());
+        for key in keys {
+            reads.push(self.get_raw(key));
+        }
+        let values = futures::stream::iter(reads)
+            .buffered(1 + extra.taken)
+            .try_collect::<Vec<_>>()
+            .await?;
+        drop(extra);
+        Ok(values)
+    }
+}
+
+/// The endpoints an edge parent expands to in `direction`: for both
+/// directions, the endpoint the row's path did not arrive from.
+fn edge_endpoint_ids(
+    row: &ExecutionRow,
+    from: u64,
+    to: u64,
+    direction: ir::ExpandDirection,
+) -> Vec<u64> {
+    match direction {
+        ir::ExpandDirection::Out => vec![to],
+        ir::ExpandDirection::In => vec![from],
+        ir::ExpandDirection::Both => {
+            let previous_node =
+                row.path
+                    .elements()
+                    .iter()
+                    .rev()
+                    .find_map(|element| match element {
+                        ElementRef::Node(id) => Some(*id),
+                        ElementRef::Edge(_) => None,
+                    });
+            match previous_node {
+                Some(previous) if previous == from => vec![to],
+                Some(previous) if previous == to => vec![from],
+                _ if from == to => vec![from],
+                _ => vec![from, to],
+            }
+        }
+    }
+}
+
+/// The `(from, to)` edge pairs of `node`'s neighbors. With both directions
+/// a self-loop's pair occurs once.
+fn node_pairs(
+    node: u64,
+    neighbors: &Neighbors,
+    both: bool,
+) -> impl Iterator<Item = (u64, u64)> + '_ {
+    let outgoing = neighbors
+        .outgoing()
+        .into_iter()
+        .flat_map(|ids| ids.iter())
+        .map(move |to| (node, to));
+    let incoming = neighbors
+        .incoming()
+        .into_iter()
+        .flat_map(|ids| ids.iter())
+        .filter(move |from| !(both && *from == node))
+        .map(move |from| (from, node));
+    outgoing.chain(incoming)
 }
 
 pub(in crate::execution::interpreter) enum EdgeOutputExpansionLabel<'a> {

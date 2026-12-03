@@ -16,6 +16,10 @@ use super::*;
 use crate::encoding::keys;
 use crate::{HelixStorage, HelixWriter};
 
+/// Unwanted entries a sorted read steps over before it seeks to its next key:
+/// about the cost of one seek in steps.
+const SORTED_READ_SKIPS: usize = 16;
+
 impl<'db> Interpreter<'db> {
     pub(in crate::execution::interpreter) fn ensure_writer(&self) -> Result<()> {
         writer_from_storage(self.db)
@@ -394,6 +398,106 @@ impl<'db> ExecutionContext<'db> {
         )
     }
 
+    /// Reads the values of `keys`, full storage keys in strictly ascending
+    /// order, in this request's view: `None` for an absent key.
+    ///
+    /// One key costs one point get. More keys cost one forward scan from the
+    /// first key to the last, which resolves merge-backed rows (adjacency,
+    /// label and pair rows) as a point get does: a run of nearby keys reads
+    /// each stored entry between them once, instead of one get per key. The
+    /// scan steps over at most [`SORTED_READ_SKIPS`] unwanted entries before
+    /// seeking to the next wanted key, so a sparse run costs about one seek
+    /// per key rather than every entry of its span. Values are admitted to
+    /// the row budget as point-get values are; every entry the scan reads is
+    /// recorded as a scanned row.
+    pub(in crate::execution::interpreter) async fn read_sorted(
+        &self,
+        keys: &[Bytes],
+    ) -> Result<Vec<Option<Bytes>>> {
+        assert!(
+            keys.windows(2).all(|pair| pair[0] < pair[1]),
+            "sorted reads take strictly ascending keys"
+        );
+        let (first, last) = match keys {
+            [] => return Ok(Vec::new()),
+            [key] => return Ok(vec![self.get_raw(key).await?]),
+            [first, .., last] => (first.clone(), last.clone()),
+        };
+        self.check_execution_deadline()?;
+        if let Some(budget) = &self.row_memory {
+            budget.record_reads(crate::cypher::StorageReadUsage {
+                scans: 1,
+                ..Default::default()
+            });
+        }
+        // Index rows are read again by later batches and requests, as point
+        // gets would cache them.
+        let options = slatedb::config::ScanOptions {
+            cache_blocks: true,
+            ..Default::default()
+        };
+        let mut iter = match (self.active_write_tx(), self.request_read_view()) {
+            (Some(active), _) => active.txn.scan_with_options(first..=last, &options).await?,
+            (None, Some(view)) => view.scan_with_options(first..=last, &options).await?,
+            (None, None) => outside_request_view!(
+                relaxed: {
+                    match self.db.storage() {
+                        HelixStorage::Reader(reader) => {
+                            reader.scan_with_options(first..=last, &options).await?
+                        }
+                        HelixStorage::Writer(writer) => {
+                            writer.scan_with_options(first..=last, &options).await?
+                        }
+                    }
+                },
+                closed: return Err(HelixDbError::InvariantViolation(
+                    "storage sorted read escaped its request read view".to_string(),
+                )),
+            ),
+        };
+        let scanned = |entry: &Option<slatedb::KeyValue>| {
+            if let (Some(budget), Some(_)) = (&self.row_memory, entry) {
+                budget.record_reads(crate::cypher::StorageReadUsage {
+                    scan_rows: 1,
+                    ..Default::default()
+                });
+            }
+        };
+        let mut entry = iter.next().await?;
+        scanned(&entry);
+        let mut values = Vec::with_capacity(keys.len());
+        for key in keys {
+            self.check_execution_deadline()?;
+            let mut skipped = 0;
+            let value = loop {
+                let Some(kv) = &entry else {
+                    break None;
+                };
+                match kv.key.as_ref().cmp(key.as_ref()) {
+                    std::cmp::Ordering::Greater => break None,
+                    std::cmp::Ordering::Equal => {
+                        let value = retain_read(kv.value.clone(), self.row_memory.as_ref())?;
+                        entry = iter.next().await?;
+                        scanned(&entry);
+                        break Some(value);
+                    }
+                    std::cmp::Ordering::Less => {
+                        if skipped == SORTED_READ_SKIPS {
+                            iter.seek(key).await?;
+                            skipped = 0;
+                        } else {
+                            skipped += 1;
+                        }
+                        entry = iter.next().await?;
+                        scanned(&entry);
+                    }
+                }
+            };
+            values.push(value);
+        }
+        Ok(values)
+    }
+
     pub(in crate::execution::interpreter) fn writer(&self) -> Result<&HelixWriter> {
         writer_from_storage(self.db).map_err(writer_mode_required)
     }
@@ -523,6 +627,117 @@ mod tests {
             panic!("reader context must reject writer access");
         };
         assert!(matches!(err, HelixDbError::WriterModeRequired { .. }));
+    }
+
+    /// Every third key of `storage/sorted/0000..0200` is absent; the rest hold
+    /// their index.
+    async fn sorted_fixture(name: &str) -> (crate::HelixDB, impl Fn(usize) -> Bytes) {
+        let db = test_support::open_db(name).await;
+        let key = |index: usize| Bytes::from(format!("storage/sorted/{index:04}"));
+        let writer = writer_from_storage(&db).unwrap();
+        for index in (0..200).filter(|index| index % 3 != 0) {
+            writer
+                .db()
+                .put(key(index), Bytes::from(index.to_string()))
+                .await
+                .unwrap();
+        }
+        (db, key)
+    }
+
+    /// A sorted read of several keys is one scan that returns each key's
+    /// value, or `None`, whether its keys are adjacent, absent, past every
+    /// stored entry, or separated by more entries than it steps over: it
+    /// then seeks, so it reads far fewer entries than the keys span. One key
+    /// is one point get, and no keys read nothing.
+    #[tokio::test]
+    async fn sorted_reads_step_over_near_entries_and_seek_past_far_ones() {
+        let (db, key) = sorted_fixture("storage-sorted-reads").await;
+        let mut ctx = ExecutionContext::new(&db, context::ParamBindings::default());
+        let budget = crate::query_resources::Budget::new(1024 * 1024);
+        ctx.row_memory = Some(budget.clone());
+        ctx.enable_request_read_view().await.unwrap();
+        let expected = |index: &usize| {
+            (index % 3 != 0 && *index < 200).then(|| Bytes::from(index.to_string()))
+        };
+        for (wanted, most_entries) in [
+            (vec![1, 2], 2),
+            (vec![0, 1, 3, 4], 3),
+            (vec![3, 6, 9], 4),
+            // Two keys, then a seek past the stored entries.
+            (vec![2, 500, 600], SORTED_READ_SKIPS + 2),
+            // Two seeks instead of the 130 entries between the keys.
+            (vec![1, 100, 101, 199], 2 * (SORTED_READ_SKIPS + 3)),
+            // Every stored entry once.
+            ((0..200).collect(), 133),
+        ] {
+            let keys = wanted.iter().map(|index| key(*index)).collect::<Vec<_>>();
+            let before = budget.reads();
+            let values = ctx.read_sorted(&keys).await.unwrap();
+            let after = budget.reads();
+            assert_eq!(
+                values,
+                wanted.iter().map(expected).collect::<Vec<_>>(),
+                "{wanted:?}"
+            );
+            assert_eq!(after.scans - before.scans, 1, "{wanted:?}");
+            assert_eq!(after.point_gets, before.point_gets, "{wanted:?}");
+            assert!(
+                after.scan_rows - before.scan_rows <= most_entries,
+                "{wanted:?} read {} entries",
+                after.scan_rows - before.scan_rows
+            );
+        }
+        let before = budget.reads();
+        assert_eq!(
+            ctx.read_sorted(&[key(7)]).await.unwrap(),
+            vec![Some(Bytes::from("7"))]
+        );
+        assert_eq!(ctx.read_sorted(&[]).await.unwrap(), Vec::new());
+        let after = budget.reads();
+        assert_eq!(
+            (
+                after.point_gets - before.point_gets,
+                after.scans - before.scans
+            ),
+            (1, 0)
+        );
+        ctx.close_request_read_view().unwrap();
+        assert_eq!(budget.available(), 1024 * 1024);
+        db.close().await.unwrap();
+    }
+
+    /// A sorted read in a write transaction sees the transaction's own
+    /// writes and deletes, as its point gets do.
+    #[tokio::test]
+    async fn sorted_reads_see_their_write_transaction() {
+        let (db, key) = sorted_fixture("storage-sorted-reads-write-tx").await;
+        let mut ctx = ExecutionContext::new(&db, context::ParamBindings::default());
+        ctx.enable_request_write_scope().await.unwrap();
+        let txn = &ctx.active_write_tx().unwrap().txn;
+        txn.put(key(3), Bytes::from_static(b"staged")).unwrap();
+        txn.delete(key(4)).unwrap();
+        assert_eq!(
+            ctx.read_sorted(&[key(2), key(3), key(4), key(5)])
+                .await
+                .unwrap(),
+            vec![
+                Some(Bytes::from("2")),
+                Some(Bytes::from_static(b"staged")),
+                None,
+                Some(Bytes::from("5")),
+            ]
+        );
+        ctx.abort_request_write_scope();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "sorted reads take strictly ascending keys")]
+    async fn sorted_reads_reject_unordered_keys() {
+        let (db, key) = sorted_fixture("storage-sorted-reads-unordered").await;
+        let ctx = ExecutionContext::new(&db, context::ParamBindings::default());
+        let _ = ctx.read_sorted(&[key(2), key(2)]).await;
     }
 
     #[tokio::test]
