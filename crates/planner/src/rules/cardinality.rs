@@ -2126,34 +2126,29 @@ fn cursor_cost(
         exec::ExecCountCursorPlan::Filter { input, .. }
         | exec::ExecCountCursorPlan::Grep { input, .. } => cursor_cost(input, stats, storage)
             .serial(storage.stored_predicate_filter(storage.default_unknown_scan_rows)),
-        // Priced as the scan of its scope it may choose at runtime: the index
-        // only ever spares rows.
-        exec::ExecCountCursorPlan::NodeSubstring { scope, .. } => match scope {
-            exec::ExecNodeSubstringScope::Label(label) => storage.range_scan(
-                stats
-                    .node_label_cardinality
-                    .get(label)
-                    .copied()
-                    .map_or(storage.default_unknown_scan_rows, cost::EstimatedRows::rows),
-            ),
-            exec::ExecNodeSubstringScope::Set(_) => {
-                storage.bitmap_equality_lookup(storage.default_equality_index_rows)
-            }
+        // Priced as the scan of its scope it may choose at runtime, the
+        // filter over the scope's own cursor: the index only ever spares
+        // rows.
+        exec::ExecCountCursorPlan::NodeSubstring { scope, .. } => {
+            let scope = match scope {
+                exec::ExecNodeSubstringScope::Label(label) => {
+                    exec::ExecCountCursorPlan::NodeLabelBitmap(label.clone())
+                }
+                exec::ExecNodeSubstringScope::Set(set) => node_set_scope_cursor(set),
+            };
+            cursor_cost(&scope, stats, storage)
+                .serial(storage.stored_predicate_filter(storage.default_unknown_scan_rows))
         }
-        .serial(storage.stored_predicate_filter(storage.default_unknown_scan_rows)),
-        exec::ExecCountCursorPlan::EdgeSubstring { scope, .. } => match scope {
-            exec::ExecEdgeSubstringScope::Label(label) => storage.range_scan(
-                stats
-                    .edge_label_cardinality
-                    .get(label)
-                    .copied()
-                    .map_or(storage.default_unknown_scan_rows, cost::EstimatedRows::rows),
-            ),
-            exec::ExecEdgeSubstringScope::Set(_) => {
-                storage.bitmap_equality_lookup(storage.default_equality_index_rows)
-            }
+        exec::ExecCountCursorPlan::EdgeSubstring { scope, .. } => {
+            let scope = match scope {
+                exec::ExecEdgeSubstringScope::Label(label) => {
+                    exec::ExecCountCursorPlan::EdgeLabelBitmap(label.clone())
+                }
+                exec::ExecEdgeSubstringScope::Set(set) => edge_set_scope_cursor(set),
+            };
+            cursor_cost(&scope, stats, storage)
+                .serial(storage.stored_predicate_filter(storage.default_unknown_scan_rows))
         }
-        .serial(storage.stored_predicate_filter(storage.default_unknown_scan_rows)),
         exec::ExecCountCursorPlan::IndexMembership { input, plan } => {
             // A count cursor proves no bound on its input and prices every
             // operator at the unknown-input default; an index set holds the
@@ -2194,6 +2189,100 @@ fn cursor_cost(
         | exec::ExecCountCursorPlan::Variable { input, .. }
         | exec::ExecCountCursorPlan::Distinct { input, .. } => cursor_cost(input, stats, storage)
             .serial(storage.stream_operator(storage.default_unknown_scan_rows)),
+    }
+}
+
+/// The count cursor reading the same IDs as a substring filter's index-only
+/// scope `set`, the cursor the scope was counted with before substring
+/// counts read their candidates. Only costing uses it.
+fn node_set_scope_cursor(set: &exec::ExecNodeSecondarySetPlan) -> exec::ExecCountCursorPlan {
+    use exec::{ExecCountCursorPlan as C, ExecNodeSecondarySetPlan as S};
+    let range = |range: &exec::ExecNodeSecondaryRangePlan| {
+        C::NodeRange(exec::ExecNodeVerifiedRangeScanPlan {
+            index: range.index.clone(),
+            key: range.key.clone(),
+            range: range.range.clone(),
+        })
+    };
+    match set {
+        S::Empty => C::EmptyRows,
+        S::Bitmap(bitmap) => C::NodeBitmap(bitmap.clone()),
+        S::UniqueUnion { index, key, values } => C::NodeUniqueBatch {
+            index: index.clone(),
+            key: key.clone(),
+            values: values.clone(),
+        },
+        S::Unique {
+            lookup,
+            verification,
+        } => C::NodeUnique {
+            lookup: lookup.clone(),
+            verification: verification.clone(),
+        },
+        S::AuthoritativeScan(predicate) => C::NodeAuthoritativeScan(predicate.clone()),
+        S::DynamicEquality { index, key, param } => C::NodeDynamicEquality {
+            index: index.clone(),
+            key: key.clone(),
+            param: param.clone(),
+        },
+        S::DynamicMembership { index, key, values } => C::NodeDynamicMembership {
+            index: index.clone(),
+            key: key.clone(),
+            values: values.clone(),
+        },
+        S::Range(plan) => range(plan),
+        S::Intersect { driver, rest } => C::Intersect {
+            driver: Box::new(node_set_scope_cursor(driver)),
+            rest: rest.map_ref(node_set_scope_cursor),
+        },
+        S::Union { driver, rest } => C::Union {
+            driver: Box::new(node_set_scope_cursor(driver)),
+            rest: rest.map_ref(node_set_scope_cursor),
+        },
+        S::OrderedIntersect { driver, filters } => C::Intersect {
+            driver: Box::new(range(driver)),
+            rest: filters.map_ref(node_set_scope_cursor),
+        },
+    }
+}
+
+/// The edge counterpart of [`node_set_scope_cursor`].
+fn edge_set_scope_cursor(set: &exec::ExecEdgeSecondarySetPlan) -> exec::ExecCountCursorPlan {
+    use exec::{ExecCountCursorPlan as C, ExecEdgeSecondarySetPlan as S};
+    let range = |range: &exec::ExecEdgeSecondaryRangePlan| {
+        C::EdgeRange(exec::ExecEdgeVerifiedRangeScanPlan {
+            index: range.index.clone(),
+            key: range.key.clone(),
+            range: range.range.clone(),
+        })
+    };
+    match set {
+        S::Empty => C::EmptyRows,
+        S::Bitmap(bitmap) => C::EdgeBitmap(bitmap.clone()),
+        S::AuthoritativeScan(predicate) => C::EdgeAuthoritativeScan(predicate.clone()),
+        S::DynamicEquality { index, key, param } => C::EdgeDynamicEquality {
+            index: index.clone(),
+            key: key.clone(),
+            param: param.clone(),
+        },
+        S::DynamicMembership { index, key, values } => C::EdgeDynamicMembership {
+            index: index.clone(),
+            key: key.clone(),
+            values: values.clone(),
+        },
+        S::Range(plan) => range(plan),
+        S::Intersect { driver, rest } => C::Intersect {
+            driver: Box::new(edge_set_scope_cursor(driver)),
+            rest: rest.map_ref(edge_set_scope_cursor),
+        },
+        S::Union { driver, rest } => C::Union {
+            driver: Box::new(edge_set_scope_cursor(driver)),
+            rest: rest.map_ref(edge_set_scope_cursor),
+        },
+        S::OrderedIntersect { driver, filters } => C::Intersect {
+            driver: Box::new(range(driver)),
+            rest: filters.map_ref(edge_set_scope_cursor),
+        },
     }
 }
 
@@ -4756,6 +4845,161 @@ mod tests {
                 .unwrap(),
             }
         );
+    }
+
+    /// A substring count is priced as the filter over its scope's own
+    /// cursor, the count it replaced, whatever the scope: the index only
+    /// ever spares rows, so plan choices around it do not move.
+    #[test]
+    fn substring_counts_cost_the_filter_over_their_scope() {
+        let storage = cost::StorageCostProfile::default();
+        let stats = context::StatsSnapshot::default()
+            .with_node_label_cardinality(name("User"), 40_000)
+            .with_edge_label_cardinality(name("LIKES"), 9_000);
+        let residual = ir::PredicatePlan::new(Predicate::contains("bio", "timeout")).unwrap();
+        let indexes = catalog::IndexCatalogSnapshot::default()
+            .with_substring(
+                catalog::SubstringIndexKey::property(catalog::ElementKind::Node, "User", "bio")
+                    .unwrap(),
+            )
+            .with_substring(
+                catalog::SubstringIndexKey::property(catalog::ElementKind::Edge, "LIKES", "bio")
+                    .unwrap(),
+            );
+        let node_query = ir::SubstringFilterPlan::derive(
+            ir::NodeAccessSourcePlan::new(ir::NodeAccessPlan::LabelScan {
+                label: name("User"),
+            })
+            .unwrap(),
+            residual.clone(),
+            &indexes,
+        )
+        .unwrap()
+        .query()
+        .clone();
+        let edge_query = ir::SubstringFilterPlan::derive(
+            ir::EdgeAccessSourcePlan::new(ir::EdgeAccessPlan::LabelScan {
+                label: name("LIKES"),
+            })
+            .unwrap(),
+            residual.clone(),
+            &indexes,
+        )
+        .unwrap()
+        .query()
+        .clone();
+        let filter = |scope: exec::ExecCountCursorPlan| exec::ExecCountCursorPlan::Filter {
+            input: Box::new(scope),
+            predicate: residual.clone(),
+        };
+        let ir::NodeAccessPlan::RangeIndex {
+            index, key, range, ..
+        } = node_range_plan()
+        else {
+            panic!("a range plan");
+        };
+        let node_range = exec::ExecNodeSecondaryRangePlan {
+            index: index.clone(),
+            key: key.clone(),
+            range: range.clone(),
+            iteration: ir::RangeScanIteration::Forward,
+        };
+        let node_cases = [
+            (
+                exec::ExecNodeSubstringScope::Label(name("User")),
+                exec::ExecCountCursorPlan::NodeLabelBitmap(name("User")),
+            ),
+            (
+                exec::ExecNodeSubstringScope::Set(exec::ExecNodeSecondarySetPlan::Bitmap(
+                    exec_node_point("a"),
+                )),
+                exec::ExecCountCursorPlan::NodeBitmap(exec_node_point("a")),
+            ),
+            (
+                exec::ExecNodeSubstringScope::Set(exec::ExecNodeSecondarySetPlan::Empty),
+                exec::ExecCountCursorPlan::EmptyRows,
+            ),
+            (
+                exec::ExecNodeSubstringScope::Set(exec::ExecNodeSecondarySetPlan::Range(
+                    node_range.clone(),
+                )),
+                exec::ExecCountCursorPlan::NodeRange(exec::ExecNodeVerifiedRangeScanPlan {
+                    index: index.clone(),
+                    key: key.clone(),
+                    range: range.clone(),
+                }),
+            ),
+            (
+                exec::ExecNodeSubstringScope::Set(exec::ExecNodeSecondarySetPlan::Intersect {
+                    driver: Box::new(exec::ExecNodeSecondarySetPlan::Range(node_range.clone())),
+                    rest: ir::AtLeast::from_one(exec::ExecNodeSecondarySetPlan::Bitmap(
+                        exec_node_point("b"),
+                    )),
+                }),
+                exec::ExecCountCursorPlan::Intersect {
+                    driver: Box::new(exec::ExecCountCursorPlan::NodeRange(
+                        exec::ExecNodeVerifiedRangeScanPlan {
+                            index: index.clone(),
+                            key: key.clone(),
+                            range: range.clone(),
+                        },
+                    )),
+                    rest: ir::AtLeast::from_one(exec::ExecCountCursorPlan::NodeBitmap(
+                        exec_node_point("b"),
+                    )),
+                },
+            ),
+        ];
+        for (scope, cursor) in node_cases {
+            let substring = exec::ExecCountCursorPlan::NodeSubstring {
+                scope,
+                query: node_query.clone(),
+                residual: residual.clone(),
+            };
+            assert_eq!(
+                cursor_cost(&substring, &stats, &storage),
+                cursor_cost(&filter(cursor), &stats, &storage),
+                "{substring:?}"
+            );
+            assert_eq!(
+                physical::PhysicalCountPlan::new(exec::ExecCountPlan::Stream(
+                    exec::ExecCountStreamPlan {
+                        cursor: substring,
+                        window: exec::ExecCountWindowPlan::identity(),
+                    }
+                ))
+                .family(),
+                physical::PhysicalCardinality::SubstringStream
+            );
+        }
+        let edge_cases = [
+            (
+                exec::ExecEdgeSubstringScope::Label(name("LIKES")),
+                exec::ExecCountCursorPlan::EdgeLabelBitmap(name("LIKES")),
+            ),
+            (
+                exec::ExecEdgeSubstringScope::Set(exec::ExecEdgeSecondarySetPlan::Union {
+                    driver: Box::new(exec::ExecEdgeSecondarySetPlan::Bitmap(exec_edge_point("a"))),
+                    rest: ir::AtLeast::from_one(exec::ExecEdgeSecondarySetPlan::Empty),
+                }),
+                exec::ExecCountCursorPlan::Union {
+                    driver: Box::new(exec::ExecCountCursorPlan::EdgeBitmap(exec_edge_point("a"))),
+                    rest: ir::AtLeast::from_one(exec::ExecCountCursorPlan::EmptyRows),
+                },
+            ),
+        ];
+        for (scope, cursor) in edge_cases {
+            let substring = exec::ExecCountCursorPlan::EdgeSubstring {
+                scope,
+                query: edge_query.clone(),
+                residual: residual.clone(),
+            };
+            assert_eq!(
+                cursor_cost(&substring, &stats, &storage),
+                cursor_cost(&filter(cursor), &stats, &storage),
+                "{substring:?}"
+            );
+        }
     }
 
     #[test]
