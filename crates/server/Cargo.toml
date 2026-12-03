@@ -8,6 +8,9 @@ edition = "2024"
 async-index-benchmark = ["db/async-index-benchmark"]
 
 [dependencies]
+# Unused in code: it turns on rustls's prefer-post-quantum for the server's TLS
+# clients (object storage), which offer X25519MLKEM768 first.
+rustls.workspace = true
 db = { path = "../db" }
 helix-ast = { path = "../ast" }
 helix-cypher = { path = "../cypher" }
