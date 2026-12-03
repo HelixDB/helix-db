@@ -694,7 +694,10 @@ async fn an_invalid_parameter_pattern_fails_as_the_scan_fails() {
 }
 
 /// A grep behind a filter no index serves fails with an invalid pattern as
-/// it fails without the index, and not at all when the filter keeps no row.
+/// it fails without the index, even when the filter keeps no row: the step
+/// compiles its pattern on empty input. So the error does not depend on the
+/// order of the joined filter's conjuncts; the planner test
+/// `a_filter_no_index_serves_joins_the_grep_step_behind_it` guards that order.
 async fn filtered_invalid_greps(db: &HelixDB) -> Vec<Result<serde_json::Value, QueryErrorCode>> {
     let mut answers = Vec::new();
     for filter in [Predicate::has_key("payload"), Predicate::has_key("absent")] {
@@ -725,7 +728,12 @@ async fn an_invalid_grep_pattern_behind_a_filter_fails_as_the_scan_fails() {
     let mut fixture = fixture("substring-invalid-filtered-grep").await;
     let (source, _) = index(&mut fixture).await;
     let scanned = filtered_invalid_greps(&fixture.db).await;
-    assert!(scanned[0].is_err(), "{scanned:?}");
+    assert!(
+        scanned
+            .iter()
+            .all(|answer| answer == &Err(QueryErrorCode::InvalidGrepPattern)),
+        "{scanned:?}"
+    );
     fixture
         .db
         .install_substring_test_indexes(source, [resource_key()]);

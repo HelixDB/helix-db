@@ -162,7 +162,9 @@ impl Rewrite<'_> {
     /// property the step matches, which are exactly the rows the step keeps,
     /// so the step still sees every row it keeps. The residual's own
     /// conjuncts come first, so a row they reject never reaches the pattern,
-    /// as it never reached the step.
+    /// as it never reached the step. The order changes no row, count or
+    /// error (the step compiles its pattern even on empty input), only which
+    /// conjunct runs first, so only the planner tests guard it.
     fn substring_stream(
         &self,
         access: &logical::AccessPath,
