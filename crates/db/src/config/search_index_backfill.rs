@@ -688,16 +688,78 @@ mod tests {
             limits.vector_build_cache_bytes(),
             default_vector_build_cache_bytes(crate::config::host_memory::memory_ceiling_bytes())
         );
-        assert!(limits.text_artifacts().max_bytes() <= limits.batch().max_output_bytes());
-        assert!(limits.text_compaction().max_manifest_bytes() <= limits.batch().max_output_bytes());
+        assert_eq!(limits.text_batch().max_entities().get(), 4_096);
+        assert_eq!(
+            limits.text_batch().max_input_bytes().get(),
+            32 * 1024 * 1024
+        );
+        assert_eq!(limits.text_batch().max_output_operations().get(), 262_144);
+        assert_eq!(
+            limits.text_batch().max_output_bytes().get(),
+            32 * 1024 * 1024
+        );
+        assert!(limits.text_artifacts().max_bytes() <= limits.text_batch().max_output_bytes());
+        assert!(
+            limits.text_compaction().max_manifest_bytes() <= limits.text_batch().max_output_bytes()
+        );
         assert_eq!(
             limits.active_text_mutation().max_input_bytes(),
             limits.text_compaction().max_input_bytes()
         );
         assert_eq!(
             limits.active_text_mutation().max_output_bytes(),
-            limits.batch().max_output_bytes()
+            limits.text_batch().max_output_bytes()
         );
+        assert_eq!(
+            limits.active_text_mutation().max_batch_input_bytes(),
+            limits.text_batch().max_input_bytes()
+        );
+    }
+
+    /// Text takes its own batch; until one is given, it shares the vector
+    /// batch, and a text batch is validated like the shared one.
+    #[test]
+    fn a_text_batch_replaces_only_the_text_limits_and_is_validated() {
+        let shared =
+            SearchIndexBatchLimits::try_new(nzu(7), nz(1 << 20), nz(4096), nz(8 << 20), nz(1))
+                .unwrap();
+        let limits = SearchIndexBackfillLimits::try_new(
+            shared,
+            nzu(1),
+            artifacts(1),
+            SearchIndexBackfillLimits::default().text_compaction(),
+        )
+        .unwrap();
+        assert_eq!(limits.text_batch(), shared);
+        assert_eq!(limits.active_text_mutation().max_entities(), nzu(7));
+
+        let text =
+            SearchIndexBatchLimits::try_new(nzu(9), nz(2 << 20), nz(8192), nz(16 << 20), nz(1))
+                .unwrap();
+        let limits = limits.try_with_text_batch(text).unwrap();
+        assert_eq!((limits.batch(), limits.text_batch()), (shared, text));
+        assert_eq!(limits.active_text_mutation().max_entities(), nzu(9));
+        assert_eq!(
+            limits.active_text_mutation().max_output_bytes(),
+            nz(16 << 20)
+        );
+
+        // The default manifest page (4 MiB) cannot fit a 1 MiB text transaction.
+        let small =
+            SearchIndexBatchLimits::try_new(nzu(9), nz(1 << 20), nz(8192), nz(1 << 20), nz(1))
+                .unwrap();
+        assert!(matches!(
+            limits.try_with_text_batch(small),
+            Err(SearchIndexBackfillLimitError::ManifestExceedsTransactionBytes { .. })
+        ));
+        // One operation cannot admit the smallest document.
+        let starved =
+            SearchIndexBatchLimits::try_new(nzu(9), nz(2 << 20), nz(1), nz(16 << 20), nz(1))
+                .unwrap();
+        assert!(matches!(
+            limits.try_with_text_batch(starved),
+            Err(SearchIndexBackfillLimitError::TextDocumentAllowanceTooSmall { .. })
+        ));
     }
 
     /// A policy with exactly these per-document inputs to the text allowances.

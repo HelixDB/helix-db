@@ -934,9 +934,7 @@ async fn text_publication_continues_from_its_last_commit_and_rereads_after_an_er
     let narrow = publisher_with_limits(
         &db,
         batch_limits(1, 32_768),
-        DbConfig::new()
-            .search_index_backfill()
-            .active_text_mutation(),
+        super::tests::text_limits(batch_limits(1, 32_768)),
     );
     let reads = || narrow.metrics().queue_reads.load(Ordering::Relaxed);
     let retained = || db.index_queue_store().retained().retained_bytes();

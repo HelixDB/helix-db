@@ -2170,17 +2170,21 @@ async fn a_strong_text_search_past_the_bound_waits_for_every_publication_it_need
     let document = queue(&db, QueueFamily::Text).await.unwrap().operations()[0].retained_bytes();
     assert!(document < BUDGET);
     let batch = limits.batch();
+    let narrow_batch = SearchIndexBatchLimits::try_new(
+        batch.max_entities(),
+        NonZeroU64::new(document).unwrap(),
+        batch.max_output_operations(),
+        batch.max_output_bytes(),
+        batch.max_single_vector_output_bytes(),
+    )
+    .unwrap();
     let narrow = publisher_with_limits(
         &db,
-        SearchIndexBatchLimits::try_new(
-            batch.max_entities(),
-            NonZeroU64::new(document).unwrap(),
-            batch.max_output_operations(),
-            batch.max_output_bytes(),
-            batch.max_single_vector_output_bytes(),
-        )
-        .unwrap(),
-        limits.active_text_mutation(),
+        narrow_batch,
+        limits
+            .try_with_text_batch(narrow_batch)
+            .unwrap()
+            .active_text_mutation(),
     );
     let strong = || {
         Box::pin(db.query(text_search_request(
@@ -2884,9 +2888,7 @@ async fn publication_releases_cached_analyses_once_the_queue_drains() {
     let narrow = publisher_with_limits(
         &db,
         super::publication_tests::batch_limits(1, 32_768),
-        DbConfig::new()
-            .search_index_backfill()
-            .active_text_mutation(),
+        super::tests::text_limits(super::publication_tests::batch_limits(1, 32_768)),
     );
     assert_eq!(
         narrow.publish_once(text_target).await.unwrap(),
