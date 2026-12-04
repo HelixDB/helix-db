@@ -11,15 +11,22 @@
 //!   `n` parents therefore pulls fewer than `2n` parents in about `log2 n`
 //!   batches, and a long expansion reaches full batches after ten.
 //! - A batch expands its parents in order only while their IDs total at most
-//!   [`BATCH_IDS`], and always its first parent. The parents past that bound
-//!   lead the next batch, which holds as many parents as the cut one
-//!   expanded. So the cursor holds at most [`BATCH_IDS`] expanded IDs at once,
-//!   or one parent's when it alone has more, whatever the parents' degrees.
-//!   A batch reads the stored rows of all its parents before the bound is
-//!   known (adjacency and label rows, compressed bitmaps of at most
-//!   [`BATCH_ROWS`] parents), but decodes them only up to the first parent
-//!   past it, and the rows of the parents past it are read again by the next
-//!   batch.
+//!   [`BATCH_IDS`], and always its first parent: neighbor IDs for node
+//!   output, edge IDs for edge output, so parallel edges count each. The
+//!   parents past that bound lead the next batch, which holds as many
+//!   parents as the cut one expanded. So the cursor holds at most
+//!   [`BATCH_IDS`] expanded IDs at once, or one parent's when it alone has
+//!   more, whatever the parents' degrees.
+//! - A batch reads its parents' neighbor rows (adjacency and label rows,
+//!   compressed bitmaps) in key order before their IDs are known, and stops
+//!   after the row that takes them past [`BATCH_ROW_BYTES`]: it then expands
+//!   only its leading parents whose rows it read, at least the first. So the
+//!   raw rows of a batch total about [`BATCH_ROW_BYTES`] plus one row per
+//!   direction and concurrent read, not [`BATCH_ROWS`] hubs' rows. Rows are
+//!   decoded only up to the first parent past the ID bound. Edge output reads
+//!   its pair rows [`BATCH_ROWS`] at a time, in parent order, and stops at
+//!   the first parent whose edge IDs pass the bound. The rows of parents past
+//!   either bound are read again by the next batch.
 //! - Under a row-memory budget every batch holds one parent, so the cursor
 //!   holds one parent's rows at a time.
 //! - The batches share one [`Scans`]: once a batch's scan of nearby rows costs
@@ -30,7 +37,7 @@
 //!   storage read error of a batch fails before the batch's rows.
 //! - An edge-output label is resolved before the first parent is pulled.
 use super::*;
-use access::expand::{EdgeOutputExpansionLabel, Scans};
+use access::expand::{Bound, EdgeOutputExpansionLabel, Scans};
 
 /// Parents of the largest batch.
 const BATCH_ROWS: usize = access::expand::EXPANSION_BATCH_ROWS;
@@ -38,6 +45,12 @@ const BATCH_ROWS: usize = access::expand::EXPANSION_BATCH_ROWS;
 /// Most IDs one batch expands its parents to, unless its first parent alone
 /// has more.
 const BATCH_IDS: usize = 64 * 1024;
+
+/// Bytes of neighbor rows past which one batch reads no more: twice the
+/// [`BATCH_IDS`] IDs' own 512 KiB. A row holds a few bytes per neighbor, so
+/// this cuts a batch only where its rows are large, about where [`BATCH_IDS`]
+/// cuts it too, or where they hold far more neighbors than it expands to.
+const BATCH_ROW_BYTES: usize = 1024 * 1024;
 
 /// What follows the expanded parents of the last batch.
 enum After {
@@ -66,8 +79,9 @@ pub(super) struct Expand<'a> {
     after: After,
     /// Parents the next batch holds.
     batch_rows: usize,
-    /// Most IDs a batch expands to: [`BATCH_IDS`], lower in tests.
-    batch_ids: usize,
+    /// What a batch holds: [`BATCH_IDS`] and [`BATCH_ROW_BYTES`], lower in
+    /// tests.
+    bound: Bound,
     /// Whether the batches still read nearby rows by scan.
     scans: Scans,
 }
@@ -83,7 +97,10 @@ impl<'a> Expand<'a> {
             pending: Vec::new(),
             after: After::Pull,
             batch_rows: 1,
-            batch_ids: BATCH_IDS,
+            bound: Bound {
+                ids: BATCH_IDS,
+                row_bytes: BATCH_ROW_BYTES,
+            },
             scans: Scans::default(),
         }
     }
@@ -153,7 +170,7 @@ impl<'a> Expand<'a> {
             &batch,
             self.plan,
             self.label.as_ref().and_then(Option::as_ref),
-            Some(self.batch_ids),
+            Some(self.bound),
             &self.scans,
         ))
         .await?;

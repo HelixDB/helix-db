@@ -100,25 +100,105 @@ enum Stored {
     Whole,
 }
 
-/// Stored rows of a batch's distinct items, in ascending item order.
+/// How much one bounded batch holds (see [`ExecutionContext::expansion_batch`]).
+#[derive(Debug, Clone, Copy)]
+pub(in crate::execution::interpreter) struct Bound {
+    /// Most IDs the batch's parents expand to, unless its first parent alone
+    /// has more.
+    pub(in crate::execution::interpreter) ids: usize,
+    /// Bytes of neighbor rows past which the batch reads no more of them.
+    pub(in crate::execution::interpreter) row_bytes: usize,
+}
+
+/// Stored rows of a batch's distinct items, in ascending item order: of every
+/// item asked for, or of the leading ones a read of bounded bytes reached.
 struct Rows<T> {
     items: Vec<T>,
     values: Vec<Option<Bytes>>,
 }
 
 impl<T: Ord> Rows<T> {
+    /// Whether `item`'s row was read: absent or not.
+    fn holds(&self, item: &T) -> bool {
+        self.items.binary_search(item).is_ok()
+    }
+
+    /// `item`'s row, `None` when it has none. `item`'s row must have been read.
     fn get(&self, item: &T) -> Option<&Bytes> {
-        let position = self.items.binary_search(item).ok()?;
+        let position = self
+            .items
+            .binary_search(item)
+            .expect("a batch looks up only rows it read");
         self.values[position].as_ref()
     }
 }
 
-/// One node's edge IDs from its pair rows.
+/// One node's edges from its pair rows.
 enum EdgeIds {
-    /// The IDs of every pair row read so far.
-    Read(roaring::RoaringTreemap),
+    /// The IDs of every pair row read so far, charged to the row budget, and
+    /// how many: the pair rows of a node hold distinct edges.
+    Read { ids: bitmap::Builder, count: usize },
     /// A pair row that does not decode: the node's expansion fails.
     Corrupt(Bytes),
+}
+
+impl EdgeIds {
+    /// The IDs the node expands to so far.
+    fn count(&self) -> usize {
+        match self {
+            Self::Read { count, .. } => *count,
+            Self::Corrupt(_) => 0,
+        }
+    }
+}
+
+/// The leading parents of a bounded edge-output batch that fit its bound,
+/// admitted in order as their nodes' pair rows are read.
+struct Admission<'r> {
+    rows: &'r [ExecutionRow],
+    max_ids: Option<usize>,
+    /// Parents admitted.
+    admitted: usize,
+    /// IDs the admitted parents expand to.
+    held: usize,
+}
+
+impl Admission<'_> {
+    /// Whether the next parent fits with `ids` IDs: the first always does.
+    fn fits(&self, ids: usize) -> bool {
+        self.admitted == 0
+            || self
+                .max_ids
+                .is_none_or(|max_ids| self.held.saturating_add(ids) <= max_ids)
+    }
+
+    /// Admits the next parents whose edges are all read: those whose nodes'
+    /// `places` in the read order lie before `place`, and parents without
+    /// pair rows. Answers false at the first that does not fit.
+    fn advance(
+        &mut self,
+        place: usize,
+        places: &BTreeMap<u64, usize>,
+        edges: &BTreeMap<u64, EdgeIds>,
+    ) -> bool {
+        while let Some(row) = self.rows.get(self.admitted) {
+            let ids = match row.current {
+                Some(ElementRef::Node(id)) => {
+                    if places.get(&id).is_some_and(|at| *at >= place) {
+                        return true;
+                    }
+                    edges.get(&id).map_or(0, EdgeIds::count)
+                }
+                Some(ElementRef::Edge(_)) | None => 0,
+            };
+            if !self.fits(ids) {
+                return false;
+            }
+            self.held = self.held.saturating_add(ids);
+            self.admitted += 1;
+        }
+        true
+    }
 }
 
 /// A batch's neighbor rows, as one expansion reads them.
@@ -134,6 +214,19 @@ enum NeighborRows {
         outgoing: Option<Rows<u64>>,
         incoming: Option<Rows<u64>>,
     },
+}
+
+impl NeighborRows {
+    /// Whether `node`'s rows were read.
+    fn holds(&self, node: u64) -> bool {
+        match self {
+            Self::Any { rows, .. } => rows.holds(&node),
+            Self::Labeled { outgoing, incoming } => [outgoing, incoming]
+                .into_iter()
+                .flatten()
+                .all(|rows| rows.holds(&node)),
+        }
+    }
 }
 
 /// One node's decoded neighbor rows, admitted while held.
@@ -252,11 +345,13 @@ impl<'db> ExecutionContext<'db> {
     /// Each distinct stored row the batch needs is read once, and all of one
     /// kind together. A storage error fails the whole batch.
     ///
-    /// With `max_ids`, only the leading parents whose expansions total at most
-    /// `max_ids` IDs expand, and always the first: the result then holds one
-    /// item per leading parent, and the caller expands the rest again. A node
-    /// parent of edge output counts its neighbor pairs, which its pair rows
-    /// are read by. Without it, every parent expands.
+    /// With a `bound`, only the batch's leading parents expand, and always
+    /// the first: the result then holds one item per leading parent, and the
+    /// caller expands the rest again. The leading parents are those whose
+    /// expansions total at most `bound.ids` IDs, edge IDs for edge output,
+    /// and whose neighbor rows the batch read: it reads them in key order and
+    /// stops after the row that takes their bytes past `bound.row_bytes`, per
+    /// direction of label rows. Without a bound, every parent expands.
     ///
     /// `scans` is the expansion's, shared by all its batches.
     pub(in crate::execution::interpreter) async fn expansion_batch(
@@ -264,7 +359,7 @@ impl<'db> ExecutionContext<'db> {
         rows: &[ExecutionRow],
         plan: &ir::ExpandPlan,
         label: Option<&EdgeOutputExpansionLabel<'_>>,
-        max_ids: Option<usize>,
+        bound: Option<Bound>,
         scans: &Scans,
     ) -> Result<Vec<Result<Vec<u64>>>> {
         self.check_execution_deadline()?;
@@ -272,17 +367,13 @@ impl<'db> ExecutionContext<'db> {
         self.pull_work
             .expansion_parents
             .fetch_add(rows.len(), std::sync::atomic::Ordering::Relaxed);
-        let nodes = rows
-            .iter()
-            .filter_map(|row| match row.current {
-                Some(ElementRef::Node(id)) => Some(id),
-                Some(ElementRef::Edge(_)) | None => None,
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
+        let max_ids = bound.map(|bound| bound.ids);
+        let row_bytes = bound.map(|bound| bound.row_bytes);
         match plan.output {
             ir::ExpandOutput::Nodes => {
+                let (rows, neighbors) = self
+                    .read_leading_neighbor_rows(rows, plan.direction, &plan.label, row_bytes, scans)
+                    .await?;
                 let edges = rows
                     .iter()
                     .filter_map(|row| match row.current {
@@ -292,11 +383,8 @@ impl<'db> ExecutionContext<'db> {
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect::<Vec<_>>();
-                let neighbors = self
-                    .read_neighbor_rows(nodes, plan.direction, &plan.label, scans)
-                    .await?;
                 let endpoints = self
-                    .read_rows_by_id(edges, Stored::Whole, &scans.endpoints, |id| {
+                    .read_rows_by_id(edges, Stored::Whole, &scans.endpoints, None, |id| {
                         Some(self.storage_key(keys::DataKeyKind::EdgeEndpoints(
                             keys::EdgeEndpointsKey::new(id),
                         )))
@@ -341,13 +429,15 @@ impl<'db> ExecutionContext<'db> {
                         Some(edge_ids),
                     ),
                 };
-                let neighbors = self
-                    .read_neighbor_rows(nodes, plan.direction, label_plan, scans)
+                let (rows, neighbors) = self
+                    .read_leading_neighbor_rows(rows, plan.direction, label_plan, row_bytes, scans)
                     .await?;
                 let both = plan.direction == ir::ExpandDirection::Both;
-                // Nodes are decoded in parent order while the parents fit the
-                // bound, so a batch decodes the neighbors of its leading
-                // parents and of one more, not of every parent it read.
+                // Each neighbor pair holds at least one edge, so the parents
+                // whose pairs fit the bound hold every parent whose edges do.
+                // Nodes are decoded in parent order while the parents fit, so
+                // a batch decodes the neighbors of those parents and of one
+                // more, not of every parent it read.
                 let mut probed = BTreeMap::<u64, Result<Neighbors>>::new();
                 let parents = leading(rows.iter(), max_ids, |row| match row.current {
                     Some(ElementRef::Node(id)) => probed
@@ -359,20 +449,24 @@ impl<'db> ExecutionContext<'db> {
                 })
                 .count();
                 let rows = &rows[..parents];
-                // The leading parents' nodes, each decoded once: those whose
-                // rows decode, and those whose rows do not.
+                // Those parents' nodes, each decoded once, in parent order:
+                // those whose rows decode, and those whose rows do not.
+                let mut order = Vec::new();
                 let mut decoded = BTreeMap::new();
                 let mut corrupt = BTreeSet::new();
-                let leading_nodes = rows.iter().filter_map(|row| match row.current {
-                    Some(ElementRef::Node(id)) => Some(id),
-                    Some(ElementRef::Edge(_)) | None => None,
-                });
-                for id in leading_nodes.collect::<BTreeSet<_>>() {
+                for row in rows {
+                    let Some(ElementRef::Node(id)) = row.current else {
+                        continue;
+                    };
+                    if decoded.contains_key(&id) || corrupt.contains(&id) {
+                        continue;
+                    }
                     let neighbors = probed
                         .remove(&id)
                         .unwrap_or_else(|| self.decode_neighbors(&neighbors, id));
                     match neighbors {
                         Ok(neighbors) => {
+                            order.push(id);
                             decoded.insert(id, neighbors);
                         }
                         // Running out of memory fails the batch, as a read
@@ -388,55 +482,87 @@ impl<'db> ExecutionContext<'db> {
                 }
                 // The node past the bound, if any.
                 drop(probed);
-                let mut wanted = decoded.iter().flat_map(|(node, neighbors)| {
-                    node_pairs(*node, neighbors, both).map(move |pair| (*node, pair))
+                // Each node's place in the order its pairs are read.
+                let places = order
+                    .iter()
+                    .enumerate()
+                    .map(|(place, node)| (*node, place))
+                    .collect::<BTreeMap<_, _>>();
+                let mut wanted = order.iter().enumerate().flat_map(|(place, node)| {
+                    node_pairs(*node, &decoded[node], both).map(move |pair| (place, *node, pair))
                 });
-                // Pair rows are read a chunk at a time, so a node of many edges
-                // holds its edge IDs, not every pair row and key at once.
+                // Pair rows are read a chunk at a time, in parent order, so a
+                // node of many edges holds its edge IDs, not every pair row
+                // and key at once. Parallel edges make a pair hold many IDs:
+                // the parents are admitted by their edge IDs as their pairs
+                // are read, and reading stops at the first that does not fit.
+                let budget = self.row_memory.as_ref();
                 let mut edge_ids = BTreeMap::<u64, EdgeIds>::new();
-                loop {
+                let mut admission = Admission {
+                    rows,
+                    max_ids,
+                    admitted: 0,
+                    held: 0,
+                };
+                'pairs: loop {
                     let chunk = wanted
                         .by_ref()
                         .take(EXPANSION_BATCH_ROWS)
                         .collect::<Vec<_>>();
                     if chunk.is_empty() {
+                        admission.advance(order.len(), &places, &edge_ids);
                         break;
                     }
                     let pairs = chunk
                         .iter()
-                        .map(|(_, pair)| *pair)
+                        .map(|(_, _, pair)| *pair)
                         .collect::<BTreeSet<_>>()
                         .into_iter()
                         .collect();
                     let pair_rows = self.read_pair_rows(pairs, &scans.pairs).await?;
-                    for (node, pair) in chunk {
-                        let entry = edge_ids
-                            .entry(node)
-                            .or_insert_with(|| EdgeIds::Read(roaring::RoaringTreemap::new()));
-                        let (EdgeIds::Read(ids), Some(value)) = (&mut *entry, pair_rows.get(&pair))
+                    for (place, node, pair) in chunk {
+                        // The nodes before this one hold all their edges.
+                        if !admission.advance(place, &places, &edge_ids) {
+                            break 'pairs;
+                        }
+                        let entry = match edge_ids.entry(node) {
+                            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                entry.insert(EdgeIds::Read {
+                                    ids: bitmap::Builder::new(budget)?,
+                                    count: 0,
+                                })
+                            }
+                        };
+                        let (EdgeIds::Read { ids, count }, Some(value)) =
+                            (&mut *entry, pair_rows.get(&pair))
                         else {
                             continue;
                         };
-                        let edges =
-                            match bitmap::Bitmap::decode_builtin(value, self.row_memory.as_ref()) {
-                                Ok(edges) => edges,
-                                Err(HelixDbError::QueryMemoryLimitExceeded) => {
-                                    return Err(HelixDbError::QueryMemoryLimitExceeded);
-                                }
-                                Err(_) => {
-                                    *entry = EdgeIds::Corrupt(value.clone());
-                                    continue;
-                                }
-                            };
-                        match filter {
-                            Some(filter) => {
-                                ids.extend(edges.iter().filter(|edge| filter.contains(*edge)))
+                        let edges = match bitmap::Bitmap::decode_builtin(value, budget) {
+                            Ok(edges) => edges,
+                            Err(HelixDbError::QueryMemoryLimitExceeded) => {
+                                return Err(HelixDbError::QueryMemoryLimitExceeded);
                             }
-                            None => ids.extend(edges.iter()),
+                            Err(_) => {
+                                *entry = EdgeIds::Corrupt(value.clone());
+                                continue;
+                            }
+                        };
+                        for edge in edges
+                            .iter()
+                            .filter(|edge| filter.is_none_or(|filter| filter.contains(*edge)))
+                        {
+                            ids.insert(edge)?;
+                            *count += 1;
+                        }
+                        // This node's parent is the next to admit.
+                        if !admission.fits(*count) {
+                            break 'pairs;
                         }
                     }
                 }
-                Ok(rows
+                Ok(rows[..admission.admitted]
                     .iter()
                     .map(|row| {
                         let Some(ElementRef::Node(id)) = row.current else {
@@ -449,7 +575,9 @@ impl<'db> ExecutionContext<'db> {
                                 .err()
                                 .expect("a row that does not decode never does")),
                             (false, None) => Ok(Vec::new()),
-                            (false, Some(EdgeIds::Read(ids))) => Ok(ids.iter().collect()),
+                            (false, Some(EdgeIds::Read { ids, .. })) => {
+                                Ok(ids.treemap().iter().collect())
+                            }
                             (false, Some(EdgeIds::Corrupt(value))) => {
                                 Err(bitmap::Bitmap::decode_builtin(value, None)
                                     .expect_err("a pair row decodes the same every time"))
@@ -458,6 +586,47 @@ impl<'db> ExecutionContext<'db> {
                     })
                     .collect())
             }
+        }
+    }
+
+    /// The leading `rows`, at least one, whose neighbor rows a read of at
+    /// most `row_bytes` reaches, and those rows: every row without a limit.
+    async fn read_leading_neighbor_rows<'r>(
+        &self,
+        rows: &'r [ExecutionRow],
+        direction: ir::ExpandDirection,
+        label: &ir::ExpandLabelPlan,
+        row_bytes: Option<usize>,
+        scans: &Scans,
+    ) -> Result<(&'r [ExecutionRow], NeighborRows)> {
+        let mut rows = rows;
+        loop {
+            let nodes = rows
+                .iter()
+                .filter_map(|row| match row.current {
+                    Some(ElementRef::Node(id)) => Some(id),
+                    Some(ElementRef::Edge(_)) | None => None,
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let neighbors = self
+                .read_neighbor_rows(nodes, direction, label, row_bytes, scans)
+                .await?;
+            let read = rows
+                .iter()
+                .take_while(|row| match row.current {
+                    Some(ElementRef::Node(id)) => neighbors.holds(id),
+                    Some(ElementRef::Edge(_)) | None => true,
+                })
+                .count();
+            if read > 0 || rows.is_empty() {
+                return Ok((&rows[..read], neighbors));
+            }
+            // The rows read lie before the first parent's: read it alone, as
+            // a read reaches at least its first row.
+            assert!(rows.len() > 1, "a read reaches its first row");
+            rows = &rows[..1];
         }
     }
 
@@ -476,18 +645,20 @@ impl<'db> ExecutionContext<'db> {
     }
 
     /// The neighbor rows of `nodes` (ascending, distinct) that expanding in
-    /// `direction` across `label` edges reads.
+    /// `direction` across `label` edges reads: of the leading nodes a read of
+    /// each direction's rows, of at most `row_bytes`, reaches.
     async fn read_neighbor_rows(
         &self,
         nodes: Vec<u64>,
         direction: ir::ExpandDirection,
         label: &ir::ExpandLabelPlan,
+        row_bytes: Option<usize>,
         scans: &Scans,
     ) -> Result<NeighborRows> {
         let ir::ExpandLabelPlan::Label(label) = label else {
             return Ok(NeighborRows::Any {
                 rows: self
-                    .read_rows_by_id(nodes, Stored::Merged, &scans.adjacency, |id| {
+                    .read_rows_by_id(nodes, Stored::Merged, &scans.adjacency, row_bytes, |id| {
                         Some(
                             self.storage_key(keys::DataKeyKind::Adjacency(
                                 keys::AdjacencyKey::new(id),
@@ -499,12 +670,12 @@ impl<'db> ExecutionContext<'db> {
             });
         };
         let layout = self.label_row_layout()?;
-        let read = async |index_direction| {
+        let read = async |index_direction, nodes| {
             let scan = match index_direction {
                 EdgeDirection::Out => &scans.outgoing_labels,
                 EdgeDirection::In => &scans.incoming_labels,
             };
-            self.read_rows_by_id(nodes.clone(), Stored::Merged, scan, |id| {
+            self.read_rows_by_id(nodes, Stored::Merged, scan, row_bytes, |id| {
                 crate::search::neighbor_label_row_key(
                     layout,
                     index_direction,
@@ -517,13 +688,18 @@ impl<'db> ExecutionContext<'db> {
         };
         let outgoing = match direction {
             ir::ExpandDirection::Out | ir::ExpandDirection::Both => {
-                Some(read(EdgeDirection::Out).await?)
+                Some(read(EdgeDirection::Out, nodes.clone()).await?)
             }
             ir::ExpandDirection::In => None,
         };
+        // Incoming rows only of the nodes whose outgoing rows were read.
+        let nodes = match &outgoing {
+            Some(rows) => rows.items.clone(),
+            None => nodes,
+        };
         let incoming = match direction {
             ir::ExpandDirection::In | ir::ExpandDirection::Both => {
-                Some(read(EdgeDirection::In).await?)
+                Some(read(EdgeDirection::In, nodes).await?)
             }
             ir::ExpandDirection::Out => None,
         };
@@ -561,12 +737,15 @@ impl<'db> ExecutionContext<'db> {
     }
 
     /// The rows of `ids` (ascending, distinct), stored as `stored`, `key`
-    /// naming each ID's row: `None` when it can have none.
+    /// naming each ID's row: `None` when it can have none. With `max_bytes`,
+    /// of the leading IDs a read of at most that many bytes reaches (see
+    /// [`Self::read_keys`]).
     async fn read_rows_by_id(
         &self,
-        ids: Vec<u64>,
+        mut ids: Vec<u64>,
         stored: Stored,
         scan: &Scan,
+        max_bytes: Option<usize>,
         key: impl Fn(u64) -> Option<Bytes>,
     ) -> Result<Rows<u64>> {
         let spread = match (ids.first(), ids.last()) {
@@ -582,8 +761,15 @@ impl<'db> ExecutionContext<'db> {
         // either layout, leads with its big-endian ID after a prefix shared
         // by the read, so the keys ascend as the IDs do.
         let keys = keyed.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
-        let mut values = vec![None; ids.len()];
-        let read = self.read_keys(&keys, spread, stored, scan).await?;
+        let read = self
+            .read_keys(&keys, spread, stored, scan, max_bytes)
+            .await?;
+        // The IDs before the first whose key was not read.
+        let reached = keyed
+            .get(read.len())
+            .map_or(ids.len(), |(_, position)| *position);
+        ids.truncate(reached);
+        let mut values = vec![None; reached];
         for ((_, position), value) in keyed.into_iter().zip(read) {
             values[position] = value;
         }
@@ -618,7 +804,9 @@ impl<'db> ExecutionContext<'db> {
                 ))
             })
             .collect::<Vec<_>>();
-        let values = self.read_keys(&keys, spread, Stored::Merged, scan).await?;
+        let values = self
+            .read_keys(&keys, spread, Stored::Merged, scan, None)
+            .await?;
         Ok(Rows {
             items: pairs,
             values,
@@ -628,12 +816,18 @@ impl<'db> ExecutionContext<'db> {
     /// The values of `keys` (strictly ascending), read as their `spread` and
     /// `stored` form suit, and as the expansion's `scan` of their keyspace
     /// allows.
+    ///
+    /// With `max_bytes`, merge-backed rows are read in key order only until
+    /// one takes the bytes read past it: the values of the leading keys, at
+    /// least one, up to that one. Point gets read concurrently, so up to
+    /// their concurrency of rows past it are read, then dropped.
     async fn read_keys(
         &self,
         keys: &[Bytes],
         spread: Spread,
         stored: Stored,
         scan: &Scan,
+        max_bytes: Option<usize>,
     ) -> Result<Vec<Option<Bytes>>> {
         use std::sync::atomic::Ordering::Relaxed;
         // A scan in a write transaction records its whole range as read, so
@@ -646,12 +840,13 @@ impl<'db> ExecutionContext<'db> {
         // A scan that steps over too many rows between its keys stops, and
         // the keys it did not read are read as scattered ones.
         let mut values = match spread {
-            Spread::Dense => match self.read_sorted(keys).await? {
+            Spread::Dense => match self.read_sorted(keys, max_bytes).await? {
                 storage::SortedRead::Within(values) => values,
                 storage::SortedRead::Over(values) => {
                     scan.over.store(true, Relaxed);
                     values
                 }
+                storage::SortedRead::Full(values) => return Ok(values),
             },
             Spread::Sparse => Vec::with_capacity(keys.len()),
         };
@@ -659,11 +854,13 @@ impl<'db> ExecutionContext<'db> {
         match (keys, stored) {
             ([], _) => return Ok(values),
             (_, Stored::Whole) => {
+                assert!(max_bytes.is_none(), "whole rows are read unbounded");
                 values.extend(self.multi_get_raw(keys).await?);
                 return Ok(values);
             }
             (_, Stored::Merged) => {}
         }
+        let mut bytes = values.iter().flatten().map(Bytes::len).sum::<usize>();
         // The extra concurrent reads come from the request's shared allowance.
         let extra = self
             .shared_index_reads
@@ -678,16 +875,18 @@ impl<'db> ExecutionContext<'db> {
             let reads = reads.into_iter();
             // Tests count a read in flight from when the stream takes it.
             #[cfg(test)]
-            let reads = super::secondary_set::CountedReads {
+            let reads = CountedReads {
                 db: &self.db.inner,
                 reads,
             };
-            values.extend(
-                futures::stream::iter(reads)
-                    .buffered(1 + extra.taken)
-                    .try_collect::<Vec<_>>()
-                    .await?,
-            );
+            let mut reads = futures::stream::iter(reads).buffered(1 + extra.taken);
+            while let Some(value) = reads.try_next().await? {
+                bytes += value.as_ref().map_or(0, Bytes::len);
+                values.push(value);
+                if max_bytes.is_some_and(|max_bytes| bytes > max_bytes) {
+                    return Ok(values);
+                }
+            }
         }
         drop(extra);
         Ok(values)
@@ -773,6 +972,47 @@ pub(in crate::execution::interpreter) enum EdgeOutputExpansionLabel<'a> {
         label: &'a ir::NonEmptyString,
         edge_ids: crate::query_resources::bitmap::Bitmap,
     },
+}
+
+/// Reads counted in the database's in-flight test counters from when the
+/// stream takes each until it finishes or is dropped. A type, not a mapping
+/// closure, which would not be general over the lifetimes the reads borrow.
+#[cfg(test)]
+struct CountedReads<'a, I> {
+    db: &'a crate::HelixDBInner,
+    reads: I,
+}
+
+#[cfg(test)]
+impl<'a, I: Iterator> Iterator for CountedReads<'a, I> {
+    type Item = CountedRead<'a, I::Item>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let read = Box::pin(self.reads.next()?);
+        Some(CountedRead {
+            _in_flight: super::secondary_set::InFlightChild::start(self.db),
+            read,
+        })
+    }
+}
+
+/// One read of [`CountedReads`], counted while it lives.
+#[cfg(test)]
+struct CountedRead<'a, F> {
+    _in_flight: super::secondary_set::InFlightChild<'a>,
+    read: std::pin::Pin<Box<F>>,
+}
+
+#[cfg(test)]
+impl<F: std::future::Future> std::future::Future for CountedRead<'_, F> {
+    type Output = F::Output;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        self.get_mut().read.as_mut().poll(cx)
+    }
 }
 
 #[cfg(test)]

@@ -106,7 +106,7 @@ async fn batches_expand_their_parents_only_within_the_id_bound() {
             .await
             .unwrap();
         let mut expand = expansion(&plan, parents.clone());
-        expand.batch_ids = 6;
+        expand.bound.ids = 6;
         let mut sizes = Vec::new();
         let mut emitted = Vec::new();
         loop {
@@ -141,6 +141,111 @@ async fn batches_expand_their_parents_only_within_the_id_bound() {
     db.close().await.unwrap();
 }
 
+/// Edge output counts edge IDs, not neighbor pairs, against the bound: a pair
+/// of parallel edges holds one ID per edge. Two hubs with 200K parallel edges
+/// each way and light parents with five parallel edges each, mixed and a hub
+/// repeated, emit exactly their edges, and the cursor never holds more IDs
+/// than the bound but for one parent alone, at the production bound and at
+/// one that fits a light parent, by any label or `KNOWS` only.
+#[tokio::test]
+async fn parallel_edges_count_against_the_id_bound() {
+    use crate::encoding::v2::values::indexes::equality::SecondaryEqualityBitmapValue;
+
+    const PARALLEL: u64 = 200_000;
+    let db = test_support::open_db("pull-expand-parallel-edges").await;
+    let (a, b) = (
+        test_support::add_user(&db, "hub-a").await,
+        test_support::add_user(&db, "hub-b").await,
+    );
+    // Each parent's edges by any label and by `KNOWS`.
+    let mut edges = std::collections::BTreeMap::<u64, (Vec<u64>, Vec<u64>)>::new();
+    let mut lights = Vec::new();
+    for index in 0..6 {
+        let light = test_support::add_user(&db, &format!("light-{index}")).await;
+        let (mut any, mut knows) = (Vec::new(), Vec::new());
+        for label in ["KNOWS", "KNOWS", "KNOWS", "FOLLOWS", "FOLLOWS"] {
+            let edge = test_support::add_edge(&db, light, b, label).await;
+            any.push(edge);
+            if label == "KNOWS" {
+                knows.push(edge);
+            }
+        }
+        any.sort_unstable();
+        edges.insert(light, (any, knows));
+        lights.push(light);
+    }
+    // The hubs' pair rows hold one real edge and 200K more.
+    let ctx = ExecutionContext::new(&db, context::ParamBindings::default());
+    for (from, to, first) in [(a, b, 1 << 40), (b, a, 2 << 40)] {
+        let real = test_support::add_edge(&db, from, to, "KNOWS").await;
+        let mut ids = (first..first + PARALLEL).collect::<roaring::RoaringTreemap>();
+        ids.insert(real);
+        db.inner_db()
+            .put(
+                ctx.storage_key(keys::DataKeyKind::EdgePairIndex(
+                    keys::EdgePairIndexKey::new(from, to),
+                )),
+                SecondaryEqualityBitmapValue::new(ids.clone()).encode(),
+            )
+            .await
+            .unwrap();
+        edges.insert(from, (ids.iter().collect(), vec![real]));
+    }
+    let parents = [
+        lights[0], lights[1], a, lights[2], b, lights[3], lights[4], a, lights[5],
+    ];
+    for (label, bound) in [
+        (ir::ExpandLabelPlan::Any, BATCH_IDS),
+        (ir::ExpandLabelPlan::Any, 7),
+        (
+            ir::ExpandLabelPlan::Label(test_support::name("KNOWS")),
+            BATCH_IDS,
+        ),
+        (ir::ExpandLabelPlan::Label(test_support::name("KNOWS")), 4),
+    ] {
+        let plan = plan(label, ir::ExpandOutput::Edges);
+        let expected = parents
+            .iter()
+            .flat_map(|parent| match &plan.label {
+                ir::ExpandLabelPlan::Any => edges[parent].0.clone(),
+                ir::ExpandLabelPlan::Label(_) => edges[parent].1.clone(),
+            })
+            .collect::<Vec<_>>();
+        let mut ctx = ExecutionContext::new(&db, context::ParamBindings::default());
+        let mut expand = expansion(&plan, rows(&parents));
+        expand.bound.ids = bound;
+        let mut emitted = Vec::with_capacity(expected.len());
+        loop {
+            let (pulled, error) = pull(&mut ctx, &mut expand, 1).await;
+            assert!(error.is_none());
+            let [row] = pulled.as_slice() else {
+                assert!(pulled.is_empty());
+                break;
+            };
+            let Some(ElementRef::Edge(edge)) = row.current else {
+                panic!("edge output emits edges, got {row:?}");
+            };
+            emitted.push(edge);
+            // The emitted row, its parent's rest and the batch's later
+            // parents: within the bound, or of one parent alone.
+            let held = 1
+                + expand.current.as_ref().map_or(0, |(_, ids)| ids.len())
+                + expand
+                    .parents
+                    .as_slice()
+                    .iter()
+                    .map(|(_, ids)| ids.as_ref().map_or(0, Vec::len))
+                    .sum::<usize>();
+            assert!(
+                held <= bound || expand.parents.as_slice().is_empty(),
+                "{plan:?} bound {bound} holds {held} IDs"
+            );
+        }
+        assert!(emitted == expected, "{plan:?} bound {bound}");
+    }
+    db.close().await.unwrap();
+}
+
 /// A batch's parents past the bound are expanded by the next batches before
 /// the input's error is raised.
 #[tokio::test]
@@ -168,7 +273,7 @@ async fn parents_past_the_bound_expand_before_an_input_error() {
             name: "inner expand",
         }),
     );
-    outer.batch_ids = 2;
+    outer.bound.ids = 2;
     let (pulled, error) = pull(&mut ctx, &mut outer, usize::MAX).await;
     assert_eq!(
         pulled
@@ -201,7 +306,8 @@ async fn budgeted_batches_hold_one_parent() {
 
 /// Across growing and full batches, with repeated parents, the cursor emits
 /// exactly the rows the materialized expansion does, for every direction,
-/// label and output, and for edge parents.
+/// label and output, and for edge parents, also when a byte bound of about
+/// two neighbor rows cuts every batch short.
 #[tokio::test]
 async fn rows_match_the_materialized_expansion_across_full_batches() {
     let (db, nodes) = ring("pull-expand-materialized-oracle", 30).await;
@@ -251,10 +357,17 @@ async fn rows_match_the_materialized_expansion_across_full_batches() {
                     .expand(ExecutionValue::Stream(input.clone()), &plan)
                     .await
                     .unwrap();
-                let mut expand = expansion(&plan, input.clone());
-                let (pulled, error) = pull(&mut ctx, &mut expand, usize::MAX).await;
-                assert!(error.is_none(), "{plan:?}");
-                assert_eq!(ExecutionValue::Stream(pulled), expected, "{plan:?}");
+                for row_bytes in [BATCH_ROW_BYTES, 64] {
+                    let mut expand = expansion(&plan, input.clone());
+                    expand.bound.row_bytes = row_bytes;
+                    let (pulled, error) = pull(&mut ctx, &mut expand, usize::MAX).await;
+                    assert!(error.is_none(), "{plan:?} {row_bytes}");
+                    assert_eq!(
+                        ExecutionValue::Stream(pulled),
+                        expected,
+                        "{plan:?} {row_bytes}"
+                    );
+                }
                 ctx.close_request_read_view().unwrap();
             }
         }

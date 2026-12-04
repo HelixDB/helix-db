@@ -1,4 +1,4 @@
-use super::super::expand::Scans;
+use super::super::expand::{Bound, Scans};
 use super::support::*;
 
 #[tokio::test]
@@ -126,9 +126,15 @@ mod whole_value {
     /// arrived at from either endpoint, a self-loop and an absent edge.
     async fn fixture(name: &str) -> (HelixDB, Vec<ExecutionRow>) {
         let db = test_support::open_db(name).await;
+        let rows = fixture_rows(&db).await;
+        (db, rows)
+    }
+
+    /// The parents of [`fixture`], written to `db`.
+    async fn fixture_rows(db: &HelixDB) -> Vec<ExecutionRow> {
         let mut parents = Vec::new();
         for index in 0..40 {
-            parents.push(test_support::add_user(&db, &format!("parent-{index}")).await);
+            parents.push(test_support::add_user(db, &format!("parent-{index}")).await);
         }
         let mut edges = Vec::new();
         for (index, parent) in parents.iter().enumerate() {
@@ -136,20 +142,20 @@ mod whole_value {
                 let target = parents[(index + fan + 1) % parents.len()];
                 let label = if fan % 2 == 0 { "KNOWS" } else { "FOLLOWS" };
                 edges.push((
-                    test_support::add_edge(&db, *parent, target, label).await,
+                    test_support::add_edge(db, *parent, target, label).await,
                     *parent,
                     target,
                 ));
             }
         }
-        let self_loop = test_support::add_edge(&db, parents[3], parents[3], "KNOWS").await;
+        let self_loop = test_support::add_edge(db, parents[3], parents[3], "KNOWS").await;
         let (edge, from, to) = edges[5];
         let arrived = |node| {
             let mut row = ExecutionRow::current(ElementRef::Node(node));
             row.set_current(ElementRef::Edge(edge));
             row
         };
-        let rows = parents
+        parents
             .iter()
             .rev()
             .step_by(3)
@@ -166,8 +172,7 @@ mod whole_value {
                 ExecutionRow::current(ElementRef::Edge(u64::MAX)),
                 ExecutionRow::empty(),
             ])
-            .collect();
-        (db, rows)
+            .collect()
     }
 
     /// One parent's expansion read the way expansion read before batches:
@@ -873,37 +878,372 @@ mod whole_value {
                     label,
                     output,
                 };
-                let context = ExecutionContext::new(&db, context::ParamBindings::default());
-                let edge_label = context.edge_output_label(&plan.label).await.unwrap();
                 // Each parent has two neighbors: a bound of three takes the
-                // first parent alone, and decodes the second to find so.
-                let expanded = context
-                    .expansion_batch(
-                        &rows,
-                        &plan,
-                        edge_label.as_ref(),
-                        Some(3),
-                        &Scans::default(),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(expanded.len(), 1, "{plan:?}");
-                assert_eq!(expanded[0].as_ref().unwrap().len(), 2, "{plan:?}");
-                assert_eq!(context.pull_work.snapshot().neighbor_decodes, 2, "{plan:?}");
-                // Unbounded, every parent is decoded once.
-                let expanded = context
-                    .expansion_batch(&rows, &plan, edge_label.as_ref(), None, &Scans::default())
-                    .await
-                    .unwrap();
-                assert_eq!(expanded.len(), rows.len(), "{plan:?}");
-                assert_eq!(
-                    context.pull_work.snapshot().neighbor_decodes,
-                    2 + rows.len(),
-                    "{plan:?}"
-                );
+                // first parent alone, and decodes the second to find so. A
+                // bound of four takes the first two, whose IDs total it
+                // exactly, and decodes the third.
+                for (ids, parents) in [(3, 1), (4, 2)] {
+                    let context = ExecutionContext::new(&db, context::ParamBindings::default());
+                    let edge_label = context.edge_output_label(&plan.label).await.unwrap();
+                    let expanded = context
+                        .expansion_batch(
+                            &rows,
+                            &plan,
+                            edge_label.as_ref(),
+                            Some(Bound {
+                                ids,
+                                row_bytes: usize::MAX,
+                            }),
+                            &Scans::default(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(expanded.len(), parents, "{plan:?} {ids}");
+                    assert!(
+                        expanded.iter().all(|ids| ids.as_ref().unwrap().len() == 2),
+                        "{plan:?} {ids}"
+                    );
+                    assert_eq!(
+                        context.pull_work.snapshot().neighbor_decodes,
+                        parents + 1,
+                        "{plan:?} {ids}"
+                    );
+                    // Unbounded, every parent is decoded once.
+                    let expanded = context
+                        .expansion_batch(&rows, &plan, edge_label.as_ref(), None, &Scans::default())
+                        .await
+                        .unwrap();
+                    assert_eq!(expanded.len(), rows.len(), "{plan:?}");
+                    assert_eq!(
+                        context.pull_work.snapshot().neighbor_decodes,
+                        parents + 1 + rows.len(),
+                        "{plan:?}"
+                    );
+                }
             }
         }
         db.close().await.unwrap();
+    }
+
+    /// A bounded batch reads its parents' neighbor rows in key order only
+    /// until one takes their bytes past the bound, by scan or by point gets,
+    /// and expands only its leading parents whose rows it read: at least the
+    /// first, whose row it reads alone when it lies past the others. What it
+    /// expands is the unbounded batch's leading parents' expansion.
+    #[tokio::test]
+    async fn a_batch_reads_neighbor_rows_only_within_its_byte_bound() {
+        let db = test_support::open_db("access-expand-row-bytes").await;
+        let mut nodes = Vec::new();
+        for index in 0..8 {
+            nodes.push(test_support::add_user(&db, &format!("node-{index}")).await);
+        }
+        for (index, node) in nodes.iter().enumerate() {
+            for step in 1..=2 {
+                let target = nodes[(index + step) % nodes.len()];
+                test_support::add_edge(&db, *node, target, "KNOWS").await;
+            }
+        }
+        // The adjacency rows' sizes, in node order.
+        let sizes = {
+            let context = ExecutionContext::new(&db, context::ParamBindings::default());
+            let mut sizes = Vec::new();
+            for node in &nodes {
+                let key = context
+                    .storage_key(keys::DataKeyKind::Adjacency(keys::AdjacencyKey::new(*node)));
+                sizes.push(context.get_raw(&key).await.unwrap().unwrap().len());
+            }
+            sizes
+        };
+        let ascending = nodes
+            .iter()
+            .map(|id| ExecutionRow::current(ElementRef::Node(*id)))
+            .collect::<Vec<_>>();
+        let descending = ascending.iter().rev().cloned().collect::<Vec<_>>();
+        let knows = || ir::ExpandLabelPlan::Label(test_support::name("KNOWS"));
+        for (label, direction, output) in [
+            (
+                ir::ExpandLabelPlan::Any,
+                ir::ExpandDirection::Out,
+                ir::ExpandOutput::Nodes,
+            ),
+            (
+                ir::ExpandLabelPlan::Any,
+                ir::ExpandDirection::Both,
+                ir::ExpandOutput::Edges,
+            ),
+            (knows(), ir::ExpandDirection::Both, ir::ExpandOutput::Nodes),
+            (knows(), ir::ExpandDirection::In, ir::ExpandOutput::Edges),
+        ] {
+            let plan = ir::ExpandPlan {
+                direction,
+                label,
+                output,
+            };
+            for write_scope in [false, true] {
+                let mut context = ExecutionContext::new(&db, context::ParamBindings::default());
+                let budget = crate::query_resources::Budget::new(1024 * 1024);
+                context.row_memory = Some(budget.clone());
+                if write_scope {
+                    context.enable_request_write_scope().await.unwrap();
+                } else {
+                    context.enable_request_read_view().await.unwrap();
+                }
+                let label = match plan.output {
+                    ir::ExpandOutput::Nodes => None,
+                    ir::ExpandOutput::Edges => {
+                        context.edge_output_label(&plan.label).await.unwrap()
+                    }
+                };
+                for rows in [&ascending, &descending] {
+                    let unbounded = context
+                        .expansion_batch(rows, &plan, label.as_ref(), None, &Scans::default())
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(Result::unwrap)
+                        .collect::<Vec<_>>();
+                    for row_bytes in [0, 1, sizes[0], sizes[0] + sizes[1], 512, usize::MAX] {
+                        let before = budget.reads();
+                        let expanded = context
+                            .expansion_batch(
+                                rows,
+                                &plan,
+                                label.as_ref(),
+                                Some(Bound {
+                                    ids: usize::MAX,
+                                    row_bytes,
+                                }),
+                                &Scans::default(),
+                            )
+                            .await
+                            .unwrap()
+                            .into_iter()
+                            .map(Result::unwrap)
+                            .collect::<Vec<_>>();
+                        let reads = budget.reads();
+                        let case = format!("{plan:?} {write_scope} {row_bytes}");
+                        assert!(!expanded.is_empty(), "{case}");
+                        assert_eq!(expanded, unbounded[..expanded.len()], "{case}");
+                        if row_bytes == usize::MAX {
+                            assert_eq!(expanded.len(), rows.len(), "{case}");
+                        }
+                        if rows == &descending && row_bytes == 0 {
+                            // The first row read lies before the first
+                            // parent's, which is read alone.
+                            assert_eq!(expanded.len(), 1, "{case}");
+                        }
+                        // Adjacency rows are read in node order up to the one
+                        // that takes their bytes past the bound.
+                        if rows == &ascending && plan.label == ir::ExpandLabelPlan::Any {
+                            let read = sizes
+                                .iter()
+                                .scan(0, |bytes, size| {
+                                    let reached = *bytes <= row_bytes;
+                                    *bytes += size;
+                                    Some(reached)
+                                })
+                                .take_while(|reached| *reached)
+                                .count();
+                            assert_eq!(expanded.len(), read, "{case}");
+                            if plan.output == ir::ExpandOutput::Nodes {
+                                let point_gets = reads.point_gets - before.point_gets;
+                                let scan_rows = reads.scan_rows - before.scan_rows;
+                                assert!(point_gets + scan_rows <= read + 1, "{case}");
+                            }
+                        }
+                    }
+                }
+                drop(label);
+                if write_scope {
+                    context.abort_request_write_scope();
+                } else {
+                    context.close_request_read_view().unwrap();
+                }
+                assert_eq!(budget.available(), 1024 * 1024);
+            }
+        }
+        db.close().await.unwrap();
+    }
+
+    /// An edge batch charges each parent's edge IDs to the row budget while it
+    /// collects them from its pair rows, not only each pair row while it
+    /// decodes: many small pair rows of IDs far apart collect into far more
+    /// than any one of them, and the budget's peak holds them all. The charge
+    /// is released with the batch.
+    #[tokio::test]
+    async fn edge_ids_collect_under_the_row_budget() {
+        use crate::encoding::v2::values::indexes::equality::SecondaryEqualityBitmapValue;
+
+        const TARGETS: u64 = 200;
+        const PER_PAIR: u64 = 10;
+        let db = test_support::open_db("access-expand-edge-ids-budget").await;
+        let hub = test_support::add_user(&db, "hub").await;
+        let mut targets = Vec::new();
+        for index in 0..TARGETS {
+            let target = test_support::add_user(&db, &format!("target-{index}")).await;
+            test_support::add_edge(&db, hub, target, "KNOWS").await;
+            targets.push(target);
+        }
+        let context = ExecutionContext::new(&db, context::ParamBindings::default());
+        // Each pair row holds IDs of its own 64K containers.
+        let mut expected = roaring::RoaringTreemap::new();
+        for (index, target) in (0..).zip(&targets) {
+            let ids = (0..PER_PAIR)
+                .map(|id| (index * PER_PAIR + id) << 16)
+                .collect::<roaring::RoaringTreemap>();
+            expected |= &ids;
+            db.inner_db()
+                .put(
+                    context.storage_key(keys::DataKeyKind::EdgePairIndex(
+                        keys::EdgePairIndexKey::new(hub, *target),
+                    )),
+                    SecondaryEqualityBitmapValue::new(ids).encode(),
+                )
+                .await
+                .unwrap();
+        }
+        let mut context = ExecutionContext::new(&db, context::ParamBindings::default());
+        let budget = crate::query_resources::Budget::new(256 * 1024 * 1024);
+        context.row_memory = Some(budget.clone());
+        context.enable_request_read_view().await.unwrap();
+        let plan = ir::ExpandPlan {
+            direction: ir::ExpandDirection::Out,
+            label: ir::ExpandLabelPlan::Any,
+            output: ir::ExpandOutput::Edges,
+        };
+        let label = context.edge_output_label(&plan.label).await.unwrap();
+        let expanded = context
+            .expansion_batch(
+                &[ExecutionRow::current(ElementRef::Node(hub))],
+                &plan,
+                label.as_ref(),
+                None,
+                &Scans::default(),
+            )
+            .await
+            .unwrap();
+        let [Ok(ids)] = expanded.as_slice() else {
+            panic!("{expanded:?}");
+        };
+        assert_eq!(*ids, expected.iter().collect::<Vec<_>>());
+        // A container of the collected IDs is charged at least 4 KiB.
+        let containers = usize::try_from(TARGETS * PER_PAIR).unwrap();
+        assert!(
+            budget.peak() >= containers * 4096,
+            "peak {} under {containers} containers",
+            budget.peak()
+        );
+        drop((expanded, label));
+        context.close_request_read_view().unwrap();
+        assert_eq!(budget.available(), 256 * 1024 * 1024);
+        db.close().await.unwrap();
+    }
+
+    /// A store whose label rows lie under their retired hash keys, as before
+    /// the label identity migration, expands by label as the same graph does
+    /// under exact keys: batches read the hash-keyed rows, node-major as the
+    /// exact ones, by scan and by point gets.
+    #[tokio::test]
+    async fn hash_keyed_label_rows_expand_as_exact_ones() {
+        const PATH: &str = "access-expand-hash-label-rows";
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = HelixDB::open_with_object_store_and_config(
+            PATH,
+            Arc::clone(&store),
+            config::DbConfig::new().with_migration_tuning(
+                config::MigrationTuning::default()
+                    .with_worker_mode(config::MigrationWorkerMode::Disabled),
+            ),
+        )
+        .await
+        .unwrap();
+        let rows = fixture_rows(&db).await;
+        let mut plans = Vec::new();
+        for direction in [
+            ir::ExpandDirection::Out,
+            ir::ExpandDirection::In,
+            ir::ExpandDirection::Both,
+        ] {
+            for output in [ir::ExpandOutput::Nodes, ir::ExpandOutput::Edges] {
+                plans.push(ir::ExpandPlan {
+                    direction,
+                    label: ir::ExpandLabelPlan::Label(test_support::name("KNOWS")),
+                    output,
+                });
+            }
+        }
+        let mut expected = Vec::new();
+        {
+            let mut context = ExecutionContext::new(&db, context::ParamBindings::default());
+            context.enable_request_read_view().await.unwrap();
+            assert_eq!(
+                context.label_row_layout().unwrap(),
+                crate::index_lifecycle::repository::LabelRowLayout::Exact
+            );
+            for plan in &plans {
+                let expanded = context
+                    .expand(ExecutionValue::Stream(rows.clone()), plan)
+                    .await
+                    .unwrap();
+                assert_ne!(expanded, ExecutionValue::Stream(Vec::new()), "{plan:?}");
+                expected.push(expanded);
+            }
+            context.close_request_read_view().unwrap();
+        }
+        crate::migrations::LabelStage::rewind(&db.inner_db()).await;
+        db.close().await.unwrap();
+
+        let reader = HelixDB::open_reader_with_object_store_for_tests(PATH, store)
+            .await
+            .unwrap();
+        let mut context = ExecutionContext::new(&reader, context::ParamBindings::default());
+        context.enable_request_read_view().await.unwrap();
+        assert_eq!(
+            context.label_row_layout().unwrap(),
+            crate::index_lifecycle::repository::LabelRowLayout::Hash
+        );
+        for (plan, expected) in plans.iter().zip(expected) {
+            assert_eq!(
+                context
+                    .expand(ExecutionValue::Stream(rows.clone()), plan)
+                    .await
+                    .unwrap(),
+                expected,
+                "{plan:?}"
+            );
+            // Each parent alone, read with a point get, expands the same.
+            let label = match plan.output {
+                ir::ExpandOutput::Nodes => None,
+                ir::ExpandOutput::Edges => context.edge_output_label(&plan.label).await.unwrap(),
+            };
+            let mut alone = Vec::new();
+            for row in &rows {
+                for id in context
+                    .expansion_batch(
+                        std::slice::from_ref(row),
+                        plan,
+                        label.as_ref(),
+                        None,
+                        &Scans::default(),
+                    )
+                    .await
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .unwrap()
+                {
+                    let mut next = row.clone();
+                    next.set_current(match plan.output {
+                        ir::ExpandOutput::Nodes => ElementRef::Node(id),
+                        ir::ExpandOutput::Edges => ElementRef::Edge(id),
+                    });
+                    alone.push(next);
+                }
+            }
+            assert_eq!(ExecutionValue::Stream(alone), expected, "{plan:?}");
+        }
+        context.close_request_read_view().unwrap();
+        reader.close().await.unwrap();
     }
 
     /// Under a row budget too small to decode a batch's neighbor or pair
@@ -970,7 +1310,10 @@ mod whole_value {
                         &rows,
                         &plan,
                         edge_label.as_ref(),
-                        Some(1024),
+                        Some(Bound {
+                            ids: 1024,
+                            row_bytes: usize::MAX,
+                        }),
                         &Scans::default(),
                     )
                     .await;
