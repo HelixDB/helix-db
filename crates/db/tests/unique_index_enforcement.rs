@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use db::config;
-use db::error::HelixDbError;
+use db::error::{ElementKind, HelixDbError};
 use db::{HelixDB, HelixDbSource};
 use helix_ast::graph::NodeRef;
 use helix_ast::index::IndexSpec;
@@ -106,8 +106,9 @@ async fn set_email(db: &HelixDB, id: u64, email: &str) -> Result<(), HelixDbErro
     .map(drop)
 }
 
-/// Live node count per email, read from the node rows of a label scan.
-async fn emails(db: &HelixDB) -> BTreeMap<String, usize> {
+/// Live node IDs per value of `property`, read from the node rows of a
+/// label scan.
+async fn owners_of(db: &HelixDB, property: &str) -> BTreeMap<String, Vec<u64>> {
     let rows = db
         .query(QueryRequest::read(
             batch::read_batch()
@@ -115,7 +116,7 @@ async fn emails(db: &HelixDB) -> BTreeMap<String, usize> {
                     "rows",
                     traversal::g()
                         .n_with_label(LABEL)
-                        .value_map(Some(vec!["$id", "email"])),
+                        .value_map(Some(vec!["$id", property])),
                 )
                 .returning(["rows"]),
         ))
@@ -125,11 +126,23 @@ async fn emails(db: &HelixDB) -> BTreeMap<String, usize> {
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|row| row["email"].as_str())
-        .fold(BTreeMap::new(), |mut counts, email| {
-            *counts.entry(email.to_owned()).or_default() += 1;
-            counts
+        .filter_map(|row| Some((row[property].as_str()?, row["$id"].as_u64()?)))
+        .fold(BTreeMap::new(), |mut owners, (value, id)| {
+            owners
+                .entry(value.to_owned())
+                .or_insert_with(Vec::new)
+                .push(id);
+            owners
         })
+}
+
+/// Live node count per email, read from the node rows of a label scan.
+async fn emails(db: &HelixDB) -> BTreeMap<String, usize> {
+    owners_of(db, "email")
+        .await
+        .into_iter()
+        .map(|(email, ids)| (email, ids.len()))
+        .collect()
 }
 
 fn assert_unique(counts: &BTreeMap<String, usize>) {
@@ -364,39 +377,45 @@ async fn one_batch_commits_its_final_state_in_any_order() {
                 .set_property("email", email)
         };
         let delete = |id: u64| traversal::g().n(NodeRef::id(id)).drop();
-        let run = |writes: batch::WriteBatch| {
-            db.query(QueryRequest::write(writes.returning(Vec::<String>::new())))
+        let run = |writes: batch::WriteBatch, returned: &'static [&'static str]| {
+            db.query(QueryRequest::write(
+                writes.returning(returned.iter().copied()),
+            ))
         };
-        for (name, writes) in [
+        let mut added = BTreeMap::new();
+        for (email, writes) in [
             (
-                "add, then drop the old owner",
+                "add-drop@x",
                 batch::write_batch()
                     .var_as("user", user("add-drop@x"))
                     .var_as("gone", delete(add_drop)),
             ),
             (
-                "take a value, then its owner moves off",
+                "move@x",
                 batch::write_batch()
                     .var_as("user", user("move@x"))
                     .var_as("moved", set(moved, "moved@x")),
             ),
             (
-                "swap two values",
-                batch::write_batch()
-                    .var_as("first", set(swap_1, "swap-2@x"))
-                    .var_as("second", set(swap_2, "swap-1@x")),
-            ),
-            (
-                "drop the old owner, then add",
+                "drop-add@x",
                 batch::write_batch()
                     .var_as("gone", delete(drop_add))
                     .var_as("user", user("drop-add@x")),
             ),
         ] {
-            run(writes)
+            let created = run(writes, &["user"])
                 .await
-                .unwrap_or_else(|error| panic!("{state:?}: {name}: {error}"));
+                .unwrap_or_else(|error| panic!("{state:?}: {email}: {error}"));
+            added.insert(email, created["user"][0]["$id"].as_u64().unwrap());
         }
+        run(
+            batch::write_batch()
+                .var_as("first", set(swap_1, "swap-2@x"))
+                .var_as("second", set(swap_2, "swap-1@x")),
+            &[],
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{state:?}: swap: {error}"));
         for writes in [
             batch::write_batch()
                 .var_as("first", user("dup@x"))
@@ -406,27 +425,36 @@ async fn one_batch_commits_its_final_state_in_any_order() {
                 .var_as("first", user("released@x"))
                 .var_as("second", user("released@x")),
         ] {
-            assert_violation(run(writes).await);
+            assert_violation(run(writes, &[]).await);
         }
 
-        let expected: BTreeMap<String, usize> = [
-            "add-drop@x",
-            "drop-add@x",
-            "move@x",
-            "moved@x",
-            "released@x",
-            "swap-1@x",
-            "swap-2@x",
-        ]
-        .map(|email| (email.to_owned(), 1))
-        .into();
-        assert_eq!(emails(&db).await, expected, "{state:?}");
+        let expected = BTreeMap::from([
+            ("add-drop@x".to_owned(), vec![added["add-drop@x"]]),
+            ("drop-add@x".to_owned(), vec![added["drop-add@x"]]),
+            ("move@x".to_owned(), vec![added["move@x"]]),
+            ("moved@x".to_owned(), vec![moved]),
+            ("released@x".to_owned(), vec![released]),
+            ("swap-1@x".to_owned(), vec![swap_2]),
+            ("swap-2@x".to_owned(), vec![swap_1]),
+        ]);
+        assert_eq!(owners_of(&db, "email").await, expected, "{state:?}");
         if matches!(state, IndexState::Building) {
             assert_eq!(step_to_end(&db, &operation).await, "succeeded");
-            assert_eq!(emails(&db).await, expected);
+            assert_eq!(owners_of(&db, "email").await, expected);
         }
-        for email in expected.keys() {
-            assert_violation(add(&db, email).await);
+        for (email, owner) in &expected {
+            let duplicate = add(&db, email).await;
+            assert!(
+                matches!(
+                    duplicate,
+                    Err(HelixDbError::UniqueConstraintViolation {
+                        element: ElementKind::Node,
+                        existing_id,
+                        ..
+                    }) if vec![existing_id] == *owner
+                ),
+                "{state:?}: {email} lost its claim: {duplicate:?}"
+            );
         }
     }
 }
@@ -437,12 +465,15 @@ async fn one_batch_commits_its_final_state_in_any_order() {
 #[tokio::test]
 async fn cypher_statements_commit_their_final_state_in_any_order() {
     for state in [IndexState::Active, IndexState::Building] {
-        let (db, operation, _) = seeded(
+        let (db, operation, ids) = seeded(
             "unique-cypher-final-state",
             state,
             &["cy-old@x", "cy-1@x", "cy-2@x", "cy-taken@x"],
         )
         .await;
+        let [old, first, second, taken] = ids[..] else {
+            unreachable!("four users were seeded")
+        };
         for statement in [
             "MATCH (old:User {email: 'cy-old@x'}) CREATE (:User {email: 'cy-old@x'}) DELETE old",
             "MATCH (x:User {email: 'cy-1@x'}), (y:User {email: 'cy-2@x'}) \
@@ -467,13 +498,20 @@ async fn cypher_statements_commit_their_final_state_in_any_order() {
                 "{state:?}: {statement}: {result:?}"
             );
         }
-        let expected: BTreeMap<String, usize> = ["cy-1@x", "cy-2@x", "cy-old@x", "cy-taken@x"]
-            .map(|email| (email.to_owned(), 1))
-            .into();
-        assert_eq!(emails(&db).await, expected, "{state:?}");
+        let owners = owners_of(&db, "email").await;
+        assert_eq!(
+            owners.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["cy-1@x", "cy-2@x", "cy-old@x", "cy-taken@x"],
+            "{state:?}"
+        );
+        assert_eq!(owners["cy-old@x"].len(), 1, "{state:?}");
+        assert_ne!(owners["cy-old@x"], vec![old], "{state:?}");
+        assert_eq!(owners["cy-1@x"], vec![second], "{state:?}");
+        assert_eq!(owners["cy-2@x"], vec![first], "{state:?}");
+        assert_eq!(owners["cy-taken@x"], vec![taken], "{state:?}");
         if matches!(state, IndexState::Building) {
             assert_eq!(step_to_end(&db, &operation).await, "succeeded");
-            assert_eq!(emails(&db).await, expected);
+            assert_eq!(owners_of(&db, "email").await, owners);
         }
     }
 }
