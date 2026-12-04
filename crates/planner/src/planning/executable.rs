@@ -10,10 +10,11 @@ pub(crate) fn executable_from_query(
     query: &BatchQuery,
     ctx: &context::PlannerContext,
     started: Instant,
+    control: &dyn context::PlanningControl,
 ) -> Result<exec::ExecutablePlan, error::PlannerError> {
     let envelope = envelope::PlanEnvelope::from_query(query)?;
-    let entries = selected::cascades_batch_entries_from_ast(query, ctx)?;
-    executable_from_selected_entries(envelope, entries, ctx, started)
+    let entries = selected::cascades_batch_entries_from_ast(query, ctx, control)?;
+    executable_from_selected_entries(envelope, entries, ctx, started, control)
 }
 
 pub(crate) fn executable_from_read_batch(
@@ -26,8 +27,9 @@ pub(crate) fn executable_from_read_batch(
         batch.entries(),
         ctx,
         error::BatchOp::Batch,
+        &context::Unstoppable,
     )?;
-    executable_from_selected_entries(envelope, entries, ctx, started)
+    executable_from_selected_entries(envelope, entries, ctx, started, &context::Unstoppable)
 }
 
 pub(crate) fn executable_from_write_batch(
@@ -40,8 +42,9 @@ pub(crate) fn executable_from_write_batch(
         batch.entries.as_slice(),
         ctx,
         error::BatchOp::Batch,
+        &context::Unstoppable,
     )?;
-    executable_from_selected_entries(envelope, entries, ctx, started)
+    executable_from_selected_entries(envelope, entries, ctx, started, &context::Unstoppable)
 }
 
 fn executable_from_selected_entries(
@@ -49,6 +52,7 @@ fn executable_from_selected_entries(
     selected: (exec::SelectedExecutableBatchEntries, exec::PlannerMetrics),
     ctx: &context::PlannerContext,
     started: Instant,
+    control: &dyn context::PlanningControl,
 ) -> Result<exec::ExecutablePlan, error::PlannerError> {
     let (entries, mut metrics) = selected;
     metrics.optimization_micros = started.elapsed().as_micros() as u64;
@@ -62,9 +66,11 @@ fn executable_from_selected_entries(
             metrics,
             entries,
             profile: &ctx.storage,
+            control,
         },
     ) {
         Ok(executable) => Ok(executable),
+        Err(exec::ExecPlanError::PlanningStopped) => Err(error::PlannerError::PlanningStopped),
         Err(exec::ExecPlanError::UnsupportedSelectedExecutableAlternative { reason }) => {
             Err(error::PlannerError::UnsupportedCascadesPlan {
                 reason: reason.to_string(),

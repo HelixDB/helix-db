@@ -52,7 +52,7 @@ fn selected_run_root_cached_use_reports_cost_without_duplicate_optimizer_work() 
 
 #[test]
 fn pending_root_use_reports_work_once_and_preserves_cached_cost() {
-    let mut optimized = OptimizedSelectedRunRoots::new(vec![selected_run_root()], 1).unwrap();
+    let mut optimized = OptimizedSelectedRunRoots::new(vec![selected_run_root()]);
     let mut pending = PendingSelectedRunRoots::default();
     let root_use = pending.push_or_reuse(selectable_node_root());
 
@@ -69,7 +69,7 @@ fn pending_root_use_reports_work_once_and_preserves_cached_cost() {
 #[test]
 fn ready_root_use_preserves_full_metrics() {
     let selected = selected_run_root();
-    let mut optimized = OptimizedSelectedRunRoots::new(Vec::new(), 0).unwrap();
+    let mut optimized = OptimizedSelectedRunRoots::new(Vec::new());
 
     let ready = optimized
         .select(SelectedRunRootUse::Ready(selected))
@@ -100,11 +100,10 @@ fn pending_roots_reuse_duplicates_and_preserve_order() {
 
     let batch = pending.into_optimizer_batch().unwrap();
     assert_eq!(batch.len(), 2);
-    let (root_exprs, entries) = batch.into_parts();
-    assert_eq!(root_exprs.as_ref().len(), 2);
-    assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].logical_root, node);
-    assert_eq!(entries[1].logical_root, edge);
+    assert_eq!(batch[0].0.logical_root, node);
+    assert_eq!(&batch[0].1, node.expr());
+    assert_eq!(batch[1].0.logical_root, edge);
+    assert_eq!(&batch[1].1, edge.expr());
 }
 
 #[test]
@@ -115,22 +114,8 @@ fn empty_pending_roots_do_not_build_optimizer_batch() {
 }
 
 #[test]
-fn optimized_selected_roots_reject_misaligned_pending_count() {
-    match OptimizedSelectedRunRoots::new(vec![selected_run_root()], 2) {
-        Ok(_) => panic!("misaligned pending count must be rejected"),
-        Err(error) => assert_eq!(
-            error,
-            OptimizedSelectedRunRootsError::BatchLengthMismatch {
-                roots: 1,
-                pending: 2,
-            }
-        ),
-    }
-}
-
-#[test]
 fn optimized_selected_roots_reject_out_of_range_pending_uses() {
-    let mut optimized = OptimizedSelectedRunRoots::new(Vec::new(), 0).unwrap();
+    let mut optimized = OptimizedSelectedRunRoots::new(Vec::new());
     let mut pending = PendingSelectedRunRoots::default();
     let root_use = pending.push_or_reuse(selectable_node_root());
 

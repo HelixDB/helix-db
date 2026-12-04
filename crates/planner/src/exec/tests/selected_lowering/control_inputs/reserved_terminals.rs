@@ -66,6 +66,7 @@ fn selected_executable_batch_lowers_reserved_root_terminal_input() {
             }),
         )),
         profile: &profile,
+        control: &crate::context::Unstoppable,
     })
     .unwrap();
 
@@ -164,6 +165,7 @@ fn selected_executable_batch_lowers_reserved_root_aggregate_terminal_input() {
             }),
         )),
         profile: &profile,
+        control: &crate::context::Unstoppable,
     })
     .unwrap();
 
@@ -266,6 +268,7 @@ fn selected_executable_batch_lowers_reserved_root_variable_write_terminal_input(
             }),
         )),
         profile: &profile,
+        control: &crate::context::Unstoppable,
     })
     .unwrap();
 

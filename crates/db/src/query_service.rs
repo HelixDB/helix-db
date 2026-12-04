@@ -451,10 +451,31 @@ async fn execute_validated<B: ResponseBody>(
         .run(db.planner_context_scoped_prepared(params, tenant_scope))
         .await?;
     execution_control.check()?;
-    let planning = helix_planner::planning::plan_with_diagnostics(&batch, prepared.context())?;
-    // The plan owns every AST fragment it executes, so the request tree is
-    // freed before execution rather than held until it ends.
-    drop(batch);
+    let entries = match &batch {
+        BatchQuery::Read(batch) => batch.entries().len(),
+        BatchQuery::Write(batch) => batch.entries.len(),
+    };
+    // Planning costs CPU and memory in proportion to a batch's entries, so a
+    // large batch plans on the blocking pool instead of stalling the async
+    // workers other requests need. Either way planning stops with its
+    // request. The plan owns every AST fragment it executes, so the request
+    // tree is freed when planning ends rather than held until execution does.
+    let (planning, prepared) = match entries > INLINE_PLANNING_ENTRIES {
+        false => {
+            let planning = plan_controlled(&batch, &prepared, || execution_control.check());
+            drop(batch);
+            (planning, prepared)
+        }
+        true => {
+            crate::execution_control::run_blocking(&execution_control, move |probe| {
+                let planning = plan_controlled(&batch, &prepared, || probe.check());
+                drop(batch);
+                Ok((planning, prepared))
+            })
+            .await?
+        }
+    };
+    let planning = planning?;
     execution_control.check()?;
     // Planning and execution share the request's one parameter copy.
     let (params, proof) = prepared.into_execution_inputs();
@@ -473,6 +494,31 @@ async fn execute_validated<B: ResponseBody>(
     let mut response = QueryResponse::encode(&returns, diagnostics)?;
     response.commit_timings = commit_timings;
     Ok(response)
+}
+
+/// Batches with more entries than this plan on the blocking pool. Planning
+/// takes about 10 µs per write entry, so a batch at this size still plans
+/// inline in well under a millisecond.
+const INLINE_PLANNING_ENTRIES: usize = 32;
+
+/// Plan `batch`, stopping once `check` fails; a stopped plan fails with the
+/// reason `check` gives.
+fn plan_controlled(
+    batch: &BatchQuery,
+    prepared: &crate::PreparedPlannerContext,
+    check: impl Fn() -> crate::error::Result<()>,
+) -> std::result::Result<helix_planner::planning::PlanningOutput, QueryServiceError> {
+    helix_planner::planning::plan_with_diagnostics_controlled(batch, prepared.context(), &|| {
+        check().is_err()
+    })
+    .map_err(|error| {
+        // Every stop reason is permanent, so `check` still reports it.
+        let stopped = matches!(error, helix_planner::error::PlannerError::PlanningStopped);
+        match check().err().filter(|_| stopped) {
+            Some(reason) => QueryServiceError::Db(reason),
+            None => QueryServiceError::Planner(error),
+        }
+    })
 }
 
 enum ValidatedQuery {
@@ -1012,6 +1058,8 @@ mod index_membership_retention_tests;
 mod index_membership_tests;
 #[cfg(test)]
 mod index_served_sources_tests;
+#[cfg(test)]
+mod planning_bounds_tests;
 #[cfg(test)]
 mod response_encoding_tests;
 #[cfg(test)]

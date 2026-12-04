@@ -97,7 +97,7 @@ fn executable_entrypoint_makes_batch_order_and_returns_explicit() {
 }
 
 #[test]
-fn executable_entrypoint_applies_cascades_guardrails_to_run_batch_request() {
+fn executable_entrypoint_pools_cascades_guardrails_across_run_batch_roots() {
     fn two_run_batch(first: AstNode, second: AstNode) -> ReadBatch {
         ReadBatch::try_from_parts(
             vec![
@@ -117,6 +117,8 @@ fn executable_entrypoint_applies_cascades_guardrails_to_run_batch_request() {
         .expect("read fixture should be valid")
     }
 
+    // One memo group per root: a single distinct root fits, and two distinct
+    // roots pool two groups instead of losing the second root.
     let ctx = PlannerContext {
         optimizer_limits: crate::context::OptimizerLimits {
             memo_groups: crate::properties::PositiveUsize::new(1).unwrap(),
@@ -138,11 +140,10 @@ fn executable_entrypoint_applies_cascades_guardrails_to_run_batch_request() {
         ),
         &ctx,
     )
-    .unwrap_err();
-    assert!(matches!(
-        distinct,
-        PlannerError::UnsupportedCascadesPlan { .. }
-    ));
+    .unwrap();
+    assert_eq!(distinct.steps().len(), 2);
+    assert_eq!(distinct.metrics().memo_groups, 2);
+    assert!(!distinct.metrics().guardrail_hit);
 }
 
 #[test]

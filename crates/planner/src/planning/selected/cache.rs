@@ -8,7 +8,9 @@ mod optimized;
 mod pending;
 mod selected;
 
-pub(super) use optimized::{OptimizedSelectedRunRoots, OptimizedSelectedRunRootsError};
+pub(super) use optimized::OptimizedSelectedRunRoots;
+#[cfg(test)]
+pub(super) use optimized::OptimizedSelectedRunRootsError;
 pub(super) use pending::{PendingSelectedRunRoots, SelectedRunRootUse};
 pub(super) use selected::{SelectedRunRoot, SelectedRunRootCache};
 
