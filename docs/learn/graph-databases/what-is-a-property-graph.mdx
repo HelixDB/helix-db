@@ -154,7 +154,7 @@ HelixDB stores all data as one labeled property graph:
 - **Indexes on nodes or edges.** Equality, range,
   [BM25](/learn/full-text-search/what-is-bm25) text, and
   [vector](/learn/vector-search/what-is-vector-search) indexes can target edge labels as
-  well as node labels; unique equality indexes are available on node labels only.
+  well as node labels, and so can unique equality indexes.
   Vector and BM25 search can also run inside a traversal-defined candidate set; see
   [filtered vector search](/learn/vector-search/filtered-vector-search).
 
@@ -209,6 +209,6 @@ typed SDK builders instead of a text language.
     Labels, properties, multigraph edges, and indexes in HelixDB.
   </Card>
   <Card title="Secondary indexes" icon="list" href="/database/helix-db/query-guides/secondary-indexes">
-    Equality and range lookups on nodes and edges, plus unique lookups on nodes.
+    Equality, unique, and range lookups on nodes and edges.
   </Card>
 </CardGroup>

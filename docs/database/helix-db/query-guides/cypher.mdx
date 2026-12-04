@@ -402,6 +402,10 @@ whole on its first duplicate, so to upsert a batch, `MATCH` its keys first, `CRE
 missing rows, and update the rest; the index still rejects a row another client created
 meanwhile.
 
+A unique edge index checks relationship `CREATE`s the same way, so with one on
+`PAID.eventId`, `CREATE (a)-[:PAID {eventId: $eventId}]->(b)` writes each event at most
+once; see [Create an edge once](/database/helix-db/query-guides/writing-data#create-an-edge-once).
+
 ## Functions, aggregation, and grouping
 
 - `toInteger()` and `toInt()` convert decimal strings exactly, including

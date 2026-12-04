@@ -6023,7 +6023,8 @@ need to filter, order, or search on it.
 ## Multiple relationships
 
 HelixDB is a multigraph: the same source and target can be connected by more than one
-edge.
+edge. To stop an edge from being written twice, give it a key property backed by a
+[unique edge index](/database/helix-db/query-guides/secondary-indexes#unique-indexes).
 
 ```mermaid
 flowchart LR
@@ -6045,7 +6046,7 @@ An edge can also connect a node to itself, which is useful for relationships suc
 An index is an optional access path over a node or edge label and a top-level property.
 Its definition also holds family-specific settings:
 
-- Node equality indexes: uniqueness.
+- Equality indexes: uniqueness.
 - Range indexes: sort direction.
 - Vector indexes: dimensions and distance metric.
 - Vector and text indexes: an optional tenant property that partitions the index.
@@ -6074,7 +6075,7 @@ flowchart LR
 
 | Index | Use |
 | --- | --- |
-| Secondary | Equality, ordering, and range lookup, with optional uniqueness on node labels |
+| Secondary | Equality, ordering, and range lookup, with optional uniqueness on node and edge labels |
 | Text | BM25-ranked search over strings and string arrays |
 | Vector | Similarity search over fixed-dimension numeric arrays |
 
@@ -6110,7 +6111,8 @@ query examples.
   the old one.
 - Current secondary, text, and vector indexes require top-level properties, and object
   and heterogeneous-array values cannot be indexed.
-- Uniqueness is available on node equality indexes only; there is no unique edge index.
+- A unique edge equality index allows one edge per value across the whole label, not
+  per pair of endpoints. Parallel edges with distinct values are still allowed.
 
 ## Next steps
 
@@ -7094,8 +7096,11 @@ VALUES (?, ?, '2026-07-24');
 - `addE(label, to, properties)` creates an edge from every current node to every target
   (two sources and three targets make six edges) and returns the new edges, so `count()`
   counts edges and edge steps such as `outN` / `out_n` continue from them.
-- Edges are never deduplicated: running the same `addE` twice creates parallel edges
-  with different IDs.
+- Edges are not deduplicated: running the same `addE` twice creates parallel edges
+  with different IDs, unless a
+  [unique edge index](/database/helix-db/query-guides/secondary-indexes#unique-indexes)
+  covers a property the edge sets. Then the second write fails with
+  `unique_constraint_violation`; see [Create an edge once](#create-an-edge-once).
 - An empty source stream creates nothing. Otherwise, a target reference that resolves
   to no nodes fails with `invalid_query`, and a missing target ID fails with
   `node_not_found`.
@@ -7501,6 +7506,107 @@ Exactly one of `created` and `updated` runs; the other returns `[]`. Back the ke
 of two concurrent upserts of the same key creates the node. The other fails with
 `unique_constraint_violation` or a retryable `transaction_conflict`; its retry takes the
 update branch.
+
+## Create an edge once
+
+To make an edge write safe to replay, such as an event consumer that can see an event
+twice, give each edge a key property and back it with a
+[unique edge index](/database/helix-db/query-guides/secondary-indexes#unique-indexes).
+Create the index once, in its own request: `edgeUniqueEquality("PAID", "eventId")`
+(`edge_unique_equality` in Rust and Python, `EdgeUniqueEqualityIndex` in Go). Then write
+each event with its key:
+
+```rust Rust
+write_batch()
+    .var_as(
+        "paid",
+        g()
+            .n(NodeRef::id(1))
+            .add_e("PAID", NodeRef::id(2), vec![("eventId", "evt_1042")])
+            .count(),
+    )
+    .returning(["paid"]);
+```
+
+```ts TypeScript
+writeBatch()
+  .varAs(
+    "paid",
+    g()
+      .n(NodeRef.id(1))
+      .addE("PAID", NodeRef.id(2), { eventId: "evt_1042" })
+      .count(),
+  )
+  .returning(["paid"]);
+```
+
+```go Go
+helix.WriteQuery("record_payment").
+	VarAs(
+		"paid",
+		helix.G().
+			N(helix.NodeID(1)).
+			AddE("PAID", helix.NodeID(2), helix.Props{helix.Prop("eventId", "evt_1042")}).
+			Count(),
+	).
+	Returning("paid")
+```
+
+```python Python
+(
+    write_batch()
+    .var_as(
+        "paid",
+        g()
+        .n(NodeRef.id(1))
+        .add_e("PAID", NodeRef.id(2), {"eventId": "evt_1042"})
+        .count(),
+    )
+    .returning(["paid"])
+)
+```
+
+```json JSON
+{
+  "request_type": "write",
+  "query_name": "record_payment",
+  "query": {
+    "write": {
+      "entries": [{
+        "query": {
+          "name": "paid",
+          "root": {
+            "count": {
+              "input": {
+                "add_e": {
+                  "input": { "nodes": { "reference": { "ids": [1] } } },
+                  "label": "PAID",
+                  "to": { "ids": [2] },
+                  "properties": [
+                    ["eventId", { "value": { "string": "evt_1042" } }]
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }],
+      "returns": ["paid"]
+    }
+  }
+}
+```
+
+The first write creates the edge. A replay of the same `eventId` fails with HTTP 409
+`unique_constraint_violation` (`"retryable": false`) and writes nothing, so treat that
+error as "already written". The violation rolls back the whole batch, including any
+other rows it writes. Of two concurrent writes of one key, one commits; the other fails
+with `unique_constraint_violation`, or with a retryable `transaction_conflict` whose
+retry then fails with `unique_constraint_violation`.
+
+The index covers every `PAID` edge, not each pair of endpoints, so an `eventId` cannot
+repeat between other nodes either. Different events between the same two nodes still
+create parallel edges, and an edge without `eventId` is never checked.
 
 ## Transaction behavior
 
@@ -8119,11 +8225,11 @@ graph's.
 | Family | Entities | Use |
 | --- | --- | --- |
 | Equality | Nodes and edges | `eq` and `isIn` matches |
-| Unique equality | Nodes only | Equality matches, plus at most one node per value |
+| Unique equality | Nodes and edges | Equality matches, plus at most one node or edge of the label per value |
 | Range, ascending or descending | Nodes and edges | `gt`, `gte`, `lt`, `lte`, and `between` comparisons, and sorted reads |
 
-A definition names the entity kind, label, and property, plus `unique` (node equality
-only) or the range direction. A label and property can hold one equality index and one
+A definition names the entity kind, label, and property, plus `unique` (equality only)
+or the range direction. A label and property can hold one equality index and one
 range index, but not both range directions.
 
 ## Create an equality index
@@ -8399,8 +8505,91 @@ write, and existing rows holding one block a build. `eq(property, null)` scans t
 ## Unique indexes
 
 Create one with `nodeUniqueEquality` / `node_unique_equality`
-(`NodeUniqueEqualityIndex` in Go). Any number of nodes may have the property missing,
-`null`, or `NaN`, since those are not indexed.
+(`NodeUniqueEqualityIndex` in Go) for nodes, or `edgeUniqueEquality` /
+`edge_unique_equality` (`EdgeUniqueEqualityIndex`) for edges. This one allows at most one
+`PAID` edge per `eventId`:
+
+```rust Rust
+write_batch()
+    .var_as(
+        "index",
+        g().create_index_if_not_exists(IndexSpec::edge_unique_equality("PAID", "eventId")),
+    )
+    .returning(["index"]);
+```
+
+```ts TypeScript
+writeBatch()
+  .varAs(
+    "index",
+    g().createIndexIfNotExists(IndexSpec.edgeUniqueEquality("PAID", "eventId")),
+  )
+  .returning(["index"]);
+```
+
+```go Go
+helix.WriteQuery("create_paid_event_index").
+	VarAs(
+		"index",
+		helix.G().CreateIndexIfNotExists(
+			helix.EdgeUniqueEqualityIndex("PAID", "eventId"),
+		),
+	).
+	Returning("index")
+```
+
+```python Python
+(
+    write_batch()
+    .var_as(
+        "index",
+        g().create_index_if_not_exists(
+            IndexSpec.edge_unique_equality("PAID", "eventId")
+        ),
+    )
+    .returning(["index"])
+)
+```
+
+```json JSON
+{
+  "request_type": "write",
+  "query_name": "create_paid_event_index",
+  "query": {
+    "write": {
+      "entries": [{
+        "query": {
+          "name": "index",
+          "root": {
+            "create_index": {
+              "spec": {
+                "edge_equality": {
+                  "label": "PAID",
+                  "property": "eventId",
+                  "unique": true
+                }
+              },
+              "if_not_exists": true
+            }
+          }
+        }
+      }],
+      "returns": ["index"]
+    }
+  }
+}
+```
+
+Any number of nodes or edges may have the property missing, `null`, or `NaN`, since
+those are not indexed. An edge index covers every edge of its label, not each pair of
+endpoints: two `PAID` edges cannot share an `eventId` even between different nodes, while
+the same two nodes can still be joined by parallel edges with distinct values. Deleting
+an edge, removing its property, or deleting either endpoint node frees its value. See
+[Create an edge once](/database/helix-db/query-guides/writing-data#create-an-edge-once)
+for making event replay idempotent this way.
+
+To drop a unique index, pass the unique spec to `dropIndex`; a spec whose `unique` flag
+differs from the index fails with `index_not_found`.
 
 A unique index checks writes from the moment its build starts: a write that would
 duplicate a value the index already holds fails with `unique_constraint_violation`,
@@ -12737,6 +12926,10 @@ whole on its first duplicate, so to upsert a batch, `MATCH` its keys first, `CRE
 missing rows, and update the rest; the index still rejects a row another client created
 meanwhile.
 
+A unique edge index checks relationship `CREATE`s the same way, so with one on
+`PAID.eventId`, `CREATE (a)-[:PAID {eventId: $eventId}]->(b)` writes each event at most
+once; see [Create an edge once](/database/helix-db/query-guides/writing-data#create-an-edge-once).
+
 ## Functions, aggregation, and grouping
 
 - `toInteger()` and `toInt()` convert decimal strings exactly, including
@@ -14269,7 +14462,7 @@ to address the failure. Each code has one HTTP status at every boundary, except
 | `node_not_found` | A requested node does not exist. | 404 | After fixing state or ID | Yes |
 | `edge_not_found` | A requested edge does not exist. | 404 | After fixing state or endpoints | Yes |
 | `invalid_vector_configuration` | Vector index configuration is invalid. | 400 | After fixing configuration | Yes |
-| `unique_constraint_violation` | A unique index already owns the requested value. | 409 | After choosing a unique value | Yes |
+| `unique_constraint_violation` | A unique index already holds the value for another node or edge. | 409 | After choosing a unique value | Yes |
 | `unsupported_unique_index_value_type` | A unique index does not support the value type. | 400 | After changing the value | Yes |
 | `invalid_vector_dimension` | A vector has the wrong dimension. | 400 | After fixing the vector | Yes |
 | `invalid_vector_component` | A vector contains a non-finite component. | 400 | After fixing the vector | Yes |
@@ -14481,7 +14674,7 @@ Nothing committed. Branch on `retryable`:
 | `retryable` | Cause | Fix |
 | --- | --- | --- |
 | `true`: `transaction_conflict`, `request_read_view_changed`, `stale_index_generation` | The request could not commit against current state. | Resend the whole request with bounded backoff, never only part of a multi-mutation request. Re-read first if you built it from an earlier read. |
-| `false`, such as `unique_constraint_violation` | It conflicts with the database's state, such as another node owning a unique value. | Choose another value or update the existing node; resent unchanged, it fails again. To upsert, see [upsert without MERGE](/database/helix-db/query-guides/cypher#upsert-without-merge). |
+| `false`, such as `unique_constraint_violation` | It conflicts with the database's state, such as another node or edge owning a unique value. | Choose another value or update the existing node or edge; resent unchanged, it fails again. A replayed edge write that fails this way was [already written](/database/helix-db/query-guides/writing-data#create-an-edge-once). To upsert, see [upsert without MERGE](/database/helix-db/query-guides/cypher#upsert-without-merge). |
 
 ## Write returns HTTP 408 after 30 seconds
 
@@ -15861,7 +16054,7 @@ HTTP statuses above are the compatibility surface.
 Database engine failures pass through with the engine's code and its
 [class status](/database/helix-db/query-guides/error-handling#failure-classes),
 for example HTTP 409 `unique_constraint_violation` with `"retryable": false` when
-another node already owns a unique value. The gateway reports a failed write as
+another node or edge already owns a unique value. The gateway reports a failed write as
 `write_outcome_unknown` only when the engine cannot prove it committed nothing.
 
 ## Other responses
@@ -19437,8 +19630,8 @@ graph of nodes and directed edges with typed properties. You build queries with 
 SDKs in Rust, TypeScript, Go, and Python, or as raw JSON, rather than writing SQL.
 Several relational ideas carry over:
 
-- **Indexes.** Secondary indexes provide equality, unique equality (node labels only),
-  and ascending or descending range lookups, on nodes or edges. See
+- **Indexes.** Secondary indexes provide equality, unique equality, and ascending or
+  descending range lookups, on nodes or edges. See
   [secondary indexes](/database/helix-db/query-guides/secondary-indexes).
 - **Transactions.** Each request is one ACID transaction over a committed snapshot with
   serializable snapshot isolation, and conflicting writes are detected at commit. All
@@ -19858,7 +20051,7 @@ HelixDB stores all data as one labeled property graph:
 - **Indexes on nodes or edges.** Equality, range,
   [BM25](/learn/full-text-search/what-is-bm25) text, and
   [vector](/learn/vector-search/what-is-vector-search) indexes can target edge labels as
-  well as node labels; unique equality indexes are available on node labels only.
+  well as node labels, and so can unique equality indexes.
   Vector and BM25 search can also run inside a traversal-defined candidate set; see
   [filtered vector search](/learn/vector-search/filtered-vector-search).
 
@@ -19906,7 +20099,7 @@ typed SDK builders instead of a text language.
 
     Labels, properties, multigraph edges, and indexes in HelixDB.
 
-    Equality and range lookups on nodes and edges, plus unique lookups on nodes.
+    Equality, unique, and range lookups on nodes and edges.
 
 # What is the difference between a property graph and RDF?
 

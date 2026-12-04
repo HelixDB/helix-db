@@ -96,7 +96,7 @@ Nothing committed. Branch on `retryable`:
 | `retryable` | Cause | Fix |
 | --- | --- | --- |
 | `true`: `transaction_conflict`, `request_read_view_changed`, `stale_index_generation` | The request could not commit against current state. | Resend the whole request with bounded backoff, never only part of a multi-mutation request. Re-read first if you built it from an earlier read. |
-| `false`, such as `unique_constraint_violation` | It conflicts with the database's state, such as another node owning a unique value. | Choose another value or update the existing node; resent unchanged, it fails again. To upsert, see [upsert without MERGE](/database/helix-db/query-guides/cypher#upsert-without-merge). |
+| `false`, such as `unique_constraint_violation` | It conflicts with the database's state, such as another node or edge owning a unique value. | Choose another value or update the existing node or edge; resent unchanged, it fails again. A replayed edge write that fails this way was [already written](/database/helix-db/query-guides/writing-data#create-an-edge-once). To upsert, see [upsert without MERGE](/database/helix-db/query-guides/cypher#upsert-without-merge). |
 
 ## Write returns HTTP 408 after 30 seconds
 
