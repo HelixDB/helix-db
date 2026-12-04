@@ -166,12 +166,14 @@ impl ExecutionContext<'_> {
             size_of::<r::Row>().saturating_add(width.saturating_mul(size_of::<r::Value>())),
             || vec![r::Value::Null; width],
         )?;
-        let mut rows = input.finish();
-        let mut preprojected = None;
-        if let Some(counts) = counts {
-            rows = self.native_count_row(counts, plan, width).await?;
-            preprojected = Some(ConsumedProjection::Complete(1));
-        }
+        let (mut rows, mut preprojected) = match counts {
+            // One native count row stands in for the MATCH and its projection.
+            Some(counts) => (
+                self.native_count_row(counts, plan, width).await?,
+                Some(ConsumedProjection::Complete(1)),
+            ),
+            None => (input.finish(), None),
+        };
         for (index, operator) in plan.query().operators().iter().enumerate() {
             self.check_execution_deadline()?;
             if matches!(preprojected,Some(ConsumedProjection::Complete(completed)) if index<=completed)
