@@ -568,29 +568,27 @@ impl<'db> ExecutionContext<'db> {
     pub(in crate::execution::interpreter) fn label_row_layout(
         &self,
     ) -> Result<crate::index_lifecycle::repository::LabelRowLayout> {
-        if let Some(active) = self.active_write_tx() {
-            return Ok(active.txn.compatibility().label_rows());
+        match (self.active_write_tx(), self.request_read_view()) {
+            (Some(active), _) => Ok(active.txn.compatibility().label_rows()),
+            (None, Some(view)) => Ok(view.compatibility().label_rows()),
+            (None, None) => outside_request_view!(
+                relaxed: {
+                    Ok(match self.db.storage() {
+                        HelixStorage::Reader(_) => {
+                            self.db.reader_storage_compatibility_for_tests().label_rows()
+                        }
+                        HelixStorage::Writer(writer) => {
+                            crate::index_lifecycle::repository::LiveView::writer(writer.db())
+                                .compatibility()
+                                .label_rows()
+                        }
+                    })
+                },
+                closed: Err(HelixDbError::InvariantViolation(
+                    "label row layout escaped its request read view".to_string(),
+                )),
+            ),
         }
-        if let Some(view) = self.request_read_view() {
-            return Ok(view.compatibility().label_rows());
-        }
-        outside_request_view!(
-            relaxed: {
-                Ok(match self.db.storage() {
-                    HelixStorage::Reader(_) => {
-                        self.db.reader_storage_compatibility_for_tests().label_rows()
-                    }
-                    HelixStorage::Writer(writer) => {
-                        crate::index_lifecycle::repository::LiveView::writer(writer.db())
-                            .compatibility()
-                            .label_rows()
-                    }
-                })
-            },
-            closed: Err(HelixDbError::InvariantViolation(
-                "label row layout escaped its request read view".to_string(),
-            )),
-        )
     }
 
     /// Opposite endpoints of `node_id`'s `label` edges in `direction`.
