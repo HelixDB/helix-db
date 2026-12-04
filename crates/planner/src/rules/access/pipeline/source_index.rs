@@ -27,7 +27,9 @@
 //! becomes one substring filter of the filter's residual and the step's
 //! `matches` predicate, and the step stays behind it. Either way every row
 //! is still decided by the scan path's evaluator, and the executor chooses
-//! at runtime between the index and a scan of the source.
+//! at runtime between the index and a scan of the source. A row the filter
+//! keeps has the step's pattern evaluated twice, by the filter and by the
+//! step, which still computes the row's `$matches`.
 //!
 //! The rewrite is required, not an alternative. The implementation rules of
 //! every kind it matches refuse any expression [`source_index_rewrite`]
@@ -165,6 +167,17 @@ impl Rewrite<'_> {
     /// as it never reached the step. The order changes no row, count or
     /// error (the step compiles its pattern even on empty input), only which
     /// conjunct runs first, so only the planner tests guard it.
+    ///
+    /// The step's pattern then runs twice on each matching row: the filter
+    /// tests it, and the step matches it again for `$matches`. When the
+    /// executor verifies the scope instead of reading candidates (a build not
+    /// yet done, a drop or recreate, a write request, postings too dense to
+    /// pay), that is every matching scope row the residual's own conjuncts
+    /// keep, where the step alone ran it once on them without the index.
+    /// Neither copy can go: without the conjunct the index has no grams to
+    /// read and the filter's rows are no longer the rows its residual keeps,
+    /// and without the step no row gets its matches. A leading grep step
+    /// pays the same.
     fn substring_stream(
         &self,
         access: &logical::AccessPath,
