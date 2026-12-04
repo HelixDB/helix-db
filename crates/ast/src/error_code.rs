@@ -109,6 +109,9 @@ pub enum QueryErrorCode {
     QueryDeadlineExceeded,
     /// Retaining a query buffer would exceed the request's memory budget.
     QueryMemoryLimitExceeded,
+    /// Planning the request ran out of a planner budget that grows with the
+    /// request's size; a smaller request plans.
+    QueryPlanningBudgetExceeded,
     /// Reader retirement cancelled an admitted read before completion.
     QueryCancelledByReaderRetirement,
     /// A supplied node ID is invalid.
@@ -434,7 +437,9 @@ impl QueryErrorCode {
             | Self::IndexOperationNotAbortable
             | Self::IndexBuildBlocked => QueryFailureClass::StateConflict,
             Self::IndexBackpressure => QueryFailureClass::Backpressure,
-            Self::QueryMemoryLimitExceeded => QueryFailureClass::ResourceLimit,
+            Self::QueryMemoryLimitExceeded | Self::QueryPlanningBudgetExceeded => {
+                QueryFailureClass::ResourceLimit
+            }
             Self::QueryDeadlineExceeded => QueryFailureClass::Timeout,
             Self::WriterModeRequired
             | Self::ReaderModeRequired
@@ -506,6 +511,7 @@ impl QueryErrorCode {
         Self::RequestReadViewChanged,
         Self::QueryDeadlineExceeded,
         Self::QueryMemoryLimitExceeded,
+        Self::QueryPlanningBudgetExceeded,
         Self::QueryCancelledByReaderRetirement,
         Self::InvalidNodeId,
         Self::NodeNotFound,
@@ -602,6 +608,7 @@ impl QueryErrorCode {
             Self::RequestReadViewChanged => "request_read_view_changed",
             Self::QueryDeadlineExceeded => "query_deadline_exceeded",
             Self::QueryMemoryLimitExceeded => "query_memory_limit_exceeded",
+            Self::QueryPlanningBudgetExceeded => "query_planning_budget_exceeded",
             Self::QueryCancelledByReaderRetirement => "query_cancelled_by_reader_retirement",
             Self::InvalidNodeId => "invalid_node_id",
             Self::NodeNotFound => "node_not_found",
@@ -782,6 +789,10 @@ mod tests {
             (QueryErrorCode::IndexBackpressure, Class::Backpressure),
             (
                 QueryErrorCode::QueryMemoryLimitExceeded,
+                Class::ResourceLimit,
+            ),
+            (
+                QueryErrorCode::QueryPlanningBudgetExceeded,
                 Class::ResourceLimit,
             ),
             (QueryErrorCode::QueryDeadlineExceeded, Class::Timeout),

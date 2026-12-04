@@ -21,8 +21,8 @@ pub use self::{
     registry::{OptimizerRuleRegistry, OptimizerRuleRegistryError},
     result::{
         GroupAlternatives, OptimizationResult, OptimizerGuardrail, PhysicalAlternativeEntry,
-        RootSelectionFailure, RootSelectionSummary, SelectedPhysicalAlternative, SelectionError,
-        SelectionSession,
+        PlanningBudget, RootSelectionFailure, RootSelectionSummary, SelectedPhysicalAlternative,
+        SelectionError, SelectionSession,
     },
     rule::{OptimizerRule, RuleEffect, RuleInput, RuleResult},
 };

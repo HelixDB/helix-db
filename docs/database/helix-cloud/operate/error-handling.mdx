@@ -78,8 +78,10 @@ another node already owns a unique value. The gateway reports a failed write as
     [query error reference](/database/helix-db/query-guides/error-handling).
   - `resource_limit`: a Cypher statement exceeded a per-query budget; see [Cypher errors](#cypher-errors).
   - `query_memory_limit_exceeded`: a query exceeded its memory budget; reduce the data it retains.
+  - `query_planning_budget_exceeded`: a batch needs more planning work than one request is allowed; split it.
 
-  Resending a `resource_limit` or `query_memory_limit_exceeded` request unchanged fails again.
+  Resending a `resource_limit`, `query_memory_limit_exceeded` or `query_planning_budget_exceeded`
+  request unchanged fails again.
 
 ## Cypher errors
 

@@ -90,7 +90,7 @@ client retries on 429 and branch on `error`:
 | --- | --- | --- |
 | `rate_limited` | Helix Cloud gateway | Wait for `Retry-After`, then resend |
 | `index_backpressure` | Database engine; `retryable: true` | Resend unchanged with bounded backoff |
-| `resource_limit`, `query_memory_limit_exceeded` | A per-query budget | Reduce the work; resent unchanged, it fails again |
+| `resource_limit`, `query_memory_limit_exceeded`, `query_planning_budget_exceeded` | A per-query budget | Reduce the work; resent unchanged, it fails again |
 
 An index-management request with several create, drop, retry or abort
 operations commits each operation as it runs. If a later operation fails, the
@@ -303,6 +303,7 @@ to address the failure. Each code has one HTTP status at every boundary, except
 | --- | --- | --- | --- | --- |
 | `query_deadline_exceeded` | Execution exceeded its cooperative deadline, or a durable write waited 30 seconds for its WAL upload after it was applied. | 408 | With a larger deadline or less work; reconcile a write first | Sometimes |
 | `query_memory_limit_exceeded` | Request-owned storage or execution buffers exceeded the memory budget. Cypher maps this to `resource_limit` / `memory_limit` with HTTP 429. | 429 | After reducing retained data or increasing the embedded query budget | Sometimes |
+| `query_planning_budget_exceeded` | A batch needs more planning work than one request is allowed. The message names the planner limit it reached. | 429 | After splitting the batch into smaller requests | Yes |
 | `invalid_node_id` | A supplied node ID is invalid. | 400 | After fixing the ID | Yes |
 | `node_not_found` | A requested node does not exist. | 404 | After fixing state or ID | Yes |
 | `edge_not_found` | A requested edge does not exist. | 404 | After fixing state or endpoints | Yes |

@@ -13807,7 +13807,8 @@ durability waits on reads are rejected with `400 Bad Request`.
 - `429` reports a Helix Cloud rate limit (`rate_limited`),
   [index backpressure](/database/helix-db/query-guides/search-consistency#index-backpressure)
   (`index_backpressure`), or an exceeded per-query budget (`resource_limit` for
-  Cypher and SQL, `query_memory_limit_exceeded` for `POST /v2/query`). Only some
+  Cypher and SQL, `query_memory_limit_exceeded` or
+  `query_planning_budget_exceeded` for `POST /v2/query`). Only some
   are transient, so branch on `error` and do not retry every `429`; see
   [HTTP 429](/database/helix-db/query-guides/error-handling#failure-classes).
 - `500` reports an internal query or storage failure.
@@ -14056,7 +14057,7 @@ client retries on 429 and branch on `error`:
 | --- | --- | --- |
 | `rate_limited` | Helix Cloud gateway | Wait for `Retry-After`, then resend |
 | `index_backpressure` | Database engine; `retryable: true` | Resend unchanged with bounded backoff |
-| `resource_limit`, `query_memory_limit_exceeded` | A per-query budget | Reduce the work; resent unchanged, it fails again |
+| `resource_limit`, `query_memory_limit_exceeded`, `query_planning_budget_exceeded` | A per-query budget | Reduce the work; resent unchanged, it fails again |
 
 An index-management request with several create, drop, retry or abort
 operations commits each operation as it runs. If a later operation fails, the
@@ -14265,6 +14266,7 @@ to address the failure. Each code has one HTTP status at every boundary, except
 | --- | --- | --- | --- | --- |
 | `query_deadline_exceeded` | Execution exceeded its cooperative deadline, or a durable write waited 30 seconds for its WAL upload after it was applied. | 408 | With a larger deadline or less work; reconcile a write first | Sometimes |
 | `query_memory_limit_exceeded` | Request-owned storage or execution buffers exceeded the memory budget. Cypher maps this to `resource_limit` / `memory_limit` with HTTP 429. | 429 | After reducing retained data or increasing the embedded query budget | Sometimes |
+| `query_planning_budget_exceeded` | A batch needs more planning work than one request is allowed. The message names the planner limit it reached. | 429 | After splitting the batch into smaller requests | Yes |
 | `invalid_node_id` | A supplied node ID is invalid. | 400 | After fixing the ID | Yes |
 | `node_not_found` | A requested node does not exist. | 404 | After fixing state or ID | Yes |
 | `edge_not_found` | A requested edge does not exist. | 404 | After fixing state or endpoints | Yes |
@@ -14505,6 +14507,15 @@ Cypher and SQL statements also return this code after 30 seconds of execution;
 
 **Fix:** add `LIMIT`, return fewer or smaller values, or split a batch. See
 [Cypher limits](/database/helix-db/query-guides/cypher#limits).
+
+## Request returns `query_planning_budget_exceeded`
+
+**Cause:** a `POST /v2/query` batch needs more planning work than one request
+is allowed (HTTP 429). The limit depends on how much work each entry is to
+plan, not on the body size, so a batch well under the body limit can reach it.
+Nothing was written, and retrying unchanged fails the same way.
+
+**Fix:** split the batch into smaller requests.
 
 ## Request returns `index_backpressure`
 
@@ -15882,8 +15893,10 @@ another node already owns a unique value. The gateway reports a failed write as
     [query error reference](/database/helix-db/query-guides/error-handling).
   - `resource_limit`: a Cypher statement exceeded a per-query budget; see [Cypher errors](#cypher-errors).
   - `query_memory_limit_exceeded`: a query exceeded its memory budget; reduce the data it retains.
+  - `query_planning_budget_exceeded`: a batch needs more planning work than one request is allowed; split it.
 
-  Resending a `resource_limit` or `query_memory_limit_exceeded` request unchanged fails again.
+  Resending a `resource_limit`, `query_memory_limit_exceeded` or `query_planning_budget_exceeded`
+  request unchanged fails again.
 
 ## Cypher errors
 
