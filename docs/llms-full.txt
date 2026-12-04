@@ -7803,8 +7803,9 @@ Steps for named results, paths, and per-row values:
 Without a projection, rows with a visible path or sack return
 `{"current": ..., "bindings": ..., "path": ..., "sack": ...}` instead of `{"$id": ...}`.
 `sackAdd` keeps two integers as an integer and otherwise adds as `f64`. An integer
-overflow, a sum too large for an `f64`, or a sum over a stored infinity or NaN fails the
-query with `arithmetic_error` (HTTP 400).
+overflow, a sum too large for an `f64`, or a stored infinity or NaN, in the sack or the
+property, fails the query with `arithmetic_error` (HTTP 400). That includes the first
+value added to a row with no sack yet.
 
 ## Follow a named result
 
@@ -10893,6 +10894,9 @@ without an else branch.
   nothing. No arithmetic computes or stores infinity or NaN. To skip such rows,
   filter on the divisor first, or use `Expr.case` to pick another value when it is zero.
   An `and` checks its predicates in order, so put the divisor check before the division.
+- An operand that is a stored infinity or NaN (Cypher can store one) fails `add`, `sub`,
+  `mul`, `div`, and `neg` the same way, on either side, even where the result would be
+  finite: `1 / inf` fails rather than return `0.0`.
 - `modulo` takes integers only, so `modulo` of an `add`, `sub`, `mul`, or `div` result
   fails with `type_error`. A zero divisor fails with `arithmetic_error`, as does a `neg`
   or `modulo` result outside the signed 64-bit range.
@@ -11447,8 +11451,9 @@ and `"revenue": [{"total_Sum": 1840.5}]`.
 - `Min` and `Max` with no numeric values return `0.0`, like a real zero. Check `count()`
   when that matters.
 - A stored infinity or NaN (Cypher can store one) fails `Sum`, `Mean`, `Min`, and `Max`
-  with `arithmetic_error`; `Count` still counts it. A result outside the `f64` range, such
-  as a `Sum` that overflows, fails the same way instead of returning infinity.
+  with `arithmetic_error`; `Count` still counts it. A `Sum` outside the `f64` range fails
+  the same way instead of returning infinity. A `Mean` of finite values never does: it
+  stays between the smallest and largest value even when their total would overflow.
 
 ## Keep responses small
 
