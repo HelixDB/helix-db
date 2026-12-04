@@ -40,6 +40,15 @@ enum CountCursorLeaf<'a> {
         key: &'a helix_planner::catalog::ScopedPropertyKey,
         values: &'a ir::AtLeast<exec::ExecIndexedEqualityValue, 2>,
     },
+    EdgeUnique {
+        lookup: &'a exec::ExecEdgeUniqueOwnerReadPlan,
+        verification: &'a exec::ExecEdgeAuthoritativeVerificationPlan,
+    },
+    EdgeUniqueBatch {
+        index: &'a exec::ExecEdgeUniqueEqualityIndex,
+        key: &'a helix_planner::catalog::ScopedPropertyKey,
+        values: &'a ir::AtLeast<exec::ExecIndexedEqualityValue, 2>,
+    },
     NodeRange(&'a exec::ExecNodeVerifiedRangeScanPlan),
     EdgeRange(&'a exec::ExecEdgeVerifiedRangeScanPlan),
     NodeAuthoritativeScan(&'a exec::ExecNodeAuthoritativeScanPredicate),
@@ -116,6 +125,7 @@ pub(super) fn count_plan_window(plan: &exec::ExecCountPlan) -> Option<&exec::Exe
         exec::ExecCountPlan::NodeBitmap(plan) => Some(&plan.window),
         exec::ExecCountPlan::EdgeBitmap(plan) => Some(&plan.window),
         exec::ExecCountPlan::NodeUnique(plan) => Some(&plan.window),
+        exec::ExecCountPlan::EdgeUnique(plan) => Some(&plan.window),
         exec::ExecCountPlan::NodeRange(plan) => Some(&plan.window),
         exec::ExecCountPlan::EdgeRange(plan) => Some(&plan.window),
         exec::ExecCountPlan::NodeAuthoritativeScan(plan) => Some(&plan.window),
@@ -171,6 +181,11 @@ impl<'db> ExecutionContext<'db> {
             exec::ExecCountPlan::NodeUnique(plan) => {
                 let window = evaluated_window.expect("unique counts carry a window");
                 let read = self.verified_node_unique_owner(&plan.lookup, &plan.verification);
+                window.apply(usize::from(read.await?.is_some()))
+            }
+            exec::ExecCountPlan::EdgeUnique(plan) => {
+                let window = evaluated_window.expect("unique counts carry a window");
+                let read = self.verified_edge_unique_owner(&plan.lookup, &plan.verification);
                 window.apply(usize::from(read.await?.is_some()))
             }
             exec::ExecCountPlan::NodeRange(plan) => {
@@ -737,58 +752,96 @@ impl<'db> ExecutionContext<'db> {
         Ok(accepted)
     }
 
-    /// Execute the exact unique-owner primitive and verify the authoritative row.
-    ///
-    /// An absent owner is a legitimate miss. A present owner whose label or
-    /// indexed value disagrees with the plan is catalog corruption, never a
-    /// reason to substitute an authoritative scan.
+    /// Execute the exact unique-owner primitive of a node index and verify
+    /// the authoritative node; see [`Self::verified_unique_owner`].
     pub(in crate::execution::interpreter) async fn verified_node_unique_owner(
         &self,
         lookup: &exec::ExecNodeUniqueOwnerReadPlan,
         verification: &exec::ExecNodeAuthoritativeVerificationPlan,
     ) -> Result<Option<u64>> {
         validate_node_equality_index(&lookup.index.metadata().index_id, &lookup.key)?;
-        if lookup.key != verification.key || lookup.value != verification.value {
+        self.verified_unique_owner(
+            crate::index_lifecycle::IndexElementKind::Node,
+            (&lookup.key, &lookup.value),
+            (&verification.key, &verification.value),
+        )
+        .await
+    }
+
+    /// Execute the exact unique-owner primitive of an edge index and verify
+    /// the authoritative edge; see [`Self::verified_unique_owner`].
+    pub(in crate::execution::interpreter) async fn verified_edge_unique_owner(
+        &self,
+        lookup: &exec::ExecEdgeUniqueOwnerReadPlan,
+        verification: &exec::ExecEdgeAuthoritativeVerificationPlan,
+    ) -> Result<Option<u64>> {
+        validate_edge_equality_index(&lookup.index.metadata().index_id, &lookup.key)?;
+        self.verified_unique_owner(
+            crate::index_lifecycle::IndexElementKind::Edge,
+            (&lookup.key, &lookup.value),
+            (&verification.key, &verification.value),
+        )
+        .await
+    }
+
+    /// Read the owner of `lookup` in the Active unique lane of `kind` and
+    /// verify its authoritative row against `verification`.
+    ///
+    /// An absent owner is a legitimate miss. A present owner whose label or
+    /// indexed value disagrees with the plan is catalog corruption, never a
+    /// reason to substitute an authoritative scan.
+    async fn verified_unique_owner(
+        &self,
+        kind: crate::index_lifecycle::IndexElementKind,
+        lookup: (
+            &helix_planner::catalog::ScopedPropertyKey,
+            &exec::ExecIndexedEqualityValue,
+        ),
+        verification: (
+            &helix_planner::catalog::ScopedPropertyKey,
+            &exec::ExecIndexedEqualityValue,
+        ),
+    ) -> Result<Option<u64>> {
+        if lookup != verification {
             return Err(HelixDbError::InvariantViolation(
                 "unique verification does not match its exact owner lookup".to_string(),
             ));
         }
-        let lookup_value = literal::Value::new(&lookup.value, self.row_memory.as_ref())?;
-        let read = self.lookup_managed_equality_point_exact(
-            crate::index_lifecycle::IndexElementKind::Node,
-            &lookup.key,
-            &lookup_value,
-            true,
-        );
+        let (key, value) = lookup;
+        let lookup_value = literal::Value::new(value, self.row_memory.as_ref())?;
+        let read = self.lookup_managed_equality_point_exact(kind, key, &lookup_value, true);
         let ids = read.await?;
         let mut ids = ids.into_iter();
         let Some(id) = ids.next() else {
             return Ok(None);
         };
-        let row = ExecutionRow::current(ElementRef::Node(id));
+        let row = ExecutionRow::current(match kind {
+            crate::index_lifecycle::IndexElementKind::Node => ElementRef::Node(id),
+            crate::index_lifecycle::IndexElementKind::Edge => ElementRef::Edge(id),
+        });
         crate::index_lifecycle::secondary::record_equality_graph_read();
         let verified = self
-            .row_properties_match(
-                &row,
-                &["$label", verification.key.property.as_ref()],
-                |properties| {
-                    let label_matches = properties
-                        .iter()
-                        .find(|property| property.name == "$label")
-                        .and_then(|property| property.value.as_str())
-                        == Some(verification.key.label.as_ref());
-                    let value_matches = properties
-                        .iter()
-                        .find(|property| property.name == verification.key.property.as_ref())
-                        .is_some_and(|property| property.value.eq_value(&lookup_value));
-                    label_matches && value_matches
-                },
-            )
+            .row_properties_match(&row, &["$label", key.property.as_ref()], |properties| {
+                let label_matches = properties
+                    .iter()
+                    .find(|property| property.name == "$label")
+                    .and_then(|property| property.value.as_str())
+                    == Some(key.label.as_ref());
+                let value_matches = properties
+                    .iter()
+                    .find(|property| property.name == key.property.as_ref())
+                    .is_some_and(|property| property.value.eq_value(&lookup_value));
+                label_matches && value_matches
+            })
             .await?;
         if !verified {
-            return Err(HelixDbError::IndexCatalogCorruption(
-                "unique equality owner disagrees with its authoritative node".to_string(),
-            ));
+            return Err(HelixDbError::IndexCatalogCorruption(format!(
+                "unique equality owner disagrees with its authoritative {}",
+                match kind {
+                    crate::index_lifecycle::IndexElementKind::Node => "node",
+                    crate::index_lifecycle::IndexElementKind::Edge => "edge",
+                }
+            )));
         }
         Ok(Some(id))
     }
@@ -956,6 +1009,18 @@ impl<'db> ExecutionContext<'db> {
                         .await?
                         .is_some(),
                 ),
+                exec::ExecCountCursorPlan::EdgeUnique {
+                    lookup,
+                    verification,
+                } => usize::from(
+                    self.verified_edge_unique_owner(lookup, verification)
+                        .await?
+                        .is_some(),
+                ),
+                exec::ExecCountCursorPlan::EdgeUniqueBatch { index, key, values } => {
+                    let read = self.edge_unique_batch_ids(index, key, values);
+                    read.await?.len() as usize
+                }
                 exec::ExecCountCursorPlan::NodeUniqueBatch { index, key, values } => {
                     let read = self.node_unique_batch_ids(index, key, values);
                     read.await?.len() as usize
@@ -1263,6 +1328,21 @@ impl<'db> ExecutionContext<'db> {
                     CountCursorLeaf::NodeUniqueBatch { index, key, values },
                     dependency,
                 ),
+            exec::ExecCountCursorPlan::EdgeUnique {
+                lookup,
+                verification,
+            } => self.count_cursor_leaf(
+                CountCursorLeaf::EdgeUnique {
+                    lookup,
+                    verification,
+                },
+                dependency,
+            ),
+            exec::ExecCountCursorPlan::EdgeUniqueBatch { index, key, values } => self
+                .count_cursor_leaf(
+                    CountCursorLeaf::EdgeUniqueBatch { index, key, values },
+                    dependency,
+                ),
             exec::ExecCountCursorPlan::NodeRange(plan) => {
                 self.count_cursor_leaf(CountCursorLeaf::NodeRange(plan), dependency)
             }
@@ -1446,6 +1526,25 @@ impl<'db> ExecutionContext<'db> {
                     Ok(ids
                         .into_iter()
                         .map(|id| ExecutionRow::current(ElementRef::Node(id)))
+                        .collect())
+                }
+                CountCursorLeaf::EdgeUnique {
+                    lookup,
+                    verification,
+                } => {
+                    let read = self.verified_edge_unique_owner(lookup, verification);
+                    let id = read.await?;
+                    Ok(id
+                        .into_iter()
+                        .map(|id| ExecutionRow::current(ElementRef::Edge(id)))
+                        .collect())
+                }
+                CountCursorLeaf::EdgeUniqueBatch { index, key, values } => {
+                    let read = self.edge_unique_batch_ids(index, key, values);
+                    let ids = read.await?;
+                    Ok(ids
+                        .into_iter()
+                        .map(|id| ExecutionRow::current(ElementRef::Edge(id)))
                         .collect())
                 }
                 CountCursorLeaf::NodeRange(plan) => {
@@ -1850,6 +1949,20 @@ impl<'db> ExecutionContext<'db> {
                     self.node_unique_batch_ids(index, key, values).await?,
                     Existence::Proven,
                 ),
+                C::EdgeUnique {
+                    lookup,
+                    verification,
+                } => (
+                    self.verified_edge_unique_owner(lookup, verification)
+                        .await?
+                        .into_iter()
+                        .collect(),
+                    Existence::Proven,
+                ),
+                C::EdgeUniqueBatch { index, key, values } => (
+                    self.edge_unique_batch_ids(index, key, values).await?,
+                    Existence::Proven,
+                ),
                 C::NodeRange(range) => (
                     self.validated_node_range_ids(range)
                         .await?
@@ -2063,6 +2176,28 @@ impl<'db> ExecutionContext<'db> {
         Ok(ids.into_unbudgeted())
     }
 
+    /// Verified owners of `values` in a unique edge equality index, read and
+    /// verified in batched multi-gets, as a row read of the same set is.
+    async fn edge_unique_batch_ids(
+        &self,
+        index: &exec::ExecEdgeUniqueEqualityIndex,
+        key: &helix_planner::catalog::ScopedPropertyKey,
+        values: &ir::AtLeast<exec::ExecIndexedEqualityValue, 2>,
+    ) -> Result<roaring::RoaringTreemap> {
+        validate_edge_equality_index(&index.metadata().index_id, key)?;
+        let values = values.iter().map(indexed_value).collect::<Vec<_>>();
+        let ids = self
+            .lookup_managed_equality_batch(
+                crate::index_lifecycle::IndexElementKind::Edge,
+                key,
+                &values,
+                true,
+            )
+            .await?;
+        self.check_execution_deadline()?;
+        Ok(ids.into_unbudgeted())
+    }
+
     /// The label-verified leaf a count ID leaf reads, with its element kind,
     /// or `None` for a leaf answered by index reads alone.
     fn count_label_verified_leaf<'a>(
@@ -2099,6 +2234,8 @@ impl<'db> ExecutionContext<'db> {
             | C::EdgeBitmap(_)
             | C::NodeUnique { .. }
             | C::NodeUniqueBatch { .. }
+            | C::EdgeUnique { .. }
+            | C::EdgeUniqueBatch { .. }
             | C::NodeRange(_)
             | C::EdgeRange(_)
             | C::NodeAuthoritativeScan(exec::ExecNodeAuthoritativeScanPredicate::Predicate(_))
@@ -2297,6 +2434,8 @@ pub(in crate::execution::interpreter) fn id_set_keyspace(
         | C::NodeRuntimeInput(_)
         | C::NodeTextSearch { .. } => Some(exec::ElementKeyspace::NodeProperty),
         C::EdgeBitmap(_)
+        | C::EdgeUnique { .. }
+        | C::EdgeUniqueBatch { .. }
         | C::EdgeRange(_)
         | C::EdgeLabelBitmap(_)
         | C::EdgeDynamicEquality { .. }
@@ -2439,9 +2578,10 @@ mod tests {
     }
 
     fn edge_equality_index(label: &str, property: &str) -> exec::ExecEdgeNonUniqueEqualityIndex {
-        exec::ExecEdgeNonUniqueEqualityIndex::new(catalog::EdgeEqualityIndexMeta::new(
+        exec::ExecEdgeNonUniqueEqualityIndex::try_from(catalog::EdgeEqualityIndexMeta::new(
             test_support::name(&format!("edge_eq:{label}:{property}")),
         ))
+        .unwrap()
     }
 
     fn edge_point(label: &str, property: &str, value: &str) -> exec::ExecEdgeBitmapExpr {

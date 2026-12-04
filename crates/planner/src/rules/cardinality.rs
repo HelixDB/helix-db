@@ -922,16 +922,37 @@ fn edge_equality_count(
     rule: &optimizer::RuleInput<'_>,
 ) -> Result<exec::ExecCountPlan, RuleRejection> {
     Ok(match classify_equality(value, rule)? {
-        EqualityValue::Indexed(value) => {
-            exec::ExecCountPlan::EdgeBitmap(exec::ExecEdgeBitmapCountPlan {
-                bitmap: exec::ExecEdgeBitmapExpr::PointRead {
-                    index: exec::ExecEdgeNonUniqueEqualityIndex::new(index.clone()),
-                    key: key.clone(),
-                    value,
-                },
-                window,
-            })
-        }
+        EqualityValue::Indexed(value) => match index.uniqueness {
+            catalog::IndexUniqueness::NonUnique => {
+                exec::ExecCountPlan::EdgeBitmap(exec::ExecEdgeBitmapCountPlan {
+                    bitmap: exec::ExecEdgeBitmapExpr::PointRead {
+                        index: index
+                            .clone()
+                            .try_into()
+                            .expect("non-unique catalog metadata satisfies the bitmap wrapper"),
+                        key: key.clone(),
+                        value,
+                    },
+                    window,
+                })
+            }
+            catalog::IndexUniqueness::Unique => {
+                let index = exec::ExecEdgeUniqueEqualityIndex::try_from(index.clone())
+                    .expect("unique catalog metadata satisfies the owner wrapper");
+                exec::ExecCountPlan::EdgeUnique(exec::ExecEdgeUniqueCountPlan {
+                    lookup: exec::ExecEdgeUniqueOwnerReadPlan {
+                        index,
+                        key: key.clone(),
+                        value: value.clone(),
+                    },
+                    verification: exec::ExecEdgeAuthoritativeVerificationPlan {
+                        key: key.clone(),
+                        value,
+                    },
+                    window,
+                })
+            }
+        },
         EqualityValue::AuthoritativeNull => {
             exec::ExecCountPlan::EdgeAuthoritativeScan(exec::ExecEdgeScanCountPlan {
                 predicate: exec::ExecEdgeAuthoritativeScanPredicate::NullEquality {
@@ -958,29 +979,59 @@ fn edge_equality_count(
             })
         }
         EqualityValue::Set { indexed, null } => {
-            // Batched indexed members and the label rows outside the lane for
-            // null, counted as one union.
-            let index = exec::ExecEdgeNonUniqueEqualityIndex::new(index.clone());
-            let mut cursors = match <[_; 1]>::try_from(indexed) {
-                Ok([value]) => vec![exec::ExecCountCursorPlan::EdgeBitmap(
-                    exec::ExecEdgeBitmapExpr::PointRead {
-                        index,
-                        key: key.clone(),
-                        value,
-                    },
-                )],
-                Err(indexed) => ir::AtLeast::try_from_vec(indexed)
-                    .map(|values| {
-                        exec::ExecCountCursorPlan::EdgeBitmap(
-                            exec::ExecEdgeBitmapExpr::BatchedUnionRead {
+            // Batched indexed members (bitmaps or unique owners), and the
+            // label rows outside the lane for null, counted as one union.
+            let mut cursors = match index.uniqueness {
+                catalog::IndexUniqueness::NonUnique => {
+                    let index = exec::ExecEdgeNonUniqueEqualityIndex::try_from(index.clone())
+                        .expect("non-unique catalog metadata satisfies the bitmap wrapper");
+                    match <[_; 1]>::try_from(indexed) {
+                        Ok([value]) => vec![exec::ExecCountCursorPlan::EdgeBitmap(
+                            exec::ExecEdgeBitmapExpr::PointRead {
+                                index,
+                                key: key.clone(),
+                                value,
+                            },
+                        )],
+                        Err(indexed) => ir::AtLeast::try_from_vec(indexed)
+                            .map(|values| {
+                                exec::ExecCountCursorPlan::EdgeBitmap(
+                                    exec::ExecEdgeBitmapExpr::BatchedUnionRead {
+                                        index,
+                                        key: key.clone(),
+                                        values,
+                                    },
+                                )
+                            })
+                            .into_iter()
+                            .collect(),
+                    }
+                }
+                catalog::IndexUniqueness::Unique => {
+                    let index = exec::ExecEdgeUniqueEqualityIndex::try_from(index.clone())
+                        .expect("unique catalog metadata satisfies the owner wrapper");
+                    match <[_; 1]>::try_from(indexed) {
+                        Ok([value]) => vec![exec::ExecCountCursorPlan::EdgeUnique {
+                            lookup: exec::ExecEdgeUniqueOwnerReadPlan {
+                                index,
+                                key: key.clone(),
+                                value: value.clone(),
+                            },
+                            verification: exec::ExecEdgeAuthoritativeVerificationPlan {
+                                key: key.clone(),
+                                value,
+                            },
+                        }],
+                        Err(indexed) => ir::AtLeast::try_from_vec(indexed)
+                            .map(|values| exec::ExecCountCursorPlan::EdgeUniqueBatch {
                                 index,
                                 key: key.clone(),
                                 values,
-                            },
-                        )
-                    })
-                    .into_iter()
-                    .collect(),
+                            })
+                            .into_iter()
+                            .collect(),
+                    }
+                }
             };
             if null {
                 cursors.push(exec::ExecCountCursorPlan::EdgeAuthoritativeScan(
@@ -1085,6 +1136,10 @@ fn count_plan_cursor(
             Ok(exec::ExecCountCursorPlan::EdgeBitmap(plan.bitmap))
         }
         exec::ExecCountPlan::NodeUnique(plan) => Ok(exec::ExecCountCursorPlan::NodeUnique {
+            lookup: plan.lookup,
+            verification: plan.verification,
+        }),
+        exec::ExecCountPlan::EdgeUnique(plan) => Ok(exec::ExecCountCursorPlan::EdgeUnique {
             lookup: plan.lookup,
             verification: plan.verification,
         }),
@@ -1343,10 +1398,15 @@ fn edge_bitmap_expr(
     rule: &optimizer::RuleInput<'_>,
 ) -> Result<Option<exec::ExecEdgeBitmapExpr>, RuleRejection> {
     match source {
-        ir::EdgeAccessPlan::EqualityIndex { index, key, value } => {
+        ir::EdgeAccessPlan::EqualityIndex { index, key, value }
+            if index.uniqueness == catalog::IndexUniqueness::NonUnique =>
+        {
             Ok(match classify_equality(value, rule)? {
                 EqualityValue::Indexed(value) => Some(exec::ExecEdgeBitmapExpr::PointRead {
-                    index: exec::ExecEdgeNonUniqueEqualityIndex::new(index.clone()),
+                    index: index
+                        .clone()
+                        .try_into()
+                        .expect("non-unique catalog metadata satisfies the bitmap wrapper"),
                     key: key.clone(),
                     value,
                 }),
@@ -1355,13 +1415,19 @@ fn edge_bitmap_expr(
                     null: false,
                 } => match <[_; 1]>::try_from(indexed) {
                     Ok([value]) => Some(exec::ExecEdgeBitmapExpr::PointRead {
-                        index: exec::ExecEdgeNonUniqueEqualityIndex::new(index.clone()),
+                        index: index
+                            .clone()
+                            .try_into()
+                            .expect("non-unique catalog metadata satisfies the bitmap wrapper"),
                         key: key.clone(),
                         value,
                     }),
                     Err(indexed) => ir::AtLeast::try_from_vec(indexed).map(|values| {
                         exec::ExecEdgeBitmapExpr::BatchedUnionRead {
-                            index: exec::ExecEdgeNonUniqueEqualityIndex::new(index.clone()),
+                            index: index
+                                .clone()
+                                .try_into()
+                                .expect("non-unique catalog metadata satisfies the bitmap wrapper"),
                             key: key.clone(),
                             values,
                         }
@@ -1382,6 +1448,7 @@ fn edge_bitmap_expr(
         | ir::EdgeAccessPlan::FromVar { .. }
         | ir::EdgeAccessPlan::AllScan
         | ir::EdgeAccessPlan::LabelScan { .. }
+        | ir::EdgeAccessPlan::EqualityIndex { .. }
         | ir::EdgeAccessPlan::RangeIndex { .. }
         | ir::EdgeAccessPlan::VectorSearch { .. }
         | ir::EdgeAccessPlan::TextSearch { .. }
@@ -1679,6 +1746,9 @@ fn count_cost(
         exec::ExecCountPlan::EdgeBitmap(plan) => edge_bitmap_cost(&plan.bitmap, stats, storage),
         exec::ExecCountPlan::NodeUnique(plan) => storage.unique_equality_lookup(
             storage.unique_equality_rows(stats.node_eq_cardinality.get(&plan.lookup.key).copied()),
+        ),
+        exec::ExecCountPlan::EdgeUnique(plan) => storage.unique_equality_lookup(
+            storage.unique_equality_rows(stats.edge_eq_cardinality.get(&plan.lookup.key).copied()),
         ),
         exec::ExecCountPlan::NodeRange(plan) => node_range_count_cost(plan, stats, storage),
         exec::ExecCountPlan::EdgeRange(plan) => edge_range_count_cost(plan, stats, storage),
@@ -2017,10 +2087,15 @@ fn cursor_cost(
         exec::ExecCountCursorPlan::NodeUnique { lookup, .. } => storage.unique_equality_lookup(
             storage.unique_equality_rows(stats.node_eq_cardinality.get(&lookup.key).copied()),
         ),
-        exec::ExecCountCursorPlan::NodeUniqueBatch { values, .. } => storage.unique_equality_batch(
-            properties::PositiveUsize::at_least_one(values.len()),
-            cost::EstimatedRows::rows(values.len() as u64),
+        exec::ExecCountCursorPlan::EdgeUnique { lookup, .. } => storage.unique_equality_lookup(
+            storage.unique_equality_rows(stats.edge_eq_cardinality.get(&lookup.key).copied()),
         ),
+        exec::ExecCountCursorPlan::NodeUniqueBatch { values, .. }
+        | exec::ExecCountCursorPlan::EdgeUniqueBatch { values, .. } => storage
+            .unique_equality_batch(
+                properties::PositiveUsize::at_least_one(values.len()),
+                cost::EstimatedRows::rows(values.len() as u64),
+            ),
         exec::ExecCountCursorPlan::NodeRange(plan) => storage.secondary_range_lookup(
             stats
                 .node_range_cardinality
@@ -2195,6 +2270,8 @@ fn count_id_set(cursor: &exec::ExecCountCursorPlan) -> bool {
             | C::NodeRuntimeInput(_)
             | C::NodeTextSearch { .. } => Some(properties::ElementKind::Node),
             C::EdgeBitmap(_)
+            | C::EdgeUnique { .. }
+            | C::EdgeUniqueBatch { .. }
             | C::EdgeRange(_)
             | C::EdgeLabelBitmap(_)
             | C::EdgeDynamicEquality { .. }
@@ -2318,9 +2395,10 @@ mod tests {
 
     fn exec_edge_point(value: &str) -> exec::ExecEdgeBitmapExpr {
         exec::ExecEdgeBitmapExpr::PointRead {
-            index: exec::ExecEdgeNonUniqueEqualityIndex::new(catalog::EdgeEqualityIndexMeta::new(
-                name("edge_eq:LIKES:status"),
-            )),
+            index: exec::ExecEdgeNonUniqueEqualityIndex::try_from(
+                catalog::EdgeEqualityIndexMeta::new(name("edge_eq:LIKES:status")),
+            )
+            .unwrap(),
             key: catalog::ScopedPropertyKey::try_new("LIKES", "status").unwrap(),
             value: exec_indexed(value),
         }
@@ -3656,9 +3734,10 @@ mod tests {
         assert!(node_bitmap_batch(&[exec_node_point("active"), node_other_key]).is_none());
 
         let edge_other_key = exec::ExecEdgeBitmapExpr::PointRead {
-            index: exec::ExecEdgeNonUniqueEqualityIndex::new(catalog::EdgeEqualityIndexMeta::new(
-                name("edge_eq:LIKES:status"),
-            )),
+            index: exec::ExecEdgeNonUniqueEqualityIndex::try_from(
+                catalog::EdgeEqualityIndexMeta::new(name("edge_eq:LIKES:status")),
+            )
+            .unwrap(),
             key: catalog::ScopedPropertyKey::try_new("LIKES", "kind").unwrap(),
             value: exec_indexed("friend"),
         };
@@ -4566,9 +4645,10 @@ mod tests {
             values: ir::AtLeast::from_pair(exec_indexed("active"), exec_indexed("inactive")),
         };
         let edge_batch = exec::ExecEdgeBitmapExpr::BatchedUnionRead {
-            index: exec::ExecEdgeNonUniqueEqualityIndex::new(catalog::EdgeEqualityIndexMeta::new(
-                name("edge_eq:LIKES:status"),
-            )),
+            index: exec::ExecEdgeNonUniqueEqualityIndex::try_from(
+                catalog::EdgeEqualityIndexMeta::new(name("edge_eq:LIKES:status")),
+            )
+            .unwrap(),
             key: catalog::ScopedPropertyKey::try_new("LIKES", "status").unwrap(),
             values: ir::AtLeast::from_pair(exec_indexed("active"), exec_indexed("inactive")),
         };

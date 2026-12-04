@@ -334,6 +334,46 @@ mod tests {
     }
 
     #[test]
+    fn edge_source_unique_equality_bound_depends_on_lookup_value() {
+        use helix_ast::value::PropertyValue;
+
+        let unique = |value| {
+            source(EdgeAccessPlan::EqualityIndex {
+                index: catalog::EdgeEqualityIndexMeta::try_new("paid_event")
+                    .unwrap()
+                    .with_uniqueness(catalog::IndexUniqueness::Unique),
+                key: catalog::ScopedPropertyKey::try_new("PAID", "event_id").unwrap(),
+                value,
+            })
+            .hard_cardinality_upper_bound()
+        };
+        let literal =
+            |value| ir::IndexValue::Literal(ir::SecondaryIndexLiteral::new(value).unwrap());
+        let param = || ir::NonEmptyString::new("event_id").unwrap();
+
+        assert_eq!(unique(literal(PropertyValue::from("evt-1"))), Some(1));
+        assert_eq!(
+            unique(ir::IndexValue::LiteralSet(ir::AtLeast::<_, 2>::from_pair(
+                ir::SecondaryIndexLiteral::new(PropertyValue::from("evt-1")).unwrap(),
+                ir::SecondaryIndexLiteral::new(PropertyValue::from("evt-2")).unwrap(),
+            ))),
+            Some(2)
+        );
+        assert_eq!(unique(literal(PropertyValue::F64(f64::NAN))), Some(0));
+        // Null equality is an authoritative scan of every edge lacking the
+        // property, and a runtime parameter can bind null or many values.
+        assert_eq!(unique(literal(PropertyValue::Null)), None);
+        assert_eq!(unique(ir::IndexValue::Param(param())), None);
+        assert_eq!(
+            unique(ir::IndexValue::ParamSet(ir::RuntimeEqualitySet::new(
+                param(),
+                NonZeroUsize::new(64).unwrap(),
+            ))),
+            None
+        );
+    }
+
+    #[test]
     fn edge_source_hard_cardinality_upper_bound_preserves_unknown_sources() {
         let dynamic_limit = ir::SearchLimitPlan::Expr(
             ir::SearchLimitExprPlan::new(helix_ast::expr::Expr::param("k")).unwrap(),

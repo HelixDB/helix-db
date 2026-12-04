@@ -396,7 +396,8 @@ impl<'a> Analyzer<'a> {
                             .equality_index_lookups
                             .saturating_add(edge_bitmap_lookup_count(bitmap));
                     }
-                    exec::ExecEdgeAccessPlan::AuthoritativeScan { .. }
+                    exec::ExecEdgeAccessPlan::Unique { .. }
+                    | exec::ExecEdgeAccessPlan::AuthoritativeScan { .. }
                     | exec::ExecEdgeAccessPlan::DynamicEquality { .. } => {
                         self.statistics.edge_accesses.equality_index_lookups = self
                             .statistics
@@ -533,6 +534,14 @@ impl<'a> Analyzer<'a> {
 
     fn analyze_edge_secondary_set(&mut self, set: &exec::ExecEdgeSecondarySetPlan) {
         match set {
+            exec::ExecEdgeSecondarySetPlan::UniqueUnion { values, .. } => {
+                self.statistics.unions = self.statistics.unions.saturating_add(1);
+                self.statistics.edge_accesses.equality_index_lookups = self
+                    .statistics
+                    .edge_accesses
+                    .equality_index_lookups
+                    .saturating_add(values.len());
+            }
             exec::ExecEdgeSecondarySetPlan::Empty => {}
             exec::ExecEdgeSecondarySetPlan::Bitmap(bitmap) => {
                 self.statistics.edge_accesses.equality_index_lookups = self
@@ -541,7 +550,8 @@ impl<'a> Analyzer<'a> {
                     .equality_index_lookups
                     .saturating_add(edge_bitmap_lookup_count(bitmap));
             }
-            exec::ExecEdgeSecondarySetPlan::AuthoritativeScan(_)
+            exec::ExecEdgeSecondarySetPlan::Unique { .. }
+            | exec::ExecEdgeSecondarySetPlan::AuthoritativeScan(_)
             | exec::ExecEdgeSecondarySetPlan::DynamicEquality { .. } => {
                 self.statistics.edge_accesses.equality_index_lookups = self
                     .statistics
@@ -1037,6 +1047,7 @@ fn unbounded_access_scope(access: &exec::ExecAccessPlan) -> Option<AccessScope> 
             | exec::ExecEdgeAccessPlan::FromParam { .. }
             | exec::ExecEdgeAccessPlan::FromVar { .. }
             | exec::ExecEdgeAccessPlan::Bitmap { .. }
+            | exec::ExecEdgeAccessPlan::Unique { .. }
             | exec::ExecEdgeAccessPlan::AuthoritativeScan { .. }
             | exec::ExecEdgeAccessPlan::DynamicEquality { .. }
             | exec::ExecEdgeAccessPlan::DynamicMembership { .. }
@@ -1090,6 +1101,7 @@ fn scope_for_access(access: &exec::ExecAccessPlan) -> Option<AccessScope> {
             exec::ExecEdgeAccessPlan::AllScan
             | exec::ExecEdgeAccessPlan::LabelScan { .. }
             | exec::ExecEdgeAccessPlan::Bitmap { .. }
+            | exec::ExecEdgeAccessPlan::Unique { .. }
             | exec::ExecEdgeAccessPlan::AuthoritativeScan { .. }
             | exec::ExecEdgeAccessPlan::DynamicEquality { .. }
             | exec::ExecEdgeAccessPlan::DynamicMembership { .. }
@@ -1157,6 +1169,7 @@ fn edge_access_label(access: &exec::ExecAccessPlan) -> Option<&ir::NonEmptyStrin
     match plan {
         exec::ExecEdgeAccessPlan::LabelScan { label } => Some(label),
         exec::ExecEdgeAccessPlan::Bitmap { bitmap } => edge_bitmap_label(bitmap),
+        exec::ExecEdgeAccessPlan::Unique { lookup, .. } => Some(&lookup.key.label),
         exec::ExecEdgeAccessPlan::AuthoritativeScan { predicate } => match predicate {
             exec::ExecEdgeAuthoritativeScanPredicate::NullEquality { key } => Some(&key.label),
             exec::ExecEdgeAuthoritativeScanPredicate::Predicate(_) => None,
@@ -1213,11 +1226,13 @@ fn edge_secondary_set_label(set: &exec::ExecEdgeSecondarySetPlan) -> Option<&ir:
     match set {
         exec::ExecEdgeSecondarySetPlan::Empty => None,
         exec::ExecEdgeSecondarySetPlan::Bitmap(bitmap) => edge_bitmap_label(bitmap),
+        exec::ExecEdgeSecondarySetPlan::Unique { lookup, .. } => Some(&lookup.key.label),
         exec::ExecEdgeSecondarySetPlan::AuthoritativeScan(predicate) => match predicate {
             exec::ExecEdgeAuthoritativeScanPredicate::NullEquality { key } => Some(&key.label),
             exec::ExecEdgeAuthoritativeScanPredicate::Predicate(_) => None,
         },
-        exec::ExecEdgeSecondarySetPlan::DynamicEquality { key, .. }
+        exec::ExecEdgeSecondarySetPlan::UniqueUnion { key, .. }
+        | exec::ExecEdgeSecondarySetPlan::DynamicEquality { key, .. }
         | exec::ExecEdgeSecondarySetPlan::DynamicMembership { key, .. } => Some(&key.label),
         exec::ExecEdgeSecondarySetPlan::Range(range)
         | exec::ExecEdgeSecondarySetPlan::OrderedIntersect { driver: range, .. } => {

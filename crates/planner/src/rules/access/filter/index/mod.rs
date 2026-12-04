@@ -117,9 +117,17 @@ fn derive_required_index_access_filter(
             |source| logical::AccessPath::Node(logical::NodeAccessPath::new(source)),
             filter.access(),
         ),
-        // Unique edge equality indexes do not serve reads yet; see
-        // `EdgeIndexFamily::equality_index`.
-        logical::AccessPath::Edge(_) => AccessFilterRewrite::NotApplicable,
+        logical::AccessPath::Edge(path) => partial_index_application_rewrite(
+            shared::unique_key_filter::<edge::EdgeIndexFamily>(
+                path,
+                &predicate,
+                &label,
+                indexes,
+                planner_limits,
+            ),
+            |source| logical::AccessPath::Edge(logical::EdgeAccessPath::new(source)),
+            filter.access(),
+        ),
     };
     let full = || match filter.access() {
         logical::AccessPath::Node(path) => index_application_rewrite(
