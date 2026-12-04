@@ -216,12 +216,18 @@ epoch milliseconds). They combine with `add`, `sub`, `mul`, `div`, `modulo` (`Mo
 Go), and `neg`. `Expr.case` picks the first branch whose predicate matches, or `null`
 without an else branch.
 
-- `add`, `sub`, `mul`, and `div` always return an `f64`, so `1 + 2` returns `3.0`.
+- `add`, `sub`, `mul`, and `div` always return a finite `f64`, so `1 + 2` returns `3.0`.
 - A missing, `null`, or non-numeric operand fails the whole query with `type_error`
   (HTTP 400). Filter those rows out first, for example with `isNotNull`.
+- `div` by zero (`0` or `0.0`), and any result too large for an `f64`, fail the whole
+  query with `arithmetic_error` (HTTP 400), wherever the expression is: a projection, a
+  predicate, a bound, or a property value in `addN` or `setProperty`, which then writes
+  nothing. No arithmetic computes or stores infinity or NaN. To skip such rows,
+  filter on the divisor first, or use `Expr.case` to pick another value when it is zero.
+  An `and` checks its predicates in order, so put the divisor check before the division.
 - `modulo` takes integers only, so `modulo` of an `add`, `sub`, `mul`, or `div` result
-  fails with `type_error`. A zero divisor fails with `arithmetic_error` (HTTP 400), as
-  does a `neg` or `modulo` result outside the signed 64-bit range.
+  fails with `type_error`. A zero divisor fails with `arithmetic_error`, as does a `neg`
+  or `modulo` result outside the signed 64-bit range.
 
 ## Project correlated bindings
 
@@ -783,6 +789,9 @@ and `"revenue": [{"total_Sum": 1840.5}]`.
   `count()` to count rows.
 - `Min` and `Max` with no numeric values return `0.0`, like a real zero. Check `count()`
   when that matters.
+- A stored infinity or NaN (Cypher can store one) fails `Sum`, `Mean`, `Min`, and `Max`
+  with `arithmetic_error`; `Count` still counts it. A result outside the `f64` range, such
+  as a `Sum` that overflows, fails the same way instead of returning infinity.
 
 ## Keep responses small
 

@@ -38,6 +38,9 @@ Steps for named results, paths, and per-row values:
 
 Without a projection, rows with a visible path or sack return
 `{"current": ..., "bindings": ..., "path": ..., "sack": ...}` instead of `{"$id": ...}`.
+`sackAdd` keeps two integers as an integer and otherwise adds as `f64`. An integer
+overflow, a sum too large for an `f64`, or a sum over a stored infinity or NaN fails the
+query with `arithmetic_error` (HTTP 400).
 
 ## Follow a named result
 
