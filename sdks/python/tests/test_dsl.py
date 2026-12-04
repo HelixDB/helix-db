@@ -1211,6 +1211,26 @@ class DslAstTests(unittest.TestCase):
             {"expr": {"alias": "score_copy", "expr": {"property": "metadata.score"}}},
         )
         self.assertEqual(
+            parsed(IndexSpec.node_equality("User", "email")),
+            {"node_equality": {"label": "User", "property": "email", "unique": False}},
+        )
+        self.assertEqual(
+            parsed(IndexSpec.node_unique_equality("User", "email")),
+            {"node_equality": {"label": "User", "property": "email", "unique": True}},
+        )
+        self.assertEqual(
+            parsed(IndexSpec.edge_equality("PAID", "eventId")),
+            {"edge_equality": {"label": "PAID", "property": "eventId", "unique": False}},
+        )
+        self.assertEqual(
+            parsed(IndexSpec.edge_unique_equality("PAID", "eventId")),
+            {"edge_equality": {"label": "PAID", "property": "eventId", "unique": True}},
+        )
+        self.assertEqual(
+            parsed(IndexSpec.edgeUniqueEquality("PAID", "eventId")),
+            parsed(IndexSpec.edge_unique_equality("PAID", "eventId")),
+        )
+        self.assertEqual(
             parsed(IndexSpec.node_range("User", "age")),
             {"node_range": {"label": "User", "property": "age", "direction": "asc"}},
         )

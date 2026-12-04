@@ -1412,7 +1412,10 @@ func NodeRangeIndexWithDirection(label, property string, direction RangeIndexDir
 	return IndexSpec{kind: "NodeRange", value: rangeIndexFields(label, property, direction)}
 }
 func EdgeEqualityIndex(label, property string) IndexSpec {
-	return IndexSpec{kind: "EdgeEquality", value: map[string]any{"label": label, "property": property}}
+	return IndexSpec{kind: "EdgeEquality", value: map[string]any{"label": label, "property": property, "unique": false}}
+}
+func EdgeUniqueEqualityIndex(label, property string) IndexSpec {
+	return IndexSpec{kind: "EdgeEquality", value: map[string]any{"label": label, "property": property, "unique": true}}
 }
 func EdgeRangeIndex(label, property string) IndexSpec {
 	return EdgeRangeIndexWithDirection(label, property, RangeIndexAsc)

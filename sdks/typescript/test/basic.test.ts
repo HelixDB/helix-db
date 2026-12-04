@@ -442,6 +442,18 @@ assert.deepEqual(parsed(index).entries[0].query.root, {
   },
 });
 assert.throws(() => IndexSpec.nodeVector("Doc", "embedding", 0, VectorDistanceMetric.Cosine), TypeError);
+assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.nodeEquality("User", "email"))), {
+  node_equality: { label: "User", property: "email", unique: false },
+});
+assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.nodeUniqueEquality("User", "email"))), {
+  node_equality: { label: "User", property: "email", unique: true },
+});
+assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.edgeEquality("PAID", "eventId"))), {
+  edge_equality: { label: "PAID", property: "eventId", unique: false },
+});
+assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.edgeUniqueEquality("PAID", "eventId"))), {
+  edge_equality: { label: "PAID", property: "eventId", unique: true },
+});
 assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.nodeSubstring("Resource", "payload"))), {
   node_substring: { label: "Resource", source: { property: "payload" } },
 });

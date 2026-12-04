@@ -378,6 +378,45 @@ func TestRangeIndexDirectionJSON(t *testing.T) {
 	}
 }
 
+func TestEqualityIndexUniqueJSON(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		spec IndexSpec
+		want string
+	}{
+		{
+			name: "node",
+			spec: NodeEqualityIndex("User", "email"),
+			want: `{"node_equality":{"label":"User","property":"email","unique":false}}`,
+		},
+		{
+			name: "node unique",
+			spec: NodeUniqueEqualityIndex("User", "email"),
+			want: `{"node_equality":{"label":"User","property":"email","unique":true}}`,
+		},
+		{
+			name: "edge",
+			spec: EdgeEqualityIndex("PAID", "eventId"),
+			want: `{"edge_equality":{"label":"PAID","property":"eventId","unique":false}}`,
+		},
+		{
+			name: "edge unique",
+			spec: EdgeUniqueEqualityIndex("PAID", "eventId"),
+			want: `{"edge_equality":{"label":"PAID","property":"eventId","unique":true}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := json.Marshal(tc.spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(body) != tc.want {
+				t.Fatalf("unexpected JSON: %s", body)
+			}
+		})
+	}
+}
+
 func TestPublicQueryRequestSurface(t *testing.T) {
 	emptyBatchJSON, err := json.Marshal(Read())
 	if err != nil {
@@ -1890,6 +1929,7 @@ func TestIndexAndTraversalPublicSurfaceSerializes(t *testing.T) {
 		NodeEqualityIndex("User", "email"),
 		NodeUniqueEqualityIndex("User", "email"),
 		EdgeEqualityIndex("FOLLOWS", "since"),
+		EdgeUniqueEqualityIndex("PAID", "eventId"),
 		EdgeRangeIndex("FOLLOWS", "weight"),
 		NodeTextIndex("Doc", "body", "tenant_id"),
 		EdgeVectorIndex("SIMILAR", "embedding", 3, VectorDistanceEuclidean, "tenant_id"),

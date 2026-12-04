@@ -3257,6 +3257,12 @@ fn json_only_fixtures() -> Vec<Fixture> {
                         )),
                     )
                     .var_as(
+                        "raw_edge_unique_index",
+                        g().create_index_if_not_exists(IndexSpec::edge_unique_equality(
+                            "FOLLOWS", "eventId",
+                        )),
+                    )
+                    .var_as(
                         "raw_drop_range_index",
                         g().drop_index(IndexSpec::node_range("ParityUser", "age")),
                     )
@@ -3313,6 +3319,7 @@ fn json_only_fixtures() -> Vec<Fixture> {
                     )
                     .returning([
                         "raw_unique_index",
+                        "raw_edge_unique_index",
                         "raw_drop_range_index",
                         "raw_node_vector_index",
                         "raw_edge_vector_index",

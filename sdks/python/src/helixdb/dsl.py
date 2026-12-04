@@ -1420,7 +1420,11 @@ class IndexSpec:
 
     @classmethod
     def edge_equality(cls, label: str, property: str) -> "IndexSpec":
-        return cls("EdgeEquality", {"label": label, "property": property})
+        return cls("EdgeEquality", {"label": label, "property": property, "unique": False})
+
+    @classmethod
+    def edge_unique_equality(cls, label: str, property: str) -> "IndexSpec":
+        return cls("EdgeEquality", {"label": label, "property": property, "unique": True})
 
     @classmethod
     def edge_range(cls, label: str, property: str) -> "IndexSpec":
@@ -4575,6 +4579,7 @@ def _install_aliases() -> None:
             "nodeUniqueEquality": "node_unique_equality",
             "nodeRange": "node_range",
             "edgeEquality": "edge_equality",
+            "edgeUniqueEquality": "edge_unique_equality",
             "edgeRange": "edge_range",
             "nodeVector": "node_vector",
             "nodeText": "node_text",
