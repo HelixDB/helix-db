@@ -495,6 +495,15 @@ async fn counts_read_the_index_and_count_exactly_the_rows() {
             ),
             vec![("pattern", r"err-9\d{3}")],
         ),
+        // A pull retain over the substring rows: the window keeps the
+        // second filter out of the substring residual.
+        (
+            resources()
+                .where_(Predicate::contains("payload", "timeout"))
+                .limit(1_000)
+                .where_(Predicate::eq("app", "a1")),
+            vec![],
+        ),
     ];
     for (rows, params) in shapes {
         let before = generation.opens.load(Ordering::Relaxed);
@@ -738,6 +747,94 @@ async fn an_invalid_grep_pattern_behind_a_filter_fails_as_the_scan_fails() {
         .db
         .install_substring_test_indexes(source, [resource_key()]);
     assert_eq!(filtered_invalid_greps(&fixture.db).await, scanned);
+    fixture.db.close().await.unwrap();
+}
+
+/// Every position the index can serve (`where(matches)`, `grep`,
+/// `where(F).grep`) under rows, count, exists and `limit(0)`, on a scope with
+/// rows and on one without, given an invalid pattern, literal or bound
+/// parameter: `(position, answer)`.
+async fn invalid_pattern_positions(
+    db: &HelixDB,
+) -> Vec<(String, Result<serde_json::Value, QueryErrorCode>)> {
+    let mut answers = Vec::new();
+    for (pattern, parameter) in [
+        (GrepPattern::regex("("), None),
+        (GrepPattern::regex_param("pattern"), Some("(")),
+        (GrepPattern::regex_param("pattern"), Some("x*")),
+    ] {
+        for scope in [Predicate::has_key("payload"), Predicate::has_key("absent")] {
+            let scoped = || resources().where_(scope.clone());
+            for (position, shape) in [
+                (
+                    "where",
+                    scoped().where_(Predicate::matches("payload", pattern.clone())),
+                ),
+                (
+                    "grep",
+                    scoped().grep("Resource", "payload", pattern.clone()),
+                ),
+                (
+                    "filtered_grep",
+                    scoped().where_(Predicate::has_key("tenant")).grep(
+                        "Resource",
+                        "payload",
+                        pattern.clone(),
+                    ),
+                ),
+            ] {
+                for (terminal, request) in [
+                    ("rows", batch::read_batch().var_as("r", shape.clone())),
+                    (
+                        "count",
+                        batch::read_batch().var_as("r", shape.clone().count()),
+                    ),
+                    (
+                        "exists",
+                        batch::read_batch().var_as("r", shape.clone().exists()),
+                    ),
+                    (
+                        "limit_0",
+                        batch::read_batch().var_as("r", shape.clone().limit(0)),
+                    ),
+                ] {
+                    let request = QueryRequest::read(request.returning(["r"]));
+                    let request = match parameter {
+                        Some(value) => request
+                            .with_parameter_value("pattern", QueryValue::String(value.to_owned())),
+                        None => request,
+                    };
+                    answers.push((
+                        format!("{position}/{terminal}/{scope:?}/{parameter:?}"),
+                        db.query(request).await.map_err(|error| error.error_code()),
+                    ));
+                }
+            }
+        }
+    }
+    answers
+}
+
+/// An invalid pattern fails every position the index can serve with
+/// `invalid_grep_pattern`, whatever the terminal and whether the scope has
+/// rows, before any candidate is read: the planner rejects it, so the index
+/// changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_patterns_fail_at_plan_time_with_and_without_the_index() {
+    let mut fixture = fixture("substring-invalid-plan-time").await;
+    let (source, generation) = index(&mut fixture).await;
+    let scanned = invalid_pattern_positions(&fixture.db).await;
+    assert!(
+        scanned
+            .iter()
+            .all(|(_, answer)| answer == &Err(QueryErrorCode::InvalidGrepPattern)),
+        "{scanned:?}"
+    );
+    fixture
+        .db
+        .install_substring_test_indexes(source, [resource_key()]);
+    assert_eq!(invalid_pattern_positions(&fixture.db).await, scanned);
+    assert_eq!(generation.opens.load(Ordering::Relaxed), 0);
     fixture.db.close().await.unwrap();
 }
 
