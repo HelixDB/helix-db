@@ -311,31 +311,52 @@ impl<'db> ExecutionContext<'db> {
                     ),
                 };
                 let neighbors = self
-                    .read_neighbor_rows(nodes.clone(), plan.direction, label_plan)
+                    .read_neighbor_rows(nodes, plan.direction, label_plan)
                     .await?;
-                // The neighbors of each node whose rows decode.
-                let mut decoded = nodes
-                    .iter()
-                    .filter_map(|id| Some((*id, self.decode_neighbors(&neighbors, *id).ok()?)))
-                    .collect::<BTreeMap<_, _>>();
                 let both = plan.direction == ir::ExpandDirection::Both;
-                // Only the leading parents within the bound read pair rows.
+                // Nodes are decoded in parent order while the parents fit the
+                // bound, so a batch decodes the neighbors of its leading
+                // parents and of one more, not of every parent it read.
+                let mut probed = BTreeMap::<u64, Result<Neighbors>>::new();
                 let parents = leading(rows.iter(), max_ids, |row| match row.current {
-                    Some(ElementRef::Node(id)) => decoded
-                        .get(&id)
+                    Some(ElementRef::Node(id)) => probed
+                        .entry(id)
+                        .or_insert_with(|| self.decode_neighbors(&neighbors, id))
+                        .as_ref()
                         .map_or(0, |neighbors| node_pairs(id, neighbors, both).count()),
                     Some(ElementRef::Edge(_)) | None => 0,
                 })
                 .count();
                 let rows = &rows[..parents];
-                let leading_nodes = rows
-                    .iter()
-                    .filter_map(|row| match row.current {
-                        Some(ElementRef::Node(id)) => Some(id),
-                        Some(ElementRef::Edge(_)) | None => None,
-                    })
-                    .collect::<BTreeSet<_>>();
-                decoded.retain(|node, _| leading_nodes.contains(node));
+                // The leading parents' nodes, each decoded once: those whose
+                // rows decode, and those whose rows do not.
+                let mut decoded = BTreeMap::new();
+                let mut corrupt = BTreeSet::new();
+                let leading_nodes = rows.iter().filter_map(|row| match row.current {
+                    Some(ElementRef::Node(id)) => Some(id),
+                    Some(ElementRef::Edge(_)) | None => None,
+                });
+                for id in leading_nodes.collect::<BTreeSet<_>>() {
+                    let neighbors = probed
+                        .remove(&id)
+                        .unwrap_or_else(|| self.decode_neighbors(&neighbors, id));
+                    match neighbors {
+                        Ok(neighbors) => {
+                            decoded.insert(id, neighbors);
+                        }
+                        // Running out of memory fails the batch, as a read
+                        // error does: only a row that does not decode fails
+                        // its parents.
+                        Err(HelixDbError::QueryMemoryLimitExceeded) => {
+                            return Err(HelixDbError::QueryMemoryLimitExceeded);
+                        }
+                        Err(_) => {
+                            corrupt.insert(id);
+                        }
+                    }
+                }
+                // The node past the bound, if any.
+                drop(probed);
                 let mut wanted = decoded.iter().flat_map(|(node, neighbors)| {
                     node_pairs(*node, neighbors, both).map(move |pair| (*node, pair))
                 });
@@ -365,12 +386,17 @@ impl<'db> ExecutionContext<'db> {
                         else {
                             continue;
                         };
-                        let Ok(edges) =
-                            bitmap::Bitmap::decode_builtin(value, self.row_memory.as_ref())
-                        else {
-                            *entry = EdgeIds::Corrupt(value.clone());
-                            continue;
-                        };
+                        let edges =
+                            match bitmap::Bitmap::decode_builtin(value, self.row_memory.as_ref()) {
+                                Ok(edges) => edges,
+                                Err(HelixDbError::QueryMemoryLimitExceeded) => {
+                                    return Err(HelixDbError::QueryMemoryLimitExceeded);
+                                }
+                                Err(_) => {
+                                    *entry = EdgeIds::Corrupt(value.clone());
+                                    continue;
+                                }
+                            };
                         match filter {
                             Some(filter) => {
                                 ids.extend(edges.iter().filter(|edge| filter.contains(*edge)))
@@ -386,14 +412,14 @@ impl<'db> ExecutionContext<'db> {
                             return Ok(Vec::new());
                         };
                         // Decoding a row that failed again raises its error.
-                        match (decoded.contains_key(&id), edge_ids.get(&id)) {
-                            (false, _) => Err(self
+                        match (corrupt.contains(&id), edge_ids.get(&id)) {
+                            (true, _) => Err(self
                                 .decode_neighbors(&neighbors, id)
                                 .err()
-                                .expect("a node's rows decode the same every time")),
-                            (true, None) => Ok(Vec::new()),
-                            (true, Some(EdgeIds::Read(ids))) => Ok(ids.iter().collect()),
-                            (true, Some(EdgeIds::Corrupt(value))) => {
+                                .expect("a row that does not decode never does")),
+                            (false, None) => Ok(Vec::new()),
+                            (false, Some(EdgeIds::Read(ids))) => Ok(ids.iter().collect()),
+                            (false, Some(EdgeIds::Corrupt(value))) => {
                                 Err(bitmap::Bitmap::decode_builtin(value, None)
                                     .expect_err("a pair row decodes the same every time"))
                             }
@@ -470,6 +496,10 @@ impl<'db> ExecutionContext<'db> {
 
     /// Decodes `node`'s neighbors from a batch's rows: an absent row has none.
     fn decode_neighbors(&self, rows: &NeighborRows, node: u64) -> Result<Neighbors> {
+        #[cfg(test)]
+        self.pull_work
+            .neighbor_decodes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let budget = self.row_memory.as_ref();
         let labeled = |rows: &Option<Rows<u64>>| {
             rows.as_ref()
@@ -506,14 +536,14 @@ impl<'db> ExecutionContext<'db> {
             (Some(first), Some(last)) => Spread::of(last - first, ids.len()),
             _ => Spread::Sparse,
         };
-        let mut keyed = ids
+        let keyed = ids
             .iter()
             .enumerate()
             .filter_map(|(position, id)| Some((key(*id)?, position)))
             .collect::<Vec<_>>();
-        // A row key need not order as its ID does (a retired hash key leads
-        // with the label hash), so the read takes the keys sorted.
-        keyed.sort_unstable();
+        // Every row key read by ID, adjacency, endpoint and label rows of
+        // either layout, leads with its big-endian ID after a prefix shared
+        // by the read, so the keys ascend as the IDs do.
         let keys = keyed.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
         let mut values = vec![None; ids.len()];
         let read = self.read_keys(&keys, spread, stored).await?;
@@ -647,10 +677,11 @@ fn edge_endpoint_ids(
 
 /// The leading `items` whose `ids` total at most `max_ids`, and always the
 /// first; every item without a bound, whose `ids` are then not counted.
+/// `ids` is called in item order, up to the first item past the bound.
 fn leading<T>(
     items: impl Iterator<Item = T>,
     max_ids: Option<usize>,
-    ids: impl Fn(&T) -> usize,
+    mut ids: impl FnMut(&T) -> usize,
 ) -> impl Iterator<Item = T> {
     // The IDs of the items taken so far, none before the first.
     let mut taken = None::<usize>;

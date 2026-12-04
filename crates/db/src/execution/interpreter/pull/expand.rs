@@ -86,76 +86,88 @@ impl<'a> Expand<'a> {
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<Option<ExecutionValue>> {
         loop {
-            if let Some((parent, ids)) = &mut self.current {
-                if let Some(id) = ids.next() {
-                    let mut row = parent.clone();
-                    row.set_current(match self.plan.output {
-                        ir::ExpandOutput::Nodes => ElementRef::Node(id),
-                        ir::ExpandOutput::Edges => ElementRef::Edge(id),
-                    });
-                    return Ok(Some(ExecutionValue::Stream(vec![row])));
-                }
-                self.current = None;
-            }
-            if let Some((parent, ids)) = self.parents.next() {
+            let Some((parent, ids)) = &mut self.current else {
+                let Some((parent, ids)) = self.parents.next() else {
+                    if !self.expand_batch(ctx).await? {
+                        return Ok(None);
+                    }
+                    continue;
+                };
                 self.current = Some((parent, ids?.into_iter()));
                 continue;
-            }
-            let mut batch = if self.pending.is_empty() {
-                match std::mem::replace(&mut self.after, After::Done) {
-                    After::Pull => {}
-                    After::Done => return Ok(None),
-                    After::Fail(error) => return Err(error),
-                }
-                if self.label.is_none() {
-                    self.label = Some(match self.plan.output {
-                        ir::ExpandOutput::Nodes => None,
-                        ir::ExpandOutput::Edges => {
-                            Box::pin(ctx.edge_output_label(&self.plan.label)).await?
-                        }
-                    });
-                }
-                let mut batch = Vec::with_capacity(self.batch_rows);
-                let pulled = self.pull(ctx, &mut batch).await;
-                self.after = match pulled {
-                    Ok(true) => After::Pull,
-                    Ok(false) => After::Done,
-                    Err(error) => After::Fail(error),
-                };
-                if batch.is_empty() {
-                    continue;
-                }
-                batch
-            } else {
-                let take = self.pending.len().min(self.batch_rows);
-                self.pending.drain(..take).collect()
             };
-            let expanded = Box::pin(ctx.expansion_batch(
-                &batch,
-                self.plan,
-                self.label.as_ref().and_then(Option::as_ref),
-                Some(self.batch_ids),
-            ))
-            .await?;
-            assert!(
-                (1..=batch.len()).contains(&expanded.len()),
-                "a batch expands its first parent and no parent it does not hold"
-            );
-            let mut past = batch.split_off(expanded.len());
-            self.batch_rows = match ctx.row_memory {
-                Some(_) => 1,
-                None if past.is_empty() => self.batch_rows.saturating_mul(2).min(BATCH_ROWS),
-                None => batch.len(),
+            let Some(id) = ids.next() else {
+                self.current = None;
+                continue;
             };
-            past.append(&mut self.pending);
-            self.pending = past;
-            self.parents = batch
-                .into_iter()
-                .zip(expanded)
-                .collect::<Vec<_>>()
-                .into_iter();
-            ctx.check_execution_deadline()?;
+            let mut row = parent.clone();
+            row.set_current(match self.plan.output {
+                ir::ExpandOutput::Nodes => ElementRef::Node(id),
+                ir::ExpandOutput::Edges => ElementRef::Edge(id),
+            });
+            return Ok(Some(ExecutionValue::Stream(vec![row])));
         }
+    }
+
+    /// Expand the next batch into `parents`: the pending parents first, else
+    /// newly pulled ones. Answers false once the input is exhausted, and
+    /// raises the input error that ended the last batch.
+    async fn expand_batch(&mut self, ctx: &mut ExecutionContext<'_>) -> Result<bool> {
+        let mut batch = if self.pending.is_empty() {
+            match std::mem::replace(&mut self.after, After::Done) {
+                After::Pull => {}
+                After::Done => return Ok(false),
+                After::Fail(error) => return Err(error),
+            }
+            if self.label.is_none() {
+                self.label = Some(match self.plan.output {
+                    ir::ExpandOutput::Nodes => None,
+                    ir::ExpandOutput::Edges => {
+                        Box::pin(ctx.edge_output_label(&self.plan.label)).await?
+                    }
+                });
+            }
+            let mut batch = Vec::with_capacity(self.batch_rows);
+            let pulled = self.pull(ctx, &mut batch).await;
+            self.after = match pulled {
+                Ok(true) => After::Pull,
+                Ok(false) => After::Done,
+                Err(error) => After::Fail(error),
+            };
+            batch
+        } else {
+            let take = self.pending.len().min(self.batch_rows);
+            self.pending.drain(..take).collect()
+        };
+        if batch.is_empty() {
+            return Ok(true);
+        }
+        let expanded = Box::pin(ctx.expansion_batch(
+            &batch,
+            self.plan,
+            self.label.as_ref().and_then(Option::as_ref),
+            Some(self.batch_ids),
+        ))
+        .await?;
+        assert!(
+            (1..=batch.len()).contains(&expanded.len()),
+            "a batch expands its first parent and no parent it does not hold"
+        );
+        let mut past = batch.split_off(expanded.len());
+        self.batch_rows = match ctx.row_memory {
+            Some(_) => 1,
+            None if past.is_empty() => self.batch_rows.saturating_mul(2).min(BATCH_ROWS),
+            None => batch.len(),
+        };
+        past.append(&mut self.pending);
+        self.pending = past;
+        self.parents = batch
+            .into_iter()
+            .zip(expanded)
+            .collect::<Vec<_>>()
+            .into_iter();
+        ctx.check_execution_deadline()?;
+        Ok(true)
     }
 
     /// Pull up to `batch_rows` parents into `batch`, in order, stopping at the
