@@ -175,7 +175,8 @@ async fn division_by_zero_fails_in_projections_predicates_and_windows() {
 /// `aggregateBy` fails rather than return infinity: a sum or mean past the
 /// `f64` range, or any function but `Count` over an infinity or NaN stored by
 /// Cypher, so `Min` and `Max` cannot silently skip a NaN. Finite inputs whose
-/// result stays finite are unchanged.
+/// result stays finite are unchanged. Text that parses to a non-finite number
+/// (`"NaN"`, `"inf"`, `"1e400"`) is not a numeric string, so it is skipped.
 #[tokio::test]
 async fn aggregates_fail_rather_than_return_non_finite_numbers() {
     let db = HelixDB::open(HelixDbSource::InMemory {
@@ -186,7 +187,9 @@ async fn aggregates_fail_rather_than_return_non_finite_numbers() {
     db.cypher(cypher::Request::new(
         "CREATE (:Big {v: 1.0e308}), (:Big {v: 1.0e308}), \
          (:Inf {v: 1.0 / 0.0}), (:Inf {v: 1.0}), \
-         (:NaN {v: 0.0 / 0.0}), (:NaN {v: 5.0}), (:NaN {v: -3.0})",
+         (:NaN {v: 0.0 / 0.0}), (:NaN {v: 5.0}), (:NaN {v: -3.0}), \
+         (:Text {v: 'NaN'}), (:Text {v: 'inf'}), (:Text {v: '-Infinity'}), \
+         (:Text {v: '1e400'}), (:Text {v: '1'}), (:Text {v: '2'})",
     ))
     .await
     .expect("cypher fixture loads");
@@ -236,6 +239,31 @@ async fn aggregates_fail_rather_than_return_non_finite_numbers() {
             "NaN",
             AggregateFunction::Count,
             serde_json::json!([{ "v_Count": 3.0 }]),
+        ),
+        (
+            "Text",
+            AggregateFunction::Count,
+            serde_json::json!([{ "v_Count": 2.0 }]),
+        ),
+        (
+            "Text",
+            AggregateFunction::Sum,
+            serde_json::json!([{ "v_Sum": 3.0 }]),
+        ),
+        (
+            "Text",
+            AggregateFunction::Mean,
+            serde_json::json!([{ "v_Mean": 1.5 }]),
+        ),
+        (
+            "Text",
+            AggregateFunction::Min,
+            serde_json::json!([{ "v_Min": 1.0 }]),
+        ),
+        (
+            "Text",
+            AggregateFunction::Max,
+            serde_json::json!([{ "v_Max": 2.0 }]),
         ),
     ];
     for label in ["Inf", "NaN"] {

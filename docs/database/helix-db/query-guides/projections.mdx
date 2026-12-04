@@ -785,7 +785,8 @@ and `"revenue": [{"total_Sum": 1840.5}]`.
 
 - Groups come back sorted by value. Rows without the property form a `null` group.
 - `aggregateBy` reads `i64`, `f64`, and `f32` values and numeric strings, and skips
-  everything else, so `AggregateFunction.Count` counts numeric values, not rows. Use
+  everything else, including text such as `"NaN"`, `"inf"`, or `"1e400"` that names no
+  finite number, so `AggregateFunction.Count` counts numeric values, not rows. Use
   `count()` to count rows.
 - `Min` and `Max` with no numeric values return `0.0`, like a real zero. Check `count()`
   when that matters.

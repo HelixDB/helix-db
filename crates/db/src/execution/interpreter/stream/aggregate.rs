@@ -218,7 +218,12 @@ fn aggregate_numeric_value(value: &DbPropertyValue) -> Option<f64> {
     match value {
         DbPropertyValue::I64(value) => Some(*value as f64),
         DbPropertyValue::F64(value) | DbPropertyValue::F32(value) => Some(*value),
-        DbPropertyValue::String(value) => value.parse().ok(),
+        // Rust's float parser also accepts text such as `NaN`, `inf` and
+        // `1e400`, none of which is a numeric string, so a non-finite parse is
+        // skipped like any other non-numeric text instead of failing the query.
+        DbPropertyValue::String(value) => {
+            value.parse().ok().filter(|value: &f64| value.is_finite())
+        }
         DbPropertyValue::Null
         | DbPropertyValue::Bool(_)
         | DbPropertyValue::DateTime(_)
@@ -339,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_numeric_values_cover_numeric_strings_and_rejected_shapes() {
+    fn aggregate_numeric_values_cover_finite_numeric_strings_and_rejected_shapes() {
         assert_eq!(aggregate_numeric_value(&DbPropertyValue::I64(7)), Some(7.0));
         assert_eq!(
             aggregate_numeric_value(&DbPropertyValue::F64(1.5)),
@@ -353,9 +358,25 @@ mod tests {
             aggregate_numeric_value(&DbPropertyValue::String("3.5".to_string())),
             Some(3.5)
         );
+        for text in [
+            "invalid",
+            "NaN",
+            "nan",
+            "inf",
+            "-inf",
+            "Infinity",
+            "+infinity",
+            "1e400",
+        ] {
+            assert_eq!(
+                aggregate_numeric_value(&DbPropertyValue::String(text.to_string())),
+                None,
+                "{text}"
+            );
+        }
         assert_eq!(
-            aggregate_numeric_value(&DbPropertyValue::String("invalid".to_string())),
-            None
+            aggregate_numeric_value(&DbPropertyValue::String("-1e308".to_string())),
+            Some(-1e308)
         );
         assert_eq!(
             aggregate_numeric_value(&DbPropertyValue::Object(BTreeMap::new())),
