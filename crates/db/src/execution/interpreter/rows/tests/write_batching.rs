@@ -173,10 +173,11 @@ async fn set_expressions_observe_every_earlier_update() {
     }
 }
 
-/// A unique index claims values in transition order, so each statement here
-/// only succeeds if its releases stay ahead of its claims.
+/// A unique index judges a statement by the values it leaves, so the order
+/// its rows and SET items run in never decides whether it commits: only two
+/// nodes holding one code once it ends fail it.
 #[tokio::test]
-async fn set_keeps_statement_order_for_unique_claims() {
+async fn set_checks_unique_claims_against_the_statement_result() {
     for (statement, succeeds) in [
         (
             "MATCH (n:U) WITH n ORDER BY n.code DESC SET n.code=n.code+1",
@@ -184,7 +185,11 @@ async fn set_keeps_statement_order_for_unique_claims() {
         ),
         (
             "MATCH (n:U) WITH n ORDER BY n.code ASC SET n.code=n.code+1",
-            false,
+            true,
+        ),
+        (
+            "MATCH (a:U {code:1}),(b:U {code:2}) SET a.code=2, b.code=1",
+            true,
         ),
         (
             "MATCH (a:U {code:1}),(b:U {code:2}) SET a.other=1, b.code=9, a.code=2",
@@ -194,6 +199,11 @@ async fn set_keeps_statement_order_for_unique_claims() {
             "MATCH (a:U {code:1}),(b:U {code:2}) SET b.code=9, a.code=2, b.code=1",
             true,
         ),
+        (
+            "MATCH (a:U {code:1}),(b:U {code:2}) SET b.code=9, a.code=2, b.code=2",
+            false,
+        ),
+        ("MATCH (n:U) SET n.code=5", false),
     ] {
         let config = test_support::in_memory_config("set-unique-order")
             .with_unique_equality_index("U", "code");
@@ -204,7 +214,19 @@ async fn set_keeps_statement_order_for_unique_claims() {
         .await
         .unwrap();
         let result = db.cypher(crate::cypher::Request::new(statement)).await;
-        assert_eq!(result.is_ok(), succeeds, "{statement}: {result:?}");
+        assert!(
+            if succeeds {
+                result.is_ok()
+            } else {
+                matches!(
+                    result,
+                    Err(crate::cypher::Error::Storage(
+                        crate::HelixDbError::UniqueConstraintViolation { .. }
+                    ))
+                )
+            },
+            "{statement}: {result:?}"
+        );
         db.close().await.unwrap();
     }
 }

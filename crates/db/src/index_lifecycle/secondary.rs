@@ -139,7 +139,7 @@ enum StallPoint {
 /// its permit.
 ///
 /// A unique scan conflicts with every claiming write to an entity of its
-/// batch (see [`claim_while_building`]), and a validation batch with every
+/// batch (see [`release_while_building`]), and a validation batch with every
 /// write to an entity it releases, so writes that keep hitting one batch,
 /// such as a hot row, could otherwise stop either forever. Validation also
 /// makes no progress while writes keep the backlog beyond
@@ -563,7 +563,17 @@ impl SecondaryMutationRuntime {
         Ok(())
     }
 
-    /// Observes exclusive keys once, applies changes in input order, and clears the epoch.
+    /// Observes exclusive keys once, applies the epoch's changes, and clears
+    /// the epoch.
+    ///
+    /// Non-unique generations take each change in input order. A unique
+    /// generation sees only the epoch's final state: an entity's changes
+    /// coalesce into one from its value before the epoch to its value after
+    /// it (an entity that ends where it began changes nothing), and every
+    /// release lands before any claim. A key one entity gives up is then free
+    /// to another whatever order the request wrote them in, and only a key two
+    /// entities hold once the epoch ends fails, with
+    /// [`HelixDbError::UniqueConstraintViolation`].
     pub(crate) async fn flush(
         &mut self,
         transaction: &impl crate::transaction::Mutation,
@@ -581,17 +591,47 @@ impl SecondaryMutationRuntime {
             }
         };
 
-        let mut unique_keys = Vec::new();
-        for change in &pending {
-            let target = mutations
+        let target_of = |change: &PendingSecondaryMutation| {
+            mutations
                 .targets
                 .get(change.target)
-                .ok_or_else(|| corruption("pending secondary mutation lost its catalog target"))?;
+                .ok_or_else(|| corruption("pending secondary mutation lost its catalog target"))
+        };
+        let mut ordered = Vec::new();
+        // In the order each entity first changed, so a duplicate names the
+        // entity that claimed first as the key's owner.
+        let mut unique = Vec::<PendingSecondaryMutation>::new();
+        let mut unique_positions = BTreeMap::new();
+        for change in pending {
             // Active unique generations and building ones both enforce
             // uniqueness at write time; see `claim_while_building`.
-            if !target.definition.unique() {
+            if !target_of(&change)?.definition.unique() {
+                ordered.push(change);
                 continue;
             }
+            match unique_positions.entry((change.target, change.entity)) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(unique.len());
+                    unique.push(change);
+                }
+                std::collections::btree_map::Entry::Occupied(slot) => {
+                    let coalesced = &mut unique[*slot.get()];
+                    // Each transition starts from the row the previous one
+                    // left, so its old value is the previous new value.
+                    if coalesced.scope != change.scope || coalesced.new_value != change.old_value {
+                        return Err(HelixDbError::InvariantViolation(
+                            "an entity's unique secondary changes do not chain".to_string(),
+                        ));
+                    }
+                    coalesced.new_value = change.new_value;
+                }
+            }
+        }
+        unique.retain(|change| change.old_value != change.new_value);
+
+        let mut unique_keys = Vec::new();
+        for change in &unique {
+            let target = target_of(change)?;
             for value in [change.old_value.as_ref(), change.new_value.as_ref()]
                 .into_iter()
                 .flatten()
@@ -622,27 +662,11 @@ impl SecondaryMutationRuntime {
             .into_iter()
             .zip(unique_values)
             .collect::<BTreeMap<_, _>>();
-        let mut bitmap_changes = BTreeMap::<Bytes, BTreeMap<u64, bool>>::new();
 
-        for change in pending {
-            let target = mutations
-                .targets
-                .get(change.target)
-                .ok_or_else(|| corruption("pending secondary mutation lost its catalog target"))?;
+        let mut bitmap_changes = BTreeMap::<Bytes, BTreeMap<u64, bool>>::new();
+        for change in ordered {
+            let target = target_of(&change)?;
             match target.mode {
-                SecondaryMutationMode::RecordBuildDelta if target.definition.unique() => {
-                    claim_while_building(
-                        transaction,
-                        change.scope,
-                        target,
-                        change.entity,
-                        change.old_value,
-                        change.new_value,
-                        &mut unique_overlay,
-                        &mut self.staged,
-                    )
-                    .await?;
-                }
                 SecondaryMutationMode::RecordBuildDelta => {
                     stage_secondary_build_delta(
                         transaction,
@@ -699,6 +723,62 @@ impl SecondaryMutationRuntime {
             }
         }
         stage_bitmap_changes(transaction, &bitmap_changes)?;
+
+        for change in &unique {
+            let target = target_of(change)?;
+            match target.mode {
+                SecondaryMutationMode::RecordBuildDelta => {
+                    release_while_building(
+                        transaction,
+                        change.scope,
+                        target,
+                        change.entity,
+                        change.old_value.clone(),
+                        &mut unique_overlay,
+                    )
+                    .await?;
+                }
+                SecondaryMutationMode::MaintainActive => {
+                    apply_active_change_from_overlay(
+                        transaction,
+                        change.scope,
+                        target,
+                        change.entity.id,
+                        change.old_value.clone(),
+                        None,
+                        &mut unique_overlay,
+                    )?;
+                }
+            }
+        }
+        for change in unique {
+            let target = target_of(&change)?;
+            match target.mode {
+                SecondaryMutationMode::RecordBuildDelta => {
+                    claim_while_building(
+                        transaction,
+                        change.scope,
+                        target,
+                        change.entity,
+                        change.new_value,
+                        &mut unique_overlay,
+                        &mut self.staged,
+                    )
+                    .await?;
+                }
+                SecondaryMutationMode::MaintainActive => {
+                    apply_active_change_from_overlay(
+                        transaction,
+                        change.scope,
+                        target,
+                        change.entity.id,
+                        None,
+                        change.new_value,
+                        &mut unique_overlay,
+                    )?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -914,12 +994,20 @@ pub(crate) async fn maintain_entity(
                     keys.dedup();
                     let values = transaction.multi_get(&keys).await?;
                     let mut overlay = keys.into_iter().zip(values).collect();
-                    claim_while_building(
+                    release_while_building(
                         transaction,
                         scope,
                         target,
                         entity,
                         old_value,
+                        &mut overlay,
+                    )
+                    .await?;
+                    claim_while_building(
+                        transaction,
+                        scope,
+                        target,
+                        entity,
                         new_value,
                         &mut overlay,
                         &mut staged,
@@ -942,65 +1030,38 @@ pub(crate) async fn maintain_entity(
     Ok(staged)
 }
 
-/// Keeps a building unique generation's claims current for one write, so a
-/// duplicate fails when it is written rather than blocking the build later.
+/// Releases what one write's entity may hold in a building unique
+/// generation: the first half of keeping its claims current, so a duplicate
+/// fails when it is written rather than blocking the build later.
+/// [`claim_while_building`] is the second half.
 ///
 /// A claim is the generation's ordinary unique entry, so activation needs no
-/// conversion. The write leaves the generation holding exactly the entity's
-/// new value: it releases every entry the entity's lifecycle rows say it may
-/// hold (the old value, its delta's before-image, its applied-state row's
-/// value) where the entry names it, deletes that applied-state row, claims
-/// the new value, and records the new value as the delta's before-image.
-/// Catch-up then reconciles the entity from a before-image that is exactly
-/// what the generation holds, and so does a binary that predates claims,
-/// which never writes entries itself: rolling back cannot leave a claim no
-/// delta accounts for.
+/// conversion. The entity's lifecycle rows name every entry it may hold (the
+/// old value, its delta's before-image, its applied-state row's value); each
+/// that names the entity is deleted, and so is the applied-state row.
 ///
-/// Another entity's entry on the new value rejects the write only while that
-/// entity's authoritative row, read through this transaction, still holds
-/// the value. An owner that moved away left a stale claim, which this write
-/// takes over, deleting the owner's applied-state row as a build step's
-/// takeover does; the owner's pending delta then reconciles it. Every row the
-/// write decides on is read through the transaction, and the entity's
-/// applied-state row, which every step that reconciles the entity reads, is
-/// always written, so a racing write or build step makes one of them retry. A value held only by
-/// an entity the build has not scanned yet has no entry to find; the build
-/// blocks on that duplicate when its scan reaches the entity.
-///
-/// The delta key joins `staged`, for the commit to record.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "a claim binds its transaction, generation, entity, both values, the batch's unique observations, and the staged delta keys"
-)]
-async fn claim_while_building(
+/// A flush releases every entity of its epoch before any of them claims, so
+/// a key one entity gives up is free to another whatever order the request
+/// wrote them in.
+async fn release_while_building(
     transaction: &impl crate::transaction::Mutation,
     scope: DataScope,
     target: &SecondaryMutationTarget,
     entity: IndexEntity,
     old_value: Option<CanonicalSecondaryValue>,
-    new_value: Option<CanonicalSecondaryValue>,
     unique_overlay: &mut BTreeMap<Bytes, Option<Bytes>>,
-    staged: &mut delta_ledger::StagedBuildDeltas,
 ) -> Result<()> {
     assert!(
         target.definition.unique(),
-        "only unique generations take claims while building"
+        "only unique generations release claims while building"
     );
     let lane = definition_lane(&target.definition);
-    let state_key = |entity| IndexEntityStateKey {
+    let state_key = IndexEntityStateKey {
         index_id: target.index_id,
         generation: target.generation,
         entity,
     };
-    let owner_of = |observed: &Option<Bytes>| {
-        observed
-            .as_ref()
-            .map(|value| {
-                decode_secondary_entry_value(target.index_id, target.generation, lane, value)
-            })
-            .transpose()
-    };
-    let delta_key = scoped_index_key(scope, ScopedKey::BuildDelta(state_key(entity)));
+    let delta_key = scoped_index_key(scope, ScopedKey::BuildDelta(state_key));
     let recorded = match transaction.get(&delta_key).await? {
         Some(existing) => match decode_delta(scope, &delta_key, &existing)?.1.state {
             CoalescedBuildDeltaState::SecondaryBefore(before) => before,
@@ -1013,7 +1074,7 @@ async fn claim_while_building(
         },
         None => None,
     };
-    let applied_key = scoped_index_key(scope, ScopedKey::AppliedState(state_key(entity)));
+    let applied_key = scoped_index_key(scope, ScopedKey::AppliedState(state_key));
     let applied = match transaction.get(&applied_key).await? {
         Some(row) => {
             let (_, applied) = decode_applied(scope, &applied_key, &row)?;
@@ -1052,13 +1113,65 @@ async fn claim_while_building(
             Some(observed) => observed.clone(),
             None => transaction.get(&key).await?,
         };
-        if owner_of(&observed)? == Some(entity.id) {
+        let owner = observed
+            .as_ref()
+            .map(|value| {
+                decode_secondary_entry_value(target.index_id, target.generation, lane, value)
+            })
+            .transpose()?;
+        if owner == Some(entity.id) {
             transaction.delete(key.clone())?;
             unique_overlay.insert(key, None);
         } else {
             unique_overlay.insert(key, observed);
         }
     }
+    Ok(())
+}
+
+/// Claims one write's new value in a building unique generation, after
+/// [`release_while_building`] released what its entity held, and records the
+/// new value as the entity's delta before-image.
+///
+/// The generation then holds exactly the entity's new value. Catch-up
+/// reconciles the entity from a before-image that is exactly what the
+/// generation holds, and so does a binary that predates claims, which never
+/// writes entries itself: rolling back cannot leave a claim no delta
+/// accounts for.
+///
+/// Another entity's entry on the new value rejects the write only while that
+/// entity's authoritative row, read through this transaction, still holds
+/// the value. An owner that moved away left a stale claim, which this write
+/// takes over, deleting the owner's applied-state row as a build step's
+/// takeover does; the owner's pending delta then reconciles it. An owner
+/// with no pending delta is corruption: every write that moves a claimed
+/// entity records one. Every row the write decides on is read through the
+/// transaction, and the entity's applied-state row, which every step that
+/// reconciles the entity reads, is always written, so a racing write or
+/// build step makes one of them retry. A value held only by an entity the
+/// build has not scanned yet has no entry to find; the build blocks on that
+/// duplicate when its scan reaches the entity.
+///
+/// The delta key joins `staged`, for the commit to record.
+async fn claim_while_building(
+    transaction: &impl crate::transaction::Mutation,
+    scope: DataScope,
+    target: &SecondaryMutationTarget,
+    entity: IndexEntity,
+    new_value: Option<CanonicalSecondaryValue>,
+    unique_overlay: &mut BTreeMap<Bytes, Option<Bytes>>,
+    staged: &mut delta_ledger::StagedBuildDeltas,
+) -> Result<()> {
+    assert!(
+        target.definition.unique(),
+        "only unique generations take claims while building"
+    );
+    let lane = definition_lane(&target.definition);
+    let state_key = |entity| IndexEntityStateKey {
+        index_id: target.index_id,
+        generation: target.generation,
+        entity,
+    };
     'claim: {
         let Some(new_value) = new_value.as_ref() else {
             break 'claim;
@@ -1071,9 +1184,16 @@ async fn claim_while_building(
             new_value.clone(),
             entity.id,
         )?;
-        let owner = owner_of(unique_overlay.get(&key).ok_or_else(|| {
-            corruption("building unique claim was not included in its observation batch")
-        })?)?;
+        let owner = unique_overlay
+            .get(&key)
+            .ok_or_else(|| {
+                corruption("building unique claim was not included in its observation batch")
+            })?
+            .as_ref()
+            .map(|value| {
+                decode_secondary_entry_value(target.index_id, target.generation, lane, value)
+            })
+            .transpose()?;
         'verify_owner: {
             let Some(owner) = owner.filter(|owner| *owner != entity.id) else {
                 break 'verify_owner;
@@ -1128,6 +1248,7 @@ async fn claim_while_building(
         transaction.put(key.clone(), value.clone())?;
         unique_overlay.insert(key, Some(value));
     }
+    let delta_key = scoped_index_key(scope, ScopedKey::BuildDelta(state_key(entity)));
     let value = CoalescedBuildDeltaValue {
         index_id: target.index_id,
         generation: target.generation,
@@ -2297,16 +2418,16 @@ enum AppliedStateDisposition {
 /// an entity and delete it with the entity's last entry, so until validation
 /// releases the entity, or a writer to a unique generation moves it, its row
 /// mirrors the generation exactly. Such a writer (see
-/// [`claim_while_building`]) releases every entry the entity holds, deletes
-/// the row, claims the new value, and records that value as the delta's
-/// before-image, so the generation then holds exactly the before-image.
-/// Validation releases a row only while a point read its commit conflicts on
-/// proves no delta pending, and the drains release the rest together with
-/// their deltas. The generation then holds the source value, which the next
-/// delta records as its before-image. A missing row therefore means
-/// the generation holds that before-image or nothing, and the rows alone
-/// cannot tell which: a delta recorded before the scan reached the entity
-/// carries a value the generation never held.
+/// [`release_while_building`] and [`claim_while_building`]) releases every
+/// entry the entity holds, deletes the row, claims the new value, and records
+/// that value as the delta's before-image, so the generation then holds
+/// exactly the before-image. Validation releases a row only while a point
+/// read its commit conflicts on proves no delta pending, and the drains
+/// release the rest together with their deltas. The generation then holds
+/// the source value, which the next delta records as its before-image. A
+/// missing row therefore means the generation holds that before-image or
+/// nothing, and the rows alone cannot tell which: a delta recorded before
+/// the scan reached the entity carries a value the generation never held.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HeldValue {
     /// The applied-state row: the generation holds exactly this value.
@@ -3558,6 +3679,12 @@ async fn apply_active_change(
     Ok(())
 }
 
+/// Moves one entity of an Active generation without equality bitmaps from
+/// `old_value` to `new_value`, deciding unique keys from the flush's
+/// observations in `unique_overlay`. A unique flush calls it once to release
+/// and once to claim (see [`SecondaryMutationRuntime::flush`]): releasing a
+/// key another entity holds is corruption, and claiming one is a
+/// [`HelixDbError::UniqueConstraintViolation`].
 fn apply_active_change_from_overlay(
     transaction: &impl crate::transaction::Mutation,
     scope: DataScope,
@@ -5867,7 +5994,7 @@ mod tests {
         runtime
             .flush(&transaction, &mutations)
             .await
-            .expect("release then claim succeeds in input order");
+            .expect("a release, then a claim of its key, succeeds");
 
         runtime
             .collect(
@@ -9770,7 +9897,7 @@ mod tests {
     /// between staging and commit. The batch was read outside the step's
     /// serializable transaction, so a non-unique step still commits on its
     /// first attempt. A unique step conflicts with the claiming writes to the
-    /// entities it read (see [`claim_while_building`]) and retries. Either
+    /// entities it read (see [`release_while_building`]) and retries. Either
     /// way each write's delta carries its change into the generation.
     #[tokio::test]
     async fn source_scan_commits_through_writes_to_its_range() {
@@ -14479,6 +14606,512 @@ mod tests {
             .await;
             db.close().await.expect("secondary test database closes");
         }
+    }
+
+    /// One entity's email before and after a change; `None` is no row.
+    type EmailChange<'a> = (u64, Option<&'a str>, Option<&'a str>);
+
+    /// Commits `changes` in order as one write whose secondary maintenance
+    /// flushes once, at commit, as a request that reads no index between
+    /// them does, and records its build deltas in `driver`'s ledgers.
+    async fn mutate_sources_in_one_flush(
+        db: &Db,
+        driver: &SecondaryIndexDriver,
+        scope: DataScope,
+        kind: IndexElementKind,
+        changes: &[EmailChange<'_>],
+    ) -> Result<()> {
+        use crate::index_lifecycle::{graph_mutation, mutation_catalog};
+
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+        let mutations = load_mutation_set(&transaction, scope).await?;
+        let routes = mutation_catalog::RoutedMutationTargets::Owned(
+            mutations
+                .targets
+                .iter()
+                .enumerate()
+                .filter(|(_, target)| target.definition.element_kind() == kind)
+                .map(|(ordinal, _)| mutation_catalog::MutationRouteTarget::Secondary(ordinal))
+                .collect(),
+        );
+        let mut runtime = SecondaryMutationRuntime::default();
+        for &(entity_id, before, after) in changes {
+            let entity = match kind {
+                IndexElementKind::Node => graph_mutation::GraphEntity::node(entity_id),
+                IndexElementKind::Edge => graph_mutation::GraphEntity::edge(entity_id),
+            };
+            let row = |email| graph_mutation::CanonicalPropertyRow::new(user_properties(email));
+            let transition = match (before, after) {
+                (None, Some(after)) => {
+                    graph_mutation::GraphMutationTransition::create(scope, entity, row(after))
+                }
+                (Some(before), None) => {
+                    graph_mutation::GraphMutationTransition::delete(scope, entity, row(before))
+                }
+                (Some(before), Some(after)) => {
+                    let graph_mutation::PropertyEditOutcome::Changed(transition) =
+                        graph_mutation::GraphMutationTransition::edit(
+                            scope,
+                            entity,
+                            row(before),
+                            graph_mutation::PropertyEdit::set(Property::string("email", after)),
+                        )
+                    else {
+                        panic!("a fixture change changes its email");
+                    };
+                    transition
+                }
+                (None, None) => panic!("a fixture change has a row before or after it"),
+            };
+            runtime.collect(scope, &mutations, &routes, &transition)?;
+            let before = before.map(user_properties).unwrap_or_default();
+            let after = after.map(user_properties).unwrap_or_default();
+            crate::index_lifecycle::label_source::testing::stage_labels(
+                &transaction,
+                scope,
+                kind,
+                entity_id,
+                &before,
+                &after,
+            )
+            .await;
+            let key = source_key(scope, kind, entity_id);
+            if after.is_empty() {
+                transaction.delete(key)?;
+            } else {
+                transaction.put(key, encode_properties(&after))?;
+            }
+        }
+        runtime.prepare(&transaction, &mutations).await?;
+        let staged = runtime.consume_prepared()?;
+        let committed = transaction.commit().await;
+        driver.scope_gates.delta_ledgers().record(staged);
+        committed?;
+        Ok(())
+    }
+
+    /// What one flushed batch must do: commit, leaving each entity's email,
+    /// or fail as a duplicate naming the key's owner and the entity that
+    /// took it second.
+    #[derive(Debug, Clone, Copy)]
+    enum BatchOutcome {
+        Commits(&'static [(u64, &'static str)]),
+        Rejects { existing: u64, attempted: u64 },
+    }
+
+    /// Whether a batch runs while the unique index builds or once it is
+    /// Active.
+    #[derive(Debug, Clone, Copy)]
+    enum UniqueIndexState {
+        Building,
+        Active,
+    }
+
+    /// A unique generation, building or Active, sees only a batch's final
+    /// state. Releases and claims commit in whatever order the request wrote
+    /// them, a value an entity passes through holds nothing, and only a key
+    /// two entities hold once the batch ends fails, as a duplicate and never
+    /// as corruption. Every seeded entity is scanned, so it holds its claim
+    /// and an applied-state row but no delta, as a scan leaves it.
+    #[tokio::test]
+    async fn a_unique_batch_depends_only_on_its_final_state() {
+        type Scenario = (
+            &'static str,
+            &'static [(u64, &'static str)],
+            &'static [EmailChange<'static>],
+            BatchOutcome,
+        );
+        let scenarios: [Scenario; 12] = [
+            (
+                "add, then drop the old owner",
+                &[(0, "a")],
+                &[(1, None, Some("a")), (0, Some("a"), None)],
+                BatchOutcome::Commits(&[(1, "a")]),
+            ),
+            (
+                "drop the old owner, then add",
+                &[(0, "a")],
+                &[(0, Some("a"), None), (1, None, Some("a"))],
+                BatchOutcome::Commits(&[(1, "a")]),
+            ),
+            (
+                "swap two keys",
+                &[(0, "a"), (1, "b")],
+                &[(0, Some("a"), Some("b")), (1, Some("b"), Some("a"))],
+                BatchOutcome::Commits(&[(0, "b"), (1, "a")]),
+            ),
+            (
+                "take a key its owner then moves off",
+                &[(0, "a")],
+                &[(1, None, Some("a")), (0, Some("a"), Some("b"))],
+                BatchOutcome::Commits(&[(0, "b"), (1, "a")]),
+            ),
+            (
+                "pass through a held key",
+                &[(0, "a"), (1, "b")],
+                &[(0, Some("a"), Some("b")), (0, Some("b"), Some("c"))],
+                BatchOutcome::Commits(&[(0, "c"), (1, "b")]),
+            ),
+            (
+                "leave a key and return to it",
+                &[(0, "a"), (1, "b")],
+                &[(0, Some("a"), Some("b")), (0, Some("b"), Some("a"))],
+                BatchOutcome::Commits(&[(0, "a"), (1, "b")]),
+            ),
+            (
+                "create and delete on a held key",
+                &[(0, "a")],
+                &[(1, None, Some("a")), (1, Some("a"), None)],
+                BatchOutcome::Commits(&[(0, "a")]),
+            ),
+            (
+                "delete one id and add it again elsewhere",
+                &[(0, "a")],
+                &[
+                    (0, Some("a"), None),
+                    (0, None, Some("b")),
+                    (1, None, Some("a")),
+                ],
+                BatchOutcome::Commits(&[(0, "b"), (1, "a")]),
+            ),
+            (
+                "two adds of one key",
+                &[(0, "a")],
+                &[(1, None, Some("c")), (2, None, Some("c"))],
+                BatchOutcome::Rejects {
+                    existing: 1,
+                    attempted: 2,
+                },
+            ),
+            (
+                "an add of a held key",
+                &[(0, "a")],
+                &[(1, None, Some("a"))],
+                BatchOutcome::Rejects {
+                    existing: 0,
+                    attempted: 1,
+                },
+            ),
+            (
+                "two adds of a released key",
+                &[(0, "a")],
+                &[
+                    (0, Some("a"), None),
+                    (1, None, Some("a")),
+                    (2, None, Some("a")),
+                ],
+                BatchOutcome::Rejects {
+                    existing: 1,
+                    attempted: 2,
+                },
+            ),
+            (
+                "move onto a key its owner leaves and returns to",
+                &[(0, "a"), (1, "b")],
+                &[
+                    (1, Some("b"), Some("c")),
+                    (0, Some("a"), Some("b")),
+                    (1, Some("c"), Some("b")),
+                ],
+                BatchOutcome::Rejects {
+                    existing: 1,
+                    attempted: 0,
+                },
+            ),
+        ];
+        for kind in [IndexElementKind::Node, IndexElementKind::Edge] {
+            for state in [UniqueIndexState::Building, UniqueIndexState::Active] {
+                for (name, seeds, changes, outcome) in scenarios {
+                    let context = format!("{kind:?} {state:?}: {name}");
+                    let definition = unique_definition(kind);
+                    let db = build_test_db("secondary-unique-batch-final-state", &definition).await;
+                    let scope = DataScope::LegacyUnscoped;
+                    let mut sources = BTreeMap::new();
+                    for &(entity_id, email) in seeds {
+                        let properties = user_properties(email);
+                        put_source(&db, scope, kind, entity_id, &properties).await;
+                        sources.insert(entity_id, properties);
+                    }
+                    let upper = seeds.iter().map(|&(entity_id, _)| entity_id).max();
+                    let (operation_id, index_id, generation) = create_build(
+                        &db,
+                        scope,
+                        &definition,
+                        upper.expect("every scenario seeds an owner"),
+                    )
+                    .await;
+                    let driver = SecondaryIndexDriver::new(Arc::new(IndexScopeGates::default()));
+                    let mut claim_sequence = 1;
+                    match state {
+                        UniqueIndexState::Building => {
+                            drive_until_catch_up(&db, &driver, operation_id, &mut claim_sequence)
+                                .await;
+                        }
+                        UniqueIndexState::Active => assert_eq!(
+                            drive_to_terminal(&db, &driver, operation_id, &mut claim_sequence)
+                                .await,
+                            CommittedOperationStep::Completed,
+                            "{context}"
+                        ),
+                    }
+
+                    let result =
+                        mutate_sources_in_one_flush(&db, &driver, scope, kind, changes).await;
+                    match outcome {
+                        BatchOutcome::Commits(emails) => {
+                            result.unwrap_or_else(|error| panic!("{context}: {error:?}"));
+                            sources = emails
+                                .iter()
+                                .map(|&(entity_id, email)| (entity_id, user_properties(email)))
+                                .collect();
+                        }
+                        BatchOutcome::Rejects {
+                            existing,
+                            attempted,
+                        } => assert!(
+                            rejects_duplicate(&result, existing, attempted),
+                            "{context}: {result:?}"
+                        ),
+                    }
+                    let holders = sources
+                        .iter()
+                        .map(|(entity_id, properties)| (*entity_id, properties.as_slice()))
+                        .collect::<Vec<_>>();
+                    assert_unique_claims(&db, scope, &definition, index_id, generation, &holders)
+                        .await;
+                    if matches!(state, UniqueIndexState::Building) {
+                        assert_eq!(
+                            drive_to_terminal(&db, &driver, operation_id, &mut claim_sequence)
+                                .await,
+                            CommittedOperationStep::Completed,
+                            "{context}"
+                        );
+                    }
+                    assert_generation_equals_source(
+                        &db,
+                        scope,
+                        &definition,
+                        index_id,
+                        generation,
+                        &sources,
+                    )
+                    .await;
+                    db.close().await.expect("secondary test database closes");
+                }
+            }
+        }
+    }
+
+    /// Random batches of writes, made while a unique index builds and after
+    /// it activates, commit exactly when their final state holds each key
+    /// once, and the generation's claims then match the source.
+    #[tokio::test]
+    async fn unique_batches_match_a_final_state_model() {
+        for kind in [IndexElementKind::Node, IndexElementKind::Edge] {
+            let definition = unique_definition(kind);
+            let db = build_test_db("secondary-unique-batch-model", &definition).await;
+            let scope = DataScope::LegacyUnscoped;
+            let pool = ["a", "b", "c", "d", "e", "f"];
+            let mut emails = BTreeMap::<u64, &str>::new();
+            for (entity_id, email) in [(0, "a"), (1, "b"), (2, "c")] {
+                put_source(&db, scope, kind, entity_id, &user_properties(email)).await;
+                emails.insert(entity_id, email);
+            }
+            let (operation_id, index_id, generation) =
+                create_build(&db, scope, &definition, 2).await;
+            let driver = SecondaryIndexDriver::new(Arc::new(IndexScopeGates::default()));
+            let mut claim_sequence = 1;
+            drive_until_catch_up(&db, &driver, operation_id, &mut claim_sequence).await;
+
+            let mut seed = 0xD1B5_4A32_D192_ED03_u64;
+            let mut next = |bound: u64| {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (seed >> 33) % bound
+            };
+            let (mut committed, mut rejected) = (0, 0);
+            let mut activated = false;
+            for step in 0..150 {
+                let mut batch = emails.clone();
+                let mut changes = Vec::new();
+                for _ in 0..=next(4) {
+                    let entity_id = next(5);
+                    let before = batch.get(&entity_id).copied();
+                    let after = pool
+                        .get(usize::try_from(next(7)).expect("small choice"))
+                        .copied();
+                    if before == after {
+                        continue;
+                    }
+                    match after {
+                        Some(email) => batch.insert(entity_id, email),
+                        None => batch.remove(&entity_id),
+                    };
+                    changes.push((entity_id, before, after));
+                }
+                let result = mutate_sources_in_one_flush(&db, &driver, scope, kind, &changes).await;
+                let held = batch.values().collect::<BTreeSet<_>>();
+                if held.len() < batch.len() {
+                    assert!(
+                        matches!(result, Err(HelixDbError::UniqueConstraintViolation { .. })),
+                        "{kind:?} step {step}: {changes:?}: {result:?}"
+                    );
+                    rejected += 1;
+                } else {
+                    result.unwrap_or_else(|error| {
+                        panic!("{kind:?} step {step}: {changes:?}: {error:?}")
+                    });
+                    emails = batch;
+                    committed += 1;
+                }
+                let sources = emails
+                    .iter()
+                    .map(|(entity_id, email)| (*entity_id, user_properties(email)))
+                    .collect::<Vec<_>>();
+                let holders = sources
+                    .iter()
+                    .map(|(entity_id, properties)| (*entity_id, properties.as_slice()))
+                    .collect::<Vec<_>>();
+                assert_unique_claims(&db, scope, &definition, index_id, generation, &holders).await;
+                if !activated && step % 4 == 0 {
+                    match drive_one(&db, &driver, operation_id, &mut claim_sequence).await {
+                        CommittedOperationStep::Progressed => {}
+                        CommittedOperationStep::Completed => activated = true,
+                        other @ (CommittedOperationStep::TransientFailure
+                        | CommittedOperationStep::Blocked) => {
+                            panic!("{kind:?} step {step}: the build must not stall: {other:?}")
+                        }
+                    }
+                }
+            }
+            assert!(
+                committed > 30 && rejected > 10,
+                "{kind:?}: the model covers both outcomes: {committed} committed, {rejected} rejected"
+            );
+            if !activated {
+                assert_eq!(
+                    drive_to_terminal(&db, &driver, operation_id, &mut claim_sequence).await,
+                    CommittedOperationStep::Completed
+                );
+            }
+            let sources = emails
+                .iter()
+                .map(|(entity_id, email)| (*entity_id, user_properties(email)))
+                .collect();
+            assert_generation_equals_source(
+                &db,
+                scope,
+                &definition,
+                index_id,
+                generation,
+                &sources,
+            )
+            .await;
+            db.close().await.expect("secondary test database closes");
+        }
+    }
+
+    /// Releasing before claiming hides no real corruption. A building claim
+    /// whose owner's row moved off it with no pending delta, and an Active
+    /// entry naming another entity than the one releasing it, still fail as
+    /// corruption, whatever else the batch releases.
+    #[tokio::test]
+    async fn a_unique_batch_still_reports_claims_no_change_accounts_for() {
+        for kind in [IndexElementKind::Node, IndexElementKind::Edge] {
+            for state in [UniqueIndexState::Building, UniqueIndexState::Active] {
+                let definition = unique_definition(kind);
+                let db = build_test_db("secondary-unique-batch-corruption", &definition).await;
+                let scope = DataScope::LegacyUnscoped;
+                put_source(&db, scope, kind, 0, &user_properties("a")).await;
+                put_source(&db, scope, kind, 1, &user_properties("b")).await;
+                let (operation_id, _, _) = create_build(&db, scope, &definition, 1).await;
+                let driver = SecondaryIndexDriver::new(Arc::new(IndexScopeGates::default()));
+                let mut claim_sequence = 1;
+                let (changes, expected): (&[EmailChange<'_>], &str) = match state {
+                    UniqueIndexState::Building => {
+                        drive_until_catch_up(&db, &driver, operation_id, &mut claim_sequence).await;
+                        // Entity 0's row leaves its claim behind the write path's back.
+                        put_source(&db, scope, kind, 0, &user_properties("moved")).await;
+                        (
+                            &[(1, Some("b"), None), (2, None, Some("a"))],
+                            "a unique secondary owner left its value without a pending delta",
+                        )
+                    }
+                    UniqueIndexState::Active => {
+                        assert_eq!(
+                            drive_to_terminal(&db, &driver, operation_id, &mut claim_sequence)
+                                .await,
+                            CommittedOperationStep::Completed
+                        );
+                        // Entity 2's row takes entity 0's key behind the write path's back.
+                        put_source(&db, scope, kind, 2, &user_properties("a")).await;
+                        (
+                            &[(1, Some("b"), None), (2, Some("a"), None)],
+                            "active unique secondary row belongs to another entity",
+                        )
+                    }
+                };
+                let result = mutate_sources_in_one_flush(&db, &driver, scope, kind, changes).await;
+                assert!(
+                    matches!(
+                        &result,
+                        Err(HelixDbError::IndexCatalogCorruption(message)) if message == expected
+                    ),
+                    "{kind:?} {state:?}: {result:?}"
+                );
+                db.close().await.expect("secondary test database closes");
+            }
+        }
+    }
+
+    /// A flush coalesces an entity's changes only when each starts from the
+    /// row the previous one left; anything else fails instead of losing a
+    /// release.
+    #[tokio::test]
+    async fn a_unique_flush_rejects_changes_that_do_not_chain() {
+        use crate::index_lifecycle::{graph_mutation, mutation_catalog};
+
+        let db = test_db("secondary-unique-unchained-changes").await;
+        let scope = DataScope::LegacyUnscoped;
+        let ValidatedDynamicIndexDefinition::Secondary(definition) =
+            unique_definition(IndexElementKind::Node)
+        else {
+            unreachable!("secondary fixture is type-checked")
+        };
+        let mutations = SecondaryMutationSet {
+            targets: vec![SecondaryMutationTarget {
+                index_id: IndexId::initial(),
+                generation: IndexGenerationId::initial(),
+                definition,
+                mode: SecondaryMutationMode::MaintainActive,
+            }],
+        };
+        let routes = mutation_catalog::RoutedMutationTargets::Owned(vec![
+            mutation_catalog::MutationRouteTarget::Secondary(0),
+        ]);
+        let row = |email| graph_mutation::CanonicalPropertyRow::new(user_properties(email));
+        let entity = graph_mutation::GraphEntity::node(1);
+        let transaction = db
+            .begin(IsolationLevel::SerializableSnapshot)
+            .await
+            .expect("transaction opens");
+        let mut runtime = SecondaryMutationRuntime::default();
+        for transition in [
+            graph_mutation::GraphMutationTransition::create(scope, entity, row("a")),
+            graph_mutation::GraphMutationTransition::delete(scope, entity, row("b")),
+        ] {
+            runtime
+                .collect(scope, &mutations, &routes, &transition)
+                .expect("each change collects");
+        }
+        assert!(matches!(
+            runtime.flush(&transaction, &mutations).await,
+            Err(HelixDbError::InvariantViolation(message))
+                if message == "an entity's unique secondary changes do not chain"
+        ));
+        transaction.rollback();
+        db.close().await.expect("secondary test database closes");
     }
 
     #[tokio::test]
