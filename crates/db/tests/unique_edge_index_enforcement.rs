@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use db::config;
 use db::error::{ElementKind, HelixDbError};
 use db::query_service::{HelixQueryService, QueryMode};
 use db::{HelixDB, HelixDbSource};
@@ -728,6 +729,237 @@ async fn drop_and_reclaim_in_one_batch() {
     assert_eq!(owners.len(), 1);
     assert_eq!(owners["evt-1"].len(), 1);
     assert_ne!(owners["evt-1"], vec![first]);
+}
+
+/// Opens a store whose index builds advance only when the test steps them.
+async fn stepped(name: &str) -> Arc<HelixDB> {
+    Arc::new(
+        HelixDB::open_with_config(
+            memory(name),
+            config::DbConfig::new().with_secondary_index_lifecycle_tuning(
+                config::SecondaryIndexLifecycleTuning::default()
+                    .with_worker_mode(config::SecondaryIndexLifecycleWorkerMode::Disabled),
+            ),
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+/// Where a test's writes meet the unique index: once it is Active, or while
+/// it builds, after its scan claimed every seeded key.
+#[derive(Debug, Clone, Copy)]
+enum IndexState {
+    Active,
+    Building,
+}
+
+/// Seeds two accounts and one edge between them per key on a stepped
+/// store, then steps its unique index to `state`. Returns the store, the
+/// index operation, the two accounts and the seeded edge IDs.
+async fn seeded(
+    name: &str,
+    state: IndexState,
+    keys: &[&str],
+) -> (Arc<HelixDB>, String, (u64, u64), Vec<u64>) {
+    let db = stepped(&format!("{name}-{state:?}")).await;
+    let (a, b) = (node(&db).await, node(&db).await);
+    let mut ids = Vec::with_capacity(keys.len());
+    for key in keys {
+        ids.push(add(&db, a, b, key).await.unwrap());
+    }
+    let operation = create_unique_index(&db).await;
+    match state {
+        IndexState::Active => assert_eq!(step_to_end(&db, &operation).await, "succeeded"),
+        IndexState::Building => loop {
+            let status = db
+                .query(QueryRequest::read(
+                    batch::read_batch()
+                        .var_as("status", traversal::g().get_index_operation(&operation))
+                        .returning(["status"]),
+                ))
+                .await
+                .unwrap();
+            if status["status"]["stage"] == "catch_up" {
+                break;
+            }
+            assert!(
+                db.process_secondary_index_lifecycle_once().await.unwrap(),
+                "the build stopped before its scan finished: {status}"
+            );
+        },
+    }
+    (db, operation, (a, b), ids)
+}
+
+/// Steps a stepped store's index operation until no work remains and
+/// returns its terminal status.
+async fn step_to_end(db: &HelixDB, operation_id: &str) -> String {
+    while db.process_secondary_index_lifecycle_once().await.unwrap() {}
+    finished(db, operation_id).await
+}
+
+/// A request is judged by the keys it leaves: one that hands a key from one
+/// edge to another commits whichever it writes first, while the index is
+/// Active or building, and only two live edges with one key fail it.
+#[tokio::test]
+async fn one_batch_commits_its_final_state_in_any_order() {
+    for state in [IndexState::Active, IndexState::Building] {
+        let (db, operation, (a, b), ids) = seeded(
+            "unique-edge-final-state",
+            state,
+            &[
+                "add-drop", "move", "swap-1", "swap-2", "drop-add", "released",
+            ],
+        )
+        .await;
+        let [add_drop, moved, swap_1, swap_2, drop_add, released] = ids[..] else {
+            unreachable!("six edges were seeded")
+        };
+        let set = |id: u64, key: &str| traversal::g().e(EdgeRef::id(id)).set_property(KEY, key);
+        let delete = |id: u64| traversal::g().e(EdgeRef::id(id)).drop();
+        let run = |writes: batch::WriteBatch, returned: &'static [&'static str]| {
+            db.query(QueryRequest::write(
+                writes.returning(returned.iter().copied()),
+            ))
+        };
+        let mut added = BTreeMap::new();
+        for (key, writes) in [
+            (
+                "add-drop",
+                batch::write_batch()
+                    .var_as("edge", add_edge(b, a, Some("add-drop")))
+                    .var_as("gone", delete(add_drop)),
+            ),
+            (
+                "move",
+                batch::write_batch()
+                    .var_as("edge", add_edge(b, a, Some("move")))
+                    .var_as("moved", set(moved, "moved")),
+            ),
+            (
+                "drop-add",
+                batch::write_batch()
+                    .var_as("gone", delete(drop_add))
+                    .var_as("edge", add_edge(b, a, Some("drop-add"))),
+            ),
+        ] {
+            let created = run(writes, &["edge"])
+                .await
+                .unwrap_or_else(|error| panic!("{state:?}: {key}: {error}"));
+            added.insert(key, created["edge"][0].as_u64().unwrap());
+        }
+        run(
+            batch::write_batch()
+                .var_as("first", set(swap_1, "swap-2"))
+                .var_as("second", set(swap_2, "swap-1")),
+            &[],
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{state:?}: swap: {error}"));
+        for writes in [
+            batch::write_batch()
+                .var_as("first", add_edge(a, b, Some("dup")))
+                .var_as("second", add_edge(b, a, Some("dup"))),
+            batch::write_batch()
+                .var_as("gone", delete(released))
+                .var_as("first", add_edge(a, b, Some("released")))
+                .var_as("second", add_edge(b, a, Some("released"))),
+        ] {
+            assert_violation(run(writes, &[]).await);
+        }
+
+        let expected = BTreeMap::from([
+            ("add-drop".to_owned(), vec![added["add-drop"]]),
+            ("drop-add".to_owned(), vec![added["drop-add"]]),
+            ("move".to_owned(), vec![added["move"]]),
+            ("moved".to_owned(), vec![moved]),
+            ("released".to_owned(), vec![released]),
+            ("swap-1".to_owned(), vec![swap_2]),
+            ("swap-2".to_owned(), vec![swap_1]),
+        ]);
+        assert_eq!(keys(&db).await, expected, "{state:?}");
+        if matches!(state, IndexState::Building) {
+            assert_eq!(step_to_end(&db, &operation).await, "succeeded");
+            assert_eq!(keys(&db).await, expected);
+        }
+        for (key, owner) in &expected {
+            let duplicate = add(&db, a, b, key).await;
+            assert!(
+                matches!(
+                    duplicate,
+                    Err(HelixDbError::UniqueConstraintViolation {
+                        element: ElementKind::Edge,
+                        existing_id,
+                        ..
+                    }) if vec![existing_id] == *owner
+                ),
+                "{state:?}: {key} lost its claim: {duplicate:?}"
+            );
+        }
+    }
+}
+
+/// Cypher statements that hand a key between relationships commit, while the
+/// index is Active or building: a CREATE before the DELETE that frees its
+/// key, and one SET that swaps two keys.
+#[tokio::test]
+async fn cypher_statements_commit_their_final_state_in_any_order() {
+    for state in [IndexState::Active, IndexState::Building] {
+        let (db, operation, _, ids) = seeded(
+            "unique-edge-cypher-final-state",
+            state,
+            &["cy-old", "cy-1", "cy-2", "cy-taken"],
+        )
+        .await;
+        let [old, first, second, taken] = ids[..] else {
+            unreachable!("four edges were seeded")
+        };
+        for statement in [
+            "MATCH ()-[old:PAID {eventId: 'cy-old'}]->() \
+             CREATE (:Account)-[:PAID {eventId: 'cy-old'}]->(:Account) DELETE old",
+            "MATCH ()-[x:PAID {eventId: 'cy-1'}]->(), ()-[y:PAID {eventId: 'cy-2'}]->() \
+             SET x.eventId = 'cy-2', y.eventId = 'cy-1'",
+        ] {
+            cypher(&db, statement)
+                .await
+                .unwrap_or_else(|error| panic!("{state:?}: {statement}: {error}"));
+        }
+        for statement in [
+            "CREATE (:Account)-[:PAID {eventId: 'cy-dup'}]->(:Account), \
+             (:Account)-[:PAID {eventId: 'cy-dup'}]->(:Account)",
+            "MATCH ()-[old:PAID {eventId: 'cy-taken'}]->() \
+             CREATE (:Account)-[:PAID {eventId: 'cy-taken'}]->(:Account)",
+        ] {
+            let result = cypher(&db, statement).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(db::cypher::Error::Storage(
+                        HelixDbError::UniqueConstraintViolation {
+                            element: ElementKind::Edge,
+                            ..
+                        }
+                    ))
+                ),
+                "{state:?}: {statement}: {result:?}"
+            );
+        }
+        let owners = keys(&db).await;
+        assert_eq!(
+            owners.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["cy-1", "cy-2", "cy-old", "cy-taken"],
+            "{state:?}"
+        );
+        assert_ne!(owners["cy-old"], vec![old], "{state:?}");
+        assert_eq!(owners["cy-1"], vec![second], "{state:?}");
+        assert_eq!(owners["cy-2"], vec![first], "{state:?}");
+        assert_eq!(owners["cy-taken"], vec![taken], "{state:?}");
+        if matches!(state, IndexState::Building) {
+            assert_eq!(step_to_end(&db, &operation).await, "succeeded");
+            assert_eq!(keys(&db).await, owners);
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

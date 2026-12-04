@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use db::config;
 use db::error::HelixDbError;
 use db::{HelixDB, HelixDbSource};
 use helix_ast::graph::NodeRef;
@@ -265,6 +266,216 @@ async fn drop_and_reclaim_in_one_batch() {
     .await
     .unwrap();
     assert_eq!(emails(&db).await, BTreeMap::from([("a@x".to_owned(), 1)]));
+}
+
+/// Opens a store whose index builds advance only when the test steps them.
+async fn stepped(name: &str) -> Arc<HelixDB> {
+    Arc::new(
+        HelixDB::open_with_config(
+            memory(name),
+            config::DbConfig::new().with_secondary_index_lifecycle_tuning(
+                config::SecondaryIndexLifecycleTuning::default()
+                    .with_worker_mode(config::SecondaryIndexLifecycleWorkerMode::Disabled),
+            ),
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+/// Where a test's writes meet the unique index: once it is Active, or while
+/// it builds, after its scan claimed every seeded value.
+#[derive(Debug, Clone, Copy)]
+enum IndexState {
+    Active,
+    Building,
+}
+
+/// Seeds one user per email on a stepped store, then steps its unique index
+/// to `state`. Returns the store, the index operation and the seeded IDs.
+async fn seeded(
+    name: &str,
+    state: IndexState,
+    emails: &[&str],
+) -> (Arc<HelixDB>, String, Vec<u64>) {
+    let db = stepped(&format!("{name}-{state:?}")).await;
+    let mut ids = Vec::with_capacity(emails.len());
+    for email in emails {
+        ids.push(add(&db, email).await.unwrap());
+    }
+    let operation = create_unique_index(&db).await;
+    match state {
+        IndexState::Active => assert_eq!(step_to_end(&db, &operation).await, "succeeded"),
+        IndexState::Building => loop {
+            let status = db
+                .query(QueryRequest::read(
+                    batch::read_batch()
+                        .var_as("status", traversal::g().get_index_operation(&operation))
+                        .returning(["status"]),
+                ))
+                .await
+                .unwrap();
+            if status["status"]["stage"] == "catch_up" {
+                break;
+            }
+            assert!(
+                db.process_secondary_index_lifecycle_once().await.unwrap(),
+                "the build stopped before its scan finished: {status}"
+            );
+        },
+    }
+    (db, operation, ids)
+}
+
+/// Steps a stepped store's index operation until no work remains and
+/// returns its terminal status.
+async fn step_to_end(db: &HelixDB, operation_id: &str) -> String {
+    while db.process_secondary_index_lifecycle_once().await.unwrap() {}
+    finished(db, operation_id).await
+}
+
+/// A request is judged by the values it leaves: one that hands a value from
+/// one node to another commits whichever it writes first, while the index is
+/// Active or building, and only two live nodes with one value fail it.
+#[tokio::test]
+async fn one_batch_commits_its_final_state_in_any_order() {
+    for state in [IndexState::Active, IndexState::Building] {
+        let (db, operation, ids) = seeded(
+            "unique-final-state",
+            state,
+            &[
+                "add-drop@x",
+                "move@x",
+                "swap-1@x",
+                "swap-2@x",
+                "drop-add@x",
+                "released@x",
+            ],
+        )
+        .await;
+        let [add_drop, moved, swap_1, swap_2, drop_add, released] = ids[..] else {
+            unreachable!("six users were seeded")
+        };
+        let user =
+            |email: &str| traversal::g().add_n(LABEL, vec![("email", PropertyInput::from(email))]);
+        let set = |id: u64, email: &str| {
+            traversal::g()
+                .n(NodeRef::id(id))
+                .set_property("email", email)
+        };
+        let delete = |id: u64| traversal::g().n(NodeRef::id(id)).drop();
+        let run = |writes: batch::WriteBatch| {
+            db.query(QueryRequest::write(writes.returning(Vec::<String>::new())))
+        };
+        for (name, writes) in [
+            (
+                "add, then drop the old owner",
+                batch::write_batch()
+                    .var_as("user", user("add-drop@x"))
+                    .var_as("gone", delete(add_drop)),
+            ),
+            (
+                "take a value, then its owner moves off",
+                batch::write_batch()
+                    .var_as("user", user("move@x"))
+                    .var_as("moved", set(moved, "moved@x")),
+            ),
+            (
+                "swap two values",
+                batch::write_batch()
+                    .var_as("first", set(swap_1, "swap-2@x"))
+                    .var_as("second", set(swap_2, "swap-1@x")),
+            ),
+            (
+                "drop the old owner, then add",
+                batch::write_batch()
+                    .var_as("gone", delete(drop_add))
+                    .var_as("user", user("drop-add@x")),
+            ),
+        ] {
+            run(writes)
+                .await
+                .unwrap_or_else(|error| panic!("{state:?}: {name}: {error}"));
+        }
+        for writes in [
+            batch::write_batch()
+                .var_as("first", user("dup@x"))
+                .var_as("second", user("dup@x")),
+            batch::write_batch()
+                .var_as("gone", delete(released))
+                .var_as("first", user("released@x"))
+                .var_as("second", user("released@x")),
+        ] {
+            assert_violation(run(writes).await);
+        }
+
+        let expected: BTreeMap<String, usize> = [
+            "add-drop@x",
+            "drop-add@x",
+            "move@x",
+            "moved@x",
+            "released@x",
+            "swap-1@x",
+            "swap-2@x",
+        ]
+        .map(|email| (email.to_owned(), 1))
+        .into();
+        assert_eq!(emails(&db).await, expected, "{state:?}");
+        if matches!(state, IndexState::Building) {
+            assert_eq!(step_to_end(&db, &operation).await, "succeeded");
+            assert_eq!(emails(&db).await, expected);
+        }
+        for email in expected.keys() {
+            assert_violation(add(&db, email).await);
+        }
+    }
+}
+
+/// Cypher statements that hand a value between nodes commit, while the index
+/// is Active or building: a CREATE before the DELETE that frees its value,
+/// and one SET that swaps two values.
+#[tokio::test]
+async fn cypher_statements_commit_their_final_state_in_any_order() {
+    for state in [IndexState::Active, IndexState::Building] {
+        let (db, operation, _) = seeded(
+            "unique-cypher-final-state",
+            state,
+            &["cy-old@x", "cy-1@x", "cy-2@x", "cy-taken@x"],
+        )
+        .await;
+        for statement in [
+            "MATCH (old:User {email: 'cy-old@x'}) CREATE (:User {email: 'cy-old@x'}) DELETE old",
+            "MATCH (x:User {email: 'cy-1@x'}), (y:User {email: 'cy-2@x'}) \
+             SET x.email = 'cy-2@x', y.email = 'cy-1@x'",
+        ] {
+            cypher(&db, statement)
+                .await
+                .unwrap_or_else(|error| panic!("{state:?}: {statement}: {error}"));
+        }
+        for statement in [
+            "CREATE (:User {email: 'cy-dup@x'}), (:User {email: 'cy-dup@x'})",
+            "MATCH (old:User {email: 'cy-taken@x'}) CREATE (:User {email: 'cy-taken@x'})",
+        ] {
+            let result = cypher(&db, statement).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(db::cypher::Error::Storage(
+                        HelixDbError::UniqueConstraintViolation { .. }
+                    ))
+                ),
+                "{state:?}: {statement}: {result:?}"
+            );
+        }
+        let expected: BTreeMap<String, usize> = ["cy-1@x", "cy-2@x", "cy-old@x", "cy-taken@x"]
+            .map(|email| (email.to_owned(), 1))
+            .into();
+        assert_eq!(emails(&db).await, expected, "{state:?}");
+        if matches!(state, IndexState::Building) {
+            assert_eq!(step_to_end(&db, &operation).await, "succeeded");
+            assert_eq!(emails(&db).await, expected);
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
