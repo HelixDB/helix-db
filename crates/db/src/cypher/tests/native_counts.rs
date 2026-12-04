@@ -54,6 +54,9 @@ async fn create_index(db: &HelixDB, spec: index::IndexSpec) {
 /// Users of three regions with integer and float ages, values of every
 /// scalar type under one key, a list, missing properties, another label,
 /// parallel edges, a self-loop and edges of two types in both directions.
+/// `P` edges between `Src`, `Dst` and `Sink` nodes are asymmetric: each label's
+/// outgoing and incoming totals differ, so a walk in the wrong direction or
+/// from the wrong endpoint changes the count.
 async fn seeded(name: &str, indexed: bool) -> HelixDB {
     let source = crate::HelixDbSource::InMemory {
         database: name.into(),
@@ -86,6 +89,10 @@ async fn seeded(name: &str, indexed: bool) -> HelixDB {
         "MATCH (a:User {i: 5}) CREATE (a)-[:FOLLOWS]->(a)",
         "MATCH (a:User {i: 2}), (o:Other) CREATE (a)-[:FOLLOWS]->(o), (o)-[:FOLLOWS]->(a)",
         "MATCH (a:User {i: 3}), (b:User {i: 4}) CREATE (a)-[:LIKES]->(b), (b)-[:LIKES]->(a)",
+        // Src: 4 out, 1 in. Dst: 3 in, 2 out. Src to Dst: 3; Dst to Src: 1.
+        "CREATE (s1:Src), (s2:Src), (d1:Dst), (d2:Dst), (d3:Dst), (k:Sink), \
+           (s1)-[:P]->(d1), (s1)-[:P]->(d2), (s2)-[:P]->(d3), (s1)-[:P]->(k), \
+           (d1)-[:P]->(s2), (d2)-[:P]->(k)",
     ] {
         db.cypher(Request::new(text)).await.unwrap();
     }
@@ -173,7 +180,7 @@ async fn lowered_counts_match_row_mode_native_and_sql() {
             "MATCH (n) RETURN count(n)",
             none.clone(),
             Lowered::Always,
-            json!([[69]]),
+            json!([[75]]),
         ),
         (
             "MATCH (n:Missing) RETURN count(*)",
@@ -360,7 +367,7 @@ async fn lowered_counts_match_row_mode_native_and_sql() {
             "MATCH (a)-[r]->(b) RETURN count(*)",
             none.clone(),
             Lowered::Always,
-            json!([[65]]),
+            json!([[71]]),
         ),
         (
             "MATCH (a:User)-[:FOLLOWS]->(b) RETURN count(b)",
@@ -509,6 +516,56 @@ async fn lowered_counts_match_row_mode_native_and_sql() {
             Lowered::Never,
             json!([[1, 1]]),
         ),
+        // Each pattern direction from each anchor: a walk in the wrong
+        // direction, or from the wrong endpoint, counts another label's edges.
+        (
+            "MATCH (a:Src)-[:P]->(b) RETURN count(*)",
+            none.clone(),
+            Lowered::Always,
+            json!([[4]]),
+        ),
+        (
+            "MATCH (a:Src)<-[:P]-(b) RETURN count(*)",
+            none.clone(),
+            Lowered::Always,
+            json!([[1]]),
+        ),
+        (
+            "MATCH (a)-[:P]->(b:Dst) RETURN count(*)",
+            none.clone(),
+            Lowered::Always,
+            json!([[3]]),
+        ),
+        (
+            "MATCH (a)<-[:P]-(b:Dst) RETURN count(*)",
+            none.clone(),
+            Lowered::Always,
+            json!([[2]]),
+        ),
+        (
+            "MATCH (a:Src)-[:P]->(b:Dst) RETURN count(*)",
+            none.clone(),
+            Lowered::Always,
+            json!([[3]]),
+        ),
+        (
+            "MATCH (a:Src)<-[:P]-(b:Dst) RETURN count(*)",
+            none.clone(),
+            Lowered::Always,
+            json!([[1]]),
+        ),
+        (
+            "MATCH (a:Dst)-[:P]->(b:Src) RETURN count(*)",
+            none.clone(),
+            Lowered::Always,
+            json!([[1]]),
+        ),
+        (
+            "MATCH (a:Dst)<-[:P]-(b:Src) RETURN count(*)",
+            none.clone(),
+            Lowered::Always,
+            json!([[3]]),
+        ),
         // Row mode decides how often an undirected pattern matches a self-loop.
         (
             "MATCH (a:User)-[:FOLLOWS]-(b) RETURN count(*)",
@@ -643,7 +700,8 @@ async fn lowered_counts_see_their_own_snapshot_and_report_errors() {
         .await
         .unwrap_err();
     assert!(matches!(error, Error::Query(error) if error.detail == "missing_parameter"));
-    // An expired deadline stops the native program.
+    // An expired deadline fails the request before planning. The native
+    // program's own deadline checks are tested in the row executor.
     let error = execute(
         &db,
         Request::new("MATCH (n:User) RETURN count(*)"),
