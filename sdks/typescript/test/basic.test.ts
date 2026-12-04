@@ -449,10 +449,10 @@ assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.nodeUniqueEquality("User", "
   node_equality: { label: "User", property: "email", unique: true },
 });
 assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.edgeEquality("PAID", "eventId"))), {
-  edge_equality: { label: "PAID", property: "eventId", unique: false },
+  edge_equality: { label: "PAID", property: "eventId" },
 });
 assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.edgeUniqueEquality("PAID", "eventId"))), {
-  edge_equality: { label: "PAID", property: "eventId", unique: true },
+  edge_unique_equality: { label: "PAID", property: "eventId" },
 });
 assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.nodeSubstring("Resource", "payload"))), {
   node_substring: { label: "Resource", source: { property: "payload" } },

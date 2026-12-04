@@ -1145,10 +1145,11 @@ export class IndexSpec implements Encodable {
     return new IndexSpec("NodeRange", rangeIndexFields(label, property, direction));
   }
   static edgeEquality(label: string, property: string): IndexSpec {
-    return new IndexSpec("EdgeEquality", { label, property, unique: false });
+    return new IndexSpec("EdgeEquality", { label, property });
   }
+  /** Unique edge equality index: at most one edge of the label holds each value, across every pair of endpoints. Servers that predate it reject it. */
   static edgeUniqueEquality(label: string, property: string): IndexSpec {
-    return new IndexSpec("EdgeEquality", { label, property, unique: true });
+    return new IndexSpec("EdgeUniqueEquality", { label, property });
   }
   static edgeRange(label: string, property: string): IndexSpec {
     return IndexSpec.edgeRangeWithDirection(label, property, RangeIndexDirection.Asc);

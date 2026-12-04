@@ -1420,11 +1420,16 @@ class IndexSpec:
 
     @classmethod
     def edge_equality(cls, label: str, property: str) -> "IndexSpec":
-        return cls("EdgeEquality", {"label": label, "property": property, "unique": False})
+        return cls("EdgeEquality", {"label": label, "property": property})
 
     @classmethod
     def edge_unique_equality(cls, label: str, property: str) -> "IndexSpec":
-        return cls("EdgeEquality", {"label": label, "property": property, "unique": True})
+        """Unique edge equality index over one property of an edge label.
+
+        At most one edge of the label holds each value, across every pair of
+        endpoints. Servers that predate it reject it.
+        """
+        return cls("EdgeUniqueEquality", {"label": label, "property": property})
 
     @classmethod
     def edge_range(cls, label: str, property: str) -> "IndexSpec":

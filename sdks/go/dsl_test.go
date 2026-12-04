@@ -397,12 +397,12 @@ func TestEqualityIndexUniqueJSON(t *testing.T) {
 		{
 			name: "edge",
 			spec: EdgeEqualityIndex("PAID", "eventId"),
-			want: `{"edge_equality":{"label":"PAID","property":"eventId","unique":false}}`,
+			want: `{"edge_equality":{"label":"PAID","property":"eventId"}}`,
 		},
 		{
 			name: "edge unique",
 			spec: EdgeUniqueEqualityIndex("PAID", "eventId"),
-			want: `{"edge_equality":{"label":"PAID","property":"eventId","unique":true}}`,
+			want: `{"edge_unique_equality":{"label":"PAID","property":"eventId"}}`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

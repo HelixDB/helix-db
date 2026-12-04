@@ -1220,11 +1220,11 @@ class DslAstTests(unittest.TestCase):
         )
         self.assertEqual(
             parsed(IndexSpec.edge_equality("PAID", "eventId")),
-            {"edge_equality": {"label": "PAID", "property": "eventId", "unique": False}},
+            {"edge_equality": {"label": "PAID", "property": "eventId"}},
         )
         self.assertEqual(
             parsed(IndexSpec.edge_unique_equality("PAID", "eventId")),
-            {"edge_equality": {"label": "PAID", "property": "eventId", "unique": True}},
+            {"edge_unique_equality": {"label": "PAID", "property": "eventId"}},
         )
         self.assertEqual(
             parsed(IndexSpec.edgeUniqueEquality("PAID", "eventId")),
