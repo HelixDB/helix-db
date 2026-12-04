@@ -548,6 +548,9 @@ in the statement; explain shows which one was chosen.
   `UNWIND $ids AS k MATCH (u:User {uid: k})`, looks up the index once per row.
 - An expansion only reads the relationship types it names, so
   `-[:WROTE|LIVES_IN]->` skips a node's other relationships.
+- Relationship properties are never read from an index: `-[p:PAID {eventId: $id}]->`
+  tests each `PAID` edge it reaches, even with an edge index on `eventId`. A unique
+  edge index still checks relationship writes.
 - `LIMIT` stops scans and expansions early when the clauses before it cannot fail.
   Reading a stored property in `RETURN` can fail, so return whole nodes, or apply
   `WITH ... LIMIT` first and read properties afterwards:

@@ -594,8 +594,9 @@ To make an edge write safe to replay, such as an event consumer that can see an 
 twice, give each edge a key property and back it with a
 [unique edge index](/database/helix-db/query-guides/secondary-indexes#unique-indexes).
 Create the index once, in its own request: `edgeUniqueEquality("PAID", "eventId")`
-(`edge_unique_equality` in Rust and Python, `EdgeUniqueEqualityIndex` in Go). Then write
-each event with its key:
+(`edge_unique_equality` in Rust and Python, `EdgeUniqueEqualityIndex` in Go), and
+[poll its operation](/database/helix-db/query-guides/secondary-indexes#track-an-index-operation)
+until it reports `succeeded` before relying on it. Then write each event with its key:
 
 <CodeGroup>
 
@@ -682,12 +683,19 @@ helix.WriteQuery("record_payment").
 
 </CodeGroup>
 
-The first write creates the edge. A replay of the same `eventId` fails with HTTP 409
-`unique_constraint_violation` (`"retryable": false`) and writes nothing, so treat that
-error as "already written". The violation rolls back the whole batch, including any
-other rows it writes. Of two concurrent writes of one key, one commits; the other fails
-with `unique_constraint_violation`, or with a retryable `transaction_conflict` whose
-retry then fails with `unique_constraint_violation`.
+The first write creates the edge. Once the index is active, a replay of the same
+`eventId` fails with HTTP 409 `unique_constraint_violation` (`"retryable": false`) and
+writes nothing, so treat that error as "already written". The violation rolls back the
+whole batch, including any other rows it writes. Of two concurrent writes of one key, one
+commits; the other fails with `unique_constraint_violation`, or with a retryable
+`transaction_conflict` whose retry then fails with `unique_constraint_violation`.
+
+While the index builds, a replay is rejected only if its first write came after the
+build started or the backfill has already reached it. A replay of an older event the
+backfill has not reached is written as a second edge, and the build then
+[blocks](/database/helix-db/query-guides/troubleshooting#index-operation-is-blocked) on
+the duplicate instead of activating; delete or re-key one edge of the pair, then retry
+the operation.
 
 The index covers every `PAID` edge, not each pair of endpoints, so an `eventId` cannot
 repeat between other nodes either. Different events between the same two nodes still

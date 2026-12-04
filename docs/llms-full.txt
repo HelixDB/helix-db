@@ -7513,8 +7513,9 @@ To make an edge write safe to replay, such as an event consumer that can see an 
 twice, give each edge a key property and back it with a
 [unique edge index](/database/helix-db/query-guides/secondary-indexes#unique-indexes).
 Create the index once, in its own request: `edgeUniqueEquality("PAID", "eventId")`
-(`edge_unique_equality` in Rust and Python, `EdgeUniqueEqualityIndex` in Go). Then write
-each event with its key:
+(`edge_unique_equality` in Rust and Python, `EdgeUniqueEqualityIndex` in Go), and
+[poll its operation](/database/helix-db/query-guides/secondary-indexes#track-an-index-operation)
+until it reports `succeeded` before relying on it. Then write each event with its key:
 
 ```rust Rust
 write_batch()
@@ -7597,12 +7598,19 @@ helix.WriteQuery("record_payment").
 }
 ```
 
-The first write creates the edge. A replay of the same `eventId` fails with HTTP 409
-`unique_constraint_violation` (`"retryable": false`) and writes nothing, so treat that
-error as "already written". The violation rolls back the whole batch, including any
-other rows it writes. Of two concurrent writes of one key, one commits; the other fails
-with `unique_constraint_violation`, or with a retryable `transaction_conflict` whose
-retry then fails with `unique_constraint_violation`.
+The first write creates the edge. Once the index is active, a replay of the same
+`eventId` fails with HTTP 409 `unique_constraint_violation` (`"retryable": false`) and
+writes nothing, so treat that error as "already written". The violation rolls back the
+whole batch, including any other rows it writes. Of two concurrent writes of one key, one
+commits; the other fails with `unique_constraint_violation`, or with a retryable
+`transaction_conflict` whose retry then fails with `unique_constraint_violation`.
+
+While the index builds, a replay is rejected only if its first write came after the
+build started or the backfill has already reached it. A replay of an older event the
+backfill has not reached is written as a second edge, and the build then
+[blocks](/database/helix-db/query-guides/troubleshooting#index-operation-is-blocked) on
+the duplicate instead of activating; delete or re-key one edge of the pair, then retry
+the operation.
 
 The index covers every `PAID` edge, not each pair of endpoints, so an `eventId` cannot
 repeat between other nodes either. Different events between the same two nodes still
@@ -8228,8 +8236,8 @@ graph's.
 | Unique equality | Nodes and edges | Equality matches, plus at most one node or edge of the label per value |
 | Range, ascending or descending | Nodes and edges | `gt`, `gte`, `lt`, `lte`, and `between` comparisons, and sorted reads |
 
-A definition names the entity kind, label, and property, plus `unique` (equality only)
-or the range direction. A label and property can hold one equality index and one
+A definition names the entity kind, label, and property, plus uniqueness (equality
+only) or the range direction. A label and property can hold one equality index and one
 range index, but not both range directions.
 
 ## Create an equality index
@@ -8367,7 +8375,7 @@ Repeating the same CREATE:
 | Active | `already_active`, no `operation_id` |
 | Aborted or dropped | A new build with a new `operation_id` |
 | Still aborting or dropping | Fails with `index_busy`; retry once that finishes |
-| Building or active with a different `unique` flag or range direction | Fails with `index_definition_conflict`; drop it first |
+| Building or active with different uniqueness or range direction | Fails with `index_definition_conflict`; drop it first |
 
 The two failures apply even with `createIndexIfNotExists`.
 
@@ -8395,7 +8403,7 @@ source predicate without a label scans every node.
   `eq(property, null)` there are tested row by row.
 
 Cypher and [SQL](/database/helix-db/query-guides/sql#indexes-and-performance)
-statements use these indexes automatically, without naming them. An equality or
+statements use node indexes automatically, without naming them. An equality or
 `IN` match on a labeled node reads an equality index, and range comparisons and
 ordered `LIMIT` reads use a range index:
 
@@ -8404,6 +8412,10 @@ ordered `LIMIT` reads use a range index:
 MATCH (u:User {status: $status})
 RETURN u.name AS name
 ```
+
+They do not read edge indexes: a relationship property match such as
+`()-[p:PAID {eventId: $eventId}]->()` is tested edge by edge. A unique edge index still
+checks their writes.
 
 Explain the statement to see which index the plan reads. See
 [Cypher indexes and performance](/database/helix-db/query-guides/cypher#indexes-and-performance)
@@ -8563,10 +8575,9 @@ helix.WriteQuery("create_paid_event_index").
           "root": {
             "create_index": {
               "spec": {
-                "edge_equality": {
+                "edge_unique_equality": {
                   "label": "PAID",
-                  "property": "eventId",
-                  "unique": true
+                  "property": "eventId"
                 }
               },
               "if_not_exists": true
@@ -8588,8 +8599,13 @@ an edge, removing its property, or deleting either endpoint node frees its value
 [Create an edge once](/database/helix-db/query-guides/writing-data#create-an-edge-once)
 for making event replay idempotent this way.
 
-To drop a unique index, pass the unique spec to `dropIndex`; a spec whose `unique` flag
-differs from the index fails with `index_not_found`.
+Node specs carry uniqueness as a `unique` flag, while a unique edge index has its own
+spec, `edge_unique_equality`, and `edge_equality` takes no `unique` field. A server
+without unique edge indexes rejects that spec instead of building a plain index, and
+every index spec rejects fields it does not define.
+
+To drop a unique index, pass the unique spec to `dropIndex`; a plain spec for a unique
+index, or a unique spec for a plain one, fails with `index_not_found`.
 
 A unique index checks writes from the moment its build starts: a write that would
 duplicate a value the index already holds fails with `unique_constraint_violation`,
@@ -8598,6 +8614,17 @@ yet is not visible to that check, so the backfill becomes blocked when it reache
 pair, as it does if existing data contains duplicates. Writes stay checked while it is
 blocked; fix the source data, then retry the same operation instead of creating a new
 definition.
+
+### Storage version
+
+Creating the first unique edge index moves the database's index storage format from
+version 8 or 9 to version 10, in the same commit that creates the index. Unique node
+indexes and plain edge indexes leave the version unchanged. Version 10 is one-way:
+releases that support at most version 9 refuse to open the database
+(`Unsupported index storage version 10`), and it stays at 10 even if the build blocks
+or the index is later dropped. Upgrade every server, readers and standbys included,
+before the first CREATE. A database still below version 8 refuses the create with
+`writer_migration_required` until a writer opens and migrates it.
 
 ## Next steps
 
@@ -13072,6 +13099,9 @@ in the statement; explain shows which one was chosen.
   `UNWIND $ids AS k MATCH (u:User {uid: k})`, looks up the index once per row.
 - An expansion only reads the relationship types it names, so
   `-[:WROTE|LIVES_IN]->` skips a node's other relationships.
+- Relationship properties are never read from an index: `-[p:PAID {eventId: $id}]->`
+  tests each `PAID` edge it reaches, even with an edge index on `eventId`. A unique
+  edge index still checks relationship writes.
 - `LIMIT` stops scans and expansions early when the clauses before it cannot fail.
   Reading a stored property in `RETURN` can fail, so return whole nodes, or apply
   `WITH ... LIMIT` first and read properties afterwards:
@@ -14674,7 +14704,7 @@ Nothing committed. Branch on `retryable`:
 | `retryable` | Cause | Fix |
 | --- | --- | --- |
 | `true`: `transaction_conflict`, `request_read_view_changed`, `stale_index_generation` | The request could not commit against current state. | Resend the whole request with bounded backoff, never only part of a multi-mutation request. Re-read first if you built it from an earlier read. |
-| `false`, such as `unique_constraint_violation` | It conflicts with the database's state, such as another node or edge owning a unique value. | Choose another value or update the existing node or edge; resent unchanged, it fails again. A replayed edge write that fails this way was [already written](/database/helix-db/query-guides/writing-data#create-an-edge-once). To upsert, see [upsert without MERGE](/database/helix-db/query-guides/cypher#upsert-without-merge). |
+| `false`, such as `unique_constraint_violation` | It conflicts with the database's state, such as another node or edge owning a unique value. | Choose another value or update the existing node or edge; resent unchanged, it fails again. A replayed edge write that fails this way was [already written](/database/helix-db/query-guides/writing-data#create-an-edge-once); replays are only reliably rejected once the unique index's operation has `succeeded`. To upsert, see [upsert without MERGE](/database/helix-db/query-guides/cypher#upsert-without-merge). |
 
 ## Write returns HTTP 408 after 30 seconds
 
