@@ -361,10 +361,11 @@ async fn lowered_counts_match_row_mode_native_and_sql() {
             Lowered::Always,
             json!([[61]]),
         ),
+        // A property predicate on a constrained far endpoint keeps row mode.
         (
             "MATCH (a:User)-[:FOLLOWS]->(b) WHERE b.region = 'eu' RETURN count(*)",
             none.clone(),
-            Lowered::WhenIndexed,
+            Lowered::Never,
             json!([[20]]),
         ),
         (
@@ -450,24 +451,43 @@ async fn lowered_counts_match_row_mode_native_and_sql() {
             Lowered::Never,
             json!([[1]]),
         ),
-        // Both endpoints constrained: the indexed endpoint anchors the walk.
+        // Both endpoints constrained: label-only endpoints lower, in either
+        // direction; a property predicate on either keeps row mode.
+        (
+            "MATCH (a:User)-[:FOLLOWS]->(b:Other) RETURN count(*)",
+            none.clone(),
+            Lowered::Always,
+            json!([[1]]),
+        ),
+        (
+            "MATCH (o:Other)-[:FOLLOWS]->(a:User) RETURN count(a)",
+            none.clone(),
+            Lowered::Always,
+            json!([[1]]),
+        ),
+        (
+            "MATCH (a:User)<-[r:FOLLOWS]-(b:User) RETURN count(r)",
+            none.clone(),
+            Lowered::Always,
+            json!([[61]]),
+        ),
         (
             "MATCH (a:User)-[:FOLLOWS]->(b:User) WHERE b.email = 'u7' RETURN count(*)",
             none.clone(),
-            Lowered::WhenIndexed,
+            Lowered::Never,
             json!([[1]]),
         ),
         (
             "MATCH (a:User)<-[:FOLLOWS]-(b:User) WHERE b.email = 'u7' RETURN count(a)",
             none.clone(),
-            Lowered::WhenIndexed,
+            Lowered::Never,
             json!([[1]]),
         ),
         (
             "MATCH (a:User)-[r:FOLLOWS]->(b:User) WHERE a.region = 'eu' AND b.email = 'u7' \
              RETURN count(r), count(*)",
             none.clone(),
-            Lowered::WhenIndexed,
+            Lowered::Never,
             json!([[1, 1]]),
         ),
         // Row mode decides how often an undirected pattern matches a self-loop.

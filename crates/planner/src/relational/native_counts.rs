@@ -16,8 +16,12 @@
 //! - The MATCH binds one node, two distinct nodes joined by one directed
 //!   relationship of at most one type, or such a relationship between two
 //!   unconstrained nodes, and no other node. It names no path and constrains
-//!   no relationship property. When both endpoints are constrained, the count
-//!   walks from whichever endpoint the native planner costs cheaper.
+//!   no relationship property. When both endpoints are constrained, both
+//!   carry only labels and the count walks from whichever endpoint the native
+//!   planner costs cheaper. A property predicate on either endpoint keeps row
+//!   mode: either it needs a residual record read, or an index anchors a
+//!   selective walk that row mode answers from a few records, while the native
+//!   walk still tests the far endpoint's label bitmap.
 //! - Every pattern property and WHERE conjunct tests stored properties of one
 //!   node with an operator whose native truth is its Cypher truth on every
 //!   stored value: `=` with a non-null scalar; `<`, `<=`, `>`, `>=` with a
@@ -261,7 +265,12 @@ pub fn lower(query: &Query, ctx: &context::PlannerContext) -> Option<NativeCount
                 (true, false) => vec![expand(to, from, !outgoing)],
                 // The native planner never reverses a traversal, so both
                 // anchors are planned and the cheaper one is kept.
-                (false, false) => vec![expand(from, to, outgoing), expand(to, from, !outgoing)],
+                (false, false)
+                    if nodes[&from].predicates.is_empty() && nodes[&to].predicates.is_empty() =>
+                {
+                    vec![expand(from, to, outgoing), expand(to, from, !outgoing)]
+                }
+                (false, false) => return None,
             }
         }
         _ => return None,

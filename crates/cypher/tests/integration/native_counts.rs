@@ -251,17 +251,19 @@ fn residual_predicates_stay_in_row_mode_and_expansions_lower() {
 
 #[test]
 fn constrained_endpoints_anchor_on_the_cheaper_side() {
-    let indexed = context(true);
-    // The unique lookup anchors the walk, whichever endpoint it constrains;
-    // walking every User's adjacency to test the other endpoint is far slower.
+    let mut context = context(true);
+    context.stats = context
+        .stats
+        .with_node_label_cardinality(ir::NonEmptyString::new("Other").unwrap(), 10);
+    // Label-only endpoints: the walk starts from the smaller label, in either
+    // pattern direction.
     for text in [
-        "MATCH (n:User)-[:FOLLOWS]->(m:User) WHERE m.email = 'a@b' RETURN count(*)",
-        "MATCH (n:User)<-[:FOLLOWS]-(m:User) WHERE m.email = 'a@b' RETURN count(n)",
-        "MATCH (m:User {email: 'a@b'})-[:FOLLOWS]->(n:User) RETURN count(*)",
-        "MATCH (n:User)-[r:FOLLOWS]->(m:User) WHERE n.region = 'eu' AND m.email = 'a@b' \
-         RETURN count(r)",
+        "MATCH (n:User)-[:FOLLOWS]->(m:Other) RETURN count(*)",
+        "MATCH (n:User)<-[:FOLLOWS]-(m:Other) RETURN count(n)",
+        "MATCH (m:Other)-[r:FOLLOWS]->(n:User) RETURN count(r)",
+        "MATCH (m:Other)<-[:FOLLOWS]-(n:User) RETURN count(*)",
     ] {
-        let plans = cypher(text, &indexed).unwrap_or_else(|| panic!("{text}"));
+        let plans = cypher(text, &context).unwrap_or_else(|| panic!("{text}"));
         let [plan] = plans.as_slice() else {
             panic!("{text}: {plans:?}");
         };
@@ -269,6 +271,37 @@ fn constrained_endpoints_anchor_on_the_cheaper_side() {
         while let exec::ExecCountCursorPlan::IndexMembership { input, .. }
         | exec::ExecCountCursorPlan::Expand { input, .. } = cursor
         {
+            cursor = input;
+        }
+        assert!(
+            matches!(cursor, exec::ExecCountCursorPlan::NodeLabelBitmap(label) if label.as_ref() == "Other"),
+            "{text}: {plan:?}"
+        );
+    }
+    // A property predicate on either constrained endpoint keeps row mode. An
+    // index lookup anchors a walk row mode answers from a few records, while
+    // the native walk would still test the other endpoint's label bitmap.
+    for text in [
+        "MATCH (n:User)-[:FOLLOWS]->(m:User) WHERE m.email = 'a@b' RETURN count(*)",
+        "MATCH (n:User)<-[:FOLLOWS]-(m:User) WHERE m.email = 'a@b' RETURN count(n)",
+        "MATCH (m:User {email: 'a@b'})-[:FOLLOWS]->(n:User) RETURN count(*)",
+        "MATCH (n:User)-[r:FOLLOWS]->(m:User) WHERE n.region = 'eu' AND m.email = 'a@b' \
+         RETURN count(r)",
+        "MATCH (n:User)-[:FOLLOWS]->(m:User) WHERE n.region = 'eu' RETURN count(*)",
+    ] {
+        assert!(cypher(text, &context).is_none(), "{text}");
+    }
+    // With the other endpoint unconstrained, the lookup anchors the count.
+    for text in [
+        "MATCH (m:User {email: 'a@b'})-[:FOLLOWS]->(n) RETURN count(n)",
+        "MATCH (n)-[:FOLLOWS]->(m:User) WHERE m.email = 'a@b' RETURN count(*)",
+    ] {
+        let plans = cypher(text, &context).unwrap_or_else(|| panic!("{text}"));
+        let [plan] = plans.as_slice() else {
+            panic!("{text}: {plans:?}");
+        };
+        let mut cursor = cursor(plan);
+        while let exec::ExecCountCursorPlan::Expand { input, .. } = cursor {
             cursor = input;
         }
         assert!(
