@@ -324,11 +324,7 @@ fn fails_only_through_shared_inputs(residual: &PredicatePlan) -> bool {
                 Unary::Not | Unary::IsNull | Unary::IsNotNull => true,
             },
             Expression::Binary(operation, _, right) => match operation {
-                Binary::FloatAdd
-                | Binary::FloatSubtract
-                | Binary::FloatMultiply
-                | Binary::FloatDivide
-                | Binary::IntegerRemainder => false,
+                Binary::Float(_) | Binary::IntegerRemainder => false,
                 Binary::Matches { .. } => {
                     matches!(
                         right.as_ref(),

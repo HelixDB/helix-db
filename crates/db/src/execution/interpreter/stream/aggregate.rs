@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 use helix_ast::traversal::AggregateFunction;
 
+use crate::error::{AggregateValue, EvaluationError};
+
 use super::values::scalar_items;
 use super::*;
 
@@ -170,9 +172,20 @@ impl<'db> ExecutionContext<'db> {
                 let Some(value) = resolver.row_property(row, property).await? else {
                     continue;
                 };
-                if let Some(value) = aggregate_numeric_value(&value) {
-                    values.push(value);
+                let Some(value) = aggregate_numeric_value(&value) else {
+                    continue;
+                };
+                // A stored infinity or NaN fails every function that reads
+                // the values, so `Min` and `Max` cannot skip a NaN that
+                // `Sum` and `Mean` would fail on; `Count` only counts it.
+                if !value.is_finite() && function != AggregateFunction::Count {
+                    return Err(EvaluationError::NonFiniteAggregate {
+                        function,
+                        value: AggregateValue::Input,
+                    }
+                    .into());
                 }
+                values.push(value);
             }
         }
         let value = match function {
@@ -183,6 +196,15 @@ impl<'db> ExecutionContext<'db> {
             AggregateFunction::Mean if values.is_empty() => 0.0,
             AggregateFunction::Mean => values.iter().sum::<f64>() / values.len() as f64,
         };
+        // As for arithmetic, a native response cannot carry infinity or NaN,
+        // such as a finite sum past the `f64` range.
+        if !value.is_finite() {
+            return Err(EvaluationError::NonFiniteAggregate {
+                function,
+                value: AggregateValue::Result,
+            }
+            .into());
+        }
         Ok(ExecutionValue::Scalars(vec![ExecutionScalar::Object(
             BTreeMap::from([(
                 format!("{}_{function:?}", property.as_ref()),

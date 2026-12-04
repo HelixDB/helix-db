@@ -1,7 +1,9 @@
 //! Shared scalar structure evaluated with the native frontend's resolved
 //! operations. No AST reconstruction or lowering occurs in the row loop.
 use super::*;
-use crate::error::{EvaluationError, EvaluationOperand, IntegerOperation};
+use crate::error::{
+    DivisionOperation, EvaluationError, EvaluationOperand, FloatOperation, IntegerOperation,
+};
 use helix_planner::ir::native;
 use std::cmp::Ordering;
 
@@ -170,6 +172,14 @@ impl<'db> ExecutionContext<'db> {
                             }
                             .into());
                         };
+                        // A stored infinity or NaN is the only non-finite
+                        // operand; see the arithmetic contract in `numeric`.
+                        if !value.is_finite() {
+                            return Err(EvaluationError::NonFinite {
+                                operation: FloatOperation::Negation,
+                            }
+                            .into());
+                        }
                         Ok(DbPropertyValue::F64(-value))
                     }
                 }
@@ -193,7 +203,10 @@ impl<'db> ExecutionContext<'db> {
                         .into());
                     };
                     if divisor == 0 {
-                        return Err(EvaluationError::ZeroDivisor.into());
+                        return Err(EvaluationError::ZeroDivisor {
+                            operation: DivisionOperation::Remainder,
+                        }
+                        .into());
                     }
                     // Only `i64::MIN % -1` overflows once the divisor is nonzero.
                     let Some(remainder) = dividend.checked_rem(divisor) else {
@@ -206,14 +219,9 @@ impl<'db> ExecutionContext<'db> {
                 }
                 let right = Box::pin(self.eval_resolved(row, right, resolver)).await?;
                 Ok(match operation {
-                    B::FloatAdd => return self.numeric_binary_values(left, right, |a, b| a + b),
-                    B::FloatSubtract => {
-                        return self.numeric_binary_values(left, right, |a, b| a - b)
+                    B::Float(operation) => {
+                        return super::numeric::float_arithmetic(*operation, left, right)
                     }
-                    B::FloatMultiply => {
-                        return self.numeric_binary_values(left, right, |a, b| a * b)
-                    }
-                    B::FloatDivide => return self.numeric_binary_values(left, right, |a, b| a / b),
                     B::IntegerRemainder => {
                         unreachable!("remainder evaluates operand types before the next operand")
                     }

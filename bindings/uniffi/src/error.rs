@@ -264,7 +264,9 @@ mod tests {
                 "type_error",
             ),
             (
-                HelixDbError::Evaluation(db::error::EvaluationError::ZeroDivisor),
+                HelixDbError::Evaluation(db::error::EvaluationError::ZeroDivisor {
+                    operation: db::error::DivisionOperation::Remainder,
+                }),
                 "arithmetic_error",
             ),
         ] {

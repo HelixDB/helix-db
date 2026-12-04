@@ -3,7 +3,9 @@ use helix_planner::ir;
 
 use super::super::{stream, ExecutionContext, ExecutionRow, ExecutionValue};
 use crate::encoding::property::property_value::PropertyValue as DbPropertyValue;
-use crate::error::{EvaluationError, EvaluationOperand, HelixDbError, IntegerOperation, Result};
+use crate::error::{
+    EvaluationError, EvaluationOperand, FloatOperation, HelixDbError, IntegerOperation, Result,
+};
 
 impl<'db> ExecutionContext<'db> {
     pub(super) fn with_sack(
@@ -83,7 +85,18 @@ fn add_sack_value(
                 }
                 .into()
             }),
-        (Some(left), Some(right)) => Ok(DbPropertyValue::F64(left.as_f64() + right.as_f64())),
+        // Like native `add`, a sum past the `f64` range or over a stored
+        // infinity or NaN fails rather than yield a value JSON cannot carry.
+        (Some(left), Some(right)) => {
+            let sum = left.as_f64() + right.as_f64();
+            if !sum.is_finite() {
+                return Err(EvaluationError::NonFinite {
+                    operation: FloatOperation::SackAdd,
+                }
+                .into());
+            }
+            Ok(DbPropertyValue::F64(sum))
+        }
         (None, _) => Err(non_numeric_sack_error(EvaluationOperand::CurrentSack, sack)),
         (_, None) => Err(non_numeric_sack_error(
             EvaluationOperand::SackProperty,
@@ -193,7 +206,32 @@ mod tests {
                 },
                 "sack_add property must be numeric, got String",
             ),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            [
+                (
+                    DbPropertyValue::F64(f64::MAX),
+                    DbPropertyValue::F64(f64::MAX),
+                ),
+                (DbPropertyValue::I64(1), DbPropertyValue::F64(f64::INFINITY)),
+                (DbPropertyValue::F64(f64::NAN), DbPropertyValue::I64(1)),
+                (
+                    DbPropertyValue::F32(f64::NEG_INFINITY),
+                    DbPropertyValue::F64(1.0),
+                ),
+            ]
+            .map(|(sack, value)| {
+                (
+                    Some(sack),
+                    value,
+                    EvaluationError::NonFinite {
+                        operation: FloatOperation::SackAdd,
+                    },
+                    "sack_add result is not a finite number",
+                )
+            }),
+        ) {
             let error = add_sack_value(sack.as_ref(), &value).unwrap_err();
             assert_eq!(error.to_string(), format!("Query error: {message}"));
             assert!(
@@ -201,5 +239,13 @@ mod tests {
                 "{message}"
             );
         }
+        assert_eq!(
+            add_sack_value(
+                Some(&DbPropertyValue::F64(f64::MAX)),
+                &DbPropertyValue::I64(0)
+            )
+            .unwrap(),
+            DbPropertyValue::F64(f64::MAX)
+        );
     }
 }
