@@ -1423,6 +1423,15 @@ class IndexSpec:
         return cls("EdgeEquality", {"label": label, "property": property})
 
     @classmethod
+    def edge_unique_equality(cls, label: str, property: str) -> "IndexSpec":
+        """Unique edge equality index over one property of an edge label.
+
+        At most one edge of the label holds each value, across every pair of
+        endpoints. Servers that predate it reject it.
+        """
+        return cls("EdgeUniqueEquality", {"label": label, "property": property})
+
+    @classmethod
     def edge_range(cls, label: str, property: str) -> "IndexSpec":
         return cls.edge_range_with_direction(label, property, RangeIndexDirection.ASC)
 
@@ -4575,6 +4584,7 @@ def _install_aliases() -> None:
             "nodeUniqueEquality": "node_unique_equality",
             "nodeRange": "node_range",
             "edgeEquality": "edge_equality",
+            "edgeUniqueEquality": "edge_unique_equality",
             "edgeRange": "edge_range",
             "nodeVector": "node_vector",
             "nodeText": "node_text",

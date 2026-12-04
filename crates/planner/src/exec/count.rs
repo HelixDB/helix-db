@@ -16,6 +16,10 @@ pub enum ExecEqualityContractError {
     ExpectedNodeNonUnique,
     /// A unique node index was required.
     ExpectedNodeUnique,
+    /// A non-unique edge index was required.
+    ExpectedEdgeNonUnique,
+    /// A unique edge index was required.
+    ExpectedEdgeUnique,
     /// A reflexive, physically indexed equality value was required.
     ExpectedIndexedValue,
 }
@@ -25,6 +29,8 @@ impl std::fmt::Display for ExecEqualityContractError {
         match self {
             Self::ExpectedNodeNonUnique => f.write_str("expected a non-unique node equality index"),
             Self::ExpectedNodeUnique => f.write_str("expected a unique node equality index"),
+            Self::ExpectedEdgeNonUnique => f.write_str("expected a non-unique edge equality index"),
+            Self::ExpectedEdgeUnique => f.write_str("expected a unique edge equality index"),
             Self::ExpectedIndexedValue => {
                 f.write_str("expected a reflexive physically indexed equality value")
             }
@@ -126,20 +132,26 @@ impl<'de> Deserialize<'de> for ExecNodeUniqueEqualityIndex {
     }
 }
 
-/// Edge equality index validated by the edge catalog contract.
+/// Edge equality index proven to be non-unique.
 ///
-/// Edge equality indexes are currently always non-unique; the distinct wrapper
-/// prevents a future node/edge metadata mix-up at bitmap call sites.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// ```
+/// use helix_planner::{catalog, exec, ir};
+///
+/// let metadata = catalog::EdgeEqualityIndexMeta::new(
+///     ir::NonEmptyString::new("follows_since").unwrap(),
+/// );
+/// let index = exec::ExecEdgeNonUniqueEqualityIndex::try_from(metadata.clone()).unwrap();
+/// assert_eq!(index.metadata().index_id.as_ref(), "follows_since");
+/// assert_eq!(
+///     exec::ExecEdgeUniqueEqualityIndex::try_from(metadata),
+///     Err(exec::ExecEqualityContractError::ExpectedEdgeUnique)
+/// );
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct ExecEdgeNonUniqueEqualityIndex(catalog::EdgeEqualityIndexMeta);
 
 impl ExecEdgeNonUniqueEqualityIndex {
-    /// Wrap validated edge equality metadata.
-    pub const fn new(metadata: catalog::EdgeEqualityIndexMeta) -> Self {
-        Self(metadata)
-    }
-
     /// Borrow the validated catalog metadata.
     pub const fn metadata(&self) -> &catalog::EdgeEqualityIndexMeta {
         &self.0
@@ -148,6 +160,86 @@ impl ExecEdgeNonUniqueEqualityIndex {
     /// Consume the wrapper.
     pub fn into_metadata(self) -> catalog::EdgeEqualityIndexMeta {
         self.0
+    }
+}
+
+impl TryFrom<catalog::EdgeEqualityIndexMeta> for ExecEdgeNonUniqueEqualityIndex {
+    type Error = ExecEqualityContractError;
+
+    fn try_from(value: catalog::EdgeEqualityIndexMeta) -> Result<Self, Self::Error> {
+        match value.uniqueness {
+            catalog::IndexUniqueness::NonUnique => Ok(Self(value)),
+            catalog::IndexUniqueness::Unique => {
+                Err(ExecEqualityContractError::ExpectedEdgeNonUnique)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ExecEdgeNonUniqueEqualityIndex {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        catalog::EdgeEqualityIndexMeta::deserialize(deserializer)?
+            .try_into()
+            .map_err(D::Error::custom)
+    }
+}
+
+/// Edge equality index proven to be unique.
+///
+/// ```
+/// use helix_planner::{catalog, exec, ir};
+///
+/// let metadata = catalog::EdgeEqualityIndexMeta::new(
+///     ir::NonEmptyString::new("paid_event").unwrap(),
+/// )
+/// .with_uniqueness(catalog::IndexUniqueness::Unique);
+/// let index = exec::ExecEdgeUniqueEqualityIndex::try_from(metadata.clone()).unwrap();
+/// assert_eq!(index.metadata().index_id.as_ref(), "paid_event");
+/// assert_eq!(
+///     exec::ExecEdgeNonUniqueEqualityIndex::try_from(metadata),
+///     Err(exec::ExecEqualityContractError::ExpectedEdgeNonUnique)
+/// );
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct ExecEdgeUniqueEqualityIndex(catalog::EdgeEqualityIndexMeta);
+
+impl ExecEdgeUniqueEqualityIndex {
+    /// Borrow the validated catalog metadata.
+    pub const fn metadata(&self) -> &catalog::EdgeEqualityIndexMeta {
+        &self.0
+    }
+
+    /// Consume the wrapper.
+    pub fn into_metadata(self) -> catalog::EdgeEqualityIndexMeta {
+        self.0
+    }
+}
+
+impl TryFrom<catalog::EdgeEqualityIndexMeta> for ExecEdgeUniqueEqualityIndex {
+    type Error = ExecEqualityContractError;
+
+    fn try_from(value: catalog::EdgeEqualityIndexMeta) -> Result<Self, Self::Error> {
+        match value.uniqueness {
+            catalog::IndexUniqueness::Unique => Ok(Self(value)),
+            catalog::IndexUniqueness::NonUnique => {
+                Err(ExecEqualityContractError::ExpectedEdgeUnique)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ExecEdgeUniqueEqualityIndex {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        catalog::EdgeEqualityIndexMeta::deserialize(deserializer)?
+            .try_into()
+            .map_err(D::Error::custom)
     }
 }
 
@@ -551,6 +643,37 @@ pub struct ExecNodeUniqueCountPlan {
     pub window: ExecCountWindowPlan,
 }
 
+/// Exact unique-owner point read of an edge index.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExecEdgeUniqueOwnerReadPlan {
+    /// Proven unique index.
+    pub index: ExecEdgeUniqueEqualityIndex,
+    /// Indexed property.
+    pub key: catalog::ScopedPropertyKey,
+    /// Indexed literal.
+    pub value: ExecIndexedEqualityValue,
+}
+
+/// Exact authoritative verification of a unique edge owner.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExecEdgeAuthoritativeVerificationPlan {
+    /// Label and property expected on the authoritative edge.
+    pub key: catalog::ScopedPropertyKey,
+    /// Value expected on the authoritative edge.
+    pub value: ExecIndexedEqualityValue,
+}
+
+/// Verified unique edge count.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExecEdgeUniqueCountPlan {
+    /// Owner lookup.
+    pub lookup: ExecEdgeUniqueOwnerReadPlan,
+    /// Authoritative graph verification.
+    pub verification: ExecEdgeAuthoritativeVerificationPlan,
+    /// Normalized count window.
+    pub window: ExecCountWindowPlan,
+}
+
 /// Exact verified node range driver.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExecNodeVerifiedRangeScanPlan {
@@ -814,6 +937,23 @@ pub enum ExecCountCursorPlan {
         /// Finite indexed literals; duplicates have set semantics.
         values: ir::AtLeast<ExecIndexedEqualityValue, 2>,
     },
+    /// Verified unique edge owner.
+    EdgeUnique {
+        /// Owner lookup.
+        lookup: ExecEdgeUniqueOwnerReadPlan,
+        /// Authoritative verification.
+        verification: ExecEdgeAuthoritativeVerificationPlan,
+    },
+    /// Verified unique edge owners of several literals, read and verified
+    /// in batched multi-gets, as a row read of the same literal set is.
+    EdgeUniqueBatch {
+        /// The required unique index lane.
+        index: ExecEdgeUniqueEqualityIndex,
+        /// One label-scoped property shared by every value.
+        key: catalog::ScopedPropertyKey,
+        /// Finite indexed literals; duplicates have set semantics.
+        values: ir::AtLeast<ExecIndexedEqualityValue, 2>,
+    },
     /// Verified node range IDs.
     NodeRange(ExecNodeVerifiedRangeScanPlan),
     /// Verified edge range IDs.
@@ -1027,6 +1167,8 @@ pub enum ExecCountPlan {
     EdgeBitmap(ExecEdgeBitmapCountPlan),
     /// Verified unique node owner cardinality.
     NodeUnique(ExecNodeUniqueCountPlan),
+    /// Verified unique edge owner cardinality.
+    EdgeUnique(ExecEdgeUniqueCountPlan),
     /// Streaming verified node range cardinality.
     NodeRange(ExecNodeRangeCountPlan),
     /// Streaming verified edge range cardinality.
@@ -1170,6 +1312,7 @@ impl ExecCountPlan {
             | Self::NodeBitmap(_)
             | Self::EdgeBitmap(_)
             | Self::NodeUnique(_)
+            | Self::EdgeUnique(_)
             | Self::NodeRange(_)
             | Self::EdgeRange(_)
             | Self::NodeAuthoritativeScan(_)
@@ -1201,6 +1344,14 @@ fn validate_count_plan(plan: &ExecCountPlan) -> Result<(), ExecCountValidationEr
         ExecCountPlan::NodeBitmap(plan) => validate_window(&plan.window),
         ExecCountPlan::EdgeBitmap(plan) => validate_window(&plan.window),
         ExecCountPlan::NodeUnique(plan) => {
+            if plan.lookup.key != plan.verification.key
+                || plan.lookup.value != plan.verification.value
+            {
+                return Err(ExecCountValidationError::UniqueVerificationMismatch);
+            }
+            validate_window(&plan.window)
+        }
+        ExecCountPlan::EdgeUnique(plan) => {
             if plan.lookup.key != plan.verification.key
                 || plan.lookup.value != plan.verification.value
             {
@@ -1246,6 +1397,12 @@ fn validate_cursor(cursor: &ExecCountCursorPlan) -> Result<(), ExecCountValidati
         } if lookup.key != verification.key || lookup.value != verification.value => {
             Err(ExecCountValidationError::UniqueVerificationMismatch)
         }
+        ExecCountCursorPlan::EdgeUnique {
+            lookup,
+            verification,
+        } if lookup.key != verification.key || lookup.value != verification.value => {
+            Err(ExecCountValidationError::UniqueVerificationMismatch)
+        }
         ExecCountCursorPlan::Union { driver, rest }
         | ExecCountCursorPlan::Intersect { driver, rest } => {
             validate_cursor(driver)?;
@@ -1270,6 +1427,8 @@ fn validate_cursor(cursor: &ExecCountCursorPlan) -> Result<(), ExecCountValidati
         | ExecCountCursorPlan::EdgeBitmap(_)
         | ExecCountCursorPlan::NodeUnique { .. }
         | ExecCountCursorPlan::NodeUniqueBatch { .. }
+        | ExecCountCursorPlan::EdgeUnique { .. }
+        | ExecCountCursorPlan::EdgeUniqueBatch { .. }
         | ExecCountCursorPlan::NodeRange(_)
         | ExecCountCursorPlan::EdgeRange(_)
         | ExecCountCursorPlan::NodeAuthoritativeScan(_)
@@ -1335,6 +1494,8 @@ fn cursor_row_input_count(cursor: &ExecCountCursorPlan) -> Result<usize, ExecCou
         | ExecCountCursorPlan::EdgeBitmap(_)
         | ExecCountCursorPlan::NodeUnique { .. }
         | ExecCountCursorPlan::NodeUniqueBatch { .. }
+        | ExecCountCursorPlan::EdgeUnique { .. }
+        | ExecCountCursorPlan::EdgeUniqueBatch { .. }
         | ExecCountCursorPlan::NodeRange(_)
         | ExecCountCursorPlan::EdgeRange(_)
         | ExecCountCursorPlan::NodeAuthoritativeScan(_)
@@ -1396,9 +1557,9 @@ mod tests {
     }
 
     fn edge_index() -> ExecEdgeNonUniqueEqualityIndex {
-        ExecEdgeNonUniqueEqualityIndex::new(catalog::EdgeEqualityIndexMeta::new(name(
-            "edge_eq:LIKES:status",
-        )))
+        catalog::EdgeEqualityIndexMeta::new(name("edge_eq:LIKES:status"))
+            .try_into()
+            .unwrap()
     }
 
     fn node_point(value: &str) -> ExecNodeBitmapExpr {
@@ -1433,6 +1594,25 @@ mod tests {
                 value: value.clone(),
             },
             ExecNodeAuthoritativeVerificationPlan { key, value },
+        )
+    }
+
+    fn edge_unique_parts() -> (
+        ExecEdgeUniqueOwnerReadPlan,
+        ExecEdgeAuthoritativeVerificationPlan,
+    ) {
+        let key = catalog::ScopedPropertyKey::try_new("PAID", "event_id").unwrap();
+        let value = indexed("evt-1");
+        (
+            ExecEdgeUniqueOwnerReadPlan {
+                index: catalog::EdgeEqualityIndexMeta::new(name("edge_eq:PAID:event_id"))
+                    .with_uniqueness(catalog::IndexUniqueness::Unique)
+                    .try_into()
+                    .unwrap(),
+                key: key.clone(),
+                value: value.clone(),
+            },
+            ExecEdgeAuthoritativeVerificationPlan { key, value },
         )
     }
 
@@ -1491,6 +1671,7 @@ mod tests {
 
     fn cursor_leaves() -> Vec<ExecCountCursorPlan> {
         let (lookup, verification) = unique_parts();
+        let (edge_lookup, edge_verification) = edge_unique_parts();
         vec![
             ExecCountCursorPlan::EmptyRows,
             ExecCountCursorPlan::InputRows,
@@ -1508,6 +1689,15 @@ mod tests {
             ExecCountCursorPlan::NodeUnique {
                 lookup,
                 verification,
+            },
+            ExecCountCursorPlan::EdgeUniqueBatch {
+                index: edge_lookup.index.clone(),
+                key: edge_lookup.key.clone(),
+                values: ir::AtLeast::from_pair(edge_lookup.value.clone(), indexed("evt-2")),
+            },
+            ExecCountCursorPlan::EdgeUnique {
+                lookup: edge_lookup,
+                verification: edge_verification,
             },
             ExecCountCursorPlan::NodeRange(node_range()),
             ExecCountCursorPlan::EdgeRange(edge_range()),
@@ -1644,6 +1834,44 @@ mod tests {
             ExecNodeNonUniqueEqualityIndex::try_from(unique),
             Err(ExecEqualityContractError::ExpectedNodeNonUnique)
         );
+    }
+
+    #[test]
+    fn edge_index_wrappers_reject_the_wrong_uniqueness() {
+        let non_unique = catalog::EdgeEqualityIndexMeta::new(name("non_unique"));
+        let unique = catalog::EdgeEqualityIndexMeta::new(name("unique"))
+            .with_uniqueness(catalog::IndexUniqueness::Unique);
+
+        assert!(ExecEdgeNonUniqueEqualityIndex::try_from(non_unique.clone()).is_ok());
+        assert_eq!(
+            ExecEdgeUniqueEqualityIndex::try_from(non_unique),
+            Err(ExecEqualityContractError::ExpectedEdgeUnique)
+        );
+        assert!(ExecEdgeUniqueEqualityIndex::try_from(unique.clone()).is_ok());
+        assert_eq!(
+            ExecEdgeNonUniqueEqualityIndex::try_from(unique),
+            Err(ExecEqualityContractError::ExpectedEdgeNonUnique)
+        );
+    }
+
+    #[test]
+    fn edge_index_wrapper_deserialization_revalidates_uniqueness() {
+        let unique = catalog::EdgeEqualityIndexMeta::new(name("unique"))
+            .with_uniqueness(catalog::IndexUniqueness::Unique);
+        let non_unique = catalog::EdgeEqualityIndexMeta::new(name("non_unique"));
+        let unique_json = serde_json::to_string(&unique).unwrap();
+        let non_unique_json = serde_json::to_string(&non_unique).unwrap();
+
+        assert!(serde_json::from_str::<ExecEdgeUniqueEqualityIndex>(&unique_json).is_ok());
+        assert!(serde_json::from_str::<ExecEdgeNonUniqueEqualityIndex>(&unique_json).is_err());
+        assert!(serde_json::from_str::<ExecEdgeNonUniqueEqualityIndex>(&non_unique_json).is_ok());
+        assert!(serde_json::from_str::<ExecEdgeUniqueEqualityIndex>(&non_unique_json).is_err());
+        assert!(serde_json::from_value::<ExecEdgeUniqueEqualityIndex>(
+            serde_json::to_value(&unique).unwrap()
+        )
+        .is_ok());
+        assert!(serde_json::from_str::<ExecEdgeUniqueEqualityIndex>("{}").is_err());
+        assert!(serde_json::from_str::<ExecEdgeNonUniqueEqualityIndex>("{}").is_err());
     }
 
     #[test]
@@ -1980,6 +2208,29 @@ mod tests {
             plan.validate(),
             Err(ExecCountValidationError::UniqueVerificationMismatch)
         );
+
+        let (lookup, mut verification) = edge_unique_parts();
+        verification.key = catalog::ScopedPropertyKey::try_new("PAID", "other").unwrap();
+        let plan = ExecCountPlan::EdgeUnique(ExecEdgeUniqueCountPlan {
+            lookup,
+            verification,
+            window: ExecCountWindowPlan::identity(),
+        });
+        assert_eq!(
+            plan.validate(),
+            Err(ExecCountValidationError::UniqueVerificationMismatch)
+        );
+        let (lookup, mut verification) = edge_unique_parts();
+        verification.value = indexed("evt-2");
+        let plan = ExecCountPlan::EdgeUnique(ExecEdgeUniqueCountPlan {
+            lookup,
+            verification,
+            window: ExecCountWindowPlan::identity(),
+        });
+        assert_eq!(
+            plan.validate(),
+            Err(ExecCountValidationError::UniqueVerificationMismatch)
+        );
     }
 
     #[test]
@@ -2010,6 +2261,15 @@ mod tests {
             edge.into_metadata().index_id.as_ref(),
             "edge_eq:LIKES:status"
         );
+        let (edge_lookup, _) = edge_unique_parts();
+        assert_eq!(
+            edge_lookup.index.metadata().uniqueness,
+            catalog::IndexUniqueness::Unique
+        );
+        assert_eq!(
+            edge_lookup.index.into_metadata().index_id.as_ref(),
+            "edge_eq:PAID:event_id"
+        );
 
         let value = indexed("active");
         assert_eq!(
@@ -2024,6 +2284,8 @@ mod tests {
         for error in [
             ExecEqualityContractError::ExpectedNodeNonUnique,
             ExecEqualityContractError::ExpectedNodeUnique,
+            ExecEqualityContractError::ExpectedEdgeNonUnique,
+            ExecEqualityContractError::ExpectedEdgeUnique,
             ExecEqualityContractError::ExpectedIndexedValue,
         ] {
             assert!(!error.to_string().is_empty());
@@ -2147,6 +2409,14 @@ mod tests {
                 verification,
                 window: window.clone(),
             }),
+            {
+                let (lookup, verification) = edge_unique_parts();
+                ExecCountPlan::EdgeUnique(ExecEdgeUniqueCountPlan {
+                    lookup,
+                    verification,
+                    window: window.clone(),
+                })
+            },
             ExecCountPlan::NodeRange(ExecNodeRangeCountPlan {
                 driver: node_range(),
                 membership: ExecNodeRangeMembershipPlan::BitmapFilters(ir::AtLeast::from_one(
@@ -2402,6 +2672,14 @@ mod tests {
                 verification,
             }
         };
+        let invalid_edge_unique = || {
+            let (lookup, mut verification) = edge_unique_parts();
+            verification.value = indexed("evt-other");
+            ExecCountCursorPlan::EdgeUnique {
+                lookup,
+                verification,
+            }
+        };
         for cursor in [
             ExecCountCursorPlan::Union {
                 driver: Box::new(invalid_unique()),
@@ -2410,6 +2688,11 @@ mod tests {
             ExecCountCursorPlan::Window {
                 input: Box::new(invalid_unique()),
                 window: ExecCountWindowPlan::identity(),
+            },
+            invalid_edge_unique(),
+            ExecCountCursorPlan::Intersect {
+                driver: Box::new(ExecCountCursorPlan::EdgeFullScan),
+                rest: ir::AtLeast::from_one(invalid_edge_unique()),
             },
         ] {
             assert_eq!(

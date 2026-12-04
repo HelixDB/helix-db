@@ -245,7 +245,7 @@ pub enum QueryFailureClass {
     /// reader view or a stale index generation. An unchanged retry may succeed.
     Conflict,
     /// The request conflicts with the database's current state, such as a
-    /// unique value another node already owns or an index that is busy.
+    /// unique value another node or edge already owns or an index that is busy.
     /// Resending it unchanged fails again until that state changes.
     StateConflict,
     /// Asynchronous index work is saturated. An unchanged retry may succeed

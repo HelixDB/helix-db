@@ -75,9 +75,10 @@ async fn node_and_edge_bitmap_admission_precedes_boxing_copying_and_storage() {
         value: indexed(P::String("value".repeat(8192))),
     };
     let edge = exec::ExecEdgeBitmapExpr::PointRead {
-        index: exec::ExecEdgeNonUniqueEqualityIndex::new(catalog::EdgeEqualityIndexMeta::new(
+        index: exec::ExecEdgeNonUniqueEqualityIndex::try_from(catalog::EdgeEqualityIndexMeta::new(
             test_support::name("edge_eq:R:key"),
-        )),
+        ))
+        .unwrap(),
         key: catalog::ScopedPropertyKey::try_new("R", "key").unwrap(),
         value: indexed(P::String("value".repeat(8192))),
     };

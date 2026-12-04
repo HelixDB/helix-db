@@ -1103,6 +1103,7 @@ function jsonOnlyFixtures(): Fixture[] {
       QueryRequest.write(
         writeBatch()
           .varAs("raw_unique_index", g().createIndexIfNotExists(IndexSpec.nodeUniqueEquality("ParityUser", "externalId")))
+          .varAs("raw_edge_unique_index", g().createIndexIfNotExists(IndexSpec.edgeUniqueEquality("FOLLOWS", "eventId")))
           .varAs("raw_drop_range_index", g().dropIndex(IndexSpec.nodeRange("ParityUser", "age")))
           .varAs("raw_node_vector_index", g().createVectorIndexNodes("ParityUser", "embedding", 3, VectorDistanceMetric.Cosine, "tenantId"))
           .varAs("raw_edge_vector_index", g().createVectorIndexEdges("FOLLOWS", "embedding", 2, VectorDistanceMetric.Cosine, "tenantId"))
@@ -1129,6 +1130,7 @@ function jsonOnlyFixtures(): Fixture[] {
           .varAs("abort_index_operation", g().abortIndexOperation("018f0c58-6bc7-7c56-8d3d-9c5f18a0f001"))
           .returning([
             "raw_unique_index",
+            "raw_edge_unique_index",
             "raw_drop_range_index",
             "raw_node_vector_index",
             "raw_edge_vector_index",

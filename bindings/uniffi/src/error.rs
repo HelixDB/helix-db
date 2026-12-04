@@ -235,13 +235,35 @@ mod tests {
         for (error, code) in [
             (
                 HelixDbError::UniqueConstraintViolation {
+                    element: db::error::ElementKind::Node,
                     label: "User".to_string(),
                     property: "email".to_string(),
                     value: "<hashed secondary value>".to_string(),
-                    existing_node_id: 1,
-                    attempted_node_id: 2,
+                    existing_id: 1,
+                    attempted_id: 2,
                 },
                 "unique_constraint_violation",
+            ),
+            (
+                HelixDbError::UniqueConstraintViolation {
+                    element: db::error::ElementKind::Edge,
+                    label: "PAID".to_string(),
+                    property: "eventId".to_string(),
+                    value: "<hashed secondary value>".to_string(),
+                    existing_id: 5,
+                    attempted_id: 7,
+                },
+                "unique_constraint_violation",
+            ),
+            (
+                HelixDbError::UnsupportedUniqueIndexValueType {
+                    element: db::error::ElementKind::Edge,
+                    label: "PAID".to_string(),
+                    property: "eventId".to_string(),
+                    entity_id: 7,
+                    value_type: "F64".to_string(),
+                },
+                "unsupported_unique_index_value_type",
             ),
             (HelixDbError::NodeNotFound(7), "node_not_found"),
             (

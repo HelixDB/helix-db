@@ -21,6 +21,13 @@ pub enum ExecEdgeAccessPlan {
         /// Planner-selected bitmap primitive tree.
         bitmap: exec::ExecEdgeBitmapExpr,
     },
+    /// Exact unique-owner lookup followed by authoritative verification.
+    Unique {
+        /// Planner-selected unique owner point read.
+        lookup: exec::ExecEdgeUniqueOwnerReadPlan,
+        /// Required authoritative verification.
+        verification: exec::ExecEdgeAuthoritativeVerificationPlan,
+    },
     /// Exact authoritative equality scan.
     AuthoritativeScan {
         /// Predicate applied to authoritative graph rows.
@@ -121,6 +128,10 @@ impl ExecEdgeAccessPlan {
 pub(in crate::exec) enum ExecEdgeEqualityAccessPlan {
     Empty,
     Bitmap(exec::ExecEdgeBitmapExpr),
+    Unique {
+        lookup: exec::ExecEdgeUniqueOwnerReadPlan,
+        verification: exec::ExecEdgeAuthoritativeVerificationPlan,
+    },
     AuthoritativeScan(exec::ExecEdgeAuthoritativeScanPredicate),
     DynamicEquality {
         index: catalog::EdgeEqualityIndexMeta,
@@ -144,12 +155,28 @@ pub(in crate::exec) fn exact_edge_equality(
     match value {
         ir::IndexValue::Literal(value) => match value.semantics() {
             ir::LiteralEqualityIndexValueSemantics::Indexed => {
-                ExecEdgeEqualityAccessPlan::Bitmap(exec::ExecEdgeBitmapExpr::PointRead {
-                    index: exec::ExecEdgeNonUniqueEqualityIndex::new(index),
-                    key,
-                    value: exec::ExecIndexedEqualityValue::try_from(value)
-                        .expect("indexed equality semantics produce an executable value"),
-                })
+                let value = exec::ExecIndexedEqualityValue::try_from(value)
+                    .expect("indexed equality semantics produce an executable value");
+                match index.uniqueness {
+                    catalog::IndexUniqueness::Unique => ExecEdgeEqualityAccessPlan::Unique {
+                        lookup: exec::ExecEdgeUniqueOwnerReadPlan {
+                            index: exec::ExecEdgeUniqueEqualityIndex::try_from(index)
+                                .expect("unique metadata produces a unique executable index"),
+                            key: key.clone(),
+                            value: value.clone(),
+                        },
+                        verification: exec::ExecEdgeAuthoritativeVerificationPlan { key, value },
+                    },
+                    catalog::IndexUniqueness::NonUnique => {
+                        ExecEdgeEqualityAccessPlan::Bitmap(exec::ExecEdgeBitmapExpr::PointRead {
+                            index: exec::ExecEdgeNonUniqueEqualityIndex::try_from(index).expect(
+                                "non-unique metadata produces a non-unique executable index",
+                            ),
+                            key,
+                            value,
+                        })
+                    }
+                }
             }
             ir::LiteralEqualityIndexValueSemantics::AuthoritativeNull => {
                 ExecEdgeEqualityAccessPlan::AuthoritativeScan(
@@ -184,6 +211,13 @@ impl From<ExecEdgeEqualityAccessPlan> for ExecEdgeSecondarySetPlan {
         match plan {
             ExecEdgeEqualityAccessPlan::Empty => Self::Empty,
             ExecEdgeEqualityAccessPlan::Bitmap(bitmap) => Self::Bitmap(bitmap),
+            ExecEdgeEqualityAccessPlan::Unique {
+                lookup,
+                verification,
+            } => Self::Unique {
+                lookup,
+                verification,
+            },
             ExecEdgeEqualityAccessPlan::AuthoritativeScan(predicate) => {
                 Self::AuthoritativeScan(predicate)
             }
@@ -203,6 +237,13 @@ impl From<ExecEdgeEqualityAccessPlan> for ExecEdgeAccessPlan {
         match plan {
             ExecEdgeEqualityAccessPlan::Empty => Self::Empty,
             ExecEdgeEqualityAccessPlan::Bitmap(bitmap) => Self::Bitmap { bitmap },
+            ExecEdgeEqualityAccessPlan::Unique {
+                lookup,
+                verification,
+            } => Self::Unique {
+                lookup,
+                verification,
+            },
             ExecEdgeEqualityAccessPlan::AuthoritativeScan(predicate) => {
                 Self::AuthoritativeScan { predicate }
             }
@@ -242,6 +283,23 @@ pub enum ExecEdgeSecondarySetPlan {
     Empty,
     /// Exact non-unique equality bitmap program.
     Bitmap(exec::ExecEdgeBitmapExpr),
+    /// Same-index unique owner multi-get with authoritative verification in
+    /// the request snapshot. Null and non-reflexive values cannot enter it.
+    UniqueUnion {
+        /// The required unique index lane.
+        index: exec::ExecEdgeUniqueEqualityIndex,
+        /// One label-scoped property shared by every value.
+        key: catalog::ScopedPropertyKey,
+        /// Finite indexed literals; duplicates have set semantics.
+        values: ir::AtLeast<exec::ExecIndexedEqualityValue, 2>,
+    },
+    /// Exact unique-owner lookup and verification.
+    Unique {
+        /// Planner-selected owner read.
+        lookup: exec::ExecEdgeUniqueOwnerReadPlan,
+        /// Required authoritative verification.
+        verification: exec::ExecEdgeAuthoritativeVerificationPlan,
+    },
     /// Exact authoritative scan.
     AuthoritativeScan(exec::ExecEdgeAuthoritativeScanPredicate),
     /// Explicit runtime equality classifier exception.
@@ -290,9 +348,32 @@ pub enum ExecEdgeSecondarySetPlan {
 impl ExecEdgeSecondarySetPlan {
     /// Classify one or more same-index logical equalities into exact set primitives.
     ///
-    /// Indexed literals share one `BatchedUnionRead`, in the place of its
-    /// first member. Other members (null, runtime parameters) stay separate
-    /// union children, and non-reflexive members are dropped.
+    /// Indexed literals share one batched read: non-unique point reads become
+    /// one `BatchedUnionRead` and unique owner reads one `UniqueUnion`, each
+    /// in the place of its first member. Other members (null, runtime
+    /// parameters) stay separate union children, and non-reflexive members
+    /// are dropped.
+    ///
+    /// ```
+    /// use helix_ast::value::PropertyValue;
+    /// use helix_planner::{catalog, exec, ir};
+    ///
+    /// let index = catalog::EdgeEqualityIndexMeta::new(ir::NonEmptyString::new("paid").unwrap())
+    ///     .with_uniqueness(catalog::IndexUniqueness::Unique);
+    /// let key = catalog::ScopedPropertyKey::try_new("PAID", "event_id").unwrap();
+    /// let literal = |value: &str| {
+    ///     ir::IndexValue::Literal(ir::SecondaryIndexLiteral::new(PropertyValue::from(value)).unwrap())
+    /// };
+    /// let set = exec::ExecEdgeSecondarySetPlan::exact_equalities(
+    ///     index,
+    ///     key,
+    ///     ir::AtLeast::from_one_and_rest(literal("evt-1"), vec![literal("evt-2")]),
+    /// );
+    /// assert!(matches!(
+    ///     set,
+    ///     exec::ExecEdgeSecondarySetPlan::UniqueUnion { values, .. } if values.len() == 2
+    /// ));
+    /// ```
     pub fn exact_equalities(
         index: catalog::EdgeEqualityIndexMeta,
         key: catalog::ScopedPropertyKey,
@@ -312,7 +393,15 @@ impl ExecEdgeSecondarySetPlan {
                 _ => None,
             })
             .collect::<Vec<_>>();
+        let owners = children
+            .iter()
+            .filter_map(|child| match child {
+                Self::Unique { lookup, .. } => Some((lookup.index.clone(), lookup.value.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         let batched_points = points.len() >= 2;
+        let batched_owners = owners.len() >= 2;
         let mut batch = batched_points.then(|| {
             Self::Bitmap(exec::ExecEdgeBitmapExpr::BatchedUnionRead {
                 index: points[0].0.clone(),
@@ -323,12 +412,19 @@ impl ExecEdgeSecondarySetPlan {
                 .expect("a batch holds at least two point reads"),
             })
         });
+        let mut owner_batch = batched_owners.then(|| Self::UniqueUnion {
+            index: owners[0].0.clone(),
+            key: key.clone(),
+            values: ir::AtLeast::try_from_vec(owners.into_iter().map(|(_, value)| value).collect())
+                .expect("a batch holds at least two owner reads"),
+        });
         let mut children = children
             .into_iter()
             .filter_map(|child| match child {
                 Self::Bitmap(exec::ExecEdgeBitmapExpr::PointRead { .. }) if batched_points => {
                     batch.take()
                 }
+                Self::Unique { .. } if batched_owners => owner_batch.take(),
                 child => Some(child),
             })
             .collect::<Vec<_>>();

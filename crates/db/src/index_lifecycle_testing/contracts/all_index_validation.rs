@@ -136,7 +136,7 @@ enum FixtureValue {
     Inserted,
 }
 
-/// Runs 208 exact tenant-scope races: 28 secondary, 36 vector, and 144 text.
+/// Runs 212 exact tenant-scope races: 32 secondary, 36 vector, and 144 text.
 pub(super) async fn run() {
     let mut ordinal = 0usize;
     let mut secondary_cases = 0usize;
@@ -173,7 +173,7 @@ pub(super) async fn run() {
         }
     }
     assert_eq!(
-        secondary_cases, 28,
+        secondary_cases, 32,
         "every secondary shape and lifecycle stage runs"
     );
     assert_eq!(
@@ -181,7 +181,7 @@ pub(super) async fn run() {
         "every vector shape and lifecycle stage runs"
     );
     assert_eq!(text_cases, 144, "every text shape and late stage runs");
-    assert_eq!(ordinal, 208, "the complete all-index race matrix runs");
+    assert_eq!(ordinal, 212, "the complete all-index race matrix runs");
 }
 
 async fn run_case(

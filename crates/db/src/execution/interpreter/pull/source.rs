@@ -265,6 +265,17 @@ impl<'a> Source<'a> {
                 K::NodeProperty,
                 true,
             )),
+            Plan::Access(A::Edge(E::Unique {
+                lookup,
+                verification,
+            })) => Ok(ids(
+                ctx.verified_edge_unique_owner(lookup, verification)
+                    .await?
+                    .into_iter()
+                    .collect(),
+                K::EdgeEndpoints,
+                true,
+            )),
             Plan::Access(A::Node(N::DynamicEquality { index, key, param })) => {
                 count::validate_node_equality_index(&index.index_id, key)?;
                 let value = ctx.index_value(&ir::IndexValue::Param(param.clone()))?;
@@ -920,7 +931,8 @@ mod tests {
             (
                 exec::ExecAccessPlan::Edge(exec::ExecEdgeAccessPlan::Bitmap {
                     bitmap: exec::ExecEdgeBitmapExpr::PointRead {
-                        index: exec::ExecEdgeNonUniqueEqualityIndex::new(edge_index.clone()),
+                        index: exec::ExecEdgeNonUniqueEqualityIndex::try_from(edge_index.clone())
+                            .unwrap(),
                         key: edge_key.clone(),
                         value,
                     },

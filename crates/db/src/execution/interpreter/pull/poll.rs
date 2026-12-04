@@ -220,6 +220,8 @@ fn step<'b, 'a: 'b>(
                 | exec::ExecCountCursorPlan::EdgeBitmap(_)
                 | exec::ExecCountCursorPlan::NodeUnique { .. }
                 | exec::ExecCountCursorPlan::NodeUniqueBatch { .. }
+                | exec::ExecCountCursorPlan::EdgeUnique { .. }
+                | exec::ExecCountCursorPlan::EdgeUniqueBatch { .. }
                 | exec::ExecCountCursorPlan::NodeRange(_)
                 | exec::ExecCountCursorPlan::EdgeRange(_)
                 | exec::ExecCountCursorPlan::NodeAuthoritativeScan(_)

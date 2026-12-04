@@ -169,8 +169,13 @@ VALUES (?, ?, '2026-07-24');
 - `addE(label, to, properties)` creates an edge from every current node to every target
   (two sources and three targets make six edges) and returns the new edges, so `count()`
   counts edges and edge steps such as `outN` / `out_n` continue from them.
-- Edges are never deduplicated: running the same `addE` twice creates parallel edges
-  with different IDs.
+- Edges are not deduplicated: running the same `addE` twice creates parallel edges
+  with different IDs, unless a
+  [unique edge index](/database/helix-db/query-guides/secondary-indexes#unique-indexes)
+  covers a property the edge sets. Once the index is active, the second write fails
+  with `unique_constraint_violation`; while it builds, an edge written before the build
+  started can be written again until the backfill reaches it. See
+  [Create an edge once](#create-an-edge-once).
 - An empty source stream creates nothing. Otherwise, a target reference that resolves
   to no nodes fails with `invalid_query`, and a missing target ID fails with
   `node_not_found`.
@@ -584,6 +589,119 @@ Exactly one of `created` and `updated` runs; the other returns `[]`. Back the ke
 of two concurrent upserts of the same key creates the node. The other fails with
 `unique_constraint_violation` or a retryable `transaction_conflict`; its retry takes the
 update branch.
+
+## Create an edge once
+
+To make an edge write safe to replay, such as an event consumer that can see an event
+twice, give each edge a key property and back it with a
+[unique edge index](/database/helix-db/query-guides/secondary-indexes#unique-indexes).
+Create the index once, in its own request: `edgeUniqueEquality("PAID", "eventId")`
+(`edge_unique_equality` in Rust and Python, `EdgeUniqueEqualityIndex` in Go), and
+[poll its operation](/database/helix-db/query-guides/secondary-indexes#track-an-index-operation)
+until it reports `succeeded` before relying on it. Then write each event with its key:
+
+<CodeGroup>
+
+```rust Rust
+write_batch()
+    .var_as(
+        "paid",
+        g()
+            .n(NodeRef::id(1))
+            .add_e("PAID", NodeRef::id(2), vec![("eventId", "evt_1042")])
+            .count(),
+    )
+    .returning(["paid"]);
+```
+
+```ts TypeScript
+writeBatch()
+  .varAs(
+    "paid",
+    g()
+      .n(NodeRef.id(1))
+      .addE("PAID", NodeRef.id(2), { eventId: "evt_1042" })
+      .count(),
+  )
+  .returning(["paid"]);
+```
+
+```go Go
+helix.WriteQuery("record_payment").
+	VarAs(
+		"paid",
+		helix.G().
+			N(helix.NodeID(1)).
+			AddE("PAID", helix.NodeID(2), helix.Props{helix.Prop("eventId", "evt_1042")}).
+			Count(),
+	).
+	Returning("paid")
+```
+
+```python Python
+(
+    write_batch()
+    .var_as(
+        "paid",
+        g()
+        .n(NodeRef.id(1))
+        .add_e("PAID", NodeRef.id(2), {"eventId": "evt_1042"})
+        .count(),
+    )
+    .returning(["paid"])
+)
+```
+
+```json JSON
+{
+  "request_type": "write",
+  "query_name": "record_payment",
+  "query": {
+    "write": {
+      "entries": [{
+        "query": {
+          "name": "paid",
+          "root": {
+            "count": {
+              "input": {
+                "add_e": {
+                  "input": { "nodes": { "reference": { "ids": [1] } } },
+                  "label": "PAID",
+                  "to": { "ids": [2] },
+                  "properties": [
+                    ["eventId", { "value": { "string": "evt_1042" } }]
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }],
+      "returns": ["paid"]
+    }
+  }
+}
+```
+
+</CodeGroup>
+
+The first write creates the edge. Once the index is active, a replay of the same
+`eventId` fails with HTTP 409 `unique_constraint_violation` (`"retryable": false`) and
+writes nothing, so treat that error as "already written". The violation rolls back the
+whole batch, including any other rows it writes. Of two concurrent writes of one key, one
+commits; the other fails with `unique_constraint_violation`, or with a retryable
+`transaction_conflict` whose retry then fails with `unique_constraint_violation`.
+
+While the index builds, a replay is rejected only if its first write came after the
+build started or the backfill has already reached it. A replay of an older event the
+backfill has not reached is written as a second edge, and the build then
+[blocks](/database/helix-db/query-guides/troubleshooting#index-operation-is-blocked) on
+the duplicate instead of activating; delete or re-key one edge of the pair, then retry
+the operation.
+
+The index covers every `PAID` edge, not each pair of endpoints, so an `eventId` cannot
+repeat between other nodes either. Different events between the same two nodes still
+create parallel edges, and an edge without `eventId` is never checked.
 
 ## Transaction behavior
 

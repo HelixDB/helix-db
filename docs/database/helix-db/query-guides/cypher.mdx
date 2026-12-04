@@ -402,6 +402,12 @@ whole on its first duplicate, so to upsert a batch, `MATCH` its keys first, `CRE
 missing rows, and update the rest; the index still rejects a row another client created
 meanwhile.
 
+A unique edge index checks relationship `CREATE`s the same way, so once an index on
+`PAID.eventId` is active, `CREATE (a)-[:PAID {eventId: $eventId}]->(b)` writes each event
+at most once. While it builds, an event written before the build started can be written
+again until the backfill reaches it; see
+[Create an edge once](/database/helix-db/query-guides/writing-data#create-an-edge-once).
+
 ## Functions, aggregation, and grouping
 
 - `toInteger()` and `toInt()` convert decimal strings exactly, including
@@ -544,6 +550,9 @@ in the statement; explain shows which one was chosen.
   `UNWIND $ids AS k MATCH (u:User {uid: k})`, looks up the index once per row.
 - An expansion only reads the relationship types it names, so
   `-[:WROTE|LIVES_IN]->` skips a node's other relationships.
+- Relationship properties are never read from an index: `-[p:PAID {eventId: $id}]->`
+  tests each `PAID` edge it reaches, even with an edge index on `eventId`. A unique
+  edge index still checks relationship writes.
 - `LIMIT` stops scans and expansions early when the clauses before it cannot fail.
   Reading a stored property in `RETURN` can fail, so return whole nodes, or apply
   `WITH ... LIMIT` first and read properties afterwards:

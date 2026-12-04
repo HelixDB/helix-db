@@ -1414,6 +1414,13 @@ func NodeRangeIndexWithDirection(label, property string, direction RangeIndexDir
 func EdgeEqualityIndex(label, property string) IndexSpec {
 	return IndexSpec{kind: "EdgeEquality", value: map[string]any{"label": label, "property": property}}
 }
+
+// EdgeUniqueEqualityIndex is a unique equality index over one property of an
+// edge label: at most one edge of the label holds each value, across every
+// pair of endpoints. Servers that predate it reject it.
+func EdgeUniqueEqualityIndex(label, property string) IndexSpec {
+	return IndexSpec{kind: "EdgeUniqueEquality", value: map[string]any{"label": label, "property": property}}
+}
 func EdgeRangeIndex(label, property string) IndexSpec {
 	return EdgeRangeIndexWithDirection(label, property, RangeIndexAsc)
 }
