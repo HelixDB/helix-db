@@ -192,19 +192,8 @@ pub(super) async fn run_tenant_reopen_recovery() {
 
 /// Runs public secondary/vector writes at every exact build boundary.
 pub(super) async fn run_secondary_vector_public_boundaries() {
-    // Edge reads do not use unique edge indexes yet, so the public read this
-    // matrix ends with cannot reach one; its writes and lifecycle stages run
-    // in the all-index validation matrix.
     let shapes = family_shapes()
         .into_iter()
-        .filter(|definition| {
-            !matches!(
-                definition,
-                ValidatedDynamicIndexDefinition::Secondary(
-                    ValidatedSecondaryIndexDefinition::EdgeEquality { unique: true, .. }
-                )
-            )
-        })
         .filter_map(PublicBoundaryShape::from_definition)
         .collect::<Vec<_>>();
     assert_eq!(
@@ -212,7 +201,7 @@ pub(super) async fn run_secondary_vector_public_boundaries() {
             .iter()
             .filter(|shape| shape.family() == PublicMutationFamily::Secondary)
             .count(),
-        7,
+        8,
         "every secondary shape uses the public write boundary"
     );
     assert_eq!(
