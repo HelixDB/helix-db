@@ -29,6 +29,7 @@ fn indexes() -> IndexCatalogSnapshot {
         )
         .with_node_eq(ScopedPropertyKey::try_new("Resource", "tenant").unwrap())
         .with_node_eq(ScopedPropertyKey::try_new("Resource", "app").unwrap())
+        .with_edge_eq(ScopedPropertyKey::try_new("CALLS", "kind").unwrap())
 }
 
 fn unlimited(access: &ExecAccessPlan) -> &ExecAccessPlan {
@@ -402,6 +403,48 @@ fn counts_read_the_substring_rows_the_row_path_reads() {
             ..
         }
     ));
+    // An edge equality narrows the scope to its index set.
+    let plan = executable_traversal(
+        g().e_with_label("CALLS")
+            .where_(Predicate::and(vec![
+                Predicate::eq("kind", "k1"),
+                Predicate::contains("note", "timeout"),
+            ]))
+            .count(),
+        ctx(indexes()),
+    );
+    assert!(
+        matches!(
+            count_cursor(&plan),
+            C::EdgeSubstring {
+                scope: crate::exec::ExecEdgeSubstringScope::Set(_),
+                ..
+            }
+        ),
+        "{:?}",
+        plan.steps()
+    );
+    // An edge filter no index serves joins the grep step behind it.
+    let plan = executable_traversal(
+        g().e_with_label("CALLS")
+            .where_(Predicate::has_key("note"))
+            .grep("CALLS", "note", regex())
+            .count(),
+        ctx(indexes()),
+    );
+    let C::Grep { input, .. } = count_cursor(&plan) else {
+        panic!("a grep count: {:?}", plan.steps());
+    };
+    let C::EdgeSubstring { residual, .. } = input.as_ref() else {
+        panic!("an edge substring count: {input:?}");
+    };
+    assert_eq!(
+        residual.predicate(),
+        &Predicate::and(vec![
+            Predicate::has_key("note"),
+            Predicate::matches("note", regex()),
+        ])
+    );
 
     // Without a substring index the count filters the label as before.
     let plan = executable_traversal(

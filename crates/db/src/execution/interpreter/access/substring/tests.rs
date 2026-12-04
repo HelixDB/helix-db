@@ -938,9 +938,16 @@ async fn grep_steps_keep_their_rows_and_matches_with_the_index() {
     fixture.db.close().await.unwrap();
 }
 
+/// Edge filters, their counts, and a grep behind an edge filter no index
+/// serves return the rows of a scan, and rows and count read the index. The
+/// `kind` equality makes an index-only set scope, small enough that the cost
+/// rule would verify it, so the index is preferred whenever it serves.
 #[tokio::test(flavor = "multi_thread")]
 async fn edge_filters_return_the_rows_of_a_scan() {
-    let db = test_support::open_db("substring-edges").await;
+    let db = test_support::open_db_with_config(
+        test_support::in_memory_config("substring-edges").with_edge_equality_index("CALLS", "kind"),
+    )
+    .await;
     let hub = test_support::add_node_with_properties(&db, "Service", Vec::new()).await;
     let mut documents = Vec::new();
     for index in 0..600_u64 {
@@ -950,6 +957,7 @@ async fn edge_filters_return_the_rows_of_a_scan() {
             .clone()
             .map(|note| ("note", note))
             .into_iter()
+            .chain([("kind", PropertyValue::from(format!("k{}", index % 3)))])
             .collect();
         let id =
             test_support::add_edge_with_properties(&db, hub, target, "CALLS", properties).await;
@@ -961,29 +969,43 @@ async fn edge_filters_return_the_rows_of_a_scan() {
     let source = Arc::new(MemorySubstringSource::default());
     source.activate(&calls_key(), meta(&calls_key()), Arc::clone(&generation));
     let calls = || traversal::g().e_with_label("CALLS");
-    let predicates = [
-        Predicate::contains("note", "refused by"),
-        Predicate::matches("note", GrepPattern::regex(r"NCT\d{8}")),
-        Predicate::contains("note", "zzqqzz"),
-    ];
+    let shapes = || {
+        [
+            calls().where_(Predicate::contains("note", "refused by")),
+            calls().where_(Predicate::matches("note", GrepPattern::regex(r"NCT\d{8}"))),
+            calls().where_(Predicate::contains("note", "zzqqzz")),
+            calls().where_(Predicate::and(vec![
+                Predicate::eq("kind", "k1"),
+                Predicate::contains("note", "refused by"),
+            ])),
+            calls().where_(Predicate::has_key("note")).grep(
+                "CALLS",
+                "note",
+                GrepPattern::literal("refused by"),
+            ),
+        ]
+    };
     let mut scanned = Vec::new();
-    for predicate in &predicates {
-        scanned.push(read(&db, calls().where_(predicate.clone()), &[]).await);
+    for shape in shapes() {
+        scanned.push(read(&db, shape, &[]).await);
     }
+    assert!(scanned[3].as_array().is_some_and(|rows| !rows.is_empty()));
+    assert!(scanned[4].as_array().is_some_and(|rows| !rows.is_empty()));
     db.install_substring_test_indexes(source, [calls_key()]);
-    for (predicate, scanned) in predicates.iter().zip(scanned) {
-        assert_eq!(
-            read(&db, calls().where_(predicate.clone()), &[]).await,
-            scanned
-        );
+    db.prefer_substring_index_for_lifecycle_testing();
+    for (shape, scanned) in shapes().into_iter().zip(scanned) {
         let opens = generation.opens.load(Ordering::Relaxed);
+        assert_eq!(read(&db, shape.clone(), &[]).await, scanned, "{shape:?}");
+        let read_rows = generation.opens.load(Ordering::Relaxed);
+        assert!(read_rows > opens, "edge rows read the index: {shape:?}");
         assert_eq!(
-            read(&db, calls().where_(predicate.clone()).count(), &[]).await,
-            serde_json::json!(ids(&scanned).len())
+            read(&db, shape.clone().count(), &[]).await,
+            serde_json::json!(ids(&scanned).len()),
+            "{shape:?}"
         );
         assert!(
-            generation.opens.load(Ordering::Relaxed) > opens,
-            "an edge count reads the index: {predicate:?}"
+            generation.opens.load(Ordering::Relaxed) > read_rows,
+            "an edge count reads the index: {shape:?}"
         );
     }
     db.close().await.unwrap();
