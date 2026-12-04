@@ -549,6 +549,7 @@ fn assert_complete_fixture_coverage(coverage: &FixtureCoverage) {
             "NodeEquality",
             "NodeRange",
             "EdgeEquality",
+            "EdgeUniqueEquality",
             "EdgeRange",
             "NodeVector",
             "NodeText",
@@ -1384,6 +1385,9 @@ fn visit_index_spec(spec: &IndexSpec, coverage: &mut FixtureCoverage) {
         }
         IndexSpec::EdgeEquality { .. } => {
             coverage.index_specs.insert("EdgeEquality");
+        }
+        IndexSpec::EdgeUniqueEquality { .. } => {
+            coverage.index_specs.insert("EdgeUniqueEquality");
         }
         IndexSpec::EdgeRange { direction, .. } => {
             coverage.index_specs.insert("EdgeRange");

@@ -3,7 +3,7 @@
 use helix_ast::index;
 
 use super::super::shared;
-use crate::{error, ir};
+use crate::{catalog, error, ir};
 
 pub(super) fn node_equality(
     label: &str,
@@ -29,11 +29,11 @@ pub(super) fn node_range(
 pub(super) fn edge_equality(
     label: &str,
     property: &str,
-    unique: bool,
+    uniqueness: catalog::IndexUniqueness,
 ) -> Result<ir::IndexDdlCreateSpec, error::PlannerError> {
     Ok(ir::IndexDdlCreateSpec::EdgeEquality {
         key: shared::scoped_property_key(label, property)?,
-        uniqueness: shared::index_uniqueness(unique),
+        uniqueness,
     })
 }
 

@@ -47,12 +47,12 @@ pub fn expand(item: &Item) -> syn::Result<TokenStream> {
         }
         Shape::Struct(fields) => (
             struct_definition(&mirror, vis, fields)?,
-            struct_deserialize(owned, &mirror, fields)?,
+            struct_deserialize(owned, &mirror, fields, item.deny_unknown_fields)?,
             struct_into_owned(owned, fields),
         ),
         Shape::Enum(variants) => (
             enum_definition(&mirror, vis, variants)?,
-            enum_deserialize(owned, &mirror, variants)?,
+            enum_deserialize(owned, &mirror, variants, item.deny_unknown_fields)?,
             enum_into_owned(owned, &mirror, variants),
         ),
     };
@@ -210,12 +210,17 @@ fn read(field: &Field, ty: &TokenStream, access: Access) -> TokenStream {
 
 /// The items serde_derive emits to read a struct or struct variant: its
 /// field identifier and a visitor named `visitor` building `constructor`.
+///
+/// An undeclared key is skipped, or with `deny_unknown_fields` fails with
+/// serde_derive's errors: `unknown_field` for a name and `invalid_value` for
+/// an out-of-range index.
 fn struct_visitor(
     visitor: &Ident,
     constructor: &TokenStream,
     value: &TokenStream,
     expecting: &str,
     fields: &[Field],
+    deny_unknown_fields: bool,
 ) -> syn::Result<TokenStream> {
     let length = invalid_length_message(expecting, fields.len());
     let types = fields
@@ -292,12 +297,48 @@ fn struct_visitor(
             }
         })
         .collect::<Vec<_>>();
+    let index_message = format!("field index 0 <= i < {}", fields.len());
+    let (ignore_slot, unknown_index, unknown_name, unknown_bytes, ignore_arm) =
+        match deny_unknown_fields {
+            false => (
+                quote!(__ignore,),
+                quote!(::core::result::Result::Ok(__Field::__ignore)),
+                quote!(::core::result::Result::Ok(__Field::__ignore)),
+                quote!(::core::result::Result::Ok(__Field::__ignore)),
+                quote! {
+                    __Field::__ignore => {
+                        ::serde::de::MapAccess::next_value::<::serde::de::IgnoredAny>(&mut map)?;
+                    }
+                },
+            ),
+            true => (
+                TokenStream::new(),
+                quote! {
+                    ::core::result::Result::Err(::serde::de::Error::invalid_value(
+                        ::serde::de::Unexpected::Unsigned(value),
+                        &#index_message,
+                    ))
+                },
+                quote! {
+                    ::core::result::Result::Err(::serde::de::Error::unknown_field(value, __FIELDS))
+                },
+                quote! {
+                    ::core::result::Result::Err(::serde::de::Error::unknown_field(
+                        &::std::string::String::from_utf8_lossy(value),
+                        __FIELDS,
+                    ))
+                },
+                TokenStream::new(),
+            ),
+        };
     Ok(quote! {
         #[allow(non_camel_case_types)]
         enum __Field {
             #(#slots,)*
-            __ignore,
+            #ignore_slot
         }
+
+        const __FIELDS: &[&str] = &[#(#names),*];
 
         struct __FieldVisitor;
 
@@ -309,24 +350,24 @@ fn struct_visitor(
             }
 
             fn visit_u64<__E: ::serde::de::Error>(self, value: u64) -> ::core::result::Result<__Field, __E> {
-                ::core::result::Result::Ok(match value {
-                    #(#indices => __Field::#slots,)*
-                    _ => __Field::__ignore,
-                })
+                match value {
+                    #(#indices => ::core::result::Result::Ok(__Field::#slots),)*
+                    _ => #unknown_index,
+                }
             }
 
             fn visit_str<__E: ::serde::de::Error>(self, value: &str) -> ::core::result::Result<__Field, __E> {
-                ::core::result::Result::Ok(match value {
-                    #(#names => __Field::#slots,)*
-                    _ => __Field::__ignore,
-                })
+                match value {
+                    #(#names => ::core::result::Result::Ok(__Field::#slots),)*
+                    _ => #unknown_name,
+                }
             }
 
             fn visit_bytes<__E: ::serde::de::Error>(self, value: &[u8]) -> ::core::result::Result<__Field, __E> {
-                ::core::result::Result::Ok(match value {
-                    #(#bytes => __Field::#slots,)*
-                    _ => __Field::__ignore,
-                })
+                match value {
+                    #(#bytes => ::core::result::Result::Ok(__Field::#slots),)*
+                    _ => #unknown_bytes,
+                }
             }
         }
 
@@ -367,9 +408,7 @@ fn struct_visitor(
                 {
                     match key {
                         #(#map_arms)*
-                        __Field::__ignore => {
-                            ::serde::de::MapAccess::next_value::<::serde::de::IgnoredAny>(&mut map)?;
-                        }
+                        #ignore_arm
                     }
                 }
                 #(let #slots = match #slots {
@@ -382,15 +421,20 @@ fn struct_visitor(
     })
 }
 
-fn struct_deserialize(owned: &Ident, mirror: &Ident, fields: &[Field]) -> syn::Result<TokenStream> {
+fn struct_deserialize(
+    owned: &Ident,
+    mirror: &Ident,
+    fields: &[Field],
+    deny_unknown_fields: bool,
+) -> syn::Result<TokenStream> {
     let items = struct_visitor(
         &format_ident!("__Visitor"),
         &quote!(#mirror),
         &quote!(#mirror<'a>),
         &format!("struct {owned}"),
         fields,
+        deny_unknown_fields,
     )?;
-    let names = fields.iter().map(|field| field.name.as_str());
     let owned = owned.to_string();
     Ok(quote! {
         #[automatically_derived]
@@ -403,7 +447,7 @@ fn struct_deserialize(owned: &Ident, mirror: &Ident, fields: &[Field]) -> syn::R
                 ::serde::Deserializer::deserialize_struct(
                     deserializer,
                     #owned,
-                    &[#(#names),*],
+                    __FIELDS,
                     __Visitor { bump },
                 )
             }
@@ -415,6 +459,7 @@ fn enum_deserialize(
     owned: &Ident,
     mirror: &Ident,
     variants: &[crate::model::Variant],
+    deny_unknown_fields: bool,
 ) -> syn::Result<TokenStream> {
     let ids = (0..variants.len())
         .map(|index| format_ident!("__variant{index}"))
@@ -523,14 +568,14 @@ fn enum_deserialize(
                         &quote!(#mirror<'a>),
                         &expecting("struct"),
                         fields,
+                        deny_unknown_fields,
                     )?;
-                    let field_names = fields.iter().map(|field| field.name.as_str());
                     Ok(quote! {
                         (__Variant::#id, variant) => {
                             #items
                             ::serde::de::VariantAccess::struct_variant(
                                 variant,
-                                &[#(#field_names),*],
+                                __FIELDS,
                                 __VariantVisitor { bump: self.bump },
                             )
                         }

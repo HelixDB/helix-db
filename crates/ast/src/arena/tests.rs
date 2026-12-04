@@ -271,6 +271,15 @@ fn hand_written_edge_cases_get_the_same_verdict_and_error() {
         read(&query(r#"{"get_index_operation":{"operation_id":"x"}}"#), ""),
         r#"{"request_type":"write","query":{"write":{"entries":[{"query":{"root":{"create_index":{"if_not_exists":true,"spec":{"node_vector":{"label":"D","property":"v","dimension":0,"metric":"cosine"}}}}}}]}}}"#
             .to_owned(),
+        // Index specs deny unknown fields, in map and sequence form.
+        r#"{"request_type":"write","query":{"write":{"entries":[{"query":{"root":{"create_index":{"if_not_exists":true,"spec":{"edge_equality":{"label":"R","property":"k","unique":true}}}}}}]}}}"#
+            .to_owned(),
+        r#"{"request_type":"write","query":{"write":{"entries":[{"query":{"root":{"create_index":{"if_not_exists":true,"spec":{"edge_unique_equality":{"label":"R","property":"k","0":1}}}}}}]}}}"#
+            .to_owned(),
+        r#"{"request_type":"write","query":{"write":{"entries":[{"query":{"root":{"drop_index":{"spec":{"edge_unique_equality":["R","k",true]}}}}}]}}}"#
+            .to_owned(),
+        r#"{"request_type":"write","query":{"write":{"entries":[{"query":{"root":{"drop_index":{"spec":{"edge_unique_equality":["R","k"]}}}}}]}}}"#
+            .to_owned(),
         // Escapes, unicode and a repeated object key in a property value.
         read(&query(r#"{"has":{"input":"context","property":"é\n🦀","value":{"object":{"k":{"null":null},"k":{"i64":2}}}}}"#), ""),
         // Not JSON, or not a request.
