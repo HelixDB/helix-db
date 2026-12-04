@@ -30,6 +30,18 @@ const SORTED_READ_STEPS_PER_KEY: usize = 8;
 /// between two wanted keys, a hub's adjacency row, costs as many small ones.
 const SORTED_READ_STEP_BYTES: usize = 1024;
 
+/// The values a sorted read returns (see [`ExecutionContext::read_sorted`]):
+/// of every key, or of its leading keys, at least one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::execution::interpreter) enum SortedRead {
+    /// The scan's steps and seeks cost at most their allowance per key read.
+    Within(Vec<Option<Bytes>>),
+    /// The scan's steps and seeks cost more than their allowance: the rows
+    /// between its keys cost more than point gets of the keys would. It
+    /// stopped before the first key it did not read, if any.
+    Over(Vec<Option<Bytes>>),
+}
+
 impl<'db> Interpreter<'db> {
     pub(in crate::execution::interpreter) fn ensure_writer(&self) -> Result<()> {
         writer_from_storage(self.db)
@@ -424,9 +436,10 @@ impl<'db> ExecutionContext<'db> {
     /// recorded as a scanned row.
     ///
     /// The scan stops before a key once its steps and seeks cost more than
-    /// [`SORTED_READ_STEPS_PER_KEY`] steps per key read: the result then holds
-    /// the values of the keys before it, at least one, and the caller reads
-    /// the rest another way.
+    /// [`SORTED_READ_STEPS_PER_KEY`] steps per key read: the result is then
+    /// [`SortedRead::Over`] with the values of the keys before it, at least
+    /// one, and the caller reads the rest another way. A scan that reads every
+    /// key but ends past that cost is [`SortedRead::Over`] too.
     ///
     /// Several keys fail with an invariant violation inside a write
     /// transaction: its scan would record the whole range as read, so another
@@ -435,14 +448,14 @@ impl<'db> ExecutionContext<'db> {
     pub(in crate::execution::interpreter) async fn read_sorted(
         &self,
         keys: &[Bytes],
-    ) -> Result<Vec<Option<Bytes>>> {
+    ) -> Result<SortedRead> {
         assert!(
             keys.windows(2).all(|pair| pair[0] < pair[1]),
             "sorted reads take strictly ascending keys"
         );
         let (first, last) = match keys {
-            [] => return Ok(Vec::new()),
-            [key] => return Ok(vec![self.get_raw(key).await?]),
+            [] => return Ok(SortedRead::Within(Vec::new())),
+            [key] => return Ok(SortedRead::Within(vec![self.get_raw(key).await?])),
             [first, .., last] => (first.clone(), last.clone()),
         };
         if self.active_write_tx().is_some() {
@@ -531,7 +544,10 @@ impl<'db> ExecutionContext<'db> {
             };
             values.push(value);
         }
-        Ok(values)
+        Ok(match cost > SORTED_READ_STEPS_PER_KEY * values.len() {
+            true => SortedRead::Over(values),
+            false => SortedRead::Within(values),
+        })
     }
 
     pub(in crate::execution::interpreter) fn writer(&self) -> Result<&HelixWriter> {
@@ -685,8 +701,9 @@ mod tests {
     /// value, or `None`, whether its keys are adjacent, absent or past every
     /// stored entry. Separated by more entries than it steps over, it seeks,
     /// so it reads far fewer entries than the keys span, and it stops once
-    /// its steps and seeks cost more than its allowance per key read. One
-    /// key is one point get, and no keys read nothing.
+    /// its steps and seeks cost more than its allowance per key read, which
+    /// it reports as over. One key is one point get, and no keys read
+    /// nothing.
     #[tokio::test]
     async fn sorted_reads_step_over_near_entries_and_seek_past_far_ones() {
         let (db, key) = sorted_fixture("storage-sorted-reads").await;
@@ -697,18 +714,20 @@ mod tests {
         let expected = |index: &usize| {
             (!index.is_multiple_of(3) && *index < 200).then(|| Bytes::from(index.to_string()))
         };
-        for (wanted, read, most_entries) in [
-            (vec![1, 2], 2, 2),
-            (vec![0, 1, 3, 4], 4, 3),
-            (vec![3, 6, 9], 3, 4),
+        type Outcome = fn(Vec<Option<Bytes>>) -> SortedRead;
+        let (within, over): (Outcome, Outcome) = (SortedRead::Within, SortedRead::Over);
+        for (wanted, outcome, read, most_entries) in [
+            (vec![1, 2], within, 2, 2),
+            (vec![0, 1, 3, 4], within, 4, 3),
+            (vec![3, 6, 9], within, 3, 4),
             // Two keys, the second after a seek past the stored entries,
             // which spends the allowance of two keys.
-            (vec![2, 500, 600], 2, SORTED_READ_SKIPS + 2),
+            (vec![2, 500, 600], over, 2, SORTED_READ_SKIPS + 2),
             // A seek instead of the 65 entries between the first two keys,
             // then the scan stops.
-            (vec![1, 100, 101, 199], 2, SORTED_READ_SKIPS + 4),
+            (vec![1, 100, 101, 199], over, 2, SORTED_READ_SKIPS + 4),
             // Every stored entry once.
-            ((0..200).collect(), 200, 133),
+            ((0..200).collect(), within, 200, 133),
         ] {
             let keys = wanted.iter().map(|index| key(*index)).collect::<Vec<_>>();
             let before = budget.reads();
@@ -716,7 +735,7 @@ mod tests {
             let after = budget.reads();
             assert_eq!(
                 values,
-                wanted.iter().take(read).map(expected).collect::<Vec<_>>(),
+                outcome(wanted.iter().take(read).map(expected).collect()),
                 "{wanted:?}"
             );
             assert_eq!(after.scans - before.scans, 1, "{wanted:?}");
@@ -730,9 +749,12 @@ mod tests {
         let before = budget.reads();
         assert_eq!(
             ctx.read_sorted(&[key(7)]).await.unwrap(),
-            vec![Some(Bytes::from("7"))]
+            SortedRead::Within(vec![Some(Bytes::from("7"))])
         );
-        assert_eq!(ctx.read_sorted(&[]).await.unwrap(), Vec::new());
+        assert_eq!(
+            ctx.read_sorted(&[]).await.unwrap(),
+            SortedRead::Within(Vec::new())
+        );
         let after = budget.reads();
         assert_eq!(
             (
@@ -749,7 +771,8 @@ mod tests {
     /// An unwanted entry costs a step per [`SORTED_READ_STEP_BYTES`] of it:
     /// one large row between wanted keys, a hub's adjacency row between light
     /// parents, spends the allowance a run of small ones would not, so the
-    /// scan stops after it and its caller reads the rest by point gets.
+    /// scan stops after it, over, and its caller reads the rest by point
+    /// gets. A scan over it that reads every key is over too.
     #[tokio::test]
     async fn sorted_reads_weigh_the_entries_they_step_over_by_size() {
         let db = test_support::open_db("storage-sorted-reads-by-size").await;
@@ -767,19 +790,26 @@ mod tests {
         let mut ctx = ExecutionContext::new(&db, context::ParamBindings::default());
         ctx.enable_request_read_view().await.unwrap();
         let keys = wanted.iter().map(|name| key(name)).collect::<Vec<_>>();
-        let values = |count: usize| {
-            wanted[..count]
+        let values = |names: &[&'static str]| {
+            names
                 .iter()
                 .map(|name| Some(Bytes::from(*name)))
                 .collect::<Vec<_>>()
         };
         // The large row costs more than two keys' allowance: the scan reads
         // the key after it and stops.
-        assert_eq!(ctx.read_sorted(&keys).await.unwrap(), values(2));
+        assert_eq!(
+            ctx.read_sorted(&keys).await.unwrap(),
+            SortedRead::Over(values(&wanted[..2]))
+        );
+        assert_eq!(
+            ctx.read_sorted(&keys[..2]).await.unwrap(),
+            SortedRead::Over(values(&wanted[..2]))
+        );
         // Past the large row, the small one costs one step: every key is read.
         assert_eq!(
-            ctx.read_sorted(&keys[1..]).await.unwrap()[..],
-            values(4)[1..]
+            ctx.read_sorted(&keys[1..]).await.unwrap(),
+            SortedRead::Within(values(&wanted[1..]))
         );
         ctx.close_request_read_view().unwrap();
         db.close().await.unwrap();
@@ -796,7 +826,7 @@ mod tests {
         txn.put(key(3), Bytes::from_static(b"staged")).unwrap();
         assert_eq!(
             ctx.read_sorted(&[key(3)]).await.unwrap(),
-            vec![Some(Bytes::from_static(b"staged"))]
+            SortedRead::Within(vec![Some(Bytes::from_static(b"staged"))])
         );
         assert!(matches!(
             ctx.read_sorted(&[key(2), key(3)]).await,

@@ -1,3 +1,4 @@
+use super::super::expand::Scans;
 use super::support::*;
 
 #[tokio::test]
@@ -331,7 +332,13 @@ mod whole_value {
                     };
                     for row in rows.iter().take(60) {
                         let alone = context
-                            .expansion_batch(std::slice::from_ref(row), &plan, label.as_ref(), None)
+                            .expansion_batch(
+                                std::slice::from_ref(row),
+                                &plan,
+                                label.as_ref(),
+                                None,
+                                &Scans::default(),
+                            )
                             .await
                             .unwrap()
                             .pop()
@@ -440,7 +447,7 @@ mod whole_value {
                 .map(|id| ExecutionRow::current(element(*id)))
                 .collect::<Vec<_>>();
             let expanded = context
-                .expansion_batch(&rows, &plan, label.as_ref(), None)
+                .expansion_batch(&rows, &plan, label.as_ref(), None, &Scans::default())
                 .await
                 .unwrap();
             assert!(expanded.iter().all(|ids| !ids.as_ref().unwrap().is_empty()));
@@ -518,7 +525,7 @@ mod whole_value {
                 ir::ExpandOutput::Edges => context.edge_output_label(&plan.label).await.unwrap(),
             };
             let expanded = context
-                .expansion_batch(&rows, &plan, edge_label.as_ref(), None)
+                .expansion_batch(&rows, &plan, edge_label.as_ref(), None, &Scans::default())
                 .await
                 .unwrap();
             assert_eq!(expanded[0].as_ref().unwrap().len(), 1, "{plan:?}");
@@ -575,7 +582,7 @@ mod whole_value {
             };
             let edge_label = context.edge_output_label(&plan.label).await.unwrap();
             let expanded = context
-                .expansion_batch(&rows, &plan, edge_label.as_ref(), None)
+                .expansion_batch(&rows, &plan, edge_label.as_ref(), None, &Scans::default())
                 .await
                 .unwrap();
             assert_eq!(expanded[0].as_ref().unwrap().len(), 1, "{plan:?}");
@@ -665,6 +672,7 @@ mod whole_value {
                     &plan,
                     edge_label.as_ref(),
                     None,
+                    &Scans::default(),
                 )
                 .await
                 .unwrap();
@@ -681,6 +689,63 @@ mod whole_value {
             drop((expanded, edge_label));
             context.close_request_read_view().unwrap();
         }
+        db.close().await.unwrap();
+    }
+
+    /// Light parents between nodes of many rows: a batch's scan steps over
+    /// the rows between them, costs more than point gets would, and turns
+    /// scans off for the later batches of its expansion, which read by point
+    /// gets and expand the same. A new expansion scans again.
+    #[tokio::test]
+    async fn a_scan_over_its_allowance_turns_scans_off_for_later_batches() {
+        let db = test_support::open_db("access-expand-scans-over").await;
+        let target = test_support::add_user(&db, "target").await;
+        let mut light = Vec::new();
+        let mut heavy = Vec::new();
+        for index in 0..8 {
+            light.push(test_support::add_user(&db, &format!("light-{index}")).await);
+            heavy.push(test_support::add_user(&db, &format!("heavy-{index}")).await);
+        }
+        for (light, heavy) in light.iter().zip(&heavy) {
+            test_support::add_edge(&db, *light, target, "KNOWS").await;
+            for label in 0..24 {
+                test_support::add_edge(&db, *heavy, target, &format!("LABEL_{label}")).await;
+            }
+        }
+        let rows = light
+            .iter()
+            .map(|id| ExecutionRow::current(ElementRef::Node(*id)))
+            .collect::<Vec<_>>();
+        let plan = ir::ExpandPlan {
+            direction: ir::ExpandDirection::Out,
+            label: ir::ExpandLabelPlan::Label(test_support::name("KNOWS")),
+            output: ir::ExpandOutput::Nodes,
+        };
+        let mut context = ExecutionContext::new(&db, context::ParamBindings::default());
+        let budget = crate::query_resources::Budget::new(1024 * 1024);
+        context.row_memory = Some(budget.clone());
+        context.enable_request_read_view().await.unwrap();
+        let scans = Scans::default();
+        // (scans, point gets) of a batch of four parents.
+        let batch = async |rows: &[ExecutionRow], scans: &Scans| {
+            let before = budget.reads();
+            let expanded = context
+                .expansion_batch(rows, &plan, None, None, scans)
+                .await
+                .unwrap();
+            assert!(expanded.into_iter().all(|ids| ids.unwrap() == vec![target]));
+            let after = budget.reads();
+            (
+                after.scans - before.scans,
+                after.point_gets - before.point_gets,
+            )
+        };
+        // The first batch scans, steps over a heavy node's rows to the second
+        // parent and stops: the other two are point gets.
+        assert_eq!(batch(&rows[..4], &scans).await, (1, 2));
+        assert_eq!(batch(&rows[4..], &scans).await, (0, 4));
+        assert_eq!(batch(&rows[4..], &Scans::default()).await, (1, 2));
+        context.close_request_read_view().unwrap();
         db.close().await.unwrap();
     }
 
@@ -803,7 +868,13 @@ mod whole_value {
                 // Each parent has two neighbors: a bound of three takes the
                 // first parent alone, and decodes the second to find so.
                 let expanded = context
-                    .expansion_batch(&rows, &plan, edge_label.as_ref(), Some(3))
+                    .expansion_batch(
+                        &rows,
+                        &plan,
+                        edge_label.as_ref(),
+                        Some(3),
+                        &Scans::default(),
+                    )
                     .await
                     .unwrap();
                 assert_eq!(expanded.len(), 1, "{plan:?}");
@@ -811,7 +882,7 @@ mod whole_value {
                 assert_eq!(context.pull_work.snapshot().neighbor_decodes, 2, "{plan:?}");
                 // Unbounded, every parent is decoded once.
                 let expanded = context
-                    .expansion_batch(&rows, &plan, edge_label.as_ref(), None)
+                    .expansion_batch(&rows, &plan, edge_label.as_ref(), None, &Scans::default())
                     .await
                     .unwrap();
                 assert_eq!(expanded.len(), rows.len(), "{plan:?}");
@@ -885,7 +956,13 @@ mod whole_value {
                 context.row_memory = Some(crate::query_resources::Budget::new(budget));
                 context.enable_request_read_view().await.unwrap();
                 let expanded = context
-                    .expansion_batch(&rows, &plan, edge_label.as_ref(), Some(1024))
+                    .expansion_batch(
+                        &rows,
+                        &plan,
+                        edge_label.as_ref(),
+                        Some(1024),
+                        &Scans::default(),
+                    )
                     .await;
                 match expanded {
                     Ok(expanded) => {

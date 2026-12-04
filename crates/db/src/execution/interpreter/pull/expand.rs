@@ -22,13 +22,15 @@
 //!   batch.
 //! - Under a row-memory budget every batch holds one parent, so the cursor
 //!   holds one parent's rows at a time.
+//! - The batches share one [`Scans`]: once a batch's scan of nearby rows costs
+//!   more than point gets would, the later batches read by point gets.
 //! - Errors keep their per-parent order: rows of the parents before the first
 //!   failing parent of a batch, or before an input error, are emitted first,
 //!   and the error is raised only when the consumer asks for the next row. A
 //!   storage read error of a batch fails before the batch's rows.
 //! - An edge-output label is resolved before the first parent is pulled.
 use super::*;
-use access::expand::EdgeOutputExpansionLabel;
+use access::expand::{EdgeOutputExpansionLabel, Scans};
 
 /// Parents of the largest batch.
 const BATCH_ROWS: usize = access::expand::EXPANSION_BATCH_ROWS;
@@ -66,6 +68,8 @@ pub(super) struct Expand<'a> {
     batch_rows: usize,
     /// Most IDs a batch expands to: [`BATCH_IDS`], lower in tests.
     batch_ids: usize,
+    /// Whether the batches still read nearby rows by scan.
+    scans: Scans,
 }
 
 impl<'a> Expand<'a> {
@@ -80,6 +84,7 @@ impl<'a> Expand<'a> {
             after: After::Pull,
             batch_rows: 1,
             batch_ids: BATCH_IDS,
+            scans: Scans::default(),
         }
     }
 
@@ -149,6 +154,7 @@ impl<'a> Expand<'a> {
             self.plan,
             self.label.as_ref().and_then(Option::as_ref),
             Some(self.batch_ids),
+            &self.scans,
         ))
         .await?;
         assert!(
