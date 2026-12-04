@@ -27,9 +27,10 @@
 //!   Values are literals or bound parameters. NOT stays in row mode, since
 //!   native two-valued negation keeps rows Cypher's null rejects.
 //! - Every item is `count(*)`, `count(x)` of a matched element, which is never
-//!   null, `count(DISTINCT x)` where every row binds a different `x`, or
-//!   `count(n.key)` of a matched node, which counts the rows whose `key` is not
-//!   null.
+//!   null, or `count(DISTINCT x)` where every row binds a different `x`. Each
+//!   item then counts exactly the MATCH's rows, so one native count fills them
+//!   all. `count(n.key)` tests `n.key IS NOT NULL` on each record, a residual
+//!   predicate, so it stays in row mode.
 //! - The native program tests no residual predicate on element records: it
 //!   counts from bitmaps, indexes and adjacency alone. Row mode reads records
 //!   in batches, while a native residual count reads them one at a time, so
@@ -93,22 +94,24 @@ use helix_ast::value::PropertyValue as P;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A validated native count program for a query's leading MATCH and count
-/// projection: one returned count per projection item, in item order.
+/// projection. It returns one count, the MATCH's row count, which is the value
+/// of every projection item.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct NativeCounts {
     plan: exec::ExecutablePlan,
-    returns: Vec<ir::NonEmptyString>,
+    returned: ir::NonEmptyString,
 }
 
 impl NativeCounts {
-    /// The native program. Every returned variable is a count.
+    /// The native program. Its only returned variable is [`Self::returned`].
     pub fn plan(&self) -> &exec::ExecutablePlan {
         &self.plan
     }
 
-    /// The returned variable of each item of the query's second operator.
-    pub fn returns(&self) -> &[ir::NonEmptyString] {
-        &self.returns
+    /// The returned count variable, the value of every item of the query's
+    /// second operator.
+    pub fn returned(&self) -> &ir::NonEmptyString {
+        &self.returned
     }
 }
 
@@ -193,28 +196,29 @@ pub fn lower(query: &Query, ctx: &context::PlannerContext) -> Option<NativeCount
     let mut nodes = BTreeMap::<Slot, Node>::new();
     for node in &pattern.nodes {
         let constraints = nodes.entry(node.slot).or_default();
-        if let Some(label) = &node.label {
-            constraints.label(label)?;
-        }
+        node.label
+            .iter()
+            .try_for_each(|label| constraints.label(label))?;
         for (key, value) in &node.properties {
             constraints
                 .predicates
                 .push(comparison(Binary::Equal, key, value, ctx)?);
         }
     }
-    if let Some(predicate) = predicate {
-        let mut conjuncts = Vec::new();
-        flatten_and(predicate.expression(), &mut conjuncts);
-        for conjunct in conjuncts {
-            if let Expression::HasLabel(slot, label) = conjunct {
-                nodes.get_mut(slot)?.label(label)?;
-                continue;
+    let mut conjuncts = Vec::new();
+    predicate
+        .iter()
+        .for_each(|predicate| flatten_and(predicate.expression(), &mut conjuncts));
+    for conjunct in conjuncts {
+        match conjunct {
+            Expression::HasLabel(slot, label) => nodes.get_mut(slot)?.label(label)?,
+            conjunct => {
+                let [slot] = conjunct.slots().into_iter().collect::<Vec<_>>()[..] else {
+                    return None;
+                };
+                let translated = native_predicate(conjunct, slot, ctx)?;
+                nodes.get_mut(&slot)?.predicates.push(translated);
             }
-            let [slot] = conjunct.slots().into_iter().collect::<Vec<_>>()[..] else {
-                return None;
-            };
-            let translated = native_predicate(conjunct, slot, ctx)?;
-            nodes.get_mut(&slot)?.predicates.push(translated);
         }
     }
     let shapes = match pattern.relationships.as_slice() {
@@ -262,60 +266,41 @@ pub fn lower(query: &Query, ctx: &context::PlannerContext) -> Option<NativeCount
         }
         _ => return None,
     };
-    let returns = (0..items.len())
-        .map(|index| ir::NonEmptyString::new(format!("count{index}")).expect("nonempty name"))
-        .collect::<Vec<_>>();
+    // Each item counts exactly the MATCH's rows.
+    let counts_rows = |item: &Projection| {
+        let Expression::Aggregate {
+            function: Aggregate::Count,
+            argument,
+            distinct,
+        } = &item.expression
+        else {
+            return false;
+        };
+        let Some(argument) = argument.as_deref() else {
+            return true;
+        };
+        let Expression::Slot(slot) = argument else {
+            return false;
+        };
+        // Every row binds a different node or relationship here.
+        let distinct_rows = shapes.iter().all(|shape| match shape {
+            Shape::Node(node) => node == slot,
+            Shape::Expand { relationship, .. } | Shape::Edges { relationship, .. } => {
+                relationship == slot
+            }
+        });
+        pattern.slots().contains(slot) && (!distinct || distinct_rows)
+    };
+    if !items.iter().all(counts_rows) {
+        return None;
+    }
+    let returned = ir::NonEmptyString::new("count".to_owned()).expect("nonempty name");
     let plan = shapes
         .iter()
         .map(|shape| {
-            let traversals = items
-                .iter()
-                .map(|item| {
-                    let Expression::Aggregate {
-                        function: Aggregate::Count,
-                        argument,
-                        distinct,
-                    } = &item.expression
-                    else {
-                        return None;
-                    };
-                    // The extra predicate a counted property adds to its node.
-                    let counted = match argument.as_deref() {
-                        None => None,
-                        Some(Expression::Slot(slot)) => {
-                            // Every row binds a different node or relationship here.
-                            let distinct_rows = match shape {
-                                Shape::Node(node) => node == slot,
-                                Shape::Expand { relationship, .. }
-                                | Shape::Edges { relationship, .. } => relationship == slot,
-                            };
-                            if !pattern.slots().contains(slot) || (*distinct && !distinct_rows) {
-                                return None;
-                            }
-                            None
-                        }
-                        Some(Expression::Property(value, key)) if !distinct => {
-                            let Expression::Slot(slot) = value.as_ref() else {
-                                return None;
-                            };
-                            if !nodes.contains_key(slot) || key.starts_with('$') {
-                                return None;
-                            }
-                            Some((*slot, Predicate::is_not_null(key.clone())))
-                        }
-                        Some(_) => return None,
-                    };
-                    traversal(shape, &nodes, counted)
-                })
-                .collect::<Option<Vec<_>>>()?;
-            let batch = returns
-                .iter()
-                .zip(traversals)
-                .fold(
-                    helix_ast::batch::ReadBatch::new(),
-                    |batch, (name, count)| batch.var_as(name.as_ref(), count),
-                )
-                .returning(returns.iter().map(|name| name.as_ref().to_owned()));
+            let batch = helix_ast::batch::ReadBatch::new()
+                .var_as(returned.as_ref(), traversal(shape, &nodes))
+                .returning([returned.as_ref().to_owned()]);
             planning::plan_read_batch(&batch, ctx).ok()
         })
         .collect::<Option<Vec<_>>>()?
@@ -333,32 +318,22 @@ pub fn lower(query: &Query, ctx: &context::PlannerContext) -> Option<NativeCount
     plan.steps()
         .iter()
         .all(|step| matches!(&step.op, exec::ExecOp::Count { plan } if served(plan)))
-        .then_some(NativeCounts { plan, returns })
+        .then_some(NativeCounts { plan, returned })
 }
 
-/// The native count traversal of one item; `counted` adds a predicate to a node.
+/// The native count traversal of the rows of one shape.
 fn traversal(
     shape: &Shape,
     nodes: &BTreeMap<Slot, Node>,
-    counted: Option<(Slot, Predicate)>,
-) -> Option<helix_ast::traversal::Traversal<helix_ast::traversal::Terminal>> {
+) -> helix_ast::traversal::Traversal<helix_ast::traversal::Terminal> {
     let g = helix_ast::traversal::g;
-    let predicates = |slot: Slot| {
-        let mut predicates = nodes[&slot].predicates.clone();
-        predicates.extend(
-            counted
-                .iter()
-                .filter(|(counted, _)| *counted == slot)
-                .map(|(_, predicate)| predicate.clone()),
-        );
-        predicates
+    let filtered = |traversal: helix_ast::traversal::Traversal, slot: Slot| match &nodes[&slot]
+        .predicates[..]
+    {
+        [] => traversal,
+        [predicate] => traversal.where_(predicate.clone()),
+        predicates => traversal.where_(Predicate::and(predicates.to_vec())),
     };
-    let filtered =
-        |traversal: helix_ast::traversal::Traversal, slot: Slot| match &predicates(slot)[..] {
-            [] => traversal,
-            [predicate] => traversal.where_(predicate.clone()),
-            predicates => traversal.where_(Predicate::and(predicates.to_vec())),
-        };
     let source = |slot: Slot| {
         let source = match &nodes[&slot].label {
             Some(label) => g().n_with_label(label.clone()),
@@ -366,7 +341,7 @@ fn traversal(
         };
         filtered(source, slot)
     };
-    Some(match shape {
+    match shape {
         Shape::Node(slot) => source(*slot).count(),
         Shape::Expand {
             anchor,
@@ -383,8 +358,8 @@ fn traversal(
             } else {
                 anchor.in_e(kind.clone())
             };
-            if nodes[target].unconstrained() && counted.is_none() {
-                return Some(edges.count());
+            if nodes[target].unconstrained() {
+                return edges.count();
             }
             let reached = if *outgoing {
                 edges.out_n()
@@ -397,17 +372,11 @@ fn traversal(
             };
             filtered(reached, *target).count()
         }
-        Shape::Edges { kind, .. } => {
-            // A counted property of an unconstrained endpoint needs its node.
-            if counted.is_some() {
-                return None;
-            }
-            match kind {
-                Some(kind) => g().e_with_label(kind.clone()).count(),
-                None => g().e(helix_ast::graph::EdgeRef::All).count(),
-            }
-        }
-    })
+        Shape::Edges { kind, .. } => match kind {
+            Some(kind) => g().e_with_label(kind.clone()).count(),
+            None => g().e(helix_ast::graph::EdgeRef::All).count(),
+        },
+    }
 }
 
 fn flatten_and<'a>(expression: &'a Expression, out: &mut Vec<&'a Expression>) {

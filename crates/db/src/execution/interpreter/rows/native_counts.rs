@@ -1,5 +1,5 @@
-//! A leading MATCH and count projection answered by native count programs
-//! ([`r::NativeCounts`]): the counts fill the projection's cells of one row,
+//! A leading MATCH and count projection answered by a native count program
+//! ([`r::NativeCounts`]): its count fills every projection cell of one row,
 //! from which the remaining operators continue.
 use super::{memory::Rows, ExecutionContext, Result, RowBuffer};
 use crate::execution::interpreter::{ExecutionValue, ReturnedValue};
@@ -27,25 +27,27 @@ impl ExecutionContext<'_> {
         self.row_memory = budget;
         executed?;
         let mut returns = self.finish_returns(plan.executable_returns())?;
+        let returned = counts.returned();
+        let Some(ReturnedValue::Present(ExecutionValue::Count(count))) = returns.remove(returned)
+        else {
+            return Err(crate::HelixDbError::InvariantViolation(format!(
+                "native count {returned} returned no count"
+            ))
+            .into());
+        };
+        let count = i64::try_from(count).map_err(|_| {
+            crate::HelixDbError::InvariantViolation(format!(
+                "native count {count} exceeds the integer range"
+            ))
+        })?;
         let r::Operator::Project { items, .. } = &program.query().operators()[1] else {
             unreachable!("native counts answer a leading count projection");
         };
-        assert_eq!(
-            items.len(),
-            counts.returns().len(),
-            "one native count per projection item"
-        );
+        // Every item counts the MATCH's rows.
         let mut row = vec![r::Value::Null; width];
-        for (item, name) in items.iter().zip(counts.returns()) {
-            let Some(ReturnedValue::Present(ExecutionValue::Count(count))) = returns.remove(name)
-            else {
-                return Err(crate::HelixDbError::InvariantViolation(format!(
-                    "native count {name} returned no count"
-                ))
-                .into());
-            };
-            row[item.slot.0 as usize] = r::Value::Integer(i64::try_from(count).unwrap_or(i64::MAX));
-        }
+        items
+            .iter()
+            .for_each(|item| row[item.slot.0 as usize] = r::Value::Integer(count));
         let mut output = RowBuffer::new(self.row_budget())?;
         output.push_with(
             size_of::<r::Row>().saturating_add(width.saturating_mul(size_of::<r::Value>())),

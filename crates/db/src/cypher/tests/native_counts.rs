@@ -154,6 +154,21 @@ async fn lowered_counts_match_row_mode_native_and_sql() {
             Lowered::Always,
             json!([[68, 68, 68]]),
         ),
+        // One native count fills every item's cell, in any later order.
+        (
+            "MATCH (a:User)-[r:FOLLOWS]->(b) WITH count(r) AS x, count(*) AS y \
+             RETURN y + 1 AS next, x, y",
+            none.clone(),
+            Lowered::Always,
+            json!([[63, 62, 62]]),
+        ),
+        // A counted property differs from the row count: row mode.
+        (
+            "MATCH (n:User) RETURN count(n.k), count(*)",
+            none.clone(),
+            Lowered::Never,
+            json!([[6, 68]]),
+        ),
         (
             "MATCH (n) RETURN count(n)",
             none.clone(),

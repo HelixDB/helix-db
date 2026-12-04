@@ -35,22 +35,17 @@ fn context(indexed: bool) -> context::PlannerContext {
     context
 }
 
-/// The native count program of each item, or `None` when row mode answers.
+/// The steps of the one native count program, or `None` when row mode answers.
 fn counts(query: r::Query, context: &context::PlannerContext) -> Option<Vec<exec::ExecCountPlan>> {
     let plan = r::plan(query, context).unwrap();
     let counts = plan.native_counts()?;
-    let items = match &plan.query().operators()[1] {
-        r::Operator::Project { items, .. } => items.len(),
-        operator @ (r::Operator::Match { .. }
-        | r::Operator::Filter(_)
-        | r::Operator::Unwind { .. }
-        | r::Operator::Create(_)
-        | r::Operator::Update(_)
-        | r::Operator::Delete { .. }) => {
-            panic!("lowered counts follow a projection, not {operator:?}")
-        }
-    };
-    assert_eq!(counts.returns().len(), items);
+    let operator = &plan.query().operators()[1];
+    assert!(
+        matches!(operator, r::Operator::Project { .. }),
+        "lowered counts fill a projection, not {operator:?}"
+    );
+    // One count step fills every item.
+    assert_eq!(counts.plan().steps().len(), 1, "{counts:?}");
     // Explain shows the program that runs.
     let explained = serde_json::to_value(plan.explain()).unwrap();
     assert!(explained["native_counts"].is_object());
@@ -98,12 +93,19 @@ fn label_and_edge_type_counts_read_bitmap_cardinalities() {
             "{text}: {plans:?}"
         );
     }
+    // Items that count the same rows share one native count.
     let plans = cypher(
-        "MATCH (n:User) RETURN count(n) AS a, count(*) AS b",
+        "MATCH (n:User) RETURN count(n) AS a, count(*) AS b, count(DISTINCT n) AS c",
         &context,
     )
     .unwrap();
-    assert_eq!(plans.len(), 2);
+    assert!(
+        matches!(
+            plans.as_slice(),
+            [exec::ExecCountPlan::NodeLabelBitmap { .. }]
+        ),
+        "{plans:?}"
+    );
     for text in [
         "MATCH ()-[r:FOLLOWS]->() RETURN count(r)",
         "MATCH (a)<-[r:FOLLOWS]-(b) RETURN count(*)",
