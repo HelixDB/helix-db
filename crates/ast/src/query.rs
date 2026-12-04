@@ -206,6 +206,10 @@ impl<'de> Deserialize<'de> for QueryParamType {
 ///     Err(QueryError::EmptyObjectFields)
 /// ));
 /// assert!(matches!(
+///     ObjectFields::new([("", QueryParamType::String)]),
+///     Err(QueryError::EmptyObjectFieldName)
+/// ));
+/// assert!(matches!(
 ///     ObjectFields::new([("a", QueryParamType::I64), ("a", QueryParamType::Bool)]),
 ///     Err(QueryError::DuplicateObjectField(name)) if name == "a"
 /// ));
@@ -219,7 +223,8 @@ impl ObjectFields {
     ///
     /// # Errors
     ///
-    /// [`QueryError::EmptyObjectFields`] for no fields, and
+    /// [`QueryError::EmptyObjectFields`] for no fields,
+    /// [`QueryError::EmptyObjectFieldName`] for an empty field name, and
     /// [`QueryError::DuplicateObjectField`] for a name given twice.
     pub fn new(
         fields: impl IntoIterator<Item = (impl Into<String>, QueryParamType)>,
@@ -228,6 +233,9 @@ impl ObjectFields {
             .into_iter()
             .try_fold(BTreeMap::new(), |mut fields, (name, ty)| {
                 let name = name.into();
+                if name.is_empty() {
+                    return Err(QueryError::EmptyObjectFieldName);
+                }
                 match fields.contains_key(&name) {
                     true => Err(QueryError::DuplicateObjectField(name)),
                     false => {
@@ -526,6 +534,8 @@ pub enum QueryError {
     EventualWriteSearchConsistency,
     /// An object declaration must name at least one field.
     EmptyObjectFields,
+    /// An object parameter field name must not be empty.
+    EmptyObjectFieldName,
     /// An object declaration names a field twice.
     DuplicateObjectField(String),
     /// An object's fields do not match its declared fields.
@@ -598,6 +608,9 @@ impl std::fmt::Display for QueryError {
             ),
             Self::EmptyObjectFields => {
                 write!(f, "an object parameter type must declare at least one field")
+            }
+            Self::EmptyObjectFieldName => {
+                write!(f, "object parameter field name must not be empty")
             }
             Self::DuplicateObjectField(name) => {
                 write!(f, "object parameter field '{name}' is declared twice")
@@ -3200,6 +3213,10 @@ mod tests {
         assert!(matches!(
             ObjectFields::new(Vec::<(&str, QueryParamType)>::new()),
             Err(QueryError::EmptyObjectFields)
+        ));
+        assert!(matches!(
+            ObjectFields::new([("", QueryParamType::I64)]),
+            Err(QueryError::EmptyObjectFieldName)
         ));
         let fields =
             ObjectFields::new([("b", QueryParamType::I64), ("a", QueryParamType::Bool)]).unwrap();
