@@ -13,8 +13,17 @@ impl ExecutionContext<'_> {
         width: usize,
     ) -> Result<Rows> {
         let plan = counts.plan();
-        // The program runs under the native frontend's memory contract, whose
-        // legacy bitmap paths hold no row-budget reservation.
+        // The program runs outside the request's row budget, exactly as the
+        // same count runs on the native frontend. Its native count paths hold
+        // their id bitmaps unbudgeted and assert that none carries a
+        // reservation (`Bitmap::into_unbudgeted`), so they cannot run under the
+        // budget until they hold budgeted bitmaps. Until then:
+        // - `Limits::memory_bytes` does not bound the program;
+        // - `peak_memory_bytes` and `reads` leave it out, reporting only the
+        //   count row.
+        // The program holds the label, edge-type or index bitmaps it decodes,
+        // and a one-hop count streams adjacency from its anchor's bitmap. It
+        // holds no row or record per counted element, unlike row mode.
         let budget = self.row_memory.take();
         let executed = self
             .execute_steps(
