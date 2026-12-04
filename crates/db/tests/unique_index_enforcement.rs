@@ -8,6 +8,7 @@ use std::time::Duration;
 use db::config;
 use db::error::{ElementKind, HelixDbError};
 use db::{HelixDB, HelixDbSource};
+use helix_ast::expr::Predicate;
 use helix_ast::graph::NodeRef;
 use helix_ast::index::IndexSpec;
 use helix_ast::query::{QueryRequest, QueryValue};
@@ -26,15 +27,16 @@ fn memory(name: &str) -> HelixDbSource {
     }
 }
 
-/// Starts the unique `User.email` index build and returns its operation ID.
-async fn create_unique_index(db: &HelixDB) -> String {
+/// Starts the unique `User.<property>` index build and returns its
+/// operation ID.
+async fn create_unique_index(db: &HelixDB, property: &str) -> String {
     let receipt = db
         .query(QueryRequest::write(
             batch::write_batch()
                 .var_as(
                     "operation",
                     traversal::g().create_index_if_not_exists(IndexSpec::node_unique_equality(
-                        LABEL, "email",
+                        LABEL, property,
                     )),
                 )
                 .returning(["operation"]),
@@ -72,7 +74,7 @@ async fn finished(db: &HelixDB, operation_id: &str) -> String {
 
 async fn unique_db(name: &str) -> Arc<HelixDB> {
     let db = open(memory(name)).await;
-    let operation = create_unique_index(&db).await;
+    let operation = create_unique_index(&db, "email").await;
     assert_eq!(finished(&db, &operation).await, "succeeded");
     db
 }
@@ -316,7 +318,7 @@ async fn seeded(
     for email in emails {
         ids.push(add(&db, email).await.unwrap());
     }
-    let operation = create_unique_index(&db).await;
+    let operation = create_unique_index(&db, "email").await;
     match state {
         IndexState::Active => assert_eq!(step_to_end(&db, &operation).await, "succeeded"),
         IndexState::Building => loop {
@@ -516,6 +518,240 @@ async fn cypher_statements_commit_their_final_state_in_any_order() {
     }
 }
 
+/// Asserts `result` is a unique violation of `User.<property>` naming
+/// `existing` as the value's owner.
+fn assert_violation_of(
+    result: Result<impl std::fmt::Debug, HelixDbError>,
+    property: &str,
+    existing: u64,
+) {
+    assert!(
+        matches!(
+            &result,
+            Err(HelixDbError::UniqueConstraintViolation {
+                element: ElementKind::Node,
+                label,
+                property: violated,
+                existing_id,
+                ..
+            }) if label == LABEL && violated == property && *existing_id == existing
+        ),
+        "{property}: {result:?}"
+    );
+}
+
+/// One request that changes two unique properties of the label is judged
+/// by each property's final values: releases on either index land before
+/// claims on both. A node may take one user's email and another's handle
+/// before they move off, two users may swap both, and a duplicate handle
+/// fails the request even though its email is free, writing nothing.
+#[tokio::test]
+async fn one_batch_judges_two_unique_properties_by_their_final_state() {
+    let db = unique_db("unique-two-properties").await;
+    let operation = create_unique_index(&db, "handle").await;
+    assert_eq!(finished(&db, &operation).await, "succeeded");
+    let user = |email: &str, handle: &str| {
+        traversal::g().add_n(
+            LABEL,
+            vec![
+                ("email", PropertyInput::from(email)),
+                ("handle", PropertyInput::from(handle)),
+            ],
+        )
+    };
+    let set = |id: u64, property: &str, value: &str| {
+        traversal::g()
+            .n(NodeRef::id(id))
+            .set_property(property, value)
+    };
+    let run = |writes: batch::WriteBatch, returned: &'static [&'static str]| {
+        db.query(QueryRequest::write(
+            writes.returning(returned.iter().copied()),
+        ))
+    };
+    let seeded = run(
+        batch::write_batch()
+            .var_as("a", user("a@x", "ha"))
+            .var_as("b", user("b@x", "hb")),
+        &["a", "b"],
+    )
+    .await
+    .unwrap();
+    let [a, b] = ["a", "b"].map(|name| seeded[name][0]["$id"].as_u64().unwrap());
+
+    let created = run(
+        batch::write_batch()
+            .var_as("c", user("a@x", "hb"))
+            .var_as("a_moves", set(a, "email", "a2@x"))
+            .var_as("b_moves", set(b, "handle", "hb2")),
+        &["c"],
+    )
+    .await
+    .unwrap();
+    let c = created["c"][0]["$id"].as_u64().unwrap();
+    run(
+        batch::write_batch()
+            .var_as("a_email", set(a, "email", "a@x"))
+            .var_as("a_handle", set(a, "handle", "hb"))
+            .var_as("c_email", set(c, "email", "a2@x"))
+            .var_as("c_handle", set(c, "handle", "ha")),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_violation_of(
+        run(
+            batch::write_batch()
+                .var_as("d", user("d@x", "hb2"))
+                .var_as("b_moves", set(b, "email", "b2@x")),
+            &[],
+        )
+        .await,
+        "handle",
+        b,
+    );
+
+    assert_eq!(
+        owners_of(&db, "email").await,
+        BTreeMap::from([
+            ("a2@x".to_owned(), vec![c]),
+            ("a@x".to_owned(), vec![a]),
+            ("b@x".to_owned(), vec![b]),
+        ])
+    );
+    assert_eq!(
+        owners_of(&db, "handle").await,
+        BTreeMap::from([
+            ("ha".to_owned(), vec![c]),
+            ("hb".to_owned(), vec![a]),
+            ("hb2".to_owned(), vec![b]),
+        ])
+    );
+    for (email, handle, property, owner) in [
+        ("a@x", "fresh", "email", a),
+        ("a2@x", "fresh", "email", c),
+        ("fresh@x", "hb2", "handle", b),
+    ] {
+        assert_violation_of(
+            run(batch::write_batch().var_as("d", user(email, handle)), &[]).await,
+            property,
+            owner,
+        );
+    }
+}
+
+/// A node leaving the label frees its value for another node in the same
+/// request, whichever comes first, while the index is Active or building;
+/// moving it back into the label then claims the value again and fails.
+#[tokio::test]
+async fn a_node_leaving_the_label_frees_its_value_in_one_batch() {
+    for state in [IndexState::Active, IndexState::Building] {
+        let (db, operation, ids) =
+            seeded("unique-relabel", state, &["left@x", "left-first@x"]).await;
+        let [left, left_first] = ids[..] else {
+            unreachable!("two users were seeded")
+        };
+        let user =
+            |email: &str| traversal::g().add_n(LABEL, vec![("email", PropertyInput::from(email))]);
+        let relabel = |id: u64, label: &str| {
+            traversal::g()
+                .n(NodeRef::id(id))
+                .set_property("$label", label)
+        };
+        let mut added = BTreeMap::new();
+        for (email, writes) in [
+            (
+                "left@x",
+                batch::write_batch()
+                    .var_as("user", user("left@x"))
+                    .var_as("left", relabel(left, "Former")),
+            ),
+            (
+                "left-first@x",
+                batch::write_batch()
+                    .var_as("left", relabel(left_first, "Former"))
+                    .var_as("user", user("left-first@x")),
+            ),
+        ] {
+            let created = db
+                .query(QueryRequest::write(writes.returning(["user"])))
+                .await
+                .unwrap_or_else(|error| panic!("{state:?}: {email}: {error}"));
+            added.insert(email, created["user"][0]["$id"].as_u64().unwrap());
+        }
+        let expected = BTreeMap::from([
+            ("left-first@x".to_owned(), vec![added["left-first@x"]]),
+            ("left@x".to_owned(), vec![added["left@x"]]),
+        ]);
+        assert_eq!(owners_of(&db, "email").await, expected, "{state:?}");
+        if matches!(state, IndexState::Building) {
+            assert_eq!(step_to_end(&db, &operation).await, "succeeded");
+            assert_eq!(owners_of(&db, "email").await, expected);
+        }
+        assert_violation_of(
+            db.query(QueryRequest::write(
+                batch::write_batch()
+                    .var_as("back", relabel(left, LABEL))
+                    .returning(Vec::<String>::new()),
+            ))
+            .await,
+            "email",
+            added["left@x"],
+        );
+        assert_eq!(owners_of(&db, "email").await, expected, "{state:?}");
+    }
+}
+
+/// Writes are judged together only within one flush. An index read between
+/// two writes flushes the first on its own, so a request that takes a value
+/// and then deletes its owner fails when an index read sits between the
+/// two, and commits when the read comes after both.
+#[tokio::test]
+async fn an_index_read_between_two_writes_judges_the_first_alone() {
+    let db = unique_db("unique-read-splits-flush").await;
+    let held = add(&db, "held@x").await.unwrap();
+    let user = || traversal::g().add_n(LABEL, vec![("email", PropertyInput::from("held@x"))]);
+    let read = || {
+        traversal::g()
+            .n_with_label_where(LABEL, Predicate::eq("email", "other@x"))
+            .id()
+    };
+    let delete = || traversal::g().n(NodeRef::id(held)).drop();
+    assert_violation_of(
+        db.query(QueryRequest::write(
+            batch::write_batch()
+                .var_as("user", user())
+                .var_as("read", read())
+                .var_as("gone", delete())
+                .returning(Vec::<String>::new()),
+        ))
+        .await,
+        "email",
+        held,
+    );
+    assert_eq!(
+        owners_of(&db, "email").await,
+        BTreeMap::from([("held@x".to_owned(), vec![held])])
+    );
+    let created = db
+        .query(QueryRequest::write(
+            batch::write_batch()
+                .var_as("user", user())
+                .var_as("gone", delete())
+                .var_as("read", read())
+                .returning(["user"]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        owners_of(&db, "email").await,
+        BTreeMap::from([(
+            "held@x".to_owned(),
+            vec![created["user"][0]["$id"].as_u64().unwrap()]
+        )])
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn concurrent_inserts_admit_one_owner() {
     let db = unique_db("unique-concurrent-insert").await;
@@ -566,7 +802,7 @@ async fn reopened_database_keeps_enforcing() {
     };
     {
         let db = open(source()).await;
-        let operation = create_unique_index(&db).await;
+        let operation = create_unique_index(&db, "email").await;
         assert_eq!(finished(&db, &operation).await, "succeeded");
         add(&db, "a@x").await.unwrap();
         db.close().await.unwrap();
@@ -583,7 +819,7 @@ async fn build_rejects_existing_duplicates() {
     let db = open(memory("unique-build-existing")).await;
     add(&db, "a@x").await.unwrap();
     add(&db, "a@x").await.unwrap();
-    let operation = create_unique_index(&db).await;
+    let operation = create_unique_index(&db, "email").await;
     assert_ne!(finished(&db, &operation).await, "succeeded");
     // A failed build enforces nothing, so later writes stay unconstrained.
     add(&db, "b@x").await.unwrap();
@@ -597,7 +833,7 @@ async fn writes_during_the_build_never_leave_an_active_index_with_duplicates() {
             add(&db, &format!("seed-{seed}@x")).await.unwrap();
         }
         add(&db, "a@x").await.unwrap();
-        let operation = create_unique_index(&db).await;
+        let operation = create_unique_index(&db, "email").await;
         let mut writers = tokio::task::JoinSet::new();
         for _ in 0..4 {
             let db = Arc::clone(&db);
@@ -622,7 +858,7 @@ async fn writes_during_the_build_never_leave_an_active_index_with_duplicates() {
 async fn duplicates_are_rejected_while_the_index_builds() {
     let db = open(memory("unique-while-building")).await;
     seed(&db, "seed", 2_000).await;
-    let operation = create_unique_index(&db).await;
+    let operation = create_unique_index(&db, "email").await;
     add(&db, "a@x").await.unwrap();
     assert_violation(add(&db, "a@x").await);
     assert_eq!(finished(&db, &operation).await, "succeeded");
@@ -636,7 +872,7 @@ async fn a_blocked_build_keeps_rejecting_duplicates_of_claimed_values() {
     add(&db, "b@x").await.unwrap();
     add(&db, "a@x").await.unwrap();
     add(&db, "a@x").await.unwrap();
-    let operation = create_unique_index(&db).await;
+    let operation = create_unique_index(&db, "email").await;
     assert_eq!(finished(&db, &operation).await, "blocked");
     // The scan claimed b@x before it met the pre-existing duplicate.
     assert_violation(add(&db, "b@x").await);
@@ -717,7 +953,7 @@ async fn build_finishes_under_steady_writes() {
             writes
         })
     };
-    let operation = create_unique_index(&db).await;
+    let operation = create_unique_index(&db, "email").await;
     let outcome = tokio::time::timeout(Duration::from_secs(60), finished(&db, &operation)).await;
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     writer.await.unwrap();
@@ -733,7 +969,7 @@ async fn moving_a_value_to_a_later_node_mid_build_does_not_block() {
             add(&db, &format!("seed-{seed}@x")).await.unwrap();
         }
         let high = add(&db, "z@x").await.unwrap();
-        let operation = create_unique_index(&db).await;
+        let operation = create_unique_index(&db, "email").await;
         tokio::time::sleep(Duration::from_millis(round * 2)).await;
         // A write racing one of the build's transactions may lose with a
         // retryable conflict; the move only has to land.

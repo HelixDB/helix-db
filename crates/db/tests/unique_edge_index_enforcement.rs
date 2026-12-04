@@ -755,22 +755,17 @@ enum IndexState {
 }
 
 /// Seeds two accounts and one edge between them per key on a stepped
-/// store, then steps its unique index to `state`. Returns the store, the
-/// index operation, the two accounts and the seeded edge IDs.
-async fn seeded(
-    name: &str,
-    state: IndexState,
-    keys: &[&str],
-) -> (Arc<HelixDB>, String, (u64, u64), Vec<u64>) {
-    let db = stepped(&format!("{name}-{state:?}")).await;
-    let (a, b) = (node(&db).await, node(&db).await);
+/// store, then steps its unique index to `state`. Returns the index
+/// operation, the two accounts and the seeded edge IDs.
+async fn seeded(db: &HelixDB, state: IndexState, keys: &[&str]) -> (String, (u64, u64), Vec<u64>) {
+    let (a, b) = (node(db).await, node(db).await);
     let mut ids = Vec::with_capacity(keys.len());
     for key in keys {
-        ids.push(add(&db, a, b, key).await.unwrap());
+        ids.push(add(db, a, b, key).await.unwrap());
     }
-    let operation = create_unique_index(&db).await;
+    let operation = create_unique_index(db).await;
     match state {
-        IndexState::Active => assert_eq!(step_to_end(&db, &operation).await, "succeeded"),
+        IndexState::Active => assert_eq!(step_to_end(db, &operation).await, "succeeded"),
         IndexState::Building => loop {
             let status = db
                 .query(QueryRequest::read(
@@ -789,7 +784,7 @@ async fn seeded(
             );
         },
     }
-    (db, operation, (a, b), ids)
+    (operation, (a, b), ids)
 }
 
 /// Steps a stepped store's index operation until no work remains and
@@ -805,8 +800,9 @@ async fn step_to_end(db: &HelixDB, operation_id: &str) -> String {
 #[tokio::test]
 async fn one_batch_commits_its_final_state_in_any_order() {
     for state in [IndexState::Active, IndexState::Building] {
-        let (db, operation, (a, b), ids) = seeded(
-            "unique-edge-final-state",
+        let db = stepped(&format!("unique-edge-final-state-{state:?}")).await;
+        let (operation, (a, b), ids) = seeded(
+            &db,
             state,
             &[
                 "add-drop", "move", "swap-1", "swap-2", "drop-add", "released",
@@ -906,12 +902,8 @@ async fn one_batch_commits_its_final_state_in_any_order() {
 #[tokio::test]
 async fn cypher_statements_commit_their_final_state_in_any_order() {
     for state in [IndexState::Active, IndexState::Building] {
-        let (db, operation, _, ids) = seeded(
-            "unique-edge-cypher-final-state",
-            state,
-            &["cy-old", "cy-1", "cy-2", "cy-taken"],
-        )
-        .await;
+        let db = stepped(&format!("unique-edge-cypher-final-state-{state:?}")).await;
+        let (operation, _, ids) = seeded(&db, state, &["cy-old", "cy-1", "cy-2", "cy-taken"]).await;
         let [old, first, second, taken] = ids[..] else {
             unreachable!("four edges were seeded")
         };
@@ -959,6 +951,140 @@ async fn cypher_statements_commit_their_final_state_in_any_order() {
             assert_eq!(step_to_end(&db, &operation).await, "succeeded");
             assert_eq!(keys(&db).await, owners);
         }
+    }
+}
+
+/// One request that changes a unique node index and a unique edge index is
+/// judged by each one's final values, with the edge index Active or
+/// building.
+/// Deleting an account frees its handle and, through the edges the delete
+/// takes with it, their keys, even after the request claimed both, and a
+/// duplicate on either index fails the whole request.
+#[tokio::test]
+async fn one_batch_judges_node_and_edge_unique_indexes_by_their_final_state() {
+    for state in [IndexState::Active, IndexState::Building] {
+        let db = stepped(&format!("unique-edge-and-node-{state:?}")).await;
+        let handles = ddl(
+            &db,
+            traversal::g()
+                .create_index_if_not_exists(IndexSpec::node_unique_equality("Account", "handle")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(step_to_end(&db, &handles).await, "succeeded");
+        let (operation, (a, b), ids) = seeded(&db, state, &["paid"]).await;
+        let [paid] = ids[..] else {
+            unreachable!("one edge was seeded")
+        };
+        let set_handle = |id: u64, handle: &str| {
+            traversal::g()
+                .n(NodeRef::id(id))
+                .set_property("handle", handle)
+        };
+        let run = |writes: batch::WriteBatch, returned: &'static [&'static str]| {
+            db.query(QueryRequest::write(
+                writes.returning(returned.iter().copied()),
+            ))
+        };
+        run(
+            batch::write_batch()
+                .var_as("a", set_handle(a, "a"))
+                .var_as("b", set_handle(b, "b")),
+            &[],
+        )
+        .await
+        .unwrap();
+        let account = |handle: &str| {
+            traversal::g().add_n("Account", vec![("handle", PropertyInput::from(handle))])
+        };
+        let created = run(
+            batch::write_batch()
+                .var_as("c", account("a"))
+                .var_as(
+                    "edge",
+                    traversal::g()
+                        .n(NodeRef::var("c"))
+                        .add_e(
+                            LABEL,
+                            NodeRef::id(b),
+                            vec![(KEY, PropertyInput::from("paid"))],
+                        )
+                        .id(),
+                )
+                .var_as("gone", traversal::g().n(NodeRef::id(a)).drop()),
+            &["c", "edge"],
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{state:?}: {error}"));
+        let c = created["c"][0]["$id"].as_u64().unwrap();
+        let edge = created["edge"][0].as_u64().unwrap();
+        for (writes, element, existing) in [
+            (
+                batch::write_batch()
+                    .var_as("d", account("a"))
+                    .var_as("edge", add_edge(b, c, Some("fresh"))),
+                ElementKind::Node,
+                c,
+            ),
+            (
+                batch::write_batch()
+                    .var_as("d", account("fresh"))
+                    .var_as("edge", add_edge(c, b, Some("paid"))),
+                ElementKind::Edge,
+                edge,
+            ),
+        ] {
+            let result = run(writes, &[]).await;
+            assert!(
+                matches!(
+                    &result,
+                    Err(HelixDbError::UniqueConstraintViolation {
+                        element: violated,
+                        existing_id,
+                        ..
+                    }) if *violated == element && *existing_id == existing
+                ),
+                "{state:?}: {result:?}"
+            );
+        }
+
+        let expected = BTreeMap::from([("paid".to_owned(), vec![edge])]);
+        assert_ne!(edge, paid);
+        assert_eq!(keys(&db).await, expected, "{state:?}");
+        if matches!(state, IndexState::Building) {
+            assert_eq!(step_to_end(&db, &operation).await, "succeeded");
+            assert_eq!(keys(&db).await, expected);
+        }
+        let accounts = db
+            .query(QueryRequest::read(
+                batch::read_batch()
+                    .var_as(
+                        "accounts",
+                        traversal::g()
+                            .n_with_label("Account")
+                            .value_map(Some(vec!["$id", "handle"])),
+                    )
+                    .returning(["accounts"]),
+            ))
+            .await
+            .unwrap();
+        let mut handles = accounts["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["handle"].as_str().unwrap().to_owned(),
+                    row["$id"].as_u64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        handles.sort_unstable();
+        assert_eq!(
+            handles,
+            vec![("a".to_owned(), c), ("b".to_owned(), b)],
+            "{state:?}"
+        );
     }
 }
 

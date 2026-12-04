@@ -14611,15 +14611,41 @@ mod tests {
     /// One entity's email before and after a change; `None` is no row.
     type EmailChange<'a> = (u64, Option<&'a str>, Option<&'a str>);
 
-    /// Commits `changes` in order as one write whose secondary maintenance
-    /// flushes once, at commit, as a request that reads no index between
-    /// them does, and records its build deltas in `driver`'s ledgers.
+    /// [`mutate_rows_in_one_flush`] over `User` rows holding one email.
     async fn mutate_sources_in_one_flush(
         db: &Db,
         driver: &SecondaryIndexDriver,
         scope: DataScope,
         kind: IndexElementKind,
         changes: &[EmailChange<'_>],
+    ) -> Result<()> {
+        let rows = changes
+            .iter()
+            .map(|&(entity_id, before, after)| {
+                (
+                    entity_id,
+                    before.map(user_properties).unwrap_or_default(),
+                    after.map(user_properties).unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>();
+        mutate_rows_in_one_flush(db, driver, scope, kind, &rows).await
+    }
+
+    /// One entity's row before and after a change; an empty row is no row.
+    type RowChange = (u64, Vec<Property>, Vec<Property>);
+
+    /// Commits `changes` in order as one write whose secondary maintenance
+    /// flushes once, at commit, as a request that reads no index between
+    /// them does, and records its build deltas in `driver`'s ledgers. A
+    /// change to an existing row edits one property at a time, as a
+    /// request's SET items do.
+    async fn mutate_rows_in_one_flush(
+        db: &Db,
+        driver: &SecondaryIndexDriver,
+        scope: DataScope,
+        kind: IndexElementKind,
+        changes: &[RowChange],
     ) -> Result<()> {
         use crate::index_lifecycle::{graph_mutation, mutation_catalog};
 
@@ -14635,51 +14661,73 @@ mod tests {
                 .collect(),
         );
         let mut runtime = SecondaryMutationRuntime::default();
-        for &(entity_id, before, after) in changes {
+        for (entity_id, before, after) in changes {
             let entity = match kind {
-                IndexElementKind::Node => graph_mutation::GraphEntity::node(entity_id),
-                IndexElementKind::Edge => graph_mutation::GraphEntity::edge(entity_id),
+                IndexElementKind::Node => graph_mutation::GraphEntity::node(*entity_id),
+                IndexElementKind::Edge => graph_mutation::GraphEntity::edge(*entity_id),
             };
-            let row = |email| graph_mutation::CanonicalPropertyRow::new(user_properties(email));
-            let transition = match (before, after) {
-                (None, Some(after)) => {
-                    graph_mutation::GraphMutationTransition::create(scope, entity, row(after))
-                }
-                (Some(before), None) => {
-                    graph_mutation::GraphMutationTransition::delete(scope, entity, row(before))
-                }
-                (Some(before), Some(after)) => {
-                    let graph_mutation::PropertyEditOutcome::Changed(transition) =
-                        graph_mutation::GraphMutationTransition::edit(
-                            scope,
-                            entity,
-                            row(before),
-                            graph_mutation::PropertyEdit::set(Property::string("email", after)),
-                        )
-                    else {
-                        panic!("a fixture change changes its email");
-                    };
-                    transition
-                }
-                (None, None) => panic!("a fixture change has a row before or after it"),
+            let row = |properties: &[Property]| {
+                graph_mutation::CanonicalPropertyRow::new(properties.to_vec())
             };
-            runtime.collect(scope, &mutations, &routes, &transition)?;
-            let before = before.map(user_properties).unwrap_or_default();
-            let after = after.map(user_properties).unwrap_or_default();
+            let transitions = match (before.is_empty(), after.is_empty()) {
+                (true, false) => vec![graph_mutation::GraphMutationTransition::create(
+                    scope,
+                    entity,
+                    row(after),
+                )],
+                (false, true) => vec![graph_mutation::GraphMutationTransition::delete(
+                    scope,
+                    entity,
+                    row(before),
+                )],
+                (false, false) => {
+                    let edits = after
+                        .iter()
+                        .cloned()
+                        .map(graph_mutation::PropertyEdit::set)
+                        .chain(
+                            before
+                                .iter()
+                                .filter(|old| after.iter().all(|new| new.name != old.name))
+                                .map(|old| graph_mutation::PropertyEdit::remove(old.name.as_str())),
+                        );
+                    let mut current = row(before);
+                    let mut transitions = Vec::new();
+                    for edit in edits {
+                        match graph_mutation::GraphMutationTransition::edit(
+                            scope, entity, current, edit,
+                        ) {
+                            graph_mutation::PropertyEditOutcome::Unchanged(unchanged) => {
+                                current = unchanged;
+                            }
+                            graph_mutation::PropertyEditOutcome::Changed(transition) => {
+                                current = transition.after().expect("an edit leaves a row").clone();
+                                transitions.push(transition);
+                            }
+                        }
+                    }
+                    assert!(!transitions.is_empty(), "a fixture change changes its row");
+                    transitions
+                }
+                (true, true) => panic!("a fixture change has a row before or after it"),
+            };
+            for transition in &transitions {
+                runtime.collect(scope, &mutations, &routes, transition)?;
+            }
             crate::index_lifecycle::label_source::testing::stage_labels(
                 &transaction,
                 scope,
                 kind,
-                entity_id,
-                &before,
-                &after,
+                *entity_id,
+                before,
+                after,
             )
             .await;
-            let key = source_key(scope, kind, entity_id);
+            let key = source_key(scope, kind, *entity_id);
             if after.is_empty() {
                 transaction.delete(key)?;
             } else {
-                transaction.put(key, encode_properties(&after))?;
+                transaction.put(key, encode_properties(after))?;
             }
         }
         runtime.prepare(&transaction, &mutations).await?;
@@ -15009,6 +15057,219 @@ mod tests {
             )
             .await;
             db.close().await.expect("secondary test database closes");
+        }
+    }
+
+    /// One flush that changes two unique targets releases on both before it
+    /// claims on either, and judges each by its own final state, whichever
+    /// of them builds or is Active. An entity may take one entity's email
+    /// and another's handle before they move off, two entities may swap
+    /// both, a delete frees both its keys for two other entities, and a key
+    /// released on one target frees nothing on the other.
+    #[tokio::test]
+    async fn a_unique_flush_judges_each_target_by_its_final_state() {
+        /// An entity's email and handle; `None` is no row.
+        type Values = Option<(&'static str, &'static str)>;
+        /// One entity's values before and after a change.
+        type Change = (u64, Values, Values);
+        /// What the flush must do: commit, leaving each entity's email and
+        /// handle, or fail as a duplicate of `property`.
+        #[derive(Debug, Clone, Copy)]
+        enum Outcome {
+            Commits(&'static [(u64, &'static str, &'static str)]),
+            Rejects {
+                property: &'static str,
+                existing: u64,
+                attempted: u64,
+            },
+        }
+        let row = |(email, handle): (&str, &str)| {
+            vec![
+                Property::string("$label", "User"),
+                Property::string("email", email),
+                Property::string("handle", handle),
+            ]
+        };
+        let scenarios: [(&str, &[Change], Outcome); 4] = [
+            (
+                "take one entity's email and another's handle before both move off",
+                &[
+                    (2, None, Some(("a", "hb"))),
+                    (0, Some(("a", "ha")), Some(("a2", "ha"))),
+                    (1, Some(("b", "hb")), Some(("b", "hb2"))),
+                ],
+                Outcome::Commits(&[(0, "a2", "ha"), (1, "b", "hb2"), (2, "a", "hb")]),
+            ),
+            (
+                "swap both values",
+                &[
+                    (0, Some(("a", "ha")), Some(("b", "hb"))),
+                    (1, Some(("b", "hb")), Some(("a", "ha"))),
+                ],
+                Outcome::Commits(&[(0, "b", "hb"), (1, "a", "ha")]),
+            ),
+            (
+                "a delete frees both keys for two entities",
+                &[
+                    (2, None, Some(("a", "h2"))),
+                    (3, None, Some(("e3", "ha"))),
+                    (0, Some(("a", "ha")), None),
+                ],
+                Outcome::Commits(&[(1, "b", "hb"), (2, "a", "h2"), (3, "e3", "ha")]),
+            ),
+            (
+                "a key released on one target frees nothing on the other",
+                &[
+                    (0, Some(("a", "ha")), Some(("a2", "ha"))),
+                    (2, None, Some(("a", "ha"))),
+                ],
+                Outcome::Rejects {
+                    property: "handle",
+                    existing: 0,
+                    attempted: 2,
+                },
+            ),
+        ];
+        let states = [
+            (UniqueIndexState::Building, UniqueIndexState::Building),
+            (UniqueIndexState::Active, UniqueIndexState::Active),
+            (UniqueIndexState::Building, UniqueIndexState::Active),
+            (UniqueIndexState::Active, UniqueIndexState::Building),
+        ];
+        for kind in [IndexElementKind::Node, IndexElementKind::Edge] {
+            let definitions = ["email", "handle"].map(|property| {
+                validated(
+                    match kind {
+                        IndexElementKind::Node => {
+                            SecondaryIndexDefinition::node_unique_equality("User", property)
+                        }
+                        IndexElementKind::Edge => {
+                            SecondaryIndexDefinition::edge_unique_equality("User", property)
+                        }
+                    }
+                    .expect("unique definition"),
+                )
+            });
+            for (email_state, handle_state) in states {
+                for (name, changes, outcome) in scenarios {
+                    let context = format!("{kind:?} {email_state:?}/{handle_state:?}: {name}");
+                    let db =
+                        build_test_db("secondary-unique-two-target-flush", &definitions[0]).await;
+                    let scope = DataScope::LegacyUnscoped;
+                    let mut sources = BTreeMap::new();
+                    for (entity_id, values) in [(0, ("a", "ha")), (1, ("b", "hb"))] {
+                        let properties = row(values);
+                        put_source(&db, scope, kind, entity_id, &properties).await;
+                        sources.insert(entity_id, properties);
+                    }
+                    let driver = SecondaryIndexDriver::new(Arc::new(IndexScopeGates::default()));
+                    let mut claim_sequence = 1;
+                    let mut builds = Vec::new();
+                    for definition in &definitions {
+                        builds.push(create_build(&db, scope, definition, 1).await);
+                    }
+                    for ((operation_id, _, _), state) in
+                        builds.iter().zip([email_state, handle_state])
+                    {
+                        match state {
+                            UniqueIndexState::Building => {
+                                drive_until_catch_up(
+                                    &db,
+                                    &driver,
+                                    *operation_id,
+                                    &mut claim_sequence,
+                                )
+                                .await;
+                            }
+                            UniqueIndexState::Active => assert_eq!(
+                                drive_to_terminal(&db, &driver, *operation_id, &mut claim_sequence)
+                                    .await,
+                                CommittedOperationStep::Completed,
+                                "{context}"
+                            ),
+                        }
+                    }
+
+                    let rows = changes
+                        .iter()
+                        .map(|&(entity_id, before, after)| {
+                            (
+                                entity_id,
+                                before.map(row).unwrap_or_default(),
+                                after.map(row).unwrap_or_default(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let result = mutate_rows_in_one_flush(&db, &driver, scope, kind, &rows).await;
+                    match outcome {
+                        Outcome::Commits(values) => {
+                            result.unwrap_or_else(|error| panic!("{context}: {error:?}"));
+                            sources = values
+                                .iter()
+                                .map(|&(entity_id, email, handle)| {
+                                    (entity_id, row((email, handle)))
+                                })
+                                .collect();
+                        }
+                        Outcome::Rejects {
+                            property,
+                            existing,
+                            attempted,
+                        } => assert!(
+                            matches!(
+                                &result,
+                                Err(HelixDbError::UniqueConstraintViolation {
+                                    property: violated,
+                                    existing_id,
+                                    attempted_id,
+                                    ..
+                                }) if violated == property
+                                    && *existing_id == existing
+                                    && *attempted_id == attempted
+                            ),
+                            "{context}: {result:?}"
+                        ),
+                    }
+                    let holders = sources
+                        .iter()
+                        .map(|(entity_id, properties)| (*entity_id, properties.as_slice()))
+                        .collect::<Vec<_>>();
+                    for (definition, (operation_id, index_id, generation)) in
+                        definitions.iter().zip(&builds)
+                    {
+                        assert_unique_claims(
+                            &db,
+                            scope,
+                            definition,
+                            *index_id,
+                            *generation,
+                            &holders,
+                        )
+                        .await;
+                        if !matches!(
+                            read_index(&db, scope, definition).await.state(),
+                            IndexStateV2::Active { .. }
+                        ) {
+                            assert_eq!(
+                                drive_to_terminal(&db, &driver, *operation_id, &mut claim_sequence)
+                                    .await,
+                                CommittedOperationStep::Completed,
+                                "{context}"
+                            );
+                        }
+                        assert_generation_equals_source(
+                            &db,
+                            scope,
+                            definition,
+                            *index_id,
+                            *generation,
+                            &sources,
+                        )
+                        .await;
+                    }
+                    db.close().await.expect("secondary test database closes");
+                }
+            }
         }
     }
 
