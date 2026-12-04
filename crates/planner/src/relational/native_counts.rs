@@ -103,19 +103,16 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct NativeCounts {
     plan: exec::ExecutablePlan,
-    returned: ir::NonEmptyString,
 }
 
 impl NativeCounts {
-    /// The native program. Its only returned variable is [`Self::returned`].
+    /// The native program's only returned variable: the count that fills
+    /// every item of the query's second operator.
+    pub const RETURNED: &str = "count";
+
+    /// The native program. Its only returned variable is [`Self::RETURNED`].
     pub fn plan(&self) -> &exec::ExecutablePlan {
         &self.plan
-    }
-
-    /// The returned count variable, the value of every item of the query's
-    /// second operator.
-    pub fn returned(&self) -> &ir::NonEmptyString {
-        &self.returned
     }
 }
 
@@ -303,13 +300,12 @@ pub fn lower(query: &Query, ctx: &context::PlannerContext) -> Option<NativeCount
     if !items.iter().all(counts_rows) {
         return None;
     }
-    let returned = ir::NonEmptyString::new("count".to_owned()).expect("nonempty name");
     let plan = shapes
         .iter()
         .map(|shape| {
             let batch = helix_ast::batch::ReadBatch::new()
-                .var_as(returned.as_ref(), traversal(shape, &nodes))
-                .returning([returned.as_ref().to_owned()]);
+                .var_as(NativeCounts::RETURNED, traversal(shape, &nodes))
+                .returning([NativeCounts::RETURNED]);
             planning::plan_read_batch(&batch, ctx).ok()
         })
         .collect::<Option<Vec<_>>>()?
@@ -327,7 +323,7 @@ pub fn lower(query: &Query, ctx: &context::PlannerContext) -> Option<NativeCount
     plan.steps()
         .iter()
         .all(|step| matches!(&step.op, exec::ExecOp::Count { plan } if served(plan)))
-        .then_some(NativeCounts { plan, returned })
+        .then_some(NativeCounts { plan })
 }
 
 /// The native count traversal of the rows of one shape.

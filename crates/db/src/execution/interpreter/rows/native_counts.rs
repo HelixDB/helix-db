@@ -36,12 +36,12 @@ impl ExecutionContext<'_> {
         self.row_memory = budget;
         executed?;
         let mut returns = self.finish_returns(plan.executable_returns())?;
-        let returned = counts.returned();
-        let Some(ReturnedValue::Present(ExecutionValue::Count(count))) = returns.remove(returned)
+        let Some(ReturnedValue::Present(ExecutionValue::Count(count))) =
+            returns.remove(r::NativeCounts::RETURNED)
         else {
-            return Err(crate::HelixDbError::InvariantViolation(format!(
-                "native count {returned} returned no count"
-            ))
+            return Err(crate::HelixDbError::InvariantViolation(
+                "native count program returned no count".to_owned(),
+            )
             .into());
         };
         let count = i64::try_from(count).map_err(|_| {

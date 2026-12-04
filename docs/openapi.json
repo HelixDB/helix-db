@@ -2545,17 +2545,12 @@
             "type": "object",
             "additionalProperties": false,
             "required": [
-              "plan",
-              "returned"
+              "plan"
             ],
             "properties": {
               "plan": {
                 "type": "object",
-                "description": "The native count program."
-              },
-              "returned": {
-                "type": "string",
-                "description": "The program's returned count variable, the value of every projection item."
+                "description": "The native count program. It returns one variable, `count`, the value of every projection item."
               }
             },
             "description": "Present when a count query runs as a native count program instead of operators 0 and 1. Omitted otherwise."
