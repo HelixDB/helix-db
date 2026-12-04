@@ -1815,6 +1815,36 @@ async fn duplicate_unique_values_are_definitive_conflicts_on_every_transport() {
         .unwrap();
         assert_eq!(body["error"], "unique_constraint_violation");
         assert_eq!(body["retryable"], false);
+        let message = body["msg"].as_str().unwrap();
+        assert!(!message.contains("taken@example.com"), "{message}");
+        // The failed statement rolls back whole, endpoint nodes included.
+        let nodes = || async {
+            let counted = match element {
+                helix_planner::catalog::ElementKind::Node => {
+                    traversal::g().n_with_label("User").count()
+                }
+                helix_planner::catalog::ElementKind::Edge => {
+                    traversal::g().n_with_label("Account").count()
+                }
+            };
+            db.query(QueryRequest::read(
+                batch::read_batch()
+                    .var_as("count", counted)
+                    .returning(["count"]),
+            ))
+            .await
+            .unwrap()["count"]
+                .clone()
+        };
+        let committed_nodes = match element {
+            helix_planner::catalog::ElementKind::Node => 1,
+            helix_planner::catalog::ElementKind::Edge => 2,
+        };
+        assert_eq!(
+            nodes().await,
+            serde_json::json!(committed_nodes),
+            "{element}"
+        );
 
         let mut grpc = GrpcAdapter::start(Arc::clone(&db)).await;
         let status = grpc
@@ -1830,6 +1860,16 @@ async fn duplicate_unique_values_are_definitive_conflicts_on_every_transport() {
         assert_eq!(
             status.metadata().get("helix-error-code").unwrap(),
             "unique_constraint_violation"
+        );
+        assert!(
+            !status.message().contains("taken@example.com"),
+            "{}",
+            status.message()
+        );
+        assert!(
+            status.message().contains(&format!("existing {element} ")),
+            "{}",
+            status.message()
         );
 
         assert_eq!(held().await, serde_json::json!(1), "{element}");

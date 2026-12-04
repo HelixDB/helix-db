@@ -6,13 +6,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use db::error::{ElementKind, HelixDbError};
+use db::query_service::{HelixQueryService, QueryMode};
 use db::{HelixDB, HelixDbSource};
 use helix_ast::expr::Predicate;
 use helix_ast::graph::{EdgeRef, NodeRef};
 use helix_ast::index::IndexSpec;
-use helix_ast::query::QueryRequest;
+use helix_ast::query::{QueryRequest, QueryValue};
 use helix_ast::value::{PropertyInput, PropertyValue};
 use helix_ast::{batch, traversal};
+use helix_db_testkit::gated_wal::GatedWalStore;
 
 const LABEL: &str = "PAID";
 const KEY: &str = "eventId";
@@ -181,6 +183,44 @@ async fn edge_count(db: &HelixDB) -> u64 {
         .await
         .unwrap();
     counted["count"].as_u64().unwrap()
+}
+
+/// Sets `id`'s key, retrying retryable conflicts with concurrent writers.
+async fn set_key(db: &HelixDB, id: u64, key: &str) -> Result<(), HelixDbError> {
+    loop {
+        match write(db, traversal::g().e(EdgeRef::id(id)).set_property(KEY, key)).await {
+            Err(error) if error.is_transaction_conflict() => {}
+            result => break result,
+        }
+    }
+}
+
+/// Adds `count` edges from `from` to `to` with distinct keys in batches and
+/// returns their IDs.
+async fn seed(db: &HelixDB, from: u64, to: u64, prefix: &str, count: usize) -> Vec<u64> {
+    let mut ids = Vec::with_capacity(count);
+    for start in (0..count).step_by(100) {
+        let names = (start..(start + 100).min(count))
+            .map(|seed| format!("s{seed}"))
+            .collect::<Vec<_>>();
+        let created = db
+            .query(QueryRequest::write(
+                names
+                    .iter()
+                    .fold(batch::write_batch(), |batch, name| {
+                        batch.var_as(name, add_edge(from, to, Some(&format!("{prefix}-{name}"))))
+                    })
+                    .returning(names.clone()),
+            ))
+            .await
+            .unwrap();
+        ids.extend(
+            names
+                .iter()
+                .map(|name| created[name.as_str()][0].as_u64().unwrap()),
+        );
+    }
+    ids
 }
 
 fn assert_unique(owners: &BTreeMap<String, Vec<u64>>) {
@@ -623,4 +663,557 @@ async fn cypher_writes_respect_the_unique_index() {
         owners.keys().map(String::as_str).collect::<Vec<_>>(),
         vec!["evt-1", "evt-3"]
     );
+}
+
+#[tokio::test]
+async fn for_each_rejects_duplicate_items() {
+    let db = unique_db("unique-edge-for-each").await;
+    let (a, b) = (node(&db).await, node(&db).await);
+    let item = |key: &str| {
+        QueryValue::Object(BTreeMap::from([(
+            "key".to_owned(),
+            QueryValue::String(key.to_owned()),
+        )]))
+    };
+    let insert = |items: Vec<QueryValue>| {
+        QueryRequest::write(
+            batch::write_batch()
+                .for_each_param(
+                    "items",
+                    batch::write_batch().var_as(
+                        "edge",
+                        traversal::g().n(NodeRef::id(a)).add_e(
+                            LABEL,
+                            NodeRef::id(b),
+                            vec![(KEY, PropertyInput::param("key"))],
+                        ),
+                    ),
+                )
+                .returning(Vec::<String>::new()),
+        )
+        .with_parameter_value("items", QueryValue::Array(items))
+    };
+    assert_violation(
+        db.query(insert(vec![item("evt-1"), item("evt-2"), item("evt-1")]))
+            .await,
+    );
+    // The whole batch rolls back, including the items before the duplicate.
+    assert_eq!(edge_count(&db).await, 0);
+    db.query(insert(vec![item("evt-1"), item("evt-2")]))
+        .await
+        .unwrap();
+    assert_violation(db.query(insert(vec![item("evt-3"), item("evt-2")])).await);
+    let owners = keys(&db).await;
+    assert_unique(&owners);
+    assert_eq!(
+        owners.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["evt-1", "evt-2"]
+    );
+}
+
+#[tokio::test]
+async fn drop_and_reclaim_in_one_batch() {
+    let db = unique_db("unique-edge-drop-reclaim").await;
+    let (a, b) = (node(&db).await, node(&db).await);
+    let first = add(&db, a, b, "evt-1").await.unwrap();
+    db.query(QueryRequest::write(
+        batch::write_batch()
+            .var_as("gone", traversal::g().e(EdgeRef::id(first)).drop())
+            .var_as("edge", add_edge(b, a, Some("evt-1")))
+            .returning(Vec::<String>::new()),
+    ))
+    .await
+    .unwrap();
+    let owners = keys(&db).await;
+    assert_eq!(owners.len(), 1);
+    assert_eq!(owners["evt-1"].len(), 1);
+    assert_ne!(owners["evt-1"], vec![first]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn racing_updates_to_one_key_leave_exactly_one_owner() {
+    let db = unique_db("unique-edge-concurrent-update").await;
+    let (a, b) = (node(&db).await, node(&db).await);
+    for round in 0..20 {
+        let ids = seed(&db, a, b, &format!("seed-{round}"), 8).await;
+        let key = format!("taken-{round}");
+        let mut writers = tokio::task::JoinSet::new();
+        for id in ids {
+            let db = Arc::clone(&db);
+            let key = key.clone();
+            writers.spawn(async move { (id, set_key(&db, id, &key).await) });
+        }
+        let results = writers.join_all().await;
+        let admitted = results
+            .iter()
+            .filter(|(_, result)| result.is_ok())
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        assert_eq!(admitted.len(), 1, "round {round}: {results:?}");
+        for (_, result) in &results {
+            let Err(error) = result else { continue };
+            assert!(
+                matches!(
+                    error,
+                    HelixDbError::UniqueConstraintViolation {
+                        element: ElementKind::Edge,
+                        existing_id,
+                        ..
+                    } if *existing_id == admitted[0]
+                ),
+                "round {round}: {error}"
+            );
+        }
+        assert_eq!(keys(&db).await[&key], admitted, "round {round}");
+    }
+    assert_unique(&keys(&db).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn writes_during_the_build_never_leave_an_active_index_with_duplicates() {
+    for round in 0..10 {
+        let db = open(memory(&format!("unique-edge-build-race-{round}"))).await;
+        let (a, b) = (node(&db).await, node(&db).await);
+        seed(&db, a, b, "seed", 200).await;
+        add(&db, a, b, "evt-1").await.unwrap();
+        let operation = create_unique_index(&db).await;
+        let mut writers = tokio::task::JoinSet::new();
+        for writer in 0..4_u64 {
+            let db = Arc::clone(&db);
+            let (from, to) = if writer % 2 == 0 { (a, b) } else { (b, a) };
+            writers.spawn(async move { add(&db, from, to, "evt-1").await });
+        }
+        writers.join_all().await;
+        let state = finished(&db, &operation).await;
+        let owners = keys(&db).await;
+        if state == "succeeded" {
+            assert_unique(&owners);
+            assert_violation(add(&db, a, b, "evt-1").await);
+        } else {
+            assert!(
+                owners["evt-1"].len() > 1,
+                "round {round}: {state} without duplicates"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn duplicates_are_rejected_while_the_index_builds() {
+    let db = open(memory("unique-edge-while-building")).await;
+    let (a, b) = (node(&db).await, node(&db).await);
+    seed(&db, a, b, "seed", 2_000).await;
+    let operation = create_unique_index(&db).await;
+    add(&db, a, b, "evt-1").await.unwrap();
+    assert_violation(add(&db, b, a, "evt-1").await);
+    assert_eq!(finished(&db, &operation).await, "succeeded");
+    assert_violation(add(&db, b, a, "evt-1").await);
+    assert_unique(&keys(&db).await);
+}
+
+#[tokio::test]
+async fn a_blocked_build_keeps_rejecting_duplicates_of_claimed_keys() {
+    let db = open(memory("unique-edge-blocked-still-claims")).await;
+    let (a, b) = (node(&db).await, node(&db).await);
+    add(&db, a, b, "evt-b").await.unwrap();
+    add(&db, a, b, "evt-a").await.unwrap();
+    add(&db, b, a, "evt-a").await.unwrap();
+    let operation = create_unique_index(&db).await;
+    assert_eq!(finished(&db, &operation).await, "blocked");
+    // The scan claimed evt-b before it met the pre-existing duplicate.
+    assert_violation(add(&db, b, a, "evt-b").await);
+    add(&db, a, b, "evt-c").await.unwrap();
+    assert_violation(add(&db, b, a, "evt-c").await);
+    assert_eq!(keys(&db).await["evt-a"].len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn build_finishes_under_steady_writes() {
+    let db = open(memory("unique-edge-steady-writes")).await;
+    let (a, b) = (node(&db).await, node(&db).await);
+    let ids = seed(&db, a, b, "seed", 20_000).await;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let db = Arc::clone(&db);
+        let stop = Arc::clone(&stop);
+        tokio::spawn(async move {
+            let mut writes = 0_u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let id = ids[(writes as usize * 7_919) % ids.len()];
+                // A write that races the build's own transactions may
+                // conflict; the writer only needs to keep touching the index.
+                let _ = write(
+                    &db,
+                    traversal::g()
+                        .e(EdgeRef::id(id))
+                        .set_property(KEY, format!("moved-{writes}")),
+                )
+                .await;
+                writes += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            writes
+        })
+    };
+    let operation = create_unique_index(&db).await;
+    let outcome = tokio::time::timeout(Duration::from_secs(60), finished(&db, &operation)).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    writer.await.unwrap();
+    assert_eq!(outcome.ok().as_deref(), Some("succeeded"));
+    assert_unique(&keys(&db).await);
+}
+
+#[tokio::test]
+async fn moving_a_key_to_a_later_edge_mid_build_does_not_block() {
+    for round in 0..10 {
+        let db = open(memory(&format!("unique-edge-move-up-{round}"))).await;
+        let (a, b) = (node(&db).await, node(&db).await);
+        let low = add(&db, a, b, "evt-x").await.unwrap();
+        seed(&db, a, b, "seed", 2_000).await;
+        let high = add(&db, b, a, "evt-z").await.unwrap();
+        let operation = create_unique_index(&db).await;
+        tokio::time::sleep(Duration::from_millis(round * 2)).await;
+        // A write racing one of the build's transactions may lose with a
+        // retryable conflict; the move only has to land.
+        for (id, key) in [(low, "evt-y"), (high, "evt-x")] {
+            tokio::time::timeout(Duration::from_secs(60), set_key(&db, id, key))
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: moving {key} kept conflicting"))
+                .unwrap_or_else(|error| panic!("round {round}: {error}"));
+        }
+        let state = finished(&db, &operation).await;
+        let owners = keys(&db).await;
+        assert_unique(&owners);
+        assert_eq!(owners["evt-x"], vec![high], "round {round}");
+        assert_eq!(owners["evt-y"], vec![low], "round {round}");
+        assert_eq!(state, "succeeded", "round {round}");
+    }
+}
+
+/// Unique and non-unique indexes on one label and key share an identity:
+/// either one refuses the other while it exists, and each can replace the
+/// other once dropped, the unique one only over data without duplicates.
+#[tokio::test]
+async fn unique_and_non_unique_indexes_replace_each_other() {
+    let db = open(memory("unique-edge-swap")).await;
+    let (a, b) = (node(&db).await, node(&db).await);
+    let plain = |create: bool| {
+        if create {
+            traversal::g().create_index_if_not_exists(IndexSpec::edge_equality(LABEL, KEY))
+        } else {
+            traversal::g().drop_index(IndexSpec::edge_equality(LABEL, KEY))
+        }
+    };
+    let unique = |create: bool| {
+        if create {
+            traversal::g().create_index_if_not_exists(IndexSpec::edge_unique_equality(LABEL, KEY))
+        } else {
+            traversal::g().drop_index(IndexSpec::edge_unique_equality(LABEL, KEY))
+        }
+    };
+    let assert_conflict = |result: Result<String, HelixDbError>| {
+        assert!(
+            matches!(result, Err(HelixDbError::IndexDefinitionConflict { .. })),
+            "{result:?}"
+        );
+    };
+
+    let operation = ddl(&db, plain(true)).await.unwrap();
+    assert_eq!(finished(&db, &operation).await, "succeeded");
+    let first = add(&db, a, b, "evt-1").await.unwrap();
+    let duplicate = add(&db, b, a, "evt-1").await.unwrap();
+    assert_conflict(ddl(&db, unique(true)).await);
+
+    let operation = ddl(&db, plain(false)).await.unwrap();
+    assert_eq!(finished(&db, &operation).await, "succeeded");
+    write(&db, traversal::g().e(EdgeRef::id(duplicate)).drop())
+        .await
+        .unwrap();
+    let operation = ddl(&db, unique(true)).await.unwrap();
+    assert_eq!(finished(&db, &operation).await, "succeeded");
+    assert_violation(add(&db, b, a, "evt-1").await);
+    assert_conflict(ddl(&db, plain(true)).await);
+    assert_eq!(
+        keys(&db).await,
+        BTreeMap::from([("evt-1".to_owned(), vec![first])])
+    );
+
+    let operation = ddl(&db, unique(false)).await.unwrap();
+    assert_eq!(finished(&db, &operation).await, "succeeded");
+    let operation = ddl(&db, plain(true)).await.unwrap();
+    assert_eq!(finished(&db, &operation).await, "succeeded");
+    add(&db, b, a, "evt-1").await.unwrap();
+    assert_eq!(keys(&db).await["evt-1"].len(), 2);
+    assert_conflict(ddl(&db, unique(true)).await);
+}
+
+/// A Cypher statement whose relationship takes a held key fails as a whole:
+/// neither the endpoint nodes it creates nor any other relationship in it
+/// commit.
+#[tokio::test]
+async fn a_cypher_create_with_a_taken_key_rolls_back_the_whole_statement() {
+    let db = unique_db("unique-edge-cypher-rollback").await;
+    cypher(
+        &db,
+        "CREATE (:Account)-[:PAID {eventId: 'evt-1'}]->(:Account)",
+    )
+    .await
+    .unwrap();
+    let accounts = || async {
+        db.query(QueryRequest::read(
+            batch::read_batch()
+                .var_as("count", traversal::g().n_with_label("Account").count())
+                .returning(["count"]),
+        ))
+        .await
+        .unwrap()["count"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(accounts().await, 2);
+    for statement in [
+        "CREATE (:Account)-[:PAID {eventId: 'evt-2'}]->(:Account)-[:PAID {eventId: 'evt-1'}]->(:Account)",
+        "CREATE (:Account)-[:PAID {eventId: 'evt-3'}]->(:Account), (:Account)-[:PAID {eventId: 'evt-3'}]->(:Account)",
+        "MATCH (a:Account) CREATE (a)-[:PAID {eventId: 'evt-4'}]->(:Account)",
+    ] {
+        let result = cypher(&db, statement).await;
+        assert!(
+            matches!(
+                result,
+                Err(db::cypher::Error::Storage(
+                    HelixDbError::UniqueConstraintViolation {
+                        element: ElementKind::Edge,
+                        ..
+                    }
+                ))
+            ),
+            "{statement}: {result:?}"
+        );
+        assert_eq!(accounts().await, 2, "{statement}");
+        assert_eq!(
+            keys(&db).await.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["evt-1"],
+            "{statement}"
+        );
+    }
+}
+
+/// Values a unique index cannot hold fail the write with the edge's ID, and
+/// null or NaN keys are never claimed.
+#[tokio::test]
+async fn unsupported_keys_fail_and_null_keys_are_never_claimed() {
+    let db = unique_db("unique-edge-value-types").await;
+    let (a, b) = (node(&db).await, node(&db).await);
+    let add_value = |value: PropertyValue| {
+        db.query(QueryRequest::write(
+            batch::write_batch()
+                .var_as(
+                    "edge",
+                    traversal::g().n(NodeRef::id(a)).add_e(
+                        LABEL,
+                        NodeRef::id(b),
+                        vec![(KEY, PropertyInput::from(value))],
+                    ),
+                )
+                .returning(Vec::<String>::new()),
+        ))
+    };
+    for unsupported in [
+        PropertyValue::Array(vec![PropertyValue::from("evt-1")]),
+        PropertyValue::Object(BTreeMap::from([(
+            "id".to_owned(),
+            PropertyValue::from("evt-1"),
+        )])),
+    ] {
+        let result = add_value(unsupported.clone()).await;
+        assert!(
+            matches!(
+                &result,
+                Err(HelixDbError::UnsupportedUniqueIndexValueType {
+                    element: ElementKind::Edge,
+                    label,
+                    property,
+                    ..
+                }) if label == LABEL && property == KEY
+            ),
+            "{unsupported:?}: {result:?}"
+        );
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains(" on edge "), "{message}");
+    }
+    assert_eq!(edge_count(&db).await, 0);
+    for _ in 0..2 {
+        add_value(PropertyValue::Null).await.unwrap();
+        add_value(PropertyValue::F64(f64::NAN)).await.unwrap();
+    }
+    assert_eq!(edge_count(&db).await, 4);
+    // An edge moving onto an unsupported value keeps its old row and key.
+    let held = add(&db, a, b, "evt-1").await.unwrap();
+    let moved = write(
+        &db,
+        traversal::g()
+            .e(EdgeRef::id(held))
+            .set_property(KEY, PropertyValue::Array(vec![PropertyValue::I64(1)])),
+    )
+    .await;
+    assert!(
+        matches!(
+            moved,
+            Err(HelixDbError::UnsupportedUniqueIndexValueType {
+                element: ElementKind::Edge,
+                ..
+            })
+        ),
+        "{moved:?}"
+    );
+    assert_eq!(
+        keys(&db).await,
+        BTreeMap::from([("evt-1".to_owned(), vec![held])])
+    );
+    assert_violation(add(&db, b, a, "evt-1").await);
+}
+
+/// Claims survive a writer that dies without closing. The tail of writes
+/// acknowledged before their WAL upload is lost whole, or uploaded whole,
+/// before the crash. Either way, once a newer writer opens the store every
+/// key a live edge holds still rejects a duplicate (no lost claim) and every
+/// key no live edge holds is free (no phantom claim).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claims_survive_a_crash_without_lost_or_phantom_keys() {
+    for tail_lost in [true, false] {
+        let store = Arc::new(GatedWalStore::default());
+        let writer = || async {
+            Arc::new(
+                HelixDB::open_with_object_store("unique-edge-crash", Arc::clone(&store) as _)
+                    .await
+                    .unwrap(),
+            )
+        };
+        let crashed = writer().await;
+        let operation = create_unique_index(&crashed).await;
+        assert_eq!(finished(&crashed, &operation).await, "succeeded");
+        let (a, b, c) = (
+            node(&crashed).await,
+            node(&crashed).await,
+            node(&crashed).await,
+        );
+        let kept = add(&crashed, a, b, "kept").await.unwrap();
+        let moved = add(&crashed, a, b, "moved-from").await.unwrap();
+        set_key(&crashed, moved, "moved-to").await.unwrap();
+        let cleared = add(&crashed, b, a, "cleared").await.unwrap();
+        write(
+            &crashed,
+            traversal::g().e(EdgeRef::id(cleared)).remove_property(KEY),
+        )
+        .await
+        .unwrap();
+        let deleted = add(&crashed, b, a, "deleted").await.unwrap();
+        write(&crashed, traversal::g().e(EdgeRef::id(deleted)).drop())
+            .await
+            .unwrap();
+        add(&crashed, c, a, "orphaned").await.unwrap();
+        crashed
+            .query(QueryRequest::write(
+                batch::write_batch()
+                    .var_as("gone", traversal::g().n(NodeRef::id(c)).drop())
+                    .returning(Vec::<String>::new()),
+            ))
+            .await
+            .unwrap();
+
+        // The tail claims "tail" and "moved-tail" and releases "moved-to" and
+        // "kept" without waiting for its upload.
+        store.hold();
+        let applied = HelixQueryService::new(Arc::clone(&crashed));
+        let tail_write = |request| {
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                applied.execute_query_with_mode(request, QueryMode::ExecuteWithoutDurableWait),
+            )
+        };
+        let response = tail_write(QueryRequest::write(
+            batch::write_batch()
+                .var_as("edge", add_edge(b, a, Some("tail")))
+                .returning(["edge"]),
+        ))
+        .await
+        .expect("an applied write does not wait for its upload")
+        .unwrap();
+        let created: serde_json::Value = serde_json::from_slice(response.json_bytes()).unwrap();
+        let tail = created["edge"][0].as_u64().unwrap();
+        for statement in [
+            traversal::g()
+                .e(EdgeRef::id(moved))
+                .set_property(KEY, "moved-tail"),
+            traversal::g().e(EdgeRef::id(kept)).drop(),
+        ] {
+            tail_write(QueryRequest::write(
+                batch::write_batch()
+                    .var_as("written", statement)
+                    .returning(Vec::<String>::new()),
+            ))
+            .await
+            .expect("an applied write does not wait for its upload")
+            .unwrap();
+        }
+        drop(applied);
+        if tail_lost {
+            // Every upload the crashed writer holds fails, as a crash loses it.
+            store.fail();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            store.recover();
+        } else {
+            store.release();
+            crashed.flush_writer().await.unwrap();
+        }
+        let db = writer().await;
+        drop(crashed);
+
+        let owners = keys(&db).await;
+        let expected = if tail_lost {
+            BTreeMap::from([
+                ("kept".to_owned(), vec![kept]),
+                ("moved-to".to_owned(), vec![moved]),
+            ])
+        } else {
+            BTreeMap::from([
+                ("moved-tail".to_owned(), vec![moved]),
+                ("tail".to_owned(), vec![tail]),
+            ])
+        };
+        assert_eq!(owners, expected, "tail lost: {tail_lost}");
+        for (key, owner) in &owners {
+            let duplicate = add(&db, a, b, key).await;
+            assert!(
+                matches!(
+                    duplicate,
+                    Err(HelixDbError::UniqueConstraintViolation {
+                        element: ElementKind::Edge,
+                        existing_id,
+                        ..
+                    }) if vec![existing_id] == *owner
+                ),
+                "tail lost: {tail_lost}: {key} lost its claim: {duplicate:?}"
+            );
+        }
+        for key in [
+            "kept",
+            "moved-from",
+            "moved-to",
+            "moved-tail",
+            "cleared",
+            "deleted",
+            "orphaned",
+            "tail",
+        ]
+        .into_iter()
+        .filter(|key| !owners.contains_key(*key))
+        {
+            add(&db, a, b, key).await.unwrap_or_else(|error| {
+                panic!("tail lost: {tail_lost}: {key} kept a phantom claim: {error}")
+            });
+        }
+        assert_unique(&keys(&db).await);
+        db.close().await.unwrap();
+    }
 }
