@@ -1035,6 +1035,343 @@ async fn unique_union_batches_owners_and_rejects_stale_graph_rows() {
         .await
 }
 
+fn paid_unique_index() -> catalog::EdgeEqualityIndexMeta {
+    catalog::EdgeEqualityIndexMeta::new(test_support::name("edge_eq:PAID:event_id"))
+        .with_uniqueness(catalog::IndexUniqueness::Unique)
+}
+
+fn paid_event_key() -> catalog::ScopedPropertyKey {
+    catalog::ScopedPropertyKey::try_new("PAID", "event_id").unwrap()
+}
+
+fn literal(value: &str) -> ir::IndexValue {
+    ir::IndexValue::Literal(ir::SecondaryIndexLiteral::new(PropertyValue::from(value)).unwrap())
+}
+
+#[tokio::test]
+async fn exact_unique_edge_row_access_verifies_present_missing_and_corrupt_owners() {
+    crate::index_lifecycle::secondary::EqualityReadObserver::default()
+        .scope(async {
+            let db = test_support::open_db("access-exact-unique-edge-owner").await;
+            let from = test_support::add_user(&db, "from").await;
+            let to = test_support::add_user(&db, "to").await;
+            let paid = test_support::add_edge_with_properties(
+                &db,
+                from,
+                to,
+                "PAID",
+                vec![("event_id", PropertyValue::from("evt-1"))],
+            )
+            .await;
+            let other = test_support::add_edge_with_properties(
+                &db,
+                from,
+                to,
+                "PAID",
+                vec![("event_id", PropertyValue::from("evt-2"))],
+            )
+            .await;
+            let refunded = test_support::add_edge_with_properties(
+                &db,
+                to,
+                from,
+                "REFUNDED",
+                vec![("event_id", PropertyValue::from("evt-3"))],
+            )
+            .await;
+            // `stale` names an owner whose stored value differs, and `evt-3`
+            // an edge of another label with the indexed value.
+            seed_active_secondary_generation(
+                &db,
+                SecondaryIndexDefinition::edge_unique_equality("PAID", "event_id").unwrap(),
+                61,
+                &[("evt-1", paid), ("stale", other), ("evt-3", refunded)],
+            )
+            .await;
+            let plan = |value: &str| {
+                edge_equality! {
+                    index: paid_unique_index(),
+                    key: paid_event_key(),
+                    value: literal(value),
+                }
+            };
+            assert!(matches!(
+                plan("evt-1"),
+                exec::ExecEdgeAccessPlan::Unique { .. }
+            ));
+
+            crate::index_lifecycle::secondary::reset_equality_read_metrics();
+            assert_eq!(
+                run_edge_access(&db, plan("evt-1")).await,
+                ExecutionValue::Scalars(vec![ExecutionScalar::EdgeId(paid)])
+            );
+            assert_eq!(
+                crate::index_lifecycle::secondary::equality_read_metrics(),
+                crate::index_lifecycle::secondary::SecondaryEqualityReadMetrics {
+                    point_reads: 2,
+                    multi_get_calls: 0,
+                    scans: 0,
+                    graph_reads: 1,
+                }
+            );
+
+            crate::index_lifecycle::secondary::reset_equality_read_metrics();
+            assert_eq!(
+                run_edge_access(&db, plan("missing")).await,
+                ExecutionValue::Scalars(Vec::new())
+            );
+            assert_eq!(
+                crate::index_lifecycle::secondary::equality_read_metrics().graph_reads,
+                0
+            );
+
+            for corrupt in ["stale", "evt-3"] {
+                let error = db
+                    .execute(
+                        &edge_access_ids_plan(plan(corrupt)),
+                        context::ParamBindings::default(),
+                    )
+                    .await
+                    .expect_err("an owner that disagrees with its edge is corruption");
+                assert!(
+                    matches!(
+                        &error,
+                        HelixDbError::IndexCatalogCorruption(message)
+                            if message.contains("authoritative edge")
+                    ),
+                    "{corrupt}: {error:?}"
+                );
+            }
+        })
+        .await
+}
+
+#[tokio::test]
+async fn unique_edge_union_batches_owners_and_rejects_stale_edge_rows() {
+    crate::index_lifecycle::secondary::EqualityReadObserver::default()
+        .scope(async {
+            let db = test_support::open_db("unique-edge-union-batch").await;
+            let from = test_support::add_user(&db, "from").await;
+            let to = test_support::add_user(&db, "to").await;
+            let first = test_support::add_edge_with_properties(
+                &db,
+                from,
+                to,
+                "PAID",
+                vec![("event_id", PropertyValue::from("first"))],
+            )
+            .await;
+            // A parallel edge between the same endpoints with another key.
+            let second = test_support::add_edge_with_properties(
+                &db,
+                from,
+                to,
+                "PAID",
+                vec![("event_id", PropertyValue::from("second"))],
+            )
+            .await;
+            seed_active_secondary_generation(
+                &db,
+                SecondaryIndexDefinition::edge_unique_equality("PAID", "event_id").unwrap(),
+                81,
+                &[("first", first), ("second", second), ("stale", second)],
+            )
+            .await;
+            let plan = |values: &[&str]| {
+                let set = edge_set_equalities! {
+                    index: paid_unique_index(),
+                    key: paid_event_key(),
+                    values: ir::AtLeast::try_from_vec(values.iter().map(|value| literal(value)).collect())
+                        .unwrap(),
+                };
+                assert!(
+                    matches!(set, exec::ExecEdgeSecondarySetPlan::UniqueUnion { .. }),
+                    "{set:?}"
+                );
+                exec::ExecEdgeAccessPlan::SecondarySet { set }
+            };
+            crate::index_lifecycle::secondary::reset_equality_read_metrics();
+            let mut ids = vec![first, second];
+            ids.sort_unstable();
+            assert_eq!(
+                run_edge_access(&db, plan(&["second", "missing", "first", "first"])).await,
+                ExecutionValue::Scalars(
+                    ids.iter().copied().map(ExecutionScalar::EdgeId).collect()
+                )
+            );
+            let metrics = crate::index_lifecycle::secondary::equality_read_metrics();
+            // One multi-get reads the owners and one verifies their edges.
+            assert_eq!(metrics.multi_get_calls, 2);
+            assert_eq!(metrics.scans, 0);
+            assert_eq!(metrics.graph_reads, 3);
+            assert_eq!(
+                run_edge_access(&db, plan(&["missing", "absent"])).await,
+                ExecutionValue::Scalars(Vec::new())
+            );
+            let error = db
+                .execute(
+                    &edge_access_ids_plan(plan(&["first", "stale"])),
+                    context::ParamBindings::default(),
+                )
+                .await
+                .expect_err("stale owner must fail closed");
+            assert!(matches!(error, HelixDbError::IndexCatalogCorruption(_)));
+
+            // Only literal sets batch: a null member reads the label rows
+            // outside the lane, and the indexed members still batch.
+            let mixed = edge_set_equalities! {
+                index: paid_unique_index(),
+                key: paid_event_key(),
+                values: ir::AtLeast::try_from_vec(vec![
+                    literal("first"),
+                    ir::IndexValue::Literal(ir::SecondaryIndexLiteral::new(PropertyValue::Null).unwrap()),
+                    literal("second"),
+                ])
+                .unwrap(),
+            };
+            let exec::ExecEdgeSecondarySetPlan::Union { driver, .. } = &mixed else {
+                panic!("null stays its own union child: {mixed:?}");
+            };
+            assert!(matches!(
+                driver.as_ref(),
+                exec::ExecEdgeSecondarySetPlan::UniqueUnion { values, .. } if values.len() == 2
+            ));
+            assert_eq!(
+                run_edge_access(&db, exec::ExecEdgeAccessPlan::SecondarySet { set: mixed }).await,
+                ExecutionValue::Scalars(ids.into_iter().map(ExecutionScalar::EdgeId).collect())
+            );
+
+            let key = ManagedKey::Data {
+                scope: DataScope::LegacyUnscoped,
+                kind: ScopedKey::SecondaryEntry(
+                    SecondaryEntryKey::try_new(
+                        IndexId::new(81).unwrap(),
+                        IndexGenerationId::initial(),
+                        SecondaryEntryLane::EdgeUniqueEquality,
+                        CanonicalSecondaryValue::equality_string("first"),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            }
+            .to_bytes();
+            db.inner_db()
+                .put(key, bytes::Bytes::from_static(b"malformed-owner"))
+                .await
+                .unwrap();
+            for plan in [
+                plan(&["first", "second"]),
+                edge_equality! {
+                    index: paid_unique_index(),
+                    key: paid_event_key(),
+                    value: literal("first"),
+                },
+            ] {
+                assert!(
+                    db.execute(&edge_access_ids_plan(plan), context::ParamBindings::default())
+                        .await
+                        .is_err(),
+                    "malformed owners must not become misses"
+                );
+            }
+        })
+        .await
+}
+
+#[tokio::test]
+async fn edge_equality_dispatch_rejects_the_wrong_uniqueness_lane() {
+    let db = test_support::open_db("edge-equality-wrong-lane").await;
+    let from = test_support::add_user(&db, "from").await;
+    let to = test_support::add_user(&db, "to").await;
+    let paid = test_support::add_edge_with_properties(
+        &db,
+        from,
+        to,
+        "PAID",
+        vec![
+            ("event_id", PropertyValue::from("evt-1")),
+            ("currency", PropertyValue::from("usd")),
+        ],
+    )
+    .await;
+    seed_active_secondary_generation(
+        &db,
+        SecondaryIndexDefinition::edge_unique_equality("PAID", "event_id").unwrap(),
+        91,
+        &[("evt-1", paid)],
+    )
+    .await;
+    seed_active_secondary_generation(
+        &db,
+        SecondaryIndexDefinition::edge_equality("PAID", "currency").unwrap(),
+        92,
+        &[("usd", paid)],
+    )
+    .await;
+    let currency = catalog::ScopedPropertyKey::try_new("PAID", "currency").unwrap();
+    let non_unique = |key: catalog::ScopedPropertyKey| {
+        catalog::EdgeEqualityIndexMeta::new(test_support::name(&format!(
+            "edge_eq:PAID:{}",
+            key.property
+        )))
+    };
+    let unique = |key: catalog::ScopedPropertyKey| {
+        non_unique(key).with_uniqueness(catalog::IndexUniqueness::Unique)
+    };
+    // The matching lanes read their owners.
+    assert_eq!(
+        run_edge_access(
+            &db,
+            edge_equality! { index: unique(paid_event_key()), key: paid_event_key(), value: literal("evt-1") },
+        )
+        .await,
+        ExecutionValue::Scalars(vec![ExecutionScalar::EdgeId(paid)])
+    );
+    assert_eq!(
+        run_edge_access(
+            &db,
+            edge_equality! { index: non_unique(currency.clone()), key: currency.clone(), value: literal("usd") },
+        )
+        .await,
+        ExecutionValue::Scalars(vec![ExecutionScalar::EdgeId(paid)])
+    );
+    let two = |first: &str, second: &str| {
+        ir::AtLeast::from_one_and_rest(literal(first), vec![literal(second)])
+    };
+    // Every primitive whose uniqueness disagrees with the Active definition
+    // fails closed instead of reading the other lane as empty.
+    for plan in [
+        edge_equality! { index: non_unique(paid_event_key()), key: paid_event_key(), value: literal("evt-1") },
+        edge_equality! { index: unique(currency.clone()), key: currency.clone(), value: literal("usd") },
+        exec::ExecEdgeAccessPlan::SecondarySet {
+            set: edge_set_equalities! {
+                index: non_unique(paid_event_key()),
+                key: paid_event_key(),
+                values: two("evt-1", "evt-2"),
+            },
+        },
+        exec::ExecEdgeAccessPlan::SecondarySet {
+            set: edge_set_equalities! {
+                index: unique(currency.clone()),
+                key: currency.clone(),
+                values: two("usd", "eur"),
+            },
+        },
+    ] {
+        let error = db
+            .execute(
+                &edge_access_ids_plan(plan.clone()),
+                context::ParamBindings::default(),
+            )
+            .await
+            .expect_err("a wrong-lane plan must not read the other lane as empty");
+        assert!(
+            matches!(error, HelixDbError::IndexCatalogCorruption(_)),
+            "{plan:?}: {error:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn exact_null_and_nan_row_access_never_enter_bitmap_dispatch() {
     crate::index_lifecycle::secondary::EqualityReadObserver::default()
