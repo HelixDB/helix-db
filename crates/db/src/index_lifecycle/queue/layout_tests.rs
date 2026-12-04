@@ -295,7 +295,6 @@ async fn readers_check_the_queue_layout_of_every_tenant_scope() {
     let storage = writer.inner_db();
     let transaction = storage
         .begin(slatedb::IsolationLevel::SerializableSnapshot)
-        .await
         .unwrap();
     // Only tenant scopes hold queues: the first as a map, the second as rows.
     for (tenant, layout) in [(0x51, QueueLayout::Map), (0x52, QueueLayout::Rows)] {
@@ -403,7 +402,6 @@ async fn corrupt_row_queues_fail_closed() {
     let stored = store.read(storage.as_ref(), text).await.unwrap().unwrap();
     let transaction = storage
         .begin(slatedb::IsolationLevel::SerializableSnapshot)
-        .await
         .unwrap();
     let unread = QueuedOperationId::try_from_u128(2).unwrap();
     assert!(matches!(

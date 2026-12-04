@@ -283,7 +283,6 @@ async fn put_partition_mapping(
     });
     let transaction = db
         .begin(IsolationLevel::Snapshot)
-        .await
         .expect("partition mapping transaction opens");
     transaction
         .put(key, value)
@@ -396,7 +395,7 @@ async fn refresh_and_budget_contracts() {
     let scope = DataScope::LegacyUnscoped;
     let (active, physical) = active_vector(scope, 2, 21, false);
     let first_key = upper_vector_key(scope, 21, 1);
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(&first_key, Bytes::from_static(b"first"))
         .unwrap();
@@ -417,7 +416,7 @@ async fn refresh_and_budget_contracts() {
         .expect("initial store has a read guard");
 
     let second_key = upper_vector_key(scope, 21, 2);
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(second_key, Bytes::from_static(b"second"))
         .unwrap();
@@ -465,7 +464,7 @@ async fn refresh_and_budget_contracts() {
     let row_bytes = super::super::store::isolated_upper_row_admission_bytes(
         u64::try_from(value.len()).expect("hydration row length fits u64"),
     );
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction.put(low_key, value.clone()).unwrap();
     transaction.put(high_key, value).unwrap();
     transaction.commit().await.unwrap();
@@ -568,7 +567,7 @@ async fn partition_contracts() {
         physical_id,
     )
     .await;
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             upper_vector_key(scope, physical_id.get(), 3),
@@ -716,7 +715,7 @@ async fn partition_contracts() {
         lane: SecondaryEntryLane::NodeEquality,
         entity_id: IndexEntityId::initial(),
     });
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction.put(key, value).unwrap();
     transaction.commit().await.unwrap();
     assert!(hydrate_active_generations(
@@ -792,7 +791,7 @@ async fn partition_contracts() {
     let second_scope = DataScope::Tenant(TenantId::from_u128(2));
     let (first_active, first) = active_vector(first_scope, 9, 81, false);
     let (second_active, second) = active_vector(second_scope, 9, 81, false);
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             upper_vector_key(first_scope, 81, 1),
@@ -862,7 +861,7 @@ async fn shutdown_and_corruption_contracts() {
 
     let db = raw_db("production-vector-hydration-closed-shutdown").await;
     let (active, physical) = active_vector(scope, 15, 151, false);
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             upper_vector_key(scope, 151, 1),
@@ -896,7 +895,7 @@ async fn shutdown_and_corruption_contracts() {
     .to_bytes()
     .to_vec();
     malformed.push(0xFE);
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(malformed, Bytes::from_static(b"malformed"))
         .unwrap();
@@ -920,9 +919,10 @@ async fn shutdown_and_corruption_contracts() {
 #[tokio::test]
 async fn idle_refresh_contracts() {
     let object_store = Arc::new(CountingObjectStore::default());
-    let mut settings = slatedb::config::Settings::default();
-    settings.object_store_cache_options.root_folder = None;
-    settings.compactor_options = None;
+    let settings = slatedb::config::Settings {
+        compactor_options: None,
+        ..Default::default()
+    };
     let db = Db::builder("idle-vector-hydration", object_store.clone())
         .with_settings(settings)
         .build()
@@ -930,7 +930,7 @@ async fn idle_refresh_contracts() {
         .unwrap();
     let scope = DataScope::LegacyUnscoped;
     let (active, handle) = active_vector(scope, 21, 211, false);
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     for node in 1..=128 {
         transaction
             .put(
@@ -943,9 +943,10 @@ async fn idle_refresh_contracts() {
     db.flush().await.unwrap();
     // Reopen to ensure hydration reads SSTs rather than the writer's memtable.
     db.close().await.unwrap();
-    let mut settings = slatedb::config::Settings::default();
-    settings.object_store_cache_options.root_folder = None;
-    settings.compactor_options = None;
+    let settings = slatedb::config::Settings {
+        compactor_options: None,
+        ..Default::default()
+    };
     let db = Db::builder("idle-vector-hydration", object_store.clone())
         .with_settings(settings)
         .build()
@@ -1000,7 +1001,7 @@ async fn idle_refresh_contracts() {
     }
     let before = registry.resident_guard_for(&handle).unwrap();
     // An aborted transaction must not invalidate the snapshot.
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             upper_vector_key(scope, 211, 1),
@@ -1023,7 +1024,7 @@ async fn idle_refresh_contracts() {
         registry.resident_guard_for(&handle).unwrap().store()
     ));
     // An unrelated index write still changes exact snapshot eligibility.
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             upper_vector_key(scope, 999, 1),
@@ -1045,9 +1046,9 @@ async fn idle_refresh_contracts() {
     assert!(!Arc::ptr_eq(before.store(), unrelated.store()));
     assert_eq!(
         unrelated.store().visible_seq(),
-        db.snapshot().await.unwrap().seq()
+        db.snapshot().unwrap().seq()
     );
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             upper_vector_key(scope, 211, 1),
@@ -1207,7 +1208,7 @@ async fn reader_outrun_contracts() {
     let scope = DataScope::LegacyUnscoped;
     let (outrun, outrun_handle) = active_vector(scope, 7, 71, false);
     let (fresh, fresh_handle) = active_vector(scope, 8, 81, false);
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             upper_vector_key(scope, 71, 1),

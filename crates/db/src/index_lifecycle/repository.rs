@@ -1671,10 +1671,7 @@ mod tests {
             kind: ScopedKey::operation(IndexOperationId::from_bytes([0x11; 16]).unwrap()),
         }
         .to_bytes();
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         transaction
             .put(&migrated_key, Bytes::from_static(b"already-migrated"))
             .unwrap();
@@ -1714,10 +1711,7 @@ mod tests {
         .build()
         .await
         .unwrap();
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         crate::migrations::stage_tenant_key_envelope_ready(&transaction).unwrap();
         transaction.commit().await.unwrap();
 
@@ -1748,10 +1742,7 @@ mod tests {
         db.put(legacy_key, Bytes::from_static(b"legacy-row"))
             .await
             .unwrap();
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         crate::migrations::stage_tenant_key_envelope_ready(&transaction).unwrap();
         transaction.commit().await.unwrap();
         let before = all_rows(&db).await;
@@ -1982,10 +1973,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let transaction = orphan
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = orphan.begin(IsolationLevel::SerializableSnapshot).unwrap();
         crate::migrations::stage_index_storage_v4_cleanup_ready(&transaction).unwrap();
         transaction.commit().await.unwrap();
         assert!(matches!(
@@ -2034,7 +2022,6 @@ mod tests {
         put_bootstrap_tuple(&premature, IndexStorageVersion::new(0x0003).unwrap()).await;
         let transaction = premature
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .unwrap();
         crate::migrations::stage_index_storage_v4_cleanup_ready(&transaction).unwrap();
         transaction.commit().await.unwrap();

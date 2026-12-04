@@ -53,7 +53,6 @@ async fn rejected_first_member_leaves_no_empty_row_for_flush() {
         let transaction = db
             .inner_db()
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .unwrap();
         runtime.flush(&transaction).unwrap();
         assert!(runtime.staged_keys.is_empty());
@@ -296,7 +295,6 @@ async fn topology_debug_shows_pending_rows_and_staged_keys_without_admission() {
     let transaction = db
         .inner_db()
         .begin(slatedb::IsolationLevel::SerializableSnapshot)
-        .await
         .unwrap();
     runtime.flush(&transaction).unwrap();
     let flushed = format!("{runtime:?}");

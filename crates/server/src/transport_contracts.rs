@@ -459,7 +459,6 @@ async fn fenced_commit_outcome_crosses_http_once_and_is_terminal_to_the_rust_sdk
         .expect("epoch 20 writer opens");
     let old_transaction = old_writer
         .begin(slatedb::IsolationLevel::Snapshot)
-        .await
         .expect("old transaction begins before fencing");
     // A raw backend write: the fence contract concerns the backend itself.
     #[allow(clippy::disallowed_methods)]

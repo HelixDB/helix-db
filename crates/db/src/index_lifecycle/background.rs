@@ -65,11 +65,11 @@ impl Work {
 
 #[cfg(target_os = "linux")]
 fn lower_priority() {
-    // Linux keeps the nice value per thread; `who` names this thread.
-    // SAFETY: gettid has no preconditions.
-    let thread = libc::id_t::try_from(unsafe { libc::gettid() }).expect("a thread id is positive");
+    // Linux keeps the nice value per thread, and `who` 0 is the calling
+    // thread. Not `gettid`: it needs glibc 2.30, newer than some toolchains
+    // that link this crate.
     // SAFETY: setpriority only reads its arguments.
-    if unsafe { libc::setpriority(libc::PRIO_PROCESS, thread, NICE) } != 0 {
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, NICE) } != 0 {
         tracing::warn!(
             error = %std::io::Error::last_os_error(),
             "index maintenance threads keep the default priority"
@@ -135,10 +135,9 @@ mod tests {
                 let name = std::thread::current().name().map(str::to_string);
                 #[cfg(target_os = "linux")]
                 let nice = {
-                    // SAFETY: gettid has no preconditions; getpriority only
-                    // reads its arguments.
-                    let thread = libc::id_t::try_from(unsafe { libc::gettid() }).unwrap();
-                    Some(unsafe { libc::getpriority(libc::PRIO_PROCESS, thread) })
+                    // SAFETY: getpriority only reads its arguments; `who` 0
+                    // is the calling thread.
+                    Some(unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) })
                 };
                 #[cfg(not(target_os = "linux"))]
                 let nice = None::<i32>;
@@ -160,8 +159,7 @@ mod tests {
                 let child = run(work, || {
                     std::thread::spawn(|| {
                         // SAFETY: as above.
-                        let thread = libc::id_t::try_from(unsafe { libc::gettid() }).unwrap();
-                        unsafe { libc::getpriority(libc::PRIO_PROCESS, thread) }
+                        unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }
                     })
                     .join()
                     .unwrap()

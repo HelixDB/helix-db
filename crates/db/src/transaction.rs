@@ -112,9 +112,7 @@ impl Owned {
             .map_err(|AdmissionFailure| HelixDbError::QueryMemoryLimitExceeded)?
             .map(Box::new);
         let merges = budget.map(merges::Tracker::new).transpose()?.map(Box::new);
-        let raw = db
-            .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await?;
+        let raw = db.begin(slatedb::IsolationLevel::SerializableSnapshot)?;
         let label_rows = match known_label_rows {
             Some(known) => known,
             None => crate::index_lifecycle::repository::LabelRowWrites::of_stored_version(

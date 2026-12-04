@@ -239,10 +239,7 @@ pub(super) async fn enqueue(
     target: QueueTarget,
     operations: &[QueuedOperation],
 ) {
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let mut changes = crate::index_lifecycle::queue::shared::QueueChanges::default();
     queues
         .stage_enqueue(
@@ -269,10 +266,7 @@ async fn acknowledge(db: &Db, queues: &QueueStore, target: QueueTarget, count: u
         .take(count)
         .map(QueuedOperation::id)
         .collect::<Vec<_>>();
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let mut changes = crate::index_lifecycle::queue::shared::QueueChanges::default();
     // An empty ledger charges nothing, so this always stages a removal.
     queues
@@ -1377,10 +1371,7 @@ async fn remove(db: &Db, target: QueueTarget, family: QueueFamily, ids: &[Queued
     let (bytes, tokens) = QueueOperand::acknowledge(family, ids.iter().copied())
         .unwrap()
         .into_parts();
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     transaction
         .merge_disjoint_tokens(target.key(), tokens, bytes)
         .unwrap();

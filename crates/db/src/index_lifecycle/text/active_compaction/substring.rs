@@ -56,7 +56,7 @@ pub(super) async fn compact_page(
         }),
     );
 
-    let snapshot = db.begin(IsolationLevel::Snapshot).await?;
+    let snapshot = db.begin(IsolationLevel::Snapshot)?;
     let Some(record_bytes) = snapshot.get(&record_key).await? else {
         drop(snapshot);
         consume_pointer(db, scope_gates, &target, &pointer_key, &pointer_value).await?;
@@ -158,7 +158,7 @@ pub(super) async fn compact_page(
             target.generation(),
         ))
         .await;
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     // A record that changed (dropped, rebuilt, or retired) abandons the
     // merge; the next turn consumes the pointer of a generation that is no
     // longer Active, and writes none of its rows.
@@ -358,7 +358,7 @@ async fn resolve_live_versions(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let snapshot = db.begin(IsolationLevel::Snapshot).await?;
+    let snapshot = db.begin(IsolationLevel::Snapshot)?;
     let mut live_versions = HashMap::new();
     for entity_ids in entity_ids.chunks(STATE_BATCH_SIZE) {
         let keys = entity_ids

@@ -202,7 +202,7 @@ impl HydrationFixture {
         }
         rows.sort_by_key(|row| row_key(scope, index_id, row));
 
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         for row in &rows {
             transaction
                 .put(row_key(scope, index_id, row), row_value(row))

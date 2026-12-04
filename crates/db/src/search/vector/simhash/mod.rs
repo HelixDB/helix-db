@@ -365,7 +365,6 @@ mod tests {
         let db = test_db("simhash_cache_lifecycle").await;
         let txn = db
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction should open");
         let cache = SimHashCache::new(7, 3);
         let vector = [0.25, -0.5, 1.0];
@@ -391,7 +390,6 @@ mod tests {
         let db = test_db("simhash_cache_malformed_value").await;
         let txn = db
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction should open");
         let cache = SimHashCache::new(7, 3);
 

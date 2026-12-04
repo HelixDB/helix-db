@@ -336,7 +336,7 @@ impl HelixDB {
         match self.storage() {
             HelixStorage::Writer(writer) => {
                 // One snapshot: automatic publication may commit between reads.
-                let snapshot = writer.db().snapshot().await?;
+                let snapshot = writer.db().snapshot()?;
                 text_search_from_read(
                     &*snapshot,
                     self.object_store(),
@@ -386,7 +386,7 @@ impl HelixDB {
         match self.storage() {
             HelixStorage::Writer(writer) => {
                 // One snapshot: automatic publication may commit between reads.
-                let snapshot = writer.db().snapshot().await?;
+                let snapshot = writer.db().snapshot()?;
                 text_search_from_read(
                     &*snapshot,
                     self.object_store(),
@@ -444,7 +444,7 @@ impl HelixDB {
         let searches = match self.storage() {
             HelixStorage::Writer(writer) => {
                 // One snapshot: automatic publication may commit between reads.
-                let snapshot = writer.db().snapshot().await?;
+                let snapshot = writer.db().snapshot()?;
                 text_search_from_read(
                     &*snapshot,
                     self.object_store(),
@@ -491,7 +491,7 @@ impl HelixDB {
         let scope = DataScope::LegacyUnscoped;
         let mut snapshot = match self.storage() {
             HelixStorage::Writer(writer) => {
-                snapshot_from_read(&*writer.db().snapshot().await?, scope).await?
+                snapshot_from_read(&*writer.db().snapshot()?, scope).await?
             }
             HelixStorage::Reader(reader) => snapshot_from_read(reader.as_ref(), scope).await?,
         };
@@ -511,7 +511,7 @@ impl HelixDB {
         let mut state = MigrationParityV2State::default();
         match self.storage() {
             HelixStorage::Writer(writer) => {
-                scan_v2_state(&*writer.db().snapshot().await?, scope, &mut state).await?
+                scan_v2_state(&*writer.db().snapshot()?, scope, &mut state).await?
             }
             HelixStorage::Reader(reader) => {
                 scan_v2_state(reader.as_ref(), scope, &mut state).await?

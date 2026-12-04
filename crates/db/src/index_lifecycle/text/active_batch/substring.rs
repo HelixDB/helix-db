@@ -494,7 +494,6 @@ mod tests {
         db.put(&keys[0], b"before").await.unwrap();
         let transaction = db
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .unwrap();
         db.put(&keys[0], b"after").await.unwrap();
         db.put(&keys[1], b"created").await.unwrap();

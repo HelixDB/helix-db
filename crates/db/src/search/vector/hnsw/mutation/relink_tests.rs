@@ -282,7 +282,7 @@ async fn assert_relink_parity<D: Distance>(seed: u64) {
 
     let db = open_db(&format!("relink-parity-{seed}")).await;
     let index = VectorIndex::<D>::new("relink-parity");
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
         .create(
             &txn,
@@ -344,8 +344,8 @@ async fn assert_relink_parity<D: Distance>(seed: u64) {
     }
     txn.commit().await.unwrap();
 
-    let hydrated_txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
-    let reference_txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let hydrated_txn = db.begin(IsolationLevel::Snapshot).unwrap();
+    let reference_txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let hydrated = MeasuredVectorTransaction::new(&hydrated_txn);
     let reference = MeasuredVectorTransaction::new(&reference_txn);
     let mut hydrated_cache = MutationOpCache::<D>::with_degree_limits(layer0_limit, m).unwrap();
@@ -430,7 +430,7 @@ async fn upper_layer_fixture(
 ) -> (slatedb::Db, VectorIndex<Cosine>) {
     let db = open_db(name).await;
     let index = VectorIndex::<Cosine>::new(name);
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
         .create(
             &txn,
@@ -472,7 +472,7 @@ async fn relink_reads_no_candidate_when_no_source_has_an_item() {
         &[(1, &[50]), (50, &[1, 3])],
     )
     .await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let mut cache = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
 
@@ -512,7 +512,7 @@ async fn relink_skips_candidates_without_an_item() {
         &[(1, &[2, 3]), (2, &[1, 60]), (3, &[1])],
     )
     .await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let mut cache = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
 

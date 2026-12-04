@@ -936,7 +936,6 @@ async fn an_enqueue_racing_a_draining_delete_is_never_hidden_and_nothing_removed
     let producer = db
         .inner_db()
         .begin(slatedb::IsolationLevel::SerializableSnapshot)
-        .await
         .unwrap();
     let late = crate::index_lifecycle::queue::recovery_tests::vector(entity, &[7.0, 7.0]);
     let mut changes = crate::index_lifecycle::queue::shared::QueueChanges::default();
@@ -1066,7 +1065,6 @@ async fn the_first_search_after_an_open_that_tombstones_drained_queues_builds_fr
         let transaction = db
             .inner_db()
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .unwrap();
         transaction
             .merge_disjoint_tokens(target.key(), tokens, bytes)

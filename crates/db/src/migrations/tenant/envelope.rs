@@ -90,7 +90,7 @@ async fn copy_legacy_tenant_keys(db: &Db) -> Result<bool> {
 }
 
 async fn copy_batch(db: &Db, batch: Vec<TenantKeyMigrationRow>) -> Result<()> {
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let destination_keys = batch
         .iter()
         .map(|row| row.destination_key.clone())
@@ -178,7 +178,7 @@ async fn cleanup_legacy_tenant_keys(db: &Db) -> Result<()> {
 }
 
 async fn cleanup_batch(db: &Db, batch: Vec<TenantKeyMigrationRow>) -> Result<()> {
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let destination_keys = batch
         .iter()
         .map(|row| row.destination_key.clone())
@@ -197,7 +197,7 @@ async fn cleanup_batch(db: &Db, batch: Vec<TenantKeyMigrationRow>) -> Result<()>
 }
 
 async fn publish_completion(db: &Db) -> Result<()> {
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let mut rows = transaction.scan(..).await?;
     while let Some(row) = rows.next().await? {
         if migration_row(row.key, row.value)?.is_some() {
@@ -897,10 +897,7 @@ mod tests {
         delta.add(3);
         let mut edge_delta = adjacency::AdjacencyMembershipDelta::default();
         edge_delta.add_in(2);
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         let mut batch = Mutation::merge_batch(&transaction, 3).unwrap();
         drop(
             batch

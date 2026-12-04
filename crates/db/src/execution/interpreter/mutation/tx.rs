@@ -614,7 +614,6 @@ mod additional_tests {
         let seed = db
             .inner_db()
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .unwrap();
         for record in &old_records {
             seed.put(
@@ -652,7 +651,6 @@ mod additional_tests {
                 let transaction = db
                     .inner_db()
                     .begin(slatedb::IsolationLevel::SerializableSnapshot)
-                    .await
                     .unwrap();
                 for record in &new_records {
                     transaction
@@ -833,7 +831,7 @@ mod additional_tests {
             "the commit is applied"
         );
         gate.uploads.send_replace(WalUploads::Open);
-        let sequence = db.inner_db().snapshot().await.unwrap().seq();
+        let sequence = db.inner_db().snapshot().unwrap().seq();
         tokio::time::timeout(
             Duration::from_secs(10),
             crate::transaction::await_durable_through(&db.inner_db(), sequence),
@@ -1049,7 +1047,6 @@ mod additional_tests {
             .unwrap();
         let seed = raw
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .unwrap();
         let index_id = crate::index_lifecycle::repository::allocate_index_id(&seed)
             .await

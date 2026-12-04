@@ -1444,7 +1444,6 @@ mod tests {
 
         let raw = db
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("raw tx should open");
         raw.put(&upper_neighbors_key, Bytes::from_static(&[0, 1, 2]))
             .expect("put upper neighbors");
@@ -1525,7 +1524,6 @@ mod tests {
 
         let raw = db
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("raw tx should open");
         raw.put(&valid_upper_neighbors_key, Bytes::from_static(&[1, 2, 3]))
             .expect("put valid upper neighbors");
@@ -1575,7 +1573,6 @@ mod tests {
         let simhash_key = VectorKey::SimHash(VectorSimHashKey::new(index_id, 77)).to_bytes();
         let raw = db
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("raw tx should open");
         raw.put(
             &simhash_key,
@@ -1617,7 +1614,7 @@ mod tests {
             VectorKey::UpperNeighbors(VectorUpperNeighborsKey::new(index_id, 1, 8)).to_bytes();
         let first_value = Bytes::from_static(&[1, 2, 3]);
         let second_value = Bytes::from_static(&[4, 5, 6]);
-        let tx = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let tx = db.begin(IsolationLevel::Snapshot).unwrap();
         tx.put(&first_key, first_value.clone()).unwrap();
         tx.put(&second_key, second_value).unwrap();
         tx.commit().await.unwrap();
@@ -2010,7 +2007,7 @@ mod tests {
                 Bytes::new(),
             ),
         ];
-        let tx = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let tx = db.begin(IsolationLevel::Snapshot).unwrap();
         for (key, value) in &rows {
             tx.put(key, value.clone()).unwrap();
         }
@@ -2114,7 +2111,7 @@ mod tests {
             ));
         }
         rows.sort_by(|left, right| left.0.cmp(&right.0));
-        let tx = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let tx = db.begin(IsolationLevel::Snapshot).unwrap();
         for (key, value, _) in &rows {
             tx.put(key, value.clone()).unwrap();
         }

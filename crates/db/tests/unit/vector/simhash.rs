@@ -79,7 +79,7 @@ async fn transaction_contracts() {
     .unwrap();
     let cache = SimHashCache::new(11, 3);
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert_eq!(cache.get_counted(&txn, 1).await.unwrap(), (None, 1));
     assert_eq!(cache.get(&txn, 1).await.unwrap(), None);
     let explicit = SimHash::from_bits(0x1234);
@@ -102,7 +102,7 @@ async fn transaction_contracts() {
     assert_eq!(cache.get(&txn, 1).await.unwrap(), None);
     txn.commit().await.unwrap();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let values = [3.0, 2.0, 1.0];
     let validated = ValidatedMetricVector::try_from_slice(
@@ -135,7 +135,7 @@ async fn transaction_contracts() {
     ));
     txn.commit().await.unwrap();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     txn.put(cache.make_simhash_key(6), Bytes::from_static(b"corrupt"))
         .unwrap();
     assert!(matches!(

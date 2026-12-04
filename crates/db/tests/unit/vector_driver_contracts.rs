@@ -269,7 +269,7 @@ async fn plan_new_partition(
     definition: &ValidatedVectorIndexDefinition,
     tenant: i64,
 ) -> Result<EntityPlanOutcome> {
-    let planning = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let planning = db.begin(IsolationLevel::Snapshot).unwrap();
     let document = vector_document(definition, &properties([1.0, 2.0, 3.0], Some(tenant)))
         .unwrap()
         .unwrap();
@@ -309,7 +309,7 @@ pub(super) async fn diagnostic_and_error_adapters_preserve_their_error_categorie
         Err(HelixDbError::IndexCatalogCorruption(reason)) if reason.contains("fixture")
     ));
     let db = test_db("vector-driver-error-adapters").await;
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let first = MeasuredVectorTransaction::new(&transaction);
     let foreign_checkpoint = first.checkpoint();
     let second = MeasuredVectorTransaction::new(&transaction);
@@ -380,10 +380,7 @@ pub(super) async fn partitioned_drop_resumes_each_mapping_and_removes_every_name
         NonZeroU64::new(16 * 1024 * 1024).unwrap(),
     )
     .unwrap();
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let Ok(PhysicalCleanupOutcome::Progress {
         resume: Some(first_partition_row),
         ..
@@ -402,10 +399,7 @@ pub(super) async fn partitioned_drop_resumes_each_mapping_and_removes_every_name
         panic!("one delete of the first partition hands on its position");
     };
     drop(transaction);
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let Ok(PhysicalCleanupOutcome::Progress {
         namespace_empty: true,
         resume: None,
@@ -501,7 +495,7 @@ pub(super) async fn cleanup_checkpoint_rejections_and_limit_blockers_are_typed()
     let ValidatedDynamicIndexDefinition::Vector(vector_definition) = &definition else {
         unreachable!("fixture definition is vector");
     };
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let limits = SearchIndexBackfillLimits::default().batch();
 
     let stale_cursor = IndexCursor::try_new(Bytes::from_static(b"stale-cursor")).unwrap();
@@ -629,7 +623,7 @@ pub(super) async fn source_scan_rejects_every_preplanning_boundary() {
     let driver = driver();
     let limits = SearchIndexBackfillLimits::default().batch();
 
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let equal = SourceScanProgress {
         inclusive_upper_bound: initial_progress.inclusive_upper_bound.clone(),
         cursor: Some(initial_progress.inclusive_upper_bound.clone()),
@@ -690,7 +684,7 @@ pub(super) async fn source_scan_rejects_every_preplanning_boundary() {
         NonZeroU64::new(1024).unwrap(),
     )
     .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
         scan_source::<vector::distance::Euclidean>(
             &db,
@@ -719,7 +713,7 @@ pub(super) async fn source_scan_rejects_every_preplanning_boundary() {
     db.put(source_key(scope, 0), Bytes::from_static(&[0xff]))
         .await
         .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
         scan_source::<vector::distance::Euclidean>(
             &db,
@@ -750,7 +744,7 @@ pub(super) async fn source_scan_rejects_every_preplanning_boundary() {
         Property::new("embedding", PropertyValue::F32Array(vec![1.0, 2.0])),
     ];
     put_source(&db, scope, 0, &wrong_dimension).await;
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
         scan_source::<vector::distance::Euclidean>(
             &db,
@@ -774,7 +768,7 @@ pub(super) async fn source_scan_rejects_every_preplanning_boundary() {
     drop(transaction);
 
     put_source(&db, scope, 0, &properties([1.0, 2.0, 3.0], None)).await;
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     stage_applied(
         &transaction,
         scope,
@@ -978,7 +972,7 @@ pub(super) async fn descriptor_validation_cursor_dispatch_is_typed() {
     };
     let limits = SearchIndexBackfillLimits::default().batch();
     let driver = driver();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
 
     let malformed = PrefixScanProgress {
         cursor: Some(
@@ -1083,7 +1077,7 @@ pub(super) async fn pre_queue_build_deltas_block_catch_up_validation_and_activat
         unreachable!("fixture definition is vector");
     };
     let driver = driver();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let counters = OperationCounters::default();
     let catch_up = VectorBuildStage::CatchUp(PrefixScanProgress {
         cursor: None,
@@ -1306,7 +1300,7 @@ pub(super) async fn typed_row_decoders_and_batch_accounting_fail_closed() {
             if reason.contains("ownership mismatch")
     ));
 
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(applied_key.clone(), mismatched_applied)
         .unwrap();
@@ -1609,7 +1603,6 @@ async fn adoption_abort(name: &str, admitted: bool) {
     });
     let transaction = db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("legacy source transaction opens");
     transaction
         .put(&physical_row_key, &physical_row_value)
@@ -1684,7 +1677,7 @@ async fn adoption_abort(name: &str, admitted: bool) {
         kind: GlobalKey::LegacyVectorPhysicalReservation(physical_index_id),
     }
     .to_bytes();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
         cleanup_result(
             &transaction,
@@ -1725,7 +1718,7 @@ async fn adoption_abort(name: &str, admitted: bool) {
             operation_id: IndexOperationId::new_v4(),
         },
     ] {
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction
             .put(
                 &reservation_key,
@@ -1839,15 +1832,9 @@ pub(super) async fn a_physical_id_allocated_before_planning_conflicts_and_a_stal
 
     // The step transaction reads the watermark, then the other build
     // allocates the same ID and creates its namespace.
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let peeked = peek_vector_physical_id(&transaction).await.unwrap();
-    let concurrent = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let concurrent = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let allocated = crate::index_lifecycle::repository::stage_vector_partition_mapping(
         &concurrent,
         scope,
@@ -1876,10 +1863,7 @@ pub(super) async fn a_physical_id_allocated_before_planning_conflicts_and_a_stal
     drop(transaction);
 
     // A later transaction reads the advanced watermark and plans.
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     assert!(matches!(
         plan_new_partition(&db, &transaction, &operation, &record, vector_definition, 7).await,
         Ok(EntityPlanOutcome::Admitted { .. })
@@ -1889,13 +1873,10 @@ pub(super) async fn a_physical_id_allocated_before_planning_conflicts_and_a_stal
     // A namespace at the next ID that the watermark never covered.
     let stale = peek_vector_physical_id(&db).await.unwrap();
     let (index, config) = other_namespace(stale);
-    let create = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let create = db.begin(IsolationLevel::Snapshot).unwrap();
     index.create(&create, config).await.unwrap();
     create.commit().await.unwrap();
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     assert!(matches!(
         plan_new_partition(&db, &transaction, &operation, &record, vector_definition, 7).await,
         Err(HelixDbError::IndexCatalogCorruption(reason)) if reason.contains("watermark")
@@ -2077,7 +2058,7 @@ pub(super) async fn cleanup_batches_resume_and_block_on_oversized_rows() {
     );
     let operation = read_operation(&db, scope, drop_id).await;
     let record = read_index(&db, scope, &unpartitioned).await;
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
         cleanup_result(
             &transaction,
@@ -2121,7 +2102,7 @@ pub(super) async fn cleanup_batches_resume_and_block_on_oversized_rows() {
         cursor: None,
         counters: OperationCounters::default(),
     });
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
         cleanup_result(
             &transaction,
@@ -2204,7 +2185,7 @@ pub(super) async fn cleanup_batches_resume_and_block_on_oversized_rows() {
     });
     // A lone applied-state row, or a pre-queue delta ahead of it, that no
     // batch can hold blocks with its entity.
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
         cleanup_result(
             &transaction,
@@ -2267,7 +2248,7 @@ pub(super) async fn cleanup_batches_resume_and_block_on_oversized_rows() {
         batch_limits(1, 1024 * 1024, 1024, generous),
         batch_limits(1024, applied[0].1, 1024, generous),
     ] {
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         assert!(matches!(
             cleanup_result(
                 &transaction,
@@ -2503,10 +2484,7 @@ pub(super) async fn delete_steps_start_at_the_row_their_preparation_read() {
     let IndexOperationProgress::VectorCleanup(progress) = operation.progress() else {
         panic!("a drop runs cleanup stages");
     };
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let foreign = VectorCleanupResume::FirstPhysical {
         physical_index_id: VectorPhysicalIndexId::new(physical_index_id + 1).unwrap(),
         row: None,
@@ -2587,10 +2565,7 @@ pub(super) async fn delete_steps_start_at_the_row_their_preparation_read() {
     db.put(&keys[0], b"left behind")
         .await
         .expect("fixture row is written");
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     assert!(matches!(
         driver
             .step(&db, &transaction, scope, &operation, three_rows)
@@ -2802,10 +2777,7 @@ pub(super) async fn partitioned_drop_resumes_within_each_namespace() {
             unreachable!("fixture definition is vector");
         };
         let record = read_index(&db, scope, &definition).await;
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         let stepped = step_cleanup::<vector::distance::Euclidean>(
             &transaction,
             scope,
@@ -3002,10 +2974,7 @@ pub(super) async fn delta_cleanup_resumes_past_deleted_rows_and_sweeps_before_fi
             None,
         ),
     ] {
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         let CleanupWorkOutcome::Progress {
             exhausted: reported,
             resume: handed_on,
@@ -3293,10 +3262,7 @@ pub(super) async fn activation_looks_for_applied_state_before_its_permit() {
         .lock()
         .contains(&build_id));
     db.put(&applied_key, &applied_value).await.unwrap();
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     assert!(matches!(
         driver
             .step(&db, &transaction, scope, &operation, limits)
@@ -3311,10 +3277,7 @@ pub(super) async fn activation_looks_for_applied_state_before_its_permit() {
     // The observation belonged to that step alone: one that was not prepared
     // with it scans in its transaction and finds the row.
     assert!(driver.activations_without_applied_state.lock().is_empty());
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     assert!(matches!(
         driver
             .step(&db, &transaction, scope, &operation, limits)
@@ -3417,7 +3380,7 @@ pub(super) async fn descriptor_validation_batches_and_blocks() {
             ))
         )
     };
-    let mut transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let mut transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     // The applied-state lane blocks on a row no batch holds and stops at
     // the input ceiling after its first row.
     assert!(blocked(
@@ -3468,7 +3431,7 @@ pub(super) async fn descriptor_validation_batches_and_blocks() {
         (batch_limits(2, generous, 1024, generous), &applied[1].0),
     ] {
         drop(transaction);
-        transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         assert_eq!(
             &resumed_at(
                 validation_result(
@@ -3486,7 +3449,7 @@ pub(super) async fn descriptor_validation_batches_and_blocks() {
         );
     }
     drop(transaction);
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     // The mapping lane resumes after its cursor: it blocks on a row no batch
     // holds, stops at the input ceiling after one row, and stops at the
     // entity ceiling.
@@ -3542,7 +3505,7 @@ pub(super) async fn descriptor_validation_batches_and_blocks() {
         ),
         (None, batch_limits(1024, generous, 2, generous)),
     ] {
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction
             .delete(
                 DataKey::Data {
@@ -3584,7 +3547,7 @@ pub(super) async fn descriptor_validation_batches_and_blocks() {
         ..empty.clone()
     };
     for foreign in [empty, edge] {
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         for (key, _) in &applied {
             transaction.delete(key).unwrap();
         }
@@ -3634,7 +3597,7 @@ pub(super) async fn descriptor_validation_batches_and_blocks() {
     );
     let operation = read_operation(&db, scope, build_id).await;
     let record = read_index(&db, scope, &unpartitioned).await;
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(blocked(
         validation_result(
             &db,
@@ -3733,10 +3696,7 @@ pub(super) async fn adoption_and_activation_guards_fail_closed() {
     };
 
     // A partitioned generation is never a legacy adoption.
-    let transaction = partitioned_db
-        .begin(IsolationLevel::Snapshot)
-        .await
-        .unwrap();
+    let transaction = partitioned_db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(corrupt(
         adopt_legacy::<vector::distance::Euclidean>(
             &transaction,
@@ -3770,7 +3730,7 @@ pub(super) async fn adoption_and_activation_guards_fail_closed() {
     // Adoption and directory validation require their own reservation and
     // consistent marker counters.
     for reservation in [None, Some(foreign)] {
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         if let Some(reservation) = reservation {
             transaction
                 .put(
@@ -3806,7 +3766,7 @@ pub(super) async fn adoption_and_activation_guards_fail_closed() {
             .await
         ));
     }
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(corrupt(
         validate_adopted_directory::<vector::distance::Euclidean>(
             &transaction,
@@ -3824,7 +3784,7 @@ pub(super) async fn adoption_and_activation_guards_fail_closed() {
     // Activation rejects another family's record, a reservation it cannot
     // activate, and graph rows beside an adoption, and returns to validation
     // while applied state remains.
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(corrupt(
         activation_result(
             &db,
@@ -3844,7 +3804,7 @@ pub(super) async fn adoption_and_activation_guards_fail_closed() {
         (LegacyVectorPhysicalReservation::LegacySource, false),
         (owned, true),
     ] {
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction
             .put(
                 &reservation_key,
@@ -3878,7 +3838,7 @@ pub(super) async fn adoption_and_activation_guards_fail_closed() {
             activation_result(&db, &transaction, &operation, &record, vector_definition).await
         ));
     }
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             applied_key(scope, index_id, generation, entity.kind, entity.id),
@@ -4814,7 +4774,7 @@ pub(super) async fn a_refresh_arms_a_completed_drop_behind_its_gate() {
         );
     }
     // The last view that reads the generation as `Dropping`.
-    let dropping = db.snapshot().await.unwrap();
+    let dropping = db.snapshot().unwrap();
     registry
         .refresh(&db)
         .await

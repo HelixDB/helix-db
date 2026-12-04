@@ -1035,7 +1035,6 @@ async fn uncertain_acknowledgements_reconcile_after_a_flushed_read() {
     let transaction = db
         .inner_db()
         .begin(slatedb::IsolationLevel::SerializableSnapshot)
-        .await
         .unwrap();
     transaction
         .merge_disjoint_tokens(target.key(), tokens, bytes)
@@ -2092,7 +2091,7 @@ impl FencedPublication {
     /// Asserts that searches at the latest snapshot attach the store and that
     /// only the moved entity's rows were evicted from it.
     async fn assert_only_moved_evicted(&self) {
-        let applied_seq = self.db.inner_db().snapshot().await.unwrap().seq();
+        let applied_seq = self.db.inner_db().snapshot().unwrap().seq();
         let guard = self
             .db
             .vector_cache_registry()
@@ -2206,7 +2205,7 @@ async fn a_publication_conflict_retries_without_evicting_the_resident_store() {
             && store.get_simhash(fixture.untouched).is_some(),
         "a rejected batch evicts nothing"
     );
-    let seq = fixture.db.inner_db().snapshot().await.unwrap().seq();
+    let seq = fixture.db.inner_db().snapshot().unwrap().seq();
     fixture
         .db
         .vector_cache_registry()
@@ -2398,7 +2397,7 @@ async fn no_fence_is_outstanding_while_publication_waits_before_its_commit() {
             !fixture.commit_pending(),
             "fences are taken only once nothing but the commit remains"
         );
-        let seq = fixture.db.inner_db().snapshot().await.unwrap().seq();
+        let seq = fixture.db.inner_db().snapshot().unwrap().seq();
         let guard = fixture
             .db
             .vector_cache_registry()

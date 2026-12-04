@@ -22,7 +22,7 @@ async fn measured_transaction_contract() {
     )
     .await
     .unwrap();
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     assert_eq!(measured.measurement().unwrap().operations(), 0);
     assert_eq!(measured.measurement().unwrap().encoded_bytes(), 0);
@@ -126,8 +126,8 @@ async fn shared_recorder_contract() {
     )
     .await
     .unwrap();
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
-    let target = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+    let target = db.begin(IsolationLevel::Snapshot).unwrap();
     let recorder = VectorWriteRecorder::new();
 
     let first = recorder.bind(&txn);
@@ -208,7 +208,7 @@ async fn planned_cache_contract() {
     )
     .await
     .unwrap();
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let recorder = VectorWriteRecorder::new();
     let write = recorder.bind(&txn);
     let checkpoint = write.checkpoint();

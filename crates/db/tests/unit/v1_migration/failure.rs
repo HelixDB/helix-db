@@ -95,7 +95,6 @@ async fn seed(
     let raw = super::raw(database, store).await;
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("unique migration seed transaction opens");
     let mut rows = Vec::with_capacity(values.len());
     for (offset, value) in values.iter().enumerate() {
@@ -436,7 +435,6 @@ async fn seed_range_failure(
     let encoded = encode_properties(&properties);
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("range failure seed transaction opens");
     transaction
         .put(

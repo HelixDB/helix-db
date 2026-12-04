@@ -103,7 +103,6 @@ async fn seed(
     let raw = super::raw(database, store).await;
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("collision seed transaction opens");
     for (node_id, property, value) in [
         (FIRST_NODE, FIRST_PROPERTY, 11_i64),

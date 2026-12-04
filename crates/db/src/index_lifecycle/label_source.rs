@@ -751,7 +751,6 @@ pub(crate) mod testing {
     ) {
         let transaction = db
             .begin(slatedb::IsolationLevel::Snapshot)
-            .await
             .expect("source write begins");
         for label in label_of(properties).into_iter() {
             stage_member(&transaction, scope, kind, label, id).await;
@@ -778,7 +777,6 @@ pub(crate) mod testing {
     ) {
         let transaction = db
             .begin(slatedb::IsolationLevel::Snapshot)
-            .await
             .expect("source write begins");
         stage_member(&transaction, scope, kind, label, id).await;
         transaction

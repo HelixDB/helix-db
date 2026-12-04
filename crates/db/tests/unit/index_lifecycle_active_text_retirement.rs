@@ -199,7 +199,6 @@ async fn exercise_handle_and_root_presence_rejections() {
         .expect("Active secondary record projects a handle");
     let transaction = db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("non-text transaction opens");
     assert!(matches!(
         prepare_active_text_retirement(
@@ -220,7 +219,6 @@ async fn exercise_handle_and_root_presence_rejections() {
     let fixture = seed_text_fixture(&db, scope).await;
     let transaction = db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("wrong-kind transaction opens");
     assert!(matches!(
         prepare_active_text_retirement(
@@ -240,7 +238,6 @@ async fn exercise_handle_and_root_presence_rejections() {
 
     let transaction = db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("missing-root transaction opens");
     assert!(matches!(
         prepare_active_text_retirement(
@@ -278,7 +275,6 @@ async fn exercise_root_shape_rejections() {
     .expect("mistyped root writes");
     let transaction = db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("mistyped-root transaction opens");
     assert!(matches!(
         prepare_active_text_retirement(
@@ -313,7 +309,6 @@ async fn exercise_root_shape_rejections() {
     .expect("cross-owned root writes");
     let transaction = db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("cross-owned-root transaction opens");
     assert!(matches!(
         prepare_active_text_retirement(
@@ -340,7 +335,6 @@ async fn exercise_root_shape_rejections() {
     .expect("empty root writes");
     let transaction = db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("empty-root transaction opens");
     assert!(matches!(
         prepare_active_text_retirement(
@@ -364,7 +358,6 @@ async fn exercise_root_shape_rejections() {
     .await;
     let transaction = db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("exhausted-root transaction opens");
     assert!(matches!(
         prepare_active_text_retirement(
@@ -395,7 +388,6 @@ async fn exercise_state_and_staging_contracts() {
     .await;
     let transaction = db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("missing-state transaction opens");
     assert!(matches!(
         prepare_active_text_retirement(
@@ -422,7 +414,6 @@ async fn exercise_state_and_staging_contracts() {
     .expect("mistyped state writes");
     let transaction = db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("mistyped-state transaction opens");
     assert!(matches!(
         prepare_active_text_retirement(
@@ -440,7 +431,6 @@ async fn exercise_state_and_staging_contracts() {
     put_state(&db, &fixture, 2, false).await;
     let transaction = db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("dead-state transaction opens");
     assert!(matches!(
         prepare_active_text_retirement(
@@ -458,7 +448,6 @@ async fn exercise_state_and_staging_contracts() {
     put_state(&db, &fixture, 2, true).await;
     let transaction = db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("resource-limited transaction opens");
     // Every valid policy allows at least 14 operations (twice a one-term
     // document's seven), so a two-row retirement always fits.
@@ -476,7 +465,6 @@ async fn exercise_state_and_staging_contracts() {
 
     let transaction = db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("successful preflight transaction opens");
     let prepared = prepare_active_text_retirement(
         &transaction,
@@ -511,7 +499,6 @@ async fn exercise_state_and_staging_contracts() {
 
     let transaction = db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("retirement commit transaction opens");
     let validated = validate_active_text_retirement(&transaction, &prepared)
         .await

@@ -112,7 +112,6 @@ async fn seed_scale_index(entity_count: u64) -> (std::sync::Arc<slatedb::Db>, Ve
         let last_entity = entity_count.min(first_entity + WRITE_BATCH_SIZE - 1);
         let txn = db
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("scale seed transaction begins");
         for entity_id in first_entity..=last_entity {
             let vector = vector_for(entity_id, entity_count);
@@ -142,7 +141,6 @@ async fn seed_scale_index(entity_count: u64) -> (std::sync::Arc<slatedb::Db>, Ve
 
     let metadata_txn = db
         .begin(IsolationLevel::Snapshot)
-        .await
         .expect("scale metadata transaction begins");
     let mut metadata = VectorIndexMetadata::new(config);
     metadata.entry_point = Some(1);
@@ -162,7 +160,6 @@ async fn observe_scale(entity_count: u64) -> ScaleObservation {
     let (db, index) = seed_scale_index(entity_count).await;
     let txn = db
         .begin(IsolationLevel::Snapshot)
-        .await
         .expect("scale read transaction begins");
     let params = SearchParams::new(RESULT_COUNT)
         .expect("scale result count is nonzero")

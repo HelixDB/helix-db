@@ -22,7 +22,6 @@ async fn newer_writer_open_fences_an_already_open_old_transaction() {
         .expect("old writer opens");
     let old_transaction = old_writer
         .begin(IsolationLevel::Snapshot)
-        .await
         .expect("old transaction begins before the fence");
     old_transaction
         .put(b"old-writer", b"must-not-commit")
@@ -33,7 +32,6 @@ async fn newer_writer_open_fences_an_already_open_old_transaction() {
         .expect("new writer claims its epoch before open returns");
     let new_transaction = new_writer
         .begin(IsolationLevel::Snapshot)
-        .await
         .expect("new writer can transact after claiming the epoch");
     new_transaction
         .put(b"new-writer", b"committed")

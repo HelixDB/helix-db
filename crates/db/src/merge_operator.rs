@@ -2085,7 +2085,6 @@ mod tests {
 
         let transaction = db
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .expect("batched removal transaction begins");
         for id in 0..MEMBERS {
             let mut delta = BitmapMembershipDelta::default();

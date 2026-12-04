@@ -598,7 +598,7 @@ mod tests {
         let db = slatedb::Db::open("vector-write-measurement", Arc::new(InMemory::new()))
             .await
             .unwrap();
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
 
         measured.put(b"old", b"stable").unwrap();
@@ -643,7 +643,7 @@ mod tests {
         let db = slatedb::Db::open("vector-write-recorder", Arc::new(InMemory::new()))
             .await
             .unwrap();
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let recorder = VectorWriteRecorder::new();
 
         let first = recorder.bind(&txn);
@@ -676,8 +676,8 @@ mod tests {
         let db = slatedb::Db::open("vector-write-apply", Arc::new(InMemory::new()))
             .await
             .unwrap();
-        let planning = db.begin(IsolationLevel::Snapshot).await.unwrap();
-        let target = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let planning = db.begin(IsolationLevel::Snapshot).unwrap();
+        let target = db.begin(IsolationLevel::Snapshot).unwrap();
         let recorder = VectorWriteRecorder::new();
         let measured = recorder.bind(&planning);
 
@@ -711,8 +711,8 @@ mod tests {
         let db = slatedb::Db::open("vector-write-checkpoint-window", Arc::new(InMemory::new()))
             .await
             .unwrap();
-        let planning = db.begin(IsolationLevel::Snapshot).await.unwrap();
-        let target = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let planning = db.begin(IsolationLevel::Snapshot).unwrap();
+        let target = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&planning);
 
         measured.put(b"earlier", b"superseded").unwrap();
@@ -742,7 +742,7 @@ mod tests {
         let db = slatedb::Db::open("vector-write-plan-order", Arc::new(InMemory::new()))
             .await
             .unwrap();
-        let planning = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let planning = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&planning);
         let empty = measured.plan_since(measured.checkpoint()).unwrap();
         assert!(empty.writes.is_empty());
@@ -845,8 +845,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let planning = db.begin(IsolationLevel::Snapshot).await.unwrap();
-        let target = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let planning = db.begin(IsolationLevel::Snapshot).unwrap();
+        let target = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&planning);
         let checkpoint = measured.checkpoint();
         measured.put(b"a", b"first").unwrap();

@@ -129,10 +129,7 @@ async fn build_active_source_and_query_statistics_share_one_exact_persisted_mode
         LoadedTextQueryStatistics::EmptyCorpus
     ));
 
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let mut batch = PreparedTextStatisticsBatch::default();
     let scanned = prepare_source_scan_in_batch(
         &transaction,
@@ -157,10 +154,7 @@ async fn build_active_source_and_query_statistics_share_one_exact_persisted_mode
         Some(present.clone())
     );
 
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let mut batch = PreparedTextStatisticsBatch::default();
     let removal = prepare_mutation_in_batch(
         &transaction,
@@ -187,10 +181,7 @@ async fn build_active_source_and_query_statistics_share_one_exact_persisted_mode
         Some(work::TextStatisticsContribution::Absent)
     );
 
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     assert!(prepare_source_scan_in_batch(
         &transaction,
         &PreparedTextStatisticsBatch::default(),

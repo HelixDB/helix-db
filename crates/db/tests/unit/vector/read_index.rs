@@ -66,7 +66,7 @@ async fn transaction_and_snapshot_reads_delegate_and_guard_generations() {
         .await
         .unwrap();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     txn.put(b"alpha", b"one").unwrap();
     txn.put(b"beta", b"two").unwrap();
     {
@@ -87,7 +87,7 @@ async fn transaction_and_snapshot_reads_delegate_and_guard_generations() {
     }
     txn.commit().await.unwrap();
 
-    let snapshot = db.snapshot().await.unwrap();
+    let snapshot = db.snapshot().unwrap();
     let read = VectorReadView::snapshot(snapshot.as_ref());
     assert_eq!(read.get(b"alpha").await.unwrap().unwrap(), b"one"[..]);
     assert!(read.get_key_value(b"beta").await.unwrap().is_some());
