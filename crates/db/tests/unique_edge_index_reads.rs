@@ -126,17 +126,18 @@ fn edge_accesses(
         .expect("read plans");
     plan.steps()
         .iter()
-        .filter_map(|step| match &step.op {
-            exec::ExecOp::Access { plan } => Some(plan.as_ref()),
-            _ => None,
-        })
-        .filter_map(|access| match access {
-            exec::ExecAccessPlan::Edge(edge) => Some(edge.clone()),
-            exec::ExecAccessPlan::Limited(limited) => match limited.source() {
-                exec::ExecAccessPlan::Edge(edge) => Some(edge.clone()),
-                _ => None,
-            },
-            exec::ExecAccessPlan::Node(_) => None,
+        .filter_map(|step| {
+            let exec::ExecOp::Access { plan } = &step.op else {
+                return None;
+            };
+            let access = match plan.as_ref() {
+                exec::ExecAccessPlan::Limited(limited) => limited.source(),
+                access @ (exec::ExecAccessPlan::Node(_) | exec::ExecAccessPlan::Edge(_)) => access,
+            };
+            let exec::ExecAccessPlan::Edge(edge) = access else {
+                return None;
+            };
+            Some(edge.clone())
         })
         .collect()
 }
