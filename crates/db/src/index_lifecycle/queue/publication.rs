@@ -2613,6 +2613,7 @@ impl FailureKind {
             | HelixDbError::InvalidVectorConfig(_)
             | HelixDbError::InvalidVectorItem(_)
             | HelixDbError::Query(_)
+            | HelixDbError::Evaluation(_)
             | HelixDbError::UnboundParameter { .. }
             | HelixDbError::InvalidGrepPattern(_)
             | HelixDbError::Planner(_)

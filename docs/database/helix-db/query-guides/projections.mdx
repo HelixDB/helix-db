@@ -217,9 +217,11 @@ Go), and `neg`. `Expr.case` picks the first branch whose predicate matches, or `
 without an else branch.
 
 - `add`, `sub`, `mul`, and `div` always return an `f64`, so `1 + 2` returns `3.0`.
-- A missing, `null`, or non-numeric operand fails the whole query with `invalid_query`.
-  Filter those rows out first, for example with `isNotNull`.
-- `modulo` takes integers only and fails on a zero divisor.
+- A missing, `null`, or non-numeric operand fails the whole query with `type_error`
+  (HTTP 400). Filter those rows out first, for example with `isNotNull`.
+- `modulo` takes integers only, so `modulo` of an `add`, `sub`, `mul`, or `div` result
+  fails with `type_error`. A zero divisor fails with `arithmetic_error` (HTTP 400), as
+  does a `neg` or `modulo` result outside the signed 64-bit range.
 
 ## Project correlated bindings
 
