@@ -694,8 +694,9 @@ mod whole_value {
 
     /// Light parents between nodes of many rows: a batch's scan steps over
     /// the rows between them, costs more than point gets would, and turns
-    /// scans off for the later batches of its expansion, which read by point
-    /// gets and expand the same. A new expansion scans again.
+    /// scans of that keyspace off for the later batches of its expansion,
+    /// which read by point gets and expand the same. Another keyspace, and a
+    /// new expansion, scan again.
     #[tokio::test]
     async fn a_scan_over_its_allowance_turns_scans_off_for_later_batches() {
         let db = test_support::open_db("access-expand-scans-over").await;
@@ -716,8 +717,8 @@ mod whole_value {
             .iter()
             .map(|id| ExecutionRow::current(ElementRef::Node(*id)))
             .collect::<Vec<_>>();
-        let plan = ir::ExpandPlan {
-            direction: ir::ExpandDirection::Out,
+        let plan = |direction| ir::ExpandPlan {
+            direction,
             label: ir::ExpandLabelPlan::Label(test_support::name("KNOWS")),
             output: ir::ExpandOutput::Nodes,
         };
@@ -726,25 +727,34 @@ mod whole_value {
         context.row_memory = Some(budget.clone());
         context.enable_request_read_view().await.unwrap();
         let scans = Scans::default();
-        // (scans, point gets) of a batch of four parents.
-        let batch = async |rows: &[ExecutionRow], scans: &Scans| {
+        // The (scans, point gets) of a batch of four parents, each expanding
+        // to `ids`.
+        let batch = async |rows: &[ExecutionRow], direction, scans: &Scans, ids: &[u64]| {
             let before = budget.reads();
             let expanded = context
-                .expansion_batch(rows, &plan, None, None, scans)
+                .expansion_batch(rows, &plan(direction), None, None, scans)
                 .await
                 .unwrap();
-            assert!(expanded.into_iter().all(|ids| ids.unwrap() == vec![target]));
+            assert!(expanded
+                .into_iter()
+                .all(|expanded| expanded.unwrap() == ids));
             let after = budget.reads();
             (
                 after.scans - before.scans,
                 after.point_gets - before.point_gets,
             )
         };
+        let (out, into) = (ir::ExpandDirection::Out, ir::ExpandDirection::In);
         // The first batch scans, steps over a heavy node's rows to the second
         // parent and stops: the other two are point gets.
-        assert_eq!(batch(&rows[..4], &scans).await, (1, 2));
-        assert_eq!(batch(&rows[4..], &scans).await, (0, 4));
-        assert_eq!(batch(&rows[4..], &Scans::default()).await, (1, 2));
+        assert_eq!(batch(&rows[..4], out, &scans, &[target]).await, (1, 2));
+        assert_eq!(batch(&rows[4..], out, &scans, &[target]).await, (0, 4));
+        assert_eq!(
+            batch(&rows[4..], out, &Scans::default(), &[target]).await,
+            (1, 2)
+        );
+        // No rows lie between the parents' incoming rows: one scan reads them.
+        assert_eq!(batch(&rows[4..], into, &scans, &[]).await, (1, 0));
         context.close_request_read_view().unwrap();
         db.close().await.unwrap();
     }

@@ -64,16 +64,28 @@ impl Spread {
     }
 }
 
-/// Whether the batches of one expansion still read nearby rows by scan.
+/// Whether the batches of one expansion still read nearby rows of each
+/// keyspace by scan.
 ///
 /// A scan whose steps over the rows between its keys cost more than its
-/// allowance ([`storage::SortedRead::Over`]) turns scans off for every later
-/// batch of the expansion: its parents' rows lie among rows that cost more
-/// to step over than point gets of theirs, as light parents among hubs do,
-/// and the next batches' parents are most likely their neighbors. So such an
-/// expansion steps over large rows in one batch, not in each.
+/// allowance ([`storage::SortedRead::Over`]) turns scans of its keyspace off
+/// for every later batch of the expansion: its keys lie among rows that cost
+/// more to step over than point gets of theirs, as light parents' rows among
+/// hubs' do, and the next batches' keys are most likely their neighbors. So
+/// such an expansion steps over large rows in one batch, not in each. The
+/// other keyspaces, whose rows lie apart, keep their scans.
 #[derive(Debug, Default)]
 pub(in crate::execution::interpreter) struct Scans {
+    adjacency: Scan,
+    outgoing_labels: Scan,
+    incoming_labels: Scan,
+    endpoints: Scan,
+    pairs: Scan,
+}
+
+/// Whether one keyspace's scans of an expansion went over their allowance.
+#[derive(Debug, Default)]
+struct Scan {
     over: std::sync::atomic::AtomicBool,
 }
 
@@ -284,7 +296,7 @@ impl<'db> ExecutionContext<'db> {
                     .read_neighbor_rows(nodes, plan.direction, &plan.label, scans)
                     .await?;
                 let endpoints = self
-                    .read_rows_by_id(edges, Stored::Whole, scans, |id| {
+                    .read_rows_by_id(edges, Stored::Whole, &scans.endpoints, |id| {
                         Some(self.storage_key(keys::DataKeyKind::EdgeEndpoints(
                             keys::EdgeEndpointsKey::new(id),
                         )))
@@ -396,7 +408,7 @@ impl<'db> ExecutionContext<'db> {
                         .collect::<BTreeSet<_>>()
                         .into_iter()
                         .collect();
-                    let pair_rows = self.read_pair_rows(pairs, scans).await?;
+                    let pair_rows = self.read_pair_rows(pairs, &scans.pairs).await?;
                     for (node, pair) in chunk {
                         let entry = edge_ids
                             .entry(node)
@@ -475,7 +487,7 @@ impl<'db> ExecutionContext<'db> {
         let ir::ExpandLabelPlan::Label(label) = label else {
             return Ok(NeighborRows::Any {
                 rows: self
-                    .read_rows_by_id(nodes, Stored::Merged, scans, |id| {
+                    .read_rows_by_id(nodes, Stored::Merged, &scans.adjacency, |id| {
                         Some(
                             self.storage_key(keys::DataKeyKind::Adjacency(
                                 keys::AdjacencyKey::new(id),
@@ -488,7 +500,11 @@ impl<'db> ExecutionContext<'db> {
         };
         let layout = self.label_row_layout()?;
         let read = async |index_direction| {
-            self.read_rows_by_id(nodes.clone(), Stored::Merged, scans, |id| {
+            let scan = match index_direction {
+                EdgeDirection::Out => &scans.outgoing_labels,
+                EdgeDirection::In => &scans.incoming_labels,
+            };
+            self.read_rows_by_id(nodes.clone(), Stored::Merged, scan, |id| {
                 crate::search::neighbor_label_row_key(
                     layout,
                     index_direction,
@@ -550,7 +566,7 @@ impl<'db> ExecutionContext<'db> {
         &self,
         ids: Vec<u64>,
         stored: Stored,
-        scans: &Scans,
+        scan: &Scan,
         key: impl Fn(u64) -> Option<Bytes>,
     ) -> Result<Rows<u64>> {
         let spread = match (ids.first(), ids.last()) {
@@ -567,7 +583,7 @@ impl<'db> ExecutionContext<'db> {
         // by the read, so the keys ascend as the IDs do.
         let keys = keyed.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
         let mut values = vec![None; ids.len()];
-        let read = self.read_keys(&keys, spread, stored, scans).await?;
+        let read = self.read_keys(&keys, spread, stored, scan).await?;
         for ((_, position), value) in keyed.into_iter().zip(read) {
             values[position] = value;
         }
@@ -579,7 +595,7 @@ impl<'db> ExecutionContext<'db> {
     async fn read_pair_rows(
         &self,
         pairs: Vec<(u64, u64)>,
-        scans: &Scans,
+        scan: &Scan,
     ) -> Result<Rows<(u64, u64)>> {
         #[cfg(test)]
         self.pull_work
@@ -602,7 +618,7 @@ impl<'db> ExecutionContext<'db> {
                 ))
             })
             .collect::<Vec<_>>();
-        let values = self.read_keys(&keys, spread, Stored::Merged, scans).await?;
+        let values = self.read_keys(&keys, spread, Stored::Merged, scan).await?;
         Ok(Rows {
             items: pairs,
             values,
@@ -610,19 +626,20 @@ impl<'db> ExecutionContext<'db> {
     }
 
     /// The values of `keys` (strictly ascending), read as their `spread` and
-    /// `stored` form suit, and as the expansion's `scans` allow.
+    /// `stored` form suit, and as the expansion's `scan` of their keyspace
+    /// allows.
     async fn read_keys(
         &self,
         keys: &[Bytes],
         spread: Spread,
         stored: Stored,
-        scans: &Scans,
+        scan: &Scan,
     ) -> Result<Vec<Option<Bytes>>> {
         use std::sync::atomic::Ordering::Relaxed;
         // A scan in a write transaction records its whole range as read, so
         // another request's commit to any key in it, read or not, would fail
         // this request's commit. Point gets record only the keys they read.
-        let spread = match (self.active_write_tx(), scans.over.load(Relaxed)) {
+        let spread = match (self.active_write_tx(), scan.over.load(Relaxed)) {
             (None, false) => spread,
             (Some(_), _) | (_, true) => Spread::Sparse,
         };
@@ -632,7 +649,7 @@ impl<'db> ExecutionContext<'db> {
             Spread::Dense => match self.read_sorted(keys).await? {
                 storage::SortedRead::Within(values) => values,
                 storage::SortedRead::Over(values) => {
-                    scans.over.store(true, Relaxed);
+                    scan.over.store(true, Relaxed);
                     values
                 }
             },
