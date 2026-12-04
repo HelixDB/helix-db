@@ -1413,29 +1413,38 @@ mod tests {
                 .expect("storage with V4 equality encoding is accepted"),
             ReaderStorageCompatibility::Current
         );
-        // Version 9 is never written at bootstrap, but every reader of this
-        // binary serves it; version 10 is refused.
+        // Versions 9 and 10 are never written at bootstrap, but every reader
+        // of this binary serves them; version 11 is refused. A binary whose
+        // newest version is 9 refuses version 10 through the same check.
         assert_eq!(IndexStorageVersion::SUBSTRING_INDEXES.get(), 0x0009);
+        assert_eq!(IndexStorageVersion::EDGE_UNIQUE_EQUALITY.get(), 0x000A);
+        assert!(IndexStorageVersion::EDGE_UNIQUE_EQUALITY > IndexStorageVersion::SUBSTRING_INDEXES);
         assert_eq!(
             IndexStorageVersion::MAX_SUPPORTED,
-            IndexStorageVersion::SUBSTRING_INDEXES
+            IndexStorageVersion::EDGE_UNIQUE_EQUALITY
         );
-        let substring = encode_metadata_value(&IndexV2MetadataValue::StorageVersion(
-            IndexStorageVersion::SUBSTRING_INDEXES,
-        ));
-        assert_eq!(
-            validate_bootstrap_values(&substring, Some(&logical), Some(&vector))
-                .expect("a store with substring indexes is accepted"),
-            ReaderStorageCompatibility::Current
-        );
+        for (version, store) in [
+            (IndexStorageVersion::SUBSTRING_INDEXES, "substring indexes"),
+            (
+                IndexStorageVersion::EDGE_UNIQUE_EQUALITY,
+                "unique edge equality indexes",
+            ),
+        ] {
+            let marker = encode_metadata_value(&IndexV2MetadataValue::StorageVersion(version));
+            assert_eq!(
+                validate_bootstrap_values(&marker, Some(&logical), Some(&vector))
+                    .unwrap_or_else(|error| panic!("a store with {store} is refused: {error}")),
+                ReaderStorageCompatibility::Current
+            );
+        }
         let newer = encode_metadata_value(&IndexV2MetadataValue::StorageVersion(
-            IndexStorageVersion::new(0x000A).unwrap(),
+            IndexStorageVersion::new(0x000B).unwrap(),
         ));
         assert!(matches!(
             validate_bootstrap_values(&newer, Some(&logical), Some(&vector)),
             Err(HelixDbError::UnsupportedIndexStorageVersion {
-                found: 0x000A,
-                supported: 0x0009,
+                found: 0x000B,
+                supported: 0x000A,
             })
         ));
         // A writer that has not yet published the label identity copy leaves
@@ -1541,8 +1550,8 @@ mod tests {
         assert!(matches!(
             validate_bootstrap_values(&marker, None, None),
             Err(HelixDbError::UnsupportedIndexStorageVersion {
-                found: 0x000A,
-                supported: 0x0009,
+                found: 0x000B,
+                supported: 0x000A,
             })
         ));
     }

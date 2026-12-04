@@ -7186,6 +7186,20 @@ mod tests {
         definition: &ValidatedDynamicIndexDefinition,
         upper_entity_id: u64,
     ) -> (IndexOperationId, IndexId, IndexGenerationId) {
+        // A unique edge index raises the store to version 10, which only a
+        // store an open has admitted to version 8 accepts. Admitting moves
+        // label reads to exact keys, so it must precede the source rows.
+        assert!(
+            !matches!(
+                definition,
+                ValidatedDynamicIndexDefinition::Secondary(
+                    ValidatedSecondaryIndexDefinition::EdgeEquality { unique: true, .. }
+                )
+            ) || crate::index_lifecycle::dropped::admitted(db)
+                .await
+                .expect("storage version reads"),
+            "admit the fixture store before writing sources for a unique edge build"
+        );
         let receipt = create_index_operation(
             db,
             scope,
@@ -7648,6 +7662,9 @@ mod tests {
 
         for (ordinal, (definition, expected_lane)) in fixtures.into_iter().enumerate() {
             let db = test_db(&format!("secondary-definition-shape-{ordinal}")).await;
+            if expected_lane == SecondaryEntryLane::EdgeUniqueEquality {
+                crate::index_lifecycle::dropped::admit_fixture(&db).await;
+            }
             let scope = DataScope::LegacyUnscoped;
             let definition = validated(definition);
             let identity = definition.identity();
@@ -13484,6 +13501,9 @@ mod tests {
             ),
         ] {
             let db = test_db("secondary-unique-build-conflict").await;
+            if kind == IndexElementKind::Edge {
+                crate::index_lifecycle::dropped::admit_fixture(&db).await;
+            }
             let scope = DataScope::LegacyUnscoped;
             let definition = validated(definition.expect("unique definition"));
             let duplicate = user_properties("duplicate@example.com");
@@ -13518,6 +13538,9 @@ mod tests {
             db.close().await.expect("secondary test database closes");
 
             let db = test_db("secondary-unique-active-conflict").await;
+            if kind == IndexElementKind::Edge {
+                crate::index_lifecycle::dropped::admit_fixture(&db).await;
+            }
             put_source(&db, scope, kind, 0, &duplicate).await;
             let (operation_id, _, _) = create_build(&db, scope, &definition, 0).await;
             let driver = SecondaryIndexDriver::new(Arc::new(IndexScopeGates::default()));
@@ -13763,6 +13786,9 @@ mod tests {
             ),
         ] {
             let db = test_db("secondary-unique-build-concurrent-claims").await;
+            if kind == IndexElementKind::Edge {
+                crate::index_lifecycle::dropped::admit_fixture(&db).await;
+            }
             let scope = DataScope::LegacyUnscoped;
             put_source(&db, scope, kind, 0, &user_properties("seed@example.com")).await;
             let (operation_id, _, _) = create_build(&db, scope, &definition, 0).await;
@@ -14366,6 +14392,9 @@ mod tests {
             ),
         ] {
             let db = test_db("secondary-unique-build-model").await;
+            if kind == IndexElementKind::Edge {
+                crate::index_lifecycle::dropped::admit_fixture(&db).await;
+            }
             let scope = DataScope::LegacyUnscoped;
             let pool = (0..5)
                 .map(|value| user_properties(&format!("value-{value}@example.com")))
