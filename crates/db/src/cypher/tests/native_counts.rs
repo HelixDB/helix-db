@@ -187,6 +187,25 @@ async fn lowered_counts_match_row_mode_native_and_sql() {
             Lowered::Never,
             json!([[1, 0]]),
         ),
+        // The count row's own SKIP and LIMIT apply in row mode.
+        (
+            "MATCH (n:User) RETURN count(*) SKIP 1",
+            none.clone(),
+            Lowered::Never,
+            json!([]),
+        ),
+        (
+            "MATCH (n:User) RETURN count(*) SKIP 0",
+            none.clone(),
+            Lowered::Never,
+            json!([[68]]),
+        ),
+        (
+            "MATCH (n:User) RETURN count(*) LIMIT 0",
+            none.clone(),
+            Lowered::Never,
+            json!([]),
+        ),
         (
             "MATCH (n:User) WITH count(*) AS c RETURN c * 2 AS doubled",
             none.clone(),

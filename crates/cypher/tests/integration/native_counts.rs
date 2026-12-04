@@ -323,6 +323,8 @@ fn semantics_native_counts_cannot_match_stay_in_row_mode() {
         "MATCH (n:User) RETURN count(*), sum(n.age)",
         "MATCH (n:User) RETURN DISTINCT count(*)",
         "MATCH (n:User) RETURN count(*) LIMIT 1",
+        "MATCH (n:User) RETURN count(*) SKIP 1",
+        "MATCH (n:User) RETURN count(*) LIMIT 0",
         "MATCH (n:User) WITH count(*) AS c WHERE c > 1 RETURN c",
         // Native negation and inequality keep rows Cypher's null rejects.
         "MATCH (n:User) WHERE NOT n.region = 'eu' RETURN count(n)",
