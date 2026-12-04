@@ -330,6 +330,7 @@ async fn runtime_operand_failures_are_typed_client_errors() {
         (PropertyValue::F64Array(vec![7.0]), "F64Array"),
         (PropertyValue::F32Array(vec![7.0]), "F32Array"),
         (PropertyValue::StringArray(vec!["7".into()]), "StringArray"),
+        (PropertyValue::Array(vec![PropertyValue::I64(7)]), "Array"),
         (
             PropertyValue::Object(std::collections::BTreeMap::new()),
             "Object",

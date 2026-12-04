@@ -1464,8 +1464,8 @@ mod tests {
             .chain([EvaluationError::ZeroDivisor]);
         let mut messages = std::collections::BTreeSet::new();
         for error in errors {
-            // A new variant, operand or operation fails to compile here until
-            // it is classified and listed above.
+            // This match stops compiling until a new variant, operand or
+            // operation is classified; it is exercised only once listed above.
             let (code, message) = match error {
                 EvaluationError::OperandType { operand, found } => {
                     let (name, expected) = match operand {
