@@ -16,8 +16,10 @@
 //!   expanded. So the cursor holds at most [`BATCH_IDS`] expanded IDs at once,
 //!   or one parent's when it alone has more, whatever the parents' degrees.
 //!   A batch reads the stored rows of all its parents before the bound is
-//!   known (adjacency and label rows are compressed bitmaps), and the rows of
-//!   the parents past it are read again by the next batch.
+//!   known (adjacency and label rows, compressed bitmaps of at most
+//!   [`BATCH_ROWS`] parents), but decodes them only up to the first parent
+//!   past it, and the rows of the parents past it are read again by the next
+//!   batch.
 //! - Under a row-memory budget every batch holds one parent, so the cursor
 //!   holds one parent's rows at a time.
 //! - Errors keep their per-parent order: rows of the parents before the first
