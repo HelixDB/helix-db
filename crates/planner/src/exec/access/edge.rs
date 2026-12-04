@@ -367,7 +367,7 @@ impl ExecEdgeSecondarySetPlan {
     /// let set = exec::ExecEdgeSecondarySetPlan::exact_equalities(
     ///     index,
     ///     key,
-    ///     ir::AtLeast::from_pair(literal("evt-1"), literal("evt-2")),
+    ///     ir::AtLeast::from_one_and_rest(literal("evt-1"), vec![literal("evt-2")]),
     /// );
     /// assert!(matches!(
     ///     set,
