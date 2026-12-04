@@ -1390,9 +1390,15 @@ async fn claims_survive_a_crash_without_lost_or_phantom_keys() {
         }
         drop(applied);
         if tail_lost {
-            // Every upload the crashed writer holds fails, as a crash loses it.
+            // Every upload the crashed writer holds fails, as a crash loses
+            // it. The forced flush fails only once the writer's WAL upload
+            // failed, which stops its WAL writer, so nothing it held can land
+            // once the store recovers for the next writer.
             store.fail();
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::time::timeout(Duration::from_secs(30), crashed.flush_writer())
+                .await
+                .expect("a failed upload ends the flush")
+                .expect_err("the tail never reaches storage");
             store.recover();
         } else {
             store.release();
