@@ -29,6 +29,8 @@ use helix_ast::value::{PropertyInput, PropertyValue};
 use helix_planner::{catalog, context, cost, exec, ir, planning, properties, trace};
 use slatedb::object_store::memory::InMemory;
 
+#[path = "production_contracts/arithmetic.rs"]
+mod arithmetic;
 #[path = "production_contracts/grep.rs"]
 mod grep;
 #[path = "production_contracts/matches.rs"]
