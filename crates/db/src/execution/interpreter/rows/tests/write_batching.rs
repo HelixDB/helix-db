@@ -173,9 +173,9 @@ async fn set_expressions_observe_every_earlier_update() {
     }
 }
 
-/// A unique index judges a statement by the values it leaves, so the order
-/// its rows and SET items run in never decides whether it commits: only two
-/// nodes holding one code once it ends fail it.
+/// A unique index judges a statement by the values it leaves, so within one
+/// flush the order its rows and SET items run in never decides whether it
+/// commits: only two nodes holding one code once it ends fail it.
 #[tokio::test]
 async fn set_checks_unique_claims_against_the_statement_result() {
     for (statement, succeeds) in [
@@ -210,6 +210,49 @@ async fn set_checks_unique_claims_against_the_statement_result() {
         let db = test_support::open_db_with_config(config).await;
         db.cypher(crate::cypher::Request::new(
             "CREATE (:U {code:1}), (:U {code:2})",
+        ))
+        .await
+        .unwrap();
+        let result = db.cypher(crate::cypher::Request::new(statement)).await;
+        assert!(
+            if succeeds {
+                result.is_ok()
+            } else {
+                matches!(
+                    result,
+                    Err(crate::cypher::Error::Storage(
+                        crate::HelixDbError::UniqueConstraintViolation { .. }
+                    ))
+                )
+            },
+            "{statement}: {result:?}"
+        );
+        db.close().await.unwrap();
+    }
+}
+
+/// Only writes within one flush are judged together. An index read between
+/// two writes flushes the first on its own, so handing a code across such a
+/// read fails where the same writes across a label scan commit.
+#[tokio::test]
+async fn an_index_read_between_writes_judges_the_first_alone() {
+    for (statement, succeeds) in [
+        (
+            "MATCH (a:U {code:1}),(b:U {code:2}) SET a.code=2 \
+             WITH b MATCH (c:U {other:3}) SET b.code=1",
+            true,
+        ),
+        (
+            "MATCH (a:U {code:1}),(b:U {code:2}) SET a.code=2 \
+             WITH b MATCH (c:U {code:3}) SET b.code=1",
+            false,
+        ),
+    ] {
+        let config = test_support::in_memory_config("set-unique-flush-split")
+            .with_unique_equality_index("U", "code");
+        let db = test_support::open_db_with_config(config).await;
+        db.cypher(crate::cypher::Request::new(
+            "CREATE (:U {code:1}), (:U {code:2}), (:U {code:3, other:3})",
         ))
         .await
         .unwrap();

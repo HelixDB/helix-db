@@ -80,7 +80,9 @@ struct EntityEdit {
 /// follow the order the statement wrote them in. A unique index judges only
 /// the values a flush leaves (see
 /// [`SecondaryMutationRuntime::flush`](crate::index_lifecycle::secondary::SecondaryMutationRuntime::flush)),
-/// so that order never decides whether a statement commits.
+/// so the order of writes within one flush never decides whether a statement
+/// commits. An index read between two writes flushes before it (see
+/// `flush_required_mutations`), so it judges the first write alone.
 pub(in crate::execution::interpreter) struct EntityEdits {
     entities: BTreeMap<r::Entity, EntityEdit>,
     order: Vec<r::Entity>,
