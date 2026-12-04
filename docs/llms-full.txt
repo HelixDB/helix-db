@@ -7099,8 +7099,10 @@ VALUES (?, ?, '2026-07-24');
 - Edges are not deduplicated: running the same `addE` twice creates parallel edges
   with different IDs, unless a
   [unique edge index](/database/helix-db/query-guides/secondary-indexes#unique-indexes)
-  covers a property the edge sets. Then the second write fails with
-  `unique_constraint_violation`; see [Create an edge once](#create-an-edge-once).
+  covers a property the edge sets. Once the index is active, the second write fails
+  with `unique_constraint_violation`; while it builds, an edge written before the build
+  started can be written again until the backfill reaches it. See
+  [Create an edge once](#create-an-edge-once).
 - An empty source stream creates nothing. Otherwise, a target reference that resolves
   to no nodes fails with `invalid_query`, and a missing target ID fails with
   `node_not_found`.
@@ -9582,10 +9584,13 @@ row by row, which is still exact but slower.
 ## Storage version
 
 Creating the first substring index moves the database's index storage format from
-version 8 to version 9, in the same commit that creates the index. A database without a
-substring index stays at version 8. Version 9 is one-way: releases that support at most
-version 8 refuse to open the database, and dropping every substring index does not move
-it back. Upgrade every reader before you create the first substring index.
+version 8 to version 9, in the same commit that creates the index. A database already at
+version 9 or later, such as one at version 10 from a
+[unique edge index](/database/helix-db/query-guides/secondary-indexes#storage-version),
+keeps its version. A database with neither index stays at version 8. Version 9 is
+one-way: releases that support at most version 8 refuse to open the database, and
+dropping every substring index does not move it back. Upgrade every reader before you
+create the first substring index.
 
 ## Next steps
 
@@ -12953,9 +12958,11 @@ whole on its first duplicate, so to upsert a batch, `MATCH` its keys first, `CRE
 missing rows, and update the rest; the index still rejects a row another client created
 meanwhile.
 
-A unique edge index checks relationship `CREATE`s the same way, so with one on
-`PAID.eventId`, `CREATE (a)-[:PAID {eventId: $eventId}]->(b)` writes each event at most
-once; see [Create an edge once](/database/helix-db/query-guides/writing-data#create-an-edge-once).
+A unique edge index checks relationship `CREATE`s the same way, so once an index on
+`PAID.eventId` is active, `CREATE (a)-[:PAID {eventId: $eventId}]->(b)` writes each event
+at most once. While it builds, an event written before the build started can be written
+again until the backfill reaches it; see
+[Create an edge once](/database/helix-db/query-guides/writing-data#create-an-edge-once).
 
 ## Functions, aggregation, and grouping
 

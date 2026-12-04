@@ -402,9 +402,11 @@ whole on its first duplicate, so to upsert a batch, `MATCH` its keys first, `CRE
 missing rows, and update the rest; the index still rejects a row another client created
 meanwhile.
 
-A unique edge index checks relationship `CREATE`s the same way, so with one on
-`PAID.eventId`, `CREATE (a)-[:PAID {eventId: $eventId}]->(b)` writes each event at most
-once; see [Create an edge once](/database/helix-db/query-guides/writing-data#create-an-edge-once).
+A unique edge index checks relationship `CREATE`s the same way, so once an index on
+`PAID.eventId` is active, `CREATE (a)-[:PAID {eventId: $eventId}]->(b)` writes each event
+at most once. While it builds, an event written before the build started can be written
+again until the backfill reaches it; see
+[Create an edge once](/database/helix-db/query-guides/writing-data#create-an-edge-once).
 
 ## Functions, aggregation, and grouping
 

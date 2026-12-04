@@ -172,8 +172,10 @@ VALUES (?, ?, '2026-07-24');
 - Edges are not deduplicated: running the same `addE` twice creates parallel edges
   with different IDs, unless a
   [unique edge index](/database/helix-db/query-guides/secondary-indexes#unique-indexes)
-  covers a property the edge sets. Then the second write fails with
-  `unique_constraint_violation`; see [Create an edge once](#create-an-edge-once).
+  covers a property the edge sets. Once the index is active, the second write fails
+  with `unique_constraint_violation`; while it builds, an edge written before the build
+  started can be written again until the backfill reaches it. See
+  [Create an edge once](#create-an-edge-once).
 - An empty source stream creates nothing. Otherwise, a target reference that resolves
   to no nodes fails with `invalid_query`, and a missing target ID fails with
   `node_not_found`.
