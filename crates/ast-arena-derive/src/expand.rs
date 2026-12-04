@@ -47,18 +47,21 @@ pub fn expand(item: &Item) -> syn::Result<TokenStream> {
         }
         Shape::Struct(fields) => (
             struct_definition(&mirror, vis, fields)?,
-            struct_deserialize(owned, &mirror, fields, item.deny_unknown_fields)?,
+            struct_deserialize(owned, &mirror, fields)?,
             struct_into_owned(owned, fields),
         ),
-        Shape::Enum(variants) => (
+        Shape::Enum {
+            variants,
+            deny_unknown_fields,
+        } => (
             enum_definition(&mirror, vis, variants)?,
-            enum_deserialize(owned, &mirror, variants, item.deny_unknown_fields)?,
+            enum_deserialize(owned, &mirror, variants, *deny_unknown_fields)?,
             enum_into_owned(owned, &mirror, variants),
         ),
     };
     let fields = match &item.shape {
         Shape::Struct(fields) => fields.iter().collect::<Vec<_>>(),
-        Shape::Enum(variants) => variants
+        Shape::Enum { variants, .. } => variants
             .iter()
             .flat_map(|variant| variant_fields(&variant.fields))
             .collect(),
@@ -421,19 +424,14 @@ fn struct_visitor(
     })
 }
 
-fn struct_deserialize(
-    owned: &Ident,
-    mirror: &Ident,
-    fields: &[Field],
-    deny_unknown_fields: bool,
-) -> syn::Result<TokenStream> {
+fn struct_deserialize(owned: &Ident, mirror: &Ident, fields: &[Field]) -> syn::Result<TokenStream> {
     let items = struct_visitor(
         &format_ident!("__Visitor"),
         &quote!(#mirror),
         &quote!(#mirror<'a>),
         &format!("struct {owned}"),
         fields,
-        deny_unknown_fields,
+        false,
     )?;
     let owned = owned.to_string();
     Ok(quote! {

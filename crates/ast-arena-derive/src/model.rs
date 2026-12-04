@@ -12,9 +12,6 @@ pub struct Item {
     pub docs: Vec<Attribute>,
     /// The type writes its own `ArenaDeserialize` (for validation).
     pub manual_deserialize: bool,
-    /// `#[serde(deny_unknown_fields)]`: an undeclared key in the struct, or
-    /// in any struct variant of the enum, is an error rather than ignored.
-    pub deny_unknown_fields: bool,
     pub shape: Shape,
 }
 
@@ -22,7 +19,13 @@ pub enum Shape {
     /// A struct with named fields.
     Struct(Vec<Field>),
     /// An externally tagged enum with at least one variant that holds data.
-    Enum(Vec<Variant>),
+    Enum {
+        variants: Vec<Variant>,
+        /// `#[serde(deny_unknown_fields)]`: an undeclared key in any struct
+        /// variant is an error rather than ignored. No request struct denies
+        /// unknown fields, so the derive honours it on enums only.
+        deny_unknown_fields: bool,
+    },
     /// An enum of unit variants only, which is `Copy` and mirrors itself.
     Leaf,
 }
@@ -124,6 +127,12 @@ impl Item {
                         "ArenaMirror supports structs with named fields only",
                     ));
                 };
+                if deny_unknown_fields {
+                    return Err(syn::Error::new_spanned(
+                        &input.ident,
+                        "ArenaMirror supports deny_unknown_fields on enums only",
+                    ));
+                }
                 Shape::Struct(
                     fields
                         .named
@@ -142,8 +151,13 @@ impl Item {
                     .iter()
                     .all(|variant| matches!(variant.fields, VariantFields::Unit))
                 {
+                    // A leaf deserializes through serde's own impl, which
+                    // honours `deny_unknown_fields` itself.
                     true => Shape::Leaf,
-                    false => Shape::Enum(variants),
+                    false => Shape::Enum {
+                        variants,
+                        deny_unknown_fields,
+                    },
                 }
             }
             Data::Union(_) => {
@@ -158,7 +172,6 @@ impl Item {
             vis: input.vis.clone(),
             docs: docs(&input.attrs),
             manual_deserialize,
-            deny_unknown_fields,
             shape,
         })
     }
