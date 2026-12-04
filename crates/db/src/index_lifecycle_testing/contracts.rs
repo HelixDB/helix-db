@@ -192,8 +192,19 @@ pub(super) async fn run_tenant_reopen_recovery() {
 
 /// Runs public secondary/vector writes at every exact build boundary.
 pub(super) async fn run_secondary_vector_public_boundaries() {
+    // Edge reads do not use unique edge indexes yet, so the public read this
+    // matrix ends with cannot reach one; its writes and lifecycle stages run
+    // in the all-index validation matrix.
     let shapes = family_shapes()
         .into_iter()
+        .filter(|definition| {
+            !matches!(
+                definition,
+                ValidatedDynamicIndexDefinition::Secondary(
+                    ValidatedSecondaryIndexDefinition::EdgeEquality { unique: true, .. }
+                )
+            )
+        })
         .filter_map(PublicBoundaryShape::from_definition)
         .collect::<Vec<_>>();
     assert_eq!(
@@ -1607,7 +1618,7 @@ pub(super) async fn run_mutations() {
 /// Proves a duplicate written at the activation boundary of a unique node or
 /// edge build fails at write time, leaving no delta, and the build still
 /// activates. A duplicate already in the source blocks, repairs, and retries
-/// in `run_secondary_mutation_interleaving`.
+/// in `run_unique_repair_retry_and_abort`.
 async fn run_unique_activation_conflict_rejection() {
     for kind in [IndexElementKind::Node, IndexElementKind::Edge] {
         let db = HelixDB::open_for_index_lifecycle_testing(
@@ -2032,32 +2043,68 @@ async fn run_secondary_mutation_interleaving() {
     .await;
     assert_build_deltas_empty(&db, scope, &alias_definition).await;
 
+    run_unique_repair_retry_and_abort(&db, &controller, scope, IndexElementKind::Node).await;
+    db.close().await.expect("secondary mutation writer closes");
+}
+
+/// Proves a unique build of `kind` over a duplicate blocks, retries from its
+/// checkpoint once the duplicate is repaired, rejects a duplicate written
+/// during validation and once Active, and that a blocked build aborts.
+async fn run_unique_repair_retry_and_abort(
+    db: &HelixDB,
+    controller: &LifecycleTestController,
+    scope: DataScope,
+    kind: IndexElementKind,
+) {
+    let label = match kind {
+        IndexElementKind::Node => "IndexedUser",
+        IndexElementKind::Edge => "IndexedEdge",
+    };
+    let unique = |label| match kind {
+        IndexElementKind::Node => SecondaryIndexDefinition::node_unique_equality(label, "unique"),
+        IndexElementKind::Edge => SecondaryIndexDefinition::edge_unique_equality(label, "unique"),
+    };
+    let mutate = |entity_id, before: &[Property], after: &[Property]| {
+        let (before, after) = (before.to_vec(), after.to_vec());
+        async move {
+            match kind {
+                IndexElementKind::Node => {
+                    mutate_source(db, scope, entity_id, &before, &after).await
+                }
+                IndexElementKind::Edge => {
+                    mutate_edge_source(db, scope, entity_id, &before, &after).await
+                }
+            }
+        }
+    };
     // Both rows already hold the duplicate when the build starts, so the
     // scan blocks on it; a write cannot add one while the build runs.
-    let unique_ids = allocate_node_ids(&db, 2).await;
+    let unique_ids = match kind {
+        IndexElementKind::Node => allocate_node_ids(db, 2).await,
+        IndexElementKind::Edge => allocate_edge_ids(db, 2).await,
+    };
     let duplicate = "duplicate-while-building";
     for entity_id in unique_ids.clone() {
         let properties = document_with_values(
-            "IndexedUser",
+            label,
             format!("unique-source-{entity_id}@example.com"),
             format!("unique-source-alias-{entity_id}"),
             duplicate,
         );
-        mutate_source(&db, scope, entity_id, &[], &properties)
+        mutate(entity_id, &[], &properties)
             .await
             .expect("unique source row commits before unique build");
     }
-    let unique_definition: ValidatedDynamicIndexDefinition =
-        SecondaryIndexDefinition::node_unique_equality("IndexedUser", "unique")
-            .expect("unique definition validates")
-            .try_into()
-            .expect("unique definition converts");
+    let unique_definition: ValidatedDynamicIndexDefinition = unique(label)
+        .expect("unique definition validates")
+        .try_into()
+        .expect("unique definition converts");
     let IndexDdlReceipt::Accepted {
         operation_id: unique_operation_id,
         ..
     } = controller
         .create_index(
-            &db,
+            db,
             scope,
             unique_definition.clone(),
             helix_planner::ir::IndexCreateMode::ErrorIfExists,
@@ -2067,23 +2114,23 @@ async fn run_secondary_mutation_interleaving() {
     else {
         panic!("fresh unique definition must enqueue");
     };
-    let blocked = drive_to_terminal(&db, &controller, scope, unique_operation_id).await;
+    let blocked = drive_to_terminal(db, controller, scope, unique_operation_id).await;
     assert!(matches!(blocked, IndexOperationStatus::Blocked { .. }));
 
     let repaired_id = unique_ids.end - 1;
     let repaired_before = document_with_values(
-        "IndexedUser",
+        label,
         format!("unique-source-{repaired_id}@example.com"),
         format!("unique-source-alias-{repaired_id}"),
         duplicate,
     );
     let repaired_after = document_with_values(
-        "IndexedUser",
+        label,
         format!("unique-source-{repaired_id}@example.com"),
         format!("unique-source-alias-{repaired_id}"),
         "repaired-unique-value",
     );
-    mutate_source(&db, scope, repaired_id, &repaired_before, &repaired_after)
+    mutate(repaired_id, &repaired_before, &repaired_after)
         .await
         .expect("duplicate repair commits while build is blocked");
     let retried = db
@@ -2092,60 +2139,48 @@ async fn run_secondary_mutation_interleaving() {
         .expect("unique build retries from its exact checkpoint");
     assert_eq!(retried.common().stage, blocked.common().stage);
     drive_until_stage(
-        &db,
-        &controller,
+        db,
+        controller,
         scope,
         unique_operation_id,
         IndexOperationStage::Validate,
     )
     .await;
     let duplicate_again = document_with_values(
-        "IndexedUser",
+        label,
         format!("unique-source-{repaired_id}@example.com"),
         format!("unique-source-alias-{repaired_id}"),
         duplicate,
     );
     assert!(
         matches!(
-            mutate_source(&db, scope, repaired_id, &repaired_after, &duplicate_again).await,
-            Err(HelixDbError::UniqueConstraintViolation { .. })
+            mutate(repaired_id, &repaired_after, &duplicate_again).await,
+            Err(HelixDbError::UniqueConstraintViolation { element, .. }) if element == kind.into()
         ),
         "a duplicate written during validation fails at write time"
     );
     assert!(matches!(
-        drive_to_terminal(&db, &controller, scope, unique_operation_id).await,
+        drive_to_terminal(db, controller, scope, unique_operation_id).await,
         IndexOperationStatus::Succeeded { .. }
     ));
-    assert_equality(
-        &db,
-        scope,
-        &unique_definition,
-        duplicate,
-        [unique_ids.start],
-    )
-    .await;
+    assert_equality(db, scope, &unique_definition, duplicate, [unique_ids.start]).await;
 
     let conflicting_before = repaired_after;
     let conflicting_after = document_with_values(
-        "IndexedUser",
+        label,
         format!("unique-source-{repaired_id}@example.com"),
         format!("unique-source-alias-{repaired_id}"),
         duplicate,
     );
     assert!(
-        mutate_source(
-            &db,
-            scope,
-            repaired_id,
-            &conflicting_before,
-            &conflicting_after,
-        )
-        .await
-        .is_err(),
+        matches!(
+            mutate(repaired_id, &conflicting_before, &conflicting_after).await,
+            Err(HelixDbError::UniqueConstraintViolation { element, .. }) if element == kind.into()
+        ),
         "Active unique duplicate must reject the graph transaction"
     );
     assert_equality(
-        &db,
+        db,
         scope,
         &unique_definition,
         "repaired-unique-value",
@@ -2153,32 +2188,32 @@ async fn run_secondary_mutation_interleaving() {
     )
     .await;
 
-    let abort_ids = allocate_node_ids(&db, 2).await;
+    let abort_ids = match kind {
+        IndexElementKind::Node => allocate_node_ids(db, 2).await,
+        IndexElementKind::Edge => allocate_edge_ids(db, 2).await,
+    };
     for entity_id in abort_ids {
-        put_source(
-            &db,
-            scope,
-            entity_id,
-            &document_with_values(
-                "AbortUnique",
-                format!("abort-{entity_id}@example.com"),
-                format!("abort-alias-{entity_id}"),
-                "abort-duplicate",
-            ),
-        )
-        .await;
+        let properties = document_with_values(
+            "AbortUnique",
+            format!("abort-{entity_id}@example.com"),
+            format!("abort-alias-{entity_id}"),
+            "abort-duplicate",
+        );
+        match kind {
+            IndexElementKind::Node => put_source(db, scope, entity_id, &properties).await,
+            IndexElementKind::Edge => put_edge_source(db, scope, entity_id, &properties).await,
+        }
     }
-    let abort_definition: ValidatedDynamicIndexDefinition =
-        SecondaryIndexDefinition::node_unique_equality("AbortUnique", "unique")
-            .expect("blocked-abort definition validates")
-            .try_into()
-            .expect("blocked-abort definition converts");
+    let abort_definition: ValidatedDynamicIndexDefinition = unique("AbortUnique")
+        .expect("blocked-abort definition validates")
+        .try_into()
+        .expect("blocked-abort definition converts");
     let IndexDdlReceipt::Accepted {
         operation_id: abort_operation_id,
         ..
     } = controller
         .create_index(
-            &db,
+            db,
             scope,
             abort_definition,
             ir::IndexCreateMode::ErrorIfExists,
@@ -2189,7 +2224,7 @@ async fn run_secondary_mutation_interleaving() {
         panic!("fresh blocked-abort build must enqueue");
     };
     assert!(matches!(
-        drive_to_terminal(&db, &controller, scope, abort_operation_id).await,
+        drive_to_terminal(db, controller, scope, abort_operation_id).await,
         IndexOperationStatus::Blocked { .. }
     ));
     let aborting = db
@@ -2209,10 +2244,9 @@ async fn run_secondary_mutation_interleaving() {
         aborting.common().stage
     );
     assert!(matches!(
-        drive_to_terminal(&db, &controller, scope, abort_operation_id).await,
+        drive_to_terminal(db, controller, scope, abort_operation_id).await,
         IndexOperationStatus::Aborted { .. }
     ));
-    db.close().await.expect("secondary mutation writer closes");
 }
 
 /// Exercises edge inserts, updates, deletes, and Active maintenance.
@@ -2362,6 +2396,7 @@ async fn run_secondary_edge_mutation_interleaving() {
         drive_to_terminal(&db, &controller, scope, drop_operation_id).await,
         IndexOperationStatus::Succeeded { .. }
     ));
+    run_unique_repair_retry_and_abort(&db, &controller, scope, IndexElementKind::Edge).await;
     db.close()
         .await
         .expect("secondary edge mutation writer closes");
@@ -4624,6 +4659,8 @@ fn family_shapes() -> Vec<ValidatedDynamicIndexDefinition> {
             .expect("descending node range validates"),
         SecondaryIndexDefinition::edge_equality("ShapeEdgeEq", "value")
             .expect("edge equality validates"),
+        SecondaryIndexDefinition::edge_unique_equality("ShapeEdgeUnique", "value")
+            .expect("edge unique equality validates"),
         SecondaryIndexDefinition::edge_range("ShapeEdgeRangeAsc", "value")
             .expect("ascending edge range validates"),
         SecondaryIndexDefinition::edge_range_desc("ShapeEdgeRangeDesc", "value")
