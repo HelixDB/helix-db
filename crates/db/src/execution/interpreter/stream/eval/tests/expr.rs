@@ -1,6 +1,9 @@
 use super::*;
-use crate::error::{DivisionOperation, EvaluationError, EvaluationOperand, IntegerOperation};
+use crate::error::{
+    DivisionOperation, EvaluationError, EvaluationOperand, FloatOperation, IntegerOperation,
+};
 use helix_ast::error_code::QueryErrorCode;
+use helix_planner::ir::native::Arithmetic;
 
 #[tokio::test]
 async fn resolved_native_semantics_preserve_values_laziness_and_checked_boundaries() {
@@ -558,19 +561,27 @@ async fn native_arithmetic_is_finite_or_fails() {
         ),
         (
             Expr::val(f64::NAN).add_expr(Expr::val(1)),
-            "add expression result is not a finite number",
+            "add expression operand is not a finite number",
         ),
         (
             Expr::val(f64::INFINITY).mul_expr(Expr::val(0)),
-            "mul expression result is not a finite number",
+            "mul expression operand is not a finite number",
+        ),
+        (
+            Expr::val(1).div_expr(Expr::val(f64::INFINITY)),
+            "div expression operand is not a finite number",
+        ),
+        (
+            Expr::val(f64::INFINITY).div_expr(Expr::val(0)),
+            "div expression operand is not a finite number",
         ),
         (
             Expr::val(f64::INFINITY).neg_expr(),
-            "neg expression result is not a finite number",
+            "neg expression operand is not a finite number",
         ),
         (
             Expr::val(f64::NAN).neg_expr(),
-            "neg expression result is not a finite number",
+            "neg expression operand is not a finite number",
         ),
         (
             Expr::val(7).modulo(Expr::val(0)),
@@ -633,6 +644,73 @@ async fn native_arithmetic_is_finite_or_fails() {
                 .unwrap(),
             DbPropertyValue::I64(expected)
         );
+    }
+    db.close().await.unwrap();
+}
+
+/// A stored infinity or NaN fails every arithmetic operation on either side,
+/// in a projection and in a predicate, even where IEEE 754 gives a finite
+/// result (`1 / inf` is `0`, `inf * 0` is NaN). A finite operand beside it
+/// never matters.
+#[tokio::test]
+async fn non_finite_operands_fail_every_operation_on_either_side() {
+    let db = test_support::open_db("stream-eval-non-finite-operands").await;
+    let ctx = ExecutionContext::new(&db, context::ParamBindings::default());
+    let row = ExecutionRow::empty();
+    type Build = fn(Expr, Expr) -> Expr;
+    let operations: [(Arithmetic, Build); 4] = [
+        (Arithmetic::Add, Expr::add_expr),
+        (Arithmetic::Subtract, Expr::sub_expr),
+        (Arithmetic::Multiply, Expr::mul_expr),
+        (Arithmetic::Divide, Expr::div_expr),
+    ];
+    for (operation, build) in operations {
+        let expected = EvaluationError::NonFiniteOperand {
+            operation: FloatOperation::Arithmetic(operation),
+        };
+        for non_finite in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            for finite in [
+                PropertyValue::I64(0),
+                PropertyValue::I64(2),
+                PropertyValue::F64(-0.5),
+                PropertyValue::F64(f64::MAX),
+            ] {
+                for (side, expression) in [
+                    (
+                        "left",
+                        build(Expr::val(non_finite), Expr::val(finite.clone())),
+                    ),
+                    (
+                        "right",
+                        build(Expr::val(finite.clone()), Expr::val(non_finite)),
+                    ),
+                    ("both", build(Expr::val(non_finite), Expr::val(non_finite))),
+                ] {
+                    let label = format!("{} {side} {non_finite} {finite:?}", operation.name());
+                    assert!(
+                        matches!(ctx.eval_expr(&row, &expression).await,
+                            Err(HelixDbError::Evaluation(error)) if error == expected),
+                        "{label}"
+                    );
+                    let predicate = Predicate::Compare {
+                        left: expression,
+                        op: CompareOp::Eq,
+                        right: Expr::val(0),
+                    };
+                    assert!(
+                        matches!(ctx.eval_predicate(&row, &predicate).await,
+                            Err(HelixDbError::Evaluation(error)) if error == expected),
+                        "{label} predicate"
+                    );
+                }
+            }
+        }
+    }
+    for non_finite in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        assert!(matches!(
+            ctx.eval_expr(&row, &Expr::val(non_finite).neg_expr()).await,
+            Err(HelixDbError::Evaluation(EvaluationError::NonFiniteNegation))
+        ));
     }
     db.close().await.unwrap();
 }

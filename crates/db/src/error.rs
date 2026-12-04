@@ -345,8 +345,9 @@ impl core::fmt::Display for DivisionOperation {
     }
 }
 
-/// Float operation whose result must be a finite number: a native response
-/// carries floats as plain JSON numbers, which cannot hold infinity or NaN.
+/// Two-operand float operation: an operand must be finite, and finite operands
+/// can still give a result past the `f64` range. A native response carries
+/// floats as plain JSON numbers, which cannot hold infinity or NaN.
 ///
 /// ```
 /// use db::error::FloatOperation;
@@ -358,8 +359,6 @@ impl core::fmt::Display for DivisionOperation {
 pub enum FloatOperation {
     /// `add`, `sub`, `mul` or `div`.
     Arithmetic(helix_planner::ir::native::Arithmetic),
-    /// `neg` of a stored infinity or NaN.
-    Negation,
     /// `sack_add` widened to `f64`.
     SackAdd,
 }
@@ -368,28 +367,23 @@ impl core::fmt::Display for FloatOperation {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Arithmetic(operation) => write!(formatter, "{} expression", operation.name()),
-            Self::Negation => formatter.write_str("neg expression"),
             Self::SackAdd => formatter.write_str("sack_add"),
         }
     }
 }
 
-/// `aggregateBy` value that must be a finite number.
+/// `aggregateBy` function that reads its values as numbers, so each must be
+/// finite. `Count` only counts values, so it never fails on one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AggregateValue {
-    /// A stored infinity or NaN read by `Sum`, `Mean`, `Min` or `Max`.
-    Input,
-    /// A finite `Sum` or `Mean` past the `f64` range.
-    Result,
-}
-
-impl core::fmt::Display for AggregateValue {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter.write_str(match self {
-            Self::Input => "input",
-            Self::Result => "result",
-        })
-    }
+pub enum NumericAggregate {
+    /// `Sum`.
+    Sum,
+    /// `Mean`.
+    Mean,
+    /// `Min`.
+    Min,
+    /// `Max`.
+    Max,
 }
 
 /// A row's runtime value failed an expression operator's contract.
@@ -433,20 +427,32 @@ pub enum EvaluationError {
         /// Operation whose divisor is zero.
         operation: DivisionOperation,
     },
-    /// A float result, or a stored operand, is infinity or NaN.
+    /// A float operation read a stored infinity or NaN, even where the
+    /// result would be finite, such as `1 / inf`.
+    #[error("{operation} operand is not a finite number")]
+    NonFiniteOperand {
+        /// Operation whose operand is not finite.
+        operation: FloatOperation,
+    },
+    /// `neg` read a stored infinity or NaN.
+    #[error("neg expression operand is not a finite number")]
+    NonFiniteNegation,
+    /// Finite operands gave a float result past the `f64` range.
     #[error("{operation} result is not a finite number")]
-    NonFinite {
+    NonFiniteResult {
         /// Operation whose result is not finite.
         operation: FloatOperation,
     },
-    /// `aggregateBy` read or produced infinity or NaN.
-    #[error("aggregateBy {function:?} {value} is not a finite number")]
-    NonFiniteAggregate {
-        /// Aggregate function that failed.
-        function: helix_ast::traversal::AggregateFunction,
-        /// Whether an input or the result was not finite.
-        value: AggregateValue,
+    /// `aggregateBy` read a stored infinity or NaN.
+    #[error("aggregateBy {function:?} input is not a finite number")]
+    NonFiniteAggregateInput {
+        /// Aggregate function that read it.
+        function: NumericAggregate,
     },
+    /// `aggregateBy Sum` of finite values passed the `f64` range. A `Mean`
+    /// lies between the smallest and largest value, so it never does.
+    #[error("aggregateBy Sum result is not a finite number")]
+    AggregateSumOverflow,
 }
 
 /// Errors that can occur in Helix database operations
@@ -987,8 +993,11 @@ impl HelixDbError {
             Self::Evaluation(
                 EvaluationError::IntegerOverflow { .. }
                 | EvaluationError::ZeroDivisor { .. }
-                | EvaluationError::NonFinite { .. }
-                | EvaluationError::NonFiniteAggregate { .. },
+                | EvaluationError::NonFiniteOperand { .. }
+                | EvaluationError::NonFiniteNegation
+                | EvaluationError::NonFiniteResult { .. }
+                | EvaluationError::NonFiniteAggregateInput { .. }
+                | EvaluationError::AggregateSumOverflow,
             ) => error_code::QueryErrorCode::ArithmeticError,
             Self::UnboundParameter { .. } => error_code::QueryErrorCode::UnboundParameter,
             Self::InvalidGrepPattern(_) => error_code::QueryErrorCode::InvalidGrepPattern,
@@ -1138,7 +1147,6 @@ pub type Result<T> = std::result::Result<T, HelixDbError>;
 mod tests {
     use super::*;
     use helix_ast::error_code::QueryErrorCode as Code;
-    use helix_ast::traversal::AggregateFunction;
     use helix_planner::catalog::{ElementKind, SearchIndexKind};
     use helix_planner::error::PlannerError;
     use helix_planner::ir::native::Arithmetic;
@@ -1543,27 +1551,21 @@ mod tests {
             FloatOperation::Arithmetic(Arithmetic::Subtract),
             FloatOperation::Arithmetic(Arithmetic::Multiply),
             FloatOperation::Arithmetic(Arithmetic::Divide),
-            FloatOperation::Negation,
             FloatOperation::SackAdd,
         ];
         let aggregates = [
-            AggregateFunction::Count,
-            AggregateFunction::Sum,
-            AggregateFunction::Min,
-            AggregateFunction::Max,
-            AggregateFunction::Mean,
-        ]
-        .into_iter()
-        .flat_map(|function| {
-            [AggregateValue::Input, AggregateValue::Result]
-                .map(|value| EvaluationError::NonFiniteAggregate { function, value })
-        })
-        .collect::<Vec<_>>();
+            NumericAggregate::Sum,
+            NumericAggregate::Mean,
+            NumericAggregate::Min,
+            NumericAggregate::Max,
+        ];
         let expected = operands.len()
             + operations.len()
             + divisions.len()
-            + float_operations.len()
-            + aggregates.len();
+            + 2 * float_operations.len()
+            + 1
+            + aggregates.len()
+            + 1;
         let errors = operands
             .into_iter()
             .map(|operand| EvaluationError::OperandType {
@@ -1580,12 +1582,26 @@ mod tests {
                     .into_iter()
                     .map(|operation| EvaluationError::ZeroDivisor { operation }),
             )
+            .chain(float_operations.into_iter().flat_map(|operation| {
+                [
+                    EvaluationError::NonFiniteOperand { operation },
+                    EvaluationError::NonFiniteResult { operation },
+                ]
+            }))
+            .chain([EvaluationError::NonFiniteNegation])
             .chain(
-                float_operations
+                aggregates
                     .into_iter()
-                    .map(|operation| EvaluationError::NonFinite { operation }),
+                    .map(|function| EvaluationError::NonFiniteAggregateInput { function }),
             )
-            .chain(aggregates);
+            .chain([EvaluationError::AggregateSumOverflow]);
+        let float_name = |operation| match operation {
+            FloatOperation::Arithmetic(Arithmetic::Add) => "add expression",
+            FloatOperation::Arithmetic(Arithmetic::Subtract) => "sub expression",
+            FloatOperation::Arithmetic(Arithmetic::Multiply) => "mul expression",
+            FloatOperation::Arithmetic(Arithmetic::Divide) => "div expression",
+            FloatOperation::SackAdd => "sack_add",
+        };
         let mut messages = std::collections::BTreeSet::new();
         for error in errors {
             // This match stops compiling until a new variant, operand or
@@ -1627,36 +1643,33 @@ mod tests {
                         }
                     ),
                 ),
-                EvaluationError::NonFinite { operation } => (
+                EvaluationError::NonFiniteOperand { operation } => (
+                    Code::ArithmeticError,
+                    format!("{} operand is not a finite number", float_name(operation)),
+                ),
+                EvaluationError::NonFiniteResult { operation } => (
+                    Code::ArithmeticError,
+                    format!("{} result is not a finite number", float_name(operation)),
+                ),
+                EvaluationError::NonFiniteNegation => (
+                    Code::ArithmeticError,
+                    "neg expression operand is not a finite number".to_string(),
+                ),
+                EvaluationError::NonFiniteAggregateInput { function } => (
                     Code::ArithmeticError,
                     format!(
-                        "{} result is not a finite number",
-                        match operation {
-                            FloatOperation::Arithmetic(Arithmetic::Add) => "add expression",
-                            FloatOperation::Arithmetic(Arithmetic::Subtract) => "sub expression",
-                            FloatOperation::Arithmetic(Arithmetic::Multiply) => "mul expression",
-                            FloatOperation::Arithmetic(Arithmetic::Divide) => "div expression",
-                            FloatOperation::Negation => "neg expression",
-                            FloatOperation::SackAdd => "sack_add",
+                        "aggregateBy {} input is not a finite number",
+                        match function {
+                            NumericAggregate::Sum => "Sum",
+                            NumericAggregate::Mean => "Mean",
+                            NumericAggregate::Min => "Min",
+                            NumericAggregate::Max => "Max",
                         }
                     ),
                 ),
-                EvaluationError::NonFiniteAggregate { function, value } => (
+                EvaluationError::AggregateSumOverflow => (
                     Code::ArithmeticError,
-                    format!(
-                        "aggregateBy {} {} is not a finite number",
-                        match function {
-                            AggregateFunction::Count => "Count",
-                            AggregateFunction::Sum => "Sum",
-                            AggregateFunction::Min => "Min",
-                            AggregateFunction::Max => "Max",
-                            AggregateFunction::Mean => "Mean",
-                        },
-                        match value {
-                            AggregateValue::Input => "input",
-                            AggregateValue::Result => "result",
-                        }
-                    ),
+                    "aggregateBy Sum result is not a finite number".to_string(),
                 ),
             };
             let error = HelixDbError::from(error);

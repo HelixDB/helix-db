@@ -1,9 +1,7 @@
 //! Shared scalar structure evaluated with the native frontend's resolved
 //! operations. No AST reconstruction or lowering occurs in the row loop.
 use super::*;
-use crate::error::{
-    DivisionOperation, EvaluationError, EvaluationOperand, FloatOperation, IntegerOperation,
-};
+use crate::error::{DivisionOperation, EvaluationError, EvaluationOperand, IntegerOperation};
 use helix_planner::ir::native;
 use std::cmp::Ordering;
 
@@ -175,10 +173,7 @@ impl<'db> ExecutionContext<'db> {
                         // A stored infinity or NaN is the only non-finite
                         // operand; see the arithmetic contract in `numeric`.
                         if !value.is_finite() {
-                            return Err(EvaluationError::NonFinite {
-                                operation: FloatOperation::Negation,
-                            }
-                            .into());
+                            return Err(EvaluationError::NonFiniteNegation.into());
                         }
                         Ok(DbPropertyValue::F64(-value))
                     }

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use helix_ast::traversal::AggregateFunction;
 
-use crate::error::{AggregateValue, EvaluationError};
+use crate::error::{EvaluationError, NumericAggregate};
 
 use super::values::scalar_items;
 use super::*;
@@ -154,7 +154,11 @@ impl<'db> ExecutionContext<'db> {
         property: &ir::NonEmptyString,
     ) -> Result<ExecutionValue> {
         let mut values = Vec::new();
-        for batch in rows.chunks(RECORD_BATCH_ROWS) {
+        // A stored infinity or NaN fails every function that reads the
+        // values, so `Min` and `Max` cannot skip a NaN that `Sum` and `Mean`
+        // would fail on; `Count` only counts it. The first one ends the scan.
+        let mut non_finite_input = false;
+        'rows: for batch in rows.chunks(RECORD_BATCH_ROWS) {
             let mut resolver = eval::RowValueResolver::new(self);
             // An empty row fails the query, so rows after it are never read.
             let readable = batch
@@ -175,36 +179,45 @@ impl<'db> ExecutionContext<'db> {
                 let Some(value) = aggregate_numeric_value(&value) else {
                     continue;
                 };
-                // A stored infinity or NaN fails every function that reads
-                // the values, so `Min` and `Max` cannot skip a NaN that
-                // `Sum` and `Mean` would fail on; `Count` only counts it.
                 if !value.is_finite() && function != AggregateFunction::Count {
-                    return Err(EvaluationError::NonFiniteAggregate {
-                        function,
-                        value: AggregateValue::Input,
-                    }
-                    .into());
+                    non_finite_input = true;
+                    break 'rows;
                 }
                 values.push(value);
             }
         }
+        let finite_inputs = |function| {
+            if non_finite_input {
+                Err(EvaluationError::NonFiniteAggregateInput { function })
+            } else {
+                Ok(())
+            }
+        };
         let value = match function {
             AggregateFunction::Count => values.len() as f64,
-            AggregateFunction::Sum => values.iter().sum(),
-            AggregateFunction::Min => values.into_iter().reduce(f64::min).unwrap_or(0.0),
-            AggregateFunction::Max => values.into_iter().reduce(f64::max).unwrap_or(0.0),
-            AggregateFunction::Mean if values.is_empty() => 0.0,
-            AggregateFunction::Mean => values.iter().sum::<f64>() / values.len() as f64,
-        };
-        // As for arithmetic, a native response cannot carry infinity or NaN,
-        // such as a finite sum past the `f64` range.
-        if !value.is_finite() {
-            return Err(EvaluationError::NonFiniteAggregate {
-                function,
-                value: AggregateValue::Result,
+            AggregateFunction::Sum => {
+                finite_inputs(NumericAggregate::Sum)?;
+                let sum = values.iter().sum::<f64>();
+                // As for arithmetic, a native response cannot carry the
+                // infinity a sum past the `f64` range would give.
+                if !sum.is_finite() {
+                    return Err(EvaluationError::AggregateSumOverflow.into());
+                }
+                sum
             }
-            .into());
-        }
+            AggregateFunction::Min => {
+                finite_inputs(NumericAggregate::Min)?;
+                values.into_iter().reduce(f64::min).unwrap_or(0.0)
+            }
+            AggregateFunction::Max => {
+                finite_inputs(NumericAggregate::Max)?;
+                values.into_iter().reduce(f64::max).unwrap_or(0.0)
+            }
+            AggregateFunction::Mean => {
+                finite_inputs(NumericAggregate::Mean)?;
+                finite_mean(&values)
+            }
+        };
         Ok(ExecutionValue::Scalars(vec![ExecutionScalar::Object(
             BTreeMap::from([(
                 format!("{}_{function:?}", property.as_ref()),
@@ -212,6 +225,32 @@ impl<'db> ExecutionContext<'db> {
             )]),
         )]))
     }
+}
+
+/// Mean of finite `values`, `0.0` when empty. The mean lies between the
+/// smallest and largest value, so it is finite even when their sum passes the
+/// `f64` range; only then is each value divided by the count before summing.
+/// The direct `sum / count` stays the result whenever it is finite, so a mean
+/// that never overflowed keeps its exact bits.
+///
+/// Dividing first can round a total of values near `f64::MAX` just past the
+/// range, so the fallback clamps to it, as Cypher's `avg` does.
+fn finite_mean(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let count = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / count;
+    if mean.is_finite() {
+        return mean;
+    }
+    let mean = values
+        .iter()
+        .map(|value| value / count)
+        .sum::<f64>()
+        .clamp(-f64::MAX, f64::MAX);
+    assert!(mean.is_finite(), "mean of finite values is finite");
+    mean
 }
 
 fn aggregate_numeric_value(value: &DbPropertyValue) -> Option<f64> {
@@ -382,5 +421,40 @@ mod tests {
             aggregate_numeric_value(&DbPropertyValue::Object(BTreeMap::new())),
             None
         );
+    }
+
+    /// A mean of finite values is finite even when their sum overflows, in
+    /// any order, and a mean whose sum fits keeps the bits of `sum / count`.
+    #[test]
+    fn finite_mean_never_overflows_and_keeps_direct_results() {
+        assert_eq!(finite_mean(&[]), 0.0);
+        for values in [
+            vec![1.0, 2.0, 4.0],
+            vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7],
+            vec![-3.5, 1e-300, 7.25, 1e300],
+            vec![f64::MAX, -f64::MAX],
+        ] {
+            let direct = values.iter().sum::<f64>() / values.len() as f64;
+            assert_eq!(
+                finite_mean(&values).to_bits(),
+                direct.to_bits(),
+                "{values:?}"
+            );
+        }
+        for (values, expected) in [
+            (vec![1e308, 1e308], 1e308),
+            (vec![-1e308, -1e308], -1e308),
+            (vec![f64::MAX; 3], f64::MAX),
+            (vec![f64::MAX; 1000], f64::MAX),
+            (vec![1e308, 1e308, -1e308], 1e308 / 3.0),
+            (vec![1e308, -1e308, 1e308], 1e308 / 3.0),
+            (vec![-1e308, 1e308, 1e308], 1e308 / 3.0),
+        ] {
+            let mean = finite_mean(&values);
+            assert!(
+                (mean - expected).abs() <= expected.abs() * 1e-15,
+                "{values:?}: {mean} != {expected}"
+            );
+        }
     }
 }

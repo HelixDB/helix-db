@@ -172,10 +172,11 @@ async fn division_by_zero_fails_in_projections_predicates_and_windows() {
     db.close().await.expect("fixture closes");
 }
 
-/// `aggregateBy` fails rather than return infinity: a sum or mean past the
-/// `f64` range, or any function but `Count` over an infinity or NaN stored by
-/// Cypher, so `Min` and `Max` cannot silently skip a NaN. Finite inputs whose
-/// result stays finite are unchanged. Text that parses to a non-finite number
+/// `aggregateBy` fails rather than return infinity: a sum past the `f64`
+/// range, or any function but `Count` over an infinity or NaN stored by
+/// Cypher, so `Min` and `Max` cannot silently skip a NaN. A mean of finite
+/// inputs is always finite, even when their sum is not, and finite results are
+/// unchanged. Text that parses to a non-finite number
 /// (`"NaN"`, `"inf"`, `"1e400"`) is not a numeric string, so it is skipped.
 #[tokio::test]
 async fn aggregates_fail_rather_than_return_non_finite_numbers() {
@@ -228,7 +229,7 @@ async fn aggregates_fail_rather_than_return_non_finite_numbers() {
         (
             "Big",
             AggregateFunction::Mean,
-            failure(AggregateFunction::Mean, "result"),
+            serde_json::json!([{ "v_Mean": 1.0e308 }]),
         ),
         (
             "Inf",
@@ -283,29 +284,82 @@ async fn aggregates_fail_rather_than_return_non_finite_numbers() {
             "{label} {function:?}"
         );
     }
-    // Arithmetic over a stored infinity fails too.
-    assert_eq!(
-        read(
-            &db,
-            traversal::g()
-                .n_with_label("Inf")
-                .project(vec![Projection::expr(
-                    "v",
-                    Expr::prop("v").add_expr(Expr::val(1_i64))
-                )])
-        )
-        .await,
-        serde_json::json!({
-            "error": QueryErrorCode::ArithmeticError,
-            "message": "Query error: add expression result is not a finite number",
-        })
-    );
+    db.close().await.expect("fixture closes");
+}
+
+/// Every arithmetic operation fails on a stored infinity or NaN, on either
+/// side, in a projection and in a streamed or pulled filter, even where IEEE
+/// 754 gives a finite result: `1 / inf` would be `0` and match `= 0`.
+#[tokio::test]
+async fn arithmetic_fails_on_stored_infinity_or_nan_on_either_side() {
+    let db = HelixDB::open(HelixDbSource::InMemory {
+        database: "arithmetic-non-finite-operands".to_owned(),
+    })
+    .await
+    .expect("fixture opens");
+    db.cypher(cypher::Request::new(
+        "CREATE (:Inf {v: 1.0 / 0.0}), (:NegInf {v: -1.0 / 0.0}), (:NaN {v: 0.0 / 0.0})",
+    ))
+    .await
+    .expect("cypher fixture loads");
+    type Build = fn(Expr, Expr) -> Expr;
+    let operations: [(&str, Build); 4] = [
+        ("add", Expr::add_expr),
+        ("sub", Expr::sub_expr),
+        ("mul", Expr::mul_expr),
+        ("div", Expr::div_expr),
+    ];
+    for label in ["Inf", "NegInf", "NaN"] {
+        let nodes = || traversal::g().n_with_label(label);
+        for (name, build) in operations {
+            let failure = serde_json::json!({
+                "error": QueryErrorCode::ArithmeticError,
+                "message": format!("Query error: {name} expression operand is not a finite number"),
+            });
+            for (side, expression) in [
+                ("left", build(Expr::prop("v"), Expr::val(2_i64))),
+                ("right", build(Expr::val(1_i64), Expr::prop("v"))),
+                ("right float", build(Expr::val(0.5), Expr::prop("v"))),
+                ("both", build(Expr::prop("v"), Expr::prop("v"))),
+            ] {
+                let zero =
+                    || Predicate::compare(expression.clone(), CompareOp::Eq, Expr::val(0_i64));
+                for (shape, traversal) in [
+                    (
+                        "projection",
+                        nodes().project(vec![Projection::expr("q", expression.clone())]),
+                    ),
+                    ("streamed filter", nodes().where_(zero()).count()),
+                    ("pulled filter", nodes().where_(zero()).limit(1).id()),
+                ] {
+                    assert_eq!(
+                        read(&db, traversal).await,
+                        failure,
+                        "{label} {name} {side} in {shape}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            read(
+                &db,
+                nodes().project(vec![Projection::expr("q", Expr::prop("v").neg_expr())])
+            )
+            .await,
+            serde_json::json!({
+                "error": QueryErrorCode::ArithmeticError,
+                "message": "Query error: neg expression operand is not a finite number",
+            }),
+            "{label} neg"
+        );
+    }
     db.close().await.expect("fixture closes");
 }
 
 /// `sackAdd` is native addition too: an `i64` overflow, a sum past the `f64`
-/// range, or a sum over a stored infinity fails with `arithmetic_error`, while
-/// a finite sum is unchanged.
+/// range, or a stored infinity or NaN fails with `arithmetic_error`, whether
+/// the sack was set first or the value starts it, while a finite sum is
+/// unchanged.
 #[tokio::test]
 async fn sack_addition_fails_rather_than_return_non_finite_numbers() {
     let db = HelixDB::open(HelixDbSource::InMemory {
@@ -349,7 +403,7 @@ async fn sack_addition_fails_rather_than_return_non_finite_numbers() {
             "Inf",
             PropertyValue::from(1_i64),
             "v",
-            failure("sack_add result is not a finite number"),
+            failure("sack_add operand is not a finite number"),
         ),
     ] {
         assert_eq!(
@@ -358,6 +412,21 @@ async fn sack_addition_fails_rather_than_return_non_finite_numbers() {
             "{label}.{property}"
         );
     }
+    // Without `withSack`, the value starts the sack and is checked the same.
+    let unset = |label: &str, property: &str| {
+        traversal::g()
+            .n_with_label(label)
+            .sack_add(property)
+            .sack_get()
+    };
+    assert_eq!(
+        read(&db, unset("Inf", "v")).await,
+        failure("sack_add operand is not a finite number")
+    );
+    assert_eq!(
+        read(&db, unset("Small", "v")).await[0]["sack"],
+        serde_json::json!(2.5)
+    );
     for (initial, property, expected) in [
         (PropertyValue::from(1.0), "v", serde_json::json!(3.5)),
         (PropertyValue::from(1_i64), "iv", serde_json::json!(5)),
