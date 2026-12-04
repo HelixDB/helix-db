@@ -16,14 +16,19 @@ use super::*;
 use crate::encoding::keys;
 use crate::{HelixStorage, HelixWriter};
 
-/// Unwanted entries a sorted read steps over before it seeks to its next key:
-/// about the cost of one seek in steps.
+/// Steps over unwanted entries a sorted read takes before it seeks to its
+/// next key: about the cost of one seek in steps.
 const SORTED_READ_SKIPS: usize = 16;
 
 /// Steps a sorted read may spend per key it has read, a seek costing
 /// [`SORTED_READ_SKIPS`] steps, before it stops: past this the rows between
 /// its keys cost more than a point get per key, which also runs concurrently.
 const SORTED_READ_STEPS_PER_KEY: usize = 8;
+
+/// Bytes of one unwanted entry, key and value, that cost one more step: the
+/// scan reads and merges every byte of an entry it steps over, so a large row
+/// between two wanted keys, a hub's adjacency row, costs as many small ones.
+const SORTED_READ_STEP_BYTES: usize = 1024;
 
 impl<'db> Interpreter<'db> {
     pub(in crate::execution::interpreter) fn ensure_writer(&self) -> Result<()> {
@@ -410,9 +415,11 @@ impl<'db> ExecutionContext<'db> {
     /// first key to the last, which resolves merge-backed rows (adjacency,
     /// label and pair rows) as a point get does: a run of nearby keys reads
     /// each stored entry between them once, instead of one get per key. The
-    /// scan steps over at most [`SORTED_READ_SKIPS`] unwanted entries before
-    /// seeking to the next wanted key, so a sparse run costs about one seek
-    /// per key rather than every entry of its span. Values are admitted to
+    /// scan takes at most [`SORTED_READ_SKIPS`] steps over unwanted entries
+    /// before seeking to the next wanted key, so a sparse run costs about one
+    /// seek per key rather than every entry of its span. An unwanted entry
+    /// costs one step plus one per [`SORTED_READ_STEP_BYTES`] of its key and
+    /// value, as the scan reads and merges all of it. Values are admitted to
     /// the row budget as point-get values are; every entry the scan reads is
     /// recorded as a scanned row.
     ///
@@ -492,6 +499,7 @@ impl<'db> ExecutionContext<'db> {
                 break;
             }
             self.check_execution_deadline()?;
+            // Steps since the last seek.
             let mut skipped = 0;
             let value = loop {
                 let Some(kv) = &entry else {
@@ -505,15 +513,17 @@ impl<'db> ExecutionContext<'db> {
                         scanned(&entry);
                         break Some(value);
                     }
+                    std::cmp::Ordering::Less if skipped >= SORTED_READ_SKIPS => {
+                        iter.seek(key).await?;
+                        skipped = 0;
+                        cost += SORTED_READ_SKIPS;
+                        entry = iter.next().await?;
+                        scanned(&entry);
+                    }
                     std::cmp::Ordering::Less => {
-                        if skipped == SORTED_READ_SKIPS {
-                            iter.seek(key).await?;
-                            skipped = 0;
-                            cost += SORTED_READ_SKIPS;
-                        } else {
-                            skipped += 1;
-                            cost += 1;
-                        }
+                        let step = 1 + (kv.key.len() + kv.value.len()) / SORTED_READ_STEP_BYTES;
+                        skipped += step;
+                        cost += step;
                         entry = iter.next().await?;
                         scanned(&entry);
                     }
@@ -733,6 +743,45 @@ mod tests {
         );
         ctx.close_request_read_view().unwrap();
         assert_eq!(budget.available(), 1024 * 1024);
+        db.close().await.unwrap();
+    }
+
+    /// An unwanted entry costs a step per [`SORTED_READ_STEP_BYTES`] of it:
+    /// one large row between wanted keys, a hub's adjacency row between light
+    /// parents, spends the allowance a run of small ones would not, so the
+    /// scan stops after it and its caller reads the rest by point gets.
+    #[tokio::test]
+    async fn sorted_reads_weigh_the_entries_they_step_over_by_size() {
+        let db = test_support::open_db("storage-sorted-reads-by-size").await;
+        let writer = writer_from_storage(&db).unwrap();
+        let key = |name: &str| Bytes::from(format!("storage/sized/{name}"));
+        let wanted = ["a0", "a1", "a2", "a3"];
+        for name in wanted {
+            writer.db().put(key(name), Bytes::from(name)).await.unwrap();
+        }
+        // Between the first two wanted keys: one row as large as 64 steps, or
+        // one under a step.
+        let (large, small) = (vec![7; 64 * SORTED_READ_STEP_BYTES], vec![7; 64]);
+        writer.db().put(key("a0-large"), large).await.unwrap();
+        writer.db().put(key("a1-small"), small).await.unwrap();
+        let mut ctx = ExecutionContext::new(&db, context::ParamBindings::default());
+        ctx.enable_request_read_view().await.unwrap();
+        let keys = wanted.iter().map(|name| key(name)).collect::<Vec<_>>();
+        let values = |count: usize| {
+            wanted[..count]
+                .iter()
+                .map(|name| Some(Bytes::from(*name)))
+                .collect::<Vec<_>>()
+        };
+        // The large row costs more than two keys' allowance: the scan reads
+        // the key after it and stops.
+        assert_eq!(ctx.read_sorted(&keys).await.unwrap(), values(2));
+        // Past the large row, the small one costs one step: every key is read.
+        assert_eq!(
+            ctx.read_sorted(&keys[1..]).await.unwrap()[..],
+            values(4)[1..]
+        );
+        ctx.close_request_read_view().unwrap();
         db.close().await.unwrap();
     }
 
