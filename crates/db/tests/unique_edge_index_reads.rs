@@ -353,6 +353,161 @@ async fn unique_key_reads_see_earlier_writes_of_their_batch() {
     assert_ne!(reused, doomed);
 }
 
+/// Every unique key read answers exactly like the per-row filter of a
+/// database without the index, before and after keys move, clear and go.
+#[tokio::test]
+async fn unique_key_reads_match_an_unindexed_database() {
+    let indexed = unique_db("unique-edge-reads-indexed").await;
+    let unindexed = Arc::new(
+        HelixDB::open(HelixDbSource::InMemory {
+            database: "unique-edge-reads-unindexed".to_owned(),
+        })
+        .await
+        .unwrap(),
+    );
+    let (indexed, unindexed) = (&*indexed, &*unindexed);
+    let write = |request: batch::WriteBatch| async move {
+        for db in [indexed, unindexed] {
+            db.query(QueryRequest::write(request.clone()))
+                .await
+                .unwrap_or_else(|error| panic!("{error:?}"));
+        }
+    };
+    let edge = |from: usize, to: usize, label: &str, seq: i64, key: Option<String>| {
+        traversal::g().n(NodeRef::var(format!("n{from}"))).add_e(
+            label,
+            NodeRef::var(format!("n{to}")),
+            std::iter::once(("seq", PropertyInput::from(seq)))
+                .chain(key.map(|key| (KEY, PropertyInput::from(key))))
+                .collect(),
+        )
+    };
+    let nodes = (0..4).fold(batch::write_batch(), |batch, n| {
+        batch.var_as(
+            &format!("n{n}"),
+            traversal::g().add_n("Account", vec![("n", PropertyInput::from(n as i64))]),
+        )
+    });
+    // Keyed edges, parallel edges between the same endpoints, edges without
+    // the key, and another label holding the same keys.
+    let edges = (0..24).fold(nodes, |batch, seq| {
+        let (label, key) = match seq {
+            0..16 => (LABEL, Some(format!("evt-{seq}"))),
+            16..20 => (LABEL, None),
+            _ => ("REFUNDED", Some(format!("evt-{}", seq - 20))),
+        };
+        batch.var_as(
+            &format!("e{seq}"),
+            edge(seq % 4, (seq + 1) % 4, label, seq as i64, key),
+        )
+    });
+    write(edges.returning(Vec::<String>::new())).await;
+
+    let strings = |keys: &[&str]| {
+        PropertyValue::StringArray(keys.iter().map(|key| (*key).to_owned()).collect())
+    };
+    let predicates = {
+        let mut predicates = (0..18)
+            .map(|n| Predicate::eq(KEY, format!("evt-{n}")))
+            .collect::<Vec<_>>();
+        predicates.extend([
+            Predicate::eq(KEY, PropertyValue::Null),
+            Predicate::eq(KEY, 3_i64),
+            Predicate::is_in(KEY, strings(&["evt-1", "evt-15", "evt-99", "evt-1"])),
+            Predicate::is_in(
+                KEY,
+                PropertyValue::StringArray((0..70).map(|n| format!("evt-{n}")).collect()),
+            ),
+            Predicate::is_in(
+                KEY,
+                PropertyValue::Array(vec![PropertyValue::from("evt-2"), PropertyValue::Null]),
+            ),
+            Predicate::and(vec![
+                Predicate::eq(KEY, "evt-5"),
+                Predicate::lt("seq", 3_i64),
+            ]),
+            Predicate::and(vec![
+                Predicate::is_in(KEY, strings(&["evt-1", "evt-2", "evt-9"])),
+                Predicate::gt("seq", 1_i64),
+            ]),
+            Predicate::or(vec![
+                Predicate::eq(KEY, "evt-4"),
+                Predicate::eq(KEY, "evt-7"),
+            ]),
+            Predicate::or(vec![
+                Predicate::eq(KEY, "evt-4"),
+                Predicate::eq("seq", 17_i64),
+            ]),
+            Predicate::not(Predicate::eq(KEY, "evt-4")),
+        ]);
+        predicates
+    };
+    let predicates = &predicates;
+    let check = |stage: &'static str| async move {
+        for predicate in predicates {
+            let request = || {
+                QueryRequest::read(
+                    batch::read_batch()
+                        .var_as(
+                            "seq",
+                            traversal::g()
+                                .e_with_label_where(LABEL, predicate.clone())
+                                .values(vec!["seq"]),
+                        )
+                        .var_as(
+                            "count",
+                            traversal::g()
+                                .e_with_label_where(LABEL, predicate.clone())
+                                .count(),
+                        )
+                        .returning(["seq", "count"]),
+                )
+            };
+            let sorted = |response: &serde_json::Value| {
+                let mut seq = response["seq"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["seq"].as_i64().unwrap_or_else(|| row.as_i64().unwrap()))
+                    .collect::<Vec<_>>();
+                seq.sort_unstable();
+                (seq, response["count"].clone())
+            };
+            let expected = sorted(&unindexed.query(request()).await.unwrap());
+            let actual = sorted(&indexed.query(request()).await.unwrap());
+            assert_eq!(actual, expected, "{stage}: {predicate:?}");
+        }
+    };
+    check("initial").await;
+
+    let by_key = |key: &str| traversal::g().e_with_label_where(LABEL, Predicate::eq(KEY, key));
+    write(
+        batch::write_batch()
+            .var_as("moved", by_key("evt-3").set_property(KEY, "evt-17"))
+            .var_as("cleared", by_key("evt-4").remove_property(KEY))
+            .var_as(
+                "nulled",
+                by_key("evt-6").set_property(KEY, PropertyValue::Null),
+            )
+            .var_as("dropped", by_key("evt-5").drop())
+            .var_as(
+                "keyed",
+                traversal::g()
+                    .e_with_label_where(LABEL, Predicate::eq("seq", 16_i64))
+                    .set_property(KEY, "evt-4"),
+            )
+            .var_as(
+                "orphaned",
+                traversal::g()
+                    .n_with_label_where("Account", Predicate::eq("n", 3_i64))
+                    .drop(),
+            )
+            .returning(Vec::<String>::new()),
+    )
+    .await;
+    check("after moves, clears and deletes").await;
+}
+
 /// Cypher relationship property patterns return exactly the keyed edge.
 #[tokio::test]
 async fn cypher_relationship_patterns_on_a_unique_key_return_its_edge() {
