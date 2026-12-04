@@ -152,10 +152,22 @@ impl EdgeIds {
     }
 }
 
+/// Where a parent of an edge-output batch takes its edges from.
+#[derive(Debug, Clone, Copy)]
+enum Source {
+    /// Not a node: it has none.
+    None,
+    /// A node whose neighbor rows do not decode: its expansion fails.
+    Corrupt(u64),
+    /// The node at this place in the order the batch reads pair rows.
+    Node(usize),
+}
+
 /// The leading parents of a bounded edge-output batch that fit its bound,
 /// admitted in order as their nodes' pair rows are read.
 struct Admission<'r> {
-    rows: &'r [ExecutionRow],
+    /// Each parent's source of edges, in parent order.
+    sources: &'r [Source],
     max_ids: Option<usize>,
     /// Parents admitted.
     admitted: usize,
@@ -172,24 +184,15 @@ impl Admission<'_> {
                 .is_none_or(|max_ids| self.held.saturating_add(ids) <= max_ids)
     }
 
-    /// Admits the next parents whose edges are all read: those whose nodes'
-    /// `places` in the read order lie before `place`, and parents without
-    /// pair rows. Answers false at the first that does not fit.
-    fn advance(
-        &mut self,
-        place: usize,
-        places: &BTreeMap<u64, usize>,
-        edges: &BTreeMap<u64, EdgeIds>,
-    ) -> bool {
-        while let Some(row) = self.rows.get(self.admitted) {
-            let ids = match row.current {
-                Some(ElementRef::Node(id)) => {
-                    if places.get(&id).is_some_and(|at| *at >= place) {
-                        return true;
-                    }
-                    edges.get(&id).map_or(0, EdgeIds::count)
-                }
-                Some(ElementRef::Edge(_)) | None => 0,
+    /// Admits the next parents whose `edges` are all read: those of nodes
+    /// before `place` in the read order, and those without pair rows.
+    /// Answers false at the first that does not fit.
+    fn advance(&mut self, place: usize, edges: &[EdgeIds]) -> bool {
+        while let Some(source) = self.sources.get(self.admitted) {
+            let ids = match source {
+                Source::Node(at) if *at >= place => return true,
+                Source::Node(at) => edges[*at].count(),
+                Source::None | Source::Corrupt(_) => 0,
             };
             if !self.fits(ids) {
                 return false;
@@ -449,57 +452,63 @@ impl<'db> ExecutionContext<'db> {
                 })
                 .count();
                 let rows = &rows[..parents];
-                // Those parents' nodes, each decoded once, in parent order:
-                // those whose rows decode, and those whose rows do not.
-                let mut order = Vec::new();
-                let mut decoded = BTreeMap::new();
-                let mut corrupt = BTreeSet::new();
+                // Those parents' nodes, each decoded once, in parent order,
+                // and where each parent takes its edges from.
+                let budget = self.row_memory.as_ref();
+                let mut decoded = Vec::new();
+                let mut edge_ids = Vec::new();
+                let mut seen = BTreeMap::<u64, Source>::new();
+                let mut sources = Vec::with_capacity(rows.len());
                 for row in rows {
                     let Some(ElementRef::Node(id)) = row.current else {
+                        sources.push(Source::None);
                         continue;
                     };
-                    if decoded.contains_key(&id) || corrupt.contains(&id) {
-                        continue;
-                    }
-                    let neighbors = probed
-                        .remove(&id)
-                        .unwrap_or_else(|| self.decode_neighbors(&neighbors, id));
-                    match neighbors {
-                        Ok(neighbors) => {
-                            order.push(id);
-                            decoded.insert(id, neighbors);
+                    let source = match seen.get(&id) {
+                        Some(source) => *source,
+                        None => {
+                            let decoding = probed
+                                .remove(&id)
+                                .unwrap_or_else(|| self.decode_neighbors(&neighbors, id));
+                            let source = match decoding {
+                                Ok(decoding) => {
+                                    decoded.push((id, decoding));
+                                    edge_ids.push(EdgeIds::Read {
+                                        ids: bitmap::Builder::new(budget)?,
+                                        count: 0,
+                                    });
+                                    Source::Node(decoded.len() - 1)
+                                }
+                                // Running out of memory fails the batch, as a
+                                // read error does: only a row that does not
+                                // decode fails its parents.
+                                Err(HelixDbError::QueryMemoryLimitExceeded) => {
+                                    return Err(HelixDbError::QueryMemoryLimitExceeded);
+                                }
+                                Err(_) => Source::Corrupt(id),
+                            };
+                            seen.insert(id, source);
+                            source
                         }
-                        // Running out of memory fails the batch, as a read
-                        // error does: only a row that does not decode fails
-                        // its parents.
-                        Err(HelixDbError::QueryMemoryLimitExceeded) => {
-                            return Err(HelixDbError::QueryMemoryLimitExceeded);
-                        }
-                        Err(_) => {
-                            corrupt.insert(id);
-                        }
-                    }
+                    };
+                    sources.push(source);
                 }
                 // The node past the bound, if any.
                 drop(probed);
-                // Each node's place in the order its pairs are read.
-                let places = order
-                    .iter()
-                    .enumerate()
-                    .map(|(place, node)| (*node, place))
-                    .collect::<BTreeMap<_, _>>();
-                let mut wanted = order.iter().enumerate().flat_map(|(place, node)| {
-                    node_pairs(*node, &decoded[node], both).map(move |pair| (place, *node, pair))
-                });
+                let mut wanted =
+                    decoded
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(place, (node, neighbors))| {
+                            node_pairs(*node, neighbors, both).map(move |pair| (place, pair))
+                        });
                 // Pair rows are read a chunk at a time, in parent order, so a
                 // node of many edges holds its edge IDs, not every pair row
                 // and key at once. Parallel edges make a pair hold many IDs:
                 // the parents are admitted by their edge IDs as their pairs
                 // are read, and reading stops at the first that does not fit.
-                let budget = self.row_memory.as_ref();
-                let mut edge_ids = BTreeMap::<u64, EdgeIds>::new();
                 let mut admission = Admission {
-                    rows,
+                    sources: &sources,
                     max_ids,
                     admitted: 0,
                     held: 0,
@@ -510,30 +519,22 @@ impl<'db> ExecutionContext<'db> {
                         .take(EXPANSION_BATCH_ROWS)
                         .collect::<Vec<_>>();
                     if chunk.is_empty() {
-                        admission.advance(order.len(), &places, &edge_ids);
+                        admission.advance(decoded.len(), &edge_ids);
                         break;
                     }
                     let pairs = chunk
                         .iter()
-                        .map(|(_, _, pair)| *pair)
+                        .map(|(_, pair)| *pair)
                         .collect::<BTreeSet<_>>()
                         .into_iter()
                         .collect();
                     let pair_rows = self.read_pair_rows(pairs, &scans.pairs).await?;
-                    for (place, node, pair) in chunk {
+                    for (place, pair) in chunk {
                         // The nodes before this one hold all their edges.
-                        if !admission.advance(place, &places, &edge_ids) {
+                        if !admission.advance(place, &edge_ids) {
                             break 'pairs;
                         }
-                        let entry = match edge_ids.entry(node) {
-                            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                            std::collections::btree_map::Entry::Vacant(entry) => {
-                                entry.insert(EdgeIds::Read {
-                                    ids: bitmap::Builder::new(budget)?,
-                                    count: 0,
-                                })
-                            }
-                        };
+                        let entry = &mut edge_ids[place];
                         let (EdgeIds::Read { ids, count }, Some(value)) =
                             (&mut *entry, pair_rows.get(&pair))
                         else {
@@ -562,27 +563,22 @@ impl<'db> ExecutionContext<'db> {
                         }
                     }
                 }
-                Ok(rows[..admission.admitted]
+                Ok(sources[..admission.admitted]
                     .iter()
-                    .map(|row| {
-                        let Some(ElementRef::Node(id)) = row.current else {
-                            return Ok(Vec::new());
-                        };
+                    .map(|source| match source {
+                        Source::None => Ok(Vec::new()),
                         // Decoding a row that failed again raises its error.
-                        match (corrupt.contains(&id), edge_ids.get(&id)) {
-                            (true, _) => Err(self
-                                .decode_neighbors(&neighbors, id)
-                                .err()
-                                .expect("a row that does not decode never does")),
-                            (false, None) => Ok(Vec::new()),
-                            (false, Some(EdgeIds::Read { ids, .. })) => {
-                                Ok(ids.treemap().iter().collect())
-                            }
-                            (false, Some(EdgeIds::Corrupt(value))) => {
+                        Source::Corrupt(id) => Err(self
+                            .decode_neighbors(&neighbors, *id)
+                            .err()
+                            .expect("a row that does not decode never does")),
+                        Source::Node(place) => match &edge_ids[*place] {
+                            EdgeIds::Read { ids, .. } => Ok(ids.treemap().iter().collect()),
+                            EdgeIds::Corrupt(value) => {
                                 Err(bitmap::Bitmap::decode_builtin(value, None)
                                     .expect_err("a pair row decodes the same every time"))
                             }
-                        }
+                        },
                     })
                     .collect())
             }
