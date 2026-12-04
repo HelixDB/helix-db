@@ -684,9 +684,10 @@ mod whole_value {
         db.close().await.unwrap();
     }
 
-    /// Inside a write transaction an expansion reads only its parents' rows,
-    /// even nearby ones: another request's commit to a node between them
-    /// leaves the transaction free to commit, and one to a parent does not.
+    /// Inside a write transaction an expansion reads only its parents' rows
+    /// (and, for edge output, their pair rows), even nearby ones: another
+    /// request's commit to a node between them leaves the transaction free to
+    /// commit, and one to a parent does not.
     #[tokio::test]
     async fn expansion_in_a_write_transaction_conflicts_only_on_rows_it_read() {
         use crate::transaction::Mutation as _;
@@ -704,40 +705,56 @@ mod whole_value {
             .step_by(2)
             .map(|id| ExecutionRow::current(ElementRef::Node(*id)))
             .collect::<Vec<_>>();
-        for (label, from, conflicts) in [
-            (ir::ExpandLabelPlan::Any, nodes[5], false),
+        let knows = || ir::ExpandLabelPlan::Label(test_support::name("KNOWS"));
+        for (label, output, from, conflicts) in [
             (
-                ir::ExpandLabelPlan::Label(test_support::name("KNOWS")),
+                ir::ExpandLabelPlan::Any,
+                ir::ExpandOutput::Nodes,
                 nodes[5],
                 false,
             ),
-            (ir::ExpandLabelPlan::Any, nodes[4], true),
+            (knows(), ir::ExpandOutput::Nodes, nodes[5], false),
+            (
+                ir::ExpandLabelPlan::Any,
+                ir::ExpandOutput::Edges,
+                nodes[5],
+                false,
+            ),
+            (knows(), ir::ExpandOutput::Edges, nodes[5], false),
+            (
+                ir::ExpandLabelPlan::Any,
+                ir::ExpandOutput::Nodes,
+                nodes[4],
+                true,
+            ),
+            (
+                ir::ExpandLabelPlan::Any,
+                ir::ExpandOutput::Edges,
+                nodes[4],
+                true,
+            ),
         ] {
             let plan = ir::ExpandPlan {
                 direction: ir::ExpandDirection::Out,
                 label,
-                output: ir::ExpandOutput::Nodes,
+                output,
             };
+            let expected = ExecutionContext::new(&db, context::ParamBindings::default())
+                .expand(ExecutionValue::Stream(rows.clone()), &plan)
+                .await
+                .unwrap();
+            let ExecutionValue::Stream(expected_rows) = &expected else {
+                panic!("expansion returns a stream");
+            };
+            // Every parent has a KNOWS edge; earlier cases add LIKES edges.
+            assert!(expected_rows.len() >= rows.len(), "{plan:?}");
             let mut context = ExecutionContext::new(&db, context::ParamBindings::default());
             context.enable_request_write_scope().await.unwrap();
             let expanded = context
                 .expand(ExecutionValue::Stream(rows.clone()), &plan)
                 .await
                 .unwrap();
-            assert_eq!(
-                expanded,
-                ExecutionValue::Stream(
-                    rows.iter()
-                        .zip(nodes.iter().skip(1).step_by(2))
-                        .map(|(row, next)| {
-                            let mut row = row.clone();
-                            row.set_current(ElementRef::Node(*next));
-                            row
-                        })
-                        .collect()
-                ),
-                "{plan:?}"
-            );
+            assert_eq!(expanded, expected, "{plan:?}");
             test_support::add_edge(&db, from, nodes[9], "LIKES").await;
             context
                 .active_write_tx()
@@ -747,6 +764,153 @@ mod whole_value {
                 .unwrap();
             let committed = context.commit_request_write_scope().await;
             assert_eq!(committed.is_err(), conflicts, "{plan:?} {committed:?}");
+        }
+        db.close().await.unwrap();
+    }
+
+    /// A bounded batch decodes the neighbor rows of its parents in order, up
+    /// to the first parent past the bound: the rows of the parents after it,
+    /// read with the batch, are never decoded.
+    #[tokio::test]
+    async fn parents_past_the_bound_are_not_decoded() {
+        let db = test_support::open_db("access-expand-bounded-decodes").await;
+        let mut nodes = Vec::new();
+        for index in 0..6 {
+            nodes.push(test_support::add_user(&db, &format!("node-{index}")).await);
+        }
+        for (index, node) in nodes.iter().enumerate() {
+            for step in 1..=2 {
+                let target = nodes[(index + step) % nodes.len()];
+                test_support::add_edge(&db, *node, target, "KNOWS").await;
+            }
+        }
+        let rows = nodes
+            .iter()
+            .map(|id| ExecutionRow::current(ElementRef::Node(*id)))
+            .collect::<Vec<_>>();
+        for output in [ir::ExpandOutput::Nodes, ir::ExpandOutput::Edges] {
+            for label in [
+                ir::ExpandLabelPlan::Any,
+                ir::ExpandLabelPlan::Label(test_support::name("KNOWS")),
+            ] {
+                let plan = ir::ExpandPlan {
+                    direction: ir::ExpandDirection::Out,
+                    label,
+                    output,
+                };
+                let context = ExecutionContext::new(&db, context::ParamBindings::default());
+                let edge_label = context.edge_output_label(&plan.label).await.unwrap();
+                // Each parent has two neighbors: a bound of three takes the
+                // first parent alone, and decodes the second to find so.
+                let expanded = context
+                    .expansion_batch(&rows, &plan, edge_label.as_ref(), Some(3))
+                    .await
+                    .unwrap();
+                assert_eq!(expanded.len(), 1, "{plan:?}");
+                assert_eq!(expanded[0].as_ref().unwrap().len(), 2, "{plan:?}");
+                assert_eq!(context.pull_work.snapshot().neighbor_decodes, 2, "{plan:?}");
+                // Unbounded, every parent is decoded once.
+                let expanded = context
+                    .expansion_batch(&rows, &plan, edge_label.as_ref(), None)
+                    .await
+                    .unwrap();
+                assert_eq!(expanded.len(), rows.len(), "{plan:?}");
+                assert_eq!(
+                    context.pull_work.snapshot().neighbor_decodes,
+                    2 + rows.len(),
+                    "{plan:?}"
+                );
+            }
+        }
+        db.close().await.unwrap();
+    }
+
+    /// Under a row budget too small to decode a batch's neighbor or pair
+    /// rows, the batch fails as a whole with the memory error, as a read that
+    /// does not fit does: no parent is reported as a row that does not
+    /// decode. Every budget either expands the batch exactly or fails so.
+    #[tokio::test]
+    async fn a_batch_out_of_memory_fails_whole() {
+        use crate::encoding::v2::values::indexes::equality::SecondaryEqualityBitmapValue;
+
+        let db = test_support::open_db("access-expand-out-of-memory").await;
+        let hub = test_support::add_user(&db, "hub").await;
+        let mut targets = Vec::new();
+        for index in 0..2 {
+            targets.push(test_support::add_user(&db, &format!("target-{index}")).await);
+        }
+        let mut expected = Vec::new();
+        for target in &targets {
+            expected.push(test_support::add_edge(&db, hub, *target, "KNOWS").await);
+        }
+        // Many incoming edges: the hub's adjacency row decodes far larger
+        // than its two outgoing pairs.
+        for index in 0..300 {
+            let source = test_support::add_user(&db, &format!("source-{index}")).await;
+            test_support::add_edge(&db, source, hub, "FOLLOWS").await;
+        }
+        let context = ExecutionContext::new(&db, context::ParamBindings::default());
+        // A pair row of many edges of other labels, which the label filter
+        // drops but decoding must hold.
+        let mut edges = (0..20_000u64)
+            .map(|index| 1_000_000 + 7 * index)
+            .collect::<roaring::RoaringTreemap>();
+        edges.insert(expected[0]);
+        let any = (&edges | &[expected[1]].into_iter().collect())
+            .iter()
+            .collect::<Vec<_>>();
+        db.inner_db()
+            .put(
+                context.storage_key(keys::DataKeyKind::EdgePairIndex(
+                    keys::EdgePairIndexKey::new(hub, targets[0]),
+                )),
+                SecondaryEqualityBitmapValue::new(edges.clone()).encode(),
+            )
+            .await
+            .unwrap();
+        let rows = [ExecutionRow::current(ElementRef::Node(hub))];
+        for label in [
+            ir::ExpandLabelPlan::Any,
+            ir::ExpandLabelPlan::Label(test_support::name("KNOWS")),
+        ] {
+            let plan = ir::ExpandPlan {
+                direction: ir::ExpandDirection::Out,
+                label,
+                output: ir::ExpandOutput::Edges,
+            };
+            let mut outcomes = BTreeSet::new();
+            for budget in (0..=256 * 1024).step_by(256) {
+                let mut context = ExecutionContext::new(&db, context::ParamBindings::default());
+                let edge_label = context.edge_output_label(&plan.label).await.unwrap();
+                context.row_memory = Some(crate::query_resources::Budget::new(budget));
+                context.enable_request_read_view().await.unwrap();
+                let expanded = context
+                    .expansion_batch(&rows, &plan, edge_label.as_ref(), Some(1024))
+                    .await;
+                match expanded {
+                    Ok(expanded) => {
+                        let [Ok(ids)] = expanded.as_slice() else {
+                            panic!("{plan:?} {budget}: {expanded:?}");
+                        };
+                        let wanted = match plan.label {
+                            ir::ExpandLabelPlan::Any => &any,
+                            ir::ExpandLabelPlan::Label(_) => &expected,
+                        };
+                        assert_eq!(ids, wanted, "{plan:?} {budget}");
+                        outcomes.insert("expanded");
+                    }
+                    Err(HelixDbError::QueryMemoryLimitExceeded) => {
+                        outcomes.insert("out of memory");
+                    }
+                    Err(error) => panic!("{plan:?} {budget}: {error:?}"),
+                }
+                context.close_request_read_view().unwrap();
+            }
+            assert_eq!(
+                outcomes,
+                BTreeSet::from(["expanded", "out of memory"]),
+                "{plan:?}"
+            );
         }
         db.close().await.unwrap();
     }
