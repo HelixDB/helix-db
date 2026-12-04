@@ -2,8 +2,8 @@
 //! count aggregates is answered by the count program the native frontend
 //! selects for the equivalent traversal: a label or edge-type bitmap
 //! cardinality, an equality, unique or range index count, or an adjacency
-//! count of the relationships each matched node has. The row executor would otherwise read every matched element
-//! record, if only to confirm its label.
+//! count of the relationships each matched node has. The row executor would
+//! otherwise read every matched element record, if only to confirm its label.
 //!
 //! # Contract
 //!
