@@ -256,27 +256,46 @@ fn constrained_endpoints_anchor_on_the_cheaper_side() {
         .stats
         .with_node_label_cardinality(ir::NonEmptyString::new("Other").unwrap(), 10);
     // Label-only endpoints: the walk starts from the smaller label, in either
-    // pattern direction.
-    for text in [
-        "MATCH (n:User)-[:FOLLOWS]->(m:Other) RETURN count(*)",
-        "MATCH (n:User)<-[:FOLLOWS]-(m:Other) RETURN count(n)",
-        "MATCH (m:Other)-[r:FOLLOWS]->(n:User) RETURN count(r)",
-        "MATCH (m:Other)<-[:FOLLOWS]-(n:User) RETURN count(*)",
+    // pattern direction, and follows the relationship's direction from there.
+    for (text, direction) in [
+        (
+            "MATCH (n:User)-[:FOLLOWS]->(m:Other) RETURN count(*)",
+            ir::ExpandDirection::In,
+        ),
+        (
+            "MATCH (n:User)<-[:FOLLOWS]-(m:Other) RETURN count(n)",
+            ir::ExpandDirection::Out,
+        ),
+        (
+            "MATCH (m:Other)-[r:FOLLOWS]->(n:User) RETURN count(r)",
+            ir::ExpandDirection::Out,
+        ),
+        (
+            "MATCH (m:Other)<-[:FOLLOWS]-(n:User) RETURN count(*)",
+            ir::ExpandDirection::In,
+        ),
     ] {
         let plans = cypher(text, &context).unwrap_or_else(|| panic!("{text}"));
         let [plan] = plans.as_slice() else {
             panic!("{text}: {plans:?}");
         };
         let mut cursor = cursor(plan);
+        // The expansion nearest the anchor walks the relationship.
+        let mut walked = None;
         while let exec::ExecCountCursorPlan::IndexMembership { input, .. }
         | exec::ExecCountCursorPlan::Expand { input, .. } = cursor
         {
+            walked = match cursor {
+                exec::ExecCountCursorPlan::Expand { plan, .. } => Some(plan.direction),
+                _ => walked,
+            };
             cursor = input;
         }
         assert!(
             matches!(cursor, exec::ExecCountCursorPlan::NodeLabelBitmap(label) if label.as_ref() == "Other"),
             "{text}: {plan:?}"
         );
+        assert_eq!(walked, Some(direction), "{text}: {plan:?}");
     }
     // A property predicate on either constrained endpoint keeps row mode. An
     // index lookup anchors a walk row mode answers from a few records, while
