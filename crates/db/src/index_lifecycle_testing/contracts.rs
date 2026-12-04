@@ -388,8 +388,8 @@ pub(super) async fn run_secondary_vector_public_boundaries() {
         }
     }
     assert_eq!(
-        case_count, 64,
-        "seven secondary shapes run at four exact boundaries and twelve vector shapes at three"
+        case_count, 68,
+        "eight secondary shapes run at four exact boundaries and twelve vector shapes at three"
     );
 }
 
