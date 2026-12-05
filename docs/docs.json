@@ -450,6 +450,34 @@
       "destination": "/legacy/hql"
     },
     {
+      "source": "/documentation/hql/:slug*",
+      "destination": "/legacy/hql"
+    },
+    {
+      "source": "/documentation/getting-started/quick-start",
+      "destination": "/database/helix-db/start-here/quickstart"
+    },
+    {
+      "source": "/documentation/getting-started/helixcli",
+      "destination": "/cli/getting-started"
+    },
+    {
+      "source": "/documentation/cli-v2/command-reference/update",
+      "destination": "/cli/command-reference/update"
+    },
+    {
+      "source": "/documentation/cli-v2/command-reference/project",
+      "destination": "/cli/command-reference/project"
+    },
+    {
+      "source": "/documentation/cli-v2/command-reference/metrics",
+      "destination": "/cli/command-reference/metrics"
+    },
+    {
+      "source": "/documentation/cli-v2/command-reference/logs",
+      "destination": "/cli/command-reference/logs"
+    },
+    {
       "source": "/documentation/sdks",
       "destination": "/database/helix-db/start-here/sdk-setup/overview"
     },
@@ -1427,6 +1455,10 @@
     },
     {
       "source": "/hql",
+      "destination": "/legacy/hql"
+    },
+    {
+      "source": "/hql/:slug*",
       "destination": "/legacy/hql"
     },
     {
