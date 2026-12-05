@@ -91,6 +91,11 @@ pub(in crate::execution::interpreter) enum OutsideMatches {
 ///
 /// Enumerating a label (scans, counts, and other label-wide reads) does
 /// depend on the absence of other members, and keeps the whole-row read.
+///
+/// Node labels are mutable (`SetProperty` on `$label` relabels a node and
+/// rewrites only its row and both label rows), so a decided node's row is
+/// never implied by another row the transaction read, such as the adjacency
+/// row a candidate came from: every decided node keeps its own dependency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::execution::interpreter) enum LabelDependency {
     /// Label rows, if any were read, carry their own dependency: a request

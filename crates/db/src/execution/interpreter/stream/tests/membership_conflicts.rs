@@ -137,20 +137,28 @@ enum Concurrent {
     Set(u64, &'static str, &'static str),
     /// Puts the node's row directly, as a create of that ID would.
     PutRow(u64),
+    /// Relabels the node and sets its `kind` in one commit.
+    RelabelWithKind(u64, &'static str, &'static str),
 }
 
 impl Concurrent {
     async fn commit(self, db: &crate::HelixDB, scope: DataScope) {
+        let set = |property, value| exec::ExecMutationPlan::SetProperty {
+            name: name(property),
+            value: ir::PropertyInputPlan::Value(PropertyValue::from(value)),
+        };
         let (plan, input) = match self {
             Self::CreateUnrelated => (add_node("Attribute", Some("A")), None),
             Self::Delete(id) => (exec::ExecMutationPlan::Drop, Some(id)),
-            Self::Set(id, property, value) => (
-                exec::ExecMutationPlan::SetProperty {
-                    name: name(property),
-                    value: ir::PropertyInputPlan::Value(PropertyValue::from(value)),
-                },
-                Some(id),
-            ),
+            Self::Set(id, property, value) => (set(property, value), Some(id)),
+            Self::RelabelWithKind(id, label, kind) => {
+                let mut ctx = write_context(db, scope);
+                ctx.enable_request_write_scope().await.unwrap();
+                mutate(&mut ctx, set("$label", label), &[id]).await;
+                mutate(&mut ctx, set("kind", kind), &[id]).await;
+                ctx.commit_request_write_scope().await.unwrap();
+                return;
+            }
             Self::PutRow(id) => {
                 let row =
                     crate::index_lifecycle::graph_mutation::CanonicalPropertyRow::new(Vec::new());
@@ -485,6 +493,12 @@ async fn existence_check_then_link(
 /// The planned existence check commits beside concurrent creates and
 /// deletes of other nodes of the label, and still conflicts with a change to
 /// a neighbor it decided.
+///
+/// The neighbor it drops by label depends on its own row even though the
+/// adjacency row it came from is in the read set: a concurrent relabel that
+/// also sets the checked property makes it match the predicate while
+/// rewriting only its own row and the label and index rows, so the check
+/// would otherwise commit on a stale answer.
 #[tokio::test]
 async fn planned_existence_checks_commit_beside_unrelated_label_writes() {
     let graph = fresh(DataScope::LegacyUnscoped).await;
@@ -498,6 +512,10 @@ async fn planned_existence_checks_commit_beside_unrelated_label_writes() {
         (Concurrent::Delete(graph.bystander), Outcome::Committed),
         (
             Concurrent::Set(graph.kind_a, "$label", "Note"),
+            Outcome::Conflict,
+        ),
+        (
+            Concurrent::RelabelWithKind(graph.kind_a, "Note", "C"),
             Outcome::Conflict,
         ),
     ] {
