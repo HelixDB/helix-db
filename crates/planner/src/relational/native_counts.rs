@@ -611,7 +611,10 @@ fn cursor_served(cursor: &exec::ExecCountCursorPlan) -> bool {
         C::NodeAuthoritativeScan(_)
         | C::EdgeAuthoritativeScan(_)
         | C::Filter { .. }
-        | C::Grep { .. } => false,
+        | C::Grep { .. }
+        // Substring counts check each candidate's record, like a filter.
+        | C::NodeSubstring { .. }
+        | C::EdgeSubstring { .. } => false,
         C::IndexMembership { input, plan } => plan.residual.is_none() && cursor_served(input),
         C::Union { driver, rest } | C::Intersect { driver, rest } => {
             cursor_served(driver) && rest.iter().all(cursor_served)
