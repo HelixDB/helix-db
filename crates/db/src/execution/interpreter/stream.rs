@@ -27,6 +27,7 @@ pub(in crate::execution::interpreter) const RECORD_BATCH_ROWS: usize =
     helix_planner::cost::RECORD_BATCH_ROWS as usize;
 
 pub(super) use self::eval::property_value_is_in;
+pub(super) use self::filter::MarkedNodes;
 pub(super) use self::filter::{MembershipCursor, RowDecision};
 pub(super) use self::grep::GrepBatches;
 pub(super) use self::grep_matchers::GrepMatchers;

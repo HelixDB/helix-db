@@ -670,6 +670,7 @@ mod tests {
             runtime_context::ActiveWriteTx {
                 txn,
                 index_context: mutation::MutationIndexContext::for_configured_index_test(),
+                marked_nodes: Default::default(),
             },
         ));
 

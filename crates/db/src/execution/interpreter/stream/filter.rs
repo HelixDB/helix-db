@@ -18,9 +18,11 @@
 //! Inside a write transaction, the `$label` rows a set reads to decide nodes
 //! are read without a conflict dependency on the whole row, and every node a
 //! label row decides adds its own node row to the transaction's dependencies
-//! instead (see [`LabelDependency`]). A concurrent create or delete of an
-//! unrelated node of the label therefore no longer aborts the request, while
-//! any change to a decided node's label still does.
+//! instead, up to [`MarkedNodes::MAX_NODES`] distinct nodes per transaction
+//! and the label rows themselves past that (see [`LabelDependency`]). A
+//! concurrent create or delete of an unrelated node of the label therefore no
+//! longer aborts a request that decides few nodes, while any change to a
+//! decided node's label still does.
 
 use std::sync::Arc;
 
@@ -47,7 +49,7 @@ pub(in crate::execution::interpreter) enum RowDecision<'p> {
 }
 
 /// Membership state resolved once per operator execution.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub(in crate::execution::interpreter) enum PreparedIndexMembership {
     /// Indexes decide every node of the membership set.
     Indexed {
@@ -57,6 +59,10 @@ pub(in crate::execution::interpreter) enum PreparedIndexMembership {
         outside: OutsideMatches,
         /// What decisions read from `$label` rows depend on.
         label_dependency: LabelDependency,
+        /// The request budget's admission of the `$label` bitmaps this set
+        /// holds (`matches` of a `Labels` set, or the `Evaluate` label
+        /// nodes), released with them. Empty without a budget.
+        _memory: Option<crate::query_resources::Reservation>,
     },
     /// Indexes cannot serve this execution; every row evaluates the predicate.
     PerRow,
@@ -91,15 +97,64 @@ pub(in crate::execution::interpreter) enum OutsideMatches {
 ///
 /// Enumerating a label (scans, counts, and other label-wide reads) does
 /// depend on the absence of other members, and keeps the whole-row read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Cost: a node row is a coarser key than its label, so a concurrent write
+/// of any property of a decided node also aborts the transaction, as it
+/// would had the filter read that node's record. Each marked node also holds
+/// one read-set key until commit, so a transaction marks at most
+/// [`MarkedNodes::MAX_NODES`] distinct nodes across all its sets; a set that
+/// would pass that marks its label rows once instead, which is the
+/// whole-row dependency a request snapshot takes.
+#[derive(Debug)]
 pub(in crate::execution::interpreter) enum LabelDependency {
     /// Label rows, if any were read, carry their own dependency: a request
     /// snapshot, which never commits, read them, or the set read none.
     Row,
     /// The write transaction read the label rows without a dependency, so
-    /// every node they decide must mark its own row
-    /// (see [`PreparedIndexMembership::label_decided`]).
-    CandidateRows,
+    /// every node they decide must mark its own row, or past the bound these
+    /// label rows (see [`ExecutionContext::mark_label_decided`]).
+    CandidateRows(CandidateMarks),
+}
+
+/// The label rows one write-transaction set read without a dependency, and
+/// whether it has since marked them.
+#[derive(Debug)]
+pub(in crate::execution::interpreter) struct CandidateMarks {
+    /// Keys of the label rows the set read, where the transaction's layout
+    /// files them; a label with no row has no key.
+    label_rows: Vec<bytes::Bytes>,
+    /// Whether the set marked `label_rows`, which then cover every node it
+    /// decides.
+    label_rows_marked: std::sync::atomic::AtomicBool,
+}
+
+impl CandidateMarks {
+    pub(in crate::execution::interpreter) fn new(label_rows: Vec<bytes::Bytes>) -> Self {
+        Self {
+            label_rows,
+            label_rows_marked: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+/// The nodes whose rows a write transaction's memberships have marked, kept
+/// with the transaction so the bound holds however many sets resolve in it
+/// (`ForEach` frames, sets forgotten after writes, and cache evictions each
+/// resolve a new set).
+#[derive(Debug, Default)]
+pub(in crate::execution::interpreter) struct MarkedNodes(
+    parking_lot::Mutex<roaring::RoaringTreemap>,
+);
+
+impl MarkedNodes {
+    /// Distinct node rows one transaction marks before its sets mark their
+    /// label rows instead.
+    ///
+    /// Each tracked key holds roughly 150 to 250 bytes of read-set ledger
+    /// until commit, so this bounds the marks to a few hundred KiB.
+    /// Existence checks and other short or limited streams decide far fewer
+    /// nodes, so they keep the narrow dependency.
+    pub(in crate::execution::interpreter) const MAX_NODES: usize = 1024;
 }
 
 impl PreparedIndexMembership {
@@ -148,7 +203,7 @@ impl PreparedIndexMembership {
         let (
             Self::Indexed {
                 matches,
-                label_dependency: LabelDependency::CandidateRows,
+                label_dependency: LabelDependency::CandidateRows(_),
                 ..
             },
             Some(ElementRef::Node(id)),
@@ -195,12 +250,12 @@ impl MembershipCursor {
     ) -> Result<RowDecision<'p>> {
         match (&*self, row.current.as_ref()) {
             (Self::Resolved(prepared), _) => {
-                ctx.mark_label_decided(prepared.label_decided(plan, row))?;
+                ctx.mark_label_decided(prepared, prepared.label_decided(plan, row))?;
                 Ok(prepared.decide(plan, row))
             }
             (Self::Unresolved, Some(ElementRef::Node(_))) => {
                 let prepared = ctx.cached_index_membership(plan).await?;
-                ctx.mark_label_decided(prepared.label_decided(plan, row))?;
+                ctx.mark_label_decided(&prepared, prepared.label_decided(plan, row))?;
                 let decision = prepared.decide(plan, row);
                 *self = Self::Resolved(prepared);
                 Ok(decision)
@@ -239,6 +294,7 @@ impl<'db> ExecutionContext<'db> {
             Arc::new(PreparedIndexMembership::PerRow)
         };
         self.mark_label_decided(
+            &prepared,
             rows.iter()
                 .filter_map(|row| prepared.label_decided(plan, row)),
         )?;
@@ -288,8 +344,19 @@ impl<'db> ExecutionContext<'db> {
         &self,
         plan: &exec::ExecNodeIndexMembershipPlan,
     ) -> Result<PreparedIndexMembership> {
-        let label_dependency = match self.active_write_tx() {
-            Some(_) => LabelDependency::CandidateRows,
+        let label_dependency = |labels: &[&str]| match self.active_write_tx() {
+            Some(active) => LabelDependency::CandidateRows(CandidateMarks::new(
+                labels
+                    .iter()
+                    .filter_map(|label| {
+                        crate::search::node_label_row_key(
+                            active.txn.compatibility().label_rows(),
+                            label,
+                            self.tenant_scope,
+                        )
+                    })
+                    .collect(),
+            )),
             None => LabelDependency::Row,
         };
         let prepared = match &plan.set {
@@ -304,26 +371,28 @@ impl<'db> ExecutionContext<'db> {
                 let outside = async {
                     match outside_label {
                         ir::NodeMembershipOutsideLabel::Reject => {
-                            Ok((OutsideMatches::Reject, LabelDependency::Row))
+                            Ok((OutsideMatches::Reject, LabelDependency::Row, None))
                         }
-                        ir::NodeMembershipOutsideLabel::Evaluate => self
-                            .label_domain(label, label_dependency)
-                            .await
-                            .map(|label_nodes| {
+                        ir::NodeMembershipOutsideLabel::Evaluate => {
+                            self.label_domain(label).await.map(|label_nodes| {
+                                let (label_nodes, memory) = label_nodes.into_parts();
                                 (
-                                    OutsideMatches::Evaluate {
-                                        label_nodes: label_nodes.into_unbudgeted(),
-                                    },
-                                    label_dependency,
+                                    OutsideMatches::Evaluate { label_nodes },
+                                    label_dependency(&[&**label]),
+                                    memory,
                                 )
-                            }),
+                            })
+                        }
                     }
                 };
                 futures::try_join!(self.node_secondary_set_bitmap(set), outside).map(
-                    |(matches, (outside, label_dependency))| PreparedIndexMembership::Indexed {
-                        matches,
-                        outside,
-                        label_dependency,
+                    |(matches, (outside, label_dependency, memory))| {
+                        PreparedIndexMembership::Indexed {
+                            matches,
+                            outside,
+                            label_dependency,
+                            _memory: memory,
+                        }
                     },
                 )
             }
@@ -331,15 +400,21 @@ impl<'db> ExecutionContext<'db> {
                 self.read_children(
                     labels.iter().collect(),
                     access::PARALLEL_INDEX_READS,
-                    |label, _| self.label_domain(label, label_dependency),
+                    |label, _| self.label_domain(label),
                 ),
                 self.row_memory.as_ref(),
             )
             .await
-            .map(|matches| PreparedIndexMembership::Indexed {
-                matches: matches.into_unbudgeted(),
-                outside: OutsideMatches::Reject,
-                label_dependency,
+            .map(|matches| {
+                let (matches, memory) = matches.into_parts();
+                PreparedIndexMembership::Indexed {
+                    matches,
+                    outside: OutsideMatches::Reject,
+                    label_dependency: label_dependency(
+                        &labels.iter().map(|label| &**label).collect::<Vec<_>>(),
+                    ),
+                    _memory: memory,
+                }
             }),
         };
         match prepared {
@@ -358,63 +433,61 @@ impl<'db> ExecutionContext<'db> {
         }
     }
 
-    /// Every node of `label`, read with the whole row's dependency or, for
-    /// [`LabelDependency::CandidateRows`], without it through the write
-    /// transaction, in the format its snapshot files label rows in.
-    async fn label_domain(
-        &self,
-        label: &str,
-        dependency: LabelDependency,
-    ) -> Result<bitmap::Bitmap> {
-        match dependency {
-            LabelDependency::Row => {
-                self.lookup_equality_index_set(
-                    "$label",
-                    &DbPropertyValue::String(label.to_string()),
-                )
-                .await
+    /// Every node of `label`: read with the whole row's dependency from a
+    /// request snapshot, and without it through a write transaction (see
+    /// [`LabelDependency::CandidateRows`]), in the format its snapshot files
+    /// label rows in.
+    async fn label_domain(&self, label: &str) -> Result<bitmap::Bitmap> {
+        let Some(active) = self.active_write_tx() else {
+            return self
+                .lookup_equality_index_set("$label", &DbPropertyValue::String(label.to_string()))
+                .await;
+        };
+        match crate::search::node_label_row_key(
+            active.txn.compatibility().label_rows(),
+            label,
+            self.tenant_scope,
+        ) {
+            Some(key) => {
+                bitmap::Bitmap::read_without_dependency(&active.txn, key, self.row_memory.as_ref())
+                    .await
             }
-            LabelDependency::CandidateRows => {
-                let Some(active) = self.active_write_tx() else {
-                    return Err(HelixDbError::InvariantViolation(
-                        "a label domain read without dependency needs a write transaction"
-                            .to_string(),
-                    ));
-                };
-                match crate::search::node_label_row_key(
-                    active.txn.compatibility().label_rows(),
-                    label,
-                    self.tenant_scope,
-                ) {
-                    Some(key) => {
-                        bitmap::Bitmap::read_without_dependency(
-                            &active.txn,
-                            key,
-                            self.row_memory.as_ref(),
-                        )
-                        .await
-                    }
-                    None => bitmap::Bitmap::empty(self.row_memory.as_ref()),
-                }
-            }
+            None => bitmap::Bitmap::empty(self.row_memory.as_ref()),
         }
     }
 
-    /// Add the rows of `nodes`, which a membership decided from `$label` rows
-    /// read without a dependency, to the write transaction's dependencies.
+    /// Add `nodes`, which `prepared` decided from `$label` rows read without
+    /// a dependency, to the write transaction's dependencies: their own rows
+    /// while the transaction has marked at most [`MarkedNodes::MAX_NODES`]
+    /// distinct nodes, and otherwise, once, the label rows the set read. Sets
+    /// that took the label rows' dependency when they read them mark nothing.
     ///
-    /// The key is the node row graph writes put and delete, so a concurrent
+    /// A node row is the key graph writes put and delete, so a concurrent
     /// commit that changes one of these nodes' labels conflicts with this
-    /// transaction whether or not the node existed in its snapshot.
+    /// transaction whether or not the node existed in its snapshot. Marking a
+    /// label row registers exactly the dependency reading it would have.
+    /// Nodes the transaction already marked are skipped, and at most
+    /// `MAX_NODES + 1` new ones are held at once, however long `nodes` is.
     pub(in crate::execution::interpreter) fn mark_label_decided(
         &self,
+        prepared: &PreparedIndexMembership,
         nodes: impl IntoIterator<Item = u64>,
     ) -> Result<()> {
-        let mut keys = nodes
-            .into_iter()
-            .map(|id| GraphEntity::node(id).property_key(self.tenant_scope))
-            .peekable();
-        if keys.peek().is_none() {
+        let PreparedIndexMembership::Indexed {
+            label_dependency: LabelDependency::CandidateRows(marks),
+            ..
+        } = prepared
+        else {
+            return Ok(());
+        };
+        if marks
+            .label_rows_marked
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        let mut nodes = nodes.into_iter().peekable();
+        if nodes.peek().is_none() {
             return Ok(());
         }
         let Some(active) = self.active_write_tx() else {
@@ -422,7 +495,52 @@ impl<'db> ExecutionContext<'db> {
                 "a membership decided from label rows outlived its write transaction".to_string(),
             ));
         };
-        Ok(active.txn.mark_read(keys)?)
+        // Nodes are recorded in `marked` as they are seen, so repeats within
+        // `nodes` count once without a second bitmap, and `fresh` lists the
+        // new ones. A pull cursor calls this once per row, so the common call
+        // inserts one node in place instead of building and merging a set.
+        let mut marked = active.marked_nodes.0.lock();
+        let mut fresh = Vec::new();
+        let bound = nodes.try_for_each(|id| {
+            if !marked.insert(id) {
+                return std::ops::ControlFlow::Continue(());
+            }
+            fresh.push(id);
+            if marked.len() as usize > MarkedNodes::MAX_NODES {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        });
+        // `marked` holds only nodes whose rows the transaction marked: a node
+        // another set skips as marked must carry its own row's dependency,
+        // not a label row of this set.
+        let unmark = |marked: &mut roaring::RoaringTreemap| {
+            fresh.iter().for_each(|id| {
+                marked.remove(*id);
+            });
+        };
+        match bound {
+            std::ops::ControlFlow::Continue(()) => active
+                .txn
+                .mark_read(
+                    fresh
+                        .iter()
+                        .map(|id| GraphEntity::node(*id).property_key(self.tenant_scope)),
+                )
+                .map_err(|error| {
+                    unmark(&mut marked);
+                    error.into()
+                }),
+            std::ops::ControlFlow::Break(()) => {
+                unmark(&mut marked);
+                active.txn.mark_read(&marks.label_rows)?;
+                marks
+                    .label_rows_marked
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+        }
     }
 
     /// Keep rows in order, evaluating a predicate only where `decide` asks,

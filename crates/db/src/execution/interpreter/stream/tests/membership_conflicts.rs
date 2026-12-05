@@ -295,6 +295,196 @@ async fn label_set_memberships_depend_on_decided_nodes_not_the_label_row() {
     }
 }
 
+/// A transaction marks at most `MarkedNodes::MAX_NODES` decided node rows
+/// and, past that, a set's label row once instead, whether the eager operator
+/// decides a whole stream at once or a pull cursor decides it row by row. A
+/// stream far past the bound therefore fits a budget that could never hold
+/// one read-set key per node, holds the same bounded ledger whatever its
+/// length, conflicts with label writes as a label-wide read does, and releases
+/// every reservation when its transaction ends. Marks are charged to the
+/// request budget, never dropped: a budget too small for the bound fails the
+/// request with the memory limit before it can commit.
+#[tokio::test]
+async fn decided_node_marks_are_bounded_per_transaction() {
+    use super::super::filter::{MarkedNodes, MembershipCursor, RowDecision};
+    const ABSENT: u64 = 1 << 40;
+    // About 25 bytes per node of the largest stream: far below one tracked
+    // key per node.
+    const LIMIT: usize = 4 << 20;
+    // Well above the ledger of `MAX_NODES` keys, far below one key per node
+    // of the largest stream.
+    const HELD: usize = 512 << 10;
+    // Below the ledger of `MAX_NODES` keys.
+    const TINY: usize = 64 << 10;
+    let op = labels();
+    let exec::ExecOp::IndexMembership { plan } = &op else {
+        unreachable!("labels builds a membership");
+    };
+    for (decided, outcome) in [
+        (MarkedNodes::MAX_NODES, Outcome::Committed),
+        (MarkedNodes::MAX_NODES + 1, Outcome::Conflict),
+        (160 * MarkedNodes::MAX_NODES, Outcome::Conflict),
+    ] {
+        for eager in [true, false] {
+            let graph = fresh(DataScope::LegacyUnscoped).await;
+            let input = std::iter::once(graph.kind_a)
+                .chain((1..decided as u64).map(|offset| ABSENT + offset))
+                .collect::<Vec<_>>();
+            let budget = crate::query_resources::Budget::new(LIMIT);
+            let mut ctx = write_context(&graph.db, graph.scope);
+            ctx.row_memory = Some(budget.clone());
+            ctx.enable_request_write_scope().await.unwrap();
+            let kept = if eager {
+                let ExecutionValue::Stream(kept) = ctx
+                    .execute_op(&op, ExecutionValue::Stream(rows(&input)))
+                    .await
+                    .unwrap()
+                else {
+                    panic!("membership streams its rows");
+                };
+                row_ids(kept)
+            } else {
+                let mut cursor = MembershipCursor::default();
+                let mut kept = Vec::new();
+                for row in rows(&input) {
+                    if cursor.decide(&mut ctx, plan, &row).await.unwrap() == RowDecision::Keep {
+                        kept.extend(row_ids(vec![row]));
+                    }
+                }
+                kept
+            };
+            assert_eq!(kept, [graph.kind_a], "{decided} eager {eager}");
+            let held = LIMIT - budget.available();
+            assert!(held < HELD, "{decided} eager {eager} held {held}");
+            Concurrent::CreateUnrelated
+                .commit(&graph.db, graph.scope)
+                .await;
+            assert_eq!(finish(&mut ctx).await, outcome, "{decided} eager {eager}");
+            drop(ctx);
+            assert_eq!(budget.available(), LIMIT, "{decided} eager {eager}");
+            graph.db.close().await.unwrap();
+        }
+    }
+    let graph = fresh(DataScope::LegacyUnscoped).await;
+    let input = std::iter::once(graph.kind_a)
+        .chain((1..MarkedNodes::MAX_NODES as u64).map(|offset| ABSENT + offset))
+        .collect::<Vec<_>>();
+    let mut ctx = write_context(&graph.db, graph.scope);
+    ctx.row_memory = Some(crate::query_resources::Budget::new(TINY));
+    ctx.enable_request_write_scope().await.unwrap();
+    let mut cursor = MembershipCursor::default();
+    let mut failed = None;
+    for (index, row) in rows(&input).iter().enumerate() {
+        let Err(error) = cursor.decide(&mut ctx, plan, row).await else {
+            continue;
+        };
+        failed = Some((index, error));
+        break;
+    }
+    let Some((index, error)) = failed else {
+        panic!("a budget below the bound fails the marks");
+    };
+    assert!(index > 0, "the first marks fit");
+    assert!(
+        matches!(error, crate::error::HelixDbError::QueryMemoryLimitExceeded),
+        "{error}"
+    );
+    ctx.abort_request_write_scope();
+    drop(ctx);
+    graph.db.close().await.unwrap();
+}
+
+/// The bound counts distinct nodes across every set of the transaction:
+/// sets resolved again (as each `ForEach` frame, forgotten set, or evicted
+/// entry is) share it, so they mark their label rows once the transaction's
+/// nodes together pass it, while nodes decided again, in one stream or by
+/// another set, count once. A set that falls back to its label rows leaves
+/// its nodes unmarked, so a later set that decides them within the bound
+/// still marks their rows: a raw put of such a node's row, which no label row
+/// sees, conflicts only through that later mark.
+#[tokio::test]
+async fn decided_node_marks_are_shared_by_the_sets_of_a_transaction() {
+    use super::super::filter::MarkedNodes;
+    const ABSENT: u64 = 1 << 40;
+    const HALF: u64 = MarkedNodes::MAX_NODES as u64 / 2;
+    let first = (1..=HALF).map(|offset| ABSENT + offset).collect::<Vec<_>>();
+    let second = (1..=HALF + 1)
+        .map(|offset| ABSENT + HALF + offset)
+        .collect::<Vec<_>>();
+    let twice = |ids: &[u64]| ids.iter().chain(ids).copied().collect::<Vec<_>>();
+    let unrelated = Concurrent::CreateUnrelated;
+    let put_second = Concurrent::PutRow(second[0]);
+    let cases = [
+        // MAX_NODES + 1 distinct nodes over two sets.
+        (
+            vec![first.clone(), second.clone()],
+            unrelated,
+            Outcome::Conflict,
+        ),
+        // The second set falls back to its label row, which a raw put of
+        // its first node's row leaves alone.
+        (
+            vec![first.clone(), second.clone()],
+            put_second,
+            Outcome::Committed,
+        ),
+        // A third set decides that node again within the bound.
+        (
+            vec![
+                first.clone(),
+                second.clone(),
+                second[..HALF as usize].to_vec(),
+            ],
+            put_second,
+            Outcome::Conflict,
+        ),
+        // The second set decides the first set's nodes again.
+        (
+            vec![first.clone(), first.clone()],
+            unrelated,
+            Outcome::Committed,
+        ),
+        // Every node twice in one stream: MAX_NODES distinct nodes.
+        (
+            vec![twice(&[first.clone(), second[1..].to_vec()].concat())],
+            unrelated,
+            Outcome::Committed,
+        ),
+    ];
+    futures::future::join_all(
+        cases
+            .into_iter()
+            .map(|(streams, concurrent, outcome)| async move {
+                let graph = fresh(DataScope::LegacyUnscoped).await;
+                let mut ctx = write_context(&graph.db, graph.scope);
+                ctx.enable_request_write_scope().await.unwrap();
+                let resolved_before = resolved(&graph.db);
+                for input in &streams {
+                    // A new frame or a forgetting write resolves the set again.
+                    ctx.prepared_memberships.clear();
+                    let ExecutionValue::Stream(kept) = ctx
+                        .execute_op(&labels(), ExecutionValue::Stream(rows(input)))
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("membership streams its rows");
+                    };
+                    assert!(kept.is_empty(), "absent nodes have no label");
+                }
+                assert_eq!(resolved(&graph.db) - resolved_before, streams.len());
+                concurrent.commit(&graph.db, graph.scope).await;
+                assert_eq!(
+                    finish(&mut ctx).await,
+                    outcome,
+                    "{} {concurrent:?}",
+                    streams.len()
+                );
+                graph.db.close().await.unwrap();
+            }),
+    )
+    .await;
+}
+
 /// A set resolved once and reused decides, and marks, each later
 /// execution's own nodes.
 #[tokio::test]
@@ -614,7 +804,9 @@ async fn hash_keyed_label_rows_follow_the_same_contract() {
 /// per-row memberships, and rows without a node mark nothing.
 #[test]
 fn label_decided_names_exactly_the_nodes_label_rows_decide() {
-    use super::super::filter::{LabelDependency, OutsideMatches, PreparedIndexMembership};
+    use super::super::filter::{
+        CandidateMarks, LabelDependency, OutsideMatches, PreparedIndexMembership,
+    };
     let plan = |op: exec::ExecOp| {
         let exec::ExecOp::IndexMembership { plan } = op else {
             unreachable!("membership helpers build memberships");
@@ -638,10 +830,12 @@ fn label_decided_names_exactly_the_nodes_label_rows_decide() {
     let (evaluate, labels) = (plan(evaluate_outside()), plan(labels()));
     // Node 1 matches, node 2 is a label node outside `matches`, node 3 has
     // another label.
+    let candidate_rows = || LabelDependency::CandidateRows(CandidateMarks::new(Vec::new()));
     let prepared = |outside, label_dependency| PreparedIndexMembership::Indexed {
         matches: [1].into_iter().collect(),
         outside,
         label_dependency,
+        _memory: None,
     };
     let evaluate_outside = || OutsideMatches::Evaluate {
         label_nodes: [1, 2].into_iter().collect(),
@@ -661,12 +855,12 @@ fn label_decided_names_exactly_the_nodes_label_rows_decide() {
     let none = vec![None; rows.len()];
     for (prepared, plan, expected) in [
         (
-            prepared(evaluate_outside(), LabelDependency::CandidateRows),
+            prepared(evaluate_outside(), candidate_rows()),
             &evaluate,
             vec![None, Some(2), Some(3), None, None],
         ),
         (
-            prepared(OutsideMatches::Reject, LabelDependency::CandidateRows),
+            prepared(OutsideMatches::Reject, candidate_rows()),
             &labels,
             vec![Some(1), Some(2), Some(3), None, None],
         ),
