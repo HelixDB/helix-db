@@ -27,6 +27,11 @@ use super::*;
 ///   for an `Index` set the secondary indexes of its label's properties plus,
 ///   under the `Evaluate` policy, that label's `$label` bitmap.
 ///
+/// In a write transaction the `$label` bitmaps are read without their
+/// conflict dependency, and each node they decide marks its own row when it
+/// is decided (see [`LabelDependency`](super::filter::LabelDependency)), so a
+/// reused entry still marks every node a later execution decides.
+///
 /// An entry is therefore forgotten exactly when one of them may change:
 ///
 /// * a `ForEach` frame binds, replaces, or restores a parameter its set reads

@@ -14,6 +14,13 @@
 //! such as branch and `ForEach` bodies, until something it depends on may
 //! have changed (see [`PreparedMemberships`](super::PreparedMemberships)).
 //! Streams without node rows never resolve it.
+//!
+//! Inside a write transaction, the `$label` rows a set reads to decide nodes
+//! are read without a conflict dependency on the whole row, and every node a
+//! label row decides adds its own node row to the transaction's dependencies
+//! instead (see [`LabelDependency`]). A concurrent create or delete of an
+//! unrelated node of the label therefore no longer aborts the request, while
+//! any change to a decided node's label still does.
 
 use std::sync::Arc;
 
@@ -23,6 +30,10 @@ use helix_ast::value::PropertyInput;
 
 use super::eval::RowValueResolver;
 use super::*;
+use crate::index_lifecycle::graph_mutation::GraphEntity;
+use crate::index_lifecycle::repository::LayoutView as _;
+use crate::query_resources::bitmap;
+use crate::transaction::Mutation as _;
 
 /// Decision for one row of a row-preserving filter.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,6 +55,8 @@ pub(in crate::execution::interpreter) enum PreparedIndexMembership {
         matches: roaring::RoaringTreemap,
         /// Decision for nodes outside `matches`.
         outside: OutsideMatches,
+        /// What decisions read from `$label` rows depend on.
+        label_dependency: LabelDependency,
     },
     /// Indexes cannot serve this execution; every row evaluates the predicate.
     PerRow,
@@ -62,6 +75,33 @@ pub(in crate::execution::interpreter) enum OutsideMatches {
     },
 }
 
+/// The conflict dependency behind a resolved set's `$label` row reads.
+///
+/// A `Labels` set decides every node from label rows, and an `Index` set
+/// under the `Evaluate` policy decides every node outside `matches` from its
+/// label's row. Each such decision depends only on the decided node's label.
+/// A node's label lives in its own row, and every commit that adds a node to
+/// or removes it from a label row also puts or deletes that node's row (node
+/// create, delete, and relabel; see `mutation::topology`). So a write
+/// transaction depends on exactly the right rows when it marks each decided
+/// node's row instead of the whole label row, which every create or delete of
+/// any node of the label rewrites. The node rows of other label members are
+/// never read: the filter keeps a subset of its input, so it cannot depend on
+/// nodes outside it.
+///
+/// Enumerating a label (scans, counts, and other label-wide reads) does
+/// depend on the absence of other members, and keeps the whole-row read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::execution::interpreter) enum LabelDependency {
+    /// Label rows, if any were read, carry their own dependency: a request
+    /// snapshot, which never commits, read them, or the set read none.
+    Row,
+    /// The write transaction read the label rows without a dependency, so
+    /// every node they decide must mark its own row
+    /// (see [`PreparedIndexMembership::label_decided`]).
+    CandidateRows,
+}
+
 impl PreparedIndexMembership {
     /// Decide one row of `plan`, the plan this membership was resolved from.
     ///
@@ -73,8 +113,12 @@ impl PreparedIndexMembership {
         plan: &'p exec::ExecNodeIndexMembershipPlan,
         row: &ExecutionRow,
     ) -> RowDecision<'p> {
-        let (Self::Indexed { matches, outside }, Some(ElementRef::Node(id))) =
-            (self, row.current.as_ref())
+        let (
+            Self::Indexed {
+                matches, outside, ..
+            },
+            Some(ElementRef::Node(id)),
+        ) = (self, row.current.as_ref())
         else {
             return RowDecision::Evaluate(&plan.predicate);
         };
@@ -90,6 +134,38 @@ impl PreparedIndexMembership {
                 RowDecision::Drop
             }
             OutsideMatches::Evaluate { .. } => RowDecision::Evaluate(&plan.predicate),
+        }
+    }
+
+    /// The node of `row` when [`Self::decide`] decides it from `$label` rows
+    /// read without a dependency, which its transaction must then mark (see
+    /// [`LabelDependency::CandidateRows`]).
+    pub(in crate::execution::interpreter) fn label_decided(
+        &self,
+        plan: &exec::ExecNodeIndexMembershipPlan,
+        row: &ExecutionRow,
+    ) -> Option<u64> {
+        let (
+            Self::Indexed {
+                matches,
+                label_dependency: LabelDependency::CandidateRows,
+                ..
+            },
+            Some(ElementRef::Node(id)),
+        ) = (self, row.current.as_ref())
+        else {
+            return None;
+        };
+        match &plan.set {
+            exec::ExecNodeMembershipSet::Labels(_) => Some(*id),
+            exec::ExecNodeMembershipSet::Index {
+                outside_label: ir::NodeMembershipOutsideLabel::Evaluate,
+                ..
+            } => (!matches.contains(*id)).then_some(*id),
+            exec::ExecNodeMembershipSet::Index {
+                outside_label: ir::NodeMembershipOutsideLabel::Reject,
+                ..
+            } => None,
         }
     }
 }
@@ -118,9 +194,13 @@ impl MembershipCursor {
         row: &ExecutionRow,
     ) -> Result<RowDecision<'p>> {
         match (&*self, row.current.as_ref()) {
-            (Self::Resolved(prepared), _) => Ok(prepared.decide(plan, row)),
+            (Self::Resolved(prepared), _) => {
+                ctx.mark_label_decided(prepared.label_decided(plan, row))?;
+                Ok(prepared.decide(plan, row))
+            }
             (Self::Unresolved, Some(ElementRef::Node(_))) => {
                 let prepared = ctx.cached_index_membership(plan).await?;
+                ctx.mark_label_decided(prepared.label_decided(plan, row))?;
                 let decision = prepared.decide(plan, row);
                 *self = Self::Resolved(prepared);
                 Ok(decision)
@@ -158,6 +238,10 @@ impl<'db> ExecutionContext<'db> {
         } else {
             Arc::new(PreparedIndexMembership::PerRow)
         };
+        self.mark_label_decided(
+            rows.iter()
+                .filter_map(|row| prepared.label_decided(plan, row)),
+        )?;
         self.retain_rows(rows, |row| prepared.decide(plan, row))
             .await
             .map(ExecutionValue::Stream)
@@ -197,10 +281,17 @@ impl<'db> ExecutionContext<'db> {
     /// bitmaps at once and rejects every other node. Reads beyond one per set
     /// also draw on the request's shared budget (see
     /// `access::SharedIndexReads`), so parallel steps cannot multiply them.
+    ///
+    /// A write transaction reads label rows without their dependency (see
+    /// [`LabelDependency`]); every other read keeps its dependency.
     async fn prepare_index_membership(
         &self,
         plan: &exec::ExecNodeIndexMembershipPlan,
     ) -> Result<PreparedIndexMembership> {
+        let label_dependency = match self.active_write_tx() {
+            Some(_) => LabelDependency::CandidateRows,
+            None => LabelDependency::Row,
+        };
         let prepared = match &plan.set {
             exec::ExecNodeMembershipSet::Index {
                 set,
@@ -212,32 +303,35 @@ impl<'db> ExecutionContext<'db> {
                 }
                 let outside = async {
                     match outside_label {
-                        ir::NodeMembershipOutsideLabel::Reject => Ok(OutsideMatches::Reject),
+                        ir::NodeMembershipOutsideLabel::Reject => {
+                            Ok((OutsideMatches::Reject, LabelDependency::Row))
+                        }
                         ir::NodeMembershipOutsideLabel::Evaluate => self
-                            .lookup_equality_index_set(
-                                "$label",
-                                &DbPropertyValue::String(label.to_string()),
-                            )
+                            .label_domain(label, label_dependency)
                             .await
-                            .map(|label_nodes| OutsideMatches::Evaluate {
-                                label_nodes: label_nodes.into_unbudgeted(),
+                            .map(|label_nodes| {
+                                (
+                                    OutsideMatches::Evaluate {
+                                        label_nodes: label_nodes.into_unbudgeted(),
+                                    },
+                                    label_dependency,
+                                )
                             }),
                     }
                 };
-                futures::try_join!(self.node_secondary_set_bitmap(set), outside)
-                    .map(|(matches, outside)| PreparedIndexMembership::Indexed { matches, outside })
+                futures::try_join!(self.node_secondary_set_bitmap(set), outside).map(
+                    |(matches, (outside, label_dependency))| PreparedIndexMembership::Indexed {
+                        matches,
+                        outside,
+                        label_dependency,
+                    },
+                )
             }
             exec::ExecNodeMembershipSet::Labels(labels) => access::union(
                 self.read_children(
                     labels.iter().collect(),
                     access::PARALLEL_INDEX_READS,
-                    |label, _| async move {
-                        self.lookup_equality_index_set(
-                            "$label",
-                            &DbPropertyValue::String(label.to_string()),
-                        )
-                        .await
-                    },
+                    |label, _| self.label_domain(label, label_dependency),
                 ),
                 self.row_memory.as_ref(),
             )
@@ -245,6 +339,7 @@ impl<'db> ExecutionContext<'db> {
             .map(|matches| PreparedIndexMembership::Indexed {
                 matches: matches.into_unbudgeted(),
                 outside: OutsideMatches::Reject,
+                label_dependency,
             }),
         };
         match prepared {
@@ -261,6 +356,73 @@ impl<'db> ExecutionContext<'db> {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Every node of `label`, read with the whole row's dependency or, for
+    /// [`LabelDependency::CandidateRows`], without it through the write
+    /// transaction, in the format its snapshot files label rows in.
+    async fn label_domain(
+        &self,
+        label: &str,
+        dependency: LabelDependency,
+    ) -> Result<bitmap::Bitmap> {
+        match dependency {
+            LabelDependency::Row => {
+                self.lookup_equality_index_set(
+                    "$label",
+                    &DbPropertyValue::String(label.to_string()),
+                )
+                .await
+            }
+            LabelDependency::CandidateRows => {
+                let Some(active) = self.active_write_tx() else {
+                    return Err(HelixDbError::InvariantViolation(
+                        "a label domain read without dependency needs a write transaction"
+                            .to_string(),
+                    ));
+                };
+                match crate::search::node_label_row_key(
+                    active.txn.compatibility().label_rows(),
+                    label,
+                    self.tenant_scope,
+                ) {
+                    Some(key) => {
+                        bitmap::Bitmap::read_without_dependency(
+                            &active.txn,
+                            key,
+                            self.row_memory.as_ref(),
+                        )
+                        .await
+                    }
+                    None => bitmap::Bitmap::empty(self.row_memory.as_ref()),
+                }
+            }
+        }
+    }
+
+    /// Add the rows of `nodes`, which a membership decided from `$label` rows
+    /// read without a dependency, to the write transaction's dependencies.
+    ///
+    /// The key is the node row graph writes put and delete, so a concurrent
+    /// commit that changes one of these nodes' labels conflicts with this
+    /// transaction whether or not the node existed in its snapshot.
+    pub(in crate::execution::interpreter) fn mark_label_decided(
+        &self,
+        nodes: impl IntoIterator<Item = u64>,
+    ) -> Result<()> {
+        let mut keys = nodes
+            .into_iter()
+            .map(|id| GraphEntity::node(id).property_key(self.tenant_scope))
+            .peekable();
+        if keys.peek().is_none() {
+            return Ok(());
+        }
+        let Some(active) = self.active_write_tx() else {
+            return Err(HelixDbError::InvariantViolation(
+                "a membership decided from label rows outlived its write transaction".to_string(),
+            ));
+        };
+        Ok(active.txn.mark_read(keys)?)
     }
 
     /// Keep rows in order, evaluating a predicate only where `decide` asks,

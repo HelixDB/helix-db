@@ -1,0 +1,755 @@
+//! Write-transaction conflicts of node index membership.
+//!
+//! A membership that decides nodes from `$label` rows inside a write
+//! transaction depends on each decided node's row, not on the whole label
+//! row. A concurrent commit that creates, deletes, or updates another node of
+//! the label leaves the transaction free to commit; one that changes a
+//! decided node, present in the snapshot or not, aborts it. Label-wide reads
+//! (counts and scans) keep the whole-row dependency.
+//!
+//! Every race runs the first transaction up to its commit, commits the
+//! second in between, and then commits the first.
+
+use helix_ast::{batch, traversal, value::PropertyInput};
+
+use super::super::super::ExecutionContext;
+use super::support::*;
+use crate::encoding::keys::scope::{DataScope, TenantId};
+use crate::index_lifecycle::graph_mutation::GraphEntity;
+use crate::index_lifecycle::repository::{LabelRowLayout, LayoutView as _};
+
+/// Nodes of one scope: `Attribute`s with kind `B` and `A`, a second kind-`A`
+/// `Attribute` no race streams, and a `Note` with kind `B`.
+struct Graph {
+    db: crate::HelixDB,
+    scope: DataScope,
+    kind_b: u64,
+    kind_a: u64,
+    bystander: u64,
+    note: u64,
+}
+
+fn tenant() -> DataScope {
+    DataScope::Tenant(TenantId::from_u128(42))
+}
+
+async fn open(name: &str) -> crate::HelixDB {
+    // Every store is in memory and private to its handle.
+    test_support::open_db_with_config(
+        test_support::in_memory_config(name).with_equality_index("Attribute", "kind"),
+    )
+    .await
+}
+
+fn write_context(db: &crate::HelixDB, scope: DataScope) -> ExecutionContext<'_> {
+    ExecutionContext::new_scoped(db, context::ParamBindings::default(), scope)
+}
+
+async fn mutate(
+    ctx: &mut ExecutionContext<'_>,
+    plan: exec::ExecMutationPlan,
+    input: &[u64],
+) -> Vec<ExecutionRow> {
+    let ExecutionValue::Stream(streamed) = ctx
+        .execute_op(
+            &exec::ExecOp::Mutation { plan },
+            ExecutionValue::Stream(rows(input)),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("mutations stream their rows");
+    };
+    streamed
+}
+
+fn add_node(label: &str, kind: Option<&str>) -> exec::ExecMutationPlan {
+    exec::ExecMutationPlan::AddNodeSource {
+        label: name(label),
+        properties: test_support::assignments(
+            kind.map(|kind| ("kind", PropertyValue::from(kind)))
+                .into_iter()
+                .collect(),
+        ),
+    }
+}
+
+/// Creates one node in its own committed transaction.
+async fn create(db: &crate::HelixDB, scope: DataScope, label: &str, kind: Option<&str>) -> u64 {
+    let mut ctx = write_context(db, scope);
+    ctx.enable_request_write_scope().await.unwrap();
+    let created = row_ids(mutate(&mut ctx, add_node(label, kind), &[]).await);
+    ctx.commit_request_write_scope().await.unwrap();
+    let [id] = created[..] else {
+        panic!("one created node");
+    };
+    id
+}
+
+/// A fresh store holding one scope's [`Graph`], so each race starts from the
+/// same nodes.
+async fn fresh(scope: DataScope) -> Graph {
+    graph(open("membership-conflicts").await, scope).await
+}
+
+async fn graph(db: crate::HelixDB, scope: DataScope) -> Graph {
+    Graph {
+        kind_b: create(&db, scope, "Attribute", Some("B")).await,
+        kind_a: create(&db, scope, "Attribute", Some("A")).await,
+        bystander: create(&db, scope, "Attribute", Some("A")).await,
+        note: create(&db, scope, "Note", Some("B")).await,
+        db,
+        scope,
+    }
+}
+
+/// `kind == "B"`, decided by the `Attribute.kind` index: `Attribute` nodes
+/// outside the set are dropped and other nodes evaluate the predicate, both
+/// from the `Attribute` label row.
+fn evaluate_outside() -> exec::ExecOp {
+    let op = membership(kind_equality(literal("B")), Predicate::eq("kind", "B"));
+    let exec::ExecOp::IndexMembership { plan } = &op else {
+        unreachable!("membership helper builds membership");
+    };
+    assert!(matches!(
+        plan.set,
+        exec::ExecNodeMembershipSet::Index {
+            outside_label: ir::NodeMembershipOutsideLabel::Evaluate,
+            ..
+        }
+    ));
+    op
+}
+
+/// `$label == "Attribute"`, decided by the label row alone.
+fn labels() -> exec::ExecOp {
+    label_membership(Predicate::eq("$label", "Attribute"), None)
+}
+
+/// A commit made while the first transaction is open.
+#[derive(Debug, Clone, Copy)]
+enum Concurrent {
+    /// Creates a node of the label that no race streams.
+    CreateUnrelated,
+    /// Deletes the node.
+    Delete(u64),
+    /// Sets a property of the node: `$label` relabels it.
+    Set(u64, &'static str, &'static str),
+    /// Puts the node's row directly, as a create of that ID would.
+    PutRow(u64),
+}
+
+impl Concurrent {
+    async fn commit(self, db: &crate::HelixDB, scope: DataScope) {
+        let (plan, input) = match self {
+            Self::CreateUnrelated => (add_node("Attribute", Some("A")), None),
+            Self::Delete(id) => (exec::ExecMutationPlan::Drop, Some(id)),
+            Self::Set(id, property, value) => (
+                exec::ExecMutationPlan::SetProperty {
+                    name: name(property),
+                    value: ir::PropertyInputPlan::Value(PropertyValue::from(value)),
+                },
+                Some(id),
+            ),
+            Self::PutRow(id) => {
+                let row =
+                    crate::index_lifecycle::graph_mutation::CanonicalPropertyRow::new(Vec::new());
+                db.inner_db()
+                    .put(GraphEntity::node(id).property_key(scope), row.encoded())
+                    .await
+                    .unwrap();
+                return;
+            }
+        };
+        let mut ctx = write_context(db, scope);
+        ctx.enable_request_write_scope().await.unwrap();
+        mutate(&mut ctx, plan, &Vec::from_iter(input)).await;
+        ctx.commit_request_write_scope().await.unwrap();
+    }
+}
+
+/// Whether the first transaction committed or lost to a conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Committed,
+    Conflict,
+}
+
+/// A concurrent commit, built from the race's graph, and the first
+/// transaction's expected outcome.
+type Race = (fn(&Graph) -> Concurrent, Outcome);
+
+/// Commits the first transaction after a write of its own, and reports how
+/// its commit ended.
+async fn finish(ctx: &mut ExecutionContext<'_>) -> Outcome {
+    mutate(ctx, add_node("Group", None), &[]).await;
+    match ctx.commit_request_write_scope().await {
+        Ok(()) => Outcome::Committed,
+        Err(error) if error.is_transaction_conflict() => Outcome::Conflict,
+        Err(error) => panic!("unexpected commit error: {error}"),
+    }
+}
+
+/// Runs `op` eagerly over `input` in a write transaction, races `concurrent`
+/// against it, and returns the kept node IDs and the first commit's outcome.
+async fn race(
+    graph: &Graph,
+    op: &exec::ExecOp,
+    input: &[u64],
+    concurrent: Concurrent,
+) -> (Vec<u64>, Outcome) {
+    let mut ctx = write_context(&graph.db, graph.scope);
+    ctx.enable_request_write_scope().await.unwrap();
+    let ExecutionValue::Stream(kept) = ctx
+        .execute_op(op, ExecutionValue::Stream(rows(input)))
+        .await
+        .unwrap()
+    else {
+        panic!("membership streams its rows");
+    };
+    concurrent.commit(&graph.db, graph.scope).await;
+    (row_ids(kept), finish(&mut ctx).await)
+}
+
+/// The eager operator, in either scope: only changes to decided nodes
+/// conflict.
+#[tokio::test]
+async fn evaluate_memberships_depend_on_decided_nodes_not_the_label_row() {
+    let cases: [Race; 7] = [
+        (|_| Concurrent::CreateUnrelated, Outcome::Committed),
+        (
+            |graph| Concurrent::Set(graph.bystander, "title", "touched"),
+            Outcome::Committed,
+        ),
+        (
+            |graph| Concurrent::Delete(graph.bystander),
+            Outcome::Committed,
+        ),
+        // `kind_a` is dropped by the label row without reading its record,
+        // so only its marked row ties these to the first transaction.
+        (|graph| Concurrent::Delete(graph.kind_a), Outcome::Conflict),
+        (
+            |graph| Concurrent::Set(graph.kind_a, "$label", "Note"),
+            Outcome::Conflict,
+        ),
+        (
+            |graph| Concurrent::Set(graph.kind_a, "kind", "B"),
+            Outcome::Conflict,
+        ),
+        (|graph| Concurrent::Delete(graph.note), Outcome::Conflict),
+    ];
+    for scope in [DataScope::LegacyUnscoped, tenant()] {
+        for (concurrent, outcome) in cases {
+            let graph = fresh(scope).await;
+            let concurrent = concurrent(&graph);
+            assert_eq!(
+                race(
+                    &graph,
+                    &evaluate_outside(),
+                    &[graph.kind_a, graph.note, graph.kind_b],
+                    concurrent
+                )
+                .await,
+                (vec![graph.note, graph.kind_b], outcome),
+                "{scope:?} {concurrent:?}"
+            );
+            graph.db.close().await.unwrap();
+        }
+    }
+}
+
+/// Every node a `Labels` set decides depends on its row, a node absent from
+/// the snapshot included.
+#[tokio::test]
+async fn label_set_memberships_depend_on_decided_nodes_not_the_label_row() {
+    const ABSENT: u64 = 1 << 40;
+    let cases: [Race; 6] = [
+        (|_| Concurrent::CreateUnrelated, Outcome::Committed),
+        (
+            |graph| Concurrent::Delete(graph.bystander),
+            Outcome::Committed,
+        ),
+        (|graph| Concurrent::Delete(graph.kind_a), Outcome::Conflict),
+        (
+            |graph| Concurrent::Set(graph.note, "$label", "Attribute"),
+            Outcome::Conflict,
+        ),
+        (|graph| Concurrent::Delete(graph.note), Outcome::Conflict),
+        (|_| Concurrent::PutRow(ABSENT), Outcome::Conflict),
+    ];
+    for (concurrent, outcome) in cases {
+        let graph = fresh(DataScope::LegacyUnscoped).await;
+        let concurrent = concurrent(&graph);
+        assert_eq!(
+            race(
+                &graph,
+                &labels(),
+                &[graph.kind_a, graph.note, ABSENT],
+                concurrent
+            )
+            .await,
+            (vec![graph.kind_a], outcome),
+            "{concurrent:?}"
+        );
+        graph.db.close().await.unwrap();
+    }
+}
+
+/// A set resolved once and reused decides, and marks, each later
+/// execution's own nodes.
+#[tokio::test]
+async fn reused_memberships_mark_the_nodes_each_execution_decides() {
+    let graph = fresh(DataScope::LegacyUnscoped).await;
+    let op = evaluate_outside();
+    for (concurrent, outcome) in [
+        (Concurrent::Delete(graph.note), Outcome::Committed),
+        (Concurrent::Delete(graph.kind_a), Outcome::Conflict),
+    ] {
+        let mut ctx = write_context(&graph.db, graph.scope);
+        ctx.enable_request_write_scope().await.unwrap();
+        let resolved_before = resolved(&graph.db);
+        for input in [[graph.kind_b], [graph.kind_a]] {
+            ctx.execute_op(&op, ExecutionValue::Stream(rows(&input)))
+                .await
+                .unwrap();
+        }
+        assert_eq!(resolved(&graph.db) - resolved_before, 1, "one resolve");
+        concurrent.commit(&graph.db, graph.scope).await;
+        assert_eq!(finish(&mut ctx).await, outcome, "{concurrent:?}");
+    }
+    graph.db.close().await.unwrap();
+}
+
+/// Plans `read` as a write request and runs it in a write transaction,
+/// races `concurrent` against it, and returns its value and the first
+/// commit's outcome.
+async fn race_planned(
+    graph: &Graph,
+    read: traversal::Traversal<traversal::Terminal>,
+    concurrent: Concurrent,
+) -> (ExecutionValue, Outcome) {
+    let request = batch::write_batch()
+        .var_as("read", read)
+        .returning(["read"]);
+    let params = context::ParamBindings::default();
+    let plan =
+        planning::plan_write_batch(&request, &graph.db.planner_context(params.clone())).unwrap();
+    let shape = format!("{plan:?}");
+    assert!(shape.contains("IndexMembership"), "{shape}");
+    let mut ctx = ExecutionContext::new(&graph.db, params);
+    ctx.enable_request_write_scope().await.unwrap();
+    ctx.execute_steps(
+        plan.steps(),
+        plan.execution_order(),
+        plan.root(),
+        plan.execution_program(),
+    )
+    .await
+    .unwrap();
+    let value = ctx
+        .finish(plan.root(), &exec::ExecutableReturns::None)
+        .unwrap()
+        .last
+        .expect("root result");
+    concurrent.commit(&graph.db, graph.scope).await;
+    (value, finish(&mut ctx).await)
+}
+
+/// The pull cursor (an existence-style `limit(1)`) and the count cursor mark
+/// the nodes they decide, as the eager operator does. Their input is an
+/// expansion, which, unlike an ID source, reads no node row of its own.
+#[tokio::test]
+async fn pull_and_count_cursors_mark_the_nodes_they_decide() {
+    fn expand(group: u64) -> traversal::Traversal<traversal::OnNodes> {
+        traversal::g().n(NodeRef::id(group)).out(Some("LINK"))
+    }
+    type Read = fn(&Graph, u64) -> (traversal::Traversal<traversal::Terminal>, ExecutionValue);
+    let reads: [Read; 4] = [
+        |graph, group| {
+            (
+                expand(group)
+                    .where_(Predicate::eq("kind", "B"))
+                    .limit(1)
+                    .id(),
+                ExecutionValue::Scalars(vec![ExecutionScalar::NodeId(graph.note)]),
+            )
+        },
+        |_, group| {
+            (
+                expand(group).where_(Predicate::eq("kind", "B")).count(),
+                ExecutionValue::Count(1),
+            )
+        },
+        |graph, group| {
+            (
+                expand(group)
+                    .where_(Predicate::eq("$label", "Attribute"))
+                    .limit(1)
+                    .id(),
+                ExecutionValue::Scalars(vec![ExecutionScalar::NodeId(graph.kind_a)]),
+            )
+        },
+        |_, group| {
+            (
+                expand(group)
+                    .where_(Predicate::eq("$label", "Attribute"))
+                    .count(),
+                ExecutionValue::Count(1),
+            )
+        },
+    ];
+    let cases: [Race; 3] = [
+        (|_| Concurrent::CreateUnrelated, Outcome::Committed),
+        (
+            |graph| Concurrent::Delete(graph.bystander),
+            Outcome::Committed,
+        ),
+        (
+            |graph| Concurrent::Set(graph.kind_a, "$label", "Note"),
+            Outcome::Conflict,
+        ),
+    ];
+    for (shape, read) in reads.into_iter().enumerate() {
+        for (concurrent, outcome) in cases {
+            let graph = fresh(DataScope::LegacyUnscoped).await;
+            let group = create(&graph.db, graph.scope, "Group", None).await;
+            for neighbor in [graph.kind_a, graph.note] {
+                test_support::add_edge(&graph.db, group, neighbor, "LINK").await;
+            }
+            let (read, expected) = read(&graph, group);
+            let concurrent = concurrent(&graph);
+            let (value, actual) = race_planned(&graph, read, concurrent).await;
+            assert_eq!(value, expected, "{shape} {concurrent:?}");
+            assert_eq!(actual, outcome, "{shape} {concurrent:?}");
+            graph.db.close().await.unwrap();
+        }
+    }
+}
+
+/// Plans and runs the shape that motivated this contract, an existence check
+/// across an edge followed by an edge insert, in one write transaction, then
+/// commits it after `concurrent`.
+async fn existence_check_then_link(
+    db: &crate::HelixDB,
+    from: u64,
+    to: u64,
+    concurrent: Concurrent,
+) -> Outcome {
+    let request = batch::write_batch()
+        .var_as(
+            "found",
+            traversal::g()
+                .n(NodeRef::id(from))
+                .out(Some("LINK"))
+                .where_(Predicate::eq(
+                    "kind",
+                    PropertyInput::Expr(Expr::param("kind")),
+                ))
+                .limit(1),
+        )
+        .var_as(
+            "linked",
+            traversal::g().n(NodeRef::id(from)).add_e(
+                "LINK",
+                NodeRef::id(to),
+                Vec::<(String, PropertyInput)>::new(),
+            ),
+        )
+        .returning(["found"]);
+    let params =
+        context::ParamBindings::default().with_value(name("kind"), PropertyValue::from("C"));
+    let plan = planning::plan_write_batch(&request, &db.planner_context(params.clone())).unwrap();
+    // The planner decides the post-expansion filter with the kind index and
+    // the label row of `Attribute`.
+    let shape = format!("{plan:?}");
+    assert!(shape.contains("IndexMembership"), "{shape}");
+    assert!(shape.contains("Evaluate"), "{shape}");
+    let mut ctx = ExecutionContext::new(db, params);
+    ctx.enable_request_write_scope().await.unwrap();
+    ctx.execute_steps(
+        plan.steps(),
+        plan.execution_order(),
+        plan.root(),
+        plan.execution_program(),
+    )
+    .await
+    .unwrap();
+    concurrent.commit(db, DataScope::LegacyUnscoped).await;
+    match ctx.commit_request_write_scope().await {
+        Ok(()) => Outcome::Committed,
+        Err(error) if error.is_transaction_conflict() => Outcome::Conflict,
+        Err(error) => panic!("unexpected commit error: {error}"),
+    }
+}
+
+/// The planned existence check commits beside concurrent creates and
+/// deletes of other nodes of the label, and still conflicts with a change to
+/// a neighbor it decided.
+#[tokio::test]
+async fn planned_existence_checks_commit_beside_unrelated_label_writes() {
+    let graph = fresh(DataScope::LegacyUnscoped).await;
+    let group = create(&graph.db, graph.scope, "Group", None).await;
+    for neighbor in [graph.kind_a, graph.kind_b] {
+        test_support::add_edge(&graph.db, group, neighbor, "LINK").await;
+    }
+    for (concurrent, outcome) in [
+        (Concurrent::CreateUnrelated, Outcome::Committed),
+        (Concurrent::CreateUnrelated, Outcome::Committed),
+        (Concurrent::Delete(graph.bystander), Outcome::Committed),
+        (
+            Concurrent::Set(graph.kind_a, "$label", "Note"),
+            Outcome::Conflict,
+        ),
+    ] {
+        assert_eq!(
+            existence_check_then_link(&graph.db, group, graph.note, concurrent).await,
+            outcome,
+            "{concurrent:?}"
+        );
+    }
+    graph.db.close().await.unwrap();
+}
+
+/// Label-wide reads still depend on the whole label row: a concurrent
+/// create of a node of the label aborts them.
+#[tokio::test]
+async fn label_counts_and_scans_keep_the_label_row_dependency() {
+    let graph = fresh(DataScope::LegacyUnscoped).await;
+    for request in [
+        batch::write_batch().var_as("read", traversal::g().n_with_label("Attribute").count()),
+        batch::write_batch().var_as("read", traversal::g().n_with_label("Attribute").limit(100)),
+    ] {
+        let request = request
+            .var_as(
+                "created",
+                traversal::g().add_n("Group", Vec::<(String, PropertyInput)>::new()),
+            )
+            .returning(["read"]);
+        let plan = planning::plan_write_batch(
+            &request,
+            &graph.db.planner_context(context::ParamBindings::default()),
+        )
+        .unwrap();
+        let mut ctx = ExecutionContext::new(&graph.db, context::ParamBindings::default());
+        ctx.enable_request_write_scope().await.unwrap();
+        ctx.execute_steps(
+            plan.steps(),
+            plan.execution_order(),
+            plan.root(),
+            plan.execution_program(),
+        )
+        .await
+        .unwrap();
+        Concurrent::CreateUnrelated
+            .commit(&graph.db, graph.scope)
+            .await;
+        let error = ctx.commit_request_write_scope().await.unwrap_err();
+        assert!(error.is_transaction_conflict(), "{error}");
+    }
+    graph.db.close().await.unwrap();
+}
+
+/// A store whose label identity copy has not published files label rows
+/// under hash keys, and its write transactions read them there; the label
+/// domain is read without its dependency in that layout too.
+#[tokio::test]
+async fn hash_keyed_label_rows_follow_the_same_contract() {
+    use crate::config::{DbConfig, MigrationTuning, MigrationWorkerMode};
+    use slatedb::object_store::{memory::InMemory, ObjectStore};
+    let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
+    let path = "membership-conflicts-hash";
+    let config = || {
+        DbConfig::new().with_migration_tuning(
+            MigrationTuning::default().with_worker_mode(MigrationWorkerMode::Disabled),
+        )
+    };
+    let open = || async {
+        crate::HelixDB::open_with_object_store_and_config(
+            path,
+            std::sync::Arc::clone(&store),
+            config(),
+        )
+        .await
+        .unwrap()
+    };
+    let db = open().await;
+    let graph = graph(db, DataScope::LegacyUnscoped).await;
+    crate::migrations::make_legacy_label_fixture(&graph.db.inner_db())
+        .await
+        .unwrap();
+    graph.db.close().await.unwrap();
+    let graph = Graph {
+        db: open().await,
+        ..graph
+    };
+    let mut ctx = write_context(&graph.db, graph.scope);
+    ctx.enable_request_write_scope().await.unwrap();
+    assert_eq!(
+        ctx.active_write_tx()
+            .unwrap()
+            .txn
+            .compatibility()
+            .label_rows(),
+        LabelRowLayout::Hash
+    );
+    ctx.abort_request_write_scope();
+    let input = [graph.kind_a, graph.note];
+    for (concurrent, outcome) in [
+        (Concurrent::CreateUnrelated, Outcome::Committed),
+        (Concurrent::Delete(graph.bystander), Outcome::Committed),
+        (Concurrent::Delete(graph.kind_a), Outcome::Conflict),
+    ] {
+        assert_eq!(
+            race(&graph, &labels(), &input, concurrent).await,
+            (vec![graph.kind_a], outcome),
+            "{concurrent:?}"
+        );
+    }
+    graph.db.close().await.unwrap();
+}
+
+/// Only nodes a write transaction decides from `$label` rows mark their
+/// rows: every node of a `Labels` set, and nodes outside `matches` under the
+/// `Evaluate` policy. Index matches, the `Reject` policy, snapshot reads,
+/// per-row memberships, and rows without a node mark nothing.
+#[test]
+fn label_decided_names_exactly_the_nodes_label_rows_decide() {
+    use super::super::filter::{LabelDependency, OutsideMatches, PreparedIndexMembership};
+    let plan = |op: exec::ExecOp| {
+        let exec::ExecOp::IndexMembership { plan } = op else {
+            unreachable!("membership helpers build memberships");
+        };
+        plan
+    };
+    let reject = plan(membership(
+        kind_equality(literal("B")),
+        Predicate::and(vec![
+            Predicate::eq("$label", "Attribute"),
+            Predicate::eq("kind", "B"),
+        ]),
+    ));
+    assert!(matches!(
+        reject.set,
+        exec::ExecNodeMembershipSet::Index {
+            outside_label: ir::NodeMembershipOutsideLabel::Reject,
+            ..
+        }
+    ));
+    let (evaluate, labels) = (plan(evaluate_outside()), plan(labels()));
+    // Node 1 matches, node 2 is a label node outside `matches`, node 3 has
+    // another label.
+    let prepared = |outside, label_dependency| PreparedIndexMembership::Indexed {
+        matches: [1].into_iter().collect(),
+        outside,
+        label_dependency,
+    };
+    let evaluate_outside = || OutsideMatches::Evaluate {
+        label_nodes: [1, 2].into_iter().collect(),
+    };
+    let rows = [
+        row(1),
+        row(2),
+        row(3),
+        ExecutionRow::current(ElementRef::Edge(2)),
+        ExecutionRow::empty(),
+    ];
+    let decided = |prepared: &PreparedIndexMembership, plan: &exec::ExecNodeIndexMembershipPlan| {
+        rows.iter()
+            .map(|row| prepared.label_decided(plan, row))
+            .collect::<Vec<_>>()
+    };
+    let none = vec![None; rows.len()];
+    for (prepared, plan, expected) in [
+        (
+            prepared(evaluate_outside(), LabelDependency::CandidateRows),
+            &evaluate,
+            vec![None, Some(2), Some(3), None, None],
+        ),
+        (
+            prepared(OutsideMatches::Reject, LabelDependency::CandidateRows),
+            &labels,
+            vec![Some(1), Some(2), Some(3), None, None],
+        ),
+        (
+            prepared(OutsideMatches::Reject, LabelDependency::Row),
+            &reject,
+            none.clone(),
+        ),
+        (
+            prepared(evaluate_outside(), LabelDependency::Row),
+            &evaluate,
+            none.clone(),
+        ),
+        (
+            prepared(OutsideMatches::Reject, LabelDependency::Row),
+            &labels,
+            none.clone(),
+        ),
+        (PreparedIndexMembership::PerRow, &evaluate, none.clone()),
+        (PreparedIndexMembership::PerRow, &labels, none.clone()),
+    ] {
+        assert_eq!(decided(&prepared, plan), expected, "{prepared:?}");
+    }
+}
+
+/// Label rows read without a dependency still show the transaction's own
+/// writes: nodes it created or deleted are decided exactly as a request
+/// snapshot taken after its commit decides them.
+#[tokio::test]
+async fn own_writes_decide_like_the_committed_graph() {
+    let graph = fresh(DataScope::LegacyUnscoped).await;
+    let mut ctx = write_context(&graph.db, graph.scope);
+    ctx.enable_request_write_scope().await.unwrap();
+    let [attribute] = row_ids(mutate(&mut ctx, add_node("Attribute", Some("A")), &[]).await)[..]
+    else {
+        panic!("one created node");
+    };
+    let [note] = row_ids(mutate(&mut ctx, add_node("Note", Some("A")), &[]).await)[..] else {
+        panic!("one created node");
+    };
+    mutate(&mut ctx, exec::ExecMutationPlan::Drop, &[graph.kind_b]).await;
+    let input = [attribute, note, graph.kind_a, graph.kind_b, graph.note];
+    // Planned steps flush the deferred label and index maintenance an
+    // operator reads first; `execute_op` runs the operator alone.
+    async fn run(ctx: &mut ExecutionContext<'_>, op: exec::ExecOp, input: &[u64]) -> Vec<u64> {
+        ctx.flush_required_mutations(
+            crate::execution::interpreter::mutation::visibility::required_for(&op),
+        )
+        .await
+        .unwrap();
+        let ExecutionValue::Stream(kept) = ctx
+            .execute_op(&op, ExecutionValue::Stream(rows(input)))
+            .await
+            .unwrap()
+        else {
+            panic!("membership streams its rows");
+        };
+        row_ids(kept)
+    }
+    let expected = [
+        (
+            vec![attribute, graph.kind_a],
+            labels as fn() -> exec::ExecOp,
+        ),
+        (vec![graph.note], evaluate_outside),
+    ];
+    for (kept, op) in &expected {
+        assert_eq!(
+            &run(&mut ctx, op(), &input).await,
+            kept,
+            "write transaction"
+        );
+    }
+    ctx.commit_request_write_scope().await.unwrap();
+    for (kept, op) in &expected {
+        let mut snapshot = ExecutionContext::new(&graph.db, context::ParamBindings::default());
+        snapshot.enable_request_read_view().await.unwrap();
+        assert_eq!(
+            &run(&mut snapshot, op(), &input).await,
+            kept,
+            "committed graph"
+        );
+        snapshot.close_request_read_view().unwrap();
+    }
+    graph.db.close().await.unwrap();
+}

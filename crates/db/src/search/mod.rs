@@ -2139,32 +2139,26 @@ pub(crate) async fn read_node_label(
     tenant_scope: DataScope,
     budget: Option<&query_resources::Budget>,
 ) -> Result<bitmap::Bitmap, HelixDbError> {
-    read_label_row(
-        txn,
-        layout,
-        budget,
-        || {
-            label::LabelIdentity::new(label).ok().map(|identity| {
-                DataKey::Data {
-                    scope: tenant_scope,
-                    kind: DataKeyKind::PropertyIndex(PropertyIndexKey::NodeLabel(
-                        label::NodeLabelKey::new(identity),
-                    )),
-                }
-                .to_bytes()
-            })
-        },
-        || {
-            DataKey::Data {
-                scope: tenant_scope,
-                kind: DataKeyKind::PropertyIndex(PropertyIndexKey::Equality(
-                    label_hash::LegacyNodeLabelKey::for_label(label),
-                )),
-            }
-            .to_bytes()
-        },
-    )
-    .await
+    match node_label_row_key(layout, label, tenant_scope) {
+        Some(key) => bitmap::Bitmap::read(txn, &key, budget).await,
+        None => bitmap::Bitmap::empty(budget),
+    }
+}
+
+/// The key of `label`'s node label row, where a store of `layout` files it
+/// (see [`read_label_row`]), or `None` when no such row exists: a label too
+/// long for any exact key.
+pub(crate) fn node_label_row_key(
+    layout: LabelRowLayout,
+    label: &str,
+    tenant_scope: DataScope,
+) -> Option<Bytes> {
+    match layout {
+        LabelRowLayout::Hash => Some(hash_label_key(tenant_scope, HashLabelRow::Node(label))),
+        LabelRowLayout::Exact => label::LabelIdentity::new(label)
+            .ok()
+            .map(|identity| node_label_key(tenant_scope, identity)),
+    }
 }
 
 /// Look up all edge IDs for a globally indexed edge property/value pair.
@@ -3290,6 +3284,49 @@ mod tests {
             project_equality_value(&right),
             "unequal typed values must retain distinct canonical identities: {left:?} and {right:?}"
         );
+    }
+
+    /// The node label row key is the row graph writes file and every node
+    /// label read reads: exact `NodeLabel` keys after label identity, the
+    /// retired hash `$label` equality keys before it, in either scope.
+    #[test]
+    fn node_label_row_keys_name_the_stored_label_rows() {
+        use crate::encoding::v2::keys::scope::TenantId;
+        for scope in [
+            DataScope::LegacyUnscoped,
+            DataScope::Tenant(TenantId::from_u128(7)),
+        ] {
+            assert_eq!(
+                node_label_row_key(LabelRowLayout::Exact, "User", scope),
+                Some(
+                    DataKey::Data {
+                        scope,
+                        kind: DataKeyKind::PropertyIndex(PropertyIndexKey::NodeLabel(
+                            label::NodeLabelKey::new(label::LabelIdentity::new("User").unwrap()),
+                        )),
+                    }
+                    .to_bytes()
+                ),
+            );
+            assert_eq!(
+                node_label_row_key(LabelRowLayout::Hash, "User", scope),
+                Some(
+                    DataKey::Data {
+                        scope,
+                        kind: DataKeyKind::PropertyIndex(PropertyIndexKey::Equality(
+                            label_hash::LegacyNodeLabelKey::for_label("User"),
+                        )),
+                    }
+                    .to_bytes()
+                ),
+            );
+            let long = "L".repeat(label::MAX_LABEL_LEN + 1);
+            assert_eq!(
+                node_label_row_key(LabelRowLayout::Exact, &long, scope),
+                None
+            );
+            assert!(node_label_row_key(LabelRowLayout::Hash, &long, scope).is_some());
+        }
     }
 
     #[test]

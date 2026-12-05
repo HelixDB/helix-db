@@ -324,6 +324,11 @@ impl TopologyMutationRuntime {
     }
 
     /// Adds one node-label membership through the canonical typed key.
+    ///
+    /// The caller must put or delete the node's own row in the same commit:
+    /// write transactions decide node label membership from that row's
+    /// conflict dependency, not the label row's (see
+    /// `stream::filter::LabelDependency`).
     pub(in crate::execution::interpreter) fn add_node_label(
         &mut self,
         scope: DataScope,
@@ -341,6 +346,11 @@ impl TopologyMutationRuntime {
     }
 
     /// Removes one node-label membership through the canonical typed key.
+    ///
+    /// The caller must put or delete the node's own row in the same commit:
+    /// write transactions decide node label membership from that row's
+    /// conflict dependency, not the label row's (see
+    /// `stream::filter::LabelDependency`).
     pub(in crate::execution::interpreter) fn remove_node_label(
         &mut self,
         scope: DataScope,
