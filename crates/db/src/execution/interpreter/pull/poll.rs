@@ -408,50 +408,7 @@ fn step<'b, 'a: 'b>(
             }
             Ok(Step::Item(source.next(ctx).await?))
         }),
-        Node::Expand {
-            plan,
-            input,
-            label,
-            parent,
-            ids,
-        } => Box::pin(async move {
-            loop {
-                if let Some(id) = ids.next() {
-                    let mut row = parent
-                        .as_ref()
-                        .expect("prepared expansion has a parent")
-                        .clone();
-                    row.set_current(match plan.output {
-                        ir::ExpandOutput::Nodes => ElementRef::Node(id),
-                        ir::ExpandOutput::Edges => ElementRef::Edge(id),
-                    });
-                    return Ok(Step::Item(Some(ExecutionValue::Stream(vec![row]))));
-                }
-                if label.is_none() {
-                    *label = Some(match plan.output {
-                        ir::ExpandOutput::Nodes => None,
-                        ir::ExpandOutput::Edges => {
-                            Box::pin(ctx.edge_output_label(&plan.label)).await?
-                        }
-                    });
-                }
-                let Some(item) = input.next(ctx).await? else {
-                    return Ok(Step::Item(None));
-                };
-                let row = ctx
-                    .stream_rows(item, "expand")?
-                    .pop()
-                    .expect("cursor emits one row");
-                *ids = Box::pin(ctx.expansion_ids(
-                    &row,
-                    plan,
-                    label.as_ref().and_then(Option::as_ref),
-                ))
-                .await?;
-                *parent = Some(row);
-                ctx.check_execution_deadline()?;
-            }
-        }),
+        Node::Expand(expand) => Box::pin(async move { Ok(Step::Item(expand.next(ctx).await?)) }),
         Node::Window {
             input,
             skip,
