@@ -238,6 +238,8 @@ fn step<'b, 'a: 'b>(
                 | exec::ExecCountCursorPlan::Filter { .. }
                 | exec::ExecCountCursorPlan::IndexMembership { .. }
                 | exec::ExecCountCursorPlan::Grep { .. }
+                | exec::ExecCountCursorPlan::NodeSubstring { .. }
+                | exec::ExecCountCursorPlan::EdgeSubstring { .. }
                 | exec::ExecCountCursorPlan::Window { .. }
                 | exec::ExecCountCursorPlan::Order { .. }
                 | exec::ExecCountCursorPlan::Expand { .. }
