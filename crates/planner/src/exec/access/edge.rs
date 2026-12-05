@@ -107,6 +107,21 @@ pub enum ExecEdgeSubstringScope {
     Set(ExecEdgeSecondarySetPlan),
 }
 
+impl ExecEdgeSubstringScope {
+    /// The scope of a substring filter over `scope`, which
+    /// [`ir::SubstringScope`] admits only as a label scan or an unordered
+    /// index-only set.
+    pub(crate) fn of(scope: &ir::EdgeAccessPlan) -> Self {
+        match scope {
+            ir::EdgeAccessPlan::LabelScan { label } => Self::Label(label.clone()),
+            scope => Self::Set(
+                exec::edge_secondary_set(scope)
+                    .expect("a substring scope is a label scan or an index-only set"),
+            ),
+        }
+    }
+}
+
 impl ExecEdgeAccessPlan {
     /// Classify one logical equality into an exact executable row-access primitive.
     pub fn exact_equality(

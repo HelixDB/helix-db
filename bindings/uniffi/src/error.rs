@@ -102,6 +102,7 @@ impl From<HelixDbError> for HelixError {
                 msg,
             },
             HelixDbError::Query(_)
+            | HelixDbError::Evaluation(_)
             | HelixDbError::UnboundParameter { .. }
             | HelixDbError::InvalidGrepPattern(_)
             | HelixDbError::InvalidQueryJson(_)
@@ -254,6 +255,19 @@ mod tests {
                     name: "ids".to_string(),
                 },
                 "unbound_parameter",
+            ),
+            (
+                HelixDbError::Evaluation(db::error::EvaluationError::OperandType {
+                    operand: db::error::EvaluationOperand::ArithmeticLeft,
+                    found: "String",
+                }),
+                "type_error",
+            ),
+            (
+                HelixDbError::Evaluation(db::error::EvaluationError::ZeroDivisor {
+                    operation: db::error::DivisionOperation::Remainder,
+                }),
+                "arithmetic_error",
             ),
         ] {
             assert!(matches!(

@@ -7802,6 +7802,10 @@ Steps for named results, paths, and per-row values:
 
 Without a projection, rows with a visible path or sack return
 `{"current": ..., "bindings": ..., "path": ..., "sack": ...}` instead of `{"$id": ...}`.
+`sackAdd` keeps two integers as an integer and otherwise adds as `f64`. An integer
+overflow, a sum too large for an `f64`, or a stored infinity or NaN, in the sack or the
+property, fails the query with `arithmetic_error` (HTTP 400). That includes the first
+value added to a row with no sack yet.
 
 ## Follow a named result
 
@@ -10881,10 +10885,21 @@ epoch milliseconds). They combine with `add`, `sub`, `mul`, `div`, `modulo` (`Mo
 Go), and `neg`. `Expr.case` picks the first branch whose predicate matches, or `null`
 without an else branch.
 
-- `add`, `sub`, `mul`, and `div` always return an `f64`, so `1 + 2` returns `3.0`.
-- A missing, `null`, or non-numeric operand fails the whole query with `invalid_query`.
-  Filter those rows out first, for example with `isNotNull`.
-- `modulo` takes integers only and fails on a zero divisor.
+- `add`, `sub`, `mul`, and `div` always return a finite `f64`, so `1 + 2` returns `3.0`.
+- A missing, `null`, or non-numeric operand fails the whole query with `type_error`
+  (HTTP 400). Filter those rows out first, for example with `isNotNull`.
+- `div` by zero (`0` or `0.0`), and any result too large for an `f64`, fail the whole
+  query with `arithmetic_error` (HTTP 400), wherever the expression is: a projection, a
+  predicate, a bound, or a property value in `addN` or `setProperty`, which then writes
+  nothing. No arithmetic computes or stores infinity or NaN. To skip such rows,
+  filter on the divisor first, or use `Expr.case` to pick another value when it is zero.
+  An `and` checks its predicates in order, so put the divisor check before the division.
+- An operand that is a stored infinity or NaN (Cypher can store one) fails `add`, `sub`,
+  `mul`, `div`, and `neg` the same way, on either side, even where the result would be
+  finite: `1 / inf` fails rather than return `0.0`.
+- `modulo` takes integers only, so `modulo` of an `add`, `sub`, `mul`, or `div` result
+  fails with `type_error`. A zero divisor fails with `arithmetic_error`, as does a `neg`
+  or `modulo` result outside the signed 64-bit range.
 
 ## Project correlated bindings
 
@@ -11430,10 +11445,15 @@ and `"revenue": [{"total_Sum": 1840.5}]`.
 
 - Groups come back sorted by value. Rows without the property form a `null` group.
 - `aggregateBy` reads `i64`, `f64`, and `f32` values and numeric strings, and skips
-  everything else, so `AggregateFunction.Count` counts numeric values, not rows. Use
+  everything else, including text such as `"NaN"`, `"inf"`, or `"1e400"` that names no
+  finite number, so `AggregateFunction.Count` counts numeric values, not rows. Use
   `count()` to count rows.
 - `Min` and `Max` with no numeric values return `0.0`, like a real zero. Check `count()`
   when that matters.
+- A stored infinity or NaN (Cypher can store one) fails `Sum`, `Mean`, `Min`, and `Max`
+  with `arithmetic_error`; `Count` still counts it. A `Sum` outside the `f64` range fails
+  the same way instead of returning infinity. A `Mean` of finite values never does: it
+  stays between the smallest and largest value even when their total would overflow.
 
 ## Keep responses small
 
@@ -12743,9 +12763,17 @@ meanwhile.
   scientific notation, and truncate fractions toward zero:
   `toInteger('9007199254740993.0')` returns `9007199254740993`. Invalid text and
   values outside the signed 64-bit range return null.
+- Integer `/` and `%` by zero fail with `arithmetic_error` (`division_by_zero`),
+  and integer overflow fails with `arithmetic_error` too. As in Neo4j, a float
+  operand makes the result a float: `1 / 0.0` is `Infinity`, `-1 / 0.0` is
+  `-Infinity`, and `0.0 / 0.0` and `1 % 0.0` are `NaN`, returned as
+  [tagged values](#values-and-parameters). Infinities compare as numbers. NaN is
+  never `<`, `>`, `<=`, `>=`, or `=` to anything, but `ORDER BY`, `min`, and `max`
+  place it after `Infinity`.
 - `avg()` ignores nulls, returns null for an empty group, and returns a float. A
   large total does not overflow while the inputs are finite. `sum()` reports
-  integer overflow.
+  integer overflow. A `sum()` or `avg()` over an infinity or NaN follows IEEE
+  float rules, so `Infinity` and `-Infinity` together give `NaN`.
 - Expressions in `RETURN` or `WITH` without aggregates define the groups. In an
   expression that mixes aggregation with other operations, everything outside the
   aggregate's arguments must be a constant, a parameter, a grouped variable, or a
@@ -14084,7 +14112,9 @@ Embedded SDK errors join the three parts into one code,
 `category:phase:detail`, such as `syntax_error:compile:undefined_variable`.
 
 Request, storage, and transaction failures on the Cypher routes keep the native
-envelope, its `retryable` field, and the codes below.
+envelope, its `retryable` field, and the codes below. Native queries report a
+runtime type or arithmetic failure with the same `type_error` and
+`arithmetic_error` names and the same 400 status, without `details`.
 
 | Category | Meaning | HTTP | Retry |
 | --- | --- | --- | --- |
@@ -14265,6 +14295,8 @@ to address the failure. Each code has one HTTP status at every boundary, except
 | --- | --- | --- | --- | --- |
 | `query_deadline_exceeded` | Execution exceeded its cooperative deadline, or a durable write waited 30 seconds for its WAL upload after it was applied. | 408 | With a larger deadline or less work; reconcile a write first | Sometimes |
 | `query_memory_limit_exceeded` | Request-owned storage or execution buffers exceeded the memory budget. Cypher maps this to `resource_limit` / `memory_limit` with HTTP 429. | 429 | After reducing retained data or increasing the embedded query budget | Sometimes |
+| `type_error` | A value read while evaluating an expression has the wrong type for its operator, such as a string, `null` or missing property in arithmetic, or a float in `modulo`. `msg` names the operand and the type it found. | 400 | After fixing the expression or the data | Yes |
+| `arithmetic_error` | Arithmetic failed while evaluating a native expression (in a projection, filter, bound or written property), `sack_add` or `aggregateBy`: `div` or `modulo` by zero, a `neg`, `modulo` or `sack_add` result outside the signed 64-bit range, or a float that is not finite (past the `f64` range, or a stored infinity or NaN), which a native response cannot carry. | 400 | After guarding the divisor or fixing the expression or the data | Yes |
 | `invalid_node_id` | A supplied node ID is invalid. | 400 | After fixing the ID | Yes |
 | `node_not_found` | A requested node does not exist. | 404 | After fixing state or ID | Yes |
 | `edge_not_found` | A requested edge does not exist. | 404 | After fixing state or endpoints | Yes |

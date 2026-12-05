@@ -1298,7 +1298,7 @@
     },
     "responses": {
       "BadRequest": {
-        "description": "Invalid JSON, query plan, vector input, request option, or Helix Cloud authentication header.",
+        "description": "Invalid JSON, query plan, vector input, request option, Helix Cloud authentication header, or a row value an expression cannot evaluate (type_error, arithmetic_error).",
         "content": {
           "application/json": {
             "schema": {

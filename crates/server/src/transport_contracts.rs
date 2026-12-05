@@ -901,6 +901,35 @@ async fn failure_classes_map_to_the_documented_http_and_grpc_statuses() {
             code: "query_deadline_exceeded",
         },
         Case {
+            class: QueryFailureClass::InvalidRequest,
+            error: || {
+                QueryServiceError::Db(HelixDbError::Evaluation(
+                    db::error::EvaluationError::OperandType {
+                        operand: db::error::EvaluationOperand::ArithmeticLeft,
+                        found: "String",
+                    },
+                ))
+            },
+            http_status: StatusCode::BAD_REQUEST,
+            retryable: None,
+            grpc_code: tonic::Code::InvalidArgument,
+            code: "type_error",
+        },
+        Case {
+            class: QueryFailureClass::InvalidRequest,
+            error: || {
+                QueryServiceError::Db(HelixDbError::Evaluation(
+                    db::error::EvaluationError::ZeroDivisor {
+                        operation: db::error::DivisionOperation::Division,
+                    },
+                ))
+            },
+            http_status: StatusCode::BAD_REQUEST,
+            retryable: None,
+            grpc_code: tonic::Code::InvalidArgument,
+            code: "arithmetic_error",
+        },
+        Case {
             class: QueryFailureClass::Internal,
             error: || QueryServiceError::Db(HelixDbError::Query("execution".to_string())),
             http_status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -1031,6 +1060,161 @@ async fn missing_text_index_preserves_the_public_error_code() {
         "index_not_found"
     );
     assert_eq!(status.message(), expected_message);
+    grpc.close().await.unwrap();
+}
+
+/// A row whose value does not fit an expression's operator fails the request
+/// as the caller's (400 / INVALID_ARGUMENT), not as an internal failure, on
+/// both transports; rows before it never mask it, and a write that hits it
+/// commits nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_type_and_arithmetic_errors_are_client_errors() {
+    use helix_ast::expr::{CompareOp, Expr, Predicate};
+    use helix_ast::value::PropertyInput;
+
+    let db = fresh_database("transport-runtime-evaluation-errors").await;
+    let poison = |iv: PropertyInput| traversal::g().add_n("Poison", vec![("iv", iv)]);
+    let seed = batch::write_batch()
+        .var_as("first", poison(PropertyInput::from(1_i64)))
+        .var_as("bad", poison(PropertyInput::from("bad")))
+        .var_as("third", poison(PropertyInput::from(3_i64)))
+        .var_as(
+            "missing",
+            traversal::g().add_n("Poison", Vec::<(&str, PropertyInput)>::new()),
+        );
+    db.query(QueryRequest::write(seed.returning(Vec::<String>::new())))
+        .await
+        .unwrap();
+
+    let count_where = |left: Expr| {
+        QueryRequest::read(
+            batch::read_batch()
+                .var_as(
+                    "count",
+                    traversal::g()
+                        .n_with_label("Poison")
+                        .where_(Predicate::compare(left, CompareOp::Gt, Expr::val(-1_i64)))
+                        .count(),
+                )
+                .returning(["count"]),
+        )
+    };
+    let cases = [
+        (
+            count_where(Expr::prop("iv").add_expr(Expr::val(1_i64))),
+            "type_error",
+            "Query error: left expression must be numeric, got String",
+        ),
+        (
+            count_where(Expr::prop("iv").modulo(Expr::prop("iv").sub_expr(Expr::val(7_i64)))),
+            "type_error",
+            "Query error: mod right expression must be i64, got F64",
+        ),
+        (
+            count_where(Expr::prop("iv").modulo(Expr::val(0_i64))),
+            "arithmetic_error",
+            "Query error: mod expression has a zero divisor",
+        ),
+        (
+            count_where(Expr::prop("iv").div_expr(Expr::val(0_i64))),
+            "arithmetic_error",
+            "Query error: div expression has a zero divisor",
+        ),
+        (
+            QueryRequest::read(
+                batch::read_batch()
+                    .var_as(
+                        "count",
+                        traversal::g()
+                            .n_with_label("Poison")
+                            .where_(Predicate::is_null("iv"))
+                            .where_(Predicate::compare(
+                                Expr::prop("iv").add_expr(Expr::val(1_i64)),
+                                CompareOp::Gt,
+                                Expr::val(-1_i64),
+                            ))
+                            .count(),
+                    )
+                    .returning(["count"]),
+            ),
+            "type_error",
+            "Query error: left expression must be numeric, got Null",
+        ),
+    ];
+    let router = http::router(ServerState::new(
+        Arc::clone(&db),
+        None,
+        crate::StorageConfig::Memory,
+    ));
+    let mut grpc = GrpcAdapter::start(Arc::clone(&db)).await;
+    for (request, code, message) in cases {
+        // The transports name the database as the failure's source.
+        let message = format!("db error: {message}");
+        let response = router
+            .clone()
+            .oneshot(
+                HttpRequest::post("/v2/query")
+                    .header("content-type", "application/json")
+                    .body(Body::from(simd_json::to_vec(&request).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{message}");
+        let body = to_bytes(response.into_body(), MAX_QUERY_BODY_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"error": code, "msg": message})
+        );
+
+        let status = grpc
+            .raw_query(QueryJsonRequest {
+                body: simd_json::to_vec(&request).unwrap().into(),
+                warm_only: false,
+                require_writer: false,
+                await_durable: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{message}");
+        assert_eq!(status.metadata().get("helix-error-code").unwrap(), code);
+        assert_eq!(status.message(), message);
+    }
+
+    // A write whose expression fails on one row commits none of its rows.
+    let write = QueryRequest::write(
+        batch::write_batch()
+            .var_as(
+                "updated",
+                traversal::g()
+                    .n_with_label("Poison")
+                    .set_property("doubled", Expr::prop("iv").mul_expr(Expr::val(2_i64)))
+                    .count(),
+            )
+            .returning(["updated"]),
+    );
+    let error = db.query(write).await.unwrap_err();
+    assert_eq!(
+        error.error_code(),
+        helix_ast::error_code::QueryErrorCode::TypeError
+    );
+    let doubled = db
+        .query(QueryRequest::read(
+            batch::read_batch()
+                .var_as(
+                    "doubled",
+                    traversal::g()
+                        .n_with_label("Poison")
+                        .where_(Predicate::is_not_null("doubled"))
+                        .count(),
+                )
+                .returning(["doubled"]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(doubled, serde_json::json!({"doubled": 0}));
     grpc.close().await.unwrap();
 }
 

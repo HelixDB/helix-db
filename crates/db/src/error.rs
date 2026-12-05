@@ -248,6 +248,213 @@ pub enum SecondaryIndexValueError {
     },
 }
 
+/// Operand whose runtime value failed its operator's type contract.
+///
+/// Each operand implies the type it requires, so an error cannot name a type
+/// its operator does not demand.
+///
+/// ```
+/// use db::error::EvaluationOperand;
+/// assert_eq!(EvaluationOperand::ArithmeticLeft.to_string(), "left expression");
+/// assert_eq!(EvaluationOperand::ArithmeticLeft.expected(), "numeric");
+/// assert_eq!(EvaluationOperand::RemainderRight.expected(), "i64");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvaluationOperand {
+    /// Left operand of `add`, `sub`, `mul` or `div`.
+    ArithmeticLeft,
+    /// Right operand of `add`, `sub`, `mul` or `div`.
+    ArithmeticRight,
+    /// Operand of `neg`.
+    Negation,
+    /// Dividend of `modulo`.
+    RemainderLeft,
+    /// Divisor of `modulo`.
+    RemainderRight,
+    /// Property value `sack_add` adds.
+    SackProperty,
+    /// Current sack value `sack_add` adds to.
+    CurrentSack,
+}
+
+impl EvaluationOperand {
+    /// The value type this operand requires.
+    #[must_use]
+    pub const fn expected(self) -> &'static str {
+        match self {
+            Self::RemainderLeft | Self::RemainderRight => "i64",
+            Self::ArithmeticLeft
+            | Self::ArithmeticRight
+            | Self::Negation
+            | Self::SackProperty
+            | Self::CurrentSack => "numeric",
+        }
+    }
+}
+
+impl core::fmt::Display for EvaluationOperand {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str(match self {
+            Self::ArithmeticLeft => "left expression",
+            Self::ArithmeticRight => "right expression",
+            Self::Negation => "neg expression",
+            Self::RemainderLeft => "mod left expression",
+            Self::RemainderRight => "mod right expression",
+            Self::SackProperty => "sack_add property",
+            Self::CurrentSack => "sack_add current sack",
+        })
+    }
+}
+
+/// Integer operation whose result can leave the signed 64-bit range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegerOperation {
+    /// `neg` of `i64::MIN`.
+    Negation,
+    /// `modulo` of `i64::MIN` by `-1`.
+    Remainder,
+    /// `sack_add` of two integers.
+    SackAdd,
+}
+
+impl core::fmt::Display for IntegerOperation {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str(match self {
+            Self::Negation => "neg expression",
+            Self::Remainder => "mod expression",
+            Self::SackAdd => "sack_add",
+        })
+    }
+}
+
+/// Operation that fails on a zero divisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DivisionOperation {
+    /// `div`, whose float result would be infinity or NaN.
+    Division,
+    /// `modulo`.
+    Remainder,
+}
+
+impl core::fmt::Display for DivisionOperation {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str(match self {
+            Self::Division => "div expression",
+            Self::Remainder => "mod expression",
+        })
+    }
+}
+
+/// Two-operand float operation: an operand must be finite, and finite operands
+/// can still give a result past the `f64` range. A native response carries
+/// floats as plain JSON numbers, which cannot hold infinity or NaN.
+///
+/// ```
+/// use db::error::FloatOperation;
+/// use helix_planner::ir::native::Arithmetic;
+/// assert_eq!(FloatOperation::Arithmetic(Arithmetic::Multiply).to_string(), "mul expression");
+/// assert_eq!(FloatOperation::SackAdd.to_string(), "sack_add");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatOperation {
+    /// `add`, `sub`, `mul` or `div`.
+    Arithmetic(helix_planner::ir::native::Arithmetic),
+    /// `sack_add` widened to `f64`.
+    SackAdd,
+}
+
+impl core::fmt::Display for FloatOperation {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Arithmetic(operation) => write!(formatter, "{} expression", operation.name()),
+            Self::SackAdd => formatter.write_str("sack_add"),
+        }
+    }
+}
+
+/// `aggregateBy` function that reads its values as numbers, so each must be
+/// finite. `Count` only counts values, so it never fails on one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumericAggregate {
+    /// `Sum`.
+    Sum,
+    /// `Mean`.
+    Mean,
+    /// `Min`.
+    Min,
+    /// `Max`.
+    Max,
+}
+
+/// A row's runtime value failed an expression operator's contract.
+///
+/// The query is valid but cannot be evaluated for this data, so the request
+/// fails as the caller's, before any commit: `type_error` for a wrong operand
+/// type (a missing property reads as `Null`) and `arithmetic_error` for a
+/// zero divisor, an `i64` overflow or a float that is not finite, the
+/// categories Cypher reports for the same conditions.
+///
+/// ```
+/// use db::error::{EvaluationError, EvaluationOperand, HelixDbError};
+/// use helix_ast::error_code::QueryErrorCode;
+/// let error = HelixDbError::from(EvaluationError::OperandType {
+///     operand: EvaluationOperand::ArithmeticLeft,
+///     found: "String",
+/// });
+/// assert_eq!(error.to_string(), "Query error: left expression must be numeric, got String");
+/// assert_eq!(error.error_code(), QueryErrorCode::TypeError);
+/// assert_eq!(error.error_code().failure_class().http_status(), 400);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EvaluationError {
+    /// An operand's value has a type its operator does not accept.
+    #[error("{operand} must be {}, got {found}", operand.expected())]
+    OperandType {
+        /// Operand that failed.
+        operand: EvaluationOperand,
+        /// Stable property-value variant name of the value it held.
+        found: &'static str,
+    },
+    /// Integer arithmetic left the signed 64-bit range.
+    #[error("{operation} overflows i64")]
+    IntegerOverflow {
+        /// Operation that overflowed.
+        operation: IntegerOperation,
+    },
+    /// `div` or `modulo` by zero.
+    #[error("{operation} has a zero divisor")]
+    ZeroDivisor {
+        /// Operation whose divisor is zero.
+        operation: DivisionOperation,
+    },
+    /// A float operation read a stored infinity or NaN, even where the
+    /// result would be finite, such as `1 / inf`.
+    #[error("{operation} operand is not a finite number")]
+    NonFiniteOperand {
+        /// Operation whose operand is not finite.
+        operation: FloatOperation,
+    },
+    /// `neg` read a stored infinity or NaN.
+    #[error("neg expression operand is not a finite number")]
+    NonFiniteNegation,
+    /// Finite operands gave a float result past the `f64` range.
+    #[error("{operation} result is not a finite number")]
+    NonFiniteResult {
+        /// Operation whose result is not finite.
+        operation: FloatOperation,
+    },
+    /// `aggregateBy` read a stored infinity or NaN.
+    #[error("aggregateBy {function:?} input is not a finite number")]
+    NonFiniteAggregateInput {
+        /// Aggregate function that read it.
+        function: NumericAggregate,
+    },
+    /// `aggregateBy Sum` of finite values passed the `f64` range. A `Mean`
+    /// lies between the smallest and largest value, so it never does.
+    #[error("aggregateBy Sum result is not a finite number")]
+    AggregateSumOverflow,
+}
+
 /// Errors that can occur in Helix database operations
 #[derive(Debug, thiserror::Error)]
 pub enum HelixDbError {
@@ -495,6 +702,10 @@ pub enum HelixDbError {
     /// Query/traversal error
     #[error("Query error: {0}")]
     Query(String),
+
+    /// A row's runtime value failed an expression operator's contract.
+    #[error("Query error: {0}")]
+    Evaluation(#[from] EvaluationError),
 
     /// The query read a parameter the request did not bind.
     #[error("Query error: {used_as} `{name}` is not bound")]
@@ -776,6 +987,18 @@ impl HelixDbError {
             }
             Self::InvalidVectorConfig(_) => error_code::QueryErrorCode::InvalidVectorConfiguration,
             Self::Query(_) => error_code::QueryErrorCode::InvalidQuery,
+            Self::Evaluation(EvaluationError::OperandType { .. }) => {
+                error_code::QueryErrorCode::TypeError
+            }
+            Self::Evaluation(
+                EvaluationError::IntegerOverflow { .. }
+                | EvaluationError::ZeroDivisor { .. }
+                | EvaluationError::NonFiniteOperand { .. }
+                | EvaluationError::NonFiniteNegation
+                | EvaluationError::NonFiniteResult { .. }
+                | EvaluationError::NonFiniteAggregateInput { .. }
+                | EvaluationError::AggregateSumOverflow,
+            ) => error_code::QueryErrorCode::ArithmeticError,
             Self::UnboundParameter { .. } => error_code::QueryErrorCode::UnboundParameter,
             Self::InvalidGrepPattern(_) => error_code::QueryErrorCode::InvalidGrepPattern,
             Self::Planner(error) => error.error_code(),
@@ -926,6 +1149,7 @@ mod tests {
     use helix_ast::error_code::QueryErrorCode as Code;
     use helix_planner::catalog::{ElementKind, SearchIndexKind};
     use helix_planner::error::PlannerError;
+    use helix_planner::ir::native::Arithmetic;
     use helix_planner::ir::NonEmptyString;
 
     fn missing_text_index() -> PlannerError {
@@ -1300,6 +1524,188 @@ mod tests {
 
         for (error, expected) in cases {
             assert_eq!(error.error_code(), expected, "{error}");
+        }
+    }
+
+    /// Every runtime evaluation failure is the caller's: `type_error` or
+    /// `arithmetic_error`, HTTP 400, committed nothing, never retryable as is.
+    #[test]
+    fn every_evaluation_failure_is_a_typed_client_error() {
+        let operands = [
+            EvaluationOperand::ArithmeticLeft,
+            EvaluationOperand::ArithmeticRight,
+            EvaluationOperand::Negation,
+            EvaluationOperand::RemainderLeft,
+            EvaluationOperand::RemainderRight,
+            EvaluationOperand::SackProperty,
+            EvaluationOperand::CurrentSack,
+        ];
+        let operations = [
+            IntegerOperation::Negation,
+            IntegerOperation::Remainder,
+            IntegerOperation::SackAdd,
+        ];
+        let divisions = [DivisionOperation::Division, DivisionOperation::Remainder];
+        let float_operations = [
+            FloatOperation::Arithmetic(Arithmetic::Add),
+            FloatOperation::Arithmetic(Arithmetic::Subtract),
+            FloatOperation::Arithmetic(Arithmetic::Multiply),
+            FloatOperation::Arithmetic(Arithmetic::Divide),
+            FloatOperation::SackAdd,
+        ];
+        let aggregates = [
+            NumericAggregate::Sum,
+            NumericAggregate::Mean,
+            NumericAggregate::Min,
+            NumericAggregate::Max,
+        ];
+        let expected = operands.len()
+            + operations.len()
+            + divisions.len()
+            + 2 * float_operations.len()
+            + 1
+            + aggregates.len()
+            + 1;
+        let errors = operands
+            .into_iter()
+            .map(|operand| EvaluationError::OperandType {
+                operand,
+                found: "String",
+            })
+            .chain(
+                operations
+                    .into_iter()
+                    .map(|operation| EvaluationError::IntegerOverflow { operation }),
+            )
+            .chain(
+                divisions
+                    .into_iter()
+                    .map(|operation| EvaluationError::ZeroDivisor { operation }),
+            )
+            .chain(float_operations.into_iter().flat_map(|operation| {
+                [
+                    EvaluationError::NonFiniteOperand { operation },
+                    EvaluationError::NonFiniteResult { operation },
+                ]
+            }))
+            .chain([EvaluationError::NonFiniteNegation])
+            .chain(
+                aggregates
+                    .into_iter()
+                    .map(|function| EvaluationError::NonFiniteAggregateInput { function }),
+            )
+            .chain([EvaluationError::AggregateSumOverflow]);
+        let float_name = |operation| match operation {
+            FloatOperation::Arithmetic(Arithmetic::Add) => "add expression",
+            FloatOperation::Arithmetic(Arithmetic::Subtract) => "sub expression",
+            FloatOperation::Arithmetic(Arithmetic::Multiply) => "mul expression",
+            FloatOperation::Arithmetic(Arithmetic::Divide) => "div expression",
+            FloatOperation::SackAdd => "sack_add",
+        };
+        let mut messages = std::collections::BTreeSet::new();
+        for error in errors {
+            // This match stops compiling until a new variant, operand or
+            // operation is classified; it is exercised only once listed above.
+            let (code, message) = match error {
+                EvaluationError::OperandType { operand, found } => {
+                    let (name, expected) = match operand {
+                        EvaluationOperand::ArithmeticLeft => ("left expression", "numeric"),
+                        EvaluationOperand::ArithmeticRight => ("right expression", "numeric"),
+                        EvaluationOperand::Negation => ("neg expression", "numeric"),
+                        EvaluationOperand::RemainderLeft => ("mod left expression", "i64"),
+                        EvaluationOperand::RemainderRight => ("mod right expression", "i64"),
+                        EvaluationOperand::SackProperty => ("sack_add property", "numeric"),
+                        EvaluationOperand::CurrentSack => ("sack_add current sack", "numeric"),
+                    };
+                    (
+                        Code::TypeError,
+                        format!("{name} must be {expected}, got {found}"),
+                    )
+                }
+                EvaluationError::IntegerOverflow { operation } => (
+                    Code::ArithmeticError,
+                    format!(
+                        "{} overflows i64",
+                        match operation {
+                            IntegerOperation::Negation => "neg expression",
+                            IntegerOperation::Remainder => "mod expression",
+                            IntegerOperation::SackAdd => "sack_add",
+                        }
+                    ),
+                ),
+                EvaluationError::ZeroDivisor { operation } => (
+                    Code::ArithmeticError,
+                    format!(
+                        "{} has a zero divisor",
+                        match operation {
+                            DivisionOperation::Division => "div expression",
+                            DivisionOperation::Remainder => "mod expression",
+                        }
+                    ),
+                ),
+                EvaluationError::NonFiniteOperand { operation } => (
+                    Code::ArithmeticError,
+                    format!("{} operand is not a finite number", float_name(operation)),
+                ),
+                EvaluationError::NonFiniteResult { operation } => (
+                    Code::ArithmeticError,
+                    format!("{} result is not a finite number", float_name(operation)),
+                ),
+                EvaluationError::NonFiniteNegation => (
+                    Code::ArithmeticError,
+                    "neg expression operand is not a finite number".to_string(),
+                ),
+                EvaluationError::NonFiniteAggregateInput { function } => (
+                    Code::ArithmeticError,
+                    format!(
+                        "aggregateBy {} input is not a finite number",
+                        match function {
+                            NumericAggregate::Sum => "Sum",
+                            NumericAggregate::Mean => "Mean",
+                            NumericAggregate::Min => "Min",
+                            NumericAggregate::Max => "Max",
+                        }
+                    ),
+                ),
+                EvaluationError::AggregateSumOverflow => (
+                    Code::ArithmeticError,
+                    "aggregateBy Sum result is not a finite number".to_string(),
+                ),
+            };
+            let error = HelixDbError::from(error);
+            assert_eq!(error.to_string(), format!("Query error: {message}"));
+            assert!(messages.insert(message), "{error}");
+            assert_eq!(error.error_code(), code, "{error}");
+            let class = code.failure_class();
+            assert_eq!(class, error_code::QueryFailureClass::InvalidRequest);
+            assert_eq!(class.http_status(), 400);
+            assert_eq!(class.grpc_code(), 3);
+            assert_eq!(class.retryable(), None);
+            assert!(class.rejects_before_commit());
+            assert_eq!(error.index_error_code(), None);
+            assert!(!error.is_transaction_conflict());
+        }
+        assert_eq!(messages.len(), expected);
+    }
+
+    /// Internal failures beside evaluation keep their 5xx class: a typed
+    /// evaluation error never absorbs storage, corruption or invariant
+    /// failures.
+    #[test]
+    fn internal_failures_stay_server_errors() {
+        for error in [
+            HelixDbError::Storage(slatedb::Error::invalid("storage failure".to_string())),
+            HelixDbError::InvariantViolation("native predicate resolved to a non-boolean".into()),
+            HelixDbError::IndexCatalogCorruption("corrupt".to_string()),
+            HelixDbError::InvalidVectorItem(VectorItemDecodeError::HeaderMismatch),
+            HelixDbError::Encoding(EncodingError::Custom("corrupt row".to_string())),
+            HelixDbError::Query("union row branches produced mixed current element types".into()),
+        ] {
+            assert_eq!(
+                error.error_code().failure_class().http_status(),
+                500,
+                "{error}"
+            );
         }
     }
 

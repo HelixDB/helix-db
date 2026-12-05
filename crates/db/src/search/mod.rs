@@ -1580,30 +1580,37 @@ async fn read_neighbors_by_label(
     tenant_scope: DataScope,
     budget: Option<&query_resources::Budget>,
 ) -> Result<bitmap::Bitmap, HelixDbError> {
-    read_label_row(
-        txn,
-        layout,
-        budget,
-        || {
-            label::LabelIdentity::new(label).ok().map(|identity| {
-                DataKey::Data {
-                    scope: tenant_scope,
-                    kind: DataKeyKind::PropertyIndex(PropertyIndexKey::EdgeLabelNeighbor(
-                        label::EdgeLabelNeighborKey::new(direction, node, identity),
-                    )),
-                }
-                .to_bytes()
-            })
-        },
-        || {
-            DataKey::data_prefix(
-                tenant_scope,
-                label_hash::LegacyEdgeLabelNeighborKey::for_label(direction, node, label)
-                    .to_bytes(),
-            )
-        },
-    )
-    .await
+    match neighbor_label_row_key(layout, direction, node, label, tenant_scope) {
+        Some(key) => bitmap::Bitmap::read(txn, &key, budget).await,
+        None => bitmap::Bitmap::empty(budget),
+    }
+}
+
+/// The key of `node`'s row of neighbors across `label` edges in `direction`,
+/// where a store of `layout` files it (see [`read_label_row`]), or `None`
+/// when no such row exists: a label too long for any exact key.
+pub(crate) fn neighbor_label_row_key(
+    layout: LabelRowLayout,
+    direction: EdgeRangeDirection,
+    node: NodeId,
+    label: &str,
+    tenant_scope: DataScope,
+) -> Option<Bytes> {
+    match layout {
+        LabelRowLayout::Hash => Some(DataKey::data_prefix(
+            tenant_scope,
+            label_hash::LegacyEdgeLabelNeighborKey::for_label(direction, node, label).to_bytes(),
+        )),
+        LabelRowLayout::Exact => label::LabelIdentity::new(label).ok().map(|identity| {
+            DataKey::Data {
+                scope: tenant_scope,
+                kind: DataKeyKind::PropertyIndex(PropertyIndexKey::EdgeLabelNeighbor(
+                    label::EdgeLabelNeighborKey::new(direction, node, identity),
+                )),
+            }
+            .to_bytes()
+        }),
+    }
 }
 
 /// Reads one label row with one point read.
