@@ -1790,3 +1790,293 @@ async fn own_writes_decide_like_the_committed_graph() {
     }
     graph.db.close().await.unwrap();
 }
+
+/// A `Group` linked to `degree` kind-`A` `Attribute`s, after a kind-`C` hit
+/// it links first when `hit`, all created in one commit. Returns the group
+/// and its kind-`A` neighbours in link order.
+async fn hub(graph: &Graph, degree: usize, hit: Option<u64>) -> (u64, Vec<u64>) {
+    let mut ctx = write_context(&graph.db, graph.scope);
+    ctx.enable_request_write_scope().await.unwrap();
+    let mut created = Vec::new();
+    for (label, kind) in std::iter::once(("Group", None))
+        .chain(std::iter::repeat_n(("Attribute", Some("A")), degree))
+    {
+        created.extend(row_ids(mutate(&mut ctx, add_node(label, kind), &[]).await));
+    }
+    let (group, neighbours) = created.split_first().expect("the group");
+    mutate(
+        &mut ctx,
+        exec::ExecMutationPlan::AddEdge {
+            label: name("LINK"),
+            to: ir::NodeTargetPlan::PointIds {
+                ids: test_support::ids(hit.into_iter().chain(neighbours.iter().copied()).collect()),
+            },
+            properties: test_support::assignments(Vec::new()),
+        },
+        &[*group],
+    )
+    .await;
+    ctx.commit_request_write_scope().await.unwrap();
+    (*group, neighbours.to_vec())
+}
+
+/// A neighbourhood's label decisions, eager and through a cursor, at the
+/// execution bound: up to `ExecutionMarks::NODE_ROWS` decided neighbours
+/// commit beside creates of other `Attribute`s and conflict with any write to
+/// a decided neighbour; one more conflicts with the create, as a label-wide
+/// read does. Past the bound, the eager operator marks no neighbour, so a
+/// write to a neighbour that leaves its label alone commits, while the
+/// cursor keeps its first `NODE_ROWS` marks and only the last neighbour is
+/// free. A relabel of any decided neighbour conflicts in either mode,
+/// through its own row or through the label row it leaves.
+#[tokio::test]
+async fn neighbourhood_decisions_switch_to_the_label_row_past_the_bound() {
+    use super::super::filter::ExecutionMarks;
+    use Outcome::{Committed, Conflict};
+    const BOUND: usize = ExecutionMarks::NODE_ROWS;
+    type Case = (fn(&[u64]) -> Concurrent, [[Outcome; 3]; 2]);
+    // Outcomes eager and through a cursor, for BOUND - 1, BOUND and
+    // BOUND + 1 neighbours.
+    let cases: [Case; 6] = [
+        (
+            |_| Concurrent::CreateUnrelated,
+            [[Committed, Committed, Conflict]; 2],
+        ),
+        (
+            |neighbours| Concurrent::Set(neighbours[0], "title", "touched"),
+            [[Conflict, Conflict, Committed], [Conflict; 3]],
+        ),
+        (
+            |neighbours| Concurrent::Set(neighbours[neighbours.len() - 1], "title", "touched"),
+            [[Conflict, Conflict, Committed]; 2],
+        ),
+        (
+            |neighbours| Concurrent::Set(neighbours[0], "$label", "Note"),
+            [[Conflict; 3]; 2],
+        ),
+        (
+            |neighbours| Concurrent::RelabelWithKind(neighbours[neighbours.len() - 1], "Note", "B"),
+            [[Conflict; 3]; 2],
+        ),
+        (
+            |neighbours| Concurrent::Delete(neighbours[neighbours.len() - 1]),
+            [[Conflict; 3]; 2],
+        ),
+    ];
+    let races = cases.into_iter().flat_map(|(concurrent, outcomes)| {
+        [true, false].into_iter().flat_map(move |eager| {
+            [BOUND - 1, BOUND, BOUND + 1]
+                .into_iter()
+                .zip(outcomes[usize::from(!eager)])
+                .map(move |(degree, outcome)| async move {
+                    let graph = fresh(DataScope::LegacyUnscoped).await;
+                    let (_, neighbours) = hub(&graph, degree, None).await;
+                    let concurrent = concurrent(&neighbours);
+                    let case = format!("{degree} eager {eager} {concurrent:?}");
+                    let mut ctx = write_context(&graph.db, graph.scope);
+                    ctx.enable_request_write_scope().await.unwrap();
+                    // `kind == "B"` drops every kind-`A` neighbour by the
+                    // `Attribute` label row.
+                    assert_eq!(
+                        decide_once(&mut ctx, &evaluate_outside(), &neighbours, eager).await,
+                        Vec::<u64>::new(),
+                        "{case}"
+                    );
+                    concurrent.commit(&graph.db, graph.scope).await;
+                    assert_eq!(finish(&mut ctx).await, outcome, "{case}");
+                    graph.db.close().await.unwrap();
+                })
+        })
+    });
+    futures::future::join_all(races).await;
+}
+
+/// Planned existence checks (`limit(1)`) and counts over a hub, as a write
+/// request runs them. A miss decides every neighbour from the label row: up
+/// to `ExecutionMarks::NODE_ROWS` of them, the check commits beside a create
+/// of another `Attribute`; one more and it conflicts, as on a label-wide
+/// read. A hit linked first ends the check before it decides any neighbour,
+/// however large the hub, while the count still decides them all. Writes to
+/// a neighbour the check decided conflict in both modes; a relabel of the
+/// last neighbour that makes it match conflicts through its own row up to
+/// the bound and through the label row past it.
+#[tokio::test]
+async fn planned_hub_checks_and_counts_mark_node_rows_up_to_the_bound() {
+    use super::super::filter::ExecutionMarks;
+    use Outcome::{Committed, Conflict};
+    const BOUND: usize = ExecutionMarks::NODE_ROWS;
+    fn expand(group: u64) -> traversal::Traversal<traversal::OnNodes> {
+        traversal::g()
+            .n(NodeRef::id(group))
+            .out(Some("LINK"))
+            .where_(Predicate::eq("kind", "C"))
+    }
+    // Hub degree and whether a hit is linked first.
+    let hubs = [
+        (BOUND - 1, false),
+        (BOUND, false),
+        (BOUND + 1, false),
+        (BOUND + 44, true),
+    ];
+    type Case = (fn(&[u64]) -> Concurrent, [[Outcome; 4]; 2]);
+    // Outcomes of the existence check and of the count, per hub.
+    let cases: [Case; 3] = [
+        (
+            |_| Concurrent::CreateUnrelated,
+            [
+                [Committed, Committed, Conflict, Committed],
+                [Committed, Committed, Conflict, Conflict],
+            ],
+        ),
+        (
+            |neighbours| Concurrent::Set(neighbours[0], "title", "touched"),
+            [[Conflict, Conflict, Conflict, Committed], [Conflict; 4]],
+        ),
+        (
+            |neighbours| Concurrent::RelabelWithKind(neighbours[neighbours.len() - 1], "Note", "C"),
+            [[Conflict, Conflict, Conflict, Committed], [Conflict; 4]],
+        ),
+    ];
+    let races = cases.into_iter().flat_map(|(concurrent, outcomes)| {
+        [true, false].into_iter().flat_map(move |exists| {
+            hubs.into_iter().zip(outcomes[usize::from(!exists)]).map(
+                move |((degree, linked_hit), outcome)| async move {
+                    let graph = fresh(DataScope::LegacyUnscoped).await;
+                    let hit = match linked_hit {
+                        true => Some(create(&graph.db, graph.scope, "Attribute", Some("C")).await),
+                        false => None,
+                    };
+                    let (group, neighbours) = hub(&graph, degree, hit).await;
+                    let concurrent = concurrent(&neighbours);
+                    let (read, expected) = match exists {
+                        true => (
+                            expand(group).limit(1).id(),
+                            ExecutionValue::Scalars(
+                                hit.map(ExecutionScalar::NodeId).into_iter().collect(),
+                            ),
+                        ),
+                        false => (
+                            expand(group).count(),
+                            ExecutionValue::Count(usize::from(linked_hit)),
+                        ),
+                    };
+                    let case = format!("{degree} hit {linked_hit} exists {exists} {concurrent:?}");
+                    let (value, actual) = race_planned(&graph, read, concurrent).await;
+                    assert_eq!(value, expected, "{case}");
+                    assert_eq!(actual, outcome, "{case}");
+                    graph.db.close().await.unwrap();
+                },
+            )
+        })
+    });
+    futures::future::join_all(races).await;
+}
+
+/// Planned `ForEach` existence checks then edge inserts, each frame binding
+/// the checked kind, so each resolves its own set and runs one execution of
+/// it: frames over small neighbourhoods depend on their decided nodes only,
+/// so they commit beside a create of another `Attribute`, and a frame over a
+/// hub past the bound takes the label row, so a request that mixes both
+/// conflicts with it, as does one with the hub alone. The small frames' node
+/// marks stay in the mixed request whichever frame runs first, and the hub
+/// frame marks its first `NODE_ROWS` neighbours before it switches.
+#[tokio::test]
+async fn for_each_frames_mix_node_and_label_row_marks() {
+    use super::super::filter::ExecutionMarks;
+    use Outcome::{Committed, Conflict};
+    // Frames over the small neighbourhood (`false`) and the hub (`true`).
+    type Case = (&'static [bool], fn(&[u64], &[u64]) -> Concurrent, Outcome);
+    let cases: [Case; 8] = [
+        (
+            &[false, false],
+            |_, _| Concurrent::CreateUnrelated,
+            Committed,
+        ),
+        (&[true], |_, _| Concurrent::CreateUnrelated, Conflict),
+        (&[false, true], |_, _| Concurrent::CreateUnrelated, Conflict),
+        (&[true, false], |_, _| Concurrent::CreateUnrelated, Conflict),
+        (
+            &[true, false],
+            |small, _| Concurrent::Set(small[0], "title", "touched"),
+            Conflict,
+        ),
+        (
+            &[false, true],
+            |small, _| Concurrent::Set(small[0], "$label", "Note"),
+            Conflict,
+        ),
+        (
+            &[false, false],
+            |_, hub| Concurrent::Set(hub[0], "title", "touched"),
+            Committed,
+        ),
+        (
+            &[false, true],
+            |_, hub| Concurrent::Set(hub[0], "title", "touched"),
+            Conflict,
+        ),
+    ];
+    futures::future::join_all(cases.map(|(frames, concurrent, outcome)| async move {
+        let graph = fresh(DataScope::LegacyUnscoped).await;
+        let (small_group, small) = hub(&graph, 3, None).await;
+        let (big_group, big) = hub(&graph, ExecutionMarks::NODE_ROWS + 1, None).await;
+        // No frame checks for its kind, so links to it change no result.
+        let spare = create(&graph.db, graph.scope, "Attribute", Some("Z")).await;
+        let concurrent = concurrent(&small, &big);
+        let params = context::ParamBindings::default().with_value(
+            name("pairs"),
+            PropertyValue::Array(
+                frames
+                    .iter()
+                    .map(|big| {
+                        let from = if *big { big_group } else { small_group };
+                        PropertyValue::Object(
+                            [
+                                ("from".to_string(), PropertyValue::I64(from as i64)),
+                                ("kind".to_string(), PropertyValue::from("C")),
+                            ]
+                            .into_iter()
+                            .collect(),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+        let request = batch::write_batch()
+            .for_each_param(
+                "pairs",
+                batch::write_batch()
+                    .var_as(
+                        "found",
+                        traversal::g()
+                            .n(NodeRef::param("from"))
+                            .out(Some("LINK"))
+                            .where_(Predicate::eq(
+                                "kind",
+                                PropertyInput::Expr(Expr::param("kind")),
+                            ))
+                            .limit(1)
+                            .id(),
+                    )
+                    .var_as(
+                        "linked",
+                        traversal::g().n(NodeRef::param("from")).add_e(
+                            "LINK",
+                            NodeRef::id(spare),
+                            Vec::<(String, PropertyInput)>::new(),
+                        ),
+                    ),
+            )
+            .returning(["found"]);
+        let mut ctx = run_planned_write(&graph.db, &request, params).await;
+        concurrent.commit(&graph.db, graph.scope).await;
+        let actual = match ctx.commit_request_write_scope().await {
+            Ok(()) => Committed,
+            Err(error) if error.is_transaction_conflict() => Conflict,
+            Err(error) => panic!("unexpected commit error: {error}"),
+        };
+        assert_eq!(actual, outcome, "{frames:?} {concurrent:?}");
+        graph.db.close().await.unwrap();
+    }))
+    .await;
+}
