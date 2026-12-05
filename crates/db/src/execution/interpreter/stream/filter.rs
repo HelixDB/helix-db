@@ -20,7 +20,11 @@
 //! label row decides adds its own node row to the transaction's dependencies
 //! instead (see [`LabelDependency`]). A concurrent create or delete of an
 //! unrelated node of the label therefore no longer aborts the request, while
-//! any change to a decided node's label still does.
+//! any change to a decided node's label still does. Such a request also reads
+//! each label's row at most once for all its sets, `ForEach` frames included,
+//! until it writes a node of the label (see
+//! [`PreparedMemberships`](super::PreparedMemberships)): under constant
+//! creates the row carries unresolved merge operands that every read decodes.
 
 use std::sync::Arc;
 
@@ -70,8 +74,9 @@ pub(in crate::execution::interpreter) enum OutsideMatches {
     Reject,
     /// Label nodes fail; nodes of other labels evaluate the predicate.
     Evaluate {
-        /// Every node carrying the membership label.
-        label_nodes: roaring::RoaringTreemap,
+        /// Every node carrying the membership label, shared in a write
+        /// transaction by every set of the label.
+        label_nodes: Arc<roaring::RoaringTreemap>,
     },
 }
 
@@ -288,7 +293,9 @@ impl<'db> ExecutionContext<'db> {
     /// `access::SharedIndexReads`), so parallel steps cannot multiply them.
     ///
     /// A write transaction reads label rows without their dependency (see
-    /// [`LabelDependency`]); every other read keeps its dependency.
+    /// [`LabelDependency`]), and an `Evaluate` policy there reuses the label
+    /// row an earlier set of its label read; every other read keeps its
+    /// dependency.
     async fn prepare_index_membership(
         &self,
         plan: &exec::ExecNodeIndexMembershipPlan,
@@ -311,17 +318,22 @@ impl<'db> ExecutionContext<'db> {
                         ir::NodeMembershipOutsideLabel::Reject => {
                             Ok((OutsideMatches::Reject, LabelDependency::Row))
                         }
-                        ir::NodeMembershipOutsideLabel::Evaluate => self
-                            .label_domain(label, label_dependency)
-                            .await
-                            .map(|label_nodes| {
-                                (
-                                    OutsideMatches::Evaluate {
-                                        label_nodes: label_nodes.into_unbudgeted(),
-                                    },
-                                    label_dependency,
-                                )
-                            }),
+                        ir::NodeMembershipOutsideLabel::Evaluate => {
+                            let label_nodes = match (
+                                label_dependency,
+                                self.prepared_memberships.label_nodes(label),
+                            ) {
+                                (LabelDependency::CandidateRows, Some(label_nodes)) => label_nodes,
+                                (LabelDependency::CandidateRows | LabelDependency::Row, _) => {
+                                    Arc::new(
+                                        self.label_domain(label, label_dependency)
+                                            .await?
+                                            .into_unbudgeted(),
+                                    )
+                                }
+                            };
+                            Ok((OutsideMatches::Evaluate { label_nodes }, label_dependency))
+                        }
                     }
                 };
                 futures::try_join!(self.node_secondary_set_bitmap(set), outside).map(
@@ -371,6 +383,11 @@ impl<'db> ExecutionContext<'db> {
         label: &str,
         dependency: LabelDependency,
     ) -> Result<bitmap::Bitmap> {
+        #[cfg(test)]
+        self.db
+            .inner
+            .label_domain_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match dependency {
             LabelDependency::Row => {
                 self.lookup_equality_index_set(

@@ -662,7 +662,7 @@ fn label_decided_names_exactly_the_nodes_label_rows_decide() {
         label_dependency,
     };
     let evaluate_outside = || OutsideMatches::Evaluate {
-        label_nodes: [1, 2].into_iter().collect(),
+        label_nodes: std::sync::Arc::new([1, 2].into_iter().collect()),
     };
     let rows = [
         row(1),
@@ -708,6 +708,214 @@ fn label_decided_names_exactly_the_nodes_label_rows_decide() {
     ] {
         assert_eq!(decided(&prepared, plan), expected, "{prepared:?}");
     }
+}
+
+/// `kind == value` over the `Attribute.kind` index under `Evaluate`.
+fn kind_outside(value: &str) -> exec::ExecOp {
+    membership(kind_equality(literal(value)), Predicate::eq("kind", value))
+}
+
+/// Every set of a label in one write transaction decides from one read of
+/// the label row, until the transaction writes a node of the label; read
+/// requests read it per set as before. Results match the read request.
+#[tokio::test]
+async fn write_sets_of_a_label_share_one_label_row_read() {
+    let graph = fresh(DataScope::LegacyUnscoped).await;
+    let input = [graph.kind_a, graph.note, graph.kind_b, graph.bystander];
+    let mut snapshot = ExecutionContext::new(&graph.db, context::ParamBindings::default());
+    snapshot.enable_request_read_view().await.unwrap();
+    let mut expected = Vec::new();
+    let labels = label_reads(&graph.db);
+    for value in ["A", "B", "C"] {
+        let ExecutionValue::Stream(kept) = snapshot
+            .execute_op(&kind_outside(value), ExecutionValue::Stream(rows(&input)))
+            .await
+            .unwrap()
+        else {
+            panic!("membership streams its rows");
+        };
+        expected.push(row_ids(kept));
+    }
+    snapshot.close_request_read_view().unwrap();
+    assert_eq!(
+        label_reads(&graph.db) - labels,
+        3,
+        "one read per read-request set"
+    );
+    assert_eq!(
+        expected,
+        [
+            vec![graph.kind_a, graph.bystander],
+            vec![graph.note, graph.kind_b],
+            vec![],
+        ]
+    );
+
+    let mut ctx = write_context(&graph.db, graph.scope);
+    ctx.enable_request_write_scope().await.unwrap();
+    let run = async |ctx: &mut ExecutionContext<'_>, value: &str| {
+        let (labels, resolves) = (label_reads(&graph.db), resolved(&graph.db));
+        let ExecutionValue::Stream(kept) = ctx
+            .execute_op(&kind_outside(value), ExecutionValue::Stream(rows(&input)))
+            .await
+            .unwrap()
+        else {
+            panic!("membership streams its rows");
+        };
+        (
+            row_ids(kept),
+            label_reads(&graph.db) - labels,
+            resolved(&graph.db) - resolves,
+        )
+    };
+    // The first set reads the label row; the others reuse it.
+    for ((value, kept), reads) in ["A", "B", "C"].into_iter().zip(expected).zip([1, 0, 0]) {
+        assert_eq!(run(&mut ctx, value).await, (kept, reads, 1), "{value}");
+    }
+    // Creating a node of another label keeps it; one of the label forgets it.
+    for (label, value, reads) in [("Note", "D", 0), ("Attribute", "E", 1)] {
+        mutate(&mut ctx, add_node(label, None), &[]).await;
+        assert_eq!(
+            run(&mut ctx, value).await,
+            (Vec::new(), reads, 1),
+            "{label}"
+        );
+    }
+    ctx.abort_request_write_scope();
+    graph.db.close().await.unwrap();
+}
+
+/// A set that reuses a label row another set read marks the nodes it
+/// decides itself.
+#[tokio::test]
+async fn sets_reusing_a_label_row_mark_their_own_nodes() {
+    let cases: [Race; 2] = [
+        (|_| Concurrent::CreateUnrelated, Outcome::Committed),
+        (|graph| Concurrent::Delete(graph.kind_a), Outcome::Conflict),
+    ];
+    for (concurrent, outcome) in cases {
+        let graph = fresh(DataScope::LegacyUnscoped).await;
+        let concurrent = concurrent(&graph);
+        let mut ctx = write_context(&graph.db, graph.scope);
+        ctx.enable_request_write_scope().await.unwrap();
+        let labels = label_reads(&graph.db);
+        ctx.execute_op(
+            &kind_outside("C"),
+            ExecutionValue::Stream(rows(&[graph.note])),
+        )
+        .await
+        .unwrap();
+        let ExecutionValue::Stream(kept) = ctx
+            .execute_op(
+                &evaluate_outside(),
+                ExecutionValue::Stream(rows(&[graph.kind_a, graph.note, graph.kind_b])),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("membership streams its rows");
+        };
+        assert_eq!(label_reads(&graph.db) - labels, 1);
+        assert_eq!(row_ids(kept), [graph.note, graph.kind_b]);
+        concurrent.commit(&graph.db, graph.scope).await;
+        assert_eq!(finish(&mut ctx).await, outcome, "{concurrent:?}");
+        graph.db.close().await.unwrap();
+    }
+}
+
+/// Planned `ForEach` existence checks, one index set per frame, read the
+/// label row once for the request and keep the read request's results.
+#[tokio::test]
+async fn for_each_existence_checks_read_the_label_row_once() {
+    let graph = fresh(DataScope::LegacyUnscoped).await;
+    let group = create(&graph.db, graph.scope, "Group", None).await;
+    for neighbor in [graph.kind_a, graph.note, graph.kind_b] {
+        test_support::add_edge(&graph.db, group, neighbor, "LINK").await;
+    }
+    let check = || {
+        traversal::g()
+            .n(NodeRef::id(group))
+            .out(Some("LINK"))
+            .where_(Predicate::eq(
+                "kind",
+                PropertyInput::Expr(Expr::param("kind")),
+            ))
+            .limit(1)
+            .id()
+    };
+    let frames = ["A", "B", "C", "A"];
+    let params = context::ParamBindings::default().with_value(
+        name("pairs"),
+        PropertyValue::Array(
+            frames
+                .iter()
+                .map(|kind| {
+                    PropertyValue::Object(
+                        [("kind".to_string(), PropertyValue::from(*kind))]
+                            .into_iter()
+                            .collect(),
+                    )
+                })
+                .collect(),
+        ),
+    );
+    let planner = graph.db.planner_context(params.clone());
+    let write = planning::plan_write_batch(
+        &batch::write_batch()
+            .for_each_param("pairs", batch::write_batch().var_as("found", check()))
+            .returning(["found"]),
+        &planner,
+    )
+    .unwrap();
+    let read = planning::plan_read_batch(
+        &batch::read_batch()
+            .for_each_param("pairs", batch::read_batch().var_as("found", check()))
+            .returning(["found"]),
+        &planner,
+    )
+    .unwrap();
+    let shape = format!("{write:?}");
+    assert!(shape.contains("IndexMembership"), "{shape}");
+    let mut values = Vec::new();
+    for (plan, write_scope, expected_label_reads) in
+        [(&read, false, frames.len()), (&write, true, 1)]
+    {
+        let mut ctx = ExecutionContext::new(&graph.db, params.clone());
+        match write_scope {
+            true => ctx.enable_request_write_scope().await.unwrap(),
+            false => ctx.enable_request_read_view().await.unwrap(),
+        }
+        let (labels, resolves) = (label_reads(&graph.db), resolved(&graph.db));
+        ctx.execute_steps(
+            plan.steps(),
+            plan.execution_order(),
+            plan.root(),
+            plan.execution_program(),
+        )
+        .await
+        .unwrap();
+        values.push(
+            ctx.finish(plan.root(), &exec::ExecutableReturns::None)
+                .unwrap()
+                .last,
+        );
+        assert_eq!(
+            label_reads(&graph.db) - labels,
+            expected_label_reads,
+            "write {write_scope}"
+        );
+        assert_eq!(
+            resolved(&graph.db) - resolves,
+            frames.len(),
+            "write {write_scope}"
+        );
+        match write_scope {
+            true => ctx.abort_request_write_scope(),
+            false => ctx.close_request_read_view().unwrap(),
+        }
+    }
+    assert_eq!(values[0], values[1]);
+    graph.db.close().await.unwrap();
 }
 
 /// Label rows read without a dependency still show the transaction's own
