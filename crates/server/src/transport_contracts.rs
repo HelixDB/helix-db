@@ -919,7 +919,9 @@ async fn failure_classes_map_to_the_documented_http_and_grpc_statuses() {
             class: QueryFailureClass::InvalidRequest,
             error: || {
                 QueryServiceError::Db(HelixDbError::Evaluation(
-                    db::error::EvaluationError::ZeroDivisor,
+                    db::error::EvaluationError::ZeroDivisor {
+                        operation: db::error::DivisionOperation::Division,
+                    },
                 ))
             },
             http_status: StatusCode::BAD_REQUEST,
@@ -1112,6 +1114,11 @@ async fn runtime_type_and_arithmetic_errors_are_client_errors() {
             count_where(Expr::prop("iv").modulo(Expr::val(0_i64))),
             "arithmetic_error",
             "Query error: mod expression has a zero divisor",
+        ),
+        (
+            count_where(Expr::prop("iv").div_expr(Expr::val(0_i64))),
+            "arithmetic_error",
+            "Query error: div expression has a zero divisor",
         ),
         (
             QueryRequest::read(

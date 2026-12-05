@@ -3,7 +3,9 @@ use helix_planner::ir;
 
 use super::super::{stream, ExecutionContext, ExecutionRow, ExecutionValue};
 use crate::encoding::property::property_value::PropertyValue as DbPropertyValue;
-use crate::error::{EvaluationError, EvaluationOperand, HelixDbError, IntegerOperation, Result};
+use crate::error::{
+    EvaluationError, EvaluationOperand, FloatOperation, HelixDbError, IntegerOperation, Result,
+};
 
 impl<'db> ExecutionContext<'db> {
     pub(super) fn with_sack(
@@ -69,9 +71,21 @@ fn add_sack_value(
     value: &DbPropertyValue,
 ) -> Result<DbPropertyValue> {
     let Some(sack) = sack else {
-        return numeric_sack_value(value)
-            .map(|_| value.clone())
-            .ok_or_else(|| non_numeric_sack_error(EvaluationOperand::SackProperty, value));
+        // The first value starts the sum, so it must be finite like every
+        // later addend: a stored infinity or NaN fails here too.
+        return match numeric_sack_value(value) {
+            Some(number) if !number.as_f64().is_finite() => {
+                Err(EvaluationError::NonFiniteOperand {
+                    operation: FloatOperation::SackAdd,
+                }
+                .into())
+            }
+            Some(_) => Ok(value.clone()),
+            None => Err(non_numeric_sack_error(
+                EvaluationOperand::SackProperty,
+                value,
+            )),
+        };
     };
     match (numeric_sack_value(sack), numeric_sack_value(value)) {
         (Some(SackNumber::I64(left)), Some(SackNumber::I64(right))) => left
@@ -83,7 +97,25 @@ fn add_sack_value(
                 }
                 .into()
             }),
-        (Some(left), Some(right)) => Ok(DbPropertyValue::F64(left.as_f64() + right.as_f64())),
+        // Like native `add`, a stored infinity or NaN, or a sum past the
+        // `f64` range, fails rather than yield a value JSON cannot carry.
+        (Some(left), Some(right)) => {
+            let (left, right) = (left.as_f64(), right.as_f64());
+            if !(left.is_finite() && right.is_finite()) {
+                return Err(EvaluationError::NonFiniteOperand {
+                    operation: FloatOperation::SackAdd,
+                }
+                .into());
+            }
+            let sum = left + right;
+            if !sum.is_finite() {
+                return Err(EvaluationError::NonFiniteResult {
+                    operation: FloatOperation::SackAdd,
+                }
+                .into());
+            }
+            Ok(DbPropertyValue::F64(sum))
+        }
         (None, _) => Err(non_numeric_sack_error(EvaluationOperand::CurrentSack, sack)),
         (_, None) => Err(non_numeric_sack_error(
             EvaluationOperand::SackProperty,
@@ -193,7 +225,53 @@ mod tests {
                 },
                 "sack_add property must be numeric, got String",
             ),
-        ] {
+        ]
+        .into_iter()
+        .chain(std::iter::once((
+            Some(DbPropertyValue::F64(f64::MAX)),
+            DbPropertyValue::F64(f64::MAX),
+            EvaluationError::NonFiniteResult {
+                operation: FloatOperation::SackAdd,
+            },
+            "sack_add result is not a finite number",
+        )))
+        .chain(
+            // A stored infinity or NaN fails as either addend, and as the
+            // first value of an unset sack.
+            [
+                (
+                    Some(DbPropertyValue::I64(1)),
+                    DbPropertyValue::F64(f64::INFINITY),
+                ),
+                (
+                    Some(DbPropertyValue::F64(f64::NAN)),
+                    DbPropertyValue::I64(1),
+                ),
+                (
+                    Some(DbPropertyValue::F32(f64::NEG_INFINITY)),
+                    DbPropertyValue::F64(1.0),
+                ),
+                // `inf + -inf` and `1 + NaN` read the operand first.
+                (
+                    Some(DbPropertyValue::F64(f64::INFINITY)),
+                    DbPropertyValue::F64(f64::NEG_INFINITY),
+                ),
+                (None, DbPropertyValue::F64(f64::INFINITY)),
+                (None, DbPropertyValue::F64(f64::NEG_INFINITY)),
+                (None, DbPropertyValue::F64(f64::NAN)),
+                (None, DbPropertyValue::F32(f64::INFINITY)),
+            ]
+            .map(|(sack, value)| {
+                (
+                    sack,
+                    value,
+                    EvaluationError::NonFiniteOperand {
+                        operation: FloatOperation::SackAdd,
+                    },
+                    "sack_add operand is not a finite number",
+                )
+            }),
+        ) {
             let error = add_sack_value(sack.as_ref(), &value).unwrap_err();
             assert_eq!(error.to_string(), format!("Query error: {message}"));
             assert!(
@@ -201,5 +279,13 @@ mod tests {
                 "{message}"
             );
         }
+        assert_eq!(
+            add_sack_value(
+                Some(&DbPropertyValue::F64(f64::MAX)),
+                &DbPropertyValue::I64(0)
+            )
+            .unwrap(),
+            DbPropertyValue::F64(f64::MAX)
+        );
     }
 }

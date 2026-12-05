@@ -186,9 +186,9 @@ pub enum QueryErrorCode {
     /// for this data. Cypher reports the same condition with the same
     /// `type_error` category.
     TypeError,
-    /// Integer arithmetic failed at runtime: a zero divisor or a result
-    /// outside the signed 64-bit range. Cypher reports the same condition
-    /// with the same `arithmetic_error` category.
+    /// Arithmetic failed at runtime: a zero divisor, a result outside the
+    /// signed 64-bit range, or a native float that is not finite. Cypher
+    /// reports the same condition with the same `arithmetic_error` category.
     ArithmeticError,
     /// The operation requires a writer database handle.
     WriterModeRequired,
