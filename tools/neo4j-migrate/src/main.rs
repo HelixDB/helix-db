@@ -1,0 +1,341 @@
+//! `helix-neo4j-migrate`: live Neo4j to HelixDB migration.
+
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand};
+use helix_neo4j_migrate::cdc::ReplayConfig;
+use helix_neo4j_migrate::migrate::{self, Options, Outcome};
+use helix_neo4j_migrate::model::LabelPolicy;
+use helix_neo4j_migrate::sink::{Sink, SinkConfig};
+use helix_neo4j_migrate::snapshot::Tuning;
+use helix_neo4j_migrate::source::{Source, SourceConfig};
+use helix_neo4j_migrate::stats::{self, Stats};
+use helix_neo4j_migrate::value::VectorPolicy;
+use helix_neo4j_migrate::verify;
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Migrate a live Neo4j database into HelixDB (snapshot + CDC)"
+)]
+struct Cli {
+    #[command(flatten)]
+    conn: Conn,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args)]
+struct Conn {
+    /// Neo4j Bolt address, e.g. neo4j://host:7687 or host:7687.
+    #[arg(
+        long,
+        env = "NEO4J_URI",
+        default_value = "127.0.0.1:7687",
+        global = true
+    )]
+    neo4j_uri: String,
+    #[arg(long, env = "NEO4J_USER", default_value = "neo4j", global = true)]
+    neo4j_user: String,
+    #[arg(
+        long,
+        env = "NEO4J_PASSWORD",
+        default_value = "",
+        global = true,
+        hide_env_values = true
+    )]
+    neo4j_password: String,
+    #[arg(long, env = "NEO4J_DATABASE", default_value = "neo4j", global = true)]
+    neo4j_database: String,
+    /// Helix base URL (self-hosted server or Helix Cloud gateway).
+    #[arg(
+        long,
+        env = "HELIX_URL",
+        default_value = "http://127.0.0.1:8080",
+        global = true
+    )]
+    helix_url: String,
+    /// Helix Cloud API key.
+    #[arg(long, env = "HELIX_API_KEY", global = true, hide_env_values = true)]
+    helix_api_key: Option<String>,
+    /// Helix Cloud database id.
+    #[arg(long, env = "HELIX_DATABASE_ID", global = true)]
+    helix_database_id: Option<String>,
+    /// Gzip request bodies (Helix Cloud).
+    #[arg(long, env = "HELIX_GZIP", global = true)]
+    gzip: bool,
+    /// Name of this migration's checkpoint in Helix.
+    #[arg(
+        long,
+        env = "MIGRATION_STATE_KEY",
+        default_value = "neo4j",
+        global = true
+    )]
+    state_key: String,
+    /// Labels preferred as a node's single Helix label, in order.
+    #[arg(long, env = "LABEL_PRIORITY", value_delimiter = ',', global = true)]
+    label_priority: Vec<String>,
+    /// Helix label for Neo4j nodes without labels.
+    #[arg(long, env = "UNLABELED_LABEL", default_value = "Node", global = true)]
+    unlabeled_label: String,
+    /// Float lists at least this long are stored as f32 vectors (0 = off).
+    /// Off by default: properties a Neo4j vector index covers, and
+    /// `--vector-properties`, are vectors anyway. Fixed by the checkpoint.
+    #[arg(long, env = "VECTOR_MIN_DIMS", default_value_t = 0, global = true)]
+    vector_min_dims: usize,
+    /// `Label.property` pairs always stored as f32 vectors (Neo4j vector
+    /// indexes are added automatically). Fixed by the checkpoint.
+    #[arg(long, env = "VECTOR_PROPERTIES", value_delimiter = ',', global = true)]
+    vector_properties: Vec<String>,
+    /// Neo4j rows pulled per round trip. Each Bolt float costs about 56 bytes
+    /// in memory, so with embeddings, memory is about fetch-size x vector
+    /// size x 56 B x concurrency.
+    #[arg(long, env = "NEO4J_FETCH_SIZE", default_value_t = 200, global = true)]
+    fetch_size: usize,
+    /// Emit JSON logs.
+    #[arg(long, env = "LOG_JSON", global = true)]
+    log_json: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Snapshot, catch up on CDC, mirror indexes, and optionally keep tailing.
+    Run(RunArgs),
+    /// Compare counts and a sample of entities between Neo4j and Helix.
+    Verify {
+        #[arg(long, default_value_t = 1000)]
+        sample: usize,
+        /// Compare every node and relationship instead of a sample.
+        #[arg(long)]
+        full: bool,
+    },
+    /// Print the stored checkpoint.
+    Status,
+    /// After cutover (source read-only, replay stopped): make mirrored
+    /// uniqueness constraints unique in Helix.
+    Finalize,
+}
+
+#[derive(Args)]
+struct RunArgs {
+    /// Parallel id ranges (and Neo4j sessions).
+    #[arg(long, env = "CONCURRENCY", default_value_t = 16)]
+    concurrency: usize,
+    /// Internal ids per range.
+    #[arg(long, env = "RANGE_SIZE", default_value_t = 20_000)]
+    range_size: u64,
+    /// Target request size in bytes (keep under 2 MiB for Helix Cloud).
+    #[arg(long, env = "BATCH_BYTES", default_value_t = 8 << 20)]
+    batch_bytes: usize,
+    /// Most rows per request.
+    #[arg(long, env = "BATCH_ROWS", default_value_t = 2_000)]
+    batch_rows: usize,
+    /// Skip waiting for WAL durability on snapshot writes (self-hosted only;
+    /// checkpoints stay correct across Helix crashes). Replay is always durable.
+    #[arg(long, env = "FAST_BULK")]
+    fast_bulk: bool,
+    /// Offline mode: no CDC; the source must not change during the run.
+    #[arg(long, env = "NO_CDC")]
+    no_cdc: bool,
+    /// Keep replaying CDC after catching up, until SIGTERM / ctrl-c.
+    #[arg(long, env = "FOLLOW")]
+    follow: bool,
+    /// Most CDC events per replay transaction.
+    #[arg(long, env = "CDC_BATCH_EVENTS", default_value_t = 5_000)]
+    cdc_batch_events: usize,
+    /// Start a new checkpoint into a Helix database that already holds
+    /// migrated data (every range is reconciled instead of blindly written).
+    #[arg(long, env = "ALLOW_EXISTING_DATA")]
+    allow_existing_data: bool,
+    /// Do not create Helix counterparts of Neo4j's indexes and constraints.
+    #[arg(long, env = "NO_MIRROR_INDEXES")]
+    no_mirror_indexes: bool,
+}
+
+/// Exit status of a `run` stopped before the migration finished, so a
+/// Kubernetes Job restarts it instead of marking it complete.
+const EXIT_STOPPED: u8 = 75;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<ExitCode> {
+    let cli = Cli::parse();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,neo4rs=warn"));
+    match cli.conn.log_json {
+        true => tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(filter)
+            .init(),
+        false => tracing_subscriber::fmt().with_env_filter(filter).init(),
+    }
+    let conn = &cli.conn;
+    let concurrency = match &cli.command {
+        Command::Run(args) => args.concurrency,
+        Command::Verify { .. } | Command::Status | Command::Finalize => 4,
+    };
+    let sink = Sink::new(SinkConfig {
+        url: conn.helix_url.clone(),
+        api_key: conn.helix_api_key.clone(),
+        database_id: conn.helix_database_id.clone(),
+        gzip: conn.gzip,
+        timeout: helix_neo4j_migrate::lease::REQUEST_TIMEOUT,
+        retry_budget: Duration::from_secs(600),
+    })?;
+    let policy = LabelPolicy::new(conn.label_priority.clone(), conn.unlabeled_label.clone());
+    let vectors = conn.vector_properties.iter().try_fold(
+        VectorPolicy::new(conn.vector_min_dims),
+        |mut policy, pair| {
+            let Some((label, property)) = pair.split_once('.') else {
+                anyhow::bail!("--vector-properties takes Label.property, got `{pair}`");
+            };
+            policy.force(label.to_string(), property.to_string());
+            Ok(policy)
+        },
+    )?;
+    let source = || {
+        Source::connect(
+            SourceConfig {
+                uri: conn.neo4j_uri.clone(),
+                user: conn.neo4j_user.clone(),
+                password: conn.neo4j_password.clone(),
+                database: conn.neo4j_database.clone(),
+                fetch_size: conn.fetch_size,
+                max_connections: concurrency + 4,
+            },
+            vectors.clone(),
+        )
+    };
+    match cli.command {
+        Command::Run(args) => {
+            let stats = Arc::new(Stats::default());
+            let phase = Arc::new(std::sync::Mutex::new("starting"));
+            let reporter =
+                stats::spawn_reporter(stats.clone(), phase.clone(), Duration::from_secs(10));
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            tokio::spawn(async move {
+                let mut term =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .expect("installing the SIGTERM handler");
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+                tracing::info!("stop requested; finishing the current batch");
+                let _ = stop_tx.send(true);
+            });
+            let options = Options {
+                state_key: conn.state_key.clone(),
+                cdc: !args.no_cdc,
+                range_size: args.range_size,
+                tuning: Tuning {
+                    concurrency: args.concurrency,
+                    batch_bytes: args.batch_bytes,
+                    batch_rows: args.batch_rows,
+                    durable: !args.fast_bulk,
+                    checkpoint_every: Duration::from_secs(5),
+                },
+                replay: ReplayConfig {
+                    batch_events: args.cdc_batch_events,
+                    batch_bytes: args.batch_bytes,
+                    poll_interval: Duration::from_millis(200),
+                    follow: args.follow,
+                },
+                mirror_indexes: !args.no_mirror_indexes,
+                allow_existing_data: args.allow_existing_data,
+            };
+            let started = std::time::Instant::now();
+            let result = migrate::run(
+                source().await?,
+                sink,
+                policy,
+                options,
+                stats.clone(),
+                phase.clone(),
+                stop_rx,
+            )
+            .await;
+            stats.report("final", &mut (started, [0; 4]));
+            reporter.abort();
+            match result? {
+                Outcome::Finished => Ok(ExitCode::SUCCESS),
+                Outcome::Stopped => {
+                    tracing::warn!(
+                        status = EXIT_STOPPED,
+                        "stopped before the migration finished; run again to resume"
+                    );
+                    Ok(ExitCode::from(EXIT_STOPPED))
+                }
+            }
+        }
+        Command::Verify { sample, full } => {
+            let mut source = source().await?;
+            // Convert exactly as the migration did: the checkpoint's policies,
+            // else what a new run would store.
+            let policy = match migrate::load_state(&sink, &conn.state_key).await? {
+                Some((state, _)) => {
+                    source.set_vectors(state.vectors);
+                    state.labels
+                }
+                None => {
+                    source.force_index_vectors(&source.discover().await?.indexes);
+                    policy
+                }
+            };
+            let node_id_end = source.node_id_end().await?;
+            let scope = match full {
+                true => verify::Scope::Full,
+                false => verify::Scope::Sample(sample),
+            };
+            let report = verify::run(&source, &sink, &policy, node_id_end, scope).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            anyhow::ensure!(report.ok(), "verification found differences");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Finalize => {
+            let source = source().await?;
+            helix_neo4j_migrate::indexes::finalize(&sink, &source.discover().await?.indexes)
+                .await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Status => {
+            let lease = sink
+                .send(
+                    &helix_neo4j_migrate::requests::read_lease(&conn.state_key),
+                    false,
+                )
+                .await?;
+            let dead_letters = sink
+                .send(
+                    &helix_neo4j_migrate::requests::count_nodes(
+                        helix_neo4j_migrate::requests::REJECTED_LABEL,
+                    ),
+                    false,
+                )
+                .await?["count"]
+                .clone();
+            let Some((state, cursor)) = migrate::load_state(&sink, &conn.state_key).await? else {
+                println!("no migration checkpoint `{}`", conn.state_key);
+                return Ok(ExitCode::SUCCESS);
+            };
+            // Exact replay lag: CDC events after the stored cursor (capped).
+            let pending = match &cursor {
+                Some(cursor) => Some(source().await?.cdc_pending(cursor, 1_000_000).await?),
+                None => None,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "state": state,
+                    "cdc_cursor": cursor,
+                    "pending_cdc_events": pending,
+                    "owner": lease["lease"][0]["owner"],
+                    "heartbeat_ms": lease["heartbeat"][0]["heartbeat_ms"],
+                    "dead_letters": dead_letters,
+                }))?
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
