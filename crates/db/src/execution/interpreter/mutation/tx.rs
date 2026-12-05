@@ -206,15 +206,9 @@ impl<'db> ExecutionContext<'db> {
         active: &ActiveWriteTx,
         node_ids: &[u64],
     ) -> Result<Vec<bool>> {
-        active.index_context.admit_existence_reads(node_ids.len())?;
         let existing = self
-            .observe_node_existence(&active.txn, node_ids.iter().copied())
+            .observe_node_existence(&active.txn, &active.index_context, node_ids.iter().copied())
             .await?;
-        active.index_context.record_existence_reads(
-            node_ids
-                .iter()
-                .map(|node_id| (*node_id, existing.contains(*node_id))),
-        );
         Ok(node_ids
             .iter()
             .map(|node_id| existing.contains(*node_id))
@@ -1143,8 +1137,7 @@ mod additional_tests {
             let mut scope = context.take_or_begin_write_scope().await.unwrap();
             scope
                 .index_context
-                .property_writes
-                .stage(
+                .stage_property_row(
                     &scope.txn,
                     context.tenant_scope,
                     entity,

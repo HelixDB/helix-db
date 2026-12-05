@@ -271,7 +271,7 @@ impl ExecutionContext<'_> {
                 scope
                     .index_context
                     .maintain_graph_indexes(transition, self.row_memory.as_ref())?;
-                scope.index_context.property_writes.stage(
+                scope.index_context.stage_property_row(
                     &scope.txn,
                     self.tenant_scope,
                     entity,
@@ -390,7 +390,7 @@ impl ExecutionContext<'_> {
         }
         let scope = self.take_or_begin_write_scope().await?;
         let existing = self
-            .observe_node_existence(&scope.txn, ids.iter().copied())
+            .observe_node_existence(&scope.txn, &scope.index_context, ids.iter().copied())
             .await?;
         ids.iter().try_for_each(|id| existing.require(*id))?;
         self.finish_write_scope(scope).await?;
