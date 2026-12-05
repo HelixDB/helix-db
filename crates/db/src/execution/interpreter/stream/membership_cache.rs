@@ -73,7 +73,10 @@ pub(in crate::execution::interpreter) struct PreparedMemberships {
     sets: Vec<(exec::ExecNodeMembershipSet, Arc<PreparedIndexMembership>)>,
     /// Label bitmaps write-transaction sets read, shared by every set of the
     /// label.
-    labels: Vec<(ir::NonEmptyString, Arc<crate::query_resources::bitmap::Bitmap>)>,
+    labels: Vec<(
+        ir::NonEmptyString,
+        Arc<crate::query_resources::bitmap::Bitmap>,
+    )>,
 }
 
 impl PreparedMemberships {
@@ -712,7 +715,7 @@ mod tests {
             cache.forget_writes(&writes(nodes_written, properties));
             assert_eq!(
                 cache.label_nodes(&item).map(|kept| Arc::as_ptr(&kept)),
-                kept.then(|| Arc::as_ptr(&nodes)),
+                kept.then_some(Arc::as_ptr(&nodes)),
                 "{nodes_written:?} {properties:?}"
             );
             cache.clear();
