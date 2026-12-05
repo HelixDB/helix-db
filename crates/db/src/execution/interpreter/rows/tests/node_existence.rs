@@ -15,7 +15,8 @@ async fn simple_label_matches_validate_existence_in_pattern_completion() {
     .unwrap();
     let mut observations = Vec::new();
     for (text, expected, passes) in [
-        ("MATCH (n:Measured) RETURN count(*)", 1027, 1),
+        // A plain count reads the label bitmap's cardinality instead.
+        ("MATCH (n:Measured) RETURN count(id(n))", 1027, 1),
         ("MATCH (n:Measured) RETURN sum(n.key)", 1027 * 1028 / 2, 2),
     ] {
         let plan = r::plan(

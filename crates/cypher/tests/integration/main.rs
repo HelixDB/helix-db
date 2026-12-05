@@ -10,6 +10,7 @@ mod frontend;
 mod graph_bindings;
 mod grouping;
 mod input_windows;
+mod native_counts;
 mod ordering;
 mod ordering_aliases;
 mod pattern_scopes;
