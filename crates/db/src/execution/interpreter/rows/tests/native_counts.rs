@@ -1,5 +1,6 @@
-//! A lowered count's native program runs under the request's deadline and row
-//! budget, like the row-mode MATCH it replaces.
+//! A lowered count's native program runs under the request's deadline, like the
+//! row-mode MATCH it replaces, but outside its row budget, like the same count
+//! on the native frontend.
 use super::super::*;
 use crate::execution::interpreter::test_support;
 use helix_planner::context;

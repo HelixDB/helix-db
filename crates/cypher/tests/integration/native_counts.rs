@@ -285,10 +285,9 @@ fn constrained_endpoints_anchor_on_the_cheaper_side() {
         while let exec::ExecCountCursorPlan::IndexMembership { input, .. }
         | exec::ExecCountCursorPlan::Expand { input, .. } = cursor
         {
-            walked = match cursor {
-                exec::ExecCountCursorPlan::Expand { plan, .. } => Some(plan.direction),
-                _ => walked,
-            };
+            if let exec::ExecCountCursorPlan::Expand { plan, .. } = cursor {
+                walked = Some(plan.direction);
+            }
             cursor = input;
         }
         assert!(
