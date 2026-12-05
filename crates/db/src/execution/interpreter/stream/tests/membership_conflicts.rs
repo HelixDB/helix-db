@@ -3,7 +3,7 @@
 //! A membership that decides nodes from `$label` rows inside a write
 //! transaction depends on each decided node's row, not on the whole label
 //! row, up to `ExecutionMarks::NODE_ROWS` decisions per execution and
-//! `MarkedNodes::MAX_NODES` distinct nodes per transaction. A
+//! `MembershipMarks::MAX_NODES` distinct nodes per transaction. A
 //! concurrent commit that creates, deletes, or updates another node of the
 //! label leaves the transaction free to commit, unless it writes an index
 //! value the set read (creating another node with the matched value conflicts
@@ -407,39 +407,43 @@ async fn label_set_memberships_depend_on_decided_nodes_not_the_label_row() {
     .await;
 }
 
-/// Decides `input` with the membership `op` in one execution, eagerly or
-/// row by row through a pull cursor, and returns the kept node IDs. Every
-/// input row must be decided without evaluating the predicate.
+/// How one execution of a membership runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Execution {
+    /// The eager operator over a materialised stream.
+    Eager,
+    /// A pull cursor, deciding growing batches (1, 2, 4, ..., 256 rows).
+    Cursor,
+}
+
+/// Decides `input` with the membership `op` in one execution, and returns
+/// the kept node IDs.
 async fn decide_once(
     ctx: &mut ExecutionContext<'_>,
     op: &exec::ExecOp,
     input: &[u64],
-    eager: bool,
+    execution: Execution,
 ) -> Vec<u64> {
-    use super::super::filter::{MembershipCursor, RowDecision};
     let exec::ExecOp::IndexMembership { plan } = op else {
         unreachable!("membership helpers build memberships");
     };
-    if eager {
-        let ExecutionValue::Stream(kept) = ctx
-            .execute_op(op, ExecutionValue::Stream(rows(input)))
-            .await
-            .unwrap()
-        else {
-            panic!("membership streams its rows");
-        };
-        return row_ids(kept);
-    }
-    let mut cursor = MembershipCursor::default();
-    let mut kept = Vec::new();
-    for row in rows(input) {
-        match cursor.decide(ctx, plan, &row).await.unwrap() {
-            RowDecision::Keep => kept.extend(row_ids(vec![row])),
-            RowDecision::Drop => {}
-            RowDecision::Evaluate(_) => panic!("{row:?} is decided by the set"),
+    match execution {
+        Execution::Eager => {
+            let ExecutionValue::Stream(kept) = ctx
+                .execute_op(op, ExecutionValue::Stream(rows(input)))
+                .await
+                .unwrap()
+            else {
+                panic!("membership streams its rows");
+            };
+            row_ids(kept)
         }
+        Execution::Cursor => row_ids(
+            super::super::super::pull::retain_membership(ctx, plan, rows(input))
+                .await
+                .unwrap(),
+        ),
     }
-    kept
 }
 
 /// [`ExecutionMarks::after`] keeps node rows through exactly
@@ -485,15 +489,16 @@ fn execution_marks_switch_to_label_rows_past_the_bound() {
 /// read does. The eager operator counts its materialised stream first and,
 /// past the bound, marks no node row at all, so a raw put of a decided
 /// node's row, which no label row sees, commits beside it. A pull cursor
-/// cannot count ahead: it marks the first `NODE_ROWS` nodes and keeps those
-/// marks when it switches, so the same put conflicts.
+/// cannot count ahead: it marks the nodes of its batches within the bound
+/// and keeps those marks when it switches, so the same put conflicts.
 ///
 /// A stream far past the bound fits a budget that could never hold one
 /// read-set key per node, and releases every reservation when its
-/// transaction ends.
+/// transaction ends. Under the budget the cursor pulls one row per batch.
 #[tokio::test]
 async fn executions_past_the_node_row_bound_depend_on_the_label_row() {
     use super::super::filter::ExecutionMarks;
+    use Execution::{Cursor, Eager};
     use Outcome::{Committed, Conflict};
     const ABSENT: u64 = 1 << 40;
     const BOUND: usize = ExecutionMarks::NODE_ROWS;
@@ -503,26 +508,51 @@ async fn executions_past_the_node_row_bound_depend_on_the_label_row() {
     // Well above the ledger of `NODE_ROWS` keys, far below one key per node
     // of the largest stream.
     const HELD: usize = 512 << 10;
-    // Decided nodes, then the outcomes beside a create of another label node
-    // and beside a raw put of the second decided node's row, eager and
-    // through a cursor.
-    let cases: [(usize, [[Outcome; 2]; 2]); 4] = [
-        (BOUND - 1, [[Committed, Conflict]; 2]),
-        (BOUND, [[Committed, Conflict]; 2]),
-        (BOUND + 1, [[Conflict, Committed], [Conflict, Conflict]]),
-        (640 * BOUND, [[Conflict, Committed], [Conflict, Conflict]]),
+    // Decided nodes, then per execution the outcomes beside a create of
+    // another label node and beside a raw put of the second decided node's
+    // row.
+    type Case = (usize, [(Execution, [Outcome; 2]); 2]);
+    let cases: [Case; 4] = [
+        (
+            BOUND - 1,
+            [
+                (Eager, [Committed, Conflict]),
+                (Cursor, [Committed, Conflict]),
+            ],
+        ),
+        (
+            BOUND,
+            [
+                (Eager, [Committed, Conflict]),
+                (Cursor, [Committed, Conflict]),
+            ],
+        ),
+        (
+            BOUND + 1,
+            [
+                (Eager, [Conflict, Committed]),
+                (Cursor, [Conflict, Conflict]),
+            ],
+        ),
+        (
+            640 * BOUND,
+            [
+                (Eager, [Conflict, Committed]),
+                (Cursor, [Conflict, Conflict]),
+            ],
+        ),
     ];
-    let races = cases.into_iter().flat_map(|(decided, outcomes)| {
-        [(true, outcomes[0]), (false, outcomes[1])]
+    let races = cases.into_iter().flat_map(|(decided, executions)| {
+        executions
             .into_iter()
-            .flat_map(move |(eager, outcomes)| {
+            .flat_map(move |(execution, outcomes)| {
                 [
                     (Concurrent::CreateUnrelated, outcomes[0]),
                     (Concurrent::PutRow(ABSENT + 1), outcomes[1]),
                 ]
-                .map(move |(concurrent, outcome)| (decided, eager, concurrent, outcome))
+                .map(move |(concurrent, outcome)| (decided, execution, concurrent, outcome))
             })
-            .map(|(decided, eager, concurrent, outcome)| async move {
+            .map(|(decided, execution, concurrent, outcome)| async move {
                 let graph = fresh(DataScope::LegacyUnscoped).await;
                 // `labels()` decides every node from the label row: `kind_a`
                 // is kept, the absent nodes dropped.
@@ -533,9 +563,9 @@ async fn executions_past_the_node_row_bound_depend_on_the_label_row() {
                 let mut ctx = write_context(&graph.db, graph.scope);
                 ctx.row_memory = Some(budget.clone());
                 ctx.enable_request_write_scope().await.unwrap();
-                let case = format!("{decided} eager {eager} {concurrent:?}");
+                let case = format!("{decided} {execution:?} {concurrent:?}");
                 assert_eq!(
-                    decide_once(&mut ctx, &labels(), &input, eager).await,
+                    decide_once(&mut ctx, &labels(), &input, execution).await,
                     [graph.kind_a],
                     "{case}"
                 );
@@ -554,10 +584,11 @@ async fn executions_past_the_node_row_bound_depend_on_the_label_row() {
 /// Node marks are charged to the request budget, never dropped: a budget
 /// too small for a transaction's marks fails the request with the memory
 /// limit before it can commit. Each cursor stays within its execution's
-/// bound, so only their sum outgrows the budget.
+/// bound, so only their sum outgrows the budget. Under a budget a cursor
+/// decides one row per batch, as this one does.
 #[tokio::test]
 async fn node_marks_are_charged_to_the_request_budget() {
-    use super::super::filter::{ExecutionMarks, MarkedNodes};
+    use super::super::filter::{ExecutionMarks, MembershipMarks};
     const ABSENT: u64 = 1 << 40;
     // Below the ledger of `MAX_NODES` keys.
     const TINY: usize = 64 << 10;
@@ -571,16 +602,21 @@ async fn node_marks_are_charged_to_the_request_budget() {
     };
     let mut decided = 0;
     let error = 'executions: {
-        for execution in 0..MarkedNodes::MAX_NODES / ExecutionMarks::NODE_ROWS {
+        for execution in 0..MembershipMarks::MAX_NODES / ExecutionMarks::NODE_ROWS {
             let mut cursor = super::super::filter::MembershipCursor::default();
             let first = ABSENT + (execution * ExecutionMarks::NODE_ROWS) as u64;
             for row in rows(&Vec::from_iter(
                 first..first + ExecutionMarks::NODE_ROWS as u64,
             )) {
-                if let Err(error) = cursor.decide(&mut ctx, plan, &row).await {
+                let mut batch = Vec::new();
+                if let Err(error) = cursor
+                    .decide_batch(&mut ctx, plan, vec![row], &mut batch)
+                    .await
+                {
+                    assert!(batch.is_empty(), "a row whose marks failed is not decided");
                     break 'executions error;
                 }
-                decided += 1;
+                decided += batch.len();
             }
         }
         panic!("a budget below the bound fails the marks");
@@ -600,17 +636,19 @@ async fn node_marks_are_charged_to_the_request_budget() {
 /// forgotten set, or evicted entry is) share it, so they mark their label
 /// rows once the transaction's nodes together pass it, while nodes decided
 /// again, in one stream or by another set, count once against it. A set that
-/// falls back to its label rows leaves its nodes unmarked, so a later set
-/// that decides them within the bound still marks their rows: a raw put of
-/// such a node's row, which no label row sees, conflicts only through that
-/// later mark. Within one execution, a node decided twice counts twice
-/// against the execution's bound.
+/// falls back to its label rows leaves its nodes unmarked, and the marked
+/// label rows cover every later set that reads them, so a later set that
+/// decides those nodes within the bound marks nothing: a raw put of such a
+/// node's row, which no label row sees, commits beside it, while a real
+/// create or relabel of the node writes the marked label row. Within one
+/// execution, a node decided twice counts twice against the execution's
+/// bound.
 #[tokio::test]
 async fn decided_node_marks_are_shared_by_the_sets_of_a_transaction() {
-    use super::super::filter::{ExecutionMarks, MarkedNodes};
+    use super::super::filter::{ExecutionMarks, MembershipMarks};
     const ABSENT: u64 = 1 << 40;
     const EXECUTION: u64 = ExecutionMarks::NODE_ROWS as u64;
-    assert_eq!(MarkedNodes::MAX_NODES as u64, 4 * EXECUTION);
+    assert_eq!(MembershipMarks::MAX_NODES as u64, 4 * EXECUTION);
     // Disjoint runs of absent nodes, one execution's bound each.
     let run = |index: u64| {
         (1..=EXECUTION)
@@ -662,7 +700,8 @@ async fn decided_node_marks_are_shared_by_the_sets_of_a_transaction() {
             put_q4,
             Outcome::Committed,
         ),
-        // A later set decides that node again within the bound.
+        // A later set decides that node again within the bound, covered by
+        // the label row `q4` marked.
         (
             vec![
                 q1.clone(),
@@ -672,6 +711,13 @@ async fn decided_node_marks_are_shared_by_the_sets_of_a_transaction() {
                 q4.clone(),
                 q4[..EXECUTION as usize - 1].to_vec(),
             ],
+            put_q4,
+            Outcome::Committed,
+        ),
+        // A set within the bound marks its nodes while the label row is not
+        // marked yet.
+        (
+            vec![q4[..EXECUTION as usize - 1].to_vec()],
             put_q4,
             Outcome::Conflict,
         ),
@@ -1826,69 +1872,139 @@ async fn hub(graph: &Graph, degree: usize, hit: Option<u64>) -> (u64, Vec<u64>) 
 /// a decided neighbour; one more conflicts with the create, as a label-wide
 /// read does. Past the bound, the eager operator marks no neighbour, so a
 /// write to a neighbour that leaves its label alone commits, while the
-/// cursor keeps its first `NODE_ROWS` marks and only the last neighbour is
-/// free. A relabel of any decided neighbour conflicts in either mode,
-/// through its own row or through the label row it leaves.
+/// cursor keeps the marks of its batches within the bound (the first 255
+/// neighbours) and the neighbours of the batch that passed it are free. A
+/// relabel of any decided neighbour conflicts in either mode, through its
+/// own row or through the label row it leaves.
 #[tokio::test]
 async fn neighbourhood_decisions_switch_to_the_label_row_past_the_bound() {
     use super::super::filter::ExecutionMarks;
+    use Execution::{Cursor, Eager};
     use Outcome::{Committed, Conflict};
     const BOUND: usize = ExecutionMarks::NODE_ROWS;
-    type Case = (fn(&[u64]) -> Concurrent, [[Outcome; 3]; 2]);
-    // Outcomes eager and through a cursor, for BOUND - 1, BOUND and
-    // BOUND + 1 neighbours.
-    let cases: [Case; 6] = [
+    type Case = (fn(&[u64]) -> Concurrent, [(Execution, [Outcome; 3]); 2]);
+    // Outcomes per execution, for BOUND - 1, BOUND and BOUND + 1 neighbours.
+    let cases: [Case; 7] = [
         (
             |_| Concurrent::CreateUnrelated,
-            [[Committed, Committed, Conflict]; 2],
+            [
+                (Eager, [Committed, Committed, Conflict]),
+                (Cursor, [Committed, Committed, Conflict]),
+            ],
         ),
         (
             |neighbours| Concurrent::Set(neighbours[0], "title", "touched"),
-            [[Conflict, Conflict, Committed], [Conflict; 3]],
+            [
+                (Eager, [Conflict, Conflict, Committed]),
+                (Cursor, [Conflict; 3]),
+            ],
+        ),
+        // The 256th neighbour, or the last of a smaller hub. A cursor over
+        // `BOUND + 1` neighbours decides it in its ninth batch, which passes
+        // the bound and marks the label row in place of every node of the
+        // batch.
+        (
+            |neighbours| {
+                Concurrent::Set(
+                    neighbours[neighbours.len().min(BOUND) - 1],
+                    "title",
+                    "touched",
+                )
+            },
+            [
+                (Eager, [Conflict, Conflict, Committed]),
+                (Cursor, [Conflict, Conflict, Committed]),
+            ],
         ),
         (
             |neighbours| Concurrent::Set(neighbours[neighbours.len() - 1], "title", "touched"),
-            [[Conflict, Conflict, Committed]; 2],
+            [
+                (Eager, [Conflict, Conflict, Committed]),
+                (Cursor, [Conflict, Conflict, Committed]),
+            ],
         ),
         (
             |neighbours| Concurrent::Set(neighbours[0], "$label", "Note"),
-            [[Conflict; 3]; 2],
+            [(Eager, [Conflict; 3]), (Cursor, [Conflict; 3])],
         ),
         (
             |neighbours| Concurrent::RelabelWithKind(neighbours[neighbours.len() - 1], "Note", "B"),
-            [[Conflict; 3]; 2],
+            [(Eager, [Conflict; 3]), (Cursor, [Conflict; 3])],
         ),
         (
             |neighbours| Concurrent::Delete(neighbours[neighbours.len() - 1]),
-            [[Conflict; 3]; 2],
+            [(Eager, [Conflict; 3]), (Cursor, [Conflict; 3])],
         ),
     ];
-    let races = cases.into_iter().flat_map(|(concurrent, outcomes)| {
-        [true, false].into_iter().flat_map(move |eager| {
-            [BOUND - 1, BOUND, BOUND + 1]
-                .into_iter()
-                .zip(outcomes[usize::from(!eager)])
-                .map(move |(degree, outcome)| async move {
-                    let graph = fresh(DataScope::LegacyUnscoped).await;
-                    let (_, neighbours) = hub(&graph, degree, None).await;
-                    let concurrent = concurrent(&neighbours);
-                    let case = format!("{degree} eager {eager} {concurrent:?}");
-                    let mut ctx = write_context(&graph.db, graph.scope);
-                    ctx.enable_request_write_scope().await.unwrap();
-                    // `kind == "B"` drops every kind-`A` neighbour by the
-                    // `Attribute` label row.
-                    assert_eq!(
-                        decide_once(&mut ctx, &evaluate_outside(), &neighbours, eager).await,
-                        Vec::<u64>::new(),
-                        "{case}"
-                    );
-                    concurrent.commit(&graph.db, graph.scope).await;
-                    assert_eq!(finish(&mut ctx).await, outcome, "{case}");
-                    graph.db.close().await.unwrap();
-                })
-        })
+    let races = cases.into_iter().flat_map(|(concurrent, executions)| {
+        executions
+            .into_iter()
+            .flat_map(move |(execution, outcomes)| {
+                [BOUND - 1, BOUND, BOUND + 1].into_iter().zip(outcomes).map(
+                    move |(degree, outcome)| async move {
+                        let graph = fresh(DataScope::LegacyUnscoped).await;
+                        let (_, neighbours) = hub(&graph, degree, None).await;
+                        let concurrent = concurrent(&neighbours);
+                        let case = format!("{degree} {execution:?} {concurrent:?}");
+                        let mut ctx = write_context(&graph.db, graph.scope);
+                        ctx.enable_request_write_scope().await.unwrap();
+                        // `kind == "B"` drops every kind-`A` neighbour by the
+                        // `Attribute` label row.
+                        assert_eq!(
+                            decide_once(&mut ctx, &evaluate_outside(), &neighbours, execution)
+                                .await,
+                            Vec::<u64>::new(),
+                            "{case}"
+                        );
+                        concurrent.commit(&graph.db, graph.scope).await;
+                        assert_eq!(finish(&mut ctx).await, outcome, "{case}");
+                        graph.db.close().await.unwrap();
+                    },
+                )
+            })
     });
     futures::future::join_all(races).await;
+}
+
+/// A pull cursor marks each pulled batch's label decisions with one call,
+/// not one per row: one per growing batch within the bound (1, 2, ..., 128
+/// rows, so 255 decisions in eight calls), one for the label row at the
+/// batch that passes it, and none after, since the marked label row covers
+/// the rest. The eager operator makes one call however many it decides.
+#[tokio::test]
+async fn cursors_mark_each_pulled_batch_with_one_call() {
+    use super::super::filter::ExecutionMarks;
+    use Execution::{Cursor, Eager};
+    const BOUND: usize = ExecutionMarks::NODE_ROWS;
+    let graph = fresh(DataScope::LegacyUnscoped).await;
+    // Hub degree, then the mark calls of each execution.
+    let cases = [
+        (1, [(Eager, 1), (Cursor, 1)]),
+        (BOUND - 1, [(Eager, 1), (Cursor, 8)]),
+        (BOUND, [(Eager, 1), (Cursor, 9)]),
+        (BOUND + 1, [(Eager, 1), (Cursor, 9)]),
+        (8 * BOUND - 29, [(Eager, 1), (Cursor, 9)]),
+    ];
+    for (degree, executions) in cases {
+        let (_, neighbours) = hub(&graph, degree, None).await;
+        for (execution, calls) in executions {
+            let mut ctx = write_context(&graph.db, graph.scope);
+            ctx.enable_request_write_scope().await.unwrap();
+            let before = mark_calls(&graph.db);
+            assert_eq!(
+                decide_once(&mut ctx, &evaluate_outside(), &neighbours, execution).await,
+                Vec::<u64>::new(),
+                "{degree} {execution:?}"
+            );
+            assert_eq!(
+                mark_calls(&graph.db) - before,
+                calls,
+                "{degree} {execution:?}"
+            );
+            ctx.abort_request_write_scope();
+        }
+    }
+    graph.db.close().await.unwrap();
 }
 
 /// Planned existence checks (`limit(1)`) and counts over a hub, as a write
@@ -1905,6 +2021,14 @@ async fn planned_hub_checks_and_counts_mark_node_rows_up_to_the_bound() {
     use super::super::filter::ExecutionMarks;
     use Outcome::{Committed, Conflict};
     const BOUND: usize = ExecutionMarks::NODE_ROWS;
+    /// The planned read over the hub.
+    #[derive(Debug, Clone, Copy)]
+    enum Check {
+        /// `limit(1)`, a pull cursor that stops at its first hit.
+        Exists,
+        /// `count()`, which decides every neighbour.
+        Count,
+    }
     fn expand(group: u64) -> traversal::Traversal<traversal::OnNodes> {
         traversal::g()
             .n(NodeRef::id(group))
@@ -1918,29 +2042,36 @@ async fn planned_hub_checks_and_counts_mark_node_rows_up_to_the_bound() {
         (BOUND + 1, false),
         (BOUND + 44, true),
     ];
-    type Case = (fn(&[u64]) -> Concurrent, [[Outcome; 4]; 2]);
-    // Outcomes of the existence check and of the count, per hub.
+    type Case = (fn(&[u64]) -> Concurrent, [(Check, [Outcome; 4]); 2]);
+    // Outcomes per check and hub.
     let cases: [Case; 3] = [
         (
             |_| Concurrent::CreateUnrelated,
             [
-                [Committed, Committed, Conflict, Committed],
-                [Committed, Committed, Conflict, Conflict],
+                (Check::Exists, [Committed, Committed, Conflict, Committed]),
+                (Check::Count, [Committed, Committed, Conflict, Conflict]),
             ],
         ),
         (
             |neighbours| Concurrent::Set(neighbours[0], "title", "touched"),
-            [[Conflict, Conflict, Conflict, Committed], [Conflict; 4]],
+            [
+                (Check::Exists, [Conflict, Conflict, Conflict, Committed]),
+                (Check::Count, [Conflict; 4]),
+            ],
         ),
         (
             |neighbours| Concurrent::RelabelWithKind(neighbours[neighbours.len() - 1], "Note", "C"),
-            [[Conflict, Conflict, Conflict, Committed], [Conflict; 4]],
+            [
+                (Check::Exists, [Conflict, Conflict, Conflict, Committed]),
+                (Check::Count, [Conflict; 4]),
+            ],
         ),
     ];
-    let races = cases.into_iter().flat_map(|(concurrent, outcomes)| {
-        [true, false].into_iter().flat_map(move |exists| {
-            hubs.into_iter().zip(outcomes[usize::from(!exists)]).map(
-                move |((degree, linked_hit), outcome)| async move {
+    let races = cases.into_iter().flat_map(|(concurrent, checks)| {
+        checks.into_iter().flat_map(move |(check, outcomes)| {
+            hubs.into_iter()
+                .zip(outcomes)
+                .map(move |((degree, linked_hit), outcome)| async move {
                     let graph = fresh(DataScope::LegacyUnscoped).await;
                     let hit = match linked_hit {
                         true => Some(create(&graph.db, graph.scope, "Attribute", Some("C")).await),
@@ -1948,25 +2079,24 @@ async fn planned_hub_checks_and_counts_mark_node_rows_up_to_the_bound() {
                     };
                     let (group, neighbours) = hub(&graph, degree, hit).await;
                     let concurrent = concurrent(&neighbours);
-                    let (read, expected) = match exists {
-                        true => (
+                    let (read, expected) = match check {
+                        Check::Exists => (
                             expand(group).limit(1).id(),
                             ExecutionValue::Scalars(
                                 hit.map(ExecutionScalar::NodeId).into_iter().collect(),
                             ),
                         ),
-                        false => (
+                        Check::Count => (
                             expand(group).count(),
                             ExecutionValue::Count(usize::from(linked_hit)),
                         ),
                     };
-                    let case = format!("{degree} hit {linked_hit} exists {exists} {concurrent:?}");
+                    let case = format!("{degree} hit {linked_hit} {check:?} {concurrent:?}");
                     let (value, actual) = race_planned(&graph, read, concurrent).await;
                     assert_eq!(value, expected, "{case}");
                     assert_eq!(actual, outcome, "{case}");
                     graph.db.close().await.unwrap();
-                },
-            )
+                })
         })
     });
     futures::future::join_all(races).await;
@@ -1977,41 +2107,62 @@ async fn planned_hub_checks_and_counts_mark_node_rows_up_to_the_bound() {
 /// it: frames over small neighbourhoods depend on their decided nodes only,
 /// so they commit beside a create of another `Attribute`, and a frame over a
 /// hub past the bound takes the label row, so a request that mixes both
-/// conflicts with it, as does one with the hub alone. The small frames' node
-/// marks stay in the mixed request whichever frame runs first, and the hub
-/// frame marks its first `NODE_ROWS` neighbours before it switches.
+/// conflicts with it, as does one with the hub alone. A small frame before
+/// the hub frame keeps its node marks in the mixed request; one after it is
+/// covered by the label row the hub frame marked, so it marks no node row,
+/// and a write to its node that leaves the label alone commits. The hub
+/// frame marks the neighbours of its batches within the bound before it
+/// switches.
 #[tokio::test]
 async fn for_each_frames_mix_node_and_label_row_marks() {
     use super::super::filter::ExecutionMarks;
+    use Frame::{Hub, Small};
     use Outcome::{Committed, Conflict};
-    // Frames over the small neighbourhood (`false`) and the hub (`true`).
-    type Case = (&'static [bool], fn(&[u64], &[u64]) -> Concurrent, Outcome);
-    let cases: [Case; 8] = [
+    /// The group one frame checks and links.
+    #[derive(Debug, Clone, Copy)]
+    enum Frame {
+        /// The group with three neighbours.
+        Small,
+        /// The group with `NODE_ROWS + 1` neighbours.
+        Hub,
+    }
+    type Case = (&'static [Frame], fn(&[u64], &[u64]) -> Concurrent, Outcome);
+    let cases: [Case; 10] = [
         (
-            &[false, false],
+            &[Small, Small],
             |_, _| Concurrent::CreateUnrelated,
             Committed,
         ),
-        (&[true], |_, _| Concurrent::CreateUnrelated, Conflict),
-        (&[false, true], |_, _| Concurrent::CreateUnrelated, Conflict),
-        (&[true, false], |_, _| Concurrent::CreateUnrelated, Conflict),
+        (&[Hub], |_, _| Concurrent::CreateUnrelated, Conflict),
+        (&[Small, Hub], |_, _| Concurrent::CreateUnrelated, Conflict),
+        (&[Hub, Small], |_, _| Concurrent::CreateUnrelated, Conflict),
         (
-            &[true, false],
+            &[Hub, Small],
+            |small, _| Concurrent::Set(small[0], "title", "touched"),
+            Committed,
+        ),
+        (
+            &[Small, Hub],
             |small, _| Concurrent::Set(small[0], "title", "touched"),
             Conflict,
         ),
         (
-            &[false, true],
+            &[Hub, Small],
             |small, _| Concurrent::Set(small[0], "$label", "Note"),
             Conflict,
         ),
         (
-            &[false, false],
+            &[Small, Hub],
+            |small, _| Concurrent::Set(small[0], "$label", "Note"),
+            Conflict,
+        ),
+        (
+            &[Small, Small],
             |_, hub| Concurrent::Set(hub[0], "title", "touched"),
             Committed,
         ),
         (
-            &[false, true],
+            &[Small, Hub],
             |_, hub| Concurrent::Set(hub[0], "title", "touched"),
             Conflict,
         ),
@@ -2028,8 +2179,11 @@ async fn for_each_frames_mix_node_and_label_row_marks() {
             PropertyValue::Array(
                 frames
                     .iter()
-                    .map(|big| {
-                        let from = if *big { big_group } else { small_group };
+                    .map(|frame| {
+                        let from = match frame {
+                            Small => small_group,
+                            Hub => big_group,
+                        };
                         PropertyValue::Object(
                             [
                                 ("from".to_string(), PropertyValue::I64(from as i64)),

@@ -25,7 +25,7 @@ use super::*;
 pub(super) struct MutationWriteScope {
     pub(super) txn: crate::transaction::Owned,
     pub(super) index_context: MutationIndexContext,
-    marked_nodes: super::super::stream::MarkedNodes,
+    membership_marks: super::super::stream::MembershipMarks,
     request_scoped: bool,
 }
 
@@ -54,7 +54,7 @@ impl<'db> ExecutionContext<'db> {
         self.request_write_scope = RequestWriteScopeState::Active(Box::new(ActiveWriteTx {
             txn,
             index_context,
-            marked_nodes: Default::default(),
+            membership_marks: Default::default(),
         }));
         Ok(())
     }
@@ -154,7 +154,7 @@ impl<'db> ExecutionContext<'db> {
             RequestWriteScopeState::Active(active) => Ok(MutationWriteScope {
                 txn: active.txn,
                 index_context: active.index_context,
-                marked_nodes: active.marked_nodes,
+                membership_marks: active.membership_marks,
                 request_scoped: true,
             }),
             RequestWriteScopeState::Disabled => {
@@ -162,7 +162,7 @@ impl<'db> ExecutionContext<'db> {
                 Ok(MutationWriteScope {
                     txn,
                     index_context,
-                    marked_nodes: Default::default(),
+                    membership_marks: Default::default(),
                     request_scoped: false,
                 })
             }
@@ -188,7 +188,7 @@ impl<'db> ExecutionContext<'db> {
             self.request_write_scope = RequestWriteScopeState::Active(Box::new(ActiveWriteTx {
                 txn: scope.txn,
                 index_context: scope.index_context,
-                marked_nodes: scope.marked_nodes,
+                membership_marks: scope.membership_marks,
             }));
             return Ok(());
         }
@@ -199,7 +199,7 @@ impl<'db> ExecutionContext<'db> {
             .commit_write_tx(ActiveWriteTx {
                 txn: scope.txn,
                 index_context: scope.index_context,
-                marked_nodes: scope.marked_nodes,
+                membership_marks: scope.membership_marks,
             })
             .await?;
         self.commit_timings.add(timings);

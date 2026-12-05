@@ -19,9 +19,9 @@
 //! are read without a conflict dependency on the whole row, and every node a
 //! label row decides adds its own node row to the transaction's dependencies
 //! instead, for at most [`ExecutionMarks::NODE_ROWS`] decisions per
-//! execution and [`MarkedNodes::MAX_NODES`] distinct nodes per transaction;
-//! past either bound the label rows themselves carry the dependency (see
-//! [`LabelDependency`] and [`ExecutionMarks`]). A concurrent create or delete
+//! execution and [`MembershipMarks::MAX_NODES`] distinct nodes per
+//! transaction; past either bound the label rows themselves carry the
+//! dependency (see [`LabelDependency`] and [`ExecutionMarks`]). A concurrent create or delete
 //! of an unrelated node of the label therefore no longer aborts a request
 //! that decides few nodes, while any change to a decided node's label still
 //! does. Such a request also reads a label's row
@@ -132,24 +132,19 @@ pub(in crate::execution::interpreter) enum LabelDependency {
     CandidateRows(CandidateMarks),
 }
 
-/// The label rows one write-transaction set read without a dependency, and
-/// whether it has since marked them.
+/// The label rows one write-transaction set read without a dependency.
+/// Whether they are marked is kept with the transaction (see
+/// [`MembershipMarks`]), since every set of a label reads the same rows.
 #[derive(Debug)]
 pub(in crate::execution::interpreter) struct CandidateMarks {
     /// Keys of the label rows the set read, where the transaction's layout
     /// files them; a label with no row has no key.
     label_rows: Vec<bytes::Bytes>,
-    /// Whether the set marked `label_rows`, which then cover every node it
-    /// decides.
-    label_rows_marked: std::sync::atomic::AtomicBool,
 }
 
 impl CandidateMarks {
     pub(in crate::execution::interpreter) fn new(label_rows: Vec<bytes::Bytes>) -> Self {
-        Self {
-            label_rows,
-            label_rows_marked: std::sync::atomic::AtomicBool::new(false),
-        }
+        Self { label_rows }
     }
 }
 
@@ -159,7 +154,7 @@ impl CandidateMarks {
 /// [`Self::NODE_ROWS`] decisions, and by the set's label rows past that.
 ///
 /// Cost model. A node-row mark costs about a quarter of a microsecond per
-/// decided node (an insert into the transaction's [`MarkedNodes`] and one
+/// decided node (an insert into the transaction's [`MembershipMarks`] and one
 /// read-set key, admitted against the request budget and held until commit),
 /// and conflicts only with commits that change a decided node. A label-row
 /// mark costs one key per set whatever the set decides, and conflicts with
@@ -176,12 +171,16 @@ impl CandidateMarks {
 /// An execution that knows its decisions up front, the eager operator over a
 /// materialised stream, picks its mode before it marks anything: past the
 /// bound it marks only the label rows. A pull cursor (`limit`, `exists`, and
-/// counts in a pull region) cannot know how many rows it will pull, so it
-/// marks node rows for its first [`Self::NODE_ROWS`] decisions and the label
-/// rows at the next one, keeping the node marks it made. That is sound,
-/// since marks only add dependencies; it wastes at most [`Self::NODE_ROWS`]
-/// marks on a cursor that turns out large, while a cursor that stops early
-/// (an existence check that finds its hit) never takes the label row's
+/// counts in a pull region) cannot know how many rows it will pull. It
+/// decides the rows it pulls in growing batches (1, 2, 4, ..., 256; see
+/// `pull::retain`) and marks each batch's decisions with one call before any
+/// of its rows is emitted: node rows while the cursor's decisions stay within
+/// [`Self::NODE_ROWS`], and the label rows from the batch that passes it,
+/// keeping the node marks earlier batches made. That is sound, since marks
+/// only add dependencies; it wastes at most [`Self::NODE_ROWS`] node marks,
+/// made in about eight calls, on a cursor that turns out large (255 when
+/// every row is a label decision), while a cursor that stops early (an
+/// existence check that finds its hit) never takes the label row's
 /// conflicts. Deferring a cursor's marks to commit would save that waste, but
 /// needs a flush on every commit path and moves budget failures from the
 /// decision to the commit.
@@ -227,17 +226,35 @@ impl ExecutionMarks {
     }
 }
 
-/// The nodes whose rows a write transaction's memberships have marked, kept
-/// with the transaction so the bound holds however many sets and executions
-/// mark in it (`ForEach` frames, sets forgotten after writes, and cache
-/// evictions each resolve a new set, and every execution may mark up to
-/// [`ExecutionMarks::NODE_ROWS`] nodes).
+/// The node rows and label rows a write transaction's memberships have
+/// marked, kept with the transaction because many sets mark in it:
+/// `ForEach` frames, sets forgotten after writes, and cache evictions each
+/// resolve a new set, and every execution may mark up to
+/// [`ExecutionMarks::NODE_ROWS`] nodes. So the node bound holds across all
+/// of them, and a marked label row covers every later set that reads it.
 #[derive(Debug, Default)]
-pub(in crate::execution::interpreter) struct MarkedNodes(
-    parking_lot::Mutex<roaring::RoaringTreemap>,
-);
+pub(in crate::execution::interpreter) struct MembershipMarks(parking_lot::Mutex<MarkedRows>);
 
-impl MarkedNodes {
+#[derive(Debug, Default)]
+struct MarkedRows {
+    /// Nodes whose own rows are marked.
+    nodes: roaring::RoaringTreemap,
+    /// Label row keys marked. They cover every node any set decides from
+    /// them: a read-set key conflicts with every concurrent commit that
+    /// writes it, whichever read of the row it stands for. One key per label
+    /// a membership of the transaction reads, so a short list.
+    label_rows: Vec<bytes::Bytes>,
+}
+
+impl MarkedRows {
+    /// Whether the transaction marked every row of `label_rows`. A set that
+    /// read no label row is never covered this way.
+    fn covers(&self, label_rows: &[bytes::Bytes]) -> bool {
+        !label_rows.is_empty() && label_rows.iter().all(|key| self.label_rows.contains(key))
+    }
+}
+
+impl MembershipMarks {
     /// Distinct node rows one transaction marks before its sets mark their
     /// label rows instead.
     ///
@@ -323,8 +340,11 @@ impl PreparedIndexMembership {
 /// decides, so short pulls such as an existence check or a small limit
 /// resolve it on their first node row. Edge and element-free rows evaluate
 /// the predicate and never resolve it. The cursor is one execution of its
-/// set: it marks the rows of the nodes it decides from label rows until it
-/// passes [`ExecutionMarks::NODE_ROWS`] of them, then the set's label rows.
+/// set: it decides a pulled batch at a time and marks the batch's label
+/// decisions with one call, by node row until it passes
+/// [`ExecutionMarks::NODE_ROWS`] of them, then by the set's label rows.
+/// Decisions are only handed out with their marks made, so no decided row can
+/// be emitted without its dependency.
 #[derive(Debug, Default)]
 pub(in crate::execution::interpreter) enum MembershipCursor {
     /// No node row has been decided yet.
@@ -339,29 +359,49 @@ pub(in crate::execution::interpreter) enum MembershipCursor {
 }
 
 impl MembershipCursor {
-    /// Decide one pulled row, resolving the set on the first node row.
-    pub(in crate::execution::interpreter) async fn decide<'p>(
+    /// Decide one pulled batch of `rows`, in order, appending each with its
+    /// decision to `batch`, and mark the batch's label decisions with one
+    /// call. The set resolves on the first node row.
+    ///
+    /// Errors: when the set fails to resolve, `batch` keeps the rows before
+    /// that node row, none of which was decided from label rows. When the
+    /// marks fail (the request budget), `batch` gets none of `rows`: a row
+    /// decided without its dependency must never be emitted.
+    pub(in crate::execution::interpreter) async fn decide_batch<'p>(
         &mut self,
         ctx: &mut ExecutionContext<'_>,
         plan: &'p exec::ExecNodeIndexMembershipPlan,
-        row: &ExecutionRow,
-    ) -> Result<RowDecision<'p>> {
-        if matches!(
-            (&*self, row.current.as_ref()),
-            (Self::Unresolved, Some(ElementRef::Node(_)))
-        ) {
-            *self = Self::Resolved {
-                prepared: ctx.cached_index_membership(plan).await?,
-                marks: ExecutionMarks::default(),
+        rows: Vec<ExecutionRow>,
+        batch: &mut Vec<(RowDecision<'p>, ExecutionRow)>,
+    ) -> Result<()> {
+        let start = batch.len();
+        for row in rows {
+            if matches!(
+                (&*self, row.current.as_ref()),
+                (Self::Unresolved, Some(ElementRef::Node(_)))
+            ) {
+                *self = Self::Resolved {
+                    prepared: ctx.cached_index_membership(plan).await?,
+                    marks: ExecutionMarks::default(),
+                };
+            }
+            let decision = match self {
+                Self::Resolved { prepared, .. } => prepared.decide(plan, &row),
+                Self::Unresolved => RowDecision::Evaluate(&plan.predicate),
             };
+            batch.push((decision, row));
         }
         let Self::Resolved { prepared, marks } = self else {
-            return Ok(RowDecision::Evaluate(&plan.predicate));
+            return Ok(());
         };
-        let decided = prepared.label_decided(plan, row);
-        *marks = marks.after(usize::from(decided.is_some()));
-        ctx.mark_label_decided(prepared, *marks, decided)?;
-        Ok(prepared.decide(plan, row))
+        let decided = || {
+            batch[start..]
+                .iter()
+                .filter_map(|(_, row)| prepared.label_decided(plan, row))
+        };
+        *marks = marks.after(decided().count());
+        ctx.mark_label_decided(prepared, *marks, decided())
+            .inspect_err(|_| batch.truncate(start))
     }
 }
 
@@ -574,11 +614,12 @@ impl<'db> ExecutionContext<'db> {
     /// rows read without a dependency, to the write transaction's
     /// dependencies, as `marks` (the execution's marks with `nodes` counted)
     /// says: their own rows under [`ExecutionMarks::NodeRows`] while the
-    /// transaction has marked at most [`MarkedNodes::MAX_NODES`] distinct
-    /// nodes, and otherwise, once, the label rows the set read. Sets that took
-    /// the label rows' dependency when they read them mark nothing, and so
-    /// does a set whose label rows are already marked, since they cover every
-    /// node it decides.
+    /// transaction has marked at most [`MembershipMarks::MAX_NODES`] distinct
+    /// nodes, and otherwise, once per transaction, the label rows the set
+    /// read. Sets that took the label rows' dependency when they read them
+    /// mark nothing, and neither does a set whose label rows the transaction
+    /// already marked, whichever set marked them, since they cover every node
+    /// decided from them.
     ///
     /// A node row is the key graph writes put and delete, so a concurrent
     /// commit that changes one of these nodes' labels conflicts with this
@@ -599,12 +640,6 @@ impl<'db> ExecutionContext<'db> {
         else {
             return Ok(());
         };
-        if candidates
-            .label_rows_marked
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return Ok(());
-        }
         let mut nodes = nodes.into_iter().peekable();
         if nodes.peek().is_none() {
             return Ok(());
@@ -614,12 +649,26 @@ impl<'db> ExecutionContext<'db> {
                 "a membership decided from label rows outlived its write transaction".to_string(),
             ));
         };
-        let ExecutionMarks::NodeRows { decided } = marks else {
-            active.txn.mark_read(&candidates.label_rows)?;
-            candidates
-                .label_rows_marked
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut marked = active.membership_marks.0.lock();
+        if marked.covers(&candidates.label_rows) {
             return Ok(());
+        }
+        #[cfg(test)]
+        self.db
+            .inner
+            .membership_mark_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mark_label_rows = |marked: &mut MarkedRows| -> Result<()> {
+            active.txn.mark_read(&candidates.label_rows)?;
+            candidates.label_rows.iter().for_each(|key| {
+                if !marked.label_rows.contains(key) {
+                    marked.label_rows.push(key.clone());
+                }
+            });
+            Ok(())
+        };
+        let ExecutionMarks::NodeRows { decided } = marks else {
+            return mark_label_rows(&mut marked);
         };
         assert!(
             decided <= ExecutionMarks::NODE_ROWS,
@@ -628,27 +677,25 @@ impl<'db> ExecutionContext<'db> {
         );
         // Nodes are recorded in `marked` as they are seen, so repeats within
         // `nodes` count once without a second bitmap, and `fresh` lists the
-        // new ones. A pull cursor calls this once per row, so the common call
-        // inserts one node in place instead of building and merging a set.
-        let mut marked = active.marked_nodes.0.lock();
-        let mut fresh = Vec::new();
+        // new ones.
+        let mut fresh = Vec::with_capacity(nodes.size_hint().0);
         let bound = nodes.try_for_each(|id| {
-            if !marked.insert(id) {
+            if !marked.nodes.insert(id) {
                 return std::ops::ControlFlow::Continue(());
             }
             fresh.push(id);
-            if marked.len() as usize > MarkedNodes::MAX_NODES {
+            if marked.nodes.len() as usize > MembershipMarks::MAX_NODES {
                 std::ops::ControlFlow::Break(())
             } else {
                 std::ops::ControlFlow::Continue(())
             }
         });
-        // `marked` holds only nodes whose rows the transaction marked: a node
-        // another set skips as marked must carry its own row's dependency,
-        // not a label row of this set.
-        let unmark = |marked: &mut roaring::RoaringTreemap| {
+        // `marked.nodes` holds only nodes whose rows the transaction marked:
+        // a node another set skips as marked must carry its own row's
+        // dependency, not a label row of this set.
+        let unmark = |marked: &mut MarkedRows| {
             fresh.iter().for_each(|id| {
-                marked.remove(*id);
+                marked.nodes.remove(*id);
             });
         };
         match bound {
@@ -665,11 +712,7 @@ impl<'db> ExecutionContext<'db> {
                 }),
             std::ops::ControlFlow::Break(()) => {
                 unmark(&mut marked);
-                active.txn.mark_read(&candidates.label_rows)?;
-                candidates
-                    .label_rows_marked
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
+                mark_label_rows(&mut marked)
             }
         }
     }
