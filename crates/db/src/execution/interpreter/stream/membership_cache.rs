@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::filter::PreparedIndexMembership;
+use super::filter::{LabelDependency, OutsideMatches, PreparedIndexMembership};
 use super::*;
 
 /// Memberships resolved in one request, reused by later executions.
@@ -30,7 +30,13 @@ use super::*;
 /// In a write transaction the `$label` bitmaps are read without their
 /// conflict dependency, and each node they decide marks its own row when it
 /// is decided (see [`LabelDependency`](super::filter::LabelDependency)), so a
-/// reused entry still marks every node a later execution decides.
+/// reused entry still marks every node a later execution decides. The label
+/// bitmap an `Index` set under the `Evaluate` policy reads there is also kept
+/// per label, apart from the set entries, and every later such set of the
+/// label reuses it: a `ForEach` whose set reads a frame parameter resolves
+/// one set per frame, but reads its label's row once. `Labels` sets neither
+/// use nor fill it. A label is forgotten on the writes that forget a `Labels`
+/// set of it, and by [`Self::clear`].
 ///
 /// An entry is therefore forgotten exactly when one of them may change:
 ///
@@ -57,14 +63,18 @@ use super::*;
 ///
 /// Cost: a set resolves on its first node row, with no per-row prefix for
 /// short streams, so a `ForEach` whose set reads a frame parameter reads one
-/// label-sized set per frame, and a write that creates, deletes, or relabels a
-/// node of the set's label, or changes a property the set reads, forces the
-/// next statement to read the whole set again. Lookups scan at most
-/// [`Self::MAX_ENTRIES`] sets.
+/// index set per frame (and, outside a write transaction, one label row),
+/// and a write that creates, deletes, or relabels a node of the set's label,
+/// or changes a property the set reads, forces the next statement to read
+/// the whole set again. Lookups scan at most [`Self::MAX_ENTRIES`] sets, and
+/// as many labels.
 #[derive(Debug, Default)]
-pub(in crate::execution::interpreter) struct PreparedMemberships(
-    Vec<(exec::ExecNodeMembershipSet, Arc<PreparedIndexMembership>)>,
-);
+pub(in crate::execution::interpreter) struct PreparedMemberships {
+    sets: Vec<(exec::ExecNodeMembershipSet, Arc<PreparedIndexMembership>)>,
+    /// Label bitmaps write-transaction sets read, shared by every set of the
+    /// label.
+    labels: Vec<(ir::NonEmptyString, Arc<crate::query_resources::bitmap::Bitmap>)>,
+}
 
 impl PreparedMemberships {
     /// Sets one request holds at once.
@@ -72,19 +82,21 @@ impl PreparedMemberships {
     /// Each entry holds up to two label-sized bitmaps (the set and, under the
     /// `Evaluate` policy, the label domain), so this bounds a request's cache
     /// memory and lookup scan. Requests rarely execute more distinct sets than
-    /// this; ones that do re-read the evicted sets they execute again.
+    /// this; ones that do re-read the evicted sets they execute again. Label
+    /// bitmaps a write transaction shares between sets are bounded alike.
     pub(in crate::execution::interpreter) const MAX_ENTRIES: usize = 64;
 
     /// Forget every resolved set before the state they were read from changes.
     pub(in crate::execution::interpreter) fn clear(&mut self) {
-        self.0.clear();
+        self.sets.clear();
+        self.labels.clear();
     }
 
     pub(super) fn get(
         &self,
         set: &exec::ExecNodeMembershipSet,
     ) -> Option<Arc<PreparedIndexMembership>> {
-        self.0
+        self.sets
             .iter()
             .find(|(cached, _)| cached == set)
             .map(|(_, prepared)| Arc::clone(prepared))
@@ -92,15 +104,53 @@ impl PreparedMemberships {
 
     /// Store the membership resolved for `set`, which has no entry yet,
     /// evicting the oldest entry when the cache is full.
+    ///
+    /// The label bitmap of a write transaction's `Index` set under the
+    /// `Evaluate` policy is kept for later sets of the label as well.
     pub(super) fn insert(
         &mut self,
         set: &exec::ExecNodeMembershipSet,
         prepared: Arc<PreparedIndexMembership>,
     ) {
-        if self.0.len() == Self::MAX_ENTRIES {
-            self.0.remove(0);
+        self.keep_label_nodes(set, &prepared);
+        if self.sets.len() == Self::MAX_ENTRIES {
+            self.sets.remove(0);
         }
-        self.0.push((set.clone(), prepared));
+        self.sets.push((set.clone(), prepared));
+    }
+
+    fn keep_label_nodes(
+        &mut self,
+        set: &exec::ExecNodeMembershipSet,
+        prepared: &PreparedIndexMembership,
+    ) {
+        let (
+            exec::ExecNodeMembershipSet::Index { label, .. },
+            PreparedIndexMembership::Indexed {
+                outside: OutsideMatches::Evaluate { label_nodes },
+                label_dependency: LabelDependency::CandidateRows(_),
+                ..
+            },
+        ) = (set, prepared)
+        else {
+            return;
+        };
+        self.labels.retain(|(known, _)| known != label);
+        if self.labels.len() == Self::MAX_ENTRIES {
+            self.labels.remove(0);
+        }
+        self.labels.push((label.clone(), Arc::clone(label_nodes)));
+    }
+
+    /// The bitmap of `label` a write-transaction set read earlier, if kept.
+    pub(super) fn label_nodes(
+        &self,
+        label: &ir::NonEmptyString,
+    ) -> Option<Arc<crate::query_resources::bitmap::Bitmap>> {
+        self.labels
+            .iter()
+            .find(|(known, _)| known == label)
+            .map(|(_, nodes)| Arc::clone(nodes))
     }
 
     /// Forget every set that reads a parameter `rebound` names.
@@ -111,7 +161,7 @@ impl PreparedMemberships {
         &mut self,
         rebound: impl Fn(&ir::NonEmptyString) -> bool,
     ) {
-        self.0.retain(|(set, _)| match set {
+        self.sets.retain(|(set, _)| match set {
             exec::ExecNodeMembershipSet::Index { set, .. } => !reads_param(set, &rebound),
             exec::ExecNodeMembershipSet::Labels(_) => true,
         });
@@ -124,12 +174,18 @@ impl PreparedMemberships {
     /// `Index` set reads its label's secondary indexes on the properties of
     /// its leaves, and under the `Evaluate` policy the label's `$label`
     /// bitmap, so it survives writes that only change other properties of its
-    /// label.
+    /// label. A kept label bitmap likewise survives only those.
     pub(in crate::execution::interpreter) fn forget_writes(
         &mut self,
         writes: &mutation::NodeIndexWrites,
     ) {
-        self.0.retain(|(set, _)| match set {
+        self.labels.retain(|(label, _)| {
+            !matches!(
+                writes.label(label.as_ref()),
+                Some(mutation::LabelWrites::Nodes)
+            )
+        });
+        self.sets.retain(|(set, _)| match set {
             exec::ExecNodeMembershipSet::Labels(labels) => !labels.iter().any(|label| {
                 matches!(
                     writes.label(label.as_ref()),
@@ -150,7 +206,7 @@ impl PreparedMemberships {
 
     #[cfg(test)]
     pub(in crate::execution::interpreter) fn len(&self) -> usize {
-        self.0.len()
+        self.sets.len()
     }
 }
 
@@ -233,6 +289,20 @@ mod tests {
     use helix_planner::catalog;
 
     use super::*;
+
+    fn label_bitmap<const N: usize>(ids: [u64; N]) -> Arc<crate::query_resources::bitmap::Bitmap> {
+        Arc::new(
+            crate::query_resources::bitmap::Bitmap::retain_legacy(
+                roaring::RoaringTreemap::from_iter(ids),
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn candidate_rows() -> LabelDependency {
+        LabelDependency::CandidateRows(super::super::filter::CandidateMarks::new(Vec::new()))
+    }
 
     fn name(value: &str) -> ir::NonEmptyString {
         ir::NonEmptyString::new(value).unwrap()
@@ -598,6 +668,116 @@ mod tests {
             writes.record(&transition);
         }
         writes
+    }
+
+    /// Only a write transaction's `Evaluate` entries keep their label
+    /// bitmap for later sets, and it is forgotten exactly when a `Labels` set
+    /// of the label would be.
+    #[test]
+    fn write_label_bitmaps_outlive_their_sets_until_label_writes() {
+        let nodes = label_bitmap([1, 2]);
+        let indexed = |outside, label_dependency| {
+            Arc::new(PreparedIndexMembership::Indexed {
+                matches: roaring::RoaringTreemap::new(),
+                outside,
+                label_dependency,
+                _memory: None,
+            })
+        };
+        let evaluate = || OutsideMatches::Evaluate {
+            label_nodes: Arc::clone(&nodes),
+        };
+        let item = name("Item");
+        let plan = index_plan(point("kind"));
+        for (prepared, kept) in [
+            (indexed(evaluate(), candidate_rows()), true),
+            (indexed(evaluate(), LabelDependency::Row), false),
+            (indexed(OutsideMatches::Reject, candidate_rows()), false),
+            (Arc::new(PreparedIndexMembership::PerRow), false),
+        ] {
+            let mut cache = PreparedMemberships::default();
+            cache.insert(&plan.set, prepared);
+            assert_eq!(cache.label_nodes(&item).is_some(), kept);
+        }
+
+        for (nodes_written, properties, kept) in [
+            (&[][..], &[("Item", "kind")][..], true),
+            (&["Group"], &[], true),
+            (&["Item"], &[], false),
+            (&[], &[("Item", "$label")], false),
+        ] {
+            let mut cache = PreparedMemberships::default();
+            cache.insert(&plan.set, indexed(evaluate(), candidate_rows()));
+            cache.forget_params(|_| true);
+            cache.forget_writes(&writes(nodes_written, properties));
+            assert_eq!(
+                cache.label_nodes(&item).map(|kept| Arc::as_ptr(&kept)),
+                kept.then(|| Arc::as_ptr(&nodes)),
+                "{nodes_written:?} {properties:?}"
+            );
+            cache.clear();
+            assert!(cache.label_nodes(&item).is_none());
+        }
+    }
+
+    /// Kept label bitmaps are bounded like sets: storing a new label when
+    /// full evicts the oldest, and a label stored again keeps only its
+    /// latest bitmap.
+    #[test]
+    fn kept_label_bitmaps_are_bounded_and_replaced() {
+        let indexed = |nodes: &Arc<crate::query_resources::bitmap::Bitmap>| {
+            Arc::new(PreparedIndexMembership::Indexed {
+                matches: roaring::RoaringTreemap::new(),
+                outside: OutsideMatches::Evaluate {
+                    label_nodes: Arc::clone(nodes),
+                },
+                label_dependency: candidate_rows(),
+                _memory: None,
+            })
+        };
+        let kept = |cache: &PreparedMemberships, label: &str| {
+            cache
+                .label_nodes(&name(label))
+                .map(|nodes| Arc::as_ptr(&nodes))
+        };
+        let labelled = |label: &str, value: &str| exec::ExecNodeMembershipSet::Index {
+            set: literals("kind", catalog::IndexUniqueness::NonUnique, &[value]),
+            label: name(label),
+            outside_label: ir::NodeMembershipOutsideLabel::Evaluate,
+        };
+        let labels = (0..=PreparedMemberships::MAX_ENTRIES)
+            .map(|label| format!("L{label}"))
+            .collect::<Vec<_>>();
+        let mut cache = PreparedMemberships::default();
+        let bitmaps = labels
+            .iter()
+            .enumerate()
+            .map(|(id, label)| {
+                let nodes = label_bitmap([id as u64]);
+                cache.insert(&labelled(label, "B"), indexed(&nodes));
+                nodes
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(cache.labels.len(), PreparedMemberships::MAX_ENTRIES);
+        assert_eq!(
+            labels
+                .iter()
+                .map(|label| kept(&cache, label))
+                .collect::<Vec<_>>(),
+            core::iter::once(None)
+                .chain(bitmaps.iter().skip(1).map(|nodes| Some(Arc::as_ptr(nodes))))
+                .collect::<Vec<_>>()
+        );
+
+        let latest = label_bitmap([7, 8]);
+        cache.insert(&labelled("L1", "C"), indexed(&latest));
+        assert_eq!(cache.labels.len(), PreparedMemberships::MAX_ENTRIES);
+        assert_eq!(kept(&cache, "L1"), Some(Arc::as_ptr(&latest)));
+        // Replacing `L1` made it the newest, so the next label evicts `L2`.
+        cache.insert(&labelled("L0", "B"), indexed(&bitmaps[0]));
+        assert_eq!(kept(&cache, "L2"), None);
+        assert!(kept(&cache, "L1").is_some());
+        assert_eq!(cache.labels.len(), PreparedMemberships::MAX_ENTRIES);
     }
 
     #[test]
