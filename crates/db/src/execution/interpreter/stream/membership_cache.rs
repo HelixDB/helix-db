@@ -32,10 +32,11 @@ use super::*;
 /// is decided (see [`LabelDependency`](super::filter::LabelDependency)), so a
 /// reused entry still marks every node a later execution decides. The label
 /// bitmap an `Index` set under the `Evaluate` policy reads there is also kept
-/// per label, apart from the set entries, and every later set of the label
-/// reuses it: a `ForEach` whose set reads a frame parameter resolves one set
-/// per frame, but reads its label's row once. A label is forgotten on the
-/// writes that forget a `Labels` set of it, and by [`Self::clear`].
+/// per label, apart from the set entries, and every later such set of the
+/// label reuses it: a `ForEach` whose set reads a frame parameter resolves
+/// one set per frame, but reads its label's row once. `Labels` sets neither
+/// use nor fill it. A label is forgotten on the writes that forget a `Labels`
+/// set of it, and by [`Self::clear`].
 ///
 /// An entry is therefore forgotten exactly when one of them may change:
 ///
@@ -708,6 +709,60 @@ mod tests {
             cache.clear();
             assert_eq!(cache.label_nodes(&item), None);
         }
+    }
+
+    /// Kept label bitmaps are bounded like sets: storing a new label when
+    /// full evicts the oldest, and a label stored again keeps only its
+    /// latest bitmap.
+    #[test]
+    fn kept_label_bitmaps_are_bounded_and_replaced() {
+        let indexed = |nodes: &Arc<roaring::RoaringTreemap>| {
+            Arc::new(PreparedIndexMembership::Indexed {
+                matches: roaring::RoaringTreemap::new(),
+                outside: OutsideMatches::Evaluate {
+                    label_nodes: Arc::clone(nodes),
+                },
+                label_dependency: LabelDependency::CandidateRows,
+            })
+        };
+        let labelled = |label: &str, value: &str| exec::ExecNodeMembershipSet::Index {
+            set: literals("kind", catalog::IndexUniqueness::NonUnique, &[value]),
+            label: name(label),
+            outside_label: ir::NodeMembershipOutsideLabel::Evaluate,
+        };
+        let labels = (0..=PreparedMemberships::MAX_ENTRIES)
+            .map(|label| format!("L{label}"))
+            .collect::<Vec<_>>();
+        let mut cache = PreparedMemberships::default();
+        let bitmaps = labels
+            .iter()
+            .enumerate()
+            .map(|(id, label)| {
+                let nodes = Arc::new(roaring::RoaringTreemap::from_iter([id as u64]));
+                cache.insert(&labelled(label, "B"), indexed(&nodes));
+                nodes
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(cache.labels.len(), PreparedMemberships::MAX_ENTRIES);
+        assert_eq!(
+            labels
+                .iter()
+                .map(|label| cache.label_nodes(&name(label)))
+                .collect::<Vec<_>>(),
+            core::iter::once(None)
+                .chain(bitmaps.iter().skip(1).cloned().map(Some))
+                .collect::<Vec<_>>()
+        );
+
+        let latest = Arc::new(roaring::RoaringTreemap::from_iter([7, 8]));
+        cache.insert(&labelled("L1", "C"), indexed(&latest));
+        assert_eq!(cache.labels.len(), PreparedMemberships::MAX_ENTRIES);
+        assert_eq!(cache.label_nodes(&name("L1")), Some(latest));
+        // Replacing `L1` made it the newest, so the next label evicts `L2`.
+        cache.insert(&labelled("L0", "B"), indexed(&bitmaps[0]));
+        assert_eq!(cache.label_nodes(&name("L2")), None);
+        assert!(cache.label_nodes(&name("L1")).is_some());
+        assert_eq!(cache.labels.len(), PreparedMemberships::MAX_ENTRIES);
     }
 
     #[test]

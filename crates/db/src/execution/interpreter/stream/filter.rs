@@ -21,10 +21,11 @@
 //! instead (see [`LabelDependency`]). A concurrent create or delete of an
 //! unrelated node of the label therefore no longer aborts the request, while
 //! any change to a decided node's label still does. Such a request also reads
-//! each label's row at most once for all its sets, `ForEach` frames included,
-//! until it writes a node of the label (see
-//! [`PreparedMemberships`](super::PreparedMemberships)): under constant
-//! creates the row carries unresolved merge operands that every read decodes.
+//! a label's row once for all its `Index` sets under the `Evaluate` policy,
+//! `ForEach` frames included, until it creates, deletes, or relabels a node
+//! of the label (see [`PreparedMemberships`](super::PreparedMemberships)):
+//! under constant creates the row carries unresolved merge operands that
+//! every read decodes. `Labels` sets read their rows whenever they resolve.
 
 use std::sync::Arc;
 

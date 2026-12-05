@@ -12,7 +12,7 @@
 
 use helix_ast::{batch, traversal, value::PropertyInput};
 
-use super::super::super::ExecutionContext;
+use super::super::super::{ExecutionContext, ReturnedValue};
 use super::support::*;
 use crate::encoding::keys::scope::{DataScope, TenantId};
 use crate::index_lifecycle::graph_mutation::GraphEntity;
@@ -434,27 +434,69 @@ async fn pull_and_count_cursors_mark_the_nodes_they_decide() {
     }
 }
 
+/// The existence check of the shape that motivated this contract: a `kind`
+/// filter after an edge expansion, decided by the `Attribute.kind` index and
+/// the `Attribute` label row.
+fn existence_check(from: u64) -> traversal::Traversal<traversal::Terminal> {
+    traversal::g()
+        .n(NodeRef::id(from))
+        .out(Some("LINK"))
+        .where_(Predicate::eq(
+            "kind",
+            PropertyInput::Expr(Expr::param("kind")),
+        ))
+        .limit(1)
+        .id()
+}
+
+/// Binds the checked `kind` to `C`, which no node has before a race.
+fn kind_c() -> context::ParamBindings {
+    context::ParamBindings::default().with_value(name("kind"), PropertyValue::from("C"))
+}
+
+/// Plans `read` as a read request, runs it on the latest commit, and returns
+/// its value.
+async fn read_now(
+    db: &crate::HelixDB,
+    read: traversal::Traversal<traversal::Terminal>,
+    params: context::ParamBindings,
+) -> ExecutionValue {
+    let plan = planning::plan_read_batch(
+        &batch::read_batch().var_as("read", read).returning(["read"]),
+        &db.planner_context(params.clone()),
+    )
+    .unwrap();
+    let mut ctx = ExecutionContext::new(db, params);
+    ctx.enable_request_read_view().await.unwrap();
+    ctx.execute_steps(
+        plan.steps(),
+        plan.execution_order(),
+        plan.root(),
+        plan.execution_program(),
+    )
+    .await
+    .unwrap();
+    let value = ctx
+        .finish(plan.root(), &exec::ExecutableReturns::None)
+        .unwrap()
+        .last
+        .expect("root result");
+    ctx.close_request_read_view().unwrap();
+    value
+}
+
 /// Plans and runs the shape that motivated this contract, an existence check
 /// across an edge followed by an edge insert, in one write transaction, then
-/// commits it after `concurrent`.
+/// commits it after `concurrent`, and returns the node IDs the check found
+/// and how the commit ended.
 async fn existence_check_then_link(
     db: &crate::HelixDB,
     from: u64,
     to: u64,
     concurrent: Concurrent,
-) -> Outcome {
+) -> (Vec<u64>, Outcome) {
     let request = batch::write_batch()
-        .var_as(
-            "found",
-            traversal::g()
-                .n(NodeRef::id(from))
-                .out(Some("LINK"))
-                .where_(Predicate::eq(
-                    "kind",
-                    PropertyInput::Expr(Expr::param("kind")),
-                ))
-                .limit(1),
-        )
+        .var_as("found", existence_check(from))
         .var_as(
             "linked",
             traversal::g().n(NodeRef::id(from)).add_e(
@@ -464,8 +506,7 @@ async fn existence_check_then_link(
             ),
         )
         .returning(["found"]);
-    let params =
-        context::ParamBindings::default().with_value(name("kind"), PropertyValue::from("C"));
+    let params = kind_c();
     let plan = planning::plan_write_batch(&request, &db.planner_context(params.clone())).unwrap();
     // The planner decides the post-expansion filter with the kind index and
     // the label row of `Attribute`.
@@ -482,50 +523,102 @@ async fn existence_check_then_link(
     )
     .await
     .unwrap();
+    let found = match ctx
+        .finish_returns(plan.executable_returns())
+        .unwrap()
+        .remove(&name("found"))
+    {
+        Some(ReturnedValue::EmptyList) => Vec::new(),
+        Some(ReturnedValue::Present(ExecutionValue::Scalars(found))) => found
+            .into_iter()
+            .map(|scalar| match scalar {
+                ExecutionScalar::NodeId(id) => id,
+                other => panic!("the check returns node IDs: {other:?}"),
+            })
+            .collect(),
+        other => panic!("the check returns node IDs: {other:?}"),
+    };
     concurrent.commit(db, DataScope::LegacyUnscoped).await;
-    match ctx.commit_request_write_scope().await {
+    let outcome = match ctx.commit_request_write_scope().await {
         Ok(()) => Outcome::Committed,
         Err(error) if error.is_transaction_conflict() => Outcome::Conflict,
         Err(error) => panic!("unexpected commit error: {error}"),
-    }
+    };
+    (found, outcome)
 }
 
 /// The planned existence check commits beside concurrent creates and
 /// deletes of other nodes of the label, and still conflicts with a change to
 /// a neighbor it decided.
 ///
-/// The neighbor it drops by label depends on its own row even though the
-/// adjacency row it came from is in the read set: a concurrent relabel that
-/// also sets the checked property makes it match the predicate while
-/// rewriting only its own row and the label and index rows, so the check
-/// would otherwise commit on a stale answer.
+/// Every race starts from a fresh graph, where `kind_a` is an `Attribute`
+/// with kind `A`, so the check (`kind == "C"`) finds nothing and drops
+/// `kind_a` by the `Attribute` label row without reading its record. The
+/// relabel race makes `kind_a` a `Note` with kind `C` in one commit that
+/// writes only its own row and the label and index rows, none of which the
+/// check read with a dependency, and leaves the adjacency row `kind_a` came
+/// from untouched. The check's answer is then stale (a read after the race
+/// finds `kind_a`), so only `kind_a`'s own marked row makes it conflict: a
+/// candidate keeps its dependency even when an adjacency read produced it.
 #[tokio::test]
 async fn planned_existence_checks_commit_beside_unrelated_label_writes() {
-    let graph = fresh(DataScope::LegacyUnscoped).await;
-    let group = create(&graph.db, graph.scope, "Group", None).await;
-    for neighbor in [graph.kind_a, graph.kind_b] {
-        test_support::add_edge(&graph.db, group, neighbor, "LINK").await;
-    }
-    for (concurrent, outcome) in [
-        (Concurrent::CreateUnrelated, Outcome::Committed),
-        (Concurrent::CreateUnrelated, Outcome::Committed),
-        (Concurrent::Delete(graph.bystander), Outcome::Committed),
+    // The concurrent commit, the first transaction's outcome, and whether
+    // the check finds `kind_a` once the concurrent commit landed.
+    let cases: [(fn(&Graph) -> Concurrent, Outcome, bool); 4] = [
+        (|_| Concurrent::CreateUnrelated, Outcome::Committed, false),
         (
-            Concurrent::Set(graph.kind_a, "$label", "Note"),
-            Outcome::Conflict,
+            |graph| Concurrent::Delete(graph.bystander),
+            Outcome::Committed,
+            false,
         ),
         (
-            Concurrent::RelabelWithKind(graph.kind_a, "Note", "C"),
+            |graph| Concurrent::Set(graph.kind_a, "$label", "Note"),
             Outcome::Conflict,
+            false,
         ),
-    ] {
+        (
+            |graph| Concurrent::RelabelWithKind(graph.kind_a, "Note", "C"),
+            Outcome::Conflict,
+            true,
+        ),
+    ];
+    for (concurrent, outcome, stale) in cases {
+        let graph = fresh(DataScope::LegacyUnscoped).await;
+        let group = create(&graph.db, graph.scope, "Group", None).await;
+        for neighbor in [graph.kind_a, graph.kind_b] {
+            test_support::add_edge(&graph.db, group, neighbor, "LINK").await;
+        }
+        let concurrent = concurrent(&graph);
+        assert_eq!(
+            read_now(
+                &graph.db,
+                traversal::g()
+                    .n(NodeRef::id(graph.kind_a))
+                    .where_(Predicate::eq("$label", "Attribute"))
+                    .id(),
+                context::ParamBindings::default(),
+            )
+            .await,
+            ExecutionValue::Scalars(vec![ExecutionScalar::NodeId(graph.kind_a)]),
+            "{concurrent:?}: kind_a starts as an Attribute"
+        );
         assert_eq!(
             existence_check_then_link(&graph.db, group, graph.note, concurrent).await,
-            outcome,
+            (Vec::new(), outcome),
             "{concurrent:?}"
         );
+        assert_eq!(
+            read_now(&graph.db, existence_check(group), kind_c()).await,
+            ExecutionValue::Scalars(
+                stale
+                    .then_some(ExecutionScalar::NodeId(graph.kind_a))
+                    .into_iter()
+                    .collect()
+            ),
+            "{concurrent:?}"
+        );
+        graph.db.close().await.unwrap();
     }
-    graph.db.close().await.unwrap();
 }
 
 /// Label-wide reads still depend on the whole label row: a concurrent
@@ -824,7 +917,10 @@ async fn sets_reusing_a_label_row_mark_their_own_nodes() {
 }
 
 /// Planned `ForEach` existence checks, one index set per frame, read the
-/// label row once for the request and keep the read request's results.
+/// label row once for the request and keep the read request's results. Each
+/// write frame then links the group to another `Attribute`, as the shape that
+/// motivated this contract does: edge inserts, and the endpoint reads they
+/// make, keep the shared label row.
 #[tokio::test]
 async fn for_each_existence_checks_read_the_label_row_once() {
     let graph = fresh(DataScope::LegacyUnscoped).await;
@@ -832,17 +928,9 @@ async fn for_each_existence_checks_read_the_label_row_once() {
     for neighbor in [graph.kind_a, graph.note, graph.kind_b] {
         test_support::add_edge(&graph.db, group, neighbor, "LINK").await;
     }
-    let check = || {
-        traversal::g()
-            .n(NodeRef::id(group))
-            .out(Some("LINK"))
-            .where_(Predicate::eq(
-                "kind",
-                PropertyInput::Expr(Expr::param("kind")),
-            ))
-            .limit(1)
-            .id()
-    };
+    // No frame checks for its kind, so links to it change no result.
+    let spare = create(&graph.db, graph.scope, "Attribute", Some("Z")).await;
+    let check = || existence_check(group);
     let frames = ["A", "B", "C", "A"];
     let params = context::ParamBindings::default().with_value(
         name("pairs"),
@@ -862,7 +950,17 @@ async fn for_each_existence_checks_read_the_label_row_once() {
     let planner = graph.db.planner_context(params.clone());
     let write = planning::plan_write_batch(
         &batch::write_batch()
-            .for_each_param("pairs", batch::write_batch().var_as("found", check()))
+            .for_each_param(
+                "pairs",
+                batch::write_batch().var_as("found", check()).var_as(
+                    "linked",
+                    traversal::g().n(NodeRef::id(group)).add_e(
+                        "LINK",
+                        NodeRef::id(spare),
+                        Vec::<(String, PropertyInput)>::new(),
+                    ),
+                ),
+            )
             .returning(["found"]),
         &planner,
     )
@@ -894,11 +992,7 @@ async fn for_each_existence_checks_read_the_label_row_once() {
         )
         .await
         .unwrap();
-        values.push(
-            ctx.finish(plan.root(), &exec::ExecutableReturns::None)
-                .unwrap()
-                .last,
-        );
+        values.push(ctx.finish_returns(plan.executable_returns()).unwrap());
         assert_eq!(
             label_reads(&graph.db) - labels,
             expected_label_reads,
@@ -915,6 +1009,168 @@ async fn for_each_existence_checks_read_the_label_row_once() {
         }
     }
     assert_eq!(values[0], values[1]);
+    graph.db.close().await.unwrap();
+}
+
+/// Runs `op` over `input` and returns the kept node IDs, after flushing the
+/// deferred label and index maintenance it reads first, as planned steps do;
+/// `execute_op` runs the operator alone.
+async fn run_flushed(ctx: &mut ExecutionContext<'_>, op: exec::ExecOp, input: &[u64]) -> Vec<u64> {
+    ctx.flush_required_mutations(
+        crate::execution::interpreter::mutation::visibility::required_for(&op),
+    )
+    .await
+    .unwrap();
+    let ExecutionValue::Stream(kept) = ctx
+        .execute_op(&op, ExecutionValue::Stream(rows(input)))
+        .await
+        .unwrap()
+    else {
+        panic!("membership streams its rows");
+    };
+    row_ids(kept)
+}
+
+/// A write transaction's own relabel of a node out of a label forgets the
+/// label row its sets share: a later set decides the node from its new label
+/// and reads the row again, keeping what a request after the commit keeps.
+/// A kept row would still list `kind_a` as an `Attribute` outside the
+/// `Attribute.kind == "A"` set and drop it.
+#[tokio::test]
+async fn own_relabels_forget_the_shared_label_row() {
+    let graph = fresh(DataScope::LegacyUnscoped).await;
+    let mut ctx = write_context(&graph.db, graph.scope);
+    ctx.enable_request_write_scope().await.unwrap();
+    let labels = label_reads(&graph.db);
+    assert_eq!(
+        run_flushed(&mut ctx, kind_outside("B"), &[graph.kind_a]).await,
+        Vec::<u64>::new()
+    );
+    assert_eq!(label_reads(&graph.db) - labels, 1);
+    mutate(
+        &mut ctx,
+        exec::ExecMutationPlan::SetProperty {
+            name: name("$label"),
+            value: ir::PropertyInputPlan::Value(PropertyValue::from("Note")),
+        },
+        &[graph.kind_a],
+    )
+    .await;
+    let labels = label_reads(&graph.db);
+    assert_eq!(
+        run_flushed(&mut ctx, kind_outside("A"), &[graph.kind_a]).await,
+        [graph.kind_a]
+    );
+    assert_eq!(label_reads(&graph.db) - labels, 1, "read again");
+    ctx.commit_request_write_scope().await.unwrap();
+    let mut snapshot = ExecutionContext::new(&graph.db, context::ParamBindings::default());
+    snapshot.enable_request_read_view().await.unwrap();
+    assert_eq!(
+        run_flushed(&mut snapshot, kind_outside("A"), &[graph.kind_a]).await,
+        [graph.kind_a]
+    );
+    snapshot.close_request_read_view().unwrap();
+    graph.db.close().await.unwrap();
+}
+
+/// The same inside planned `ForEach` frames: each frame relabels a node out
+/// of `Attribute` and then runs the existence check. The second frame's
+/// relabel of `kind_a` forgets the row the first frame's check read, so the
+/// check finds `kind_a` by its new label, as a read request after the commit
+/// does.
+#[tokio::test]
+async fn for_each_relabels_forget_the_shared_label_row() {
+    let graph = fresh(DataScope::LegacyUnscoped).await;
+    let group = create(&graph.db, graph.scope, "Group", None).await;
+    for neighbor in [graph.kind_a, graph.kind_b] {
+        test_support::add_edge(&graph.db, group, neighbor, "LINK").await;
+    }
+    let frames = [(graph.bystander, "C"), (graph.kind_a, "A")];
+    let params = context::ParamBindings::default().with_value(
+        name("frames"),
+        PropertyValue::Array(
+            frames
+                .iter()
+                .map(|(target, kind)| {
+                    PropertyValue::Object(
+                        [
+                            ("target".to_string(), PropertyValue::I64(*target as i64)),
+                            ("kind".to_string(), PropertyValue::from(*kind)),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    )
+                })
+                .collect(),
+        ),
+    );
+    let planner = graph.db.planner_context(params.clone());
+    let write = planning::plan_write_batch(
+        &batch::write_batch()
+            .for_each_param(
+                "frames",
+                batch::write_batch()
+                    .var_as(
+                        "moved",
+                        traversal::g()
+                            .n(NodeRef::param("target"))
+                            .set_property("$label", "Note"),
+                    )
+                    .var_as("found", existence_check(group)),
+            )
+            .returning(["found"]),
+        &planner,
+    )
+    .unwrap();
+    let read = planning::plan_read_batch(
+        &batch::read_batch()
+            .for_each_param(
+                "frames",
+                batch::read_batch().var_as("found", existence_check(group)),
+            )
+            .returning(["found"]),
+        &planner,
+    )
+    .unwrap();
+    let mut values = Vec::new();
+    for (plan, write_scope) in [(&write, true), (&read, false)] {
+        let mut ctx = ExecutionContext::new(&graph.db, params.clone());
+        match write_scope {
+            true => ctx.enable_request_write_scope().await.unwrap(),
+            false => ctx.enable_request_read_view().await.unwrap(),
+        }
+        let labels = label_reads(&graph.db);
+        ctx.execute_steps(
+            plan.steps(),
+            plan.execution_order(),
+            plan.root(),
+            plan.execution_program(),
+        )
+        .await
+        .unwrap();
+        values.push(ctx.finish_returns(plan.executable_returns()).unwrap());
+        // Every write frame relabels an `Attribute`, so each reads the row.
+        assert_eq!(
+            label_reads(&graph.db) - labels,
+            frames.len(),
+            "write {write_scope}"
+        );
+        match write_scope {
+            true => ctx.commit_request_write_scope().await.unwrap(),
+            false => ctx.close_request_read_view().unwrap(),
+        }
+    }
+    assert_eq!(values[0], values[1]);
+    // The read request's second frame finds `kind_a`, so the write's did.
+    assert_eq!(
+        read_now(
+            &graph.db,
+            existence_check(group),
+            context::ParamBindings::default().with_value(name("kind"), PropertyValue::from("A")),
+        )
+        .await,
+        ExecutionValue::Scalars(vec![ExecutionScalar::NodeId(graph.kind_a)])
+    );
     graph.db.close().await.unwrap();
 }
 
@@ -935,23 +1191,6 @@ async fn own_writes_decide_like_the_committed_graph() {
     };
     mutate(&mut ctx, exec::ExecMutationPlan::Drop, &[graph.kind_b]).await;
     let input = [attribute, note, graph.kind_a, graph.kind_b, graph.note];
-    // Planned steps flush the deferred label and index maintenance an
-    // operator reads first; `execute_op` runs the operator alone.
-    async fn run(ctx: &mut ExecutionContext<'_>, op: exec::ExecOp, input: &[u64]) -> Vec<u64> {
-        ctx.flush_required_mutations(
-            crate::execution::interpreter::mutation::visibility::required_for(&op),
-        )
-        .await
-        .unwrap();
-        let ExecutionValue::Stream(kept) = ctx
-            .execute_op(&op, ExecutionValue::Stream(rows(input)))
-            .await
-            .unwrap()
-        else {
-            panic!("membership streams its rows");
-        };
-        row_ids(kept)
-    }
     let expected = [
         (
             vec![attribute, graph.kind_a],
@@ -961,7 +1200,7 @@ async fn own_writes_decide_like_the_committed_graph() {
     ];
     for (kept, op) in &expected {
         assert_eq!(
-            &run(&mut ctx, op(), &input).await,
+            &run_flushed(&mut ctx, op(), &input).await,
             kept,
             "write transaction"
         );
@@ -971,7 +1210,7 @@ async fn own_writes_decide_like_the_committed_graph() {
         let mut snapshot = ExecutionContext::new(&graph.db, context::ParamBindings::default());
         snapshot.enable_request_read_view().await.unwrap();
         assert_eq!(
-            &run(&mut snapshot, op(), &input).await,
+            &run_flushed(&mut snapshot, op(), &input).await,
             kept,
             "committed graph"
         );
