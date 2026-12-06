@@ -388,7 +388,7 @@ async fn label_set_memberships_depend_on_decided_nodes_not_the_label_row() {
         (|graph| Concurrent::Delete(graph.note), Outcome::Conflict),
         (|_| Concurrent::PutRow(ABSENT), Outcome::Conflict),
     ];
-    futures::future::join_all(cases.map(|(concurrent, outcome)| async move {
+    futures::future::join_all(cases.into_iter().map(|(concurrent, outcome)| async move {
         let graph = fresh(DataScope::LegacyUnscoped).await;
         let concurrent = concurrent(&graph);
         assert_eq!(
@@ -2167,70 +2167,74 @@ async fn for_each_frames_mix_node_and_label_row_marks() {
             Conflict,
         ),
     ];
-    futures::future::join_all(cases.map(|(frames, concurrent, outcome)| async move {
-        let graph = fresh(DataScope::LegacyUnscoped).await;
-        let (small_group, small) = hub(&graph, 3, None).await;
-        let (big_group, big) = hub(&graph, ExecutionMarks::NODE_ROWS + 1, None).await;
-        // No frame checks for its kind, so links to it change no result.
-        let spare = create(&graph.db, graph.scope, "Attribute", Some("Z")).await;
-        let concurrent = concurrent(&small, &big);
-        let params = context::ParamBindings::default().with_value(
-            name("pairs"),
-            PropertyValue::Array(
-                frames
-                    .iter()
-                    .map(|frame| {
-                        let from = match frame {
-                            Small => small_group,
-                            Hub => big_group,
-                        };
-                        PropertyValue::Object(
-                            [
-                                ("from".to_string(), PropertyValue::I64(from as i64)),
-                                ("kind".to_string(), PropertyValue::from("C")),
-                            ]
-                            .into_iter()
+    futures::future::join_all(
+        cases
+            .into_iter()
+            .map(|(frames, concurrent, outcome)| async move {
+                let graph = fresh(DataScope::LegacyUnscoped).await;
+                let (small_group, small) = hub(&graph, 3, None).await;
+                let (big_group, big) = hub(&graph, ExecutionMarks::NODE_ROWS + 1, None).await;
+                // No frame checks for its kind, so links to it change no result.
+                let spare = create(&graph.db, graph.scope, "Attribute", Some("Z")).await;
+                let concurrent = concurrent(&small, &big);
+                let params = context::ParamBindings::default().with_value(
+                    name("pairs"),
+                    PropertyValue::Array(
+                        frames
+                            .iter()
+                            .map(|frame| {
+                                let from = match frame {
+                                    Small => small_group,
+                                    Hub => big_group,
+                                };
+                                PropertyValue::Object(
+                                    [
+                                        ("from".to_string(), PropertyValue::I64(from as i64)),
+                                        ("kind".to_string(), PropertyValue::from("C")),
+                                    ]
+                                    .into_iter()
+                                    .collect(),
+                                )
+                            })
                             .collect(),
-                        )
-                    })
-                    .collect(),
-            ),
-        );
-        let request = batch::write_batch()
-            .for_each_param(
-                "pairs",
-                batch::write_batch()
-                    .var_as(
-                        "found",
-                        traversal::g()
-                            .n(NodeRef::param("from"))
-                            .out(Some("LINK"))
-                            .where_(Predicate::eq(
-                                "kind",
-                                PropertyInput::Expr(Expr::param("kind")),
-                            ))
-                            .limit(1)
-                            .id(),
-                    )
-                    .var_as(
-                        "linked",
-                        traversal::g().n(NodeRef::param("from")).add_e(
-                            "LINK",
-                            NodeRef::id(spare),
-                            Vec::<(String, PropertyInput)>::new(),
-                        ),
                     ),
-            )
-            .returning(["found"]);
-        let mut ctx = run_planned_write(&graph.db, &request, params).await;
-        concurrent.commit(&graph.db, graph.scope).await;
-        let actual = match ctx.commit_request_write_scope().await {
-            Ok(()) => Committed,
-            Err(error) if error.is_transaction_conflict() => Conflict,
-            Err(error) => panic!("unexpected commit error: {error}"),
-        };
-        assert_eq!(actual, outcome, "{frames:?} {concurrent:?}");
-        graph.db.close().await.unwrap();
-    }))
+                );
+                let request = batch::write_batch()
+                    .for_each_param(
+                        "pairs",
+                        batch::write_batch()
+                            .var_as(
+                                "found",
+                                traversal::g()
+                                    .n(NodeRef::param("from"))
+                                    .out(Some("LINK"))
+                                    .where_(Predicate::eq(
+                                        "kind",
+                                        PropertyInput::Expr(Expr::param("kind")),
+                                    ))
+                                    .limit(1)
+                                    .id(),
+                            )
+                            .var_as(
+                                "linked",
+                                traversal::g().n(NodeRef::param("from")).add_e(
+                                    "LINK",
+                                    NodeRef::id(spare),
+                                    Vec::<(String, PropertyInput)>::new(),
+                                ),
+                            ),
+                    )
+                    .returning(["found"]);
+                let mut ctx = run_planned_write(&graph.db, &request, params).await;
+                concurrent.commit(&graph.db, graph.scope).await;
+                let actual = match ctx.commit_request_write_scope().await {
+                    Ok(()) => Committed,
+                    Err(error) if error.is_transaction_conflict() => Conflict,
+                    Err(error) => panic!("unexpected commit error: {error}"),
+                };
+                assert_eq!(actual, outcome, "{frames:?} {concurrent:?}");
+                graph.db.close().await.unwrap();
+            }),
+    )
     .await;
 }
