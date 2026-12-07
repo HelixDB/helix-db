@@ -246,10 +246,13 @@ row by row, which is still exact but slower.
 ## Storage version
 
 Creating the first substring index moves the database's index storage format from
-version 8 to version 9, in the same commit that creates the index. A database without a
-substring index stays at version 8. Version 9 is one-way: releases that support at most
-version 8 refuse to open the database, and dropping every substring index does not move
-it back. Upgrade every reader before you create the first substring index.
+version 8 to version 9, in the same commit that creates the index. A database already at
+version 9 or later, such as one at version 10 from a
+[unique edge index](/database/helix-db/query-guides/secondary-indexes#storage-version),
+keeps its version. A database with neither index stays at version 8. Version 9 is
+one-way: releases that support at most version 8 refuse to open the database, and
+dropping every substring index does not move it back. Upgrade every reader before you
+create the first substring index.
 
 ## Next steps
 

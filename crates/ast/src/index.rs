@@ -39,8 +39,15 @@ pub enum SubstringIndexSource {
 }
 
 /// Dynamic index declaration.
+///
+/// Every variant rejects fields it does not declare, so a spec never loses a
+/// setting it was sent: `{"edge_equality": {.., "unique": true}}` fails with
+/// "unknown field" instead of creating a non-unique index. Each index shape
+/// has one spelling, and a shape added later is a new variant, which servers
+/// that predate it refuse as an unknown variant rather than reading it as an
+/// older shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ArenaMirror)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum IndexSpec {
     /// Node equality index.
     NodeEquality {
@@ -64,6 +71,14 @@ pub enum IndexSpec {
     },
     /// Edge equality index.
     EdgeEquality {
+        /// Label scope.
+        label: String,
+        /// Indexed property.
+        property: String,
+    },
+    /// Unique edge equality index: at most one edge of the label holds each
+    /// non-null value of the property, across every pair of endpoints.
+    EdgeUniqueEquality {
         /// Label scope.
         label: String,
         /// Indexed property.
@@ -188,6 +203,39 @@ impl IndexSpec {
     /// Edge equality index.
     pub fn edge_equality(label: impl Into<String>, property: impl Into<String>) -> Self {
         Self::EdgeEquality {
+            label: label.into(),
+            property: property.into(),
+        }
+    }
+
+    /// Unique edge equality index: at most one edge of the label holds each
+    /// non-null value of the property, across every pair of endpoints.
+    ///
+    /// It is its own variant, so a server that predates it rejects it as an
+    /// unknown variant instead of building a non-unique index, and
+    /// `edge_equality` takes no `unique` field.
+    ///
+    /// ```
+    /// use helix_ast::index::IndexSpec;
+    ///
+    /// let spec = IndexSpec::edge_unique_equality("PAID", "event_id");
+    /// assert_eq!(
+    ///     serde_json::to_value(&spec).unwrap(),
+    ///     serde_json::json!({
+    ///         "edge_unique_equality": {"label": "PAID", "property": "event_id"}
+    ///     })
+    /// );
+    /// let error = serde_json::from_value::<IndexSpec>(serde_json::json!({
+    ///     "edge_equality": {"label": "PAID", "property": "event_id", "unique": true}
+    /// }))
+    /// .unwrap_err();
+    /// assert_eq!(
+    ///     error.to_string(),
+    ///     "unknown field `unique`, expected `label` or `property`"
+    /// );
+    /// ```
+    pub fn edge_unique_equality(label: impl Into<String>, property: impl Into<String>) -> Self {
+        Self::EdgeUniqueEquality {
             label: label.into(),
             property: property.into(),
         }
@@ -342,5 +390,169 @@ impl IndexSpec {
             property: property.into(),
             tenant_property: tenant_property.map(Into::into),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IndexSpec, RangeIndexDirection, SubstringIndexSource, VectorDistanceMetric};
+    use serde::Deserialize;
+    use std::num::NonZeroUsize;
+
+    /// `IndexSpec` as servers released before unique edge indexes decode it:
+    /// no `EdgeUniqueEquality`, and unknown fields ignored.
+    #[allow(dead_code)]
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum ReleasedIndexSpec {
+        NodeEquality {
+            label: String,
+            property: String,
+            #[serde(default)]
+            unique: bool,
+        },
+        NodeRange {
+            label: String,
+            property: String,
+            #[serde(default)]
+            direction: RangeIndexDirection,
+        },
+        EdgeEquality {
+            label: String,
+            property: String,
+        },
+        EdgeRange {
+            label: String,
+            property: String,
+            #[serde(default)]
+            direction: RangeIndexDirection,
+        },
+        NodeVector {
+            label: String,
+            property: String,
+            dimension: NonZeroUsize,
+            metric: VectorDistanceMetric,
+            #[serde(default)]
+            tenant_property: Option<String>,
+        },
+        NodeText {
+            label: String,
+            property: String,
+            #[serde(default)]
+            tenant_property: Option<String>,
+        },
+        EdgeVector {
+            label: String,
+            property: String,
+            dimension: NonZeroUsize,
+            metric: VectorDistanceMetric,
+            #[serde(default)]
+            tenant_property: Option<String>,
+        },
+        EdgeText {
+            label: String,
+            property: String,
+            #[serde(default)]
+            tenant_property: Option<String>,
+        },
+        NodeSubstring {
+            label: String,
+            source: SubstringIndexSource,
+        },
+        EdgeSubstring {
+            label: String,
+            source: SubstringIndexSource,
+        },
+    }
+
+    /// A released server refuses a unique edge spec instead of building a
+    /// non-unique index, and still reads every other spec as before. Had
+    /// uniqueness been a field of `edge_equality`, it would have dropped it.
+    #[test]
+    fn released_servers_refuse_unique_edge_specs_and_read_every_other_spec() {
+        let decode = |spec: &IndexSpec| {
+            serde_json::from_value::<ReleasedIndexSpec>(serde_json::to_value(spec).unwrap())
+        };
+        let (unique_edge, others): (Vec<_>, Vec<_>) = crate::testing::index_specs()
+            .into_iter()
+            .partition(|spec| matches!(spec, IndexSpec::EdgeUniqueEquality { .. }));
+        assert_eq!(unique_edge.len(), 1);
+        let error = decode(&unique_edge[0]).unwrap_err().to_string();
+        assert!(
+            error.starts_with("unknown variant `edge_unique_equality`"),
+            "{error}"
+        );
+        others.iter().for_each(|spec| {
+            decode(spec).unwrap_or_else(|error| panic!("{spec:?}: {error}"));
+        });
+        let silently_plain = serde_json::from_value::<ReleasedIndexSpec>(serde_json::json!({
+            "edge_equality": {"label": "PAID", "property": "eventId", "unique": true}
+        }));
+        assert!(matches!(
+            silently_plain,
+            Ok(ReleasedIndexSpec::EdgeEquality { .. })
+        ));
+    }
+
+    /// Every variant rejects a field it does not declare, so uniqueness on an
+    /// edge has one spelling and a misspelt setting is never dropped.
+    #[test]
+    fn every_spec_rejects_undeclared_fields() {
+        for unique in [true, false] {
+            let error = serde_json::from_value::<IndexSpec>(serde_json::json!({
+                "edge_equality": {"label": "PAID", "property": "eventId", "unique": unique}
+            }))
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "unknown field `unique`, expected `label` or `property`"
+            );
+        }
+        let error = serde_json::from_value::<IndexSpec>(serde_json::json!({
+            "edge_unique_equality": {"label": "PAID", "property": "eventId", "unique": true}
+        }))
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unknown field `unique`, expected `label` or `property`"
+        );
+        for spec in crate::testing::index_specs() {
+            let mut value = serde_json::to_value(&spec).unwrap();
+            assert_eq!(
+                serde_json::from_value::<IndexSpec>(value.clone()).unwrap(),
+                spec
+            );
+            let fields = value
+                .as_object_mut()
+                .and_then(|tagged| tagged.values_mut().next())
+                .and_then(serde_json::Value::as_object_mut)
+                .expect("every spec is a struct variant");
+            fields.insert(String::from("setting"), serde_json::Value::Bool(true));
+            let error = serde_json::from_value::<IndexSpec>(value)
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with("unknown field `setting`"), "{error}");
+        }
+    }
+
+    /// Nodes spell uniqueness as a `unique` flag and edges as their own
+    /// variant, and a plain edge spec keeps its released shape.
+    #[test]
+    fn unique_constructors_pick_their_wire_shapes() {
+        assert_eq!(
+            serde_json::to_value(IndexSpec::node_unique_equality("User", "email")).unwrap(),
+            serde_json::json!({"node_equality": {"label": "User", "property": "email", "unique": true}})
+        );
+        assert_eq!(
+            serde_json::to_value(IndexSpec::edge_equality("PAID", "eventId")).unwrap(),
+            serde_json::json!({"edge_equality": {"label": "PAID", "property": "eventId"}})
+        );
+        assert_eq!(
+            serde_json::from_value::<IndexSpec>(serde_json::json!({
+                "edge_unique_equality": {"label": "PAID", "property": "eventId"}
+            }))
+            .unwrap(),
+            IndexSpec::edge_unique_equality("PAID", "eventId")
+        );
     }
 }

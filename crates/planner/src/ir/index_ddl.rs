@@ -218,6 +218,8 @@ pub enum IndexDdlCreateSpec {
     EdgeEquality {
         /// Scoped indexed property.
         key: catalog::ScopedPropertyKey,
+        /// Unique index.
+        uniqueness: catalog::IndexUniqueness,
     },
     /// Edge range index.
     EdgeRange {
@@ -309,6 +311,8 @@ pub enum IndexDdlDropSpec {
     EdgeEquality {
         /// Scoped indexed property.
         key: catalog::ScopedPropertyKey,
+        /// Required uniqueness variant.
+        uniqueness: catalog::IndexUniqueness,
     },
     /// Edge range index.
     EdgeRange {

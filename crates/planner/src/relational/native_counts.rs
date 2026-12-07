@@ -581,6 +581,7 @@ fn served(plan: &exec::ExecCountPlan) -> bool {
         | C::NodeBitmap(_)
         | C::EdgeBitmap(_)
         | C::NodeUnique(_)
+        | C::EdgeUnique(_)
         | C::NodeRange(_)
         | C::EdgeRange(_)
         | C::NodePointReads { .. }
@@ -632,6 +633,8 @@ fn cursor_served(cursor: &exec::ExecCountCursorPlan) -> bool {
         | C::EdgeBitmap(_)
         | C::NodeUnique { .. }
         | C::NodeUniqueBatch { .. }
+        | C::EdgeUnique { .. }
+        | C::EdgeUniqueBatch { .. }
         | C::NodeRange(_)
         | C::EdgeRange(_)
         | C::NodePointReads(_)

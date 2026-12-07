@@ -1,7 +1,7 @@
 //! Batched unique owners retain admission through authoritative verification.
 use super::*;
 
-/// Owners of `values` in one Active unique node equality generation.
+/// Owners of `values` in one Active unique node or edge equality generation.
 ///
 /// Owner keys are read in `multi_get`s of at most
 /// [`helix_planner::cost::RECORD_BATCH_ROWS`] keys, then each batch's owners
@@ -17,11 +17,13 @@ pub(crate) async fn lookup_active_unique_equality_batch_admitted(
     budget: Option<&query_resources::Budget>,
 ) -> Result<bitmap::Bitmap> {
     const BATCH: usize = helix_planner::cost::RECORD_BATCH_ROWS as usize;
-    let Some(definition @ ValidatedSecondaryIndexDefinition::NodeEquality { unique: true, .. }) =
-        handle.secondary_definition()
+    let Some(
+        definition @ (ValidatedSecondaryIndexDefinition::NodeEquality { unique: true, .. }
+        | ValidatedSecondaryIndexDefinition::EdgeEquality { unique: true, .. }),
+    ) = handle.secondary_definition()
     else {
         return Err(corruption(
-            "unique equality batch requires an Active unique node index",
+            "unique equality batch requires an Active unique equality index",
         ));
     };
     if values.len() < 2 {
@@ -192,7 +194,7 @@ pub(crate) async fn lookup_active_unique_equality_batch_admitted(
                 });
             if !matches {
                 return Err(corruption(
-                    "unique equality owner disagrees with its authoritative node",
+                    "unique equality owner disagrees with its authoritative row",
                 ));
             }
             owners.insert(owner.get())?;
