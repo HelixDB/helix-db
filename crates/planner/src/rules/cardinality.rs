@@ -2389,6 +2389,18 @@ fn edge_set_scope_cursor(set: &exec::ExecEdgeSecondarySetPlan) -> exec::ExecCoun
     match set {
         S::Empty => C::EmptyRows,
         S::Bitmap(bitmap) => C::EdgeBitmap(bitmap.clone()),
+        S::UniqueUnion { index, key, values } => C::EdgeUniqueBatch {
+            index: index.clone(),
+            key: key.clone(),
+            values: values.clone(),
+        },
+        S::Unique {
+            lookup,
+            verification,
+        } => C::EdgeUnique {
+            lookup: lookup.clone(),
+            verification: verification.clone(),
+        },
         S::AuthoritativeScan(predicate) => C::EdgeAuthoritativeScan(predicate.clone()),
         S::DynamicEquality { index, key, param } => C::EdgeDynamicEquality {
             index: index.clone(),

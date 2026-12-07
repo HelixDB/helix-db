@@ -7175,9 +7175,7 @@ mod tests {
                 counters: OperationCounters::default(),
             };
 
-            let transaction = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .unwrap();
+            let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             transaction.delete(source_key(scope, kind, 0)).unwrap();
             transaction.commit().await.unwrap();
             let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -7196,9 +7194,7 @@ mod tests {
             ));
             drop(transaction);
 
-            let transaction = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .unwrap();
+            let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             transaction
                 .put(
                     source_key(scope, kind, 0),
