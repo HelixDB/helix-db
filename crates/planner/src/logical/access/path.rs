@@ -96,11 +96,11 @@ impl AccessPath {
     ///     ids: ElementIds::new(AtLeast::<_, 1>::from_one_and_rest(7, vec![9])).unwrap(),
     /// };
     ///
-    /// assert!(path(param).may_repeat_elements());
-    /// assert!(!path(points).may_repeat_elements());
-    /// assert!(!path(NodeAccessPlan::AllScan).may_repeat_elements());
+    /// assert!(path(param).must_keep_rows());
+    /// assert!(!path(points).must_keep_rows());
+    /// assert!(!path(NodeAccessPlan::AllScan).must_keep_rows());
     /// ```
-    pub fn may_repeat_elements(&self) -> bool {
+    pub fn must_keep_rows(&self) -> bool {
         match self.source_kind() {
             AccessSourceKind::Runtime | AccessSourceKind::Search => true,
             AccessSourceKind::Empty
@@ -313,5 +313,77 @@ mod tests {
         assert!(edge.is_direct_empty());
         assert!(empty_edge.is_direct_empty());
         assert_eq!(empty_edge.element(), properties::ElementKind::Edge);
+    }
+
+    #[test]
+    fn filters_must_keep_the_rows_of_runtime_and_search_paths_only() {
+        let name = |value: &str| ir::NonEmptyString::new(value).unwrap();
+        let index = || ir::SearchIndexPlan {
+            index_id: name("search_idx"),
+            tenant: ir::SearchTenantPlan::Unscoped,
+        };
+        let k = || ir::SearchLimitPlan::Literal(std::num::NonZeroUsize::new(3).unwrap());
+        let query_vector = || {
+            ir::VectorQueryInputPlan::new(helix_ast::value::PropertyInput::from(
+                helix_ast::value::PropertyValue::F32Array(vec![0.5]),
+            ))
+            .unwrap()
+        };
+        let query_text = || {
+            ir::TextQueryInputPlan::new(helix_ast::value::PropertyInput::from(
+                helix_ast::value::PropertyValue::from("planner"),
+            ))
+            .unwrap()
+        };
+        let point_ids = || ir::ElementIds::new(ir::AtLeast::<_, 1>::from_one(7)).unwrap();
+
+        // Repeats, or ranked rows with `$distance` or `$score`.
+        for path in [
+            node_source(ir::NodeAccessPlan::FromParam { param: name("ids") }),
+            node_source(ir::NodeAccessPlan::FromVar {
+                variable: name("saved"),
+            }),
+            node_source(ir::NodeAccessPlan::VectorSearch {
+                key: crate::catalog::NodeSearchIndexKey::try_new("Doc", "embedding").unwrap(),
+                index: index(),
+                query_vector: query_vector(),
+                k: k(),
+            }),
+            node_source(ir::NodeAccessPlan::TextSearch {
+                key: crate::catalog::NodeSearchIndexKey::try_new("Doc", "body").unwrap(),
+                index: index(),
+                query_text: query_text(),
+                k: k(),
+            }),
+            edge_source(ir::EdgeAccessPlan::FromParam { param: name("ids") }),
+            edge_source(ir::EdgeAccessPlan::VectorSearch {
+                key: crate::catalog::EdgeSearchIndexKey::try_new("LINKS", "embedding").unwrap(),
+                index: index(),
+                query_vector: query_vector(),
+                k: k(),
+            }),
+            edge_source(ir::EdgeAccessPlan::TextSearch {
+                key: crate::catalog::EdgeSearchIndexKey::try_new("LINKS", "note").unwrap(),
+                index: index(),
+                query_text: query_text(),
+                k: k(),
+            }),
+        ] {
+            assert!(path.must_keep_rows(), "{path:?}");
+        }
+
+        // Each element once, with no row state.
+        for path in [
+            node_source(ir::NodeAccessPlan::Empty),
+            node_source(ir::NodeAccessPlan::PointIds { ids: point_ids() }),
+            node_source(ir::NodeAccessPlan::AllScan),
+            node_source(ir::NodeAccessPlan::LabelScan { label: name("Doc") }),
+            edge_source(ir::EdgeAccessPlan::PointIds { ids: point_ids() }),
+            edge_source(ir::EdgeAccessPlan::LabelScan {
+                label: name("LINKS"),
+            }),
+        ] {
+            assert!(!path.must_keep_rows(), "{path:?}");
+        }
     }
 }

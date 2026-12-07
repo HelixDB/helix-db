@@ -1015,6 +1015,8 @@ mod index_served_sources_tests;
 #[cfg(test)]
 mod response_encoding_tests;
 #[cfg(test)]
+mod search_filter_tests;
+#[cfg(test)]
 mod selective_equality_tests;
 #[cfg(test)]
 mod unique_key_claims_tests;
