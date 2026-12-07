@@ -1298,7 +1298,7 @@
     },
     "responses": {
       "BadRequest": {
-        "description": "Invalid JSON, query plan, vector input, request option, or Helix Cloud authentication header.",
+        "description": "Invalid JSON, query plan, vector input, request option, Helix Cloud authentication header, or a row value an expression cannot evaluate (type_error, arithmetic_error).",
         "content": {
           "application/json": {
             "schema": {
@@ -2540,6 +2540,20 @@
             "items": {
               "$ref": "#/components/schemas/CypherExplainedOperator"
             }
+          },
+          "native_counts": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "plan"
+            ],
+            "properties": {
+              "plan": {
+                "type": "object",
+                "description": "The native count program. It returns one variable, `count`, the value of every projection item."
+              }
+            },
+            "description": "Present when a count query runs as a native count program instead of operators 0 and 1. Omitted otherwise."
           },
           "planner": {
             "type": "object",

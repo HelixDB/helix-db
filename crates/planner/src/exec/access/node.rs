@@ -201,6 +201,21 @@ pub enum ExecNodeSubstringScope {
     Set(ExecNodeSecondarySetPlan),
 }
 
+impl ExecNodeSubstringScope {
+    /// The scope of a substring filter over `scope`, which
+    /// [`ir::SubstringScope`] admits only as a label scan or an unordered
+    /// index-only set.
+    pub(crate) fn of(scope: &ir::NodeAccessPlan) -> Self {
+        match scope {
+            ir::NodeAccessPlan::LabelScan { label } => Self::Label(label.clone()),
+            scope => Self::Set(
+                exec::node_secondary_set(scope)
+                    .expect("a substring scope is a label scan or an index-only set"),
+            ),
+        }
+    }
+}
+
 impl ExecNodeAccessPlan {
     /// Classify one logical equality into an exact executable row-access primitive.
     pub fn exact_equality(

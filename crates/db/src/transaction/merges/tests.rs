@@ -151,7 +151,6 @@ async fn retained_bound_covers_actual_backend_token_unions_and_operation_growth(
                 let raw = db
                     .inner_db()
                     .begin(slatedb::IsolationLevel::SerializableSnapshot)
-                    .await
                     .unwrap();
                 let keys: Vec<_> = (0..epochs)
                     .map(|epoch| bitmap_key(if distinct_keys { epoch } else { 0 }).to_bytes())

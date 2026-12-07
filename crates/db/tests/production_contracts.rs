@@ -29,6 +29,8 @@ use helix_ast::value::{PropertyInput, PropertyValue};
 use helix_planner::{catalog, context, cost, exec, ir, planning, properties, trace};
 use slatedb::object_store::memory::InMemory;
 
+#[path = "production_contracts/arithmetic.rs"]
+mod arithmetic;
 #[path = "production_contracts/grep.rs"]
 mod grep;
 #[path = "production_contracts/matches.rs"]
@@ -168,13 +170,10 @@ fn public_object_store_cache_settings_expose_their_validated_bounds() {
     assert_eq!(settings.warm(), config::ObjectStoreWarmLevel::L0);
     // A server sizes its open-file limit from this handle budget.
     assert_eq!(settings.max_open_file_handles(), 8);
-    assert_eq!(settings.to_slate_options().max_open_file_handles, 8);
     // A server whose SSTs are already on local disk stops caching its writes.
-    let options = settings.to_slate_options();
-    assert!(options.cache_on_flush && options.cache_on_compaction);
+    assert!(settings.cache_puts());
     let reads_only = settings.clone().with_cache_puts(false);
-    let options = reads_only.to_slate_options();
-    assert!(!options.cache_on_flush && !options.cache_on_compaction);
+    assert!(!reads_only.cache_puts());
     assert_eq!(reads_only.with_cache_puts(true), settings);
 }
 
@@ -5571,30 +5570,49 @@ async fn public_query_boundary_covers_aggregate_and_expression_value_edges() {
     assert_eq!(object["negated"], serde_json::json!(-2.5));
     assert_eq!(object["no_match"], serde_json::Value::Null);
 
-    for (expr, message) in [
+    // Node 2 stores its score as a string, so every numeric operator fails
+    // as the caller's type error rather than an internal one.
+    use helix_ast::error_code::QueryErrorCode as Code;
+    for (expr, message, code) in [
         (
             Expr::prop("score").add_expr(Expr::val(1)),
-            "left expression must be numeric",
+            "left expression must be numeric, got String",
+            Code::TypeError,
         ),
         (
             Expr::val(1).add_expr(Expr::prop("score")),
-            "right expression must be numeric",
+            "right expression must be numeric, got String",
+            Code::TypeError,
+        ),
+        (
+            Expr::prop("absent").add_expr(Expr::val(1)),
+            "left expression must be numeric, got Null",
+            Code::TypeError,
         ),
         (
             Expr::prop("score").modulo(Expr::val(1)),
-            "mod left expression must be i64",
+            "mod left expression must be i64, got String",
+            Code::TypeError,
         ),
         (
             Expr::val(1).modulo(Expr::prop("score")),
-            "mod right expression must be i64",
+            "mod right expression must be i64, got String",
+            Code::TypeError,
+        ),
+        (
+            Expr::val(1).modulo(Expr::val(0)),
+            "mod expression has a zero divisor",
+            Code::ArithmeticError,
         ),
         (
             Expr::param("missing").modulo(Expr::val(1)),
             "parameter `missing` is not bound",
+            Code::UnboundParameter,
         ),
         (
             Expr::val(1).modulo(Expr::param("missing")),
             "parameter `missing` is not bound",
+            Code::UnboundParameter,
         ),
         (
             Expr::case(
@@ -5608,12 +5626,18 @@ async fn public_query_boundary_covers_aggregate_and_expression_value_edges() {
                 None,
             ),
             "parameter `missing` is not bound",
+            Code::UnboundParameter,
         ),
         (
             Expr::prop("score").neg_expr(),
-            "neg expression must be numeric",
+            "neg expression must be numeric, got String",
+            Code::TypeError,
         ),
-        (Expr::param("missing"), "parameter `missing` is not bound"),
+        (
+            Expr::param("missing"),
+            "parameter `missing` is not bound",
+            Code::UnboundParameter,
+        ),
     ] {
         let invalid = batch::read_batch()
             .var_as(
@@ -5623,13 +5647,10 @@ async fn public_query_boundary_covers_aggregate_and_expression_value_edges() {
                     .project(vec![Projection::expr("value", expr)]),
             )
             .returning(["invalid"]);
-        assert_eq!(
-            db.query(QueryRequest::read(invalid))
-                .await
-                .unwrap_err()
-                .to_string(),
-            format!("Query error: {message}")
-        );
+        let error = db.query(QueryRequest::read(invalid)).await.unwrap_err();
+        assert_eq!(error.to_string(), format!("Query error: {message}"));
+        assert_eq!(error.error_code(), code, "{message}");
+        assert_eq!(error.error_code().failure_class().http_status(), 400);
     }
     db.close().await.unwrap();
 }
@@ -9140,7 +9161,11 @@ async fn public_query_boundary_covers_sack_state_and_numeric_errors() {
         )
         .returning(["value"]);
     let error = db.query(QueryRequest::read(overflow)).await.unwrap_err();
-    assert!(error.to_string().contains("overflowed i64"), "{error}");
+    assert_eq!(error.to_string(), "Query error: sack_add overflows i64");
+    assert_eq!(
+        error.error_code(),
+        helix_ast::error_code::QueryErrorCode::ArithmeticError
+    );
 
     let non_numeric_current = batch::read_batch()
         .var_as(
@@ -9156,9 +9181,13 @@ async fn public_query_boundary_covers_sack_state_and_numeric_errors() {
         .query(QueryRequest::read(non_numeric_current))
         .await
         .unwrap_err();
-    assert!(
-        error.to_string().contains("numeric current sack"),
-        "{error}"
+    assert_eq!(
+        error.to_string(),
+        "Query error: sack_add current sack must be numeric, got String"
+    );
+    assert_eq!(
+        error.error_code(),
+        helix_ast::error_code::QueryErrorCode::TypeError
     );
 
     let non_numeric_property = batch::read_batch()
@@ -9175,7 +9204,14 @@ async fn public_query_boundary_covers_sack_state_and_numeric_errors() {
         .query(QueryRequest::read(non_numeric_property))
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("numeric property"), "{error}");
+    assert_eq!(
+        error.to_string(),
+        "Query error: sack_add property must be numeric, got String"
+    );
+    assert_eq!(
+        error.error_code(),
+        helix_ast::error_code::QueryErrorCode::TypeError
+    );
     db.close().await.unwrap();
 }
 
@@ -12491,11 +12527,9 @@ async fn storage_write_conflict_reports_transaction_conflict_code() {
     .expect("in-memory database opens");
     let first = storage
         .begin(slatedb::IsolationLevel::Snapshot)
-        .await
         .expect("first transaction begins");
     let second = storage
         .begin(slatedb::IsolationLevel::Snapshot)
-        .await
         .expect("second transaction begins");
     first.put(b"key", b"first").expect("first write buffers");
     second.put(b"key", b"second").expect("second write buffers");

@@ -739,7 +739,7 @@ impl QueueStore {
         let (base, fresh) = if builder.own_snapshot() {
             (snapshot, None)
         } else {
-            let fresh = db.snapshot().await?;
+            let fresh = db.snapshot()?;
             (fresh.seq(), Some(fresh))
         };
         self.shared.base_chosen(&builder, base);

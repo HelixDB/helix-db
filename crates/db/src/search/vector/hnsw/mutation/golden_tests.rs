@@ -188,7 +188,7 @@ async fn create<D: Distance>(
     let index = VectorIndex::<D>::from_generation(
         &ValidatedVectorGenerationHandle::create_current::<D>(identity).unwrap(),
     );
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
         .stage_create(
             &MeasuredVectorTransaction::new(&txn),
@@ -210,7 +210,7 @@ async fn digest_state<D: Distance>(
     namespaces: &[Namespace<D>],
     digest: &mut Sha256,
 ) {
-    let snapshot = db.snapshot().await.unwrap();
+    let snapshot = db.snapshot().unwrap();
     let mut rows = snapshot.scan(..).await.unwrap();
     while let Some(row) = rows.next().await.unwrap() {
         digest.update(u64::try_from(row.key.len()).unwrap().to_be_bytes());
@@ -324,7 +324,7 @@ async fn run<D: Distance>(dimension: usize, seeds: &[u64], planner: Planner) -> 
         OPERATIONS
     };
     for batch in 0..operations.div_ceil(OPERATIONS_PER_COMMIT) {
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         let batch_end = operations.min((batch + 1) * OPERATIONS_PER_COMMIT);
         for _ in batch * OPERATIONS_PER_COMMIT..batch_end {

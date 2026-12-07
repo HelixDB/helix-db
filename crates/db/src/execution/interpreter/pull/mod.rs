@@ -3,6 +3,7 @@ mod branch;
 mod build;
 #[path = "count.rs"]
 pub(super) mod cardinality;
+mod expand;
 #[cfg(test)]
 pub(super) mod metrics;
 mod poll;
@@ -14,6 +15,8 @@ mod value;
 
 use super::*;
 use futures::future::BoxFuture;
+#[cfg(test)]
+pub(super) use retain::retain_membership;
 use std::collections::{BTreeMap, BTreeSet};
 use value::{Items, Shape};
 
@@ -92,13 +95,9 @@ enum Node<'a> {
         source: Box<source::Source<'a>>,
         input: Option<Box<Cursor<'a>>>,
     },
-    Expand {
-        plan: &'a ir::ExpandPlan,
-        input: Box<Cursor<'a>>,
-        label: Option<Option<access::expand::EdgeOutputExpansionLabel<'a>>>,
-        parent: Option<ExecutionRow>,
-        ids: std::vec::IntoIter<u64>,
-    },
+    /// Graph expansion, of parents pulled in growing batches whose stored
+    /// rows are read together.
+    Expand(Box<expand::Expand<'a>>),
     Map {
         op: &'a exec::ExecOp,
         input: Box<Cursor<'a>>,

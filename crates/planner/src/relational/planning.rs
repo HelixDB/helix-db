@@ -60,6 +60,9 @@ pub struct RowPlan {
     /// execution evaluates every `datetime()` and `timestamp()` to.
     #[serde(skip)]
     statement_time: i64,
+    /// Native counts that answer the leading MATCH and its count projection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_counts: Option<Arc<NativeCounts>>,
     pub metrics: exec::PlannerMetrics,
 }
 
@@ -98,6 +101,7 @@ impl RowPlan {
             consumers,
             program,
             statement_time,
+            native_counts: None,
             metrics: exec::PlannerMetrics::default(),
         })
     }
@@ -167,11 +171,19 @@ impl RowPlan {
     pub fn matches(&self) -> &BTreeMap<usize, MatchPlan> {
         &self.matches
     }
+    /// The native count program that replaces operators 0 and 1, when the
+    /// query opens with a MATCH whose rows feed only counts the native
+    /// frontend answers exactly (see [`NativeCounts`]). The match plan stays
+    /// available to the reference and to diagnostics.
+    pub fn native_counts(&self) -> Option<&NativeCounts> {
+        self.native_counts.as_deref()
+    }
 }
 
 /// Plan shared relational operators using the same access rules and immutable
 /// catalog snapshot as the native frontend.
 pub fn plan(query: Query, ctx: &context::PlannerContext) -> Result<RowPlan> {
+    let native_counts = native_counts::lower(&query, ctx).map(Arc::new);
     let query = std::sync::Arc::new(query);
     let (mut accesses, mut schedules, pipeline, metrics) = plan_accesses(&query, ctx)?;
     let mut matches = BTreeMap::new();
@@ -229,6 +241,7 @@ pub fn plan(query: Query, ctx: &context::PlannerContext) -> Result<RowPlan> {
         matches,
         program,
         statement_time: ctx.statement_time,
+        native_counts,
         metrics,
     })
 }

@@ -78,7 +78,6 @@ async fn storage_helpers_fail_cleanly_across_admission_shortfalls() {
                 let txn = db
                     .inner_db()
                     .begin(slatedb::IsolationLevel::Snapshot)
-                    .await
                     .unwrap();
                 let mut indexes = MutationIndexContext::for_configured_index_test();
                 let occupied = budget.reserve(limit - allowance).unwrap();

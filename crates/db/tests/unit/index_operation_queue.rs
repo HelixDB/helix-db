@@ -504,7 +504,6 @@ async fn queue_codec_and_merge_algebra_fail_closed() {
     commit_operation(&db, replaced, &first).await;
     let transaction = storage
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("transaction begins");
     transaction
         .merge_disjoint_tokens(
@@ -571,7 +570,6 @@ async fn queue_codec_and_merge_algebra_fail_closed() {
     ] {
         let transaction = storage
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("transaction begins");
         let Err(error) = transaction
             .merge_disjoint_tokens_checked(kept.key(), [text.id().token()], operand)
@@ -588,7 +586,6 @@ async fn queue_codec_and_merge_algebra_fail_closed() {
         .into_parts();
     let transaction = storage
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("transaction begins");
     transaction
         .merge_disjoint_tokens_checked(kept.key(), tokens, bytes)
@@ -601,7 +598,6 @@ async fn queue_codec_and_merge_algebra_fail_closed() {
     // the identity.
     let transaction = storage
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("transaction begins");
     transaction
         .merge_disjoint_tokens_checked(
@@ -1518,7 +1514,6 @@ async fn commit_operation(db: &HelixDB, target: QueueTarget, operation: &codec::
     let transaction = db
         .inner_db()
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("transaction begins");
     let mut changes = crate::index_lifecycle::queue::shared::QueueChanges::default();
     db.index_queue_store()
@@ -1549,7 +1544,6 @@ async fn acknowledge_in_storage(db: &HelixDB, target: QueueTarget, id: codec::Qu
         .expect("the operation is queued");
     let transaction = storage
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("transaction begins");
     let mut changes = crate::index_lifecycle::queue::shared::QueueChanges::default();
     db.index_queue_store()

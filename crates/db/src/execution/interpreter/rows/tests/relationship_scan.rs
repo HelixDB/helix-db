@@ -43,12 +43,14 @@ async fn scans_read_one_bitmap_per_type_and_one_endpoint_key_per_edge() {
     .await
     .unwrap();
     for (query, count, bitmaps, keys) in [
-        ("MATCH ()-[r:R]->() RETURN count(r)", 100, 1, 100),
+        // Counting ids keeps these scans in row mode; a plain `count(r)` of
+        // one type reads the type bitmap's cardinality instead.
+        ("MATCH ()-[r:R]->() RETURN count(id(r))", 100, 1, 100),
         ("MATCH (a)-[r:R|S|R]->(b) RETURN count(*)", 110, 2, 110),
         // Undirected rows bind both orientations from one endpoint read.
         ("MATCH ()-[r:S]-() RETURN count(r)", 20, 1, 10),
         // A missing type has an empty bitmap.
-        ("MATCH ()-[r:Absent]->() RETURN count(r)", 0, 1, 0),
+        ("MATCH ()-[r:Absent]->() RETURN count(id(r))", 0, 1, 0),
     ] {
         assert!(
             matches!(
@@ -114,10 +116,18 @@ async fn scans_skip_unconfirmed_edges_and_surface_corrupt_records() {
     db.inner_db().delete(endpoints(edges[0])).await.unwrap();
     let count = || {
         db.cypher(crate::cypher::Request::new(
-            "MATCH (a)-[r:R]->(b) RETURN count(*)",
+            "MATCH (a)-[r:R]->(b) RETURN count(id(r))",
         ))
     };
     assert_eq!(count().await.unwrap().rows, vec![vec![json!(3)]]);
+    // A lowered count reads the type bitmap's cardinality, as a native count
+    // does, without confirming each edge.
+    let lowered = || {
+        db.cypher(crate::cypher::Request::new(
+            "MATCH (a)-[r:R]->(b) RETURN count(*)",
+        ))
+    };
+    assert_eq!(lowered().await.unwrap().rows, vec![vec![json!(4)]]);
     db.inner_db()
         .put(endpoints(edges[1]), bytes::Bytes::from_static(b"short"))
         .await
@@ -144,6 +154,7 @@ async fn scans_skip_unconfirmed_edges_and_surface_corrupt_records() {
         .await
         .unwrap();
     assert!(count().await.is_err());
+    assert!(lowered().await.is_err());
     db.close().await.unwrap();
 }
 

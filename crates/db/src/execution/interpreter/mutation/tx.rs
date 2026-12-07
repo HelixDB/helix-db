@@ -25,6 +25,7 @@ use super::*;
 pub(super) struct MutationWriteScope {
     pub(super) txn: crate::transaction::Owned,
     pub(super) index_context: MutationIndexContext,
+    membership_marks: super::super::stream::MembershipMarks,
     request_scoped: bool,
 }
 
@@ -50,8 +51,11 @@ impl<'db> ExecutionContext<'db> {
         // Sets read before the transaction came from another snapshot.
         self.prepared_memberships.clear();
         self.pending_sets = Arc::default();
-        self.request_write_scope =
-            RequestWriteScopeState::Active(Box::new(ActiveWriteTx { txn, index_context }));
+        self.request_write_scope = RequestWriteScopeState::Active(Box::new(ActiveWriteTx {
+            txn,
+            index_context,
+            membership_marks: Default::default(),
+        }));
         Ok(())
     }
 
@@ -150,6 +154,7 @@ impl<'db> ExecutionContext<'db> {
             RequestWriteScopeState::Active(active) => Ok(MutationWriteScope {
                 txn: active.txn,
                 index_context: active.index_context,
+                membership_marks: active.membership_marks,
                 request_scoped: true,
             }),
             RequestWriteScopeState::Disabled => {
@@ -157,6 +162,7 @@ impl<'db> ExecutionContext<'db> {
                 Ok(MutationWriteScope {
                     txn,
                     index_context,
+                    membership_marks: Default::default(),
                     request_scoped: false,
                 })
             }
@@ -182,6 +188,7 @@ impl<'db> ExecutionContext<'db> {
             self.request_write_scope = RequestWriteScopeState::Active(Box::new(ActiveWriteTx {
                 txn: scope.txn,
                 index_context: scope.index_context,
+                membership_marks: scope.membership_marks,
             }));
             return Ok(());
         }
@@ -192,6 +199,7 @@ impl<'db> ExecutionContext<'db> {
             .commit_write_tx(ActiveWriteTx {
                 txn: scope.txn,
                 index_context: scope.index_context,
+                membership_marks: scope.membership_marks,
             })
             .await?;
         self.commit_timings.add(timings);
@@ -300,7 +308,9 @@ impl<'db> ExecutionContext<'db> {
             self.db.index_operand_limit(),
             self.db.active_text_mutation_limits(),
         )?;
-        let ActiveWriteTx { txn, index_context } = active;
+        let ActiveWriteTx {
+            txn, index_context, ..
+        } = active;
         let prepared_index_context = index_context.into_prepared()?;
         // Reserve every touched index atomically, then stage one blind
         // operand per queue key in the same transaction as the graph change.
@@ -614,7 +624,6 @@ mod additional_tests {
         let seed = db
             .inner_db()
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .unwrap();
         for record in &old_records {
             seed.put(
@@ -652,7 +661,6 @@ mod additional_tests {
                 let transaction = db
                     .inner_db()
                     .begin(slatedb::IsolationLevel::SerializableSnapshot)
-                    .await
                     .unwrap();
                 for record in &new_records {
                     transaction
@@ -833,7 +841,7 @@ mod additional_tests {
             "the commit is applied"
         );
         gate.uploads.send_replace(WalUploads::Open);
-        let sequence = db.inner_db().snapshot().await.unwrap().seq();
+        let sequence = db.inner_db().snapshot().unwrap().seq();
         tokio::time::timeout(
             Duration::from_secs(10),
             crate::transaction::await_durable_through(&db.inner_db(), sequence),
@@ -1049,7 +1057,6 @@ mod additional_tests {
             .unwrap();
         let seed = raw
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .unwrap();
         let index_id = crate::index_lifecycle::repository::allocate_index_id(&seed)
             .await

@@ -163,7 +163,7 @@ impl StableRequestReadView {
                 // Pinned before the snapshot opens, so it pins no later
                 // sequence than the snapshot's (see `SnapshotPin`).
                 let pin = db.index_queue_store().shared().pin();
-                let snapshot = writer.db().snapshot().await?;
+                let snapshot = writer.db().snapshot()?;
                 let writes = match known {
                     Some(known) => known,
                     None => crate::index_lifecycle::repository::LabelRowWrites::of_stored_version(
@@ -505,7 +505,7 @@ mod tests {
         let shared = Arc::new(crate::index_lifecycle::queue::shared::SharedQueues::default());
         let view = StableRequestReadView::WriterSnapshot {
             _pin: shared.pin(),
-            snapshot: db.snapshot().await.expect("snapshot opens"),
+            snapshot: db.snapshot().expect("snapshot opens"),
             compatibility: crate::index_lifecycle::repository::ReaderStorageCompatibility::Current,
         };
         let opened_at = view.comparable_sequence();

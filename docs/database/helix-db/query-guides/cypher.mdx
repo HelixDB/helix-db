@@ -414,9 +414,17 @@ again until the backfill reaches it; see
   scientific notation, and truncate fractions toward zero:
   `toInteger('9007199254740993.0')` returns `9007199254740993`. Invalid text and
   values outside the signed 64-bit range return null.
+- Integer `/` and `%` by zero fail with `arithmetic_error` (`division_by_zero`),
+  and integer overflow fails with `arithmetic_error` too. As in Neo4j, a float
+  operand makes the result a float: `1 / 0.0` is `Infinity`, `-1 / 0.0` is
+  `-Infinity`, and `0.0 / 0.0` and `1 % 0.0` are `NaN`, returned as
+  [tagged values](#values-and-parameters). Infinities compare as numbers. NaN is
+  never `<`, `>`, `<=`, `>=`, or `=` to anything, but `ORDER BY`, `min`, and `max`
+  place it after `Infinity`.
 - `avg()` ignores nulls, returns null for an empty group, and returns a float. A
   large total does not overflow while the inputs are finite. `sum()` reports
-  integer overflow.
+  integer overflow. A `sum()` or `avg()` over an infinity or NaN follows IEEE
+  float rules, so `Infinity` and `-Infinity` together give `NaN`.
 - Expressions in `RETURN` or `WITH` without aggregates define the groups. In an
   expression that mixes aggregation with other operations, everything outside the
   aggregate's arguments must be a constant, a parameter, a grouped variable, or a

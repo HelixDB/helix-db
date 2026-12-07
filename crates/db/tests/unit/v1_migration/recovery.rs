@@ -112,7 +112,6 @@ async fn seed(
     let raw = super::raw(database, store).await;
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("crash-recovery seed transaction opens");
     let node_key = Key::Data {
         scope: DataScope::LegacyUnscoped,

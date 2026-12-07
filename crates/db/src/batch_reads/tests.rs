@@ -233,7 +233,7 @@ async fn concurrent_runs_match_one_call_in_caller_order() {
 #[tokio::test]
 async fn every_run_reads_the_transaction_view() {
     let db = database(1..=40).await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     txn.put(key(1), b"staged").unwrap();
     txn.delete(key(2)).unwrap();
     db.put(key(4), b"committed later").await.unwrap();

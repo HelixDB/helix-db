@@ -1580,30 +1580,37 @@ async fn read_neighbors_by_label(
     tenant_scope: DataScope,
     budget: Option<&query_resources::Budget>,
 ) -> Result<bitmap::Bitmap, HelixDbError> {
-    read_label_row(
-        txn,
-        layout,
-        budget,
-        || {
-            label::LabelIdentity::new(label).ok().map(|identity| {
-                DataKey::Data {
-                    scope: tenant_scope,
-                    kind: DataKeyKind::PropertyIndex(PropertyIndexKey::EdgeLabelNeighbor(
-                        label::EdgeLabelNeighborKey::new(direction, node, identity),
-                    )),
-                }
-                .to_bytes()
-            })
-        },
-        || {
-            DataKey::data_prefix(
-                tenant_scope,
-                label_hash::LegacyEdgeLabelNeighborKey::for_label(direction, node, label)
-                    .to_bytes(),
-            )
-        },
-    )
-    .await
+    match neighbor_label_row_key(layout, direction, node, label, tenant_scope) {
+        Some(key) => bitmap::Bitmap::read(txn, &key, budget).await,
+        None => bitmap::Bitmap::empty(budget),
+    }
+}
+
+/// The key of `node`'s row of neighbors across `label` edges in `direction`,
+/// where a store of `layout` files it (see [`read_label_row`]), or `None`
+/// when no such row exists: a label too long for any exact key.
+pub(crate) fn neighbor_label_row_key(
+    layout: LabelRowLayout,
+    direction: EdgeRangeDirection,
+    node: NodeId,
+    label: &str,
+    tenant_scope: DataScope,
+) -> Option<Bytes> {
+    match layout {
+        LabelRowLayout::Hash => Some(DataKey::data_prefix(
+            tenant_scope,
+            label_hash::LegacyEdgeLabelNeighborKey::for_label(direction, node, label).to_bytes(),
+        )),
+        LabelRowLayout::Exact => label::LabelIdentity::new(label).ok().map(|identity| {
+            DataKey::Data {
+                scope: tenant_scope,
+                kind: DataKeyKind::PropertyIndex(PropertyIndexKey::EdgeLabelNeighbor(
+                    label::EdgeLabelNeighborKey::new(direction, node, identity),
+                )),
+            }
+            .to_bytes()
+        }),
+    }
 }
 
 /// Reads one label row with one point read.
@@ -2132,32 +2139,26 @@ pub(crate) async fn read_node_label(
     tenant_scope: DataScope,
     budget: Option<&query_resources::Budget>,
 ) -> Result<bitmap::Bitmap, HelixDbError> {
-    read_label_row(
-        txn,
-        layout,
-        budget,
-        || {
-            label::LabelIdentity::new(label).ok().map(|identity| {
-                DataKey::Data {
-                    scope: tenant_scope,
-                    kind: DataKeyKind::PropertyIndex(PropertyIndexKey::NodeLabel(
-                        label::NodeLabelKey::new(identity),
-                    )),
-                }
-                .to_bytes()
-            })
-        },
-        || {
-            DataKey::Data {
-                scope: tenant_scope,
-                kind: DataKeyKind::PropertyIndex(PropertyIndexKey::Equality(
-                    label_hash::LegacyNodeLabelKey::for_label(label),
-                )),
-            }
-            .to_bytes()
-        },
-    )
-    .await
+    match node_label_row_key(layout, label, tenant_scope) {
+        Some(key) => bitmap::Bitmap::read(txn, &key, budget).await,
+        None => bitmap::Bitmap::empty(budget),
+    }
+}
+
+/// The key of `label`'s node label row, where a store of `layout` files it
+/// (see [`read_label_row`]), or `None` when no such row exists: a label too
+/// long for any exact key.
+pub(crate) fn node_label_row_key(
+    layout: LabelRowLayout,
+    label: &str,
+    tenant_scope: DataScope,
+) -> Option<Bytes> {
+    match layout {
+        LabelRowLayout::Hash => Some(hash_label_key(tenant_scope, HashLabelRow::Node(label))),
+        LabelRowLayout::Exact => label::LabelIdentity::new(label)
+            .ok()
+            .map(|identity| node_label_key(tenant_scope, identity)),
+    }
 }
 
 /// Look up all edge IDs for a globally indexed edge property/value pair.
@@ -3285,6 +3286,49 @@ mod tests {
         );
     }
 
+    /// The node label row key is the row graph writes file and every node
+    /// label read reads: exact `NodeLabel` keys after label identity, the
+    /// retired hash `$label` equality keys before it, in either scope.
+    #[test]
+    fn node_label_row_keys_name_the_stored_label_rows() {
+        use crate::encoding::v2::keys::scope::TenantId;
+        for scope in [
+            DataScope::LegacyUnscoped,
+            DataScope::Tenant(TenantId::from_u128(7)),
+        ] {
+            assert_eq!(
+                node_label_row_key(LabelRowLayout::Exact, "User", scope),
+                Some(
+                    DataKey::Data {
+                        scope,
+                        kind: DataKeyKind::PropertyIndex(PropertyIndexKey::NodeLabel(
+                            label::NodeLabelKey::new(label::LabelIdentity::new("User").unwrap()),
+                        )),
+                    }
+                    .to_bytes()
+                ),
+            );
+            assert_eq!(
+                node_label_row_key(LabelRowLayout::Hash, "User", scope),
+                Some(
+                    DataKey::Data {
+                        scope,
+                        kind: DataKeyKind::PropertyIndex(PropertyIndexKey::Equality(
+                            label_hash::LegacyNodeLabelKey::for_label("User"),
+                        )),
+                    }
+                    .to_bytes()
+                ),
+            );
+            let long = "L".repeat(label::MAX_LABEL_LEN + 1);
+            assert_eq!(
+                node_label_row_key(LabelRowLayout::Exact, &long, scope),
+                None
+            );
+            assert!(node_label_row_key(LabelRowLayout::Hash, &long, scope).is_some());
+        }
+    }
+
     #[test]
     fn regression_secondary_equality_canonicalization_distinguishes_bool_and_string() {
         assert_distinct_equality_identities(
@@ -3581,7 +3625,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
         let property = scoped_secondary_index_property("User", "status");
 
@@ -3648,7 +3691,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
         let tenant_a =
             crate::encoding::keys::scope::TenantId::from_ulid_str("0000000000000000000000000A")
@@ -3723,7 +3765,6 @@ mod tests {
             let txn = db
                 .inner_db()
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .unwrap();
             stage_shared_bitmap_membership(&txn, &key, 7, present)
                 .unwrap_or_else(|error| panic!("present={present}: {error}"));
@@ -3762,7 +3803,6 @@ mod tests {
                 let txn = db
                     .inner_db()
                     .begin(IsolationLevel::SerializableSnapshot)
-                    .await
                     .expect("transaction starts");
 
                 add_to_equality_index_scoped(&txn, "$label", "User", node_id, scope)
@@ -3792,7 +3832,6 @@ mod tests {
         let read = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("read transaction starts");
         for (scope, node_start, edge_start) in [
             (DataScope::Tenant(tenant_a), 1_000_u64, 10_000_u64),
@@ -3897,7 +3936,6 @@ mod tests {
             let seed = db
                 .inner_db()
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .expect("seed transaction starts");
             add_to_equality_index(&seed, "race", value, 1).expect("seed insert succeeds");
             seed.commit().await.expect("seed transaction commits");
@@ -3905,12 +3943,10 @@ mod tests {
             let insert = db
                 .inner_db()
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .expect("insert transaction starts");
             let remove = db
                 .inner_db()
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .expect("remove transaction starts");
             add_to_equality_index(&insert, "race", value, 2).expect("racing insert buffers");
             remove_from_equality_index(&remove, "race", value, 1).expect("racing removal buffers");
@@ -3927,7 +3963,6 @@ mod tests {
         let read = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("read transaction starts");
         assert_eq!(
             lookup_equality_index(&read, "race", "insert-first")
@@ -3955,7 +3990,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
         let property = scoped_secondary_index_property("User", "score");
 
@@ -4155,7 +4189,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
         let tenant =
             crate::encoding::keys::scope::TenantId::from_ulid_str("0000000000000000000000000A")
@@ -4315,7 +4348,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
         let property = scoped_secondary_index_property("FOLLOWS", "status");
 
@@ -4406,7 +4438,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
         let property = scoped_secondary_index_property("FOLLOWS", "weight");
 
@@ -4669,7 +4700,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
 
         for (value, edge_id) in [
@@ -4814,7 +4844,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
 
         add_to_equality_index(&txn, "status", "active", 1).unwrap();
@@ -4948,7 +4977,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
         let label = label::LabelIdentity::new("FOLLOWS").unwrap();
 
@@ -5021,7 +5049,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("transaction starts");
         let tenant_a =
             crate::encoding::keys::scope::TenantId::from_ulid_str("0000000000000000000000000A")

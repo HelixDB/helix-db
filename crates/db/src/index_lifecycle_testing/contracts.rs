@@ -1273,7 +1273,6 @@ async fn run_active_drop_and_mutation_serialization() {
         .expect("DROP/mutation writer storage is available");
     let transaction = writer
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("spanning graph transaction begins");
     let mutations = crate::index_lifecycle::secondary::load_mutation_set(&transaction, scope)
         .await
@@ -1471,12 +1470,7 @@ async fn run_create_batch_durability() {
     let crate::HelixStorage::Writer(writer) = db.storage() else {
         panic!("the create batch runs on a writer");
     };
-    let visible = writer
-        .db()
-        .snapshot()
-        .await
-        .expect("writer snapshot opens")
-        .seq();
+    let visible = writer.db().snapshot().expect("writer snapshot opens").seq();
     let durable = writer.db().subscribe().borrow().durable_seq;
     assert!(
         durable >= visible,
@@ -1897,7 +1891,6 @@ async fn run_secondary_mutation_interleaving() {
         .expect("activation-spanning mutation has writer storage");
     let transaction = writer
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("activation-spanning mutation begins");
     let mutations = crate::index_lifecycle::secondary::load_mutation_set(&transaction, scope)
         .await
@@ -2915,7 +2908,7 @@ async fn enqueue_search_mutation(
 ) -> crate::error::Result<()> {
     let _scope_permit = db.index_mutation_scope_permit(scope).await;
     let writer = db.lifecycle_test_writer_db()?;
-    let transaction = writer.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = writer.begin(IsolationLevel::SerializableSnapshot)?;
     let (_, _, vector, text, routes) =
         crate::index_lifecycle::mutation_catalog::MutationIndexCatalog::load(&transaction, scope)
             .await?
@@ -3397,7 +3390,7 @@ async fn mutate_source(
 ) -> crate::error::Result<()> {
     let mut scope_permit = db.index_mutation_scope_permit(scope).await;
     let writer = db.lifecycle_test_writer_db()?;
-    let transaction = writer.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = writer.begin(IsolationLevel::SerializableSnapshot)?;
     let mutations =
         crate::index_lifecycle::secondary::load_mutation_set(&transaction, scope).await?;
     // Recorded when the permit drops, after the commit.
@@ -3441,7 +3434,7 @@ async fn mutate_edge_source(
 ) -> crate::error::Result<()> {
     let mut scope_permit = db.index_mutation_scope_permit(scope).await;
     let writer = db.lifecycle_test_writer_db()?;
-    let transaction = writer.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = writer.begin(IsolationLevel::SerializableSnapshot)?;
     let mutations =
         crate::index_lifecycle::secondary::load_mutation_set(&transaction, scope).await?;
     // Recorded when the permit drops, after the commit.
@@ -4114,7 +4107,6 @@ async fn run_active_drop_snapshot_survival() {
         .lifecycle_test_writer_db()
         .expect("snapshot fixture has writer storage")
         .snapshot()
-        .await
         .expect("pre-DROP snapshot opens");
     assert_eq!(
         crate::index_lifecycle::secondary::lookup_active_equality_generation(
@@ -4189,7 +4181,6 @@ async fn run_active_drop_snapshot_survival() {
             .lifecycle_test_writer_db()
             .expect("snapshot fixture has writer storage")
             .snapshot()
-            .await
             .expect("post-DROP snapshot opens");
         let left = crate::index_lifecycle::secondary::lookup_active_equality_generation(
             current.as_ref(),
@@ -4284,7 +4275,6 @@ async fn run_active_vector_drop_snapshot_survival() {
         .lifecycle_test_writer_db()
         .expect("snapshot vector fixture has writer storage")
         .snapshot()
-        .await
         .expect("pre-DROP vector snapshot opens");
     assert!(vector_index
         .get_item(snapshot.as_ref(), entity_id)
@@ -4335,7 +4325,6 @@ async fn run_active_vector_drop_snapshot_survival() {
             .lifecycle_test_writer_db()
             .expect("snapshot vector fixture has writer storage")
             .snapshot()
-            .await
             .expect("post-DROP vector snapshot opens");
         let left = vector_index
             .get_item(current.as_ref(), entity_id)

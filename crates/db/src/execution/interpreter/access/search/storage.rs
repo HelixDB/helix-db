@@ -663,7 +663,6 @@ mod tests {
         let transaction = database
             .inner_db()
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .unwrap();
         let index_id = crate::index_lifecycle::repository::allocate_index_id(&transaction)
             .await
@@ -934,7 +933,6 @@ mod tests {
         let corrupt_manifest = database
             .inner_db()
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .unwrap();
         corrupt_manifest
             .put(
@@ -1091,7 +1089,6 @@ mod tests {
         let txn = writer
             .inner_db()
             .begin(slatedb::IsolationLevel::Snapshot)
-            .await
             .unwrap();
         index
             .create(
@@ -1145,7 +1142,6 @@ mod tests {
         let transaction = writer
             .inner_db()
             .begin(slatedb::IsolationLevel::Snapshot)
-            .await
             .unwrap();
         index
             .create(
@@ -1218,7 +1214,6 @@ mod tests {
         let txn = writer
             .inner_db()
             .begin(slatedb::IsolationLevel::Snapshot)
-            .await
             .unwrap();
         index
             .create(
@@ -1245,7 +1240,7 @@ mod tests {
             crate::search::vector::distance::Cosine,
         >(identity)
         .unwrap();
-        let snapshot = writer.inner_db().snapshot().await.unwrap();
+        let snapshot = writer.inner_db().snapshot().unwrap();
         let store = Arc::new(crate::search::vector::VectorMemoryStore::new(
             DataScope::LegacyUnscoped,
             generation.physical_index_id(),
@@ -1285,7 +1280,6 @@ mod tests {
         let create = database
             .inner_db()
             .begin(slatedb::IsolationLevel::Snapshot)
-            .await
             .unwrap();
         index
             .create(
@@ -1337,7 +1331,7 @@ mod tests {
         );
 
         context.abort_request_write_scope();
-        let read = database.inner_db().snapshot().await.unwrap();
+        let read = database.inner_db().snapshot().unwrap();
         assert!(index.get_item(read.as_ref(), 7).await.unwrap().is_none());
     }
 }

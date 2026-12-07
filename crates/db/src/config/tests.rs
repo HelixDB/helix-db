@@ -227,6 +227,10 @@ fn slate_settings_reach_writer_settings_and_reader_options() {
 }
 
 #[test]
+#[expect(
+    deprecated,
+    reason = "SlateDB 0.18 deprecates CachedObjectStore; Helix still runs its disk tier on it"
+)]
 fn object_store_warm_levels_parse_and_project_to_slate_preload() {
     assert_eq!(
         " off "
@@ -263,6 +267,10 @@ fn object_store_warm_levels_parse_and_project_to_slate_preload() {
 }
 
 #[test]
+#[expect(
+    deprecated,
+    reason = "SlateDB 0.18 deprecates CachedObjectStore; Helix still runs its disk tier on it"
+)]
 fn slate_object_store_cache_settings_project_all_slate_options() {
     let scan_interval = std::time::Duration::from_secs(15);
     let settings = SlateObjectStoreCacheSettings::try_new(
@@ -350,6 +358,10 @@ fn cache_constructors_reject_invalid_bounds() {
 }
 
 #[test]
+#[expect(
+    deprecated,
+    reason = "SlateDB 0.18 deprecates CachedObjectStore; Helix still runs its disk tier on it"
+)]
 fn warm_mode_parses_and_slate_cache_rejects_invalid_bounds() {
     for (input, expected) in [
         (" BLOCKING ", CacheWarmMode::Blocking),

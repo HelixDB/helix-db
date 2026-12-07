@@ -258,7 +258,6 @@ async fn build_random_graph(
     }
     let transaction = db
         .begin(IsolationLevel::Snapshot)
-        .await
         .expect("bitmap write begins");
     for &missing in &absent {
         testing::stage_member(&transaction, scope, kind, label, missing).await;
@@ -346,7 +345,6 @@ async fn an_edge_build_resumes_after_a_retired_pair_key_cursor() {
     loop {
         let transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("step begins");
         let result = scan_source(
             &db,
@@ -667,7 +665,6 @@ async fn a_lost_wal_tail_resumes_at_the_durable_cursor() {
             let before = &sources[&id];
             let transaction = db
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .expect("lost write begins");
             let mutations = load_mutation_set(&transaction, scope)
                 .await
@@ -887,7 +884,6 @@ async fn scan_progress_resumes_across_binaries_in_both_directions() {
     };
     let transaction = db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("step begins");
     let result = scan_source(
         &db,

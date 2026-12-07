@@ -2847,7 +2847,7 @@ impl ScanStep<'_> {
     async fn source(&self, read_run: ReadRun) -> Result<Source> {
         let kind = self.definition.element_kind();
         let upper = label_source::upper_id(self.scope, kind, self.stored.progress())?;
-        let snapshot = self.db.begin(IsolationLevel::Snapshot).await?;
+        let snapshot = self.db.begin(IsolationLevel::Snapshot)?;
         let layout = label_source::label_layout(&snapshot).await?;
         let mut members = label_source::label_members(
             &snapshot,
@@ -3260,7 +3260,7 @@ impl Source {
     async fn read(&self, taken: Vec<u64>, more: bool, bytes: u64) -> Result<Run> {
         #[cfg(test)]
         self.faults.before_read().await?;
-        let snapshot = self.db.begin(IsolationLevel::Snapshot).await?;
+        let snapshot = self.db.begin(IsolationLevel::Snapshot)?;
         let mut run = LabelSource::over(
             &snapshot,
             self.scope,
@@ -4202,7 +4202,7 @@ async fn write_step<D: Distance>(
     let handle = target.physical::<D>(physical_index_id)?;
     // Source rows are read untracked and vector rows are staged here before
     // the step's transaction admits them, as in the serial scan.
-    let planning = step.db.begin(IsolationLevel::Snapshot).await?;
+    let planning = step.db.begin(IsolationLevel::Snapshot)?;
     // A step drops whatever its source fetched ahead of the rows it admits,
     // so a scan fetches about what the last step admitted, in more ranges at
     // a time once the configured ones no longer cover that.

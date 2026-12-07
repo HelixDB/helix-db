@@ -130,11 +130,11 @@ pub(in crate::execution::interpreter) async fn union(
 /// One set child counted in the database's in-flight test counters from its
 /// creation until it finishes or is dropped.
 #[cfg(test)]
-struct InFlightChild<'a>(&'a crate::HelixDBInner);
+pub(super) struct InFlightChild<'a>(&'a crate::HelixDBInner);
 
 #[cfg(test)]
 impl<'a> InFlightChild<'a> {
-    fn start(db: &'a crate::HelixDBInner) -> Self {
+    pub(super) fn start(db: &'a crate::HelixDBInner) -> Self {
         let in_flight = db
             .index_child_reads_in_flight
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)

@@ -18,6 +18,7 @@ mod hash_join;
 mod mixed_pipeline;
 mod mutation_hydration;
 mod mutations;
+mod native_counts;
 mod optional_windows;
 mod pipeline;
 mod projection_admission;

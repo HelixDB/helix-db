@@ -211,7 +211,7 @@ async fn compact_pointer(
         ))
         .await;
 
-    let snapshot = db.begin(IsolationLevel::Snapshot).await?;
+    let snapshot = db.begin(IsolationLevel::Snapshot)?;
     let record_key = scoped_key(
         target.scope(),
         index_keys::ScopedKey::index_record(target.identity().clone()),
@@ -335,7 +335,7 @@ async fn compact_pointer(
     .await
     .map_err(compaction_error)?;
 
-    let state_snapshot = db.begin(IsolationLevel::Snapshot).await?;
+    let state_snapshot = db.begin(IsolationLevel::Snapshot)?;
     let entity_ids = prepared
         .document_versions()
         .iter()
@@ -429,7 +429,7 @@ async fn commit_replacement(
     output: Option<work::SplitRef>,
     limits: TextBackfillCompactionLimits,
 ) -> Result<()> {
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     for (key, value) in selected.observations.iter().chain(&state_observations) {
         if transaction.get(key).await? != *value {
             return Ok(());
@@ -571,7 +571,7 @@ fn select_tier(
 }
 
 async fn delete_exact_pointer(db: &Db, key: &[u8], value: &[u8]) -> Result<()> {
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     if transaction.get(key).await?.as_deref() == Some(value) {
         transaction.delete(key)?;
         transaction.commit().await?;

@@ -1445,7 +1445,6 @@ mod tests {
 
         let loser = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("destination loser opens");
         assert_eq!(
             loser

@@ -188,7 +188,7 @@ async fn seed_index_on_store(
     let mut first = 1_u64;
     while first <= entity_count {
         let last = entity_count.min(first + WRITE_BATCH - 1);
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         for entity_id in first..=last {
             let vector = vector_for(entity_id, entity_count, dimension);
             let hash = simhash.compute_and_cache(&txn, entity_id, &vector).unwrap();
@@ -223,7 +223,7 @@ async fn seed_index_on_store(
         first = last + 1;
     }
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let mut metadata =
         VectorIndexMetadata::new(VectorIndexConfig::new(name, "embedding", dimension));
     metadata.entry_point = Some(1);
@@ -253,7 +253,7 @@ async fn seed_empty_graph_directory(
     );
     let index = VectorIndex::<Cosine>::new(name).with_simhash_directory();
     let simhash = SimHashCache::new(index.id(), dimension);
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     for entity_id in 1..=entity_count {
         let mut vector = vec![0.0; dimension];
         vector[0] = 1.0;
@@ -322,7 +322,7 @@ async fn seed_filtered_graph<D: Distance>(
     );
     let index = VectorIndex::<D>::new(name);
     let simhash = SimHashCache::new(index.id(), 2);
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     for (entity_id, vector, neighbors) in rows {
         let hash = simhash.compute_and_cache(&txn, *entity_id, vector).unwrap();
         txn.put(
@@ -699,7 +699,7 @@ async fn oversized_result_count_rejects_before_index_metadata_io() {
         .await
         .unwrap(),
     );
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let index = VectorIndex::<Cosine>::new("missing-index");
     let candidates =
         RestrictedVectorCandidates::from_ids(1..=MAX_RESTRICTED_RESULT_COUNT as u64 + 1).unwrap();
@@ -726,7 +726,7 @@ async fn empty_candidates_short_circuit_before_index_metadata_io() {
             .await
             .unwrap(),
     );
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let index = VectorIndex::<Cosine>::new("missing-index");
     let candidates = RestrictedVectorCandidates::from_ids([]).unwrap();
     let (results, stats) = index
@@ -764,14 +764,14 @@ async fn unbound_metric_rejects_after_metadata_without_vector_reads() {
     );
     let index_name = "restricted-unbound-metric-index";
     let bound = VectorIndex::<Cosine>::new(index_name);
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     bound
         .create(&txn, VectorIndexConfig::new(index_name, "embedding", 2))
         .await
         .unwrap();
     txn.commit().await.unwrap();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let unbound = VectorIndex::<UnboundRestrictedDistance>::new(index_name);
     let candidates = RestrictedVectorCandidates::from_ids([1]).unwrap();
     assert!(matches!(
@@ -796,7 +796,7 @@ async fn assert_exact_metric<D: Distance>(name: &str) {
     );
     let index = VectorIndex::<D>::new(name);
     let simhash = SimHashCache::new(index.id(), 2);
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     for (entity_id, vector) in [
         (2, vec![1.0, 0.0]),
         (1, vec![1.0, 0.0]),
@@ -839,7 +839,7 @@ async fn assert_exact_metric<D: Distance>(name: &str) {
     .unwrap();
     txn.commit().await.unwrap();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let candidates = RestrictedVectorCandidates::from_ids([3, 2, 1]).unwrap();
     let results = index
         .search_restricted(
@@ -872,7 +872,7 @@ async fn exact_scan_omits_absent_ids_but_rejects_missing_companion_rows() {
     let (db, index) = seed_index("restricted-corruption", ENTITY_COUNT, 8).await;
     let candidates = RestrictedVectorCandidates::from_ids([1, 9_999]).unwrap();
     let query = vector_for(1, ENTITY_COUNT, 8);
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let results = index
         .search_restricted(&txn, &query, &SearchParams::new(10).unwrap(), &candidates)
         .await
@@ -881,7 +881,7 @@ async fn exact_scan_omits_absent_ids_but_rejects_missing_companion_rows() {
     assert_eq!(results[0].entity_id(), 1);
     drop(txn);
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     txn.delete(
         index
             .row_keyspace()
@@ -889,7 +889,7 @@ async fn exact_scan_omits_absent_ids_but_rejects_missing_companion_rows() {
     )
     .unwrap();
     txn.commit().await.unwrap();
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let error = index
         .search_restricted(&txn, &query, &SearchParams::new(10).unwrap(), &candidates)
         .await
@@ -897,7 +897,7 @@ async fn exact_scan_omits_absent_ids_but_rejects_missing_companion_rows() {
     assert!(error.to_string().contains("missing simhash for node 1"));
     drop(txn);
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let simhash = index
         .simhash_cache(8)
         .unwrap()
@@ -916,7 +916,7 @@ async fn exact_scan_omits_absent_ids_but_rejects_missing_companion_rows() {
     )
     .unwrap();
     txn.commit().await.unwrap();
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let candidates = RestrictedVectorCandidates::from_ids([2]).unwrap();
     let error = index
         .search_restricted(&txn, &query, &SearchParams::new(10).unwrap(), &candidates)
@@ -942,7 +942,7 @@ async fn exact_scan_spans_fetch_batches_and_fails_closed_in_later_batches() {
     };
 
     let (db, index) = seed_index("restricted-multi-batch-exact", ENTITY_COUNT, DIMENSION).await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     // Queries whose true neighbours sit in the first, second, and last batch.
     for query_id in [1, FETCH_BATCH_SIZE as u64 + 7, ENTITY_COUNT] {
         let query = vector_for(query_id, ENTITY_COUNT, DIMENSION);
@@ -962,7 +962,7 @@ async fn exact_scan_spans_fetch_batches_and_fails_closed_in_later_batches() {
 
     // A SimHash row missing from the second batch fails the scan closed.
     let missing_simhash = FETCH_BATCH_SIZE as u64 + 5;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     txn.delete(
         index
             .row_keyspace()
@@ -973,7 +973,7 @@ async fn exact_scan_spans_fetch_batches_and_fails_closed_in_later_batches() {
     )
     .unwrap();
     txn.commit().await.unwrap();
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let error = index
         .search_restricted_with_stats(
             &txn,
@@ -995,7 +995,7 @@ async fn exact_scan_spans_fetch_batches_and_fails_closed_in_later_batches() {
         DIMENSION,
     )
     .await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let simhash = index
         .simhash_cache(DIMENSION)
         .unwrap()
@@ -1014,7 +1014,7 @@ async fn exact_scan_spans_fetch_batches_and_fails_closed_in_later_batches() {
     )
     .unwrap();
     txn.commit().await.unwrap();
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let error = index
         .search_restricted_with_stats(
             &txn,
@@ -1049,7 +1049,7 @@ async fn wide_payload_sized_exact_scans_fetch_within_the_byte_budget() {
     );
     let index = VectorIndex::<Cosine>::new(NAME);
     for first in (1..=entity_count).step_by(64) {
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         for entity_id in first..=entity_count.min(first + 63) {
             // An exact scan only needs each SimHash row to locate its payload,
             // so a synthetic rank avoids hashing 16,384-d vectors.
@@ -1081,7 +1081,7 @@ async fn wide_payload_sized_exact_scans_fetch_within_the_byte_budget() {
         }
         txn.commit().await.unwrap();
     }
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let mut metadata =
         VectorIndexMetadata::new(VectorIndexConfig::new(NAME, "embedding", DIMENSION));
     metadata.entry_point = Some(1);
@@ -1097,7 +1097,7 @@ async fn wide_payload_sized_exact_scans_fetch_within_the_byte_budget() {
     .unwrap();
     txn.commit().await.unwrap();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let query = vector_for(entity_count / 2, entity_count, DIMENSION);
     let params = SearchParams::new(K).unwrap();
     for (candidate_count, fetches) in [(per_fetch, 1), (entity_count, 2)] {
@@ -1128,7 +1128,7 @@ async fn directory_lifecycle_tracks_insert_upsert_and_delete() {
     );
     let index =
         VectorIndex::<Cosine>::new("restricted-directory-lifecycle").with_simhash_directory();
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
         .create(&txn, VectorIndexConfig::new(index.name(), "embedding", 2))
         .await
@@ -1136,7 +1136,7 @@ async fn directory_lifecycle_tracks_insert_upsert_and_delete() {
     index.insert(&txn, 7, &[1.0, 0.0]).await.unwrap();
     txn.commit().await.unwrap();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert_eq!(
         VectorRows::new(&txn, index.row_keyspace())
             .simhash_directory_window(0, u64::MAX, 10)
@@ -1149,10 +1149,10 @@ async fn directory_lifecycle_tracks_insert_upsert_and_delete() {
     );
     drop(txn);
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index.insert(&txn, 8, &[0.5, 0.5]).await.unwrap();
     txn.rollback();
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert_eq!(
         VectorRows::new(&txn, index.row_keyspace())
             .simhash_directory_window(0, u64::MAX, 10)
@@ -1165,10 +1165,10 @@ async fn directory_lifecycle_tracks_insert_upsert_and_delete() {
     );
     drop(txn);
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index.delete(&txn, 7).await.unwrap();
     txn.rollback();
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert_eq!(
         VectorRows::new(&txn, index.row_keyspace())
             .simhash_directory_window(0, u64::MAX, 10)
@@ -1179,10 +1179,10 @@ async fn directory_lifecycle_tracks_insert_upsert_and_delete() {
     );
     drop(txn);
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index.insert(&txn, 7, &[0.0, 1.0]).await.unwrap();
     txn.commit().await.unwrap();
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert_eq!(
         VectorRows::new(&txn, index.row_keyspace())
             .simhash_directory_window(0, u64::MAX, 10)
@@ -1193,10 +1193,10 @@ async fn directory_lifecycle_tracks_insert_upsert_and_delete() {
     );
     drop(txn);
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index.delete(&txn, 7).await.unwrap();
     txn.commit().await.unwrap();
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(VectorRows::new(&txn, index.row_keyspace())
         .simhash_directory_window(0, u64::MAX, 10)
         .await
@@ -1209,7 +1209,7 @@ async fn directory_entries_seed_vectors_without_re_reading_point_simhash_rows() 
     const ENTITY_COUNT: u64 = 300;
     let (db, index) =
         seed_empty_graph_directory("restricted-directory-direct-token", ENTITY_COUNT, 8).await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let candidates = RestrictedVectorCandidates::from_ids(1..=ENTITY_COUNT).unwrap();
     let (results, stats) = filtered_search(
         &index,
@@ -1236,7 +1236,7 @@ async fn directory_entries_seed_vectors_without_re_reading_point_simhash_rows() 
 #[tokio::test]
 async fn directoryless_acorn_crosses_a_three_edge_filtered_gulf_without_nonmember_vectors() {
     let (db, index) = seed_three_edge_filtered_gulf::<Cosine>("restricted-three-edge-gulf").await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     // One past the exact-scan cap routes production dispatch to the walk.
     let candidates =
         RestrictedVectorCandidates::from_ids(1_000..=1_000 + EXACT_CARDINALITY_THRESHOLD).unwrap();
@@ -1270,7 +1270,7 @@ async fn directoryless_acorn_crosses_a_three_edge_filtered_gulf_without_nonmembe
 async fn directoryless_bridge_missing_simhash_fails_closed() {
     let (db, index) =
         seed_three_edge_filtered_gulf::<Cosine>("restricted-bridge-missing-simhash").await;
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .delete(
             index
@@ -1280,7 +1280,7 @@ async fn directoryless_bridge_missing_simhash_fails_closed() {
         .unwrap();
     transaction.commit().await.unwrap();
 
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let candidates =
         RestrictedVectorCandidates::from_ids(1_000..=1_000 + EXACT_CARDINALITY_THRESHOLD).unwrap();
     let error = index
@@ -1299,7 +1299,7 @@ async fn directoryless_bridge_missing_simhash_fails_closed() {
 async fn directoryless_bridge_corrupt_simhash_fails_closed() {
     let (db, index) =
         seed_three_edge_filtered_gulf::<Cosine>("restricted-bridge-corrupt-simhash").await;
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             index
@@ -1310,7 +1310,7 @@ async fn directoryless_bridge_corrupt_simhash_fails_closed() {
         .unwrap();
     transaction.commit().await.unwrap();
 
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let candidates =
         RestrictedVectorCandidates::from_ids(1_000..=1_000 + EXACT_CARDINALITY_THRESHOLD).unwrap();
     let error = index
@@ -1463,7 +1463,7 @@ async fn later_rank_reads_rank_one_bridge_per_slot_still_open() {
     ];
     let (db, index) =
         seed_filtered_graph::<Cosine>("restricted-later-rank-read-window", 10, &rows).await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let query_hash = index
         .simhash_cache(2)
         .unwrap()
@@ -1510,7 +1510,7 @@ async fn later_rank_reads_rank_one_bridge_per_slot_still_open() {
 
 async fn assert_directoryless_filtered_metric<D: Distance>(name: &str) {
     let (db, index) = seed_three_edge_filtered_gulf::<D>(name).await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     // One past the exact-scan cap routes production dispatch to the walk.
     let candidates =
         RestrictedVectorCandidates::from_ids(1_000..=1_000 + EXACT_CARDINALITY_THRESHOLD).unwrap();
@@ -1548,7 +1548,7 @@ async fn simhash_guides_one_bounded_bridge_toward_the_relevant_disconnected_regi
         ],
     )
     .await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let candidates = RestrictedVectorCandidates::from_ids(1_001..=1_257).unwrap();
     let RestrictedVectorCandidates::NonEmpty(candidates) = candidates else {
         panic!("non-empty input must produce a non-empty candidate set");
@@ -1617,7 +1617,7 @@ async fn simhash_ranks_bridges_even_when_the_nearer_bridge_has_the_higher_id() {
         ],
     )
     .await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let RestrictedVectorCandidates::NonEmpty(candidates) =
         RestrictedVectorCandidates::from_ids(1_001..=1_257).unwrap()
     else {
@@ -1675,7 +1675,7 @@ async fn bridge_simhash_reads_stay_within_the_rank_window() {
     // multiple of seven, so allowed nodes are only reachable through bridges.
     let entity_count = 2_048;
     let (db, index) = seed_index("restricted-bridge-read-bound", entity_count, 8).await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let candidates = RestrictedVectorCandidates::from_ids((1..=entity_count).step_by(7)).unwrap();
     let (results, stats) = filtered_search(
         &index,
@@ -1746,7 +1746,7 @@ async fn disconnected_walks_spend_the_bridge_budget_in_logarithmic_rounds() {
     // need one dependent round per 32 bridge rows.
     const ENTITY_COUNT: u64 = 2_048;
     let (db, index) = seed_index("restricted-disconnected-bridges", ENTITY_COUNT, 8).await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let candidates =
         RestrictedVectorCandidates::from_ids(ENTITY_COUNT + 1..=ENTITY_COUNT + 1_000).unwrap();
     let (results, stats) = filtered_search(
@@ -1791,7 +1791,7 @@ async fn early_exit_search<D: Distance>(name: &str) -> (Vec<SearchResult>, Restr
         ],
     )
     .await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let RestrictedVectorCandidates::NonEmpty(candidates) =
         RestrictedVectorCandidates::from_ids([1_001, 1_002]).unwrap()
     else {
@@ -1875,7 +1875,7 @@ async fn queued_bridges_are_expanded_whatever_their_rank_estimate() {
     .collect::<Vec<_>>();
     let (db, index) =
         seed_filtered_graph::<Cosine>("restricted-bridge-rank-estimates", 5, &rows).await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let RestrictedVectorCandidates::NonEmpty(candidates) =
         RestrictedVectorCandidates::from_ids([1_001, 1_002, 1_003]).unwrap()
     else {
@@ -1943,7 +1943,7 @@ async fn explicit_budget_search(
     budgets: FilteredGraphBudgets,
 ) -> (Vec<NodeId>, RestrictedSearchStats) {
     let (db, index) = seed_filtered_graph::<Cosine>(name, entry_point, rows).await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let RestrictedVectorCandidates::NonEmpty(candidates) =
         RestrictedVectorCandidates::from_ids(allowed).unwrap()
     else {
@@ -2098,7 +2098,7 @@ async fn routing_budget_stops_before_popping_unreadable_frontier_candidates() {
 async fn explicit_filtered_budgets_record_the_exact_termination_reason() {
     let (db, index) =
         seed_three_edge_filtered_gulf::<Cosine>("restricted-budget-termination").await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let candidates = RestrictedVectorCandidates::from_ids(1_000..=1_256).unwrap();
     let RestrictedVectorCandidates::NonEmpty(candidates) = candidates else {
         panic!("non-empty input must produce a non-empty candidate set");
@@ -2224,7 +2224,7 @@ async fn exact_and_filter_aware_paths_enforce_membership_and_recall_budgets() {
     const K: usize = 10;
     let (db, index) =
         seed_index("restricted-correctness-and-recall", ENTITY_COUNT, DIMENSION).await;
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let params = SearchParams::new(K).unwrap().with_ef(64).unwrap();
 
     let small = RestrictedVectorCandidates::from_ids((1..=64).chain([10, 10, 9_999])).unwrap();
@@ -2285,7 +2285,7 @@ async fn full_batch_exact_scan_and_entry_point_validation() {
     const FULL_BATCH: u64 = FETCH_BATCH_SIZE as u64;
     let (exact_db, exact_index) =
         seed_index("restricted-production-full-exact-batch", FULL_BATCH, 8).await;
-    let exact_txn = exact_db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let exact_txn = exact_db.begin(IsolationLevel::Snapshot).unwrap();
     let exact_candidates = RestrictedVectorCandidates::from_ids(1..=FULL_BATCH).unwrap();
     let (exact_results, exact_stats) = exact_index
         .search_restricted_with_stats(
@@ -2369,7 +2369,7 @@ async fn full_batch_exact_scan_and_entry_point_validation() {
         .await
         .unwrap(),
     );
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let index = VectorIndex::<Cosine>::new("missing-index");
     let present_candidates = RestrictedVectorCandidates::from_ids([1]).unwrap();
     assert!(matches!(
@@ -2384,7 +2384,7 @@ async fn full_batch_exact_scan_and_entry_point_validation() {
         Err(HelixDbError::IndexNotFound(_))
     ));
     let empty_index = VectorIndex::<Cosine>::new("restricted-production-empty-index");
-    let empty_txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let empty_txn = db.begin(IsolationLevel::Snapshot).unwrap();
     empty_index
         .create(
             &empty_txn,
@@ -2393,7 +2393,7 @@ async fn full_batch_exact_scan_and_entry_point_validation() {
         .await
         .unwrap();
     empty_txn.commit().await.unwrap();
-    let empty_txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let empty_txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let (results, stats) = empty_index
         .search_restricted_with_stats(
             &empty_txn,
@@ -2602,7 +2602,7 @@ async fn restricted_search_scale_gate_reports_accuracy_latency_and_io() {
                             .unwrap(),
                     );
                     object_store.reset();
-                    let cold_txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+                    let cold_txn = db.begin(IsolationLevel::Snapshot).unwrap();
                     index
                         .search_restricted_with_beam_multiplier(
                             &cold_txn,
@@ -2617,7 +2617,7 @@ async fn restricted_search_scale_gate_reports_accuracy_latency_and_io() {
                     drop(cold_txn);
 
                     object_store.reset();
-                    let warm_txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+                    let warm_txn = db.begin(IsolationLevel::Snapshot).unwrap();
                     index
                         .search_restricted_with_beam_multiplier(
                             &warm_txn,
@@ -2631,7 +2631,7 @@ async fn restricted_search_scale_gate_reports_accuracy_latency_and_io() {
                     let (warm_gets, warm_bytes) = object_store.snapshot();
                     drop(warm_txn);
 
-                    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+                    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
                     let mut filtered_latencies = Vec::new();
                     let mut exact_latencies = Vec::new();
                     let mut walk_latencies = Vec::new();
@@ -2851,7 +2851,7 @@ async fn simhash_directory_keeps_unfiltered_search_regression_below_three_percen
     let legacy_index = VectorIndex::<Cosine>::new("restricted-unfiltered-regression");
     let params = SearchParams::new(10).unwrap().with_ef(96).unwrap();
     let warm_query = vector_for(1, entity_count, DIMENSION);
-    let warm_txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let warm_txn = db.begin(IsolationLevel::Snapshot).unwrap();
     legacy_index
         .search(&warm_txn, &warm_query, &params)
         .await
@@ -2867,7 +2867,7 @@ async fn simhash_directory_keeps_unfiltered_search_regression_below_three_percen
     for query_index in 0..repetitions {
         let query_id = 1 + query_index * entity_count / repetitions;
         let query = vector_for(query_id, entity_count, DIMENSION);
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let (legacy, directory) = if query_index % 2 == 0 {
             let started = Instant::now();
             let legacy = legacy_index.search(&txn, &query, &params).await.unwrap();
@@ -2939,7 +2939,7 @@ async fn simhash_directory_keeps_mutation_throughput_regression_below_ten_percen
         (&legacy_db, &legacy_index),
         (&directory_db, &directory_index),
     ] {
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index
             .create(&txn, VectorIndexConfig::new(index.name(), "embedding", 8))
             .await
@@ -2952,13 +2952,13 @@ async fn simhash_directory_keeps_mutation_throughput_regression_below_ten_percen
     for entity_id in 1..=entity_count {
         let vector = vector_for(entity_id, entity_count, 8);
         if entity_id % 2 == 0 {
-            let txn = legacy_db.begin(IsolationLevel::Snapshot).await.unwrap();
+            let txn = legacy_db.begin(IsolationLevel::Snapshot).unwrap();
             let started = Instant::now();
             legacy_index.insert(&txn, entity_id, &vector).await.unwrap();
             txn.commit().await.unwrap();
             legacy_elapsed += started.elapsed();
 
-            let txn = directory_db.begin(IsolationLevel::Snapshot).await.unwrap();
+            let txn = directory_db.begin(IsolationLevel::Snapshot).unwrap();
             let started = Instant::now();
             directory_index
                 .insert(&txn, entity_id, &vector)
@@ -2967,7 +2967,7 @@ async fn simhash_directory_keeps_mutation_throughput_regression_below_ten_percen
             txn.commit().await.unwrap();
             directory_elapsed += started.elapsed();
         } else {
-            let txn = directory_db.begin(IsolationLevel::Snapshot).await.unwrap();
+            let txn = directory_db.begin(IsolationLevel::Snapshot).unwrap();
             let started = Instant::now();
             directory_index
                 .insert(&txn, entity_id, &vector)
@@ -2976,7 +2976,7 @@ async fn simhash_directory_keeps_mutation_throughput_regression_below_ten_percen
             txn.commit().await.unwrap();
             directory_elapsed += started.elapsed();
 
-            let txn = legacy_db.begin(IsolationLevel::Snapshot).await.unwrap();
+            let txn = legacy_db.begin(IsolationLevel::Snapshot).unwrap();
             let started = Instant::now();
             legacy_index.insert(&txn, entity_id, &vector).await.unwrap();
             txn.commit().await.unwrap();

@@ -1236,6 +1236,13 @@ struct HelixDBInner {
     /// tells tests that a request really read a set.
     #[cfg(test)]
     resolved_index_memberships: std::sync::atomic::AtomicUsize,
+    /// `$label` rows index memberships read to decide nodes, by any request.
+    #[cfg(test)]
+    label_domain_reads: std::sync::atomic::AtomicUsize,
+    /// Read-set mark calls index memberships made for nodes they decided
+    /// from `$label` rows, by any request.
+    #[cfg(test)]
+    membership_mark_calls: std::sync::atomic::AtomicUsize,
     /// Obsolete reader-blocker repair passes this handle has run.
     #[cfg(test)]
     legacy_blocker_repair_passes: std::sync::atomic::AtomicUsize,
@@ -2379,6 +2386,10 @@ impl HelixDB {
                 #[cfg(test)]
                 resolved_index_memberships: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
+                label_domain_reads: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                membership_mark_calls: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
                 legacy_blocker_repair_passes: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 index_child_reads_in_flight: std::sync::atomic::AtomicUsize::new(0),
@@ -2882,7 +2893,7 @@ impl HelixDB {
     pub async fn visible_sequence(&self) -> Result<DatabaseSequence> {
         let sequence = match self.storage() {
             HelixStorage::Reader(reader) => reader.snapshot().await?.seq(),
-            HelixStorage::Writer(writer) => writer.db().snapshot().await?.seq(),
+            HelixStorage::Writer(writer) => writer.db().snapshot()?.seq(),
         };
         Ok(DatabaseSequence(sequence))
     }
@@ -2913,7 +2924,7 @@ impl HelixDB {
             .flush()
             .await
             .map_err(HelixDbError::from_storage_commit)?;
-        Ok(DatabaseSequence(writer.db().snapshot().await?.seq()))
+        Ok(DatabaseSequence(writer.db().snapshot()?.seq()))
     }
 
     /// Waits until every write visible now is durable, without forcing a WAL
@@ -2927,7 +2938,6 @@ impl HelixDB {
         let sequence = writer
             .db()
             .snapshot()
-            .await
             .map_err(HelixDbError::from_storage_commit)?
             .seq();
         transaction::await_durable_through(writer.db(), sequence)
@@ -2969,7 +2979,7 @@ impl HelixDB {
                     .await?
             }
             HelixStorage::Writer(writer) => {
-                let snapshot = writer.db().snapshot().await?;
+                let snapshot = writer.db().snapshot()?;
                 index_lifecycle::outbox::read_operation(snapshot.as_ref(), scope, operation_id)
                     .await?
             }
@@ -3081,7 +3091,7 @@ impl HelixDB {
                 index_lifecycle::label_audit::audit(snapshot.as_ref(), scope).await
             }
             HelixStorage::Writer(writer) => {
-                let snapshot = writer.db().snapshot().await?;
+                let snapshot = writer.db().snapshot()?;
                 index_lifecycle::label_audit::audit(snapshot.as_ref(), scope).await
             }
         }
@@ -4181,7 +4191,7 @@ impl HelixDB {
         }
 
         let snapshot = match self.storage() {
-            HelixStorage::Writer(writer) => writer.db().snapshot().await?,
+            HelixStorage::Writer(writer) => writer.db().snapshot()?,
             HelixStorage::Reader(reader) => reader.snapshot().await?,
         };
         Ok(self
@@ -4459,12 +4469,12 @@ impl HelixDB {
             .cache()
             .object_store_cache()
             .filter(|tier| matches!(tier.vector_part_warm(), config::VectorPartWarm::Background))
-            .map(config::SlateObjectStoreCacheSettings::to_slate_options)
+            .cloned()
         else {
             return Ok(());
         };
         // Half the tier, so the warm never evicts everything else.
-        let budget = tier.max_cache_size_bytes.map_or(u64::MAX, |bytes| {
+        let budget = tier.max_cache_size_bytes().map_or(u64::MAX, |bytes| {
             u64::try_from(bytes / 2).unwrap_or(u64::MAX)
         });
         let runtime = Arc::downgrade(&self.inner);
@@ -4483,7 +4493,7 @@ impl HelixDB {
             };
             let started = Instant::now();
             let (failed_scopes, summary) = (HelixDB { inner })
-                .warm_vector_object_store_parts(tier.part_size_bytes, budget)
+                .warm_vector_object_store_parts(tier.part_size_bytes(), budget)
                 .await;
             tracing::info!(
                 warmed_targets = summary.warmed_targets,
@@ -4523,7 +4533,7 @@ impl HelixDB {
             .expect("runtime state lock is not poisoned")
             .loaded_scopes();
         let inventory = match self.storage() {
-            HelixStorage::Writer(writer) => writer.db().snapshot().await,
+            HelixStorage::Writer(writer) => writer.db().snapshot(),
             HelixStorage::Reader(reader) => reader.snapshot().await,
         };
         let mut targets = Vec::new();
@@ -5256,7 +5266,7 @@ impl HelixDB {
                     );
             }
             HelixStorage::Writer(writer) => {
-                let snapshot = writer.db().snapshot().await?;
+                let snapshot = writer.db().snapshot()?;
                 let loaded =
                     index_lifecycle::repository::load_scope_catalog(snapshot.as_ref(), scope)
                         .await?;
@@ -6604,7 +6614,6 @@ mod tests {
         let transaction = writer
             .inner_db()
             .begin(slatedb::IsolationLevel::Snapshot)
-            .await
             .expect("current writer remains open after rejected claims");
         transaction
             .put(b"current-writer", b"still-authoritative")
@@ -6634,7 +6643,6 @@ mod tests {
         let old_transaction = old_writer
             .inner_db()
             .begin(slatedb::IsolationLevel::Snapshot)
-            .await
             .expect("old transaction begins before fencing");
         old_transaction
             .put(b"old-writer", b"must-not-commit")
@@ -6651,7 +6659,6 @@ mod tests {
         let new_transaction = new_writer
             .inner_db()
             .begin(slatedb::IsolationLevel::Snapshot)
-            .await
             .expect("new writer transaction begins");
         new_transaction
             .put(b"new-writer", b"committed")
@@ -7114,7 +7121,7 @@ mod tests {
         let HelixStorage::Writer(writer) = db.storage() else {
             unreachable!("the fixture opens writer storage")
         };
-        let transaction = writer.db().begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = writer.db().begin(IsolationLevel::Snapshot).unwrap();
         transaction
             .put(record_key, encode_index_record(&record))
             .unwrap();

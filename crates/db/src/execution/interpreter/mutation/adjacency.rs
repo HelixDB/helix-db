@@ -74,7 +74,6 @@ mod tests {
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("snapshot transaction begins");
 
         context

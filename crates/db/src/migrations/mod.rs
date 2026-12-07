@@ -24,7 +24,7 @@ mod vector_simhash_directory;
 #[cfg(test)]
 pub(crate) use indexes::equality_bitmap::make_legacy_equality_fixture;
 #[cfg(test)]
-pub(crate) use indexes::label_identity::{LabelStage, LabelTimeline};
+pub(crate) use indexes::label_identity::{make_legacy_label_fixture, LabelStage, LabelTimeline};
 pub(crate) use tenant::envelope::legacy_key_requires_migration;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1221,7 +1221,7 @@ pub(crate) async fn ensure_migration_job(
     mode: MigrationMode,
 ) -> Result<()> {
     let key = MigrationJobKey::new(scope, id);
-    let txn = db.begin(IsolationLevel::Snapshot).await?;
+    let txn = db.begin(IsolationLevel::Snapshot)?;
     if txn.get(key.as_ref()).await?.is_some() {
         txn.rollback();
         return Ok(());
@@ -1252,7 +1252,7 @@ async fn complete_migration_job(
     mode: MigrationMode,
 ) -> Result<()> {
     let key = MigrationJobKey::new(scope, id);
-    let txn = db.begin(IsolationLevel::Snapshot).await?;
+    let txn = db.begin(IsolationLevel::Snapshot)?;
     let mut job = match txn.get(key.as_ref()).await? {
         Some(value) => decode_json::<MigrationJob>(&value)?,
         None => MigrationJob::new(id, mode),
@@ -1313,7 +1313,7 @@ pub(crate) async fn ensure_graph_format_v1_ready(db: &Db, scope: DataScope) -> R
     if graph_format_v1_ready(db, scope).await? {
         return Ok(());
     }
-    let txn = db.begin(IsolationLevel::Snapshot).await?;
+    let txn = db.begin(IsolationLevel::Snapshot)?;
     Mutation::put(
         &txn,
         scoped_metadata_key(scope, GRAPH_FORMAT_V1_READY),
@@ -1517,7 +1517,7 @@ async fn publish_storage_schema_completion(db: &Db, scope: DataScope) -> Result<
 
     #[cfg(test)]
     trip_migration_failpoint(MigrationFailpoint::StorageSchemaCompletionBefore)?;
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     if !graph_format_v1_ready(&transaction, scope).await?
         || !index_v2_migration_ready(&transaction, scope).await?
         || !load_legacy_definition_rows(&transaction, scope)
@@ -1815,10 +1815,7 @@ pub(crate) async fn migrate_legacy_definitions(db: &crate::HelixDB) -> Result<()
 
     #[cfg(test)]
     trip_migration_failpoint(MigrationFailpoint::MigrationReadyPublicationBefore)?;
-    let transaction = writer
-        .db()
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await?;
+    let transaction = writer.db().begin(IsolationLevel::SerializableSnapshot)?;
     if !load_legacy_definition_rows(&transaction, scope)
         .await?
         .is_empty()
@@ -1995,7 +1992,7 @@ pub(crate) async fn preflight_legacy_vector_reservations(db: &Db) -> Result<()> 
     use crate::search::vector::{self, VectorIndex};
 
     let scope = DataScope::LegacyUnscoped;
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     #[cfg(test)]
     let preflight_number = LEGACY_VECTOR_PREFLIGHTS_BEGUN.fetch_add(1, Ordering::SeqCst) + 1;
     let reservation_prefix = GlobalKey::logical_prefix(GlobalKind::LegacyVectorPhysicalReservation);
@@ -2652,7 +2649,7 @@ async fn wait_for_index_operation(
     loop {
         #[cfg(test)]
         check_legacy_text_migration_interruption()?;
-        let snapshot = writer.db().snapshot().await?;
+        let snapshot = writer.db().snapshot()?;
         let Some(operation) =
             crate::index_lifecycle::outbox::read_operation(snapshot.as_ref(), scope, operation_id)
                 .await?
@@ -2746,7 +2743,7 @@ async fn retire_legacy_definition_row(
 ) -> Result<()> {
     #[cfg(test)]
     trip_migration_failpoint(MigrationFailpoint::LegacyDefinitionRetirementBefore)?;
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let legacy_row_present = transaction.get(&storage_key).await?.is_some();
     let current = crate::index_lifecycle::repository::load_index_record(
         &transaction,
@@ -3220,7 +3217,7 @@ async fn process_migration_once_by_id_with_catalog_measured(
 ) -> Result<MigrationStep> {
     let started = Instant::now();
     let key = MigrationJobKey::new(scope, id);
-    let txn = writer.db().begin(IsolationLevel::Snapshot).await?;
+    let txn = writer.db().begin(IsolationLevel::Snapshot)?;
     let Some(value) = txn.get(key.as_ref()).await? else {
         txn.rollback();
         return Ok(MigrationStep::IDLE);
@@ -3284,7 +3281,7 @@ async fn process_migration_once_by_id_with_catalog_measured(
             );
             job.fail(err.to_string());
             txn.rollback();
-            let failed_txn = writer.db().begin(IsolationLevel::Snapshot).await?;
+            let failed_txn = writer.db().begin(IsolationLevel::Snapshot)?;
             Mutation::put(
                 &failed_txn,
                 MigrationJobKey::new(scope, id).into_bytes(),
@@ -4431,10 +4428,7 @@ mod tests {
         .unwrap();
         assert!(!index_storage_v4_cleanup_ready(&db).await.unwrap());
 
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         stage_index_storage_v4_cleanup_ready(&transaction).unwrap();
         transaction.commit().await.unwrap();
         assert_eq!(
@@ -4466,10 +4460,7 @@ mod tests {
             .unwrap();
         assert!(!tenant_key_envelope_ready(&db).await.unwrap());
 
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         stage_tenant_key_envelope_ready(&transaction).unwrap();
         transaction.commit().await.unwrap();
         assert_eq!(
@@ -4701,7 +4692,6 @@ mod tests {
             );
         let txn = raw
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("migration transaction begins");
         let job = MigrationJob::new(
             MigrationId::GraphFormatV1Rewrite,
@@ -4752,7 +4742,6 @@ mod tests {
         );
         let txn = raw
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("migration transaction begins");
         let job = MigrationJob::new(
             MigrationId::GraphFormatV1Rewrite,
@@ -4806,7 +4795,6 @@ mod tests {
             .with_batch_rows(config::MigrationBatchRows::new(1).expect("positive row limit"));
         let txn = raw
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("cleanup transaction begins");
         let job = MigrationJob::new(MigrationId::GraphFormatV1Cleanup, MigrationMode::Background);
 
@@ -4866,7 +4854,6 @@ mod tests {
 
         let txn = raw
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("migration transaction begins");
         let mut rows = vec![
             LegacyEdgePairMigrationRow {
@@ -5194,7 +5181,7 @@ mod tests {
         // The edges labeled FOLLOWS, read where the store files its label
         // rows: the hash rows until the label identity copy publishes.
         async fn follows(db: &HelixDB) -> roaring::RoaringTreemap {
-            let read = db.inner_db().snapshot().await.unwrap();
+            let read = db.inner_db().snapshot().unwrap();
             let layout =
                 crate::index_lifecycle::repository::ReaderStorageCompatibility::of_version(
                     startup::storage_version(read.as_ref()).await.unwrap(),

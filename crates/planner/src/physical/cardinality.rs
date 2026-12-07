@@ -42,6 +42,8 @@ pub enum PhysicalCardinality {
     SetIntersection,
     /// Authoritative predicate filter cursor.
     FilterStream,
+    /// Substring filter cursor: index candidates or its scope, verified.
+    SubstringStream,
     /// Node secondary-index membership cursor.
     IndexMembershipStream,
     /// Expansion cursor.
@@ -198,6 +200,8 @@ fn cursor_family(cursor: &exec::ExecCountCursorPlan) -> PhysicalCardinality {
         exec::ExecCountCursorPlan::IndexMembership { .. } => {
             PhysicalCardinality::IndexMembershipStream
         }
+        exec::ExecCountCursorPlan::NodeSubstring { .. }
+        | exec::ExecCountCursorPlan::EdgeSubstring { .. } => PhysicalCardinality::SubstringStream,
         exec::ExecCountCursorPlan::Window { input, .. } => cursor_family(input),
         exec::ExecCountCursorPlan::Order { .. } => PhysicalCardinality::OrderedStream,
         exec::ExecCountCursorPlan::Expand { .. } => PhysicalCardinality::ExpandStream,

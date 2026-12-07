@@ -183,12 +183,14 @@ async fn label_completion_preserves_corruption_errors_and_mutation_rollback() {
         )
         .await
         .unwrap();
-    let query = helix_cypher::compile("MATCH (n:N) RETURN count(*)").unwrap();
+    // Counting each node's id keeps label completion reading every record.
+    let query = helix_cypher::compile("MATCH (n:N) RETURN count(id(n))").unwrap();
     let selected = r::plan(
         query.clone(),
         &db.planner_context(context::ParamBindings::default()),
     )
     .unwrap();
+    assert!(selected.native_counts().is_none());
     for plan in [
         selected.clone(),
         selected.with_execution(r::RowExecution::Materialized),
@@ -202,6 +204,31 @@ async fn label_completion_preserves_corruption_errors_and_mutation_rollback() {
             Err(Error::Storage(crate::HelixDbError::Encoding(_)))
         ));
     }
+    // A label count reads the label bitmap's cardinality, as a native count
+    // does, and no node record.
+    let query = helix_cypher::compile("MATCH (n:N) RETURN count(*)").unwrap();
+    let selected = r::plan(
+        query.clone(),
+        &db.planner_context(context::ParamBindings::default()),
+    )
+    .unwrap();
+    assert!(selected.native_counts().is_some());
+    let response = Interpreter::new(&db, context::ParamBindings::default())
+        .execute_rows(&selected, &BTreeMap::new(), Limits::default())
+        .await
+        .unwrap();
+    assert_eq!(response.rows, vec![vec![json!(1)]]);
+    let result = Interpreter::new(&db, context::ParamBindings::default())
+        .execute_rows(
+            &r::RowPlan::reference(query, 0).unwrap(),
+            &BTreeMap::new(),
+            Limits::default(),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(Error::Storage(crate::HelixDbError::Encoding(_)))
+    ));
     db.inner_db()
         .put(
             keys::DataKey::Data {

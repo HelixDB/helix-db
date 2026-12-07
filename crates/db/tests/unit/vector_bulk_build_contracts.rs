@@ -207,7 +207,6 @@ async fn seed(db: &Db, entities: impl IntoIterator<Item = (u64, [f32; 3])>) -> E
 async fn put_sources(db: &Db, rows: impl IntoIterator<Item = (u64, Vec<Property>)>) {
     let transaction = db
         .begin(IsolationLevel::Snapshot)
-        .await
         .expect("source write begins");
     for (entity_id, properties) in rows {
         crate::index_lifecycle::label_source::testing::stage_labels(
@@ -562,7 +561,6 @@ async fn parked_steps(
 async fn delete_sources(db: &Db, entity_ids: impl IntoIterator<Item = u64>) {
     let transaction = db
         .begin(IsolationLevel::Snapshot)
-        .await
         .expect("source delete begins");
     for entity_id in entity_ids {
         crate::index_lifecycle::label_source::testing::stage_departure(
@@ -2173,10 +2171,7 @@ async fn applied_state_deletes_resume_behind_the_last_deleted_key() {
         (Some(&foreign), defaults),
     ] {
         // Dropped uncommitted: every batch reads all 48 rows.
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         let CleanupWorkOutcome::Progress {
             counters,
             exhausted,
@@ -2206,10 +2201,7 @@ async fn applied_state_deletes_resume_behind_the_last_deleted_key() {
         .iter()
         .all(|batch| matches!(batch, (48, true, None))));
 
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let CleanupWorkOutcome::Progress {
         counters,
         exhausted: false,
@@ -5302,7 +5294,7 @@ async fn a_build_blocked_at_the_bulk_stage_returns_to_its_serial_stage_once_retr
         IndexOperationExecutionState::Blocked(IndexOperationBlocker::InvariantViolation),
     )
     .expect("the blocked record validates");
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             crate::index_lifecycle::outbox::scoped_operation_key(SCOPE, build_id),
@@ -7755,7 +7747,6 @@ async fn a_read_run_takes_no_more_ids_than_its_bound() {
     seed_standard(&db).await;
     let snapshot = db
         .begin(IsolationLevel::Snapshot)
-        .await
         .expect("the snapshot begins");
     let layout = label_source::label_layout(&snapshot)
         .await

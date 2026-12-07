@@ -306,7 +306,6 @@ async fn seed_legacy_rows(
     let raw = raw(database, store).await;
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("legacy seed transaction opens");
     transaction
         .put(
@@ -504,7 +503,6 @@ async fn populate_named_legacy_vector<D: crate::search::vector::Distance>(
     );
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("current vector metadata transaction opens");
     transaction
         .put(
@@ -527,7 +525,6 @@ async fn populate_named_legacy_vector<D: crate::search::vector::Distance>(
         .expect("current vector metadata commits");
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("legacy vector population transaction opens");
     index
         .insert(&transaction, entity_id, vector)
@@ -544,7 +541,6 @@ async fn populate_named_legacy_vector<D: crate::search::vector::Distance>(
         .expect("populated metadata exists");
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("legacy metadata transcode transaction opens");
     transaction
         .put(
@@ -580,7 +576,6 @@ async fn seed_legacy_node_without_vector(raw: &Db, entity_id: u64, label: &str) 
 async fn seed_legacy_edge_without_vector(raw: &Db, edge_id: u64, from: u64, to: u64, label: &str) {
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("legacy edge transaction opens");
     transaction
         .put(
@@ -979,7 +974,6 @@ pub(crate) async fn run_vector_adoption_contract() {
     assert_eq!(colliding_property_key.len(), 43);
     let collision_transaction = legacy_db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("property collision transaction opens");
     collision_transaction
         .put(colliding_property_key, Bytes::new())
@@ -997,7 +991,6 @@ pub(crate) async fn run_vector_adoption_contract() {
     let physical_id = crate::search::vector::index_id_from_name(&legacy_name);
     let guard_transaction = legacy_db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("legacy transaction guard transaction opens");
     guard_transaction
         .put(
@@ -1602,7 +1595,6 @@ pub(crate) async fn run_vector_corruption_contracts() {
         };
         let transaction = source_db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("corruption transaction opens");
         transaction
             .put(corrupt_key, Bytes::from_static(b"malformed"))
@@ -1694,7 +1686,6 @@ pub(crate) async fn run_vector_ineligible_contracts() {
     .expect("later fixture physical ID is nonzero");
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("consumed watermark transaction opens");
     transaction
         .put(
@@ -1946,7 +1937,6 @@ pub(crate) async fn run_vector_ownership_conflict_contracts() {
         }
         let transaction = source_db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("ownership conflict transaction opens");
         match conflict {
             Conflict::PhysicalName => {
@@ -2462,7 +2452,6 @@ async fn seed_bootstrap_tuple(
 ) {
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("bootstrap seed transaction opens");
     transaction
         .put(global(GlobalKey::StorageVersion), marker)
@@ -2986,7 +2975,6 @@ async fn prepare_vector_recovery(recovery_stage: VectorRecoveryStage) -> Prepare
             let transaction = active
                 .inner_db()
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .expect("retained current vector transaction opens");
             crate::search::vector::VectorIndex::<
                 crate::search::vector::distance::Cosine,
@@ -3262,7 +3250,6 @@ pub(crate) async fn run_vector_zero_cosine_recovery_contract() {
     metadata.count = 1;
     let transaction = source
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("zero-cosine fixture transaction opens");
     transaction
         .put(
@@ -3405,7 +3392,6 @@ async fn seed_legacy_row_after_v2(
     let raw = raw(database, store).await;
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("post-V2 legacy transaction opens");
     transaction
         .delete(scoped_metadata_key(

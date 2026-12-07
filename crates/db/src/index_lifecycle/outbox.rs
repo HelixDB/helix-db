@@ -709,7 +709,7 @@ pub(crate) async fn enqueue_operation(
     next_index: &IndexRecordV2,
     operation: &IndexOperationRecord,
 ) -> Result<()> {
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     stage_operation(&transaction, scope, expected, next_index, operation).await?;
     transaction.commit().await?;
     Ok(())
@@ -848,7 +848,7 @@ pub(crate) async fn read_queued_operation(
         return Ok(None);
     };
     let pointer = decode_pointer(&pointer_value)?;
-    let transaction = db.begin(IsolationLevel::Snapshot).await?;
+    let transaction = db.begin(IsolationLevel::Snapshot)?;
     let Some((_index, operation, _pointer)) =
         load_exact_link(&transaction, pointer.scope, operation_id).await?
     else {
@@ -935,7 +935,7 @@ pub(crate) async fn reconcile_legacy_reader_coordination_operations(
         for operation_id in operation_ids {
             let operation_key = scoped_operation_key(scope, operation_id);
             loop {
-                let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+                let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
                 let Some(value) = transaction.get(&operation_key).await? else {
                     break;
                 };
@@ -1000,7 +1000,7 @@ pub(crate) async fn observe_operation_pointer(
     writer_epoch: WriterEpoch,
     now_unix_millis: u64,
 ) -> Result<OperationPointerObservation> {
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let pointer_key = global_operation_key(operation_id);
     let Some(pointer_value) = transaction.get(&pointer_key).await? else {
         return Ok(OperationPointerObservation::StalePointerRemoved);
@@ -1070,7 +1070,7 @@ pub(crate) async fn claim_operation(
     permission: ClaimPermission,
 ) -> Result<Option<ClaimedOperation>> {
     failpoints::trip(IndexOutboxFailpoint::ClaimBefore)?;
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let pointer_key = global_operation_key(eligible.record.operation_id());
     let Some(pointer_value) = transaction.get(&pointer_key).await? else {
         return Ok(None);
@@ -1279,7 +1279,7 @@ pub(crate) async fn execute_claimed_step_with_evidence(
 
     let mut driver_failed = false;
     let staged: Result<Option<StagedOperationStep>> = async {
-        let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
         failpoints::trip(IndexOutboxFailpoint::BatchReadBefore)?;
         let Some((index, operation, _pointer)) =
             load_exact_link(&transaction, claimed.scope, claimed.record.operation_id()).await?
@@ -1691,7 +1691,7 @@ async fn record_driver_failure(
             CommittedOperationStep::TransientFailure
         }
         None => {
-            let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+            let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
             let Some((index, operation, _)) =
                 load_exact_link(&transaction, claimed.scope, claimed.record.operation_id()).await?
             else {
@@ -1812,7 +1812,7 @@ pub(crate) async fn retry_blocked_operation(
     execution_control: &execution_control::ExecutionControl,
 ) -> Result<Option<IndexOperationRecord>> {
     execution_control.check()?;
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let operation_key = scoped_operation_key(scope, operation_id);
     let Some(value) = transaction.get(&operation_key).await? else {
         return Ok(None);
@@ -1942,7 +1942,7 @@ pub(crate) async fn retry_operation_with_control(
     execution_control: &execution_control::ExecutionControl,
 ) -> Result<IndexOperationRecord> {
     loop {
-        let snapshot = db.snapshot().await?;
+        let snapshot = db.snapshot()?;
         let Some(current) = read_operation(snapshot.as_ref(), scope, operation_id).await? else {
             return Err(operation_not_found(operation_id));
         };
@@ -1988,7 +1988,7 @@ pub(crate) async fn abort_operation_with_control(
     execution_control: &execution_control::ExecutionControl,
 ) -> Result<IndexOperationRecord> {
     execution_control.check()?;
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let operation_key = scoped_operation_key(scope, operation_id);
     let Some(operation_value) = transaction.get(&operation_key).await? else {
         return Err(operation_not_found(operation_id));
@@ -2095,7 +2095,7 @@ async fn release_transient_claim(
     now_unix_millis: u64,
     retry: TransientRetry,
 ) -> Result<()> {
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let Some((index, operation, _)) =
         load_exact_link(&transaction, claimed.scope, claimed.record.operation_id()).await?
     else {
@@ -2933,7 +2933,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let snapshot = db.snapshot().await.unwrap();
+        let snapshot = db.snapshot().unwrap();
 
         let epoch = WriterEpoch::from_bytes([42; 16]).unwrap();
         let OperationPointerObservation::Eligible(eligible) =
@@ -4115,10 +4115,7 @@ mod tests {
             },
         )
         .unwrap();
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         transaction
             .put(
                 scoped_operation_key(scope, delayed.operation_id()),

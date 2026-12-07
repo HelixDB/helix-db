@@ -767,7 +767,8 @@ async fn scans_and_expansions_skip_candidates_their_stored_records_do_not_confir
         .unwrap();
     for (text, expected) in [
         ("MATCH (n) RETURN count(*)", 5),
-        ("MATCH (x:A)-[e]->(y) RETURN count(*)", 0),
+        // Counting ids keeps the expansion in row mode, which confirms edges.
+        ("MATCH (x:A)-[e]->(y) RETURN count(id(e))", 0),
         (
             "MATCH (x:P),(y:Q) WITH x,y MATCH (x)-[e]->(y) RETURN count(*)",
             0,

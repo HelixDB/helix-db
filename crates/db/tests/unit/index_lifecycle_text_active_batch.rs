@@ -491,7 +491,6 @@ async fn single_entity_publication_fits_both_document_footprints() {
             .collect::<Vec<_>>();
         let transaction = storage
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .unwrap();
         let prepared = prepare_queued_text_epoch(
             &transaction,

@@ -5178,7 +5178,7 @@ mod tests {
         session.restore_cache(identity, cache);
 
         let db = session_test_db("vector-build-session-limits").await;
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);
         session.enforce_limits(&measured).unwrap();
 
@@ -5210,7 +5210,7 @@ mod tests {
         session.restore_cache(identity.clone(), cache);
 
         let db = session_test_db("vector-build-session-flush-failure").await;
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);
         measured.fail_next_write();
         assert!(session.flush_all(&measured).is_err());
@@ -5246,7 +5246,7 @@ mod tests {
         let index =
             VectorIndex::<crate::search::vector::distance::Cosine>::from_generation(&handle);
         let db = session_test_db("vector-build-session-traversal-reuse").await;
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);
         index
             .stage_create(
@@ -5342,7 +5342,7 @@ mod tests {
         .unwrap();
         let index = VectorIndex::<Euclidean>::from_generation(&handle);
         let db = session_test_db(name).await;
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);
         index
             .stage_create(
@@ -5396,7 +5396,7 @@ mod tests {
         };
         let built = footprint(&session);
         let mut cold = replay_session();
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);
         // Any attempted write, even a blind delete, fails its upsert.
         measured.fail_next_write();
@@ -5462,7 +5462,7 @@ mod tests {
                 committed_rows(&replaced).await
             );
 
-            let transaction = upserted.begin(IsolationLevel::Snapshot).await.unwrap();
+            let transaction = upserted.begin(IsolationLevel::Snapshot).unwrap();
             let measured = MeasuredVectorTransaction::new(&transaction);
             index
                 .stage_upsert_at_layer_with_session(
@@ -5478,7 +5478,7 @@ mod tests {
             assert!(measured.measurement().unwrap().operations() > 0);
             transaction.commit().await.unwrap();
 
-            let transaction = replaced.begin(IsolationLevel::Snapshot).await.unwrap();
+            let transaction = replaced.begin(IsolationLevel::Snapshot).unwrap();
             let measured = MeasuredVectorTransaction::new(&transaction);
             index
                 .stage_delete_with_build_session(&measured, node_id, &mut replaced_session)
@@ -5516,7 +5516,7 @@ mod tests {
     async fn upserts_at_a_random_layer_always_replace_the_node() {
         let mut session = replay_session();
         let (db, index) = replay_graph("vector-replay-random-layer", &mut session).await;
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);
         index
             .insert_with_measured_transaction(
@@ -5542,7 +5542,7 @@ mod tests {
             let key = index.row_keyspace().key(VectorKey::EntryCandidateNode(
                 VectorEntryCandidateNodeKey::new(index.id(), node_id),
             ));
-            let damage = db.begin(IsolationLevel::Snapshot).await.unwrap();
+            let damage = db.begin(IsolationLevel::Snapshot).unwrap();
             if corrupt {
                 damage.put(&key, b"not a layer").unwrap();
             } else {
@@ -5550,7 +5550,7 @@ mod tests {
             }
             damage.commit().await.unwrap();
 
-            let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+            let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
             let measured = MeasuredVectorTransaction::new(&transaction);
             index
                 .stage_upsert_at_layer_with_session(
@@ -5579,7 +5579,7 @@ mod tests {
     async fn replays_inside_a_replace_scope_take_the_full_path() {
         let mut session = replay_session();
         let (db, index) = replay_graph("vector-replay-replace-scope", &mut session).await;
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);
         REPLACE_REPLAYS
             .scope(
@@ -5735,7 +5735,7 @@ mod tests {
         );
 
         let db = session_test_db("vector-build-session-byte-budget").await;
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         session
             .enforce_limits(&MeasuredVectorTransaction::new(&transaction))
             .unwrap();
@@ -5760,7 +5760,7 @@ mod tests {
         use crate::search::vector::distance::Cosine;
 
         let db = session_test_db("vector-build-session-class-counts").await;
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);
         let identity = session_identity(DataScope::LegacyUnscoped, 82);
         let entries = VECTOR_BUILD_SIMHASH_CACHE_LIMIT + VECTOR_BUILD_ITEM_CACHE_LIMIT;
@@ -6218,7 +6218,7 @@ mod tests {
         let budget = 2 * VECTOR_BUILD_SESSION_NAMESPACE_OVERHEAD_BYTES + 4 * per_simhash;
         session.max_payload_bytes = budget;
         let db = session_test_db("vector-build-session-global-lru").await;
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         session
             .enforce_limits(&MeasuredVectorTransaction::new(&transaction))
             .unwrap();
@@ -6249,7 +6249,7 @@ mod tests {
             NonZeroU64::new(u64::try_from(kept_bytes).unwrap()).unwrap(),
         );
         let db = session_test_db("vector-build-session-many-partitions").await;
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);
         let tenant = |tenant: u64| {
             session_identity(
@@ -6333,7 +6333,7 @@ mod tests {
                 .unwrap()
                 .block_on(async {
                     let db = session_test_db("vector-build-session-bookkeeping").await;
-                    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+                    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
                     let measured = MeasuredVectorTransaction::new(&transaction);
                     let mut session = VectorBuildSession::<Cosine>::new(
                         NonZeroU64::new(u64::try_from(UNBOUNDED).unwrap()).unwrap(),
@@ -6914,7 +6914,7 @@ mod tests {
         type Cache = MutationOpCache<Cosine>;
 
         let db = session_test_db("vector-build-session-churn").await;
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);
         let item = Arc::new(Item::<Cosine>::new(vec![1.0, 0.0]));
         let budget = 3 * VECTOR_BUILD_SESSION_NAMESPACE_OVERHEAD_BYTES
@@ -7030,7 +7030,7 @@ mod tests {
         assert_session_bookkeeping(&session);
 
         let db = session_test_db("vector-build-session-dirty-pressure").await;
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);
         let budget = VECTOR_BUILD_SESSION_NAMESPACE_OVERHEAD_BYTES
             + 8 * (VECTOR_BUILD_SESSION_NEIGHBOR_OVERHEAD_BYTES + 64);

@@ -1276,6 +1276,8 @@ impl<'db> ExecutionContext<'db> {
                 exec::ExecCountCursorPlan::Filter { .. }
                 | exec::ExecCountCursorPlan::IndexMembership { .. }
                 | exec::ExecCountCursorPlan::Grep { .. }
+                | exec::ExecCountCursorPlan::NodeSubstring { .. }
+                | exec::ExecCountCursorPlan::EdgeSubstring { .. }
                 | exec::ExecCountCursorPlan::Window { .. }
                 | exec::ExecCountCursorPlan::Union { .. }
                 | exec::ExecCountCursorPlan::Intersect { .. }
@@ -1463,6 +1465,8 @@ impl<'db> ExecutionContext<'db> {
             exec::ExecCountCursorPlan::Filter { .. }
             | exec::ExecCountCursorPlan::IndexMembership { .. }
             | exec::ExecCountCursorPlan::Grep { .. }
+            | exec::ExecCountCursorPlan::NodeSubstring { .. }
+            | exec::ExecCountCursorPlan::EdgeSubstring { .. }
             | exec::ExecCountCursorPlan::Window { .. }
             | exec::ExecCountCursorPlan::Union { .. }
             | exec::ExecCountCursorPlan::Intersect { .. }
@@ -2135,6 +2139,8 @@ impl<'db> ExecutionContext<'db> {
                 | C::Filter { .. }
                 | C::IndexMembership { .. }
                 | C::Grep { .. }
+                | C::NodeSubstring { .. }
+                | C::EdgeSubstring { .. }
                 | C::Window { .. }
                 | C::Order { .. }
                 | C::Expand { .. }
@@ -2258,6 +2264,8 @@ impl<'db> ExecutionContext<'db> {
             | C::Filter { .. }
             | C::IndexMembership { .. }
             | C::Grep { .. }
+            | C::NodeSubstring { .. }
+            | C::EdgeSubstring { .. }
             | C::Window { .. }
             | C::Order { .. }
             | C::Expand { .. }
@@ -2456,6 +2464,8 @@ pub(in crate::execution::interpreter) fn id_set_keyspace(
         | C::Filter { .. }
         | C::IndexMembership { .. }
         | C::Grep { .. }
+        | C::NodeSubstring { .. }
+        | C::EdgeSubstring { .. }
         | C::Window { .. }
         | C::Order { .. }
         | C::Expand { .. }

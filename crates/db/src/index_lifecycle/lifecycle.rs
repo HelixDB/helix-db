@@ -100,7 +100,7 @@ pub(crate) async fn create_index_operation(
     initial_progress: InitialBuildProgress,
 ) -> Result<IndexDdlReceipt> {
     failpoints::trip(IndexOutboxFailpoint::DdlEnqueueBefore)?;
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let execution_control = execution_control::ExecutionControl::unlimited();
     create_index_operation_in_transaction(
         transaction,
@@ -148,7 +148,7 @@ pub(crate) async fn create_index_operation_from_current_source_with_control(
     execution_control: &execution_control::ExecutionControl,
 ) -> Result<IndexDdlReceipt> {
     failpoints::trip(IndexOutboxFailpoint::DdlEnqueueBefore)?;
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let initial_progress =
         initial_progress_from_current_source(&transaction, scope, &definition).await?;
     create_index_operation_in_transaction_with_physical(
@@ -174,7 +174,7 @@ pub(crate) async fn create_legacy_vector_adoption_operation(
     physical_index_id: VectorPhysicalIndexId,
 ) -> Result<IndexDdlReceipt> {
     failpoints::trip(IndexOutboxFailpoint::DdlEnqueueBefore)?;
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let execution_control = execution_control::ExecutionControl::unlimited();
     create_index_operation_in_transaction_with_physical(
         transaction,
@@ -520,7 +520,7 @@ pub(crate) async fn drop_index_operation_with_control(
     execution_control.check()?;
     let identity = expected_definition.identity();
     failpoints::trip(IndexOutboxFailpoint::DdlEnqueueBefore)?;
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let index_key = outbox::scoped_index_key_for_identity(scope, &identity);
     let Some(index_value) = transaction.get(&index_key).await? else {
         return Err(HelixDbError::IndexNotFound(format!("{identity:?}")));
@@ -1084,14 +1084,8 @@ mod tests {
         );
 
         // A create that read version 8 cannot commit over a concurrent move.
-        let stale = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
-        let concurrent = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let stale = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+        let concurrent = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         Mutation::put(
             &concurrent,
             IndexKey::Global {
@@ -1119,14 +1113,8 @@ mod tests {
 
         // Concurrent first creates serialise: the later one conflicts, and
         // its retry finds version 9 already written.
-        let first = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
-        let second = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let first = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+        let second = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         let receipt = create_index_operation_in_transaction(
             first,
             scope,
@@ -1744,7 +1732,7 @@ mod tests {
         let index_key = outbox::scoped_index_key_for_identity(scope, &definition.identity());
         let index = decode_index_record(&db.get(&index_key).await.unwrap().unwrap()).unwrap();
         assert!(matches!(index.state(), IndexStateV2::Dropped { .. }));
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         assert_eq!(
             linked_operation(&transaction, scope, &index)
                 .await
@@ -1756,13 +1744,10 @@ mod tests {
 
         let operation_key = outbox::scoped_operation_key(scope, drop_id);
         let operation_value = db.get(&operation_key).await.unwrap().unwrap();
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         transaction.delete(operation_key.clone()).unwrap();
         transaction.commit().await.unwrap();
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         assert!(matches!(
             linked_operation(&transaction, scope, &index).await,
             Err(HelixDbError::IndexCatalogCorruption(message))
@@ -1779,7 +1764,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         assert!(matches!(
             linked_operation(&transaction, scope, &index).await,
             Err(HelixDbError::IndexCatalogCorruption(message))

@@ -876,7 +876,6 @@ async fn publication_that_reclaims_a_partition_retires_its_cache_store() {
         let competing = writer
             .inner_db()
             .begin(slatedb::IsolationLevel::Snapshot)
-            .await
             .unwrap();
         competing.put(&mapping_key, mapping_value).unwrap();
         competing.commit().await.unwrap();

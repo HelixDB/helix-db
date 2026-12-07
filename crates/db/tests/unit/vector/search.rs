@@ -144,7 +144,7 @@ async fn session_contracts() {
     .await
     .unwrap();
     let missing = VectorIndex::<Cosine>::new("production-vector-search-missing");
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let mut session = SearchSession::new(&missing, &txn, SearchObserver::disabled());
     assert!(matches!(
         session
@@ -155,7 +155,7 @@ async fn session_contracts() {
     txn.rollback();
 
     let index = VectorIndex::<Cosine>::new("production-vector-search-contract-index");
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
         .create(
             &txn,
@@ -168,7 +168,7 @@ async fn session_contracts() {
         .unwrap();
     txn.commit().await.unwrap();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let mut session = SearchSession::new(&index, &txn, SearchObserver::disabled());
     assert!(matches!(
         session
@@ -226,7 +226,7 @@ async fn session_contracts() {
         (19, [0.1, 0.0, 0.9], 0),
         (20, [0.0, 0.0, 1.0], 0),
     ] {
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         index
             .insert_with_measured_transaction(
@@ -245,7 +245,7 @@ async fn session_contracts() {
     // insertion topology is intentionally irrelevant here: node 99 exercises
     // stale-neighbor recovery, node 101 improves the entry, and its backlink
     // forces a second pass that terminates through the visited set.
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let rows = VectorWriteRows::new(&measured, index.row_keyspace());
     rows.put_upper_vector(100, encode_item(&Item::<Cosine>::new(vec![0.0, 1.0, 0.0])))
@@ -256,7 +256,7 @@ async fn session_contracts() {
     rows.put_upper_neighbors(1, 101, &[100]).unwrap();
     txn.commit().await.unwrap();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let (_, reads) = index.load_neighbors_layer0_counted(&txn, 1).await.unwrap();
     assert_eq!(reads, 1);
     let mut prefetched = HashMap::new();
@@ -693,7 +693,7 @@ async fn session_contracts() {
 
 /// Verifies read-only candidate skipping, stale-root fallback, and fail-closed rows.
 async fn run_recovery_contracts(db: &Db, index: &VectorIndex<Cosine>) {
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let rows = VectorWriteRows::new(&measured, index.row_keyspace());
     rows.put_entry_candidate(96, 10).unwrap();
@@ -769,7 +769,7 @@ async fn run_recovery_contracts(db: &Db, index: &VectorIndex<Cosine>) {
     assert!(fallback_stats.txn_get_vectors > 1);
     txn.rollback();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let neighbors = index
         .load_neighbors_layer0(&measured, stale_entry)
@@ -819,7 +819,7 @@ async fn run_recovery_contracts(db: &Db, index: &VectorIndex<Cosine>) {
     txn.rollback();
 
     let empty = VectorIndex::<Cosine>::new("production-vector-search-unrecoverable-entry");
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     empty
         .create(&txn, VectorIndexConfig::new(empty.name(), "embedding", 3))
         .await
@@ -875,7 +875,7 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
         .with_pre_simhash_sampling_ratio(1.0)
         .unwrap();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let metadata = index.get_metadata(&measured).await.unwrap().unwrap();
     let entry = metadata.entry_point.unwrap();
@@ -907,7 +907,7 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
         .is_err());
     txn.rollback();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let metadata = index.get_metadata(&measured).await.unwrap().unwrap();
     let entry = metadata.entry_point.unwrap();
@@ -939,7 +939,7 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
         .is_err());
     txn.rollback();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let metadata = index.get_metadata(&measured).await.unwrap().unwrap();
     let entry = metadata.entry_point.unwrap();
@@ -981,7 +981,7 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
         .is_err());
     txn.rollback();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let metadata = index.get_metadata(&measured).await.unwrap().unwrap();
     let entry = metadata.entry_point.unwrap();
@@ -1010,7 +1010,7 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
         .is_err());
     txn.rollback();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let metadata = index.get_metadata(&measured).await.unwrap().unwrap();
     let entry = metadata.entry_point.unwrap();
@@ -1045,7 +1045,7 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
         .is_err());
     txn.rollback();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let metadata = index.get_metadata(&measured).await.unwrap().unwrap();
     let entry = metadata.entry_point.unwrap();
@@ -1081,7 +1081,7 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
     assert!(stats.txn_get_vectors > 1);
     txn.rollback();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let metadata = index.get_metadata(&measured).await.unwrap().unwrap();
     let entry = metadata.entry_point.unwrap();
@@ -1115,7 +1115,7 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
         .is_err());
     txn.rollback();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let metadata = index.get_metadata(&measured).await.unwrap().unwrap();
     let entry = metadata.entry_point.unwrap();

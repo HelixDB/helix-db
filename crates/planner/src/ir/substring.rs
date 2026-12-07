@@ -312,8 +312,9 @@ impl SubstringQueryPlan {
 /// Whether `residual` can fail only through inputs every row reads alike: a
 /// parameter, or a `matches` pattern that is a literal or a parameter. No
 /// other part may fail on a value read from the row: arithmetic and
-/// negation fail on a value that is not a number, and a `matches` pattern
-/// computed from the row fails when it is not a valid pattern.
+/// negation fail on a value that is not a number or not finite, on a zero
+/// divisor, or on a result past the `f64` or `i64` range, and a `matches`
+/// pattern computed from the row fails when it is not a valid pattern.
 fn fails_only_through_shared_inputs(residual: &PredicatePlan) -> bool {
     use super::native::{Binary, Expression, Function, Unary};
     let mut shared = true;
@@ -324,11 +325,7 @@ fn fails_only_through_shared_inputs(residual: &PredicatePlan) -> bool {
                 Unary::Not | Unary::IsNull | Unary::IsNotNull => true,
             },
             Expression::Binary(operation, _, right) => match operation {
-                Binary::FloatAdd
-                | Binary::FloatSubtract
-                | Binary::FloatMultiply
-                | Binary::FloatDivide
-                | Binary::IntegerRemainder => false,
+                Binary::Float(_) | Binary::IntegerRemainder => false,
                 Binary::Matches { .. } => {
                     matches!(
                         right.as_ref(),

@@ -1313,7 +1313,7 @@ impl Registry {
     ///
     /// A failed read or flush. Nothing is armed or quarantined then.
     pub(crate) async fn refresh(&self, db: &Db) -> Result<()> {
-        let snapshot = db.snapshot().await?;
+        let snapshot = db.snapshot()?;
         let gate = snapshot.seq();
         let stored = load_entries(snapshot.as_ref()).await?;
         let unarmed = {

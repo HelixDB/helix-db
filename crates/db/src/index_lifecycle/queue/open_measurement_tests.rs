@@ -199,10 +199,7 @@ async fn build(store: Arc<dyn ObjectStore>) {
                 .iter()
                 .map(QueuedOperation::retained_bytes)
                 .sum::<u64>();
-            let transaction = storage
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
+            let transaction = storage.begin(IsolationLevel::SerializableSnapshot).unwrap();
             let mut changes = crate::index_lifecycle::queue::shared::QueueChanges::default();
             queues
                 .stage_enqueue(

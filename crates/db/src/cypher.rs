@@ -354,3 +354,7 @@ mod parameter_tests;
 #[cfg(test)]
 #[path = "cypher/tests/compiled.rs"]
 mod compiled_tests;
+
+#[cfg(test)]
+#[path = "cypher/tests/native_counts.rs"]
+mod native_count_tests;

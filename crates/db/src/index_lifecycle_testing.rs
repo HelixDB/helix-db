@@ -943,7 +943,7 @@ impl LifecycleTestController {
         let mut batch_start = ids.start;
         while batch_start < ids.end {
             let batch_end = ids.end.min(batch_start.saturating_add(batch_rows));
-            let transaction = writer.db().begin(slatedb::IsolationLevel::Snapshot).await?;
+            let transaction = writer.db().begin(slatedb::IsolationLevel::Snapshot)?;
             for entity_id in batch_start..batch_end {
                 let properties = properties(entity_id);
                 transaction.put(
@@ -1007,8 +1007,7 @@ impl LifecycleTestController {
             let batch_end = ids.end.min(batch_start.saturating_add(batch_rows));
             let transaction = writer
                 .db()
-                .begin(slatedb::IsolationLevel::SerializableSnapshot)
-                .await?;
+                .begin(slatedb::IsolationLevel::SerializableSnapshot)?;
             let mutations =
                 crate::index_lifecycle::secondary::load_mutation_set(&transaction, scope).await?;
             let mut staged =
@@ -1285,9 +1284,7 @@ impl LifecycleTestController {
         )
         .expect("two non-empty fixture pages form a valid manifest root");
 
-        let transaction = writer
-            .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await?;
+        let transaction = writer.begin(slatedb::IsolationLevel::SerializableSnapshot)?;
         for (page, value) in [(0, first_page), (1, second_page)] {
             transaction.put(
                 IndexKey::Data {
@@ -1469,9 +1466,7 @@ impl LifecycleTestController {
         )
         .expect("two non-empty fixture pages form a valid manifest root");
 
-        let transaction = writer
-            .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await?;
+        let transaction = writer.begin(slatedb::IsolationLevel::SerializableSnapshot)?;
         for (page, value) in [(0, first_page), (1, second_page)] {
             let key = IndexKey::Data {
                 scope,

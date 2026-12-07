@@ -1078,7 +1078,7 @@ mod tests {
         let job = running_job(MigrationStage::LegacyVectorHotRows);
         let row_bounded = config::MigrationTuning::default()
             .with_batch_rows(config::MigrationBatchRows::new(1).expect("one row is positive"));
-        let measurement = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let measurement = db.begin(IsolationLevel::Snapshot).unwrap();
         let MigrationBatch::Advanced {
             rows: 1,
             source_bytes,
@@ -1097,7 +1097,7 @@ mod tests {
         };
         measurement.rollback();
 
-        let below_limit = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let below_limit = db.begin(IsolationLevel::Snapshot).unwrap();
         let error = delete_dedicated_lane_batch(
             &below_limit,
             DataScope::LegacyUnscoped,
@@ -1115,7 +1115,7 @@ mod tests {
         below_limit.rollback();
         assert!(error.to_string().contains("exceeding the"));
 
-        let exact_limit = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let exact_limit = db.begin(IsolationLevel::Snapshot).unwrap();
         let batch = delete_dedicated_lane_batch(
             &exact_limit,
             DataScope::LegacyUnscoped,
@@ -1147,7 +1147,7 @@ mod tests {
     #[tokio::test]
     async fn inactive_jobs_and_empty_scans_are_exact_stage_completions() {
         let db = database("inactive").await;
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let mut job = running_job(MigrationStage::LegacyVectorHotRows);
         job.complete();
         let tuning = config::MigrationTuning::default();
@@ -1370,7 +1370,7 @@ mod tests {
                 .await
                 .unwrap();
             }
-            let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+            let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
             let batch = delete_dedicated_lane_batch(
                 &transaction,
                 scope,
@@ -1411,7 +1411,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+            let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
             assert!(matches!(
                 delete_dedicated_lane_batch(
                     &transaction,
@@ -1471,7 +1471,7 @@ mod tests {
         }
         let one_row = config::MigrationTuning::default()
             .with_batch_rows(config::MigrationBatchRows::new(1).expect("one row is positive"));
-        let measure = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let measure = db.begin(IsolationLevel::Snapshot).unwrap();
         let MigrationBatch::Advanced { source_bytes, .. } = delete_core_batch(
             &measure,
             scope,
@@ -1484,7 +1484,7 @@ mod tests {
         };
         measure.rollback();
 
-        let below = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let below = db.begin(IsolationLevel::Snapshot).unwrap();
         assert!(matches!(
             delete_core_batch(
                 &below,
@@ -1499,7 +1499,7 @@ mod tests {
         ));
         below.rollback();
 
-        let exact = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let exact = db.begin(IsolationLevel::Snapshot).unwrap();
         delete_core_batch(
             &exact,
             scope,
@@ -1529,7 +1529,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let unfenced = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let unfenced = db.begin(IsolationLevel::Snapshot).unwrap();
         assert!(matches!(
             delete_core_batch(
                 &unfenced,
@@ -1577,7 +1577,7 @@ mod tests {
             db.put(&residue, Bytes::copy_from_slice(label.as_bytes()))
                 .await
                 .unwrap();
-            let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+            let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
             assert!(matches!(
                 release_reservations_batch(
                     &transaction,
@@ -1595,7 +1595,7 @@ mod tests {
 
         let one_row = config::MigrationTuning::default()
             .with_batch_rows(config::MigrationBatchRows::new(1).expect("one row is positive"));
-        let measurement = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let measurement = db.begin(IsolationLevel::Snapshot).unwrap();
         let MigrationBatch::Advanced { source_bytes, .. } = release_reservations_batch(
             &measurement,
             scope,
@@ -1609,7 +1609,7 @@ mod tests {
         };
         measurement.rollback();
 
-        let below = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let below = db.begin(IsolationLevel::Snapshot).unwrap();
         assert!(matches!(
             release_reservations_batch(
                 &below,
@@ -1625,7 +1625,7 @@ mod tests {
         ));
         below.rollback();
 
-        let exact = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let exact = db.begin(IsolationLevel::Snapshot).unwrap();
         release_reservations_batch(
             &exact,
             scope,
@@ -1653,7 +1653,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let adopted = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let adopted = db.begin(IsolationLevel::Snapshot).unwrap();
         assert!(matches!(
             release_reservations_batch(
                 &adopted,
@@ -1686,7 +1686,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+            let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
             assert!(matches!(
                 release_reservations_batch(
                     &transaction,

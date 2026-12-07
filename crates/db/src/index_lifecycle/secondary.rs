@@ -1753,9 +1753,7 @@ async fn drain_backlog_under_gate(
         let deltas = backlog.rows.into_keys().collect::<Vec<_>>();
         let mut drained_through = None;
         let blocked = loop {
-            let transaction = db
-                .begin(slatedb::IsolationLevel::SerializableSnapshot)
-                .await?;
+            let transaction = db.begin(slatedb::IsolationLevel::SerializableSnapshot)?;
             let claimed =
                 super::outbox::load_exact_link(&transaction, scope, operation.operation_id())
                     .await?;
@@ -2088,7 +2086,7 @@ async fn scan_source(
     limits: SearchIndexBatchLimits,
     scan_tuning: IndexLifecycleScanTuning,
 ) -> Result<IndexOperationStepResult> {
-    let source = db.begin(slatedb::IsolationLevel::Snapshot).await?;
+    let source = db.begin(slatedb::IsolationLevel::Snapshot)?;
     let Some(mut rows) = super::label_source::LabelSource::open(
         &source,
         scope,
@@ -5943,7 +5941,6 @@ mod tests {
         };
         let transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("foreground unique transaction opens");
         let mut runtime = SecondaryMutationRuntime::default();
         runtime
@@ -7088,7 +7085,6 @@ mod tests {
             let db = test_db("secondary-unsupported-mutation-values").await;
             let transaction = db
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .expect("secondary mutation transaction begins");
             let ValidatedDynamicIndexDefinition::Secondary(definition) =
                 validated(definition.unwrap())
@@ -7181,11 +7177,10 @@ mod tests {
 
             let transaction = db
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .unwrap();
             transaction.delete(source_key(scope, kind, 0)).unwrap();
             transaction.commit().await.unwrap();
-            let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+            let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
             assert!(matches!(
                 validate_and_release_applied(
                     &transaction,
@@ -7203,7 +7198,6 @@ mod tests {
 
             let transaction = db
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .unwrap();
             transaction
                 .put(
@@ -7215,7 +7209,7 @@ mod tests {
                 )
                 .unwrap();
             transaction.commit().await.unwrap();
-            let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+            let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
             assert!(matches!(
                 validate_and_release_applied(
                     &transaction,
@@ -7556,7 +7550,7 @@ mod tests {
         before: &[Property],
         after: &[Property],
     ) -> Result<()> {
-        let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
         let mutations = load_mutation_set(&transaction, scope).await?;
         let staged = maintain_entity(
             &transaction,
@@ -7617,7 +7611,6 @@ mod tests {
         };
         let transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("legacy write begins");
         let delta_key = scoped_index_key(
             scope,
@@ -7990,7 +7983,6 @@ mod tests {
         };
         let transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("bitmap reconciliation transaction begins");
         plan.stage(&transaction)
             .expect("bitmap reconciliation stages");
@@ -8098,7 +8090,6 @@ mod tests {
 
         let transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("mixed bitmap transaction begins");
         stage_bitmap_changes(
             &transaction,
@@ -8125,7 +8116,6 @@ mod tests {
 
         let transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("bitmap deletion transaction begins");
         stage_bitmap_changes(
             &transaction,
@@ -8172,10 +8162,7 @@ mod tests {
             )
             .expect("equality bitmap key validates");
             let corrupt = Bytes::from_static(b"corrupt-equality-bitmap");
-            let validated = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
+            let validated = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             assert!(
                 crate::transaction::Mutation::put(&validated, &key, &corrupt).is_err(),
                 "{kind} equality corruption"
@@ -8189,10 +8176,7 @@ mod tests {
             };
             db.flush_with_options(memtable.clone()).await.unwrap();
 
-            let transaction = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
+            let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             stage_bitmap_changes(
                 &transaction,
                 &BTreeMap::from([(key.clone(), BTreeMap::from([(1, false)]))]),
@@ -8235,11 +8219,9 @@ mod tests {
 
         let left = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("left bitmap transaction begins");
         let right = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("right bitmap transaction begins");
         stage_bitmap_changes(
             &left,
@@ -8323,14 +8305,8 @@ mod tests {
                         .await
                         .unwrap();
                         // Direct commits with overlapping snapshots: no automatic retry.
-                        let left = db
-                            .begin(IsolationLevel::SerializableSnapshot)
-                            .await
-                            .unwrap();
-                        let right = db
-                            .begin(IsolationLevel::SerializableSnapshot)
-                            .await
-                            .unwrap();
+                        let left = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+                        let right = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
                         for (txn, id, present) in
                             [(&left, 1, left_present), (&right, right_id, right_present)]
                         {
@@ -8657,7 +8633,6 @@ mod tests {
         };
         let catch_up = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("catch-up transaction begins");
         prepared
             .stage(&catch_up, scope, &operation, one_entity_limits())
@@ -8729,7 +8704,6 @@ mod tests {
         };
         let catch_up = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("catch-up transaction begins");
         prepared
             .stage(&catch_up, scope, &operation, one_entity_limits())
@@ -9265,7 +9239,6 @@ mod tests {
             .collect::<BTreeMap<_, _>>();
         let seed = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("the seed begins");
         for (&entity_id, properties) in &sources {
             seed.put(
@@ -9315,7 +9288,6 @@ mod tests {
         // One write moves every entity, so every one has a pending delta.
         let transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("the write begins");
         let mutations = load_mutation_set(&transaction, scope)
             .await
@@ -10255,7 +10227,6 @@ mod tests {
             .expect("secondary operation exists");
         let transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("direct step transaction begins");
         let execution = driver
             .step(
@@ -10544,7 +10515,6 @@ mod tests {
 
             let transaction = db
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .expect("scan transaction begins");
             mutate_source(&db, &driver, scope, kind, 0, &original, &shared)
                 .await
@@ -11233,7 +11203,6 @@ mod tests {
             };
             let transaction = db
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .expect("exact catch-up transaction begins");
             let execution = prepared
                 .stage(
@@ -11698,7 +11667,6 @@ mod tests {
                 .expect("operation exists");
             let transaction = db
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .expect("validation transaction begins");
             let after = user_properties("raced@example.com");
             mutate_source(&db, &driver, scope, kind, 1, &sources[&1], &after)
@@ -11820,7 +11788,6 @@ mod tests {
             };
             let transaction = db
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .expect("validation transaction begins");
             mutate_source(
                 &db,
@@ -12787,7 +12754,6 @@ mod tests {
         );
         let transaction = db
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .expect("transaction opens");
         // Activation's own drain, without its completion: a delta the fence
         // ruled out is one no writer recorded, which test builds reject at
@@ -13491,7 +13457,6 @@ mod tests {
 
         let transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("driver-owned catch-up transaction begins");
         driver
             .step(&db, &transaction, scope, &operation, one_entity_limits())
@@ -13558,7 +13523,6 @@ mod tests {
             .expect("catch-up operation exists");
         let transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("bounded catch-up transaction begins");
         let one_update_limits = SearchIndexBatchLimits::try_new(
             std::num::NonZeroUsize::new(2).expect("two entities are positive"),
@@ -13956,11 +13920,9 @@ mod tests {
             let mut staged = delta_ledger::StagedBuildDeltas::default();
             let first = db
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .expect("first writer begins");
             let second = db
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .expect("second writer begins");
             for (transaction, entity_id) in [(&first, 1), (&second, 2)] {
                 let mutations = load_mutation_set(transaction, scope)
@@ -14367,7 +14329,6 @@ mod tests {
             ));
             let transaction = db
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .expect("scan transaction begins");
             driver
                 .step(
@@ -14649,7 +14610,7 @@ mod tests {
     ) -> Result<()> {
         use crate::index_lifecycle::{graph_mutation, mutation_catalog};
 
-        let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
         let mutations = load_mutation_set(&transaction, scope).await?;
         let routes = mutation_catalog::RoutedMutationTargets::Owned(
             mutations
@@ -15355,7 +15316,6 @@ mod tests {
         let entity = graph_mutation::GraphEntity::node(1);
         let transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("transaction opens");
         let mut runtime = SecondaryMutationRuntime::default();
         for transition in [
@@ -15614,7 +15574,7 @@ mod tests {
                         counters: counted,
                     }),
                 ] {
-                    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+                    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
                     let expected = match &begun {
                         SecondaryCleanupProgress::DeleteEntries(progress)
                         | SecondaryCleanupProgress::DeleteDeltas(progress) => progress.counters,
@@ -15897,7 +15857,6 @@ mod tests {
 
         let transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("tenant move transaction begins");
         let mutations_a = load_mutation_set(&transaction, tenant_a)
             .await

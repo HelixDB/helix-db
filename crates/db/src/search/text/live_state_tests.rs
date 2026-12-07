@@ -222,7 +222,7 @@ impl Fixture {
             generation: authority.generation(),
             partition: partition.fingerprint(),
         };
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         for (entity_id, state) in &model.states {
             let state = match state {
                 ModelState::Missing => continue,

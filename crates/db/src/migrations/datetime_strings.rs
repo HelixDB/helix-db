@@ -858,7 +858,7 @@ pub(crate) async fn process_once(db: &HelixDB, tuning: MigrationTuning) -> Resul
     } else {
         crate::transaction::CommitDurability::Applied
     };
-    let transaction = store.begin(slatedb::IsolationLevel::Snapshot).await?;
+    let transaction = store.begin(slatedb::IsolationLevel::Snapshot)?;
     crate::transaction::Mutation::put(&transaction, job_key(), encode_json(&next)?)?;
     transaction
         .commit_with_options(&durability.write_options())

@@ -324,6 +324,11 @@ impl TopologyMutationRuntime {
     }
 
     /// Adds one node-label membership through the canonical typed key.
+    ///
+    /// The caller must put or delete the node's own row in the same commit:
+    /// write transactions decide node label membership from that row's
+    /// conflict dependency, not the label row's (see
+    /// `stream::filter::LabelDependency`).
     pub(in crate::execution::interpreter) fn add_node_label(
         &mut self,
         scope: DataScope,
@@ -341,6 +346,11 @@ impl TopologyMutationRuntime {
     }
 
     /// Removes one node-label membership through the canonical typed key.
+    ///
+    /// The caller must put or delete the node's own row in the same commit:
+    /// write transactions decide node label membership from that row's
+    /// conflict dependency, not the label row's (see
+    /// `stream::filter::LabelDependency`).
     pub(in crate::execution::interpreter) fn remove_node_label(
         &mut self,
         scope: DataScope,
@@ -809,7 +819,6 @@ mod tests {
         database(name)
             .await
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("topology test transaction opens")
     }
 
@@ -980,10 +989,7 @@ mod tests {
                 _ => unreachable!("the fixture lists every topology row"),
             };
             let corrupt = Bytes::from_static(b"corrupt-topology-value");
-            let validated = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
+            let validated = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             assert!(
                 crate::transaction::Mutation::put(&validated, &key, &corrupt).is_err(),
                 "{row}"
@@ -995,10 +1001,7 @@ mod tests {
             };
             db.flush_with_options(memtable.clone()).await.unwrap();
 
-            let transaction = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
+            let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             let mut runtime = TopologyMutationRuntime::default();
             match row {
                 "node-label" => runtime.remove_node_label(scope, "Corrupt", 1).unwrap(),
@@ -1022,10 +1025,7 @@ mod tests {
             assert!(db.get(&key).await.is_err(), "{row}");
 
             // The database keeps accepting and flushing writes.
-            let transaction = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
+            let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             let mut runtime = TopologyMutationRuntime::default();
             runtime.add_node_label(scope, "Healthy", 2).unwrap();
             runtime.prepare(&transaction).unwrap();
@@ -1050,14 +1050,8 @@ mod tests {
         .unwrap();
         let db = facade.inner_db();
         let scope = DataScope::LegacyUnscoped;
-        let left = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
-        let right = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let left = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+        let right = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         let mut left_runtime = TopologyMutationRuntime::default();
         let mut right_runtime = TopologyMutationRuntime::default();
 
@@ -1164,10 +1158,7 @@ mod tests {
                     DataScope::Tenant(crate::encoding::keys::scope::TenantId::from_u128(42)),
                 ] {
                     for row in [RaceRow::NodeLabel("Event"), RaceRow::OutAdjacency(100)] {
-                        let seed = db
-                            .begin(IsolationLevel::SerializableSnapshot)
-                            .await
-                            .unwrap();
+                        let seed = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
                         let mut runtime = TopologyMutationRuntime::default();
                         for (id, present) in [(1, left_present), (2, right_present)] {
                             if !present {
@@ -1180,14 +1171,8 @@ mod tests {
 
                         // Both snapshots and both preparations precede either commit. No facade
                         // retry loop can turn a false conflict into a passing test.
-                        let left = db
-                            .begin(IsolationLevel::SerializableSnapshot)
-                            .await
-                            .unwrap();
-                        let right = db
-                            .begin(IsolationLevel::SerializableSnapshot)
-                            .await
-                            .unwrap();
+                        let left = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+                        let right = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
                         for (txn, id, present) in
                             [(&left, 1, left_present), (&right, 2, right_present)]
                         {
@@ -1238,14 +1223,8 @@ mod tests {
             let db = facade.inner_db();
             let scope = DataScope::LegacyUnscoped;
             let key = node_label_key(scope, "Event");
-            let observed = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
-            let concurrent = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
+            let observed = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+            let concurrent = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             if range_read {
                 let mut rows = observed.scan(key.clone()..=key.clone()).await.unwrap();
                 assert!(rows.next().await.unwrap().is_none());
@@ -1280,24 +1259,15 @@ mod tests {
         ];
 
         for (row, insert_commits_first) in cases {
-            let seed = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
+            let seed = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             let mut seed_runtime = TopologyMutationRuntime::default();
             row.stage(&mut seed_runtime, scope, 1, MembershipMutation::Present);
             seed_runtime.prepare(&seed).unwrap();
             seed_runtime.consume_prepared().unwrap();
             seed.commit().await.unwrap();
 
-            let insert = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
-            let remove = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
+            let insert = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+            let remove = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             let mut insert_runtime = TopologyMutationRuntime::default();
             row.stage(&mut insert_runtime, scope, 2, MembershipMutation::Present);
             insert_runtime.prepare(&insert).unwrap();
@@ -1331,10 +1301,7 @@ mod tests {
             ))
             .await;
             let scope = DataScope::LegacyUnscoped;
-            let seed = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
+            let seed = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             let mut seed_runtime = TopologyMutationRuntime::default();
             seed_runtime
                 .add_adjacency(
@@ -1348,14 +1315,8 @@ mod tests {
             seed_runtime.consume_prepared().unwrap();
             seed.commit().await.unwrap();
 
-            let outgoing = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
-            let incoming = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
+            let outgoing = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+            let incoming = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             let mut outgoing_runtime = TopologyMutationRuntime::default();
             outgoing_runtime
                 .add_adjacency(
@@ -1418,24 +1379,15 @@ mod tests {
         ];
 
         for (row, insert_commits_first) in cases {
-            let seed = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
+            let seed = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             let mut seed_runtime = TopologyMutationRuntime::default();
             row.stage(&mut seed_runtime, scope, 1, MembershipMutation::Present);
             seed_runtime.prepare(&seed).unwrap();
             seed_runtime.consume_prepared().unwrap();
             seed.commit().await.unwrap();
 
-            let insert = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
-            let remove = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
+            let insert = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+            let remove = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             let mut insert_runtime = TopologyMutationRuntime::default();
             row.stage(&mut insert_runtime, scope, 1, MembershipMutation::Present);
             insert_runtime.prepare(&insert).unwrap();
@@ -1475,10 +1427,7 @@ mod tests {
             let node_label = format!("Event-{case}");
             let edge_label = format!("HAS_EVENT-{case}");
 
-            let seed = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
+            let seed = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             let mut seed_runtime = TopologyMutationRuntime::default();
             stage_linked_event(
                 &mut seed_runtime,
@@ -1493,14 +1442,8 @@ mod tests {
             seed_runtime.consume_prepared().unwrap();
             seed.commit().await.unwrap();
 
-            let insert = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
-            let remove = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
+            let insert = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+            let remove = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
             let mut insert_runtime = TopologyMutationRuntime::default();
             stage_linked_event(
                 &mut insert_runtime,
@@ -1682,10 +1625,7 @@ mod tests {
     #[tokio::test]
     async fn coalesced_membership_deltas_keep_the_last_mutation_per_member() {
         let db = database("coalesced-last-membership-mutation").await;
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         let scope = DataScope::LegacyUnscoped;
         let mut runtime = TopologyMutationRuntime::default();
 
@@ -1792,7 +1732,6 @@ mod tests {
 
         let transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("benchmark transaction begins");
         match strategy {
             SweepBenchmarkStrategy::ExclusiveReadModifyWrite if present => {
