@@ -299,7 +299,6 @@ impl VectorBatchBenchmarkFixture {
         );
         let create = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .map_err(HelixDbError::from)?;
         index.create(&create, case.dimension).await?;
         create.commit().await.map_err(HelixDbError::from)?;
@@ -307,7 +306,6 @@ impl VectorBatchBenchmarkFixture {
         if setup_insertions > 0 {
             let seed = db
                 .begin(IsolationLevel::SerializableSnapshot)
-                .await
                 .map_err(HelixDbError::from)?;
             for ordinal in 0..case.batch_size {
                 let vector = fixed_vector(ordinal, case.dimension, false);
@@ -390,7 +388,6 @@ impl VectorBatchBenchmarkFixture {
         let transaction = self
             .db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .map_err(HelixDbError::from)?;
         let staging_started = Instant::now();
         match self.case.metric {
@@ -519,7 +516,6 @@ impl VectorBatchBenchmarkFixture {
         let transaction = self
             .db
             .begin(IsolationLevel::Snapshot)
-            .await
             .map_err(HelixDbError::from)?;
         let approximate = self
             .index

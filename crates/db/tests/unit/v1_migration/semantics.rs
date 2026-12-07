@@ -324,7 +324,6 @@ async fn seed_semantic_rows(
     let raw = super::raw(database, store).await;
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("semantic V1 seed transaction opens");
     let mut rows = Vec::with_capacity(seed.values.len() * 2);
     for (offset, value) in seed.values.iter().enumerate() {

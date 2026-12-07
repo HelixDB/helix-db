@@ -13,12 +13,47 @@ pub enum Unary {
     IsNotNull,
 }
 
+/// Native `add`, `sub`, `mul` and `div`: both numeric operands widen to
+/// `f64`, and so does the result.
+///
+/// ```
+/// use helix_planner::ir::native::Arithmetic;
+/// assert_eq!(Arithmetic::Divide.apply(1.0, 4.0), 0.25);
+/// assert_eq!(Arithmetic::Divide.name(), "div");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arithmetic {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+}
+
+impl Arithmetic {
+    /// The IEEE result, which may be non-finite; the executor rejects those.
+    pub fn apply(self, left: f64, right: f64) -> f64 {
+        match self {
+            Self::Add => left + right,
+            Self::Subtract => left - right,
+            Self::Multiply => left * right,
+            Self::Divide => left / right,
+        }
+    }
+
+    /// The native expression name, as error messages report it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Subtract => "sub",
+            Self::Multiply => "mul",
+            Self::Divide => "div",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Binary {
-    FloatAdd,
-    FloatSubtract,
-    FloatMultiply,
-    FloatDivide,
+    Float(Arithmetic),
     IntegerRemainder,
     Equal,
     NotEqual,
@@ -66,10 +101,10 @@ pub(super) fn expression(input: &expr::Expr) -> Expression {
         expr::Expr::DateTimeNow => Expression::Function(Function::DateTimeNow, Vec::new()),
         expr::Expr::Constant(value) => Expression::Literal(value.clone()),
         expr::Expr::Param(name) => Expression::Parameter(name.clone()),
-        expr::Expr::Add { left, right } => binary(Binary::FloatAdd, left, right),
-        expr::Expr::Sub { left, right } => binary(Binary::FloatSubtract, left, right),
-        expr::Expr::Mul { left, right } => binary(Binary::FloatMultiply, left, right),
-        expr::Expr::Div { left, right } => binary(Binary::FloatDivide, left, right),
+        expr::Expr::Add { left, right } => binary(Binary::Float(Arithmetic::Add), left, right),
+        expr::Expr::Sub { left, right } => binary(Binary::Float(Arithmetic::Subtract), left, right),
+        expr::Expr::Mul { left, right } => binary(Binary::Float(Arithmetic::Multiply), left, right),
+        expr::Expr::Div { left, right } => binary(Binary::Float(Arithmetic::Divide), left, right),
         expr::Expr::Mod { left, right } => binary(Binary::IntegerRemainder, left, right),
         expr::Expr::Neg { expr } => Expression::Unary(Unary::Negate, Box::new(expression(expr))),
         expr::Expr::Case {

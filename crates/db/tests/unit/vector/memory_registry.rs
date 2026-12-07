@@ -337,7 +337,7 @@ async fn commit_outcome_contracts() {
     assert!(owns_hydration);
     assert!(entry.finish_hydration(Arc::clone(&resident)));
 
-    let empty = db.begin(slatedb::IsolationLevel::Snapshot).await.unwrap();
+    let empty = db.begin(slatedb::IsolationLevel::Snapshot).unwrap();
     assert!(super::super::commit::commit_fenced(
         empty,
         vec![prepare_commit_for(&registry, &handle)],
@@ -350,7 +350,7 @@ async fn commit_outcome_contracts() {
     assert_eq!(entry.pending_dirty.generation(), 0);
     assert!(registry.read_guard_for(&handle, u64::MAX).is_ok());
 
-    let conflicted = db.begin(slatedb::IsolationLevel::Snapshot).await.unwrap();
+    let conflicted = db.begin(slatedb::IsolationLevel::Snapshot).unwrap();
     conflicted
         .put(b"fenced-key", Bytes::from_static(b"loser"))
         .unwrap();
@@ -370,7 +370,7 @@ async fn commit_outcome_contracts() {
 
     // The detached task is spawned on a runtime that shuts down before it
     // runs, so the caller observes a stopped task instead of an outcome.
-    let stopped = db.begin(slatedb::IsolationLevel::Snapshot).await.unwrap();
+    let stopped = db.begin(slatedb::IsolationLevel::Snapshot).unwrap();
     stopped
         .put(b"fenced-key", Bytes::from_static(b"stopped"))
         .unwrap();
@@ -402,7 +402,7 @@ async fn commit_outcome_contracts() {
         ))
     ));
 
-    let after_close = db.begin(slatedb::IsolationLevel::Snapshot).await.unwrap();
+    let after_close = db.begin(slatedb::IsolationLevel::Snapshot).unwrap();
     after_close
         .put(b"fenced-key", Bytes::from_static(b"after-close"))
         .unwrap();

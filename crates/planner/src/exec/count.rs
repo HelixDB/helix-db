@@ -948,6 +948,27 @@ pub enum ExecCountCursorPlan {
         /// Membership set, label, and fallback predicate.
         plan: Box<exec::ExecNodeIndexMembershipPlan>,
     },
+    /// The rows of a node substring filter, as the row path's
+    /// [`exec::ExecNodeAccessPlan::Substring`] returns them: the scope rows
+    /// `residual` accepts, read through substring-index candidates when that
+    /// costs less than verifying the scope, and verified either way.
+    NodeSubstring {
+        /// Rows considered.
+        scope: exec::ExecNodeSubstringScope,
+        /// Substring-index query every accepted row satisfies.
+        query: ir::SubstringQueryPlan,
+        /// Predicate every counted row satisfies.
+        residual: ir::PredicatePlan,
+    },
+    /// The edge counterpart of [`Self::NodeSubstring`].
+    EdgeSubstring {
+        /// Rows considered.
+        scope: exec::ExecEdgeSubstringScope,
+        /// Substring-index query every accepted row satisfies.
+        query: ir::SubstringQueryPlan,
+        /// Predicate every counted row satisfies.
+        residual: ir::PredicatePlan,
+    },
     /// Row-preserving exact-text or regex filter.
     Grep {
         /// Input cursor.
@@ -1290,7 +1311,9 @@ fn validate_cursor(cursor: &ExecCountCursorPlan) -> Result<(), ExecCountValidati
         | ExecCountCursorPlan::NodeDynamicEquality { .. }
         | ExecCountCursorPlan::EdgeDynamicEquality { .. }
         | ExecCountCursorPlan::NodeDynamicMembership { .. }
-        | ExecCountCursorPlan::EdgeDynamicMembership { .. } => Ok(()),
+        | ExecCountCursorPlan::EdgeDynamicMembership { .. }
+        | ExecCountCursorPlan::NodeSubstring { .. }
+        | ExecCountCursorPlan::EdgeSubstring { .. } => Ok(()),
     }
 }
 
@@ -1355,7 +1378,9 @@ fn cursor_row_input_count(cursor: &ExecCountCursorPlan) -> Result<usize, ExecCou
         | ExecCountCursorPlan::NodeDynamicEquality { .. }
         | ExecCountCursorPlan::EdgeDynamicEquality { .. }
         | ExecCountCursorPlan::NodeDynamicMembership { .. }
-        | ExecCountCursorPlan::EdgeDynamicMembership { .. } => 0,
+        | ExecCountCursorPlan::EdgeDynamicMembership { .. }
+        | ExecCountCursorPlan::NodeSubstring { .. }
+        | ExecCountCursorPlan::EdgeSubstring { .. } => 0,
     };
     Ok(count)
 }

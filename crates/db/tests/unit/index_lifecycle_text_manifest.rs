@@ -13,7 +13,7 @@ async fn prepared_ranges_and_observations_reject_every_stale_shape() {
     let db = Db::open("text-manifest-stale-contracts", Arc::new(InMemory::new()))
         .await
         .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let scope = DataScope::LegacyUnscoped;
     let first =
@@ -83,7 +83,7 @@ async fn selection_validates_resume_source_root_and_destination_contracts() {
     )
     .await
     .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let scope = DataScope::LegacyUnscoped;
     let limits = test_support::batch_limits(u64::MAX, u64::MAX, u64::MAX);
@@ -183,7 +183,7 @@ async fn selection_encodes_page_exhaustion_and_every_bounded_stop() {
     let db = Db::open("text-manifest-bounds-contracts", Arc::new(InMemory::new()))
         .await
         .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let scope = DataScope::LegacyUnscoped;
     let progress = PrefixScanProgress {
@@ -279,7 +279,7 @@ async fn resume_and_partition_boundaries_select_only_the_encoded_run() {
     let db = Db::open("text-manifest-run-contracts", Arc::new(InMemory::new()))
         .await
         .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let scope = DataScope::LegacyUnscoped;
     let first =

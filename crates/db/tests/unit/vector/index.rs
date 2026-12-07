@@ -131,7 +131,7 @@ fn handle_contracts() {
 /// Verifies creation validation and exact current metadata accounting.
 async fn run_ddl_contracts(db: &Db) {
     let missing = VectorIndex::<Cosine>::new("production-vector-index-missing");
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
         missing.expected_dimension(&txn).await,
         Err(HelixDbError::IndexNotFound(_))
@@ -140,7 +140,7 @@ async fn run_ddl_contracts(db: &Db) {
     txn.rollback();
 
     let invalid = VectorIndex::<Cosine>::new("production-vector-index-invalid");
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
         invalid
             .create(&txn, VectorIndexConfig::new(invalid.name(), "embedding", 0),)
@@ -150,7 +150,7 @@ async fn run_ddl_contracts(db: &Db) {
     txn.rollback();
 
     let unsupported = VectorIndex::<UnboundDistance>::new("production-vector-index-unbound");
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
         unsupported
             .create(
@@ -164,7 +164,7 @@ async fn run_ddl_contracts(db: &Db) {
     txn.rollback();
 
     let mismatch = VectorIndex::<Cosine>::new("production-vector-index-name");
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
         mismatch
             .create(
@@ -177,7 +177,7 @@ async fn run_ddl_contracts(db: &Db) {
     txn.rollback();
 
     let overflow = VectorIndex::<Cosine>::new("production-vector-index-count-overflow");
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     overflow
         .create(
             &txn,
@@ -188,7 +188,7 @@ async fn run_ddl_contracts(db: &Db) {
     overflow.insert(&txn, 1, &[1.0, 0.0, 0.0]).await.unwrap();
     txn.commit().await.unwrap();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let mut metadata = overflow.get_metadata(&measured).await.unwrap().unwrap();
     metadata.count = u64::MAX;
@@ -225,7 +225,7 @@ async fn run_ddl_contracts(db: &Db) {
         max_layer: 0,
         count: 1,
     };
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     measured
         .put(
@@ -305,7 +305,7 @@ async fn run_ddl_contracts(db: &Db) {
         panic!("legacy facade backfill must return its missing marker token")
     };
     assert_eq!(directory_entries.len(), 1);
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     legacy
         .stage_simhash_directory_entry(&measured, &directory_entries[0])
@@ -375,7 +375,7 @@ async fn run_ddl_contracts(db: &Db) {
             if message.contains("conflicts with its persisted definition")
     ));
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
         absent
             .transcode_legacy_metadata(&txn, &definition, absent.name())
@@ -384,7 +384,7 @@ async fn run_ddl_contracts(db: &Db) {
             if message.contains("disappeared before adoption activation")
     ));
     txn.rollback();
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
         legacy
             .transcode_legacy_metadata(&txn, &conflicting, legacy.name())
@@ -398,7 +398,7 @@ async fn run_ddl_contracts(db: &Db) {
 /// Verifies typed item reads, cache behavior, corruption rejection, and cleanup.
 async fn run_row_contracts(db: &Db) {
     let index = VectorIndex::<Cosine>::new("production-vector-index-rows");
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
         .create(
             &txn,
@@ -428,7 +428,7 @@ async fn run_row_contracts(db: &Db) {
     assert!(index.measure_metadata_input(&txn).await.unwrap() > 0);
     txn.commit().await.unwrap();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(index.get_item(&txn, 99).await.unwrap().is_none());
     let (missing, missing_reads) = index
         .get_canonical_vector_bytes_counted::<true>(&txn, 99)
@@ -444,12 +444,12 @@ async fn run_row_contracts(db: &Db) {
         (2, [0.9, 0.1, 0.0]),
         (3, [0.0, 1.0, 0.0]),
     ] {
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index.insert(&txn, node_id, &vector).await.unwrap();
         txn.commit().await.unwrap();
     }
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let uncached_handle = VectorIndex::<Cosine>::new(index.name());
     assert_eq!(
         uncached_handle
@@ -600,13 +600,13 @@ async fn run_row_contracts(db: &Db) {
     assert!(stats.expansion_steps > 0);
     txn.rollback();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     VectorWriteRows::new(&measured, index.row_keyspace())
         .put_upper_vector(1, encode_item(&Item::<Cosine>::new(vec![0.0, 0.0, 1.0])))
         .unwrap();
     txn.commit().await.unwrap();
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let upper = index.get_item_for_layer(&txn, 1, 1).await.unwrap().unwrap();
     assert_eq!(upper.vector.to_vec(), vec![0.0, 0.0, 1.0]);
     let mut upper_batch = MutationOpCache::<Cosine>::default();
@@ -618,7 +618,7 @@ async fn run_row_contracts(db: &Db) {
     assert!(matches!(loaded.found.as_slice(), [Some(_), Some(_), None]));
     txn.rollback();
 
-    let snapshot = db.snapshot().await.unwrap();
+    let snapshot = db.snapshot().unwrap();
     let read_view = VectorReadView::snapshot(snapshot.as_ref());
     assert_eq!(
         index
@@ -640,7 +640,7 @@ async fn run_row_contracts(db: &Db) {
 
     // A corrupt typed upper-neighbor row must fail at the greedy traversal's
     // storage boundary after the current upper item has been resolved.
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     measured
         .put(
@@ -672,7 +672,7 @@ async fn run_row_contracts(db: &Db) {
             Arc::new(VectorMemoryPendingDirtyRows::default()),
         )
         .unwrap();
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     managed
         .stage_known_fresh_at_layer(
@@ -687,7 +687,7 @@ async fn run_row_contracts(db: &Db) {
     assert!(managed_store.get_upper_vector(88).is_some());
     txn.rollback();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let rows = VectorWriteRows::new(&measured, index.row_keyspace());
     rows.put_layer0_neighbors(77, &[]).unwrap();
@@ -714,7 +714,7 @@ async fn run_row_contracts(db: &Db) {
     txn.rollback();
 
     // A failed SimHash batch read crosses the cached resolver unchanged.
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     measured.fail_read_after(0);
     let mut unread = MutationOpCache::<Cosine>::default();
@@ -729,7 +729,7 @@ async fn run_row_contracts(db: &Db) {
         .is_err());
     txn.rollback();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
         .simhash_cache(3)
         .unwrap()
@@ -745,7 +745,7 @@ async fn run_row_contracts(db: &Db) {
     assert!(missing_payload.item_is_known_absent(0, 78));
     txn.rollback();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let simhash_cache = index.simhash_cache(3).unwrap();
     let saved_simhash = simhash_cache.get(&txn, 2).await.unwrap().unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
@@ -753,7 +753,7 @@ async fn run_row_contracts(db: &Db) {
         .delete_simhash(2)
         .unwrap();
     txn.commit().await.unwrap();
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
         index
             .resolve_canonical_vector_key_counted::<true>(&txn, 2, "checking layer-zero residue",)
@@ -768,11 +768,11 @@ async fn run_row_contracts(db: &Db) {
     ));
     txn.rollback();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     simhash_cache.set(&txn, 2, saved_simhash).unwrap();
     txn.commit().await.unwrap();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     measured
         .put(
@@ -783,7 +783,7 @@ async fn run_row_contracts(db: &Db) {
         )
         .unwrap();
     txn.commit().await.unwrap();
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let mut local = HashMap::new();
     assert!(index
         .fill_simhash_cache_for_nodes_counted::<true>(
@@ -796,7 +796,7 @@ async fn run_row_contracts(db: &Db) {
         .is_err());
     txn.rollback();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let (canonical, _) = index
         .resolve_required_canonical_vector_key_counted(&txn, 1, "locating dimension fixture")
         .await
@@ -814,7 +814,7 @@ async fn run_row_contracts(db: &Db) {
     ));
     txn.rollback();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index.delete(&txn, 3).await.unwrap();
     index.drop(&txn).await.unwrap();
     txn.commit().await.unwrap();
@@ -831,7 +831,7 @@ where
         .with_m(2)
         .with_m0(2)
         .with_ef_construction(8);
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     measured.fail_read_after(0);
     assert!(index.stage_create(&measured, config.clone()).await.is_err());
@@ -842,7 +842,7 @@ where
         .with_m(2)
         .with_m0(4)
         .with_ef_construction(8);
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     measured.fail_next_write();
     assert!(failed_index
@@ -851,7 +851,7 @@ where
         .is_err());
     txn.rollback();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index.create(&txn, config).await.unwrap();
     txn.commit().await.unwrap();
 
@@ -860,7 +860,7 @@ where
         (2, [0.9, 0.1, 0.0], 0),
         (3, [0.0, 1.0, 0.0], 0),
     ] {
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         index
             .insert_with_measured_transaction(
@@ -875,7 +875,7 @@ where
         txn.commit().await.unwrap();
     }
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let (results, stats) = index
         .search_with_stats(
             &txn,
@@ -896,7 +896,7 @@ where
 
     // Exercise greedy upper traversal through an explicit graph so coverage
     // does not depend on the production level selector used by public inserts.
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let rows = VectorWriteRows::new(&measured, index.row_keyspace());
     rows.put_upper_vector(100, encode_item(&Item::<D>::new(vec![0.0, 1.0, 0.0])))
@@ -907,7 +907,7 @@ where
     rows.put_upper_neighbors(1, 101, &[100]).unwrap();
     txn.commit().await.unwrap();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert_eq!(
         index
             .search_layer_greedy(&txn, &Item::<D>::new(vec![1.0, 0.0, 0.0]), 100, 1,)
@@ -917,7 +917,7 @@ where
     );
     txn.rollback();
 
-    let snapshot = db.snapshot().await.unwrap();
+    let snapshot = db.snapshot().unwrap();
     let read_view = VectorReadView::snapshot(snapshot.as_ref());
     assert_eq!(
         index
@@ -949,7 +949,7 @@ where
     // Run the complete relink/prune path for every active metric. The fixed
     // rows make both forward diversity pruning and reciprocal overflow
     // pruning deterministic instead of relying on insertion history.
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let rows = VectorWriteRows::new(&measured, index.row_keyspace());
     rows.put_layer0_neighbors(2, &[3]).unwrap();
@@ -984,7 +984,7 @@ where
 
     // Growing beyond the current maximum covers metadata promotion, empty
     // upper-row staging, and upper-neighbor flush for every active metric.
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     index
         .insert_with_measured_transaction(
@@ -998,7 +998,7 @@ where
         .unwrap();
     txn.commit().await.unwrap();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     index
         .stage_known_fresh_at_layer(
@@ -1012,7 +1012,7 @@ where
         .unwrap();
     txn.commit().await.unwrap();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     index
         .stage_upsert_at_layer(&measured, 2, &[0.8, 0.2, 0.0], 0)
@@ -1020,13 +1020,13 @@ where
         .unwrap();
     txn.commit().await.unwrap();
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     index.stage_delete(&measured, 1).await.unwrap();
     txn.commit().await.unwrap();
     assert!(index.get_item(db, 1).await.unwrap().is_none());
 
-    let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index.drop(&txn).await.unwrap();
     txn.commit().await.unwrap();
     assert!(index.get_metadata(db).await.unwrap().is_none());

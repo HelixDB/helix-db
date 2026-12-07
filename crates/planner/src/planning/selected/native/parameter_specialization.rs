@@ -64,35 +64,10 @@ pub(super) fn predicate(
             value: expression(ctx, value)?,
             values: expression(ctx, values)?,
         },
-        // A bound pattern parameter becomes literal text, which the caller's
-        // `PredicatePlan::new` then checks with the grep matcher.
-        Predicate::Matches { value, pattern } => {
-            let text = |text: &PropertyInput| -> Result<PropertyInput, error::PlannerError> {
-                Ok(match text {
-                    PropertyInput::Value(_) => text.clone(),
-                    PropertyInput::Expr(text) => PropertyInput::Expr(expression(ctx, text)?),
-                })
-            };
-            Predicate::Matches {
-                value: expression(ctx, value)?,
-                pattern: match pattern {
-                    GrepPattern::Literal {
-                        text: pattern,
-                        case_insensitive,
-                    } => GrepPattern::Literal {
-                        text: text(pattern)?,
-                        case_insensitive: *case_insensitive,
-                    },
-                    GrepPattern::Regex {
-                        text: pattern,
-                        case_insensitive,
-                    } => GrepPattern::Regex {
-                        text: text(pattern)?,
-                        case_insensitive: *case_insensitive,
-                    },
-                },
-            }
-        }
+        Predicate::Matches { value, pattern } => Predicate::Matches {
+            value: expression(ctx, value)?,
+            pattern: grep_pattern(ctx, pattern)?,
+        },
         Predicate::And { predicates } => Predicate::And {
             predicates: predicates
                 .iter()
@@ -112,6 +87,40 @@ pub(super) fn predicate(
             left: expression(ctx, left)?,
             op: *op,
             right: expression(ctx, right)?,
+        },
+    })
+}
+
+/// Specialize a grep pattern's text. A bound pattern parameter becomes
+/// literal text, which the caller's plan constructor (`PredicatePlan::new` or
+/// `GrepPlan::new`) checks with the grep matcher, so an invalid bound pattern
+/// fails planning whatever rows the request reads. Only a parameter that is
+/// unbound or late bound (a `for_each` body) stays an expression, checked when
+/// it is evaluated.
+pub(super) fn grep_pattern(
+    ctx: &context::PlannerContext,
+    pattern: &GrepPattern,
+) -> Result<GrepPattern, error::PlannerError> {
+    let text = |text: &PropertyInput| -> Result<PropertyInput, error::PlannerError> {
+        Ok(match text {
+            PropertyInput::Value(_) => text.clone(),
+            PropertyInput::Expr(text) => PropertyInput::Expr(expression(ctx, text)?),
+        })
+    };
+    Ok(match pattern {
+        GrepPattern::Literal {
+            text: pattern,
+            case_insensitive,
+        } => GrepPattern::Literal {
+            text: text(pattern)?,
+            case_insensitive: *case_insensitive,
+        },
+        GrepPattern::Regex {
+            text: pattern,
+            case_insensitive,
+        } => GrepPattern::Regex {
+            text: text(pattern)?,
+            case_insensitive: *case_insensitive,
         },
     })
 }
@@ -268,6 +277,64 @@ mod tests {
         ]);
 
         assert_eq!(predicate(&ctx, &original).unwrap(), original);
+    }
+
+    #[test]
+    fn grep_patterns_specialize_bound_text_only() {
+        let bound = context::PlannerContext {
+            params: context::ParamBindings::default()
+                .with_query_value(name("p"), QueryValue::String("(".to_owned()))
+                .into(),
+            ..context::PlannerContext::default()
+        };
+        let mut late_bound = bound.clone();
+        late_bound.late_bound_params.insert(name("items"));
+        let constant = |text: &str| PropertyInput::Expr(Expr::Constant(text.into()));
+        for (ctx, pattern, expected) in [
+            (
+                &bound,
+                GrepPattern::regex_param("p").case_insensitive(),
+                GrepPattern::Regex {
+                    text: constant("("),
+                    case_insensitive: true,
+                },
+            ),
+            (
+                &bound,
+                GrepPattern::literal_param("p"),
+                GrepPattern::Literal {
+                    text: constant("("),
+                    case_insensitive: false,
+                },
+            ),
+            (
+                &bound,
+                GrepPattern::literal_param("other"),
+                GrepPattern::literal_param("other"),
+            ),
+            (
+                &late_bound,
+                GrepPattern::regex_param("p"),
+                GrepPattern::regex_param("p"),
+            ),
+            (&bound, GrepPattern::regex("a+"), GrepPattern::regex("a+")),
+        ] {
+            assert_eq!(
+                grep_pattern(ctx, &pattern).unwrap(),
+                expected,
+                "{pattern:?}"
+            );
+            assert_eq!(
+                predicate(ctx, &Predicate::matches("text", pattern.clone())).unwrap(),
+                Predicate::matches("text", expected),
+            );
+        }
+        assert!(matches!(
+            grep_pattern(&bound, &GrepPattern::regex_param("")),
+            Err(error::PlannerError::InvalidEmptyName {
+                field: ir::NameField::Param
+            })
+        ));
     }
 
     #[test]

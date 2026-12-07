@@ -7,10 +7,18 @@ use uuid::{Uuid, Version};
 
 use crate::{attribution, telemetry};
 
+#[cfg(test)]
+mod oracle;
+mod redact;
 pub mod transport;
 
 const MAX_CONTEXT_ID_BYTES: usize = 64;
 const MAX_USER_AGENT_BYTES: usize = 64;
+/// The most arrays and objects a canonical query may nest: `serde_json`
+/// readers stop at 128 open containers, and the old pipeline re-parsed the
+/// bare query, so one it could not read back is not sent. Only the bare query
+/// is guaranteed to read back: an event and envelope add four more levels.
+const MAX_CANONICAL_NESTING: usize = 127;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ValidationError {
@@ -190,68 +198,91 @@ impl QueryName {
     }
 }
 
+/// A query AST as telemetry reports it: JSON with every object's keys sorted,
+/// nested at most [`MAX_CANONICAL_NESTING`] arrays and objects deep.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CanonicalQuery(String);
+pub struct CanonicalQuery(Value);
 
 impl CanonicalQuery {
-    /// Validates a canonical query JSON string.
+    /// Parses a canonical query JSON string.
     ///
     /// ```
     /// use helix_metrics::query::CanonicalQuery;
     ///
     /// assert!(CanonicalQuery::new(r#"{"queries":[],"returns":[]}"#).is_ok());
     /// assert!(CanonicalQuery::new("not-json").is_err());
+    /// assert!(CanonicalQuery::new(" ").is_err());
     /// ```
-    pub fn new(value: impl Into<String>) -> Result<Self, ValidationError> {
-        let value = non_empty(value, "raw_query")?;
-        serde_json::from_str::<Value>(&value).map_err(|_| ValidationError::InvalidRawQuery)?;
-        Ok(Self(value))
+    pub fn new(value: &str) -> Result<Self, ValidationError> {
+        if value.trim().is_empty() {
+            return Err(ValidationError::Empty("raw_query"));
+        }
+        serde_json::from_str(value)
+            .map(Self)
+            .map_err(|_| ValidationError::InvalidRawQuery)
     }
 
-    /// Serializes only the supplied query AST with recursively sorted keys.
+    /// Serializes a query AST after replacing every literal property value
+    /// with its stable value kind, in one pass that never visits a literal.
+    ///
+    /// Identifiers, operations, and parameter references are preserved, while
+    /// strings, vectors, bytes, and other request literals cannot enter
+    /// telemetry. A literal is any one-key object, or externally tagged enum
+    /// variant, named after a `PropertyValue` kind (`string`, `f32_array`,
+    /// `object`, ...); it becomes `{"redacted_property_value": "<kind>"}`.
     ///
     /// ```
     /// use helix_metrics::query::CanonicalQuery;
     ///
-    /// let query = serde_json::json!({"z": {"b": 2, "a": 1}, "a": []});
+    /// let query = serde_json::json!({
+    ///     "has": {"property": "email", "value": {"string": "ada@example.com"}},
+    ///     "near": {"f32_array": [0.1, 0.2]},
+    /// });
     /// assert_eq!(
-    ///     CanonicalQuery::from_serializable(&query).unwrap().as_str(),
-    ///     r#"{"a":[],"z":{"a":1,"b":2}}"#,
+    ///     CanonicalQuery::from_telemetry_serializable(&query).unwrap().to_string(),
+    ///     r#"{"has":{"property":"email","value":{"redacted_property_value":"string"}},"near":{"redacted_property_value":"f32_array"}}"#,
     /// );
     /// ```
-    pub fn from_serializable<T>(value: &T) -> Result<Self, ValidationError>
-    where
-        T: Serialize,
-    {
-        let value = serde_json::to_value(value).map_err(|_| ValidationError::InvalidRawQuery)?;
-        let canonical = serde_json::to_string(&sort_json(value))
-            .map_err(|_| ValidationError::InvalidRawQuery)?;
-        Self::new(canonical)
-    }
-
-    /// Serializes a query AST after replacing every literal property value
-    /// with its stable value kind.
-    ///
-    /// Identifiers, operations, and parameter references are preserved, while
-    /// strings, vectors, bytes, and other request literals cannot enter
-    /// telemetry.
     pub fn from_telemetry_serializable<T>(value: &T) -> Result<Self, ValidationError>
     where
         T: Serialize,
     {
-        let value = serde_json::to_value(value).map_err(|_| ValidationError::InvalidRawQuery)?;
-        let canonical = serde_json::to_string(&sort_json(redact_query_literals(value)))
-            .map_err(|_| ValidationError::InvalidRawQuery)?;
-        Self::new(canonical)
+        value
+            .serialize(redact::Redactor)
+            .map_err(|_| ValidationError::InvalidRawQuery)
+            .and_then(Self::readable)
     }
 
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
+    /// Accepts `value` only when `serde_json::from_str` could read it back,
+    /// that is, nested at most [`MAX_CANONICAL_NESTING`] containers deep.
+    /// Redacted literals are already replaced, so their payloads never count.
+    fn readable(value: Value) -> Result<Self, ValidationError> {
+        // An explicit stack, not recursion or an iterator chain: requests may
+        // nest about 255 levels, and the walk must stop at the first level
+        // past the limit.
+        let mut pending = vec![(&value, 0_usize)];
+        while let Some((node, enclosing)) = pending.pop() {
+            match node {
+                Value::Array(_) | Value::Object(_) if enclosing == MAX_CANONICAL_NESTING => {
+                    return Err(ValidationError::InvalidRawQuery);
+                }
+                Value::Array(items) => {
+                    pending.extend(items.iter().map(|item| (item, enclosing + 1)));
+                }
+                Value::Object(entries) => {
+                    pending.extend(entries.values().map(|entry| (entry, enclosing + 1)));
+                }
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+            }
+        }
+        Ok(Self(value))
     }
+}
 
-    fn into_value(self) -> Value {
-        serde_json::from_str(&self.0).expect("canonical query was validated at construction")
+/// The compact JSON telemetry sends.
+impl core::fmt::Display for CanonicalQuery {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.0, formatter)
     }
 }
 
@@ -342,7 +373,8 @@ impl QueryEvent {
         self.into_telemetry_with_cluster(None)
     }
 
-    /// Converts to a `query.execute` event.
+    /// Converts to a `query.execute` event, moving every field into its
+    /// properties without copying the canonical query.
     ///
     /// An event over the properties limit is still sent so it is counted:
     /// planner diagnostics are dropped first, then the canonical query is
@@ -351,56 +383,61 @@ impl QueryEvent {
         self,
         cluster_id: Option<&ClusterId>,
     ) -> Result<telemetry::Event, telemetry::TelemetryError> {
-        #[derive(Serialize)]
-        struct Properties {
-            #[serde(skip_serializing_if = "Option::is_none")]
-            cluster_id: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            tenant_id: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            user_agent: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            query_name: Option<String>,
-            canonical_query: Value,
-            query_type: QueryType,
-            latency_micros: u64,
-            outcome: QueryOutcome,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            planner_diagnostics: Option<Value>,
-        }
-
-        let mut properties = Properties {
-            cluster_id: cluster_id.map(|cluster_id| cluster_id.0.clone()),
-            tenant_id: self.context.tenant_id.map(|tenant_id| tenant_id.0),
-            user_agent: self.context.user_agent.map(|user_agent| user_agent.0),
-            query_name: self.name.map(|name| name.0),
-            canonical_query: self.raw_query.into_value(),
-            query_type: self.query_type,
-            latency_micros: self.latency_micros,
-            outcome: self.outcome,
-            planner_diagnostics: self.planner_diagnostics,
+        let properties = [
+            (
+                "cluster_id",
+                cluster_id.map(|cluster_id| Value::from(cluster_id.as_str())),
+            ),
+            (
+                "tenant_id",
+                self.context
+                    .tenant_id
+                    .map(|tenant_id| Value::from(tenant_id.0)),
+            ),
+            (
+                "user_agent",
+                self.context
+                    .user_agent
+                    .map(|user_agent| Value::from(user_agent.0)),
+            ),
+            ("query_name", self.name.map(|name| Value::from(name.0))),
+            ("canonical_query", Some(self.raw_query.0)),
+            ("query_type", Some(serde_json::to_value(self.query_type)?)),
+            ("latency_micros", Some(Value::from(self.latency_micros))),
+            ("outcome", Some(serde_json::to_value(self.outcome)?)),
+            ("planner_diagnostics", self.planner_diagnostics),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key.to_owned(), value?)))
+        .collect::<serde_json::Map<_, _>>();
+        let mut event = telemetry::Event {
+            event_id: self.event_id,
+            name: "query.execute".to_owned(),
+            occurred_at: self.occurred_at,
+            properties: Value::Object(properties),
         };
-        let encode = |properties: &Properties| {
-            telemetry::Event::with_identity(
-                self.event_id.as_str(),
-                "query.execute",
-                self.occurred_at.as_str(),
-                serde_json::to_value(properties)?,
-            )
-        };
-        let degradations: [fn(&mut Properties); 2] = [
-            |properties| properties.planner_diagnostics = None,
-            |properties| properties.canonical_query = serde_json::json!({"omitted": "too_large"}),
+        let degradations: [fn(&mut serde_json::Map<String, Value>); 2] = [
+            |properties| {
+                properties.remove("planner_diagnostics");
+            },
+            |properties| {
+                properties.insert(
+                    "canonical_query".to_owned(),
+                    serde_json::json!({"omitted": "too_large"}),
+                );
+            },
         ];
-        let mut event = encode(&properties);
         for degrade in degradations {
-            if !matches!(event, Err(telemetry::TelemetryError::PropertiesTooLarge)) {
-                break;
+            let result = event.validate();
+            if !matches!(result, Err(telemetry::TelemetryError::PropertiesTooLarge)) {
+                return result.map(|()| event);
             }
-            degrade(&mut properties);
-            event = encode(&properties);
+            let Value::Object(properties) = &mut event.properties else {
+                unreachable!("query event properties are built as an object");
+            };
+            degrade(properties);
         }
-        event
+        event.validate().map(|()| event)
     }
 }
 
@@ -424,67 +461,6 @@ fn non_empty(value: impl Into<String>, name: &'static str) -> Result<String, Val
         return Err(ValidationError::Empty(name));
     }
     Ok(value)
-}
-
-fn sort_json(value: Value) -> Value {
-    match value {
-        Value::Array(values) => Value::Array(values.into_iter().map(sort_json).collect()),
-        Value::Object(values) => {
-            let mut entries = values.into_iter().collect::<Vec<_>>();
-            entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-            Value::Object(
-                entries
-                    .into_iter()
-                    .map(|(key, value)| (key, sort_json(value)))
-                    .collect(),
-            )
-        }
-        scalar @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => scalar,
-    }
-}
-
-fn redact_query_literals(value: Value) -> Value {
-    match value {
-        Value::Array(values) => {
-            Value::Array(values.into_iter().map(redact_query_literals).collect())
-        }
-        Value::Object(values) => match serialized_property_value_object_kind(&values) {
-            Some(kind) => serde_json::json!({"redacted_property_value": kind}),
-            None => Value::Object(
-                values
-                    .into_iter()
-                    .map(|(key, value)| (key, redact_query_literals(value)))
-                    .collect(),
-            ),
-        },
-        scalar @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => scalar,
-    }
-}
-
-fn serialized_property_value_object_kind(
-    fields: &serde_json::Map<String, Value>,
-) -> Option<String> {
-    if fields.len() != 1 {
-        return None;
-    }
-    let kind = fields.keys().next().expect("single property value variant");
-    matches!(
-        kind.as_str(),
-        "bool"
-            | "i64"
-            | "date_time"
-            | "f64"
-            | "f32"
-            | "string"
-            | "bytes"
-            | "i64_array"
-            | "f64_array"
-            | "f32_array"
-            | "string_array"
-            | "array"
-            | "object"
-    )
-    .then(|| kind.clone())
 }
 
 #[cfg(test)]
@@ -546,16 +522,17 @@ mod tests {
                 }}
             ]
         });
-        let canonical =
-            CanonicalQuery::from_telemetry_serializable(&query).expect("telemetry-safe query");
+        let canonical = CanonicalQuery::from_telemetry_serializable(&query)
+            .expect("telemetry-safe query")
+            .to_string();
 
         assert_eq!(
-            canonical.as_str(),
+            canonical,
             r#"{"steps":[{"eq":{"left":{"property":"email"},"right":{"constant":{"redacted_property_value":"string"}}}},{"has":{"property":"phone","value":{"redacted_property_value":"string"}}},{"vector_search":{"query_vector":{"value":{"redacted_property_value":"f32_array"}},"tenant_value":{"expr":{"param":"tenant"}}}}]}"#
         );
-        assert!(!canonical.as_str().contains("secret@example.com"));
-        assert!(!canonical.as_str().contains("+44 1234"));
-        assert!(!canonical.as_str().contains("0.1"));
+        assert!(!canonical.contains("secret@example.com"));
+        assert!(!canonical.contains("+44 1234"));
+        assert!(!canonical.contains("0.1"));
     }
 
     #[test]
@@ -649,7 +626,7 @@ mod tests {
         let small = || CanonicalQuery::new(r#"{"queries":[]}"#).expect("query");
         let large = || {
             CanonicalQuery::new(
-                serde_json::json!({"queries": "q".repeat(telemetry::MAX_PROPERTIES_BYTES)})
+                &serde_json::json!({"queries": "q".repeat(telemetry::MAX_PROPERTIES_BYTES)})
                     .to_string(),
             )
             .expect("query")
@@ -727,5 +704,55 @@ mod tests {
             TenantId::new("x".repeat(MAX_CONTEXT_ID_BYTES + 1)),
             Err(ValidationError::InvalidContextId("tenant_id"))
         ));
+    }
+
+    /// `levels` arrays nested around `leaf`.
+    pub(super) fn nested(levels: usize, leaf: Value) -> Value {
+        (0..levels).fold(leaf, |inner, _| Value::Array(vec![inner]))
+    }
+
+    #[test]
+    fn canonical_queries_nest_only_as_deep_as_serde_json_reads() {
+        let readable = |value: &Value| serde_json::from_str::<Value>(&value.to_string()).is_ok();
+        for levels in [
+            1,
+            MAX_CANONICAL_NESTING - 1,
+            MAX_CANONICAL_NESTING,
+            MAX_CANONICAL_NESTING + 1,
+            255,
+        ] {
+            // Each value opens exactly `levels` containers; the last one's
+            // leaf object holds two of them, so it needs two fewer arrays.
+            let values = [
+                nested(levels, Value::from(1)),
+                nested(levels - 1, serde_json::json!({})),
+            ];
+            let with_sibling = levels
+                .checked_sub(2)
+                .map(|arrays| nested(arrays, serde_json::json!({"a": [], "b": 1})));
+            for value in values.into_iter().chain(with_sibling) {
+                let accepted = levels <= MAX_CANONICAL_NESTING;
+                let expected = (!accepted).then_some(ValidationError::InvalidRawQuery);
+                assert_eq!(readable(&value), accepted, "{levels}");
+                assert_eq!(
+                    CanonicalQuery::from_telemetry_serializable(&value).err(),
+                    expected,
+                    "{levels}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_redacted_literal_payload_does_not_count_toward_nesting() {
+        let literal = serde_json::json!({"object": nested(200, Value::from(1))});
+        let query = nested(MAX_CANONICAL_NESTING - 1, literal);
+        let redacted = CanonicalQuery::from_telemetry_serializable(&query).expect("within limit");
+        assert!(serde_json::from_str::<Value>(&redacted.to_string()).is_ok());
+        let query = nested(1, query);
+        assert_eq!(
+            CanonicalQuery::from_telemetry_serializable(&query),
+            Err(ValidationError::InvalidRawQuery)
+        );
     }
 }

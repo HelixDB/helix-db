@@ -102,7 +102,7 @@ async fn entity_state_validation_admits_1025_rows_in_three_default_sized_batches
     )
     .await
     .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let definition = definition();
     let scope = DataScope::LegacyUnscoped;
@@ -212,7 +212,7 @@ async fn entity_state_batch_stops_before_the_first_row_exceeding_its_byte_budget
     )
     .await
     .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let definition = definition();
     let scope = DataScope::LegacyUnscoped;
@@ -316,7 +316,7 @@ async fn page_validation_batches_contiguous_pages_and_preserves_partition_progre
     let db = Db::open("text-validation-page-batches", Arc::new(InMemory::new()))
         .await
         .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let definition = definition();
     let scope = DataScope::LegacyUnscoped;
@@ -408,7 +408,7 @@ async fn page_batch_defers_on_bytes_deduplicates_heads_and_fences_every_page() {
     )
     .await
     .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let definition = definition();
     let scope = DataScope::LegacyUnscoped;
@@ -503,7 +503,7 @@ async fn root_validation_batches_tenant_partitions_in_key_order() {
     let db = Db::open("text-validation-root-batches", Arc::new(InMemory::new()))
         .await
         .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let definition = ValidatedTextIndexDefinition::try_from_runtime(
         &crate::config::TextIndexDefinition::new_node("Document", "body")
@@ -584,7 +584,7 @@ async fn root_batch_defers_on_bytes_and_fences_every_admitted_root() {
     )
     .await
     .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let definition = ValidatedTextIndexDefinition::try_from_runtime(
         &crate::config::TextIndexDefinition::new_node("Document", "body")
@@ -703,7 +703,7 @@ async fn pre_queue_delta_blocks_every_validation_lane() {
     )
     .await
     .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let definition = definition();
     let scope = DataScope::LegacyUnscoped;
@@ -751,7 +751,7 @@ async fn live_state_with_absent_marker_blocks_with_or_without_a_pre_queue_delta(
     )
     .await
     .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let definition = definition();
     let scope = DataScope::LegacyUnscoped;
@@ -850,7 +850,7 @@ async fn delta_inserted_after_preparation_invalidates_database_selection() {
     )
     .await
     .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let definition = definition();
     let scope = DataScope::LegacyUnscoped;
@@ -891,7 +891,7 @@ async fn delta_inserted_after_preparation_invalidates_page_selection() {
     )
     .await
     .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let definition = definition();
     let scope = DataScope::LegacyUnscoped;
@@ -951,7 +951,7 @@ async fn prepared_database_revalidation_rejects_missing_changed_and_appended_row
     let db = Db::open("text-validation-stale-ranges", Arc::new(InMemory::new()))
         .await
         .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let prefix = Bytes::from_static(b"range/");
     let first_key = Bytes::from_static(b"range/a");
     let second_key = Bytes::from_static(b"range/b");
@@ -1005,7 +1005,7 @@ async fn page_validation_rejects_malformed_missing_mismatched_and_duplicate_inpu
     )
     .await
     .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let definition = definition();
     let scope = DataScope::LegacyUnscoped;
@@ -1140,7 +1140,7 @@ async fn page_validation_checks_partition_progress_completion_and_counter_overfl
     )
     .await
     .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let scope = DataScope::LegacyUnscoped;
     let partition = TextPartition::Unpartitioned;
@@ -1243,7 +1243,7 @@ async fn root_validation_covers_empty_nonempty_limits_and_stale_ranges() {
     let db = Db::open("text-validation-root-contracts", Arc::new(InMemory::new()))
         .await
         .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let definition = definition();
     let scope = DataScope::LegacyUnscoped;
@@ -1391,7 +1391,7 @@ async fn entity_state_validation_covers_authority_markers_limits_and_overflow() 
     )
     .await
     .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let definition = definition();
     let scope = DataScope::LegacyUnscoped;
@@ -1555,7 +1555,7 @@ async fn moved_non_live_entity_requires_the_exact_live_state_in_marker_partition
     let db = Db::open("text-validation-moved-entity", Arc::new(InMemory::new()))
         .await
         .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let definition = definition();
     let scope = DataScope::LegacyUnscoped;
@@ -1678,7 +1678,7 @@ async fn selection_rejects_a_cursor_from_another_validation_lane() {
     let db = Db::open("text-validation-cursor-contract", Arc::new(InMemory::new()))
         .await
         .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let definition = definition();
     let progress = TextManifestValidationProgress::Roots(PrefixScanProgress {
@@ -1710,7 +1710,7 @@ async fn substring_validation_needs_no_statistics_and_refuses_any_statistics_row
     )
     .await
     .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = test_support::operation();
     let ranked = definition();
     let substring = crate::index_lifecycle::ValidatedSubstringIndexDefinition::property(

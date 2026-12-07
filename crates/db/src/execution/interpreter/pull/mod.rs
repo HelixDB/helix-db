@@ -3,10 +3,12 @@ mod branch;
 mod build;
 #[path = "count.rs"]
 pub(super) mod cardinality;
+mod expand;
 #[cfg(test)]
 pub(super) mod metrics;
 mod poll;
 mod repeat;
+mod retain;
 mod scope;
 mod source;
 mod value;
@@ -91,13 +93,9 @@ enum Node<'a> {
         source: Box<source::Source<'a>>,
         input: Option<Box<Cursor<'a>>>,
     },
-    Expand {
-        plan: &'a ir::ExpandPlan,
-        input: Box<Cursor<'a>>,
-        label: Option<Option<access::expand::EdgeOutputExpansionLabel<'a>>>,
-        parent: Option<ExecutionRow>,
-        ids: std::vec::IntoIter<u64>,
-    },
+    /// Graph expansion, of parents pulled in growing batches whose stored
+    /// rows are read together.
+    Expand(Box<expand::Expand<'a>>),
     Map {
         op: &'a exec::ExecOp,
         input: Box<Cursor<'a>>,
@@ -115,23 +113,15 @@ enum Node<'a> {
         scalars: BTreeSet<stream::DistinctKey<ExecutionScalar>>,
     },
     Exists(Option<Box<Cursor<'a>>>),
-    Filter {
-        predicate: &'a ir::PredicatePlan,
-        input: Box<Cursor<'a>>,
-    },
+    /// A residual filter or node index membership, decided in growing
+    /// batches so each batch reads its records with one multi-get.
+    Retain(retain::Retain<'a>),
     /// Grep pulls input rows in growing batches so each batch costs one
     /// multi-get, then emits the batch's kept rows one at a time.
     Grep {
         input: Box<Cursor<'a>>,
         batches: stream::GrepBatches<'a>,
         input_done: bool,
-    },
-    IndexMembership {
-        plan: &'a exec::ExecNodeIndexMembershipPlan,
-        input: Box<Cursor<'a>>,
-        /// Resolved on the first node row the cursor decides; edge and
-        /// element-free rows never resolve it.
-        membership: stream::MembershipCursor,
     },
     Full {
         op: &'a exec::ExecOp,

@@ -409,7 +409,7 @@ async fn validation_head_fixture(
         object_store: store.clone(),
         db_path: database.to_string(),
         compaction_limits: crate::config::SearchIndexBackfillLimits::default().text_compaction(),
-        compaction_cursor: parking_lot::Mutex::new(None),
+        compaction_lanes: Default::default(),
     };
     (
         db,
@@ -428,7 +428,7 @@ async fn stage_prepared_validation(
     let PreparedTextOperationStep::Validation(prepared) = step else {
         panic!("manifest validation prepares an exact validation step")
     };
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     match *prepared {
         PreparedTextValidationStep::Database { prepared, .. } => {
             prepared.stage(&transaction).await.unwrap()
@@ -598,14 +598,14 @@ async fn repository_and_upload_preparations_obey_exact_observations_and_variants
         result: IndexOperationStepResult::Progressed(progressed(&operation)),
     }));
     assert_eq!(repository.resource_usage(), StepResourceUsage::default());
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(repository
         .stage(&transaction, scope, &other_operation)
         .await
         .is_err());
     drop(transaction);
 
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(b"repository-observation", b"now-stale")
         .unwrap();
@@ -634,7 +634,7 @@ async fn repository_and_upload_preparations_obey_exact_observations_and_variants
             ],
             result: IndexOperationStepResult::Progressed(progressed(&operation)),
         }));
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction.put(b"repository-current", b"current").unwrap();
     transaction
         .put(b"repository-current-delete", b"stale-row")
@@ -684,14 +684,14 @@ async fn repository_and_upload_preparations_obey_exact_observations_and_variants
         }
     );
 
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(partition
         .stage(&transaction, scope, &other_operation)
         .await
         .is_err());
     drop(transaction);
 
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(b"partition-artifact", b"already-occupied")
         .unwrap();
@@ -701,7 +701,7 @@ async fn repository_and_upload_preparations_obey_exact_observations_and_variants
         .is_err());
     drop(transaction);
 
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(b"upload-observation", b"now-stale")
         .unwrap();
@@ -719,7 +719,7 @@ async fn repository_and_upload_preparations_obey_exact_observations_and_variants
             expected_reads: vec![expected(b"upload-current", Some(b"current"))],
             ..upload(&operation, b"current-artifact")
         }));
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction.put(b"upload-current", b"current").unwrap();
     transaction.put(b"upload-delete", b"stale-row").unwrap();
     assert!(matches!(
@@ -774,14 +774,14 @@ async fn compaction_retirement_and_manifest_roots_fail_closed_at_every_boundary(
             ..StepResourceUsage::default()
         }
     );
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(retirement
         .stage(&transaction, scope, &other_operation)
         .await
         .is_err());
     drop(transaction);
 
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(b"retirement-observation", b"now-stale")
         .unwrap();
@@ -802,14 +802,14 @@ async fn compaction_retirement_and_manifest_roots_fail_closed_at_every_boundary(
             progress: progressed(&operation),
         },
     ));
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(current_retirement
         .stage(&transaction, scope, &operation)
         .await
         .is_err());
     drop(transaction);
 
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let non_empty = work::TextManifestRootValue::try_new(
         operation.index_id(),
         operation.generation(),
@@ -861,7 +861,7 @@ async fn build_upload_classifies_limits_and_encodes_partition_resumes() {
         object_store: object_store.clone(),
         db_path: "text-driver-build-upload-contracts".to_string(),
         compaction_limits: crate::config::SearchIndexBackfillLimits::default().text_compaction(),
-        compaction_cursor: parking_lot::Mutex::new(None),
+        compaction_lanes: Default::default(),
     };
 
     let blocked_payload = prepare_build_upload(
@@ -1097,7 +1097,7 @@ async fn scan_source_case(
     let db = open_graph_db(database, Arc::new(InMemory::new()))
         .await
         .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = operation();
     let scope = DataScope::LegacyUnscoped;
     let entity = IndexEntity {
@@ -1246,7 +1246,7 @@ async fn source_scan_attributes_every_input_output_and_corruption_boundary() {
     let db = open_graph_db("text-driver-source-cursors", Arc::new(InMemory::new()))
         .await
         .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = operation();
     let scope = DataScope::LegacyUnscoped;
     let upper = authoritative_property_key(
@@ -1456,7 +1456,7 @@ async fn source_scan_step_commits_through_writes_to_its_source_range() {
         assert_eq!(counters.entities, 4 * sequence);
     }
 
-    let snapshot = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let snapshot = db.begin(IsolationLevel::Snapshot).unwrap();
     for (id, text) in [(1, "alpha 1"), (6, "omega")] {
         let (_, marker) = crate::index_lifecycle::text::statistics::read_marker(
             &snapshot,
@@ -1629,7 +1629,7 @@ async fn source_scan_step_does_not_commit_a_blocker_repaired_in_its_window() {
         panic!("the build has scanned its source");
     };
     assert_eq!(progress.counters.entities, 4);
-    let snapshot = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let snapshot = db.begin(IsolationLevel::Snapshot).unwrap();
     let (_, marker) = crate::index_lifecycle::text::statistics::read_marker(
         &snapshot,
         None,
@@ -1675,7 +1675,7 @@ async fn partition_blocker_retries_once_its_graph_row_is_repaired() {
             property::Property::string("body", body),
         ])
     };
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             scoped_index_key(scope, ScopedKey::index_record(record().identity().clone())),
@@ -1725,7 +1725,7 @@ async fn partition_blocker_retries_once_its_graph_row_is_repaired() {
         object_store: Arc::new(InMemory::new()),
         db_path: "text-driver-partition-repaired-blocker".to_string(),
         compaction_limits: crate::config::SearchIndexBackfillLimits::default().text_compaction(),
-        compaction_cursor: parking_lot::Mutex::new(None),
+        compaction_lanes: Default::default(),
     };
     let prepared = prepare_partition_step_with_scan_tuning(
         &db,
@@ -1747,10 +1747,7 @@ async fn partition_blocker_retries_once_its_graph_row_is_repaired() {
         IndexOperationStepResult::Blocked(IndexOperationBlocker::InvalidSourceData { .. })
     ));
 
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     assert!(matches!(
         prepared
             .stage(&transaction, scope, &operation)
@@ -1762,10 +1759,7 @@ async fn partition_blocker_retries_once_its_graph_row_is_repaired() {
     let error = HelixDbError::from(transaction.commit().await.unwrap_err());
     assert!(error.is_transaction_conflict(), "{error}");
 
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     assert!(matches!(
         prepared
             .stage(&transaction, scope, &operation)
@@ -1786,7 +1780,7 @@ async fn partition_scan_separates_root_creation_document_upload_and_empty_exhaus
     )
     .await
     .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let operation = operation();
     let definition = definition();
     let scope = DataScope::LegacyUnscoped;
@@ -2066,7 +2060,7 @@ async fn partition_scan_separates_root_creation_document_upload_and_empty_exhaus
     )
     .await
     .unwrap();
-    let transaction = empty_db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = empty_db.begin(IsolationLevel::Snapshot).unwrap();
     let empty_progress =
         initial_partition_scan(&empty_operation, scope, OperationCounters::default()).unwrap();
     assert!(matches!(
@@ -2238,7 +2232,7 @@ async fn scanned_generation(
     let db = open_graph_db(database, Arc::new(InMemory::new()))
         .await
         .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     put_reconciliation_rows(&transaction, scope, rows).await;
     let upper = rows.iter().map(|(id, _, _)| *id).max().unwrap();
     assert!(matches!(
@@ -2316,13 +2310,13 @@ async fn partition_scan_reconciles_entities_changed_after_the_source_scan() {
         &SCANNED_ROWS,
     )
     .await;
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     put_reconciliation_rows(&transaction, scope, &CURRENT_ROWS).await;
     transaction.commit().await.unwrap();
     let progress = initial_partition_scan(&operation, scope, OperationCounters::default()).unwrap();
     let state_key = |id| tenant_state_key(scope, &operation, "a", id);
 
-    let snapshot = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let snapshot = db.begin(IsolationLevel::Snapshot).unwrap();
     let scan = |progress: SourceScanProgress, batch, document| {
         let snapshot = &snapshot;
         let operation = &operation;
@@ -2496,7 +2490,7 @@ async fn partition_scan_reconciles_entities_changed_after_the_source_scan() {
                 ..
             })
         )));
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     for read in &upload.reconciliation.expected_reads {
         assert_eq!(transaction.get(&read.key).await.unwrap(), read.value);
     }
@@ -2682,7 +2676,7 @@ async fn lone_reconciliation_generation(
         &[(7, "a", Some(LONE_BEFORE)), (8, "a", Some(LONE_BEFORE))],
     )
     .await;
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     put_reconciliation_rows(
         &transaction,
         scope,
@@ -2714,7 +2708,7 @@ async fn partition_scan_admits_a_lone_changed_entity_by_document_admission() {
     let page = before[0];
     let largest = |resource: usize| before[resource].max(after[resource]);
 
-    let snapshot = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let snapshot = db.begin(IsolationLevel::Snapshot).unwrap();
     let row_bytes = |key: &Bytes, value: Option<Bytes>| {
         u64::try_from(key.len() + value.map_or(0, |value| value.len())).unwrap()
     };
@@ -2799,7 +2793,7 @@ async fn partition_scan_reserves_the_upload_artifact_row() {
         &operation,
     )
     .await;
-    let snapshot = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let snapshot = db.begin(IsolationLevel::Snapshot).unwrap();
     let progress = initial_partition_scan(&operation, scope, OperationCounters::default()).unwrap();
     let scan = |max_output_operations, max_output_bytes| {
         let snapshot = &snapshot;
@@ -2896,7 +2890,7 @@ async fn compaction_preparation_requires_a_claim_and_exhaustion_advances_exactly
         object_store: object_store.clone(),
         db_path: "text-driver-empty-compaction".to_string(),
         compaction_limits: crate::config::SearchIndexBackfillLimits::default().text_compaction(),
-        compaction_cursor: parking_lot::Mutex::new(None),
+        compaction_lanes: Default::default(),
     };
     let db = open_graph_db("text-driver-empty-compaction", Arc::new(InMemory::new()))
         .await
@@ -3147,11 +3141,8 @@ async fn source_scan_reads_only_its_label() {
             .await;
         }
         let operation = operation();
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
-        let source = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+        let source = db.begin(IsolationLevel::Snapshot).unwrap();
         let result = scan_source(
             &source,
             &transaction,
@@ -3214,7 +3205,7 @@ async fn source_scan_steps_resume_on_a_reopened_database() {
     let mut db = open_graph_db(path, store.clone()).await.unwrap();
     let labels = ["Document", "Note", "Image"];
     let label_of = |id: u64| labels[usize::try_from(id % 3).unwrap()];
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     for id in 0..288_u64 {
         transaction
             .put(
@@ -3247,11 +3238,8 @@ async fn source_scan_steps_resume_on_a_reopened_database() {
     };
     let mut steps = 0;
     let scanned = loop {
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
-        let source = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+        let source = db.begin(IsolationLevel::Snapshot).unwrap();
         let result = scan_source(
             &source,
             &transaction,
@@ -3356,7 +3344,7 @@ async fn source_scans_read_their_label_at_every_label_identity_stage() {
             .await;
         }
         // After the stage, Document 3 becomes a Note and Document 6 is deleted.
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         crate::index_lifecycle::label_source::testing::stage_labels(
             &transaction,
             scope,
@@ -3402,11 +3390,8 @@ async fn source_scans_read_their_label_at_every_label_identity_stage() {
                 timeline.between_steps(&db).await;
             }
             steps += 1;
-            let transaction = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .await
-                .unwrap();
-            let source = db.begin(IsolationLevel::Snapshot).await.unwrap();
+            let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+            let source = db.begin(IsolationLevel::Snapshot).unwrap();
             let result = scan_source(
                 &source,
                 &transaction,

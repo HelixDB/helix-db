@@ -166,7 +166,7 @@ impl Event {
         Ok(event)
     }
 
-    fn validate(&self) -> Result<(), TelemetryError> {
+    pub(crate) fn validate(&self) -> Result<(), TelemetryError> {
         if self.name.is_empty()
             || self.name.len() > MAX_EVENT_NAME_BYTES
             || !self
@@ -180,10 +180,27 @@ impl Event {
         if !self.properties.is_object() {
             return Err(TelemetryError::PropertiesNotObject);
         }
-        if serde_json::to_vec(&self.properties)?.len() > MAX_PROPERTIES_BYTES {
-            return Err(TelemetryError::PropertiesTooLarge);
+        // Count the encoded bytes instead of allocating them, and stop at the
+        // first byte past the limit: an oversized query event is measured
+        // up to three times before its query is replaced.
+        struct Budget(usize);
+        impl std::io::Write for Budget {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 = self
+                    .0
+                    .checked_sub(bytes.len())
+                    .ok_or_else(|| std::io::Error::other("properties too large"))?;
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
-        Ok(())
+        match serde_json::to_writer(Budget(MAX_PROPERTIES_BYTES), &self.properties) {
+            Err(error) if error.is_io() => Err(TelemetryError::PropertiesTooLarge),
+            result => result.map_err(TelemetryError::from),
+        }
     }
 }
 
@@ -703,6 +720,23 @@ mod tests {
         let properties = serde_json::json!({"value": "x".repeat(MAX_PROPERTIES_BYTES)});
         assert!(matches!(
             Event::new("query.execute", properties),
+            Err(TelemetryError::PropertiesTooLarge)
+        ));
+    }
+
+    #[test]
+    fn properties_limit_is_inclusive_of_the_last_byte() {
+        let overhead = r#"{"value":""}"#.len();
+        let properties = |bytes: usize| serde_json::json!({"value": "x".repeat(bytes - overhead)});
+        assert_eq!(
+            serde_json::to_vec(&properties(MAX_PROPERTIES_BYTES))
+                .expect("encoded")
+                .len(),
+            MAX_PROPERTIES_BYTES
+        );
+        assert!(Event::new("query.execute", properties(MAX_PROPERTIES_BYTES)).is_ok());
+        assert!(matches!(
+            Event::new("query.execute", properties(MAX_PROPERTIES_BYTES + 1)),
             Err(TelemetryError::PropertiesTooLarge)
         ));
     }

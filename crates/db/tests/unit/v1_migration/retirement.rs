@@ -97,7 +97,6 @@ async fn seed(
     let raw = super::raw(database, store).await;
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("retirement seed transaction opens");
     let endpoints_key = Key::Data {
         scope: DataScope::LegacyUnscoped,

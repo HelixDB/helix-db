@@ -13,7 +13,7 @@ use helix_ast::expr::Predicate;
 use helix_ast::graph::NodeRef;
 use helix_ast::grep::GrepPattern;
 use helix_ast::query::{QueryRequest, QueryValue};
-use helix_ast::traversal::{self, ReadOnly, Traversal, TraversalState};
+use helix_ast::traversal::{self, ReadOnly, RepeatConfig, Traversal, TraversalState};
 
 use super::grep::{open, paragraphs, read, seed_papers};
 
@@ -198,7 +198,6 @@ async fn matches_patterns_are_validated_with_the_grep_code() {
             )
             .await,
             run(&db, traversal::g().n_where(param()), Some(pattern.clone())).await,
-            // Branch conditions are checked when they run.
             run(
                 &db,
                 paragraphs().choose(param(), traversal::sub(), None),
@@ -223,5 +222,202 @@ async fn matches_patterns_are_validated_with_the_grep_code() {
     .await
     .expect("valid parameter pattern runs");
     assert_eq!(ids(&rows["rows"]), vec![2]);
+    db.close().await.expect("matches fixture closes");
+}
+
+/// The four terminals over `traversal`, each a read batch returning `r`. A
+/// macro because node and edge traversals share no terminal trait.
+macro_rules! terminals {
+    ($traversal:expr) => {{
+        let traversal = $traversal;
+        [
+            (
+                "rows",
+                batch::read_batch()
+                    .var_as("r", traversal.clone())
+                    .returning(["r"]),
+            ),
+            (
+                "count",
+                batch::read_batch()
+                    .var_as("r", traversal.clone().count())
+                    .returning(["r"]),
+            ),
+            (
+                "exists",
+                batch::read_batch()
+                    .var_as("r", traversal.clone().exists())
+                    .returning(["r"]),
+            ),
+            (
+                "limit_0",
+                batch::read_batch()
+                    .var_as("r", traversal.limit(0_usize))
+                    .returning(["r"]),
+            ),
+        ]
+    }};
+}
+
+/// Every position that takes a grep pattern, over the paragraph nodes and
+/// over the citation edge (or, when `empty`, over none of them), under every
+/// terminal, as `(position/terminal, batch)`.
+fn pattern_positions(pattern: GrepPattern, empty: bool) -> Vec<(String, batch::ReadBatch)> {
+    let paragraphs = || match empty {
+        true => paragraphs().where_(Predicate::eq("section_type", "NONE")),
+        false => paragraphs(),
+    };
+    let citations = || {
+        let citations = traversal::g().n(NodeRef::id(0)).out_e(Some("CITES"));
+        match empty {
+            true => citations.where_(Predicate::eq("note", "NONE")),
+            false => citations,
+        }
+    };
+    let matches = || Predicate::matches("text", pattern.clone());
+    let next = || traversal::sub().out(Some("NEXT"));
+    let nodes = [
+        ("where", paragraphs().where_(matches())),
+        ("choose", paragraphs().choose(matches(), next(), None)),
+        (
+            "choose_else",
+            paragraphs().choose(matches(), next(), Some(traversal::sub().in_(Some("NEXT")))),
+        ),
+        (
+            "repeat_until",
+            paragraphs().repeat(RepeatConfig::new(next()).until(matches()).max_depth(3)),
+        ),
+        (
+            "repeat_emit_if",
+            paragraphs().repeat(RepeatConfig::new(next()).times(2).emit_if(matches())),
+        ),
+        (
+            "grep",
+            paragraphs().grep("Paragraph", "text", pattern.clone()),
+        ),
+    ]
+    .map(|(position, traversal)| (position, terminals!(traversal)));
+    let edges = [
+        (
+            "edge_where",
+            citations().where_(Predicate::matches("note", pattern.clone())),
+        ),
+        ("edge_grep", citations().grep("CITES", "note", pattern)),
+    ]
+    .map(|(position, traversal)| (position, terminals!(traversal)));
+    nodes
+        .into_iter()
+        .chain(edges)
+        .flat_map(|(position, terminals)| {
+            terminals
+                .into_iter()
+                .map(move |(terminal, batch)| (format!("{position}/{terminal}"), batch))
+        })
+        .collect()
+}
+
+/// An invalid pattern, literal or bound parameter, fails the request with
+/// `invalid_grep_pattern` in every position over nodes and edges, under
+/// every terminal, whether the scope is empty or not; a valid bound pattern
+/// runs in each of them.
+#[tokio::test]
+async fn invalid_patterns_fail_in_every_position_whatever_the_rows() {
+    let db = open("matches-pattern-positions").await;
+    seed_papers(&db).await;
+    let run = |batch: batch::ReadBatch, pattern: Option<&str>| {
+        let request = QueryRequest::read(batch);
+        db.query(match pattern {
+            Some(pattern) => {
+                request.with_parameter_value("pattern", QueryValue::String(pattern.to_owned()))
+            }
+            None => request,
+        })
+    };
+    for (scope, empty) in [("non_empty", false), ("empty", true)] {
+        for (source, pattern, parameter) in [
+            ("literal", GrepPattern::regex("("), None),
+            ("param", GrepPattern::regex_param("pattern"), Some("(")),
+            (
+                "param_empty_match",
+                GrepPattern::regex_param("pattern"),
+                Some("x*"),
+            ),
+        ] {
+            for (position, batch) in pattern_positions(pattern, empty) {
+                let error = run(batch, parameter)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{position}/{scope}/{source} must fail"));
+                assert_eq!(
+                    error.error_code(),
+                    QueryErrorCode::InvalidGrepPattern,
+                    "{position}/{scope}/{source}: {error}"
+                );
+            }
+        }
+        for (position, batch) in pattern_positions(GrepPattern::regex_param("pattern"), empty) {
+            run(batch, Some(r"NCT\d+"))
+                .await
+                .unwrap_or_else(|error| panic!("{position}/{scope}/valid: {error}"));
+        }
+    }
+    db.close().await.expect("matches fixture closes");
+}
+
+/// A `for_each` body can shadow any parameter with an item field, so its
+/// patterns are checked only when the body runs: an empty item list never
+/// checks them, and an item with an invalid pattern fails with the grep code.
+#[tokio::test]
+async fn late_bound_patterns_are_checked_when_the_body_runs() {
+    let db = open("matches-late-bound-patterns").await;
+    seed_papers(&db).await;
+    let body = || {
+        batch::read_batch()
+            .var_as(
+                "grepped",
+                paragraphs().grep("Paragraph", "text", GrepPattern::regex_param("pattern")),
+            )
+            .var_as(
+                "chosen",
+                paragraphs().choose(
+                    Predicate::matches("text", GrepPattern::regex_param("pattern")),
+                    traversal::sub(),
+                    None,
+                ),
+            )
+    };
+    let run = |items: Vec<&str>| {
+        let items = items
+            .into_iter()
+            .map(|pattern| {
+                QueryValue::Object(
+                    [("pattern".to_owned(), QueryValue::String(pattern.to_owned()))].into(),
+                )
+            })
+            .collect();
+        db.query(
+            QueryRequest::read(
+                batch::read_batch()
+                    .for_each_param("items", body())
+                    .var_as("done", traversal::g().n(NodeRef::id(0)).count())
+                    .returning(["done"]),
+            )
+            .with_parameter_value("items", QueryValue::Array(items)),
+        )
+    };
+    run(vec![])
+        .await
+        .expect("an empty body never checks its pattern");
+    run(vec![r"NCT\d+"])
+        .await
+        .expect("a valid item pattern runs");
+    let error = run(vec![r"NCT\d+", "("])
+        .await
+        .expect_err("an invalid item pattern fails");
+    assert_eq!(
+        error.error_code(),
+        QueryErrorCode::InvalidGrepPattern,
+        "{error}"
+    );
     db.close().await.expect("matches fixture closes");
 }

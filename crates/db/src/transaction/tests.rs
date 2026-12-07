@@ -171,7 +171,6 @@ async fn owned_and_borrowed_read_entries_preserve_values_and_admission() {
         let raw = db
             .inner_db()
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .unwrap();
         read_contract(&raw.mutation_view(), &key, &next, row.encoded()).await;
         drop(raw);

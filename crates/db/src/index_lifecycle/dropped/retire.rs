@@ -460,7 +460,7 @@ impl Retirer {
         // Imperative: each turn is one transaction, and a conflict starts
         // the next.
         loop {
-            let transaction = db.begin(IsolationLevel::SerializableSnapshot).await?;
+            let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
             match super::stored_entry(&transaction, entry).await? {
                 StoredEntry::Contradicted => {}
                 // A drop or an abort stored the generation's entry since the

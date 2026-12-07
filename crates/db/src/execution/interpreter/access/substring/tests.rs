@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use helix_ast::batch;
+use helix_ast::error_code::QueryErrorCode;
 use helix_ast::expr::Predicate;
 use helix_ast::grep::GrepPattern;
 use helix_ast::query::{QueryRequest, QueryValue};
@@ -451,6 +452,115 @@ async fn candidates_return_exactly_the_rows_of_a_scan() {
     fixture.db.close().await.unwrap();
 }
 
+/// Counts read the rows the row path reads: index candidates when the index
+/// serves the filter, each one verified, so a count is the length of its
+/// rows. The needles are rare: `ERR-9...` is only in pending resources,
+/// `fresh timeout` in rewritten ones, half of them pending, and a stale
+/// document of each rewritten resource still holds its old text.
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_read_the_index_and_count_exactly_the_rows() {
+    let mut fixture = fixture("substring-counts").await;
+    let (source, generation) = index(&mut fixture).await;
+    fixture
+        .db
+        .install_substring_test_indexes(source, [resource_key()]);
+    let shapes = [
+        (
+            resources().where_(Predicate::contains("payload", "refused by")),
+            vec![],
+        ),
+        (
+            resources().where_(Predicate::matches(
+                "payload",
+                GrepPattern::regex(r"ERR-9\d{3}"),
+            )),
+            vec![],
+        ),
+        (
+            resources().where_(Predicate::matches(
+                "payload",
+                GrepPattern::literal_param("needle"),
+            )),
+            vec![("needle", "fresh timeout")],
+        ),
+        (
+            resources().grep("Resource", "payload", GrepPattern::literal("refused by")),
+            vec![],
+        ),
+        (
+            resources().grep(
+                "Resource",
+                "payload",
+                GrepPattern::regex_param("pattern").case_insensitive(),
+            ),
+            vec![("pattern", r"err-9\d{3}")],
+        ),
+        // A pull retain over the substring rows: the window keeps the
+        // second filter out of the substring residual.
+        (
+            resources()
+                .where_(Predicate::contains("payload", "timeout"))
+                .limit(1_000)
+                .where_(Predicate::eq("app", "a1")),
+            vec![],
+        ),
+    ];
+    for (rows, params) in shapes {
+        let before = generation.opens.load(Ordering::Relaxed);
+        let expected = ids(&read(&fixture.db, rows.clone(), &params).await).len();
+        let read_rows = generation.opens.load(Ordering::Relaxed);
+        assert!(read_rows > before, "rows read the index: {rows:?}");
+        assert!(expected > 0, "{rows:?}");
+        let count = read(&fixture.db, rows.clone().count(), &params).await;
+        assert_eq!(count, serde_json::json!(expected), "{rows:?}");
+        assert!(
+            generation.opens.load(Ordering::Relaxed) > read_rows,
+            "the count reads the index: {rows:?}"
+        );
+        // A window counts within the same rows.
+        let limited = read(&fixture.db, rows.clone().limit(3).count(), &params).await;
+        assert_eq!(limited, serde_json::json!(expected.min(3)), "{rows:?}");
+    }
+    // Pending resources only: every one is counted though no split holds it.
+    let pending = read(
+        &fixture.db,
+        resources()
+            .where_(Predicate::contains("payload", "late timeout"))
+            .count(),
+        &[],
+    )
+    .await;
+    assert_eq!(pending, serde_json::json!(15));
+    fixture.db.close().await.unwrap();
+}
+
+/// Without an Active generation of the planned definition (a build not yet
+/// done, a drop, a recreate) a count verifies its scope, as rows do.
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_without_a_serving_generation_verify_their_scope() {
+    let mut fixture = fixture("substring-counts-fallback").await;
+    let (source, generation) = index(&mut fixture).await;
+    let predicate = || Predicate::contains("payload", "refused by");
+    let scanned = read(&fixture.db, resources().where_(predicate()).count(), &[]).await;
+    fixture
+        .db
+        .install_substring_test_indexes(source.clone(), [resource_key()]);
+    let mut recreated = meta(&resource_key());
+    recreated.index_id = helix_planner::ir::NonEmptyString::new("substring:recreated").unwrap();
+    source.activate(&resource_key(), recreated, Arc::clone(&generation));
+    assert_eq!(
+        read(&fixture.db, resources().where_(predicate()).count(), &[]).await,
+        scanned
+    );
+    source.deactivate(&resource_key());
+    assert_eq!(
+        read(&fixture.db, resources().where_(predicate()).count(), &[]).await,
+        scanned
+    );
+    assert_eq!(generation.opens.load(Ordering::Relaxed), 0);
+    fixture.db.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_small_limit_is_served_by_the_prefix_without_reading_the_index() {
     let mut fixture = fixture("substring-prefix").await;
@@ -537,11 +647,18 @@ async fn a_write_request_verifies_its_scope_and_sees_its_own_writes() {
                     "found",
                     resources().where_(Predicate::contains("payload", "needle qqxx")),
                 )
-                .returning(["created", "found"]),
+                .var_as(
+                    "counted",
+                    resources()
+                        .where_(Predicate::contains("payload", "needle qqxx"))
+                        .count(),
+                )
+                .returning(["created", "found", "counted"]),
         ))
         .await
         .expect("write request succeeds");
     assert_eq!(ids(&created["found"]), ids(&created["created"]));
+    assert_eq!(created["counted"], serde_json::json!(1));
     assert_eq!(generation.opens.load(Ordering::Relaxed), 0);
     fixture.db.close().await.unwrap();
 }
@@ -582,6 +699,142 @@ async fn an_invalid_parameter_pattern_fails_as_the_scan_fails() {
             .to_string(),
         scanned
     );
+    fixture.db.close().await.unwrap();
+}
+
+/// A grep behind a filter no index serves fails with an invalid pattern as
+/// it fails without the index, even when the filter keeps no row: the step
+/// compiles its pattern on empty input. So the error does not depend on the
+/// order of the joined filter's conjuncts; the planner test
+/// `a_filter_no_index_serves_joins_the_grep_step_behind_it` guards that order.
+async fn filtered_invalid_greps(db: &HelixDB) -> Vec<Result<serde_json::Value, QueryErrorCode>> {
+    let mut answers = Vec::new();
+    for filter in [Predicate::has_key("payload"), Predicate::has_key("absent")] {
+        let grep = resources().where_(filter).grep(
+            "Resource",
+            "payload",
+            GrepPattern::regex_param("pattern"),
+        );
+        for request in [
+            batch::read_batch().var_as("rows", grep.clone()),
+            batch::read_batch().var_as("rows", grep.count()),
+        ] {
+            answers.push(
+                db.query(
+                    QueryRequest::read(request.returning(["rows"]))
+                        .with_parameter_value("pattern", QueryValue::String("(".to_owned())),
+                )
+                .await
+                .map_err(|error| error.error_code()),
+            );
+        }
+    }
+    answers
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_grep_pattern_behind_a_filter_fails_as_the_scan_fails() {
+    let mut fixture = fixture("substring-invalid-filtered-grep").await;
+    let (source, _) = index(&mut fixture).await;
+    let scanned = filtered_invalid_greps(&fixture.db).await;
+    assert!(
+        scanned
+            .iter()
+            .all(|answer| answer == &Err(QueryErrorCode::InvalidGrepPattern)),
+        "{scanned:?}"
+    );
+    fixture
+        .db
+        .install_substring_test_indexes(source, [resource_key()]);
+    assert_eq!(filtered_invalid_greps(&fixture.db).await, scanned);
+    fixture.db.close().await.unwrap();
+}
+
+/// Every position the index can serve (`where(matches)`, `grep`,
+/// `where(F).grep`) under rows, count, exists and `limit(0)`, on a scope with
+/// rows and on one without, given an invalid pattern, literal or bound
+/// parameter: `(position, answer)`.
+async fn invalid_pattern_positions(
+    db: &HelixDB,
+) -> Vec<(String, Result<serde_json::Value, QueryErrorCode>)> {
+    let mut answers = Vec::new();
+    for (pattern, parameter) in [
+        (GrepPattern::regex("("), None),
+        (GrepPattern::regex_param("pattern"), Some("(")),
+        (GrepPattern::regex_param("pattern"), Some("x*")),
+    ] {
+        for scope in [Predicate::has_key("payload"), Predicate::has_key("absent")] {
+            let scoped = || resources().where_(scope.clone());
+            for (position, shape) in [
+                (
+                    "where",
+                    scoped().where_(Predicate::matches("payload", pattern.clone())),
+                ),
+                (
+                    "grep",
+                    scoped().grep("Resource", "payload", pattern.clone()),
+                ),
+                (
+                    "filtered_grep",
+                    scoped().where_(Predicate::has_key("tenant")).grep(
+                        "Resource",
+                        "payload",
+                        pattern.clone(),
+                    ),
+                ),
+            ] {
+                for (terminal, request) in [
+                    ("rows", batch::read_batch().var_as("r", shape.clone())),
+                    (
+                        "count",
+                        batch::read_batch().var_as("r", shape.clone().count()),
+                    ),
+                    (
+                        "exists",
+                        batch::read_batch().var_as("r", shape.clone().exists()),
+                    ),
+                    (
+                        "limit_0",
+                        batch::read_batch().var_as("r", shape.clone().limit(0)),
+                    ),
+                ] {
+                    let request = QueryRequest::read(request.returning(["r"]));
+                    let request = match parameter {
+                        Some(value) => request
+                            .with_parameter_value("pattern", QueryValue::String(value.to_owned())),
+                        None => request,
+                    };
+                    answers.push((
+                        format!("{position}/{terminal}/{scope:?}/{parameter:?}"),
+                        db.query(request).await.map_err(|error| error.error_code()),
+                    ));
+                }
+            }
+        }
+    }
+    answers
+}
+
+/// An invalid pattern fails every position the index can serve with
+/// `invalid_grep_pattern`, whatever the terminal and whether the scope has
+/// rows, before any candidate is read: the planner rejects it, so the index
+/// changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_patterns_fail_at_plan_time_with_and_without_the_index() {
+    let mut fixture = fixture("substring-invalid-plan-time").await;
+    let (source, generation) = index(&mut fixture).await;
+    let scanned = invalid_pattern_positions(&fixture.db).await;
+    assert!(
+        scanned
+            .iter()
+            .all(|(_, answer)| answer == &Err(QueryErrorCode::InvalidGrepPattern)),
+        "{scanned:?}"
+    );
+    fixture
+        .db
+        .install_substring_test_indexes(source, [resource_key()]);
+    assert_eq!(invalid_pattern_positions(&fixture.db).await, scanned);
+    assert_eq!(generation.opens.load(Ordering::Relaxed), 0);
     fixture.db.close().await.unwrap();
 }
 
@@ -634,31 +887,67 @@ async fn a_split_of_another_schema_is_corruption_not_an_empty_result() {
 async fn grep_steps_keep_their_rows_and_matches_with_the_index() {
     let mut fixture = fixture("substring-grep-step").await;
     let (source, generation) = index(&mut fixture).await;
+    // Behind the label, and behind a filter no index serves, which joins
+    // the step's pattern.
     let greps = || {
         [
             GrepPattern::regex(r"ERR-\d{4}"),
             GrepPattern::literal("timeout").case_insensitive(),
             GrepPattern::regex(r"[0-9a-f]{8}-"),
+            GrepPattern::literal("refused by"),
         ]
-        .map(|pattern| resources().grep("Resource", "payload", pattern))
+        .into_iter()
+        .flat_map(|pattern| {
+            [
+                resources().grep("Resource", "payload", pattern.clone()),
+                resources()
+                    .where_(Predicate::has_key("payload"))
+                    .grep("Resource", "payload", pattern),
+            ]
+        })
+        .collect::<Vec<_>>()
     };
     let mut scanned = Vec::new();
     for grep in greps() {
-        scanned.push(read(&fixture.db, grep, &[]).await);
+        scanned.push((
+            read(&fixture.db, grep.clone(), &[]).await,
+            read(&fixture.db, grep.count(), &[]).await,
+        ));
     }
     fixture
         .db
         .install_substring_test_indexes(source, [resource_key()]);
-    for (grep, scanned) in greps().into_iter().zip(scanned) {
-        assert_eq!(read(&fixture.db, grep, &[]).await, scanned);
+    for (grep, (rows, count)) in greps().into_iter().zip(scanned) {
+        assert_eq!(read(&fixture.db, grep.clone(), &[]).await, rows);
+        assert_eq!(read(&fixture.db, grep.count(), &[]).await, count);
+        assert_eq!(count, serde_json::json!(ids(&rows).len()));
     }
+    // A rare pattern behind the filter reads the index for rows and count.
+    let filtered = || {
+        resources().where_(Predicate::has_key("payload")).grep(
+            "Resource",
+            "payload",
+            GrepPattern::literal("refused by"),
+        )
+    };
+    let opens = generation.opens.load(Ordering::Relaxed);
+    read(&fixture.db, filtered(), &[]).await;
+    read(&fixture.db, filtered().count(), &[]).await;
+    assert_eq!(generation.opens.load(Ordering::Relaxed), opens + 2);
     assert!(generation.opens.load(Ordering::Relaxed) > 0);
     fixture.db.close().await.unwrap();
 }
 
+/// Edge filters, their counts, and a grep behind an edge filter no index
+/// serves return the rows of a scan, and rows and count read the index. The
+/// `kind` equality makes an index-only set scope, small enough that the cost
+/// rule would verify it, so the index is preferred whenever it serves.
 #[tokio::test(flavor = "multi_thread")]
 async fn edge_filters_return_the_rows_of_a_scan() {
-    let db = test_support::open_db("substring-edges").await;
+    let db = test_support::open_db_with_config(
+        test_support::in_memory_config("substring-edges").with_edge_equality_index("CALLS", "kind"),
+    )
+    .await;
     let hub = test_support::add_node_with_properties(&db, "Service", Vec::new()).await;
     let mut documents = Vec::new();
     for index in 0..600_u64 {
@@ -668,6 +957,7 @@ async fn edge_filters_return_the_rows_of_a_scan() {
             .clone()
             .map(|note| ("note", note))
             .into_iter()
+            .chain([("kind", PropertyValue::from(format!("k{}", index % 3)))])
             .collect();
         let id =
             test_support::add_edge_with_properties(&db, hub, target, "CALLS", properties).await;
@@ -679,23 +969,45 @@ async fn edge_filters_return_the_rows_of_a_scan() {
     let source = Arc::new(MemorySubstringSource::default());
     source.activate(&calls_key(), meta(&calls_key()), Arc::clone(&generation));
     let calls = || traversal::g().e_with_label("CALLS");
-    let predicates = [
-        Predicate::contains("note", "refused by"),
-        Predicate::matches("note", GrepPattern::regex(r"NCT\d{8}")),
-        Predicate::contains("note", "zzqqzz"),
-    ];
+    let shapes = || {
+        [
+            calls().where_(Predicate::contains("note", "refused by")),
+            calls().where_(Predicate::matches("note", GrepPattern::regex(r"NCT\d{8}"))),
+            calls().where_(Predicate::contains("note", "zzqqzz")),
+            calls().where_(Predicate::and(vec![
+                Predicate::eq("kind", "k1"),
+                Predicate::contains("note", "refused by"),
+            ])),
+            calls().where_(Predicate::has_key("note")).grep(
+                "CALLS",
+                "note",
+                GrepPattern::literal("refused by"),
+            ),
+        ]
+    };
     let mut scanned = Vec::new();
-    for predicate in &predicates {
-        scanned.push(read(&db, calls().where_(predicate.clone()), &[]).await);
+    for shape in shapes() {
+        scanned.push(read(&db, shape, &[]).await);
     }
+    assert!(scanned[3].as_array().is_some_and(|rows| !rows.is_empty()));
+    assert!(scanned[4].as_array().is_some_and(|rows| !rows.is_empty()));
     db.install_substring_test_indexes(source, [calls_key()]);
-    for (predicate, scanned) in predicates.iter().zip(scanned) {
+    db.prefer_substring_index_for_lifecycle_testing();
+    for (shape, scanned) in shapes().into_iter().zip(scanned) {
+        let opens = generation.opens.load(Ordering::Relaxed);
+        assert_eq!(read(&db, shape.clone(), &[]).await, scanned, "{shape:?}");
+        let read_rows = generation.opens.load(Ordering::Relaxed);
+        assert!(read_rows > opens, "edge rows read the index: {shape:?}");
         assert_eq!(
-            read(&db, calls().where_(predicate.clone()), &[]).await,
-            scanned
+            read(&db, shape.clone().count(), &[]).await,
+            serde_json::json!(ids(&scanned).len()),
+            "{shape:?}"
+        );
+        assert!(
+            generation.opens.load(Ordering::Relaxed) > read_rows,
+            "an edge count reads the index: {shape:?}"
         );
     }
-    assert!(generation.opens.load(Ordering::Relaxed) > 0);
     db.close().await.unwrap();
 }
 

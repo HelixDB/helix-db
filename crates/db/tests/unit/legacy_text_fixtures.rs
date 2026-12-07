@@ -327,7 +327,7 @@ async fn seed_legacy_text_fixture(
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let source = raw(&database, Arc::clone(&store)).await;
 
-    let initial = source.begin(IsolationLevel::SerializableSnapshot).await?;
+    let initial = source.begin(IsolationLevel::SerializableSnapshot)?;
     for case in &cases {
         let validated: ValidatedDynamicIndexDefinition = case.definition.clone().try_into()?;
         let (key, value) =
@@ -380,7 +380,7 @@ async fn seed_legacy_text_fixture(
     }
     initial.commit().await?;
 
-    let updates = source.begin(IsolationLevel::SerializableSnapshot).await?;
+    let updates = source.begin(IsolationLevel::SerializableSnapshot)?;
     for case in &cases {
         let target_tenant = case
             .target_tenant
@@ -401,7 +401,7 @@ async fn seed_legacy_text_fixture(
     }
     updates.commit().await?;
 
-    let reinserts = source.begin(IsolationLevel::SerializableSnapshot).await?;
+    let reinserts = source.begin(IsolationLevel::SerializableSnapshot)?;
     for case in &cases {
         let target_tenant = case
             .target_tenant

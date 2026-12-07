@@ -557,7 +557,7 @@ async fn text_blob_paths(object_store: &Arc<dyn ObjectStore>) -> BTreeSet<String
 async fn exercise_stable_restricted_metric<D: Distance>(db: &Db, name: &str) {
     // The directory makes the filtered walk probe it through the request view.
     let index = VectorIndex::<D>::new(name).with_simhash_directory();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     index
         .create(
             &transaction,
@@ -575,7 +575,7 @@ async fn exercise_stable_restricted_metric<D: Distance>(db: &Db, name: &str) {
         (3, [0.0, 1.0]),
         (4, [-1.0, 0.0]),
     ] {
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         index.insert(&transaction, node_id, &vector).await.unwrap();
         transaction.commit().await.unwrap();
     }
@@ -583,7 +583,7 @@ async fn exercise_stable_restricted_metric<D: Distance>(db: &Db, name: &str) {
     let shared = Arc::new(crate::index_lifecycle::queue::shared::SharedQueues::default());
     let view = read_view::StableRequestReadView::WriterSnapshot {
         _pin: shared.pin(),
-        snapshot: db.snapshot().await.unwrap(),
+        snapshot: db.snapshot().unwrap(),
         compatibility: crate::index_lifecycle::repository::ReaderStorageCompatibility::Current,
     };
     let exact = RestrictedVectorCandidates::from_ids([1, 2, 3]).unwrap();
@@ -638,7 +638,7 @@ async fn run_stable_vector_read_contracts() {
     exercise_stable_restricted_metric::<Cosine>(&db, "stable-vector-cosine").await;
     exercise_stable_restricted_metric::<Manhattan>(&db, "stable-vector-manhattan").await;
 
-    let snapshot = db.snapshot().await.unwrap();
+    let snapshot = db.snapshot().unwrap();
     let view = read_view::StableRequestReadView::ReaderSnapshot {
         snapshot,
         compatibility: crate::index_lifecycle::repository::ReaderStorageCompatibility::Current,
@@ -666,7 +666,7 @@ async fn run_value_dependency_and_row_contracts() {
     .await
     .expect("interpreter value fixture opens");
     let raw = writer_db(&db);
-    let transaction = raw.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = raw.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             DataKey::Data {
@@ -1356,7 +1356,6 @@ async fn active_text_graph_conflict_resolves_fail_closed() {
         )]);
     let competing = writer_db(&db)
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("competing graph transaction opens");
     competing
         .put(&graph_key, competing_properties.clone())
@@ -1712,7 +1711,6 @@ async fn topology_mutations_preserve_transactional_semantics() {
     let snapshot_only_key = topology_node_label_key(scope, "SnapshotOnly");
     let seed = db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("topology seed transaction opens");
     seed.put(&label_key, topology_bitmap([1, 2, 3]))
         .expect("node-label baseline stages");
@@ -1734,7 +1732,6 @@ async fn topology_mutations_preserve_transactional_semantics() {
 
     let transaction = db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("topology mutation transaction opens");
     let mut runtime = TopologyMutationRuntime::default();
     runtime.remove_node_label(scope, "Person", 1).unwrap();
@@ -1896,10 +1893,7 @@ async fn topology_mutations_preserve_transactional_semantics() {
     let mut pending = TopologyMutationRuntime::default();
     pending.add_node_label(scope, "Pending", 1).unwrap();
     assert!(pending.consume_prepared().is_err());
-    let rollback = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let rollback = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let rollback_key = topology_node_label_key(scope, "Rollback");
     let mut rollback_runtime = TopologyMutationRuntime::default();
     rollback_runtime
@@ -1909,10 +1903,7 @@ async fn topology_mutations_preserve_transactional_semantics() {
     drop(rollback);
     assert!(db.get(&rollback_key).await.unwrap().is_none());
 
-    let missing = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let missing = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let missing_label_key = topology_node_label_key(scope, "Missing");
     let missing_adjacency_key = topology_adjacency_key(scope, 404);
     let mut missing_runtime = TopologyMutationRuntime::default();
@@ -1947,10 +1938,7 @@ async fn topology_mutations_preserve_transactional_semantics() {
         ),
     ] {
         // Helix refuses to store a membership row it could not merge into.
-        let seed = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let seed = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         assert!(crate::transaction::Mutation::put(&seed, &key, &corrupt).is_err());
         assert!(
             crate::transaction::Mutation::put_bytes(&seed, key.clone(), corrupt.clone()).is_err()
@@ -1964,10 +1952,7 @@ async fn topology_mutations_preserve_transactional_semantics() {
             flush_type: slatedb::config::FlushType::MemTable,
         };
         db.flush_with_options(memtable.clone()).await.unwrap();
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         let mut runtime = TopologyMutationRuntime::default();
         if mutate_adjacency {
             runtime
@@ -1986,25 +1971,16 @@ async fn topology_mutations_preserve_transactional_semantics() {
 
     let db = topology_contract_db("serializable-conflict").await;
     let conflict_key = topology_node_label_key(scope, "Conflict");
-    let seed = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let seed = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     seed.put(&conflict_key, topology_bitmap([1])).unwrap();
     seed.commit().await.unwrap();
-    let losing = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let losing = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let mut losing_runtime = TopologyMutationRuntime::default();
     losing_runtime
         .remove_node_label(scope, "Conflict", 1)
         .unwrap();
     losing_runtime.flush(&losing).unwrap();
-    let winning = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let winning = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     winning.put(&conflict_key, topology_bitmap([1, 2])).unwrap();
     winning.commit().await.unwrap();
     losing_runtime.prepare(&losing).unwrap();

@@ -115,6 +115,7 @@ impl Cursor {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::execution::interpreter) async fn collect(
         mut self,
         context: &ExecutionContext<'_>,

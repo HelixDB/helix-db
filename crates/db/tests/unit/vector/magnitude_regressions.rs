@@ -46,7 +46,6 @@ async fn create_index<D: Distance>(name: &str) -> (Db, VectorIndex<D>) {
     let index = VectorIndex::<D>::new(format!("{name}-index"));
     let transaction = db
         .begin(IsolationLevel::Snapshot)
-        .await
         .expect("magnitude fixture create transaction opens");
     index
         .create(
@@ -70,7 +69,6 @@ async fn insert_committed<D: Distance>(
 ) {
     let transaction = db
         .begin(IsolationLevel::Snapshot)
-        .await
         .expect("magnitude fixture insert transaction opens");
     index
         .insert(&transaction, entity_id, vector)
@@ -425,7 +423,7 @@ async fn exercise_mutation_rejection<D: Distance>(
     insert_committed(&db, &base_index, 99, &[limit, -limit]).await;
     let before = namespace_rows(&db, base_index.row_keyspace()).await;
     let index = VectorIndex::<D>::new(base_index.name());
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let result = index.insert(&transaction, 1, &[outside, 0.0]).await;
     let staged = namespace_rows(&transaction, index.row_keyspace()).await;
     transaction.rollback();
@@ -453,7 +451,7 @@ async fn exercise_mutation_rejection<D: Distance>(
     insert_committed(&db, &base_index, 2, &[0.25, -0.25]).await;
     let before = namespace_rows(&db, base_index.row_keyspace()).await;
     let index = VectorIndex::<D>::new(base_index.name());
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     let result = index
         .insert_with_measured_transaction(
@@ -639,7 +637,7 @@ async fn exercise_legacy_rejection<D: Distance>(
     let limit = magnitude_oracle::inclusive_limit(metric, DIMENSION).unwrap();
     let outside = magnitude_oracle::next_up(limit);
     let item = encode_item(&Item::<D>::new(vec![outside, 0.0]));
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
         .put(
             keyspace.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(

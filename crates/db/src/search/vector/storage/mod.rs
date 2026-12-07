@@ -2998,7 +2998,7 @@ mod tests {
             &definition,
             physical_name,
         ));
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction
             .put(
                 keyspace.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
@@ -3118,7 +3118,7 @@ mod tests {
         )));
         let vector_value =
             crate::search::vector::encode_item(&Item::<distance::Cosine>::new(vec![1.0, 0.0, 0.0]));
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction
             .put(
                 keyspace.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
@@ -3134,7 +3134,7 @@ mod tests {
         transaction.put(&vector_key, &vector_value).unwrap();
         transaction.commit().await.unwrap();
 
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let rows = VectorRows::new(&transaction, &keyspace);
         assert!(matches!(
             rows.validate_legacy_physical::<distance::Cosine>(
@@ -3276,7 +3276,7 @@ mod tests {
             .unwrap();
         let keyspace =
             VectorRowKeyspace::new("typed-hot-vector-rows".into(), DataScope::LegacyUnscoped);
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let valid_simhash = SimHash::from_bits(0x1234_5678_9abc_def0);
         txn.put(
             keyspace.key(VectorKey::SimHash(VectorSimHashKey::new(
@@ -3397,7 +3397,7 @@ mod tests {
             .unwrap();
         let keyspace =
             VectorRowKeyspace::new("concurrent-vector-rows".into(), DataScope::LegacyUnscoped);
-        let txn = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let present = |node_id: NodeId| !node_id.is_multiple_of(3);
         (1..=1_031)
             .filter(|node_id| present(*node_id))
@@ -3476,7 +3476,7 @@ mod tests {
         .await
         .unwrap();
 
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let row = VectorRows::new(&transaction, &concurrent)
             .cleanup_scan(VectorCleanupFrom::Start)
             .await

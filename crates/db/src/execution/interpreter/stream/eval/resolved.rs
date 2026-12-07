@@ -1,6 +1,7 @@
 //! Shared scalar structure evaluated with the native frontend's resolved
 //! operations. No AST reconstruction or lowering occurs in the row loop.
 use super::*;
+use crate::error::{DivisionOperation, EvaluationError, EvaluationOperand, IntegerOperation};
 use helix_planner::ir::native;
 use std::cmp::Ordering;
 
@@ -74,16 +75,19 @@ impl<'db> ExecutionContext<'db> {
         Ok(value)
     }
 
-    /// Keep the rows whose decision holds, in order. Index membership may
-    /// already decide a row, and the caller may have prefetched the batch's
-    /// element records into `resolver`.
+    /// Append the rows whose decision holds to `kept`, in order. Index
+    /// membership may already decide a row, and the caller may have
+    /// prefetched the batch's element records into `resolver`.
+    ///
+    /// Rows are decided one at a time, so on an error `kept` holds exactly
+    /// the rows kept before the first failing row.
     pub(in crate::execution::interpreter::stream) async fn select_native_rows(
         &self,
         rows: Vec<(super::super::RowDecision<'_>, ExecutionRow)>,
         mut resolver: RowValueResolver<'_, 'db>,
-    ) -> Result<Vec<ExecutionRow>> {
+        kept: &mut Vec<ExecutionRow>,
+    ) -> Result<()> {
         use super::super::RowDecision;
-        let mut kept = Vec::new();
         for (decision, row) in rows {
             self.check_execution_deadline()?;
             let keep = match decision {
@@ -106,7 +110,7 @@ impl<'db> ExecutionContext<'db> {
                 kept.push(row);
             }
         }
-        Ok(kept)
+        Ok(())
     }
 
     pub(in crate::execution::interpreter::stream) async fn eval_resolved(
@@ -151,50 +155,68 @@ impl<'db> ExecutionContext<'db> {
                     }
                     U::Negate => {
                         if let Some(value) = value.as_i64() {
-                            return value.checked_neg().map(DbPropertyValue::I64).ok_or_else(
-                                || HelixDbError::Query("neg expression overflows i64".into()),
-                            );
+                            let Some(negated) = value.checked_neg() else {
+                                return Err(EvaluationError::IntegerOverflow {
+                                    operation: IntegerOperation::Negation,
+                                }
+                                .into());
+                            };
+                            return Ok(DbPropertyValue::I64(negated));
                         }
-                        value
-                            .as_f64()
-                            .map(|value| DbPropertyValue::F64(-value))
-                            .ok_or_else(|| {
-                                HelixDbError::Query("neg expression must be numeric".into())
-                            })
+                        let Some(value) = value.as_f64() else {
+                            return Err(EvaluationError::OperandType {
+                                operand: EvaluationOperand::Negation,
+                                found: value.type_name(),
+                            }
+                            .into());
+                        };
+                        // A stored infinity or NaN is the only non-finite
+                        // operand; see the arithmetic contract in `numeric`.
+                        if !value.is_finite() {
+                            return Err(EvaluationError::NonFiniteNegation.into());
+                        }
+                        Ok(DbPropertyValue::F64(-value))
                     }
                 }
             }
             E::Binary(operation, left, right) => {
                 let left = Box::pin(self.eval_resolved(row, left, resolver)).await?;
                 if *operation == B::IntegerRemainder {
-                    let left = left.as_i64().ok_or_else(|| {
-                        HelixDbError::Query("mod left expression must be i64".into())
-                    })?;
-                    let right = Box::pin(self.eval_resolved(row, right, resolver))
-                        .await?
-                        .as_i64()
-                        .ok_or_else(|| {
-                            HelixDbError::Query("mod right expression must be i64".into())
-                        })?;
-                    return left
-                        .checked_rem(right)
-                        .map(DbPropertyValue::I64)
-                        .ok_or_else(|| {
-                            HelixDbError::Query(
-                                "mod expression has zero divisor or overflows i64".into(),
-                            )
-                        });
+                    let Some(dividend) = left.as_i64() else {
+                        return Err(EvaluationError::OperandType {
+                            operand: EvaluationOperand::RemainderLeft,
+                            found: left.type_name(),
+                        }
+                        .into());
+                    };
+                    let right = Box::pin(self.eval_resolved(row, right, resolver)).await?;
+                    let Some(divisor) = right.as_i64() else {
+                        return Err(EvaluationError::OperandType {
+                            operand: EvaluationOperand::RemainderRight,
+                            found: right.type_name(),
+                        }
+                        .into());
+                    };
+                    if divisor == 0 {
+                        return Err(EvaluationError::ZeroDivisor {
+                            operation: DivisionOperation::Remainder,
+                        }
+                        .into());
+                    }
+                    // Only `i64::MIN % -1` overflows once the divisor is nonzero.
+                    let Some(remainder) = dividend.checked_rem(divisor) else {
+                        return Err(EvaluationError::IntegerOverflow {
+                            operation: IntegerOperation::Remainder,
+                        }
+                        .into());
+                    };
+                    return Ok(DbPropertyValue::I64(remainder));
                 }
                 let right = Box::pin(self.eval_resolved(row, right, resolver)).await?;
                 Ok(match operation {
-                    B::FloatAdd => return self.numeric_binary_values(left, right, |a, b| a + b),
-                    B::FloatSubtract => {
-                        return self.numeric_binary_values(left, right, |a, b| a - b)
+                    B::Float(operation) => {
+                        return super::numeric::float_arithmetic(*operation, left, right)
                     }
-                    B::FloatMultiply => {
-                        return self.numeric_binary_values(left, right, |a, b| a * b)
-                    }
-                    B::FloatDivide => return self.numeric_binary_values(left, right, |a, b| a / b),
                     B::IntegerRemainder => {
                         unreachable!("remainder evaluates operand types before the next operand")
                     }

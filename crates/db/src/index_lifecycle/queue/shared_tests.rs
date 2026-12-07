@@ -1131,7 +1131,7 @@ async fn row_layout_searches_read_storage_and_never_build_a_view() {
     )
     .await;
     for _ in 0..2 {
-        let snapshot = db.snapshot().await.unwrap();
+        let snapshot = db.snapshot().unwrap();
         let read = store
             .read_pending(&db, snapshot.as_ref(), snapshot.seq(), target())
             .await
@@ -1151,7 +1151,6 @@ async fn enqueue_recorded(
 ) -> u64 {
     let transaction = db
         .begin(slatedb::IsolationLevel::SerializableSnapshot)
-        .await
         .unwrap();
     let mut changes = QueueChanges::default();
     store
@@ -1182,7 +1181,7 @@ async fn gated_build(
     let (reached, waits) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel();
     store.shared().gate_next_decode(reached, released);
-    let snapshot = db.snapshot().await.unwrap();
+    let snapshot = db.snapshot().unwrap();
     let search = tokio::spawn({
         let (db, store) = (Arc::clone(db), Arc::clone(store));
         async move {
@@ -1254,7 +1253,7 @@ async fn a_build_that_installs_nothing_reads_storage_once_instead_of_building_ag
 #[tokio::test]
 async fn a_first_storage_read_is_charged_the_worst_case_then_what_it_read() {
     let (db, store) = store_holding("shared-stored-charge", &[operation(1, 1, 4)]).await;
-    let snapshot = db.snapshot().await.unwrap();
+    let snapshot = db.snapshot().unwrap();
     let read = store
         .read_pending_stored(snapshot.as_ref(), snapshot.seq(), target())
         .await
@@ -1271,7 +1270,7 @@ async fn a_first_storage_read_is_charged_the_worst_case_then_what_it_read() {
 #[tokio::test]
 async fn a_build_from_a_fresh_snapshot_is_charged_as_read_there() {
     let (db, store) = store_holding("shared-build-fresh", &[operation(1, 1, 4)]).await;
-    let early = db.snapshot().await.unwrap();
+    let early = db.snapshot().unwrap();
     let later = enqueue_recorded(&db, &store, &[operation(2, 2, 4)]).await;
     // The build reads a fresh snapshot, which cannot serve the search's own:
     // the search reads storage at its snapshot.
@@ -1603,7 +1602,6 @@ async fn real_commits_resolve_their_queue_changes_by_outcome() {
     build(&shared, target(), 0, &[]);
     let begin = || async {
         db.begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .unwrap()
     };
     // Applied: recorded at its sequence.

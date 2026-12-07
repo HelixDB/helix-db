@@ -74,7 +74,6 @@ async fn seed_sources(db: &Db, scope: DataScope, count: u64, vector: impl Fn(u64
     for chunk_start in (0..count).step_by(1_024) {
         let transaction = db
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("fixture source transaction opens");
         for entity_id in chunk_start..count.min(chunk_start + 1_024) {
             transaction
@@ -480,7 +479,6 @@ async fn uncommitted_step_drops_its_session_and_the_retry_matches_golden() {
     let transaction = build
         .db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("abandoned step transaction opens");
     let execution = driver
         .step(
@@ -743,7 +741,6 @@ async fn queued_writes_to_a_building_generation_leave_the_retained_session_sound
     let transaction = build
         .db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("enqueue transaction opens");
     let mut changes = queue::shared::QueueChanges::default();
     store
@@ -2491,7 +2488,6 @@ async fn publication_shares_the_planning_budget_with_a_retained_build() {
     let transaction = active
         .db
         .begin(IsolationLevel::SerializableSnapshot)
-        .await
         .expect("enqueue transaction opens");
     let mut changes = queue::shared::QueueChanges::default();
     store
@@ -2991,7 +2987,6 @@ async fn mutated_build_digests(
     // One commit seeds every source; each commit waits for a WAL flush.
     let transaction = db
         .begin(IsolationLevel::Snapshot)
-        .await
         .expect("fixture source transaction opens");
     for entity_id in 0..ENTITIES {
         let tenant = 10 + 10 * i64::try_from(entity_id % 3).expect("tenant index fits i64");
@@ -3066,7 +3061,6 @@ async fn mutated_build_digests(
         // A round's changes touch distinct entities and commit together.
         let transaction = db
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("fixture change transaction opens");
         for change in changes {
             let (entity_id, after) = match change {

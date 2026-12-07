@@ -10,6 +10,37 @@ pageType: "Reference"
 <Update
   label="December 2026"
   rss={{
+    title: "SDKs TypeScript 4.1.0, Rust 4.1.0, Python 0.5.0 and Go v0.5.0, embedded 0.4.0 and CLI 3.9.0",
+    description: "Every SDK builds substring indexes, the grep step and the matches predicate; the CLI defaults to Docker v0.0.21"
+  }}
+>
+- **Substring indexes, `grep` and `matches` in every SDK.** TypeScript, Rust, Python and Go build node and edge substring index specs (one property or every String property), the `grep` step and the `matches` predicate with literal, regex and case-insensitive patterns; see [Substring indexes](/database/helix-db/query-guides/substring-indexes).
+- **`addE` returns an edge stream** in TypeScript, Rust and Python, and `setProperty` / `removeProperty` keep the stream they were called on.
+- **SDK fixes:**
+  - **TypeScript and Python** reject integers outside i64 in untyped, value and object parameters.
+  - **TypeScript** refuses byte arrays and class instances there, accepts every value type in typed datetime parameters, and reports response body read errors as network errors.
+  - **Python** parses RFC 3339 datetimes with any number of fraction digits on Python 3.10, and raises a network error when a synchronous Cypher or SQL request loses its connection mid-response.
+  - **Go** keeps a bad loop body's error in `ForEachParam`, and sends an empty property list for nil props.
+- **Embedded runtime 0.4.0** (`helix-db-embedded`) includes substring indexes; creating the first one writes storage version 9, which 0.3.4 and older cannot reopen.
+- **CLI 3.9.0** defaults to Docker v0.0.21. `helix query --ts` and `helix chef` install `@helix-db/helix-db@4.1.0`. Projects that saved a `tag` in `helix.toml` keep using it until you change it.
+</Update>
+
+<Update
+  label="December 2026"
+  rss={{
+    title: "Docker v0.0.21: substring indexes stay compact under ingest, and cheaper query telemetry",
+    description: "Substring indexes publish one split per epoch and compact by size tier, so queries stay fast during and after heavy ingest; query telemetry is redacted in one pass. No storage version change"
+  }}
+>
+- **Substring indexes stay compact under ingest.** Each publication builds one split instead of many small ones, and compaction merges splits of similar size in two lanes that run at once. After a 290K-row bulk load an index holds 16 splits instead of about 1,150, and the first rare query takes 0.46 s instead of 14.2 s. On 2 vCPUs, keeping an index up to date during steady ingest adds about 1% to write p95, and index maintenance runs at the lowest CPU priority.
+- **A race that aborted substring publications is fixed.** A compaction turn with nothing to merge could abort a concurrent publication, which then had to be redone.
+- **Query telemetry costs less.** With telemetry on, each request's query is redacted in one serializer pass instead of being serialized, re-parsed and cloned. Sent events are byte-identical.
+- **Upgrading:** no storage version change. v0.0.21 reads and writes the same data as v0.0.20, including the version 9 a substring index publishes, so the two can be mixed and rolled back.
+</Update>
+
+<Update
+  label="December 2026"
+  rss={{
     title: "Docker v0.0.20: substring indexes, grep and regex matching",
     description: "Exact substring and regex search over String properties, served by a new substring index; faster nested and wide Values projections. Storage version 9 once a substring index is created"
   }}

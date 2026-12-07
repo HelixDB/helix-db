@@ -512,13 +512,14 @@ fn node_count_plans(
                 window,
             })
         }
-        // Counted as the scan of its scope it is equal to: count cursors
-        // have no substring candidate leaf.
+        // Counted from the rows the row path returns: substring-index
+        // candidates when they cost less than the scope, each verified.
         ir::NodeAccessPlan::SubstringFilter(filter) => {
             exec::ExecCountPlan::Stream(exec::ExecCountStreamPlan {
-                cursor: exec::ExecCountCursorPlan::Filter {
-                    input: Box::new(node_cursor(filter.scope().as_ref(), rule)?),
-                    predicate: filter.residual().clone(),
+                cursor: exec::ExecCountCursorPlan::NodeSubstring {
+                    scope: exec::ExecNodeSubstringScope::of(filter.scope().as_ref()),
+                    query: filter.query().clone(),
+                    residual: filter.residual().clone(),
                 },
                 window,
             })
@@ -639,13 +640,14 @@ fn edge_count_plans(
                 window,
             })
         }
-        // Counted as the scan of its scope it is equal to: count cursors
-        // have no substring candidate leaf.
+        // Counted from the rows the row path returns: substring-index
+        // candidates when they cost less than the scope, each verified.
         ir::EdgeAccessPlan::SubstringFilter(filter) => {
             exec::ExecCountPlan::Stream(exec::ExecCountStreamPlan {
-                cursor: exec::ExecCountCursorPlan::Filter {
-                    input: Box::new(edge_cursor(filter.scope().as_ref(), rule)?),
-                    predicate: filter.residual().clone(),
+                cursor: exec::ExecCountCursorPlan::EdgeSubstring {
+                    scope: exec::ExecEdgeSubstringScope::of(filter.scope().as_ref()),
+                    query: filter.query().clone(),
+                    residual: filter.residual().clone(),
                 },
                 window,
             })
@@ -2124,6 +2126,29 @@ fn cursor_cost(
         exec::ExecCountCursorPlan::Filter { input, .. }
         | exec::ExecCountCursorPlan::Grep { input, .. } => cursor_cost(input, stats, storage)
             .serial(storage.stored_predicate_filter(storage.default_unknown_scan_rows)),
+        // Priced as the scan of its scope it may choose at runtime, the
+        // filter over the scope's own cursor: the index only ever spares
+        // rows.
+        exec::ExecCountCursorPlan::NodeSubstring { scope, .. } => {
+            let scope = match scope {
+                exec::ExecNodeSubstringScope::Label(label) => {
+                    exec::ExecCountCursorPlan::NodeLabelBitmap(label.clone())
+                }
+                exec::ExecNodeSubstringScope::Set(set) => node_set_scope_cursor(set),
+            };
+            cursor_cost(&scope, stats, storage)
+                .serial(storage.stored_predicate_filter(storage.default_unknown_scan_rows))
+        }
+        exec::ExecCountCursorPlan::EdgeSubstring { scope, .. } => {
+            let scope = match scope {
+                exec::ExecEdgeSubstringScope::Label(label) => {
+                    exec::ExecCountCursorPlan::EdgeLabelBitmap(label.clone())
+                }
+                exec::ExecEdgeSubstringScope::Set(set) => edge_set_scope_cursor(set),
+            };
+            cursor_cost(&scope, stats, storage)
+                .serial(storage.stored_predicate_filter(storage.default_unknown_scan_rows))
+        }
         exec::ExecCountCursorPlan::IndexMembership { input, plan } => {
             // A count cursor proves no bound on its input and prices every
             // operator at the unknown-input default; an index set holds the
@@ -2164,6 +2189,149 @@ fn cursor_cost(
         | exec::ExecCountCursorPlan::Variable { input, .. }
         | exec::ExecCountCursorPlan::Distinct { input, .. } => cursor_cost(input, stats, storage)
             .serial(storage.stream_operator(storage.default_unknown_scan_rows)),
+    }
+}
+
+/// The count cursor [`node_cursor`] gives the IR scope that lowers to a
+/// substring filter's index-only scope `set`, so a substring count costs the
+/// filter it replaced. A set whose children are all bitmaps is one bitmap
+/// program, as [`node_bitmap_set`] reads it. Only costing uses it.
+fn node_set_scope_cursor(set: &exec::ExecNodeSecondarySetPlan) -> exec::ExecCountCursorPlan {
+    use exec::{ExecCountCursorPlan as C, ExecNodeBitmapExpr as B, ExecNodeSecondarySetPlan as S};
+    let set_of = |driver: &S, rest: &ir::AtLeast<S, 1>, union: bool| {
+        let driver = node_set_scope_cursor(driver);
+        let rest = rest.map_ref(node_set_scope_cursor);
+        let bitmaps = core::iter::once(&driver)
+            .chain(rest.iter())
+            .map(|child| match child {
+                C::NodeBitmap(bitmap) => Some(bitmap.clone()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        match (bitmaps, union) {
+            (Some(mut bitmaps), _) => {
+                let driver = Box::new(bitmaps.remove(0));
+                let rest = ir::AtLeast::try_from_vec(bitmaps)
+                    .expect("a secondary set has at least two children");
+                C::NodeBitmap(match union {
+                    true => B::Union { driver, rest },
+                    false => B::Intersect { driver, rest },
+                })
+            }
+            (None, true) => C::Union {
+                driver: Box::new(driver),
+                rest,
+            },
+            (None, false) => C::Intersect {
+                driver: Box::new(driver),
+                rest,
+            },
+        }
+    };
+    let range = |range: &exec::ExecNodeSecondaryRangePlan| {
+        C::NodeRange(exec::ExecNodeVerifiedRangeScanPlan {
+            index: range.index.clone(),
+            key: range.key.clone(),
+            range: range.range.clone(),
+        })
+    };
+    match set {
+        S::Empty => C::EmptyRows,
+        S::Bitmap(bitmap) => C::NodeBitmap(bitmap.clone()),
+        S::UniqueUnion { index, key, values } => C::NodeUniqueBatch {
+            index: index.clone(),
+            key: key.clone(),
+            values: values.clone(),
+        },
+        S::Unique {
+            lookup,
+            verification,
+        } => C::NodeUnique {
+            lookup: lookup.clone(),
+            verification: verification.clone(),
+        },
+        S::AuthoritativeScan(predicate) => C::NodeAuthoritativeScan(predicate.clone()),
+        S::DynamicEquality { index, key, param } => C::NodeDynamicEquality {
+            index: index.clone(),
+            key: key.clone(),
+            param: param.clone(),
+        },
+        S::DynamicMembership { index, key, values } => C::NodeDynamicMembership {
+            index: index.clone(),
+            key: key.clone(),
+            values: values.clone(),
+        },
+        S::Range(plan) => range(plan),
+        S::Intersect { driver, rest } => set_of(driver, rest, false),
+        S::Union { driver, rest } => set_of(driver, rest, true),
+        S::OrderedIntersect { driver, filters } => C::Intersect {
+            driver: Box::new(range(driver)),
+            rest: filters.map_ref(node_set_scope_cursor),
+        },
+    }
+}
+
+/// The edge counterpart of [`node_set_scope_cursor`].
+fn edge_set_scope_cursor(set: &exec::ExecEdgeSecondarySetPlan) -> exec::ExecCountCursorPlan {
+    use exec::{ExecCountCursorPlan as C, ExecEdgeBitmapExpr as B, ExecEdgeSecondarySetPlan as S};
+    let set_of = |driver: &S, rest: &ir::AtLeast<S, 1>, union: bool| {
+        let driver = edge_set_scope_cursor(driver);
+        let rest = rest.map_ref(edge_set_scope_cursor);
+        let bitmaps = core::iter::once(&driver)
+            .chain(rest.iter())
+            .map(|child| match child {
+                C::EdgeBitmap(bitmap) => Some(bitmap.clone()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        match (bitmaps, union) {
+            (Some(mut bitmaps), _) => {
+                let driver = Box::new(bitmaps.remove(0));
+                let rest = ir::AtLeast::try_from_vec(bitmaps)
+                    .expect("a secondary set has at least two children");
+                C::EdgeBitmap(match union {
+                    true => B::Union { driver, rest },
+                    false => B::Intersect { driver, rest },
+                })
+            }
+            (None, true) => C::Union {
+                driver: Box::new(driver),
+                rest,
+            },
+            (None, false) => C::Intersect {
+                driver: Box::new(driver),
+                rest,
+            },
+        }
+    };
+    let range = |range: &exec::ExecEdgeSecondaryRangePlan| {
+        C::EdgeRange(exec::ExecEdgeVerifiedRangeScanPlan {
+            index: range.index.clone(),
+            key: range.key.clone(),
+            range: range.range.clone(),
+        })
+    };
+    match set {
+        S::Empty => C::EmptyRows,
+        S::Bitmap(bitmap) => C::EdgeBitmap(bitmap.clone()),
+        S::AuthoritativeScan(predicate) => C::EdgeAuthoritativeScan(predicate.clone()),
+        S::DynamicEquality { index, key, param } => C::EdgeDynamicEquality {
+            index: index.clone(),
+            key: key.clone(),
+            param: param.clone(),
+        },
+        S::DynamicMembership { index, key, values } => C::EdgeDynamicMembership {
+            index: index.clone(),
+            key: key.clone(),
+            values: values.clone(),
+        },
+        S::Range(plan) => range(plan),
+        S::Intersect { driver, rest } => set_of(driver, rest, false),
+        S::Union { driver, rest } => set_of(driver, rest, true),
+        S::OrderedIntersect { driver, filters } => C::Intersect {
+            driver: Box::new(range(driver)),
+            rest: filters.map_ref(edge_set_scope_cursor),
+        },
     }
 }
 
@@ -2215,6 +2383,8 @@ fn count_id_set(cursor: &exec::ExecCountCursorPlan) -> bool {
             | C::Filter { .. }
             | C::IndexMembership { .. }
             | C::Grep { .. }
+            | C::NodeSubstring { .. }
+            | C::EdgeSubstring { .. }
             | C::Window { .. }
             | C::Order { .. }
             | C::Expand { .. }
@@ -4724,6 +4894,296 @@ mod tests {
                 .unwrap(),
             }
         );
+    }
+
+    /// A substring count costs what the count of its rows cost before it
+    /// read substring candidates, the filter over the count cursor of its IR
+    /// scope, for every scope a substring filter has (a label scan or an
+    /// unordered index-only set; a range scan or a range-driven intersection
+    /// delivers order and scopes none): the index only ever spares rows, so
+    /// plan choices around it do not move. Every scope is counted with `p`
+    /// late-bound: native lowering makes a bound parameter a literal, so a
+    /// parameter left in a scope is late-bound, and literals count the same
+    /// either way.
+    ///
+    /// The one exception is a union of unique equalities on one key (`eq
+    /// email a OR eq email b`). Its set reads every owner in one batch, as an
+    /// `IN` list's does; the substring count prices that batch, which costs
+    /// less than the separate owner reads the count priced before.
+    #[test]
+    fn substring_counts_cost_the_filter_over_their_scope() {
+        let storage = cost::StorageCostProfile::default();
+        let node_key = |property: &str| catalog::ScopedPropertyKey::try_new("User", property);
+        let edge_key = |property: &str| catalog::ScopedPropertyKey::try_new("LIKES", property);
+        let ir::NodeAccessPlan::RangeIndex { key: node_age, .. } = node_range_plan() else {
+            panic!("a range plan");
+        };
+        let ir::EdgeAccessPlan::RangeIndex { key: edge_age, .. } = edge_range_plan() else {
+            panic!("a range plan");
+        };
+        let stats = context::StatsSnapshot::default()
+            .with_node_label_cardinality(name("User"), 40_000)
+            .with_node_eq_cardinality(node_key("status").unwrap(), 3_000)
+            .with_node_eq_cardinality(node_key("tier").unwrap(), 500)
+            .with_node_eq_cardinality(node_key("email").unwrap(), 1)
+            .with_node_range_cardinality(node_age, 7_000)
+            .with_edge_label_cardinality(name("LIKES"), 9_000)
+            .with_edge_eq_cardinality(edge_key("status").unwrap(), 800)
+            .with_edge_eq_cardinality(edge_key("kind").unwrap(), 120)
+            .with_edge_range_cardinality(edge_age, 2_000);
+        let residual = ir::PredicatePlan::new(Predicate::contains("bio", "timeout")).unwrap();
+        let indexes = catalog::IndexCatalogSnapshot::default()
+            .with_substring(
+                catalog::SubstringIndexKey::property(catalog::ElementKind::Node, "User", "bio")
+                    .unwrap(),
+            )
+            .with_substring(
+                catalog::SubstringIndexKey::property(catalog::ElementKind::Edge, "LIKES", "bio")
+                    .unwrap(),
+            );
+        let text = |value: &str| literal(PropertyValue::from(value));
+        let set = |values: [PropertyValue; 2]| {
+            ir::IndexValue::LiteralSet(ir::AtLeast::from_pair(
+                ir::SecondaryIndexLiteral::new(values[0].clone()).unwrap(),
+                ir::SecondaryIndexLiteral::new(values[1].clone()).unwrap(),
+            ))
+        };
+        let param = || ir::IndexValue::Param(name("p"));
+        let params = || {
+            ir::IndexValue::ParamSet(ir::RuntimeEqualitySet::new(
+                name("p"),
+                NonZeroUsize::new(4).unwrap(),
+            ))
+        };
+        let nodes = |plans: Vec<ir::NodeAccessPlan>| {
+            ir::AtLeast::try_from_vec(
+                plans
+                    .into_iter()
+                    .map(|plan| ir::NodeAccessSourcePlan::new(plan).unwrap())
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let edges = |plans: Vec<ir::EdgeAccessPlan>| {
+            ir::AtLeast::try_from_vec(
+                plans
+                    .into_iter()
+                    .map(|plan| ir::EdgeAccessSourcePlan::new(plan).unwrap())
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let point_range = |value: i64| {
+            ir::IndexRange::Between(
+                ir::IndexBetweenRange::new(
+                    ir::IndexBound::Inclusive(ir::RangeIndexValue::literal(value.into()).unwrap()),
+                    ir::IndexBound::Inclusive(ir::RangeIndexValue::literal(value.into()).unwrap()),
+                )
+                .unwrap(),
+            )
+        };
+        let node_age = |value: i64| {
+            let ir::NodeAccessPlan::RangeIndex {
+                index,
+                key,
+                iteration,
+                ..
+            } = node_range_plan()
+            else {
+                panic!("a range plan");
+            };
+            ir::NodeAccessPlan::RangeIndex {
+                index,
+                key,
+                range: point_range(value),
+                iteration,
+            }
+        };
+        let edge_age = |value: i64| {
+            let ir::EdgeAccessPlan::RangeIndex {
+                index,
+                key,
+                iteration,
+                ..
+            } = edge_range_plan()
+            else {
+                panic!("a range plan");
+            };
+            ir::EdgeAccessPlan::RangeIndex {
+                index,
+                key,
+                range: point_range(value),
+                iteration,
+            }
+        };
+        let status = |value: ir::IndexValue| {
+            node_equality(
+                "node_eq:User:status",
+                "status",
+                value,
+                catalog::IndexUniqueness::NonUnique,
+            )
+        };
+        let tier = |value: &str| {
+            node_equality(
+                "node_eq:User:tier",
+                "tier",
+                text(value),
+                catalog::IndexUniqueness::NonUnique,
+            )
+        };
+        let email = |value: ir::IndexValue| {
+            node_equality(
+                "node_eq:User:email",
+                "email",
+                value,
+                catalog::IndexUniqueness::Unique,
+            )
+        };
+        let edge_status =
+            |value: ir::IndexValue| edge_equality("edge_eq:LIKES:status", "status", value);
+        let edge_kind = |value: &str| edge_equality("edge_eq:LIKES:kind", "kind", text(value));
+        let node_costs = |scope: ir::NodeAccessPlan| {
+            let filter = ir::SubstringFilterPlan::derive(
+                ir::NodeAccessSourcePlan::new(scope.clone()).unwrap(),
+                residual.clone(),
+                &indexes,
+            )
+            .unwrap_or_else(|| panic!("{scope:?} scopes a substring filter"));
+            let late = BTreeSet::from([name("p")]);
+            let before =
+                with_rule_input_bindings(context::ParamBindings::default(), late, |rule| {
+                    exec::ExecCountCursorPlan::Filter {
+                        input: Box::new(node_cursor(&scope, rule).unwrap()),
+                        predicate: residual.clone(),
+                    }
+                });
+            let substring = exec::ExecCountCursorPlan::NodeSubstring {
+                scope: exec::ExecNodeSubstringScope::of(&scope),
+                query: filter.query().clone(),
+                residual: residual.clone(),
+            };
+            assert_eq!(
+                physical::PhysicalCountPlan::new(exec::ExecCountPlan::Stream(
+                    exec::ExecCountStreamPlan {
+                        cursor: substring.clone(),
+                        window: exec::ExecCountWindowPlan::identity(),
+                    }
+                ))
+                .family(),
+                physical::PhysicalCardinality::SubstringStream
+            );
+            (
+                cursor_cost(&before, &stats, &storage),
+                cursor_cost(&substring, &stats, &storage),
+            )
+        };
+        let edge_costs = |scope: ir::EdgeAccessPlan| {
+            let filter = ir::SubstringFilterPlan::derive(
+                ir::EdgeAccessSourcePlan::new(scope.clone()).unwrap(),
+                residual.clone(),
+                &indexes,
+            )
+            .unwrap_or_else(|| panic!("{scope:?} scopes a substring filter"));
+            let late = BTreeSet::from([name("p")]);
+            let before =
+                with_rule_input_bindings(context::ParamBindings::default(), late, |rule| {
+                    exec::ExecCountCursorPlan::Filter {
+                        input: Box::new(edge_cursor(&scope, rule).unwrap()),
+                        predicate: residual.clone(),
+                    }
+                });
+            let substring = exec::ExecCountCursorPlan::EdgeSubstring {
+                scope: exec::ExecEdgeSubstringScope::of(&scope),
+                query: filter.query().clone(),
+                residual: residual.clone(),
+            };
+            (
+                cursor_cost(&before, &stats, &storage),
+                cursor_cost(&substring, &stats, &storage),
+            )
+        };
+        let equalities = [
+            text("active"),
+            literal(PropertyValue::Null),
+            literal(PropertyValue::F64(f64::NAN)),
+            set([PropertyValue::from("a"), PropertyValue::from("b")]),
+            set([PropertyValue::from("a"), PropertyValue::Null]),
+            param(),
+            params(),
+        ];
+        let mut node_scopes = vec![
+            ir::NodeAccessPlan::LabelScan {
+                label: name("User"),
+            },
+            email(text("a@example.test")),
+            email(set([PropertyValue::from("a"), PropertyValue::from("b")])),
+            // Two keys: one bitmap program, intersected or unioned.
+            ir::NodeAccessPlan::Intersect(nodes(vec![status(text("active")), tier("gold")])),
+            ir::NodeAccessPlan::Union(nodes(vec![status(text("active")), tier("gold")])),
+            ir::NodeAccessPlan::Intersect(nodes(vec![
+                status(text("active")),
+                ir::NodeAccessPlan::Union(nodes(vec![tier("gold"), tier("silver")])),
+            ])),
+            ir::NodeAccessPlan::Union(nodes(vec![status(text("a")), status(text("b"))])),
+            ir::NodeAccessPlan::Intersect(nodes(vec![tier("gold"), email(text("a@example.test"))])),
+            ir::NodeAccessPlan::Intersect(nodes(vec![tier("gold"), status(param())])),
+            ir::NodeAccessPlan::Intersect(nodes(vec![
+                tier("gold"),
+                status(literal(PropertyValue::Null)),
+            ])),
+            // Point ranges of an equality without its own index.
+            ir::NodeAccessPlan::Union(nodes(vec![node_age(30), node_age(40)])),
+            ir::NodeAccessPlan::Intersect(nodes(vec![
+                tier("gold"),
+                ir::NodeAccessPlan::Union(nodes(vec![node_age(30), node_age(40)])),
+            ])),
+            ir::NodeAccessPlan::Union(nodes(vec![tier("gold"), node_age(30)])),
+        ];
+        node_scopes.extend(equalities.iter().cloned().map(status));
+        for scope in node_scopes {
+            let (before, after) = node_costs(scope.clone());
+            assert_eq!(after, before, "{scope:?}");
+        }
+        let (before, after) = node_costs(ir::NodeAccessPlan::Union(nodes(vec![
+            email(text("a@example.test")),
+            email(text("b@example.test")),
+        ])));
+        assert!(after.latency < before.latency, "{after:?} {before:?}");
+        assert_eq!(
+            after,
+            node_costs(email(set([
+                PropertyValue::from("a@example.test"),
+                PropertyValue::from("b@example.test"),
+            ])),)
+            .1
+        );
+        let mut edge_scopes = vec![
+            ir::EdgeAccessPlan::LabelScan {
+                label: name("LIKES"),
+            },
+            ir::EdgeAccessPlan::Intersect(edges(vec![
+                edge_status(text("active")),
+                edge_kind("call"),
+            ])),
+            ir::EdgeAccessPlan::Union(edges(vec![edge_status(text("active")), edge_kind("call")])),
+            ir::EdgeAccessPlan::Intersect(edges(vec![
+                edge_status(text("active")),
+                ir::EdgeAccessPlan::Union(edges(vec![edge_kind("call"), edge_kind("cast")])),
+            ])),
+            ir::EdgeAccessPlan::Union(edges(vec![edge_status(text("a")), edge_status(text("b"))])),
+            ir::EdgeAccessPlan::Intersect(edges(vec![
+                edge_kind("call"),
+                edge_status(literal(PropertyValue::Null)),
+            ])),
+            ir::EdgeAccessPlan::Union(edges(vec![edge_age(30), edge_age(40)])),
+            ir::EdgeAccessPlan::Union(edges(vec![edge_kind("call"), edge_age(30)])),
+        ];
+        edge_scopes.extend(equalities.iter().cloned().map(edge_status));
+        for scope in edge_scopes {
+            let (before, after) = edge_costs(scope.clone());
+            assert_eq!(after, before, "{scope:?}");
+        }
     }
 
     #[test]

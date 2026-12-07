@@ -9,6 +9,9 @@ pub struct Explanation<'a> {
     pub bindings: &'a [Binding],
     pub returns: &'a [(String, Slot)],
     pub operators: Vec<ExplainedOperator<'a>>,
+    /// The native count program that answers operators 0 and 1 instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_counts: Option<&'a NativeCounts>,
     pub planner: &'a exec::PlannerMetrics,
     pub notices: Vec<PlanNotice>,
 }
@@ -167,6 +170,7 @@ impl RowPlan {
             bindings: self.query().bindings(),
             returns: self.query().returns(),
             operators,
+            native_counts: self.native_counts(),
             planner: &self.metrics,
             notices,
         }

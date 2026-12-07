@@ -1093,7 +1093,7 @@ every plan offers every kind: plans differ in
 | [PostHog](#posthog) | Personal API key (`phx_`) | Persons, groups and events |
 | [GitHub](#github) | Sign in with GitHub, or a fine-grained (`github_pat_`) or classic (`ghp_`) token | Issues, pull requests, comments and reviews |
 | [Linear](#linear) | Sign in with Linear, or a personal API key (`lin_api_`) | Teams, projects, cycles, issues and comments |
-| [Cal.com](#calcom) | API key (`cal_live_`) | Bookings, attendees, event types and schedules |
+| [Cal.com](#cal-com) | API key (`cal_live_`) | Bookings, attendees, event types and schedules |
 | [Granola](#granola) | API key (`grn_`) | Meeting notes and attendees, kept as documents too |
 | [Slack](#slack) | An app's bot token (`xoxb-`) | Channels, members and messages, each channel's days kept as documents too |
 | [Notion](#notion) | Internal integration secret (`ntn_`) | Pages, databases and people, each page kept as a document too |
@@ -3681,7 +3681,7 @@ may say queries are paused.
 Foundry links to Helix billing when a new database can't be created (**Open Helix
 billing**): the workspace's Helix plan has ended, or the workspace signed up through the
 Helix website, which has its own offer. The
-[Explorer](/foundry/explore/explorer#when-theres-nothing-to-read), Records and entity
+[Explorer](/foundry/explore/explorer#when-there%E2%80%99s-nothing-to-read), Records and entity
 pages link there too when queries are paused: **Choose a plan** when the workspace has no
 Helix plan, else **Open Helix billing**.
 
@@ -4483,19 +4483,19 @@ The SDKs build the same JSON operation tree that `helix query` sends to
 SDK:
 
 ```bash Rust
-cargo add helix-db@4.0.0 tokio serde_json
+cargo add helix-db@4.1.0 tokio serde_json
 ```
 
 ```bash TypeScript
-npm install @helix-db/helix-db@4.0.0
+npm install @helix-db/helix-db@4.1.0
 ```
 
 ```bash Go
-go get github.com/helixdb/helix-db/sdks/go@v0.4.0
+go get github.com/helixdb/helix-db/sdks/go@v0.5.0
 ```
 
 ```bash Python
-python -m pip install helix-db==0.4.0
+python -m pip install helix-db==0.5.0
 ```
 
 Continue with the full setup guide for your language:
@@ -4578,7 +4578,7 @@ runtime. See [Embedded database](/database/helix-db/start-here/local-development
 
 Page type: Guide
 
-The `ghcr.io/helixdb/helixdb:v0.0.20` image runs the standalone HelixDB server.
+The `ghcr.io/helixdb/helixdb:v0.0.21` image runs the standalone HelixDB server.
 It supports Linux on amd64 and arm64.
 It exposes the same operation-tree request contract used by Helix Cloud at
 `POST /v2/query`; gateway-only Cloud features are not included.
@@ -4622,7 +4622,7 @@ helix start dev             # add --disk --persist to switch an existing project
 The standalone server accepts queries at `http://localhost:6969/v2/query`.
 
 `helix init` saves the CLI's default image tag in `helix.toml`, and a saved tag wins,
-so `helix update` alone does not upgrade an existing project. Set `tag = "v0.0.20"` in
+so `helix update` alone does not upgrade an existing project. Set `tag = "v0.0.21"` in
 its `[local.dev]` block before starting it.
 
 A newer image can upgrade a persisted database's index storage version the first time it
@@ -4683,7 +4683,7 @@ Memory mode is selected by leaving `HELIX_DATA_DIR`, `S3_BUCKET`, `GCS_BUCKET` a
 ```bash
 docker run --rm --name helixdb \
   -p 127.0.0.1:6969:8080 \
-  ghcr.io/helixdb/helixdb:v0.0.20
+  ghcr.io/helixdb/helixdb:v0.0.21
 ```
 
 The `127.0.0.1:` prefix publishes the port on host loopback only; see
@@ -4756,7 +4756,7 @@ docker run --rm --name helixdb \
   -p 127.0.0.1:6969:8080 \
   -e HELIX_DATA_DIR=/var/lib/helix \
   --mount type=volume,source=helixdb-data,target=/var/lib/helix \
-  ghcr.io/helixdb/helixdb:v0.0.20
+  ghcr.io/helixdb/helixdb:v0.0.21
 ```
 
 Stop the server with `docker stop helixdb`. Starting a new container with the
@@ -4815,7 +4815,7 @@ services:
       retries: 120
 
   helix:
-    image: ghcr.io/helixdb/helixdb:v0.0.20
+    image: ghcr.io/helixdb/helixdb:v0.0.21
     restart: unless-stopped
     depends_on:
       seaweedfs:
@@ -4925,7 +4925,7 @@ docker run --rm --name helixdb \
   -e HELIX_DISK_CACHE_DIR=/var/cache/helix \
   -e HELIX_DISK_CACHE_BYTES=107374182400 \
   -v /data/helix-cache:/var/cache/helix \
-  ghcr.io/helixdb/helixdb:v0.0.20
+  ghcr.io/helixdb/helixdb:v0.0.21
 ```
 
 In Compose, mount a volume at `/var/cache/helix` on the `helix` service, as the
@@ -5052,7 +5052,7 @@ Install the SDK and its embedded runtime.
 
 ```bash Rust
 # The crates.io helix-db crate has no `embedded` feature, so build it from the repository.
-cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.8.0 --features embedded
+cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.9.0 --features embedded
 ```
 
 ```bash TypeScript
@@ -5060,18 +5060,18 @@ npm install @helix-db/helix-db @helix-db/helix-db-embedded
 ```
 
 ```bash Go
-# Not available: Go v0.4.0 ships no embedded runtime. See below.
+# Not available: Go v0.5.0 ships no embedded runtime. See below.
 ```
 
 ```bash Python
 python -m pip install helix-db helix-db-embedded
 ```
 
-- **Rust** compiles the engine from source; use a current stable toolchain. `v3.8.0` is
-  the CLI release that defaults to image v0.0.19. Its SDK matches the crates.io 4.0.0
+- **Rust** compiles the engine from source; use a current stable toolchain. `v3.9.0` is
+  the CLI release that defaults to image v0.0.21. Its SDK matches the crates.io 4.1.0
   release the [Rust SDK guide](/database/helix-db/start-here/sdk-setup/rust-project-setup)
   describes, plus the `embedded` feature.
-- **Go** v0.4.0 publishes no native bindings: `NewEmbeddedClient` and
+- **Go** v0.5.0 publishes no native bindings: `NewEmbeddedClient` and
   `NewEmbeddedReaderClient` return `ErrNativeBindingsUnavailable`. Use the Go HTTP
   client with a [local server](/database/helix-db/start-here/local-development/local-server).
 
@@ -5096,7 +5096,7 @@ const client = await Client.embedded({
 ```
 
 ```go Go
-// Go v0.4.0 returns ErrNativeBindingsUnavailable; see Install.
+// Go v0.5.0 returns ErrNativeBindingsUnavailable; see Install.
 client, err := helix.NewEmbeddedClient(
 	helix.DiskSource{Root: "/data/helix", Database: "app"},
 )
@@ -5249,7 +5249,7 @@ const reader = await Client.embeddedReader({
 ```
 
 ```go Go
-// Go v0.4.0 returns ErrNativeBindingsUnavailable; see Install.
+// Go v0.5.0 returns ErrNativeBindingsUnavailable; see Install.
 reader, err := helix.NewEmbeddedReaderClient(
 	helix.DiskSource{Root: "/data/helix", Database: "app"},
 )
@@ -5337,7 +5337,7 @@ filtering, projections, parameters, and search in every language.
 
 Page type: Guide
 
-The published `helix-db` 4.0.0 crate provides the query DSL, request types, async
+The published `helix-db` 4.1.0 crate provides the query DSL, request types, async
 HTTP client, and native graph helpers. The embedded client is not part of the
 crates.io release; see [Embedded runtime](#embedded-runtime).
 
@@ -5346,14 +5346,14 @@ The package is published as `helix-db` and imported as `helix_db`.
 ## Install
 
 ```bash
-cargo add helix-db@4.0.0
+cargo add helix-db@4.1.0
 ```
 
 Or add the dependency directly:
 
 ```toml Cargo.toml
 [dependencies]
-helix-db = "4.0.0"
+helix-db = "4.1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -5417,10 +5417,10 @@ The crates.io release has no `embedded` feature. Depend on the repository instea
 replacing any crates.io `helix-db` dependency:
 
 ```bash
-cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.8.0 --features embedded
+cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.9.0 --features embedded
 ```
 
-This builds the engine from source; its SDK matches 4.0.0 plus the `embedded` feature. See
+This builds the engine from source; its SDK matches 4.1.0 plus the `embedded` feature. See
 [Embedded database](/database/helix-db/start-here/local-development/embedded-database)
 for storage, cache, and handle configuration.
 
@@ -5439,7 +5439,7 @@ Execute example and print `response`. A new database returns an empty `users` ar
 
 Page type: Guide
 
-The `@helix-db/helix-db` 4.0.0 package targets Node.js 20 or newer and
+The `@helix-db/helix-db` 4.1.0 package targets Node.js 20 or newer and
 emits the same operation-tree AST as the Rust, Go, and Python SDKs.
 
 The package is ESM and requires Node.js 20 or newer.
@@ -5447,7 +5447,7 @@ The package is ESM and requires Node.js 20 or newer.
 ## Install
 
 ```bash
-npm install @helix-db/helix-db@4.0.0
+npm install @helix-db/helix-db@4.1.0
 ```
 
 The package is ESM. Set `"type": "module"` or compile to ESM.
@@ -5533,7 +5533,7 @@ Page type: Guide
 The Go SDK builds the shared operation-tree AST and executes requests through a
 typed HTTP client.
 
-Version `v0.4.0` ships the server query builder and HTTP client. It does not
+Version `v0.5.0` ships the server query builder and HTTP client. It does not
 distribute the native bindings required by embedded execution or native graph
 algorithms.
 
@@ -5543,7 +5543,7 @@ The module path remains `github.com/helixdb/helix-db/sdks/go`; it does not add a
 ## Install
 
 ```bash
-go get github.com/helixdb/helix-db/sdks/go@v0.4.0
+go get github.com/helixdb/helix-db/sdks/go@v0.5.0
 ```
 
 ```go
@@ -5593,7 +5593,7 @@ crash before its WAL upload loses it. The client does not retry conflicts automa
 
 ## Release scope
 
-Use `v0.4.0` with a local or remote Helix server through `/v2/query`. Its native
+Use `v0.5.0` with a local or remote Helix server through `/v2/query`. Its native
 bindings are not published, so `NewEmbeddedClient` and `NewEmbeddedReaderClient`
 return `ErrNativeBindingsUnavailable`, and `Client.Graph` returns
 `ErrNativeGraphUnavailable`. See
@@ -5626,7 +5626,7 @@ the other HelixDB v3 SDKs.
 The SDK requires Python 3.10 or later.
 
 ```bash
-python -m pip install helix-db==0.4.0
+python -m pip install helix-db==0.5.0
 ```
 
 ## Define a query
@@ -5773,6 +5773,21 @@ Have a feature request? [Let us know on Discord](https://discord.com/invite/2stg
 # Release notes
 
 Page type: Reference
+
+- **Substring indexes, `grep` and `matches` in every SDK.** TypeScript, Rust, Python and Go build node and edge substring index specs (one property or every String property), the `grep` step and the `matches` predicate with literal, regex and case-insensitive patterns; see [Substring indexes](/database/helix-db/query-guides/substring-indexes).
+- **`addE` returns an edge stream** in TypeScript, Rust and Python, and `setProperty` / `removeProperty` keep the stream they were called on.
+- **SDK fixes:**
+  - **TypeScript and Python** reject integers outside i64 in untyped, value and object parameters.
+  - **TypeScript** refuses byte arrays and class instances there, accepts every value type in typed datetime parameters, and reports response body read errors as network errors.
+  - **Python** parses RFC 3339 datetimes with any number of fraction digits on Python 3.10, and raises a network error when a synchronous Cypher or SQL request loses its connection mid-response.
+  - **Go** keeps a bad loop body's error in `ForEachParam`, and sends an empty property list for nil props.
+- **Embedded runtime 0.4.0** (`helix-db-embedded`) includes substring indexes; creating the first one writes storage version 9, which 0.3.4 and older cannot reopen.
+- **CLI 3.9.0** defaults to Docker v0.0.21. `helix query --ts` and `helix chef` install `@helix-db/helix-db@4.1.0`. Projects that saved a `tag` in `helix.toml` keep using it until you change it.
+
+- **Substring indexes stay compact under ingest.** Each publication builds one split instead of many small ones, and compaction merges splits of similar size in two lanes that run at once. After a 290K-row bulk load an index holds 16 splits instead of about 1,150, and the first rare query takes 0.46 s instead of 14.2 s. On 2 vCPUs, keeping an index up to date during steady ingest adds about 1% to write p95, and index maintenance runs at the lowest CPU priority.
+- **A race that aborted substring publications is fixed.** A compaction turn with nothing to merge could abort a concurrent publication, which then had to be redone.
+- **Query telemetry costs less.** With telemetry on, each request's query is redacted in one serializer pass instead of being serialized, re-parsed and cloned. Sent events are byte-identical.
+- **Upgrading:** no storage version change. v0.0.21 reads and writes the same data as v0.0.20, including the version 9 a substring index publishes, so the two can be mixed and rolled back.
 
 - **Grep and regex matching.** The `grep` step returns rows whose String property matches a literal or regex, with match counts and spans. The `matches` predicate filters on the same patterns, and Cypher `=~` uses the same matcher. Matching is exact, case-sensitive by default, with `(?i)` for case-insensitive; see [Substring indexes](/database/helix-db/query-guides/substring-indexes).
 - **Substring indexes.** `node_substring` and `edge_substring` index one String property or every String property of a label. `contains`, `matches`, `grep` and Cypher `=~` filters read candidates from the index and verify each one, so results match a full scan. On 200K rows under an equality prefilter, a mid-selectivity substring filter went from 1.35 s to 8 ms. Indexed text above 4 MiB in one property fails the write.
@@ -7787,6 +7802,10 @@ Steps for named results, paths, and per-row values:
 
 Without a projection, rows with a visible path or sack return
 `{"current": ..., "bindings": ..., "path": ..., "sack": ...}` instead of `{"$id": ...}`.
+`sackAdd` keeps two integers as an integer and otherwise adds as `f64`. An integer
+overflow, a sum too large for an `f64`, or a stored infinity or NaN, in the sack or the
+property, fails the query with `arithmetic_error` (HTTP 400). That includes the first
+value added to a row with no sack yet.
 
 ## Follow a named result
 
@@ -9132,6 +9151,10 @@ then read the records that might match instead of scanning every record of the l
 
 Results stay exact. The index only proposes candidates, and every candidate is checked
 against the original filter, so a query returns the same rows with or without the index.
+
+Substring indexes are served by the `ghcr.io/helixdb/helixdb:v0.0.20` image or later. The
+SDK examples below need TypeScript 4.1.0, Python 0.5.0, Rust 4.1.0 or Go v0.5.0; earlier
+releases have no substring index specs, `grep` step or `matches` predicate.
 
 ## Create a substring index
 
@@ -10862,10 +10885,21 @@ epoch milliseconds). They combine with `add`, `sub`, `mul`, `div`, `modulo` (`Mo
 Go), and `neg`. `Expr.case` picks the first branch whose predicate matches, or `null`
 without an else branch.
 
-- `add`, `sub`, `mul`, and `div` always return an `f64`, so `1 + 2` returns `3.0`.
-- A missing, `null`, or non-numeric operand fails the whole query with `invalid_query`.
-  Filter those rows out first, for example with `isNotNull`.
-- `modulo` takes integers only and fails on a zero divisor.
+- `add`, `sub`, `mul`, and `div` always return a finite `f64`, so `1 + 2` returns `3.0`.
+- A missing, `null`, or non-numeric operand fails the whole query with `type_error`
+  (HTTP 400). Filter those rows out first, for example with `isNotNull`.
+- `div` by zero (`0` or `0.0`), and any result too large for an `f64`, fail the whole
+  query with `arithmetic_error` (HTTP 400), wherever the expression is: a projection, a
+  predicate, a bound, or a property value in `addN` or `setProperty`, which then writes
+  nothing. No arithmetic computes or stores infinity or NaN. To skip such rows,
+  filter on the divisor first, or use `Expr.case` to pick another value when it is zero.
+  An `and` checks its predicates in order, so put the divisor check before the division.
+- An operand that is a stored infinity or NaN (Cypher can store one) fails `add`, `sub`,
+  `mul`, `div`, and `neg` the same way, on either side, even where the result would be
+  finite: `1 / inf` fails rather than return `0.0`.
+- `modulo` takes integers only, so `modulo` of an `add`, `sub`, `mul`, or `div` result
+  fails with `type_error`. A zero divisor fails with `arithmetic_error`, as does a `neg`
+  or `modulo` result outside the signed 64-bit range.
 
 ## Project correlated bindings
 
@@ -11411,10 +11445,15 @@ and `"revenue": [{"total_Sum": 1840.5}]`.
 
 - Groups come back sorted by value. Rows without the property form a `null` group.
 - `aggregateBy` reads `i64`, `f64`, and `f32` values and numeric strings, and skips
-  everything else, so `AggregateFunction.Count` counts numeric values, not rows. Use
+  everything else, including text such as `"NaN"`, `"inf"`, or `"1e400"` that names no
+  finite number, so `AggregateFunction.Count` counts numeric values, not rows. Use
   `count()` to count rows.
 - `Min` and `Max` with no numeric values return `0.0`, like a real zero. Check `count()`
   when that matters.
+- A stored infinity or NaN (Cypher can store one) fails `Sum`, `Mean`, `Min`, and `Max`
+  with `arithmetic_error`; `Count` still counts it. A `Sum` outside the `f64` range fails
+  the same way instead of returning infinity. A `Mean` of finite values never does: it
+  stays between the smallest and largest value even when their total would overflow.
 
 ## Keep responses small
 
@@ -12567,9 +12606,13 @@ Patterns use the Rust regex syntax of the native grep step and `matches`
 predicate: linear time, no look-around or backreferences, and Unicode-aware.
 `(?i)` ignores case and `(?s)` lets `.` match a newline. A Cypher string
 writes one backslash as `\\`, so `'NCT\\d{8}'` is the pattern `NCT\d{8}`. A
-literal pattern that is not a valid regular expression, or is longer than
-4 KiB, is a `syntax_error` with detail `invalid_regex`. A parameter or computed
-pattern is checked when a row evaluates it, and an invalid one fails with
+pattern that is not a valid regular expression, or is longer than 4 KiB, is a
+`syntax_error` with detail `invalid_regex` when it is a literal or a string
+parameter, directly, as a map parameter's property, or through a variable
+projected from either (`WITH $p AS p`, `WITH '(' AS p`).
+The statement fails before any row is read, so the error does not depend on
+the data. A pattern computed from other values, such as `$p + ''` or a
+property, is checked when a row evaluates it, and an invalid one fails with
 `argument_error` and `invalid_regex`.
 
 ## What is not supported
@@ -12620,8 +12663,6 @@ Some of these fail as ordinary compile errors instead:
   such as `{email: $email}`.
 - An unrecognized function name is a `syntax_error` (`unknown_function`). That
   includes `elementId()`; use `id()`.
-- Regular-expression matching with `=~` is a `syntax_error` (`unexpected_syntax`).
-  Use `STARTS WITH`, `ENDS WITH`, or `CONTAINS`.
 - A statement that is also invalid openCypher reports the standard error, such as
   `variable_already_bound` for a `CREATE` that redeclares a variable.
 
@@ -12722,9 +12763,17 @@ meanwhile.
   scientific notation, and truncate fractions toward zero:
   `toInteger('9007199254740993.0')` returns `9007199254740993`. Invalid text and
   values outside the signed 64-bit range return null.
+- Integer `/` and `%` by zero fail with `arithmetic_error` (`division_by_zero`),
+  and integer overflow fails with `arithmetic_error` too. As in Neo4j, a float
+  operand makes the result a float: `1 / 0.0` is `Infinity`, `-1 / 0.0` is
+  `-Infinity`, and `0.0 / 0.0` and `1 % 0.0` are `NaN`, returned as
+  [tagged values](#values-and-parameters). Infinities compare as numbers. NaN is
+  never `<`, `>`, `<=`, `>=`, or `=` to anything, but `ORDER BY`, `min`, and `max`
+  place it after `Infinity`.
 - `avg()` ignores nulls, returns null for an empty group, and returns a float. A
   large total does not overflow while the inputs are finite. `sum()` reports
-  integer overflow.
+  integer overflow. A `sum()` or `avg()` over an infinity or NaN follows IEEE
+  float rules, so `Infinity` and `-Infinity` together give `NaN`.
 - Expressions in `RETURN` or `WITH` without aggregates define the groups. In an
   expression that mixes aggregation with other operations, everything outside the
   aggregate's arguments must be a constant, a parameter, a grouped variable, or a
@@ -14063,7 +14112,9 @@ Embedded SDK errors join the three parts into one code,
 `category:phase:detail`, such as `syntax_error:compile:undefined_variable`.
 
 Request, storage, and transaction failures on the Cypher routes keep the native
-envelope, its `retryable` field, and the codes below.
+envelope, its `retryable` field, and the codes below. Native queries report a
+runtime type or arithmetic failure with the same `type_error` and
+`arithmetic_error` names and the same 400 status, without `details`.
 
 | Category | Meaning | HTTP | Retry |
 | --- | --- | --- | --- |
@@ -14244,6 +14295,8 @@ to address the failure. Each code has one HTTP status at every boundary, except
 | --- | --- | --- | --- | --- |
 | `query_deadline_exceeded` | Execution exceeded its cooperative deadline, or a durable write waited 30 seconds for its WAL upload after it was applied. | 408 | With a larger deadline or less work; reconcile a write first | Sometimes |
 | `query_memory_limit_exceeded` | Request-owned storage or execution buffers exceeded the memory budget. Cypher maps this to `resource_limit` / `memory_limit` with HTTP 429. | 429 | After reducing retained data or increasing the embedded query budget | Sometimes |
+| `type_error` | A value read while evaluating an expression has the wrong type for its operator, such as a string, `null` or missing property in arithmetic, or a float in `modulo`. `msg` names the operand and the type it found. | 400 | After fixing the expression or the data | Yes |
+| `arithmetic_error` | Arithmetic failed while evaluating a native expression (in a projection, filter, bound or written property), `sack_add` or `aggregateBy`: `div` or `modulo` by zero, a `neg`, `modulo` or `sack_add` result outside the signed 64-bit range, or a float that is not finite (past the `f64` range, or a stored infinity or NaN), which a native response cannot carry. | 400 | After guarding the divisor or fixing the expression or the data | Yes |
 | `invalid_node_id` | A supplied node ID is invalid. | 400 | After fixing the ID | Yes |
 | `node_not_found` | A requested node does not exist. | 404 | After fixing state or ID | Yes |
 | `edge_not_found` | A requested edge does not exist. | 404 | After fixing state or endpoints | Yes |
@@ -16025,7 +16078,7 @@ later with `helix update`.
     `PATH`; open a new PowerShell afterwards. To pass options, run it as a script block:
 
     ```powershell
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/HelixDB/helix-db/main/crates/cli/install.ps1))) -Version v3.8.0 -NoPathUpdate
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/HelixDB/helix-db/main/crates/cli/install.ps1))) -Version v3.9.0 -NoPathUpdate
     ```
 
     | Option | Effect |
@@ -16041,7 +16094,7 @@ later with `helix update`.
     `-Version`.
 
     ```bash
-    version=v3.8.0
+    version=v3.9.0
     target=x86_64-unknown-linux-gnu
     mkdir -p "$HOME/.local/bin"
     curl -fsSL -o "$HOME/.local/bin/helix" \
@@ -16097,7 +16150,7 @@ live only in the project's `helix.toml`. See
 
 Page type: Guide
 
-Local development runs the prebuilt `ghcr.io/helixdb/helixdb` server container and exposes the standalone server at `POST /v2/query`. Each instance pins its image tag in `helix.toml` (`v0.0.20` for CLI 3.9.0). By default, storage is in-memory. Use `--disk` when you want persistent local data backed by a CLI-managed SeaweedFS volume.
+Local development runs the prebuilt `ghcr.io/helixdb/helixdb` server container and exposes the standalone server at `POST /v2/query`. Each instance pins its image tag in `helix.toml` (`v0.0.21` for CLI 3.9.0). By default, storage is in-memory. Use `--disk` when you want persistent local data backed by a CLI-managed SeaweedFS volume.
 
 ## Prerequisites
 
@@ -16250,7 +16303,7 @@ Each instance is isolated by container name and host port. `helix add local` alw
 ## Upgrading the server image
 
 `helix update` updates the CLI, not your instances' server image. `helix doctor <instance>` names
-the new CLI's tag; then run `helix start dev --image-version v0.0.20 --persist` (an in-memory
+the new CLI's tag; then run `helix start dev --image-version v0.0.21 --persist` (an in-memory
 instance starts empty). See [Image pinning](/cli/configuration#image-pinning). A newer image can
 upgrade persisted data so older images can no longer open it; back up first, see
 [Start with the CLI](/database/helix-db/start-here/local-development/local-server#start-with-the-cli).
@@ -16449,12 +16502,12 @@ workspace_id = "<workspace-id>"
 [local.dev]
 port = 6969
 image = "ghcr.io/helixdb/helixdb"
-tag = "v0.0.20"
+tag = "v0.0.21"
 
 [local.staging]
 port = 7070
 image = "ghcr.io/helixdb/helixdb"
-tag = "v0.0.20"
+tag = "v0.0.21"
 storage = "s3"
 
 [local.staging.s3]
@@ -16504,7 +16557,7 @@ that every `[enterprise.*]` table shares.
 | --- | --- | --- | --- |
 | `port` | integer | `6969` | Host port mapped to the container's port `8080`. `helix add local` and `helix init local` do not check it against other instances. |
 | `image` | string | `"ghcr.io/helixdb/helixdb"` | Server image repository, without a tag. Set it to run a custom build. |
-| `tag` | string | The CLI's default tag (`v0.0.20` for CLI 3.9.0) | 1 to 128 characters (letters, digits, `_`, `.`, `-`; not starting with `.` or `-`), or `sha256:` plus 64 lowercase hex digits to pin a digest. `latest` pulls on every start. See [Image pinning](#image-pinning). |
+| `tag` | string | The CLI's default tag (`v0.0.21` for CLI 3.9.0) | 1 to 128 characters (letters, digits, `_`, `.`, `-`; not starting with `.` or `-`), or `sha256:` plus 64 lowercase hex digits to pin a digest. `latest` pulls on every start. See [Image pinning](#image-pinning). |
 | `pull` | `"always"`, `"missing"`, or `"never"` | `always` for `latest`, else `missing` | When to pull the server image. `always` needs a successful pull; `never` needs a cached image. An explicit value also applies to the disk-mode SeaweedFS image, which otherwise uses `missing`. |
 | `storage` | `"memory"`, `"disk"`, or `"s3"` | `"memory"` | `memory` loses data when the container stops or restarts. `disk` uses a CLI-managed SeaweedFS volume. `s3` uses `[local.<name>.s3]`. |
 
@@ -16572,7 +16625,7 @@ To move an instance to the image the current CLI ships with:
 2. Start on that tag and save it to `[local.dev]`, or edit `tag` by hand and run `helix start dev`:
 
    ```bash
-   helix start dev --image-version v0.0.20 --persist
+   helix start dev --image-version v0.0.21 --persist
    ```
 
    `helix start` replaces the container, so an in-memory instance starts empty. A newer image
@@ -18316,7 +18369,7 @@ reach with an application key) directly.
 ### TypeScript input
 
 - `-e` and `--ts-file` need Node.js 20+ on `PATH`. The expression must evaluate to a `readBatch()` or `writeBatch()` builder. No running instance is needed to build the request.
-- The first run `npm install`s the pinned `@helix-db/helix-db@4.0.0` SDK into `ts-runtime/` under the Helix cache directory (override with `HELIX_CACHE_DIR`), so it needs npm and npm registry access. Later runs reuse it.
+- The first run `npm install`s the pinned `@helix-db/helix-db@4.1.0` SDK into `ts-runtime/` under the Helix cache directory (override with `HELIX_CACHE_DIR`), so it needs npm and npm registry access. Later runs reuse it.
 - Without Node.js the command fails with `Node.js is required to run TypeScript queries`; without npm on the first run, with `npm is required to install the TypeScript query runtime`. Use `--file` or `--body` instead.
 
 ### Output
@@ -18503,7 +18556,7 @@ helix start [INSTANCE] [OPTIONS]
 
 ## Behavior
 
-- Runs the `image` and `tag` pinned in `[local.<instance>]` (`ghcr.io/helixdb/helixdb` and `v0.0.20` for CLI 3.9.0), which stay after `helix update`; see [Image pinning](/cli/configuration#image-pinning). `--image-version` and `--pull` override the tag and pull policy for this run.
+- Runs the `image` and `tag` pinned in `[local.<instance>]` (`ghcr.io/helixdb/helixdb` and `v0.0.21` for CLI 3.9.0), which stay after `helix update`; see [Image pinning](/cli/configuration#image-pinning). `--image-version` and `--pull` override the tag and pull policy for this run.
 - `always` requires a successful pull, `missing` uses a cached image when available, and `never` fails if the image is not cached. A failed pull never silently falls back to an older cached image.
 - All required images are resolved before overrides are saved or containers are replaced, so a failed resolution leaves `helix.toml` unchanged. Helix and disk-mode dependencies start by their resolved immutable image IDs.
 - The disk-mode SeaweedFS image defaults to `missing` unless a pull policy is explicitly configured.
@@ -18545,7 +18598,7 @@ helix start dev --disk
 helix start dev --image-version latest
 
 # Move to the image this CLI ships with and save it to helix.toml
-helix start dev --image-version v0.0.20 --persist
+helix start dev --image-version v0.0.21 --persist
 
 # Start using cached images only
 helix start dev --pull never

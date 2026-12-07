@@ -217,8 +217,10 @@ pub(crate) async fn prepare_queued_substring_epoch(
         ));
     }
 
-    let sub_splits = substring::publisher_sub_splits(live.len());
-    let uploads = substring::build_splits(definition.scheme(), live, sub_splits).await?;
+    let uploads = substring::build_split(definition.scheme(), live)
+        .await?
+        .into_iter()
+        .collect::<Vec<_>>();
     uploads
         .iter()
         .map(|built| built.split.blob().size())
@@ -492,7 +494,6 @@ mod tests {
         db.put(&keys[0], b"before").await.unwrap();
         let transaction = db
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .unwrap();
         db.put(&keys[0], b"after").await.unwrap();
         db.put(&keys[1], b"created").await.unwrap();

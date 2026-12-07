@@ -137,11 +137,13 @@ async fn windows_count_matches_at_their_own_position() {
     for name in ["other", "match", "other", "match", "match"] {
         ids.push(test_support::add_user(&db, name).await);
     }
+    // A filter reads its first row's record alone and then batches of two
+    // and four rows, so a window reads fewer than twice the rows it needs.
     for (ops, expected, reads) in [
         (
             vec![source(), filter_name("match"), limit(1)],
             vec![ids[1]],
-            2,
+            3,
         ),
         (vec![source(), limit(1), filter_name("match")], vec![], 1),
         (
@@ -154,7 +156,7 @@ async fn windows_count_matches_at_their_own_position() {
                 limit(1),
             ],
             vec![ids[3]],
-            4,
+            5,
         ),
         (vec![source(), filter_name("match"), limit(0)], vec![], 0),
         (vec![source(), filter_name("absent"), limit(1)], vec![], 5),
@@ -222,6 +224,83 @@ async fn expansion_does_not_prepare_a_later_parent() {
         );
         let mut ctx = ExecutionContext::new(&db, parameters(&[later, first]));
         assert!(run(&mut ctx, &plan).await.is_err());
+    }
+    db.close().await.unwrap();
+}
+
+/// A filter or count after a batched expansion keeps the expansion's rows
+/// and order, and stops it: a limit, exists or bounded count expands only
+/// the parents of the expansion batches (1, 2, 4, ... parents) covering the
+/// rows of the filter batches (1, 2, 4, ... rows) it needs.
+#[tokio::test]
+async fn filters_and_counts_after_expansion_match_and_stop_it() {
+    let db = test_support::open_db("pull-expand-then-retain").await;
+    let mut parents = Vec::new();
+    let mut matches = Vec::new();
+    for index in 0..8 {
+        let parent = test_support::add_user(&db, &format!("parent-{index}")).await;
+        let other = test_support::add_user(&db, "other").await;
+        let matched = test_support::add_user(&db, "match").await;
+        test_support::add_edge(&db, parent, other, "KNOWS").await;
+        test_support::add_edge(&db, parent, matched, "KNOWS").await;
+        parents.push(parent);
+        matches.push((parent, matched));
+    }
+    let expand = || exec::ExecOp::Expand {
+        plan: ir::ExpandPlan {
+            direction: ir::ExpandDirection::Out,
+            label: ir::ExpandLabelPlan::Label(test_support::name("KNOWS")),
+            output: ir::ExpandOutput::Nodes,
+        },
+    };
+    let count = |limit: Option<usize>| exec::ExecOp::Count {
+        plan: Box::new(exec::ExecCountPlan::InputRows {
+            window: match limit {
+                Some(limit) => exec::ExecCountWindowPlan::identity()
+                    .then_limit(exec::ExecUsizeExpr::literal(limit)),
+                None => exec::ExecCountWindowPlan::identity(),
+            },
+        }),
+    };
+    let rows = |pairs: &[(u64, u64)]| {
+        ExecutionValue::Stream(
+            pairs
+                .iter()
+                .map(|(parent, matched)| {
+                    let mut row = ExecutionRow::current(ElementRef::Node(*parent));
+                    row.set_current(ElementRef::Node(*matched));
+                    row
+                })
+                .collect(),
+        )
+    };
+    // Each parent expands to its other, then its match: the first match is
+    // the filter's second row, which its second batch (rows 1-2) pulls, so
+    // the expansion's second batch (parents 1-2) too. The third match is row
+    // 5, in the filter's third batch (rows 3-6), so parents 3-6 too.
+    for (terminal, expected, parents_expanded) in [
+        (None, rows(&matches), parents.len()),
+        (Some(limit(1)), rows(&matches[..1]), 3),
+        (Some(limit(3)), rows(&matches[..3]), 7),
+        (
+            Some(exec::ExecOp::Project {
+                projection: ir::ProjectionPlan::Exists,
+            }),
+            ExecutionValue::Bool(true),
+            3,
+        ),
+        (Some(count(None)), ExecutionValue::Count(8), parents.len()),
+        (Some(count(Some(3))), ExecutionValue::Count(3), 7),
+    ] {
+        let mut ops = vec![source(), expand(), filter_name("match")];
+        ops.extend(terminal);
+        let mut ctx = ExecutionContext::new(&db, parameters(&parents));
+        assert_eq!(run(&mut ctx, &linear(ops)).await.unwrap(), expected);
+        assert_eq!(
+            ctx.pull_work.snapshot().expansion_parents,
+            parents_expanded,
+            "{expected:?}"
+        );
     }
     db.close().await.unwrap();
 }
@@ -409,7 +488,8 @@ async fn count_and_exists_stop_their_filtered_input() {
             .unwrap(),
             expected
         );
-        assert_eq!(ctx.projection_read_snapshot().property_gets, 2);
+        // The filter's first batch holds one row and its second the other two.
+        assert_eq!(ctx.projection_read_snapshot().property_gets, 3);
     }
     for input in [
         exec::ExecCountCursorPlan::NodeRuntimeInput(exec::ExecRuntimeInputPlan::Param(
@@ -434,7 +514,7 @@ async fn count_and_exists_stop_their_filtered_input() {
             run(&mut ctx, &plan).await.unwrap(),
             ExecutionValue::Count(1)
         );
-        assert_eq!(ctx.projection_read_snapshot().property_gets, 2);
+        assert_eq!(ctx.projection_read_snapshot().property_gets, 3);
     }
     db.close().await.unwrap();
 }

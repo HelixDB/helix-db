@@ -364,7 +364,7 @@ async fn durable_job_and_readiness_markers_cover_absent_present_malformed_and_or
         StorageSchemaProgress::Complete
     );
 
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     stage_index_storage_v4_cleanup_ready(&transaction).unwrap();
     stage_tenant_key_envelope_ready(&transaction).unwrap();
     transaction.commit().await.unwrap();
@@ -433,7 +433,7 @@ async fn legacy_physical_retirement_dispatches_every_family_and_direction() {
     let db = Db::open("migration-retirement-contracts", Arc::new(InMemory::new()))
         .await
         .unwrap();
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let scope = DataScope::LegacyUnscoped;
     let definitions = [
         config::SecondaryIndexDefinition::node_equality("Document", "value").unwrap(),

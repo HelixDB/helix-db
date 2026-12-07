@@ -21,7 +21,8 @@ exclude = ["bindings/uniffi-bindgen"]
 resolver = "3"
 
 [workspace.dependencies]
-helix-ast = { path = "crates/ast", version = "0.2.0" }
+rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum"] }
+helix-ast = { path = "crates/ast", version = "0.3.0" }
 helix-graph-algorithms = { path = "crates/graph-algorithms", version = "0.2.0" }
 helix-grep = { path = "crates/grep" }
 db = { path = "crates/db" }

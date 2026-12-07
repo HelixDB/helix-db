@@ -394,7 +394,7 @@ mod tests {
         crate::migrations::startup::bootstrap_writer(&db)
             .await
             .expect("text cleanup test database bootstraps V2 metadata");
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let operation = test_support::operation();
         let scope = DataScope::LegacyUnscoped;
         let limits = test_support::batch_limits(u64::MAX, u64::MAX, u64::MAX);
@@ -575,7 +575,7 @@ mod tests {
                     counters: OperationCounters::default(),
                 },
             ] {
-                let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+                let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
                 for (key, value) in &artifacts {
                     transaction.put(key.clone(), value.clone()).unwrap();
                 }

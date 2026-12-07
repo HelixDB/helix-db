@@ -22,9 +22,14 @@
 //! has a conjunct a substring index of the label serves becomes one
 //! [`ir::SubstringFilterPlan`] over that source, carrying the whole residual;
 //! a leading grep step over such a source keeps its step and gains the
-//! substring filter of its own `matches` predicate in front of it. Either
-//! way every row is still decided by the scan path's evaluator, and the
-//! executor chooses at runtime between the index and a scan of the source.
+//! substring filter of its own `matches` predicate in front of it. A leading
+//! filter no substring index serves, directly followed by such a grep step,
+//! becomes one substring filter of the filter's residual and the step's
+//! `matches` predicate, and the step stays behind it. Either way every row
+//! is still decided by the scan path's evaluator, and the executor chooses
+//! at runtime between the index and a scan of the source. A row the filter
+//! keeps has the step's pattern evaluated twice, by the filter and by the
+//! step, which still computes the row's `$matches`.
 //!
 //! The rewrite is required, not an alternative. The implementation rules of
 //! every kind it matches refuse any expression [`source_index_rewrite`]
@@ -138,8 +143,7 @@ impl Rewrite<'_> {
         let Some(stream) = required_index_access_filter(filter, self.indexes, self.planner_limits)
             .into_stream(rest)
         else {
-            let access = self.substring_filter(filter.access(), filter.predicate())?;
-            return stream_of(access, rest);
+            return self.substring_stream(filter.access(), filter.predicate(), rest);
         };
         let logical::AccessStream::Pipeline(pipeline) = &stream else {
             return Some(stream);
@@ -147,9 +151,52 @@ impl Rewrite<'_> {
         let [logical::StreamPipelineOp::Filter { predicate }, rest @ ..] = pipeline.ops() else {
             return Some(stream);
         };
-        self.substring_filter(pipeline.access(), predicate)
-            .and_then(|access| stream_of(access, rest))
+        self.substring_stream(pipeline.access(), predicate, rest)
             .or(Some(stream.clone()))
+    }
+
+    /// `access` narrowed by the substring filter of `residual`, followed by
+    /// `rest`, or `None` when no substring index serves it.
+    ///
+    /// A residual no substring index serves still joins the `matches`
+    /// predicate of a grep step right behind it (`where(..).grep(..)`), as
+    /// its last conjunct: the filter keeps the rows the residual keeps whose
+    /// property the step matches, which are exactly the rows the step keeps,
+    /// so the step still sees every row it keeps. The residual's own
+    /// conjuncts come first, so a row they reject never reaches the pattern,
+    /// as it never reached the step. The order changes no row, count or
+    /// error (the step compiles its pattern even on empty input), only which
+    /// conjunct runs first, so only the planner tests guard it.
+    ///
+    /// The step's pattern then runs twice on each matching row: the filter
+    /// tests it, and the step matches it again for `$matches`. When the
+    /// executor verifies the scope instead of reading candidates (a build not
+    /// yet done, a drop or recreate, a write request, postings too dense to
+    /// pay), that is every matching scope row the residual's own conjuncts
+    /// keep, where the step alone ran it once on them without the index.
+    /// Neither copy can go: without the conjunct the index has no grams to
+    /// read and the filter's rows are no longer the rows its residual keeps,
+    /// and without the step no row gets its matches. A leading grep step
+    /// pays the same.
+    fn substring_stream(
+        &self,
+        access: &logical::AccessPath,
+        residual: &ir::PredicatePlan,
+        rest: &[logical::StreamPipelineOp],
+    ) -> Option<logical::AccessStream> {
+        let narrowed = match (self.substring_filter(access, residual), rest) {
+            (Some(narrowed), _) => narrowed,
+            (None, [logical::StreamPipelineOp::Grep { plan }, ..]) => {
+                let joined = ir::PredicatePlan::new(helix_ast::expr::Predicate::and(vec![
+                    residual.predicate().clone(),
+                    self.grep_matches(access, plan)?,
+                ]))
+                .ok()?;
+                self.substring_filter(access, &joined)?
+            }
+            (None, _) => return None,
+        };
+        stream_of(narrowed, rest)
     }
 
     /// `access` narrowed by the substring filter of `residual`, or `None`
@@ -191,6 +238,17 @@ impl Rewrite<'_> {
         access: &logical::AccessPath,
         plan: &ir::GrepPlan,
     ) -> Option<logical::AccessPath> {
+        let residual = ir::PredicatePlan::new(self.grep_matches(access, plan)?).ok()?;
+        self.substring_filter(access, &residual)
+    }
+
+    /// The `matches` predicate a grep step's kept rows satisfy, when the
+    /// step's label and element kind are those of `access`.
+    fn grep_matches(
+        &self,
+        access: &logical::AccessPath,
+        plan: &ir::GrepPlan,
+    ) -> Option<helix_ast::expr::Predicate> {
         let label = match access {
             logical::AccessPath::Node(path) => (plan.element == catalog::ElementKind::Node)
                 .then(|| ir::SubstringScope::substring_scope_label(path.source()))??,
@@ -219,12 +277,10 @@ impl Rewrite<'_> {
                 case_insensitive,
             },
         };
-        let residual = ir::PredicatePlan::new(helix_ast::expr::Predicate::Matches {
+        Some(helix_ast::expr::Predicate::Matches {
             value: helix_ast::expr::Expr::prop(plan.property.as_ref()),
             pattern,
         })
-        .ok()?;
-        self.substring_filter(access, &residual)
     }
 }
 

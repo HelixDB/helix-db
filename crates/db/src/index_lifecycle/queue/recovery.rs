@@ -342,7 +342,7 @@ impl LoadedBacklog {
         if self.drained.is_empty() {
             return Ok(None);
         }
-        let transaction = db.begin(IsolationLevel::Snapshot).await?;
+        let transaction = db.begin(IsolationLevel::Snapshot)?;
         let mut queues = 0_u64;
         // Sequential point gets: a load finds few drained keys, and only the
         // first open after they drained finds any.

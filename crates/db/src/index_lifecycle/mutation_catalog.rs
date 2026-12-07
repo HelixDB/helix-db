@@ -720,7 +720,6 @@ mod tests {
         ];
         let seed = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("seed transaction opens");
         for record in &records {
             seed.put(
@@ -737,7 +736,6 @@ mod tests {
 
         let transaction = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("graph transaction opens");
         let counted = CountingCatalogRead {
             transaction: &transaction,
@@ -871,7 +869,6 @@ mod tests {
         ];
         let seed = db
             .begin(IsolationLevel::SerializableSnapshot)
-            .await
             .expect("seed transaction opens");
         for record in &records {
             seed.put(

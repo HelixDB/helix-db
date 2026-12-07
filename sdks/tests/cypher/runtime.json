@@ -465,8 +465,8 @@
         "pattern": "("
       },
       "expected_error_detail": "invalid_regex",
-      "expected_error_category": "argument_error",
-      "expected_error_phase": "runtime"
+      "expected_error_category": "syntax_error",
+      "expected_error_phase": "compile"
     }
   ]
 }

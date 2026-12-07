@@ -8,6 +8,9 @@ edition = "2024"
 async-index-benchmark = ["db/async-index-benchmark"]
 
 [dependencies]
+# Unused in code: it turns on rustls's prefer-post-quantum for the server's TLS
+# clients (object storage), which offer X25519MLKEM768 first.
+rustls.workspace = true
 db = { path = "../db" }
 helix-ast = { path = "../ast" }
 helix-cypher = { path = "../cypher" }
@@ -21,7 +24,7 @@ prost = "0.14.3"
 reqwest = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-slatedb = { git = "https://github.com/HelixDB/slatedb.git", rev = "918abde5cb9f14ff2d97423370f444016a7f5bda" }
+slatedb = { git = "https://github.com/HelixDB/slatedb.git", rev = "573d1248bba85107fe0f330847d0730c27b8d7d4" }
 simd-json = { version = "0.18.1", default-features = false, features = [
     "runtime-detection",
     "serde_impl",

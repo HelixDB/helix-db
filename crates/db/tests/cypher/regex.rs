@@ -131,41 +131,77 @@ async fn regex_match_agrees_across_sources_and_with_native_matches() {
     }
 }
 
+/// An invalid pattern fails the statement before any row is read, with the
+/// binder's `syntax_error:compile:invalid_regex`, whether it is a literal or a
+/// bound string parameter (directly or through a projected variable), in
+/// every position, under every terminal, and whether or not any row reaches it.
 #[tokio::test]
-async fn invalid_patterns_fail_with_invalid_regex() {
+async fn invalid_literal_and_bound_patterns_fail_up_front_whatever_the_rows() {
     let db = database().await;
-    run(&db, "CREATE (:Doc {name: 'a'})").await;
-    let literal = db
-        .cypher(request(
-            "MATCH (d:Doc) WHERE d.name =~ '(' RETURN d",
-            json!({}),
-        ))
+    run(&db, "CREATE (:Doc {name: 'a'}), (:Doc {name: 7}), (:Doc)").await;
+    // `Doc` has rows, `Empty` has none.
+    for label in ["Doc", "Empty"] {
+        for (source, pattern, parameters) in [
+            ("literal", "'('", json!({})),
+            ("param", "$p", json!({"p": "("})),
+            ("param", "$p", json!({"p": "[z-a]"})),
+            ("map_param", "$m.p", json!({"m": {"p": "("}})),
+        ] {
+            for text in [
+                format!("MATCH (d:{label}) WHERE d.name =~ {pattern} RETURN d"),
+                // A value that is not a string still checks the pattern.
+                format!("MATCH (d:{label}) WHERE d.missing =~ {pattern} RETURN d"),
+                format!("MATCH (d:{label}) WHERE d.name =~ {pattern} RETURN count(d)"),
+                format!("MATCH (d:{label}) WHERE d.name =~ {pattern} RETURN d LIMIT 0"),
+                format!("MATCH (d:{label}) RETURN d.name =~ {pattern} AS m"),
+                // A variable projected from the pattern carries its value.
+                format!("WITH {pattern} AS p MATCH (d:{label}) WHERE d.name =~ p RETURN d"),
+            ] {
+                let error = db
+                    .cypher(request(&text, parameters.clone()))
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{source}: {text} must fail"))
+                    .to_string();
+                assert!(
+                    error.contains("syntax_error") && error.contains("invalid_regex"),
+                    "{source}: {text}: {error}"
+                );
+                let explain = db
+                    .explain_cypher(request(&text, parameters.clone()))
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("explain {source}: {text} must fail"))
+                    .to_string();
+                assert!(explain.contains("invalid_regex"), "{text}: {explain}");
+            }
+        }
+    }
+
+    // A valid bound pattern and a non-string one (whose `=~` is null) run.
+    for parameters in [json!({"p": "a"}), json!({"p": 7}), json!({"p": null})] {
+        for label in ["Doc", "Empty"] {
+            let text = format!("MATCH (d:{label}) WHERE d.name =~ $p RETURN count(d)");
+            let rows = db
+                .cypher(request(&text, parameters.clone()))
+                .await
+                .unwrap_or_else(|error| panic!("{text} {parameters}: {error}"))
+                .rows;
+            let expected = i64::from(label == "Doc" && parameters == json!({"p": "a"}));
+            assert_eq!(rows, vec![vec![json!(expected)]], "{text} {parameters}");
+        }
+    }
+
+    // A pattern computed by an expression is known only per row: it fails
+    // when a row reaches it, with the runtime `argument_error`.
+    let computed = "MATCH (d:Doc) WHERE d.name =~ ($p + '') RETURN d";
+    let error = db
+        .cypher(request(computed, json!({"p": "("})))
         .await
         .unwrap_err()
         .to_string();
     assert!(
-        literal.contains("syntax_error") && literal.contains("invalid_regex"),
-        "{literal}"
+        error.contains("argument_error") && error.contains("invalid_regex"),
+        "{error}"
     );
-    for (text, parameters) in [
-        (
-            "MATCH (d:Doc) WHERE d.name =~ $p RETURN d",
-            json!({"p": "("}),
-        ),
-        // The pattern fails even on a row whose value is not a string.
-        (
-            "MATCH (d:Doc) WHERE d.missing =~ $p RETURN d",
-            json!({"p": "[z-a]"}),
-        ),
-    ] {
-        let error = db
-            .cypher(request(text, parameters))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("argument_error") && error.contains("invalid_regex"),
-            "{text}: {error}"
-        );
-    }
 }

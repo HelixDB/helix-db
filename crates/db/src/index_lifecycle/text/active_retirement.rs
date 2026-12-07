@@ -387,10 +387,7 @@ mod tests {
         .unwrap();
         let secondary_handle =
             index_lifecycle::ActiveIndexHandle::try_from_record(scope, &secondary).unwrap();
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         assert!(matches!(
             prepare_active_text_retirement(
                 &transaction,
@@ -409,10 +406,7 @@ mod tests {
         transaction.commit().await.unwrap();
 
         let fixture = seed_text_fixture(&db, scope).await;
-        let wrong_kind = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let wrong_kind = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         assert!(matches!(
             prepare_active_text_retirement(
                 &wrong_kind,
@@ -431,10 +425,7 @@ mod tests {
         ));
         wrong_kind.commit().await.unwrap();
 
-        let missing_root = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let missing_root = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         assert!(matches!(
             prepare_active_text_retirement(
                 &missing_root,
@@ -471,10 +462,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let mistyped = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let mistyped = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         assert!(matches!(
             prepare_active_text_retirement(
                 &mistyped,
@@ -507,10 +495,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let mismatched = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let mismatched = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         assert!(matches!(
             prepare_active_text_retirement(
                 &mismatched,
@@ -535,10 +520,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let empty = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let empty = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         assert!(matches!(
             prepare_active_text_retirement(
                 &empty,
@@ -569,10 +551,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let exhausted = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let exhausted = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         assert!(matches!(
             prepare_active_text_retirement(
                 &exhausted,
@@ -610,10 +589,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let missing = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let missing = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         assert!(matches!(
             prepare_active_text_retirement(
                 &missing,
@@ -638,10 +614,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let mistyped = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let mistyped = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         assert!(matches!(
             prepare_active_text_retirement(
                 &mistyped,
@@ -671,10 +644,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let dead = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let dead = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         assert!(matches!(
             prepare_active_text_retirement(
                 &dead,
@@ -699,10 +669,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let limited = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .await
-            .unwrap();
+        let limited = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         // Every valid policy allows at least 14 operations (twice a one-term
         // document's seven), so a two-row retirement always fits.
         let prepared = prepare_active_text_retirement(

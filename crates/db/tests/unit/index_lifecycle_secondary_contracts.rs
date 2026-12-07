@@ -94,10 +94,7 @@ async fn repeated_build_deltas_preserve_the_first_secondary_value() {
         definition,
         mode: SecondaryMutationMode::RecordBuildDelta,
     };
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
 
     for (entity_id, first, second) in [
         (
@@ -163,10 +160,7 @@ async fn repeated_build_deltas_preserve_the_first_secondary_value() {
 #[tokio::test]
 async fn legacy_secondary_marker_without_applied_state_fails_closed() {
     let db = tests::test_db("secondary-legacy-marker-fails-closed").await;
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let definition = validated(SecondaryIndexDefinition::node_equality("User", "email").unwrap());
     let entity = IndexEntity {
         kind: definition.element_kind(),
@@ -194,10 +188,7 @@ async fn legacy_secondary_marker_without_applied_state_fails_closed() {
 #[tokio::test]
 async fn reconciliation_executes_exact_bitmap_add_noop_and_remove_programs() {
     let db = tests::test_db("secondary-reconciliation-bitmap-contracts").await;
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let scope = DataScope::LegacyUnscoped;
     let definition = validated(SecondaryIndexDefinition::node_equality("User", "email").unwrap());
     let entity_id = IndexEntityId::new(7);
@@ -288,10 +279,7 @@ async fn reconciliation_executes_exact_bitmap_add_noop_and_remove_programs() {
 #[tokio::test]
 async fn reconciliation_unique_observations_block_foreign_release_and_claim() {
     let db = tests::test_db("secondary-reconciliation-unique-contracts").await;
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let scope = DataScope::LegacyUnscoped;
     let definition =
         validated(SecondaryIndexDefinition::node_unique_equality("User", "email").unwrap());
@@ -446,10 +434,7 @@ async fn reconciliation_unique_observations_block_foreign_release_and_claim() {
 #[tokio::test]
 async fn active_change_executes_bitmap_and_unique_primitives_literally() {
     let db = tests::test_db("secondary-active-change-contracts").await;
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let scope = DataScope::LegacyUnscoped;
     let entity_id = IndexEntityId::new(3);
     let bitmap_target = target(validated(
@@ -559,10 +544,7 @@ async fn active_change_executes_bitmap_and_unique_primitives_literally() {
 #[tokio::test]
 async fn unique_overlay_requires_exact_observations_and_updates_them_in_order() {
     let db = tests::test_db("secondary-active-overlay-contracts").await;
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let scope = DataScope::LegacyUnscoped;
     let entity_id = IndexEntityId::new(5);
     let target = target(validated(
@@ -1139,7 +1121,7 @@ fn typed_secondary_decoders_reject_wrong_kind_family_and_ownership() {
 #[tokio::test]
 async fn generation_source_and_cursor_helpers_cover_empty_present_and_wrong_lanes() {
     let db = tests::test_db("secondary-helper-contracts").await;
-    let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let scope = DataScope::LegacyUnscoped;
     assert!(!generation_has_rows(
         &transaction,
@@ -1247,10 +1229,7 @@ async fn mutation_runtime_executes_build_delta_and_active_bitmap_programs_then_s
             Property::string("email", "created@example.com"),
         ]),
     );
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let mut runtime = SecondaryMutationRuntime::default();
     runtime
         .collect(scope, &building, &routes, &created)
@@ -1308,10 +1287,7 @@ async fn mutation_runtime_executes_build_delta_and_active_bitmap_programs_then_s
     ) else {
         panic!("email edit changes the authoritative row")
     };
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let mut runtime = SecondaryMutationRuntime::default();
     runtime.collect(scope, &active, &routes, &replaced).unwrap();
     runtime.prepare(&transaction, &active).await.unwrap();
@@ -1377,10 +1353,7 @@ async fn mutation_runtime_filters_other_families_skips_noops_and_executes_unique
         MutationRouteTarget::Secondary(0),
     ];
     let routes = RoutedMutationTargets::Owned(route.to_vec());
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let mut runtime = SecondaryMutationRuntime::default();
     runtime
         .collect(scope, &mutations, &routes, &created)
@@ -1416,10 +1389,7 @@ async fn mutation_runtime_filters_other_families_skips_noops_and_executes_unique
         GraphEntity::node(24),
         CanonicalPropertyRow::new(vec![Property::string("$label", "Other")]),
     );
-    let transaction = db
-        .begin(IsolationLevel::SerializableSnapshot)
-        .await
-        .unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     let mut runtime = SecondaryMutationRuntime::default();
     runtime
         .collect(

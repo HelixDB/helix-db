@@ -103,11 +103,15 @@ async fn deferred_source_and_validation_share_snapshot_and_write_visibility() {
     drop(stream);
     ctx.abort_request_write_scope();
     assert_eq!(ctx.row_budget().available(), 128 * 1024);
+    // Row mode confirms label owners; a lowered `count(*)` would read the
+    // label bitmap's cardinality instead, as a native count does.
     assert_eq!(
-        db.cypher(crate::cypher::Request::new("MATCH (n:N) RETURN count(*)"))
-            .await
-            .unwrap()
-            .rows,
+        db.cypher(crate::cypher::Request::new(
+            "MATCH (n:N) RETURN count(id(n))"
+        ))
+        .await
+        .unwrap()
+        .rows,
         vec![vec![serde_json::json!(0)]]
     );
     db.close().await.unwrap();

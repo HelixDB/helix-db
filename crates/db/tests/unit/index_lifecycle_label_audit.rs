@@ -29,7 +29,7 @@ fn labelled(label: &str) -> Vec<Property> {
 }
 
 async fn run(db: &Db, scope: DataScope) -> LabelBitmapAudit {
-    let snapshot = db.snapshot().await.expect("snapshot opens");
+    let snapshot = db.snapshot().expect("snapshot opens");
     audit(snapshot.as_ref(), scope).await.expect("audit reads")
 }
 
@@ -130,10 +130,7 @@ async fn rows_missing_from_their_bitmap_and_stale_members_are_reported() {
             &[(node, 3, "User")],
         )
         .await;
-        let transaction = db
-            .begin(IsolationLevel::Snapshot)
-            .await
-            .expect("write begins");
+        let transaction = db.begin(IsolationLevel::Snapshot).expect("write begins");
         testing::stage_departure(&transaction, scope, node, "User", 2).await;
         testing::stage_departure(&transaction, scope, edge, "LIKES", 7).await;
         // A member without a row, and one whose row carries another label.
@@ -169,10 +166,7 @@ async fn the_audit_reads_only_its_scope() {
     let db = test_db("label-audit-scopes").await;
     let tenant = DataScope::Tenant(crate::encoding::v2::keys::scope::TenantId::from_u128(7));
     testing::put_source_row(&db, tenant, IndexElementKind::Node, 1, &labelled("User")).await;
-    let transaction = db
-        .begin(IsolationLevel::Snapshot)
-        .await
-        .expect("write begins");
+    let transaction = db.begin(IsolationLevel::Snapshot).expect("write begins");
     testing::stage_departure(&transaction, tenant, IndexElementKind::Node, "User", 1).await;
     transaction.commit().await.expect("write commits");
     testing::put_source_row(

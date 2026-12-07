@@ -520,7 +520,7 @@ async fn reverse_range_reads_ssts_versions_tombstones_and_reader_wal_in_one_snap
         .unwrap();
     }
     oracle.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
-    let before = db.snapshot().await.unwrap();
+    let before = db.snapshot().unwrap();
     let mut batch = slatedb::WriteBatch::new();
     for (value, id) in &oracle {
         if id % 7 == 0 {

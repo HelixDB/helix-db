@@ -487,7 +487,7 @@ mod tests {
         .to_bytes();
         let index =
             VectorIndex::<D>::for_legacy_migration(physical_name, DataScope::LegacyUnscoped);
-        let create = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let create = db.begin(IsolationLevel::Snapshot).unwrap();
         index
             .create(
                 &create,
@@ -496,7 +496,7 @@ mod tests {
             .await
             .unwrap();
         create.commit().await.unwrap();
-        let insert = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let insert = db.begin(IsolationLevel::Snapshot).unwrap();
         index.insert(&insert, entity_id, value).await.unwrap();
         insert.commit().await.unwrap();
         let current = index.get_metadata(db).await.unwrap().unwrap();
@@ -536,7 +536,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let batch = materialize_node_batch(
             &transaction,
             DataScope::LegacyUnscoped,
@@ -586,7 +586,7 @@ mod tests {
             super::super::MigrationMode::BlockingStartup,
         );
         let definitions = catalog([definition]);
-        let measurement = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let measurement = db.begin(IsolationLevel::Snapshot).unwrap();
         let MigrationBatch::Advanced {
             rows: 1,
             source_bytes,
@@ -610,7 +610,7 @@ mod tests {
             "the budget includes HNSW reads and the staged graph value"
         );
 
-        let below_limit = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let below_limit = db.begin(IsolationLevel::Snapshot).unwrap();
         let error = materialize_node_batch(
             &below_limit,
             DataScope::LegacyUnscoped,
@@ -630,7 +630,7 @@ mod tests {
         below_limit.rollback();
         assert!(error.to_string().contains("exceeding the"));
 
-        let exact_limit = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let exact_limit = db.begin(IsolationLevel::Snapshot).unwrap();
         let batch = materialize_node_batch(
             &exact_limit,
             DataScope::LegacyUnscoped,
@@ -796,7 +796,7 @@ mod tests {
             super::super::MigrationId::LegacyVectorPropertyMaterialization,
             super::super::MigrationMode::BlockingStartup,
         );
-        let node_transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let node_transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let node_batch = materialize_node_batch(
             &node_transaction,
             DataScope::LegacyUnscoped,
@@ -812,7 +812,7 @@ mod tests {
         ));
         node_transaction.commit().await.unwrap();
         super::super::advance_or_complete(&mut job);
-        let edge_transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let edge_transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let edge_batch = materialize_edge_batch(
             &edge_transaction,
             DataScope::LegacyUnscoped,
@@ -868,7 +868,7 @@ mod tests {
         let entity_id = 73;
         let config = VectorIndexConfig::from_v2_definition(&definition, &physical_name);
         let bits = 0;
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction
             .put(
                 Key::Data {
@@ -912,7 +912,7 @@ mod tests {
             .unwrap();
         transaction.commit().await.unwrap();
         let mut properties = vec![Property::string("$label", "Document")];
-        let materialization = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let materialization = db.begin(IsolationLevel::Snapshot).unwrap();
 
         let error = materialize_properties(
             &materialization,

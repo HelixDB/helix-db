@@ -131,6 +131,9 @@ fn normalize_cypher(plan: &mut Value) {
         .expect("Explanation planner metrics")
         .remove("optimization_micros")
         .expect("elapsed row planning time");
+    if let Some(counts) = plan.get_mut("native_counts") {
+        normalize_native(&mut counts["plan"]);
+    }
     for operator in plan["operators"]
         .as_array_mut()
         .expect("Explanation operators")

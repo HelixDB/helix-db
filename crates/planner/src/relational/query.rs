@@ -501,6 +501,14 @@ impl Query {
     /// rejects the pairs whose types it knows without parameters; any other
     /// datetime and text compare as unknown at run time.
     ///
+    /// It also fails, with the binder's `invalid_regex` error for a literal,
+    /// where a `=~` pattern operand is bound to a string the regex engine
+    /// rejects, so an invalid pattern fails the same way however many rows
+    /// would reach it. Besides parameter-bound values, a pattern variable a
+    /// projection set to a literal (`WITH '(' AS p`) is checked here, since
+    /// the binder only checks a literal written in place. A pattern bound to
+    /// a non-string keeps `=~`'s null result.
+    ///
     /// ```
     /// use helix_planner::relational as r;
     /// let query = |expression: r::Expression| {
@@ -546,7 +554,14 @@ impl Query {
     /// // A parameter of another type, or a pair with no parameter, is left to run.
     /// assert!(compare(clock, at()).check_parameter_comparisons(&parameters).is_ok());
     /// let integer = [("at".to_owned(), r::Value::Integer(0))].into();
-    /// assert!(compare(at(), text).check_parameter_comparisons(&integer).is_ok());
+    /// assert!(compare(at(), text.clone()).check_parameter_comparisons(&integer).is_ok());
+    /// // A `=~` pattern parameter must compile when it is a string.
+    /// let regex = query(r::Expression::Binary(r::Binary::RegexMatch, Box::new(text), Box::new(at())));
+    /// let invalid = [("at".to_owned(), r::Value::String("(".into()))].into();
+    /// let error = regex.check_parameter_comparisons(&invalid).unwrap_err();
+    /// assert_eq!(error.code(), "syntax_error:compile:invalid_regex");
+    /// assert!(regex.check_parameter_comparisons(&text_parameter).is_ok());
+    /// assert!(regex.check_parameter_comparisons(&integer).is_ok());
     /// ```
     pub fn check_parameter_comparisons(
         &self,
@@ -554,30 +569,46 @@ impl Query {
     ) -> Result<()> {
         use super::{Binary as B, Value, ValueType as T};
         use std::collections::BTreeMap;
-        fn bound<'a>(
+        /// Where a statically known operand value comes from. Only
+        /// parameter values need the comparison checks, since the binder
+        /// already typed literals; a `=~` pattern takes either.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Origin {
+            Parameter,
+            Literal,
+        }
+        fn known<'a>(
             operand: &Expression,
             parameters: &'a BTreeMap<String, Value>,
-            slots: &BTreeMap<Slot, &'a Value>,
-        ) -> Option<&'a Value> {
+            slots: &BTreeMap<Slot, (&'a Value, Origin)>,
+        ) -> Option<(&'a Value, Origin)> {
             match operand {
-                Expression::Parameter(name) => parameters.get(name),
+                Expression::Parameter(name) => {
+                    parameters.get(name).map(|value| (value, Origin::Parameter))
+                }
                 Expression::Slot(slot) => slots.get(slot).copied(),
-                Expression::Property(value, key) => match bound(value, parameters, slots)? {
-                    Value::Map(entries) => entries.get(key),
+                Expression::Property(value, key) => match known(value, parameters, slots)? {
+                    (Value::Map(entries), origin) => entries.get(key).map(|value| (value, origin)),
                     _ => None,
                 },
                 _ => None,
             }
         }
-        // Each slot a projection sets to a parameter-bound value, as of the
-        // last operator that sets it.
+        // Each slot a projection sets to a parameter-bound or literal value,
+        // as of the last operator that sets it.
         let mut slots = BTreeMap::new();
         for operator in &self.operators {
             match operator {
                 Operator::Project { items, .. } => {
                     let assigned = items
                         .iter()
-                        .map(|item| (item.slot, bound(&item.expression, parameters, &slots)))
+                        .map(|item| {
+                            let value = match &item.expression {
+                                Expression::Literal(value) => Some((value, Origin::Literal)),
+                                expression => known(expression, parameters, &slots),
+                            };
+                            (item.slot, value)
+                        })
                         .collect::<Vec<_>>();
                     for (slot, value) in assigned {
                         match value {
@@ -592,7 +623,12 @@ impl Query {
                 _ => {}
             }
         }
-        let bound = |operand: &Expression| bound(operand, parameters, &slots);
+        let known = |operand: &Expression| known(operand, parameters, &slots);
+        let bound = |operand: &Expression| {
+            known(operand)
+                .filter(|(_, origin)| *origin == Origin::Parameter)
+                .map(|(value, _)| value)
+        };
         let value_type = |operand: &Expression| {
             bound(operand)
                 .map(T::of)
@@ -644,6 +680,28 @@ impl Query {
                     ) if bound(a).is_some() || bound(b).is_some() => {
                         check(value_type(a), value_type(b))
                     }
+                    // The binder already compiled a literal written in place,
+                    // which `known` leaves out.
+                    Expression::Binary(B::RegexMatch, _, pattern) => match known(pattern) {
+                        Some((Value::String(text), _)) => {
+                            helix_grep::Matcher::compile_full_match(helix_grep::Pattern {
+                                kind: helix_grep::PatternKind::Regex,
+                                text,
+                                case_insensitive: false,
+                            })
+                            .map(drop)
+                            .map_err(
+                                |helix_grep::GrepError::InvalidPattern(message)| {
+                                    QueryError::compile(
+                                        category::SYNTAX_ERROR,
+                                        detail::INVALID_REGEX,
+                                        format!("invalid regular expression: {message}"),
+                                    )
+                                },
+                            )
+                        }
+                        _ => Ok(()),
+                    },
                     Expression::SimpleCase(case) => {
                         let operand_bound = bound(&case.operand).is_some();
                         let operand_type = std::cell::LazyCell::new(|| value_type(&case.operand));

@@ -97,9 +97,7 @@ async fn step(
 }
 
 async fn snapshot(db: &Db) -> DbTransaction {
-    db.begin(IsolationLevel::Snapshot)
-        .await
-        .expect("snapshot opens")
+    db.begin(IsolationLevel::Snapshot).expect("snapshot opens")
 }
 
 #[tokio::test]
@@ -162,10 +160,7 @@ async fn members_are_read_in_id_order_skipping_absent_rows_and_ids_above_the_bou
         testing::put_source_row(&db, scope, node, id, &row("User", 0)).await;
     }
     testing::put_source_row(&db, scope, node, 4, &row("Other", 0)).await;
-    let transaction = db
-        .begin(IsolationLevel::Snapshot)
-        .await
-        .expect("write begins");
+    let transaction = db.begin(IsolationLevel::Snapshot).expect("write begins");
     // A long run of members without rows, and one row of another label.
     for id in 10..1500 {
         testing::stage_member(&transaction, scope, node, "User", id).await;
@@ -720,10 +715,7 @@ async fn every_label_identity_stage_reads_the_layout_its_snapshot_names() {
             for id in 7..=10 {
                 testing::put_source_row(&db, scope, kind, id, &row(label_of(id), 0)).await;
             }
-            let transaction = db
-                .begin(IsolationLevel::Snapshot)
-                .await
-                .expect("write begins");
+            let transaction = db.begin(IsolationLevel::Snapshot).expect("write begins");
             testing::stage_labels(
                 &transaction,
                 scope,
@@ -856,10 +848,7 @@ async fn dense_steps_scan_their_range_and_sparse_steps_read_points() {
         match (member(id), id.is_multiple_of(7)) {
             (false, _) => testing::put_source_row(&db, scope, node, id, &row("Other", 0)).await,
             (true, true) => {
-                let transaction = db
-                    .begin(IsolationLevel::Snapshot)
-                    .await
-                    .expect("write begins");
+                let transaction = db.begin(IsolationLevel::Snapshot).expect("write begins");
                 testing::stage_member(&transaction, scope, node, "User", id).await;
                 transaction.commit().await.expect("member commits");
             }
@@ -1065,10 +1054,7 @@ async fn retired_pair_rows_past_the_limit_pass_the_member_they_follow() {
     let db = test_db("label-source-range-pair-rows").await;
     let scope = DataScope::LegacyUnscoped;
     let edge = IndexElementKind::Edge;
-    let transaction = db
-        .begin(IsolationLevel::Snapshot)
-        .await
-        .expect("write begins");
+    let transaction = db.begin(IsolationLevel::Snapshot).expect("write begins");
     testing::stage_member(&transaction, scope, edge, "FOLLOWS", 5).await;
     transaction.commit().await.expect("member commits");
     for id in [6, 7] {
@@ -1121,10 +1107,7 @@ async fn a_colliding_member_is_read_once_in_a_range() {
         let label = if id % 3 == 2 { "Other" } else { "User" };
         testing::put_source_row(&db, scope, node, id, &row(label, 0)).await;
     }
-    let transaction = db
-        .begin(IsolationLevel::Snapshot)
-        .await
-        .expect("write begins");
+    let transaction = db.begin(IsolationLevel::Snapshot).expect("write begins");
     testing::stage_member(&transaction, scope, node, "User", 5).await;
     transaction.commit().await.expect("collision commits");
     let read = snapshot(&db).await;

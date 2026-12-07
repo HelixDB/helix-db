@@ -600,7 +600,7 @@ pub(crate) async fn copy_hash_label_rows_once(
         super::super::scoped_metadata_key(DataScope::LegacyUnscoped, LABEL_IDENTITY_COPY_PROGRESS);
     // Every read of the batch follows the snapshot its transaction begins at,
     // so a graph write that changes a copied member after it conflicts with it.
-    let transaction = db.begin(IsolationLevel::Snapshot).await?;
+    let transaction = db.begin(IsolationLevel::Snapshot)?;
     let recorded = transaction
         .get(&progress_key)
         .await?
@@ -1046,7 +1046,7 @@ struct Batch {
 impl Batch {
     async fn begin(db: &Db) -> Result<Self> {
         Ok(Self {
-            transaction: db.begin(IsolationLevel::Snapshot).await?,
+            transaction: db.begin(IsolationLevel::Snapshot)?,
             rows: 0,
             bytes: 0,
         })

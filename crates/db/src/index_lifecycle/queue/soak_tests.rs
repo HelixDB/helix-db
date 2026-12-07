@@ -1623,7 +1623,7 @@ pub(super) async fn vector_namespaces(
 /// Asserts every namespace of the Active vector generation in one snapshot
 /// is self-consistent.
 pub(super) async fn assert_vector_graph(db: &HelixDB, history: &History, context: &str) {
-    let snapshot = db.inner_db().snapshot().await.unwrap();
+    let snapshot = db.inner_db().snapshot().unwrap();
     let Some(namespaces) = vector_namespaces(db, snapshot.as_ref()).await else {
         return;
     };
@@ -1666,7 +1666,7 @@ async fn assert_vector_rows(
     history: &History,
     context: &str,
 ) {
-    let snapshot = db.inner_db().snapshot().await.unwrap();
+    let snapshot = db.inner_db().snapshot().unwrap();
     let namespaces = vector_namespaces(db, snapshot.as_ref())
         .await
         .unwrap_or_else(|| panic!("{context}: the vector index is Active"));

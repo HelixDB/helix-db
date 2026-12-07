@@ -720,7 +720,6 @@ async fn seed_scope(
         let batch_end = entity_count.min(batch_start.saturating_add(SEED_BATCH_ROWS));
         let transaction = db
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("scale seed transaction opens");
         for offset in batch_start..batch_end {
             let entity_id =
@@ -1613,7 +1612,6 @@ pub(super) async fn run_traversal_vector_prefilter() {
         let transaction = writer
             .db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("traversal seed transaction opens");
         for entity_id in batch_start..batch_end {
             let entity_id = u64::try_from(entity_id).expect("traversal entity ID fits u64");
@@ -1859,7 +1857,6 @@ pub(super) async fn run_traversal_vector_prefilter_1m() {
         let transaction = writer
             .db()
             .begin(IsolationLevel::Snapshot)
-            .await
             .expect("million-row traversal seed transaction opens");
         for entity_id in batch_start..batch_end {
             let entity_id =

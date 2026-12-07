@@ -671,7 +671,7 @@ async fn a_status_reports_the_bulk_stage_until_leaving_it_is_durable() {
     store.uploads.send_replace(WalUploads::Held);
     drop(paused);
     let applied_left = async || {
-        let snapshot = db.inner_db().snapshot().await.unwrap();
+        let snapshot = db.inner_db().snapshot().unwrap();
         let applied = crate::index_lifecycle::outbox::read_operation(
             snapshot.as_ref(),
             DataScope::LegacyUnscoped,
@@ -767,7 +767,7 @@ async fn a_status_that_began_before_a_step_left_the_bulk_stage_reports_it() {
     store.uploads.send_replace(WalUploads::Held);
     drop(paused);
     let applied_left = async || {
-        let snapshot = db.inner_db().snapshot().await.unwrap();
+        let snapshot = db.inner_db().snapshot().unwrap();
         let applied = crate::index_lifecycle::outbox::read_operation(
             snapshot.as_ref(),
             DataScope::LegacyUnscoped,
@@ -854,7 +854,7 @@ async fn a_status_reports_the_bulk_stage_until_an_abort_is_durable() {
         }
     });
     let applied_aborts = async || {
-        let snapshot = db.inner_db().snapshot().await.unwrap();
+        let snapshot = db.inner_db().snapshot().unwrap();
         let applied = crate::index_lifecycle::outbox::read_operation(
             snapshot.as_ref(),
             DataScope::LegacyUnscoped,
@@ -3872,7 +3872,6 @@ async fn a_retry_or_abort_committed_after_a_blocker_repair_reserves_fails_the_re
         let transaction = db
             .inner_db()
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .unwrap();
         let (_, _, vector, text, routes) =
             crate::index_lifecycle::mutation_catalog::MutationIndexCatalog::load(

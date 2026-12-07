@@ -490,7 +490,7 @@ mod tests {
         .build()
         .await
         .unwrap();
-        let transaction = db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let recorder = crate::search::vector::VectorWriteRecorder::new();
         let write = recorder.bind(&transaction);
         let checkpoint = write.checkpoint();
@@ -591,7 +591,7 @@ mod tests {
             let resident = Arc::new(VectorMemoryStore::new(
                 DataScope::LegacyUnscoped,
                 handle.physical_index_id(),
-                db.snapshot().await.unwrap().seq(),
+                db.snapshot().unwrap().seq(),
             ));
             resident.insert_upper_vector(7, Bytes::from_static(b"stale"));
             resident.insert_upper_vector(8, Bytes::from_static(b"untouched"));
@@ -616,7 +616,7 @@ mod tests {
                 .iter()
                 .filter_map(|write| self.registry.prepare_commit(write))
                 .collect::<Vec<_>>();
-            let transaction = self.db.begin(IsolationLevel::Snapshot).await.unwrap();
+            let transaction = self.db.begin(IsolationLevel::Snapshot).unwrap();
             transaction
                 .put(b"fenced-key", Bytes::from_static(b"committed"))
                 .unwrap();
@@ -636,7 +636,7 @@ mod tests {
     #[tokio::test]
     async fn fenced_commit_without_fences_commits_inline() {
         let writer = FencedWriter::open("fenced-commit-inline").await;
-        let transaction = writer.db.begin(IsolationLevel::Snapshot).await.unwrap();
+        let transaction = writer.db.begin(IsolationLevel::Snapshot).unwrap();
         transaction
             .put(b"inline-key", Bytes::from_static(b"value"))
             .unwrap();
@@ -669,7 +669,7 @@ mod tests {
         })
         .await
         .expect("the fence resolves while the WAL upload is still held");
-        let applied_seq = writer.db.snapshot().await.unwrap().seq();
+        let applied_seq = writer.db.snapshot().unwrap().seq();
 
         assert!(writer.db.get(b"fenced-key").await.unwrap().is_some());
         let guard = writer
@@ -707,7 +707,7 @@ mod tests {
         })
         .await
         .expect("the detached commit resolves its fence after the caller is gone");
-        let applied_seq = writer.db.snapshot().await.unwrap().seq();
+        let applied_seq = writer.db.snapshot().unwrap().seq();
         let guard = writer
             .registry
             .read_guard_for(&writer.handle, applied_seq)

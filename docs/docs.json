@@ -1290,6 +1290,10 @@
       "destination": "/database/helix-cloud/start-here/using-the-cloud"
     },
     {
+      "source": "/enterprise/tradeoffs",
+      "destination": "/database/helix-cloud/operate/tradeoffs"
+    },
+    {
       "source": "/managed",
       "destination": "/database/helix-cloud/start-here/using-the-cloud"
     },

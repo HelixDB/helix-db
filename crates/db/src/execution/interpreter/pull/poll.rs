@@ -238,6 +238,8 @@ fn step<'b, 'a: 'b>(
                 | exec::ExecCountCursorPlan::Filter { .. }
                 | exec::ExecCountCursorPlan::IndexMembership { .. }
                 | exec::ExecCountCursorPlan::Grep { .. }
+                | exec::ExecCountCursorPlan::NodeSubstring { .. }
+                | exec::ExecCountCursorPlan::EdgeSubstring { .. }
                 | exec::ExecCountCursorPlan::Window { .. }
                 | exec::ExecCountCursorPlan::Order { .. }
                 | exec::ExecCountCursorPlan::Expand { .. }
@@ -408,50 +410,7 @@ fn step<'b, 'a: 'b>(
             }
             Ok(Step::Item(source.next(ctx).await?))
         }),
-        Node::Expand {
-            plan,
-            input,
-            label,
-            parent,
-            ids,
-        } => Box::pin(async move {
-            loop {
-                if let Some(id) = ids.next() {
-                    let mut row = parent
-                        .as_ref()
-                        .expect("prepared expansion has a parent")
-                        .clone();
-                    row.set_current(match plan.output {
-                        ir::ExpandOutput::Nodes => ElementRef::Node(id),
-                        ir::ExpandOutput::Edges => ElementRef::Edge(id),
-                    });
-                    return Ok(Step::Item(Some(ExecutionValue::Stream(vec![row]))));
-                }
-                if label.is_none() {
-                    *label = Some(match plan.output {
-                        ir::ExpandOutput::Nodes => None,
-                        ir::ExpandOutput::Edges => {
-                            Box::pin(ctx.edge_output_label(&plan.label)).await?
-                        }
-                    });
-                }
-                let Some(item) = input.next(ctx).await? else {
-                    return Ok(Step::Item(None));
-                };
-                let row = ctx
-                    .stream_rows(item, "expand")?
-                    .pop()
-                    .expect("cursor emits one row");
-                *ids = Box::pin(ctx.expansion_ids(
-                    &row,
-                    plan,
-                    label.as_ref().and_then(Option::as_ref),
-                ))
-                .await?;
-                *parent = Some(row);
-                ctx.check_execution_deadline()?;
-            }
-        }),
+        Node::Expand(expand) => Box::pin(async move { Ok(Step::Item(expand.next(ctx).await?)) }),
         Node::Window {
             input,
             skip,
@@ -541,19 +500,7 @@ fn step<'b, 'a: 'b>(
                 ctx.check_execution_deadline()?;
             }
         }),
-        Node::Filter { predicate, input } => Box::pin(async move {
-            loop {
-                let Some(item) = input.next(ctx).await? else {
-                    return Ok(Step::Item(None));
-                };
-                let rows = ctx.stream_rows(item, "filter")?;
-                let row = rows.first().expect("cursor emits one row");
-                if Box::pin(ctx.eval_predicate_plan(row, predicate)).await? {
-                    return Ok(Step::Item(Some(ExecutionValue::Stream(rows))));
-                }
-                ctx.check_execution_deadline()?;
-            }
-        }),
+        Node::Retain(retain) => Box::pin(async move { Ok(Step::Item(retain.next(ctx).await?)) }),
         Node::Grep {
             input,
             batches,
@@ -575,30 +522,6 @@ fn step<'b, 'a: 'b>(
                     rows.extend(ctx.stream_rows(item, "grep")?);
                 }
                 Box::pin(batches.verify(ctx, rows)).await?;
-                ctx.check_execution_deadline()?;
-            }
-        }),
-        Node::IndexMembership {
-            plan,
-            input,
-            membership,
-        } => Box::pin(async move {
-            loop {
-                let Some(item) = input.next(ctx).await? else {
-                    return Ok(Step::Item(None));
-                };
-                let rows = ctx.stream_rows(item, "index membership")?;
-                let row = rows.first().expect("cursor emits one row");
-                let keep = match Box::pin(membership.decide(ctx, plan, row)).await? {
-                    stream::RowDecision::Keep => true,
-                    stream::RowDecision::Drop => false,
-                    stream::RowDecision::Evaluate(predicate) => {
-                        Box::pin(ctx.eval_predicate_plan(row, predicate)).await?
-                    }
-                };
-                if keep {
-                    return Ok(Step::Item(Some(ExecutionValue::Stream(rows))));
-                }
                 ctx.check_execution_deadline()?;
             }
         }),
