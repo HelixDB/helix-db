@@ -663,6 +663,72 @@ async fn a_write_request_verifies_its_scope_and_sees_its_own_writes() {
     fixture.db.close().await.unwrap();
 }
 
+/// A write request's substring filter over a label reads the label row with
+/// its conflict dependency, as every label-wide read does: a concurrent
+/// create of any node of the label aborts it, matching or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_request_depends_on_its_whole_label_scope() {
+    use super::super::super::{context, ExecutionContext};
+    use helix_planner::planning;
+    let db = test_support::open_db_with_config(test_support::in_memory_config(
+        "substring-write-label-scope",
+    ))
+    .await;
+    add_nodes(
+        &db,
+        "Resource",
+        vec![vec![("payload", PropertyValue::from("a needle here"))]],
+    )
+    .await;
+    let source = Arc::new(MemorySubstringSource::default());
+    source.activate(
+        &resource_key(),
+        meta(&resource_key()),
+        MemoryGeneration::build(gram::Scheme::V1, Vec::new(), std::iter::empty()),
+    );
+    db.install_substring_test_indexes(source, [resource_key()]);
+    let request = batch::write_batch()
+        .var_as(
+            "found",
+            resources().where_(Predicate::contains("payload", "needle")),
+        )
+        .var_as(
+            "created",
+            traversal::g().add_n(
+                "Other",
+                Vec::<(String, helix_ast::value::PropertyInput)>::new(),
+            ),
+        )
+        .returning(["found"]);
+    let params = context::ParamBindings::default();
+    // The handle's prepared planner contexts add the test index; this one is
+    // built directly, so it adds it here.
+    let mut planner = db.planner_context(params.clone());
+    planner.indexes = planner.indexes.with_substring(resource_key());
+    let plan = planning::plan_write_batch(&request, &planner).unwrap();
+    let planned = format!("{plan:?}");
+    assert!(planned.contains("Substring"), "{planned}");
+    let mut ctx = ExecutionContext::new(&db, params);
+    ctx.enable_request_write_scope().await.unwrap();
+    ctx.execute_steps(
+        plan.steps(),
+        plan.execution_order(),
+        plan.root(),
+        plan.execution_program(),
+    )
+    .await
+    .unwrap();
+    add_nodes(
+        &db,
+        "Resource",
+        vec![vec![("payload", PropertyValue::from("no match"))]],
+    )
+    .await;
+    let error = ctx.commit_request_write_scope().await.unwrap_err();
+    assert!(error.is_transaction_conflict(), "{error}");
+    db.close().await.unwrap();
+}
+
 async fn run_invalid_pattern(db: &HelixDB) -> crate::Result<serde_json::Value> {
     db.query(
         QueryRequest::read(

@@ -1236,6 +1236,13 @@ struct HelixDBInner {
     /// tells tests that a request really read a set.
     #[cfg(test)]
     resolved_index_memberships: std::sync::atomic::AtomicUsize,
+    /// `$label` rows index memberships read to decide nodes, by any request.
+    #[cfg(test)]
+    label_domain_reads: std::sync::atomic::AtomicUsize,
+    /// Read-set mark calls index memberships made for nodes they decided
+    /// from `$label` rows, by any request.
+    #[cfg(test)]
+    membership_mark_calls: std::sync::atomic::AtomicUsize,
     /// Obsolete reader-blocker repair passes this handle has run.
     #[cfg(test)]
     legacy_blocker_repair_passes: std::sync::atomic::AtomicUsize,
@@ -2378,6 +2385,10 @@ impl HelixDB {
                 close_state: Mutex::new(CloseState::Open),
                 #[cfg(test)]
                 resolved_index_memberships: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                label_domain_reads: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                membership_mark_calls: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 legacy_blocker_repair_passes: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
