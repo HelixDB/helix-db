@@ -67,12 +67,18 @@ impl AccessPath {
         self.source_kind() == AccessSourceKind::Empty
     }
 
-    /// Whether this path may emit one element more than once.
+    /// Whether a filter over this path must keep each row it accepts as it
+    /// is, so it cannot become a set intersection.
     ///
-    /// IDs read from a parameter or a saved stream keep their repeats, while
-    /// point IDs are distinct by construction and every index or scan source
-    /// emits each element once. A filter over a repeating path must keep
-    /// every repeated row it accepts, so it cannot become a set intersection.
+    /// IDs read from a parameter or a saved stream keep their repeats, which
+    /// an intersection would emit once. Search rows are ranked and carry
+    /// `$distance` or `$score`, which no index row carries, so an
+    /// intersection with an index set would match none of them. Point IDs
+    /// are distinct by construction and every index or scan source emits
+    /// each element once with no row state, so those can be intersected.
+    ///
+    /// The match names every source kind, so a new kind must be classified
+    /// here before it compiles.
     ///
     /// ```
     /// use helix_planner::ir::{
@@ -95,7 +101,16 @@ impl AccessPath {
     /// assert!(!path(NodeAccessPlan::AllScan).may_repeat_elements());
     /// ```
     pub fn may_repeat_elements(&self) -> bool {
-        self.source_kind() == AccessSourceKind::Runtime
+        match self.source_kind() {
+            AccessSourceKind::Runtime | AccessSourceKind::Search => true,
+            AccessSourceKind::Empty
+            | AccessSourceKind::PointIds
+            | AccessSourceKind::Scan
+            | AccessSourceKind::Equality
+            | AccessSourceKind::Range
+            | AccessSourceKind::Intersection
+            | AccessSourceKind::Union => false,
+        }
     }
 
     /// Whether access-set canonicalization can rewrite this path.
