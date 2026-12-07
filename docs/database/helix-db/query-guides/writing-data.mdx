@@ -687,8 +687,11 @@ helix.WriteQuery("record_payment").
 
 The first write creates the edge. Once the index is active, a replay of the same
 `eventId` fails with HTTP 409 `unique_constraint_violation` (`"retryable": false`) and
-writes nothing, so treat that error as "already written". The violation rolls back the
-whole batch, including any other rows it writes. Of two concurrent writes of one key, one
+writes nothing. For a request that writes one event, treat that error as "already
+written". The violation rolls back the whole batch, including any other rows it writes,
+so a batch of several events that fails this way may have new events that were not
+saved: check which `eventId`s exist and resend only the missing ones. Of two concurrent
+writes of one key, one
 commits; the other fails with `unique_constraint_violation`, or with a retryable
 `transaction_conflict` whose retry then fails with `unique_constraint_violation`.
 

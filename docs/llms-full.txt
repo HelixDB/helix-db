@@ -7602,8 +7602,11 @@ helix.WriteQuery("record_payment").
 
 The first write creates the edge. Once the index is active, a replay of the same
 `eventId` fails with HTTP 409 `unique_constraint_violation` (`"retryable": false`) and
-writes nothing, so treat that error as "already written". The violation rolls back the
-whole batch, including any other rows it writes. Of two concurrent writes of one key, one
+writes nothing. For a request that writes one event, treat that error as "already
+written". The violation rolls back the whole batch, including any other rows it writes,
+so a batch of several events that fails this way may have new events that were not
+saved: check which `eventId`s exist and resend only the missing ones. Of two concurrent
+writes of one key, one
 commits; the other fails with `unique_constraint_violation`, or with a retryable
 `transaction_conflict` whose retry then fails with `unique_constraint_violation`.
 
@@ -14743,7 +14746,7 @@ Nothing committed. Branch on `retryable`:
 | `retryable` | Cause | Fix |
 | --- | --- | --- |
 | `true`: `transaction_conflict`, `request_read_view_changed`, `stale_index_generation` | The request could not commit against current state. | Resend the whole request with bounded backoff, never only part of a multi-mutation request. Re-read first if you built it from an earlier read. |
-| `false`, such as `unique_constraint_violation` | It conflicts with the database's state, such as another node or edge owning a unique value. | Choose another value or update the existing node or edge; resent unchanged, it fails again. A replayed edge write that fails this way was [already written](/database/helix-db/query-guides/writing-data#create-an-edge-once); replays are only reliably rejected once the unique index's operation has `succeeded`. To upsert, see [upsert without MERGE](/database/helix-db/query-guides/cypher#upsert-without-merge). |
+| `false`, such as `unique_constraint_violation` | It conflicts with the database's state, such as another node or edge owning a unique value. | Choose another value or update the existing node or edge; resent unchanged, it fails again. A replayed single-event edge write that fails this way was [already written](/database/helix-db/query-guides/writing-data#create-an-edge-once); a batch of several events is rolled back whole, so resend only the events that do not exist yet; replays are only reliably rejected once the unique index's operation has `succeeded`. To upsert, see [upsert without MERGE](/database/helix-db/query-guides/cypher#upsert-without-merge). |
 
 ## Write returns HTTP 408 after 30 seconds
 
