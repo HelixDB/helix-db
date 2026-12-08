@@ -2962,11 +2962,12 @@ mod tests {
             ),
             (
                 QueryServiceError::Db(HelixDbError::UniqueConstraintViolation {
+                    element: crate::error::ElementKind::Node,
                     label: "User".to_owned(),
                     property: "email".to_owned(),
                     value: "\"taken@example.com\"".to_owned(),
-                    existing_node_id: 1,
-                    attempted_node_id: 2,
+                    existing_id: 1,
+                    attempted_id: 2,
                 }),
                 QueryFailureClass::StateConflict,
             ),
@@ -3044,11 +3045,12 @@ mod tests {
             ),
             (
                 Error::Storage(HelixDbError::UniqueConstraintViolation {
+                    element: crate::error::ElementKind::Node,
                     label: "User".to_owned(),
                     property: "email".to_owned(),
                     value: "\"taken@example.com\"".to_owned(),
-                    existing_node_id: 1,
-                    attempted_node_id: 2,
+                    existing_id: 1,
+                    attempted_id: 2,
                 }),
                 QueryFailureClass::StateConflict,
             ),
@@ -3192,11 +3194,12 @@ mod tests {
         let failed = observation.event(
             Some(
                 QueryServiceError::Db(HelixDbError::UniqueConstraintViolation {
+                    element: crate::error::ElementKind::Node,
                     label: "User".to_owned(),
                     property: "email".to_owned(),
                     value: "\"secret@example.com\"".to_owned(),
-                    existing_node_id: 1,
-                    attempted_node_id: 2,
+                    existing_id: 1,
+                    attempted_id: 2,
                 })
                 .classify(),
             ),

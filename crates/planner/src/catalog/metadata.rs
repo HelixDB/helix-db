@@ -49,24 +49,51 @@ impl NodeEqualityIndexMeta {
 }
 
 /// Edge equality index metadata.
+///
+/// A unique edge index admits at most one edge of its label per value, across
+/// every pair of endpoints.
+///
+/// ```
+/// use helix_planner::catalog::{EdgeEqualityIndexMeta, IndexUniqueness};
+///
+/// let meta = EdgeEqualityIndexMeta::try_new("edge_eq:PAID.event_id").unwrap();
+/// assert_eq!(meta.uniqueness, IndexUniqueness::NonUnique);
+/// let unique = meta.with_uniqueness(IndexUniqueness::Unique);
+/// assert_eq!(
+///     serde_json::to_value(&unique).unwrap(),
+///     serde_json::json!({"index_id": "edge_eq:PAID.event_id", "uniqueness": "unique"})
+/// );
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeEqualityIndexMeta {
     /// Physical/logical index identifier.
     pub index_id: NonEmptyString,
+    /// Index uniqueness.
+    pub uniqueness: IndexUniqueness,
 }
 
 impl EdgeEqualityIndexMeta {
-    /// Build index metadata from a validated identifier.
+    /// Build non-unique index metadata from a validated identifier.
     pub fn new(index_id: NonEmptyString) -> Self {
-        Self { index_id }
+        Self {
+            index_id,
+            uniqueness: IndexUniqueness::NonUnique,
+        }
     }
 
-    /// Try to build index metadata from a raw identifier.
+    /// Try to build non-unique index metadata from a raw identifier.
     pub fn try_new(index_id: impl Into<String>) -> Option<Self> {
         Some(Self {
             index_id: NonEmptyString::new(index_id)?,
+            uniqueness: IndexUniqueness::NonUnique,
         })
+    }
+
+    /// Set index uniqueness.
+    pub fn with_uniqueness(mut self, uniqueness: IndexUniqueness) -> Self {
+        self.uniqueness = uniqueness;
+        self
     }
 }
 

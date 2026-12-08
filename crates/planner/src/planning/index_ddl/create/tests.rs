@@ -33,6 +33,14 @@ fn create_spec_preserves_secondary_index_attributes() {
             IndexSpec::edge_equality("FOLLOWS", "status"),
             ir::IndexDdlCreateSpec::EdgeEquality {
                 key: catalog::ScopedPropertyKey::try_new("FOLLOWS", "status").unwrap(),
+                uniqueness: catalog::IndexUniqueness::NonUnique,
+            },
+        ),
+        (
+            IndexSpec::edge_unique_equality("PAID", "eventId"),
+            ir::IndexDdlCreateSpec::EdgeEquality {
+                key: catalog::ScopedPropertyKey::try_new("PAID", "eventId").unwrap(),
+                uniqueness: catalog::IndexUniqueness::Unique,
             },
         ),
         (

@@ -203,6 +203,36 @@ fn edge_union(
         0 => Some(exec::ExecEdgeSecondarySetPlan::Empty),
         1 => flattened.pop(),
         _ => {
+            let unique = flattened
+                .iter()
+                .map(|child| match child {
+                    exec::ExecEdgeSecondarySetPlan::Unique {
+                        lookup,
+                        verification,
+                    } if lookup.key == verification.key && lookup.value == verification.value => {
+                        Some(lookup)
+                    }
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>();
+            match unique {
+                Some(unique)
+                    if unique.iter().all(|lookup| {
+                        lookup.index == unique[0].index && lookup.key == unique[0].key
+                    }) =>
+                {
+                    let first = unique[0];
+                    return Some(exec::ExecEdgeSecondarySetPlan::UniqueUnion {
+                        index: first.index.clone(),
+                        key: first.key.clone(),
+                        values: ir::AtLeast::try_from_vec(
+                            unique.iter().map(|lookup| lookup.value.clone()).collect(),
+                        )
+                        .expect("unique union has at least two indexed values"),
+                    });
+                }
+                Some(_) | None => {}
+            }
             let batch = flattened
                 .iter()
                 .map(|child| match child {
@@ -502,6 +532,59 @@ mod tests {
     }
 
     #[test]
+    fn unique_edge_batches_preserve_index_identity_and_typed_literal_contract() {
+        let leaf = |property: &str, value: PropertyValue| ir::EdgeAccessPlan::EqualityIndex {
+            index: crate::catalog::EdgeEqualityIndexMeta::try_new(format!("paid_{property}"))
+                .unwrap()
+                .with_uniqueness(crate::catalog::IndexUniqueness::Unique),
+            key: crate::catalog::ScopedPropertyKey::try_new("PAID", property).unwrap(),
+            value: ir::IndexValue::Literal(ir::SecondaryIndexLiteral::new(value).unwrap()),
+        };
+        let union = |left, right| {
+            ir::EdgeAccessPlan::Union(ir::AtLeast::from_pair(
+                edge_source(left),
+                edge_source(right),
+            ))
+        };
+        let plan = edge_secondary_set(&union(
+            leaf("event_id", PropertyValue::from("evt-1")),
+            leaf("event_id", PropertyValue::from("evt-2")),
+        ))
+        .unwrap();
+        assert!(
+            matches!(&plan, exec::ExecEdgeSecondarySetPlan::UniqueUnion { values, .. } if values.len() == 2)
+        );
+        let json = serde_json::to_value(&plan).unwrap();
+        assert_eq!(
+            serde_json::from_value::<exec::ExecEdgeSecondarySetPlan>(json.clone()).unwrap(),
+            plan
+        );
+        let mut invalid = json.clone();
+        invalid["unique_union"]["values"] = serde_json::json!([]);
+        assert!(serde_json::from_value::<exec::ExecEdgeSecondarySetPlan>(invalid).is_err());
+        // A unique union cannot carry non-unique index metadata.
+        let mut non_unique = json;
+        non_unique["unique_union"]["index"]["uniqueness"] = serde_json::json!("non_unique");
+        assert!(serde_json::from_value::<exec::ExecEdgeSecondarySetPlan>(non_unique).is_err());
+        assert!(matches!(
+            edge_secondary_set(&union(
+                leaf("event_id", PropertyValue::from("evt-1")),
+                leaf("receipt", PropertyValue::from("evt-2"))
+            ))
+            .unwrap(),
+            exec::ExecEdgeSecondarySetPlan::Union { .. }
+        ));
+        assert!(matches!(
+            edge_secondary_set(&union(
+                leaf("event_id", PropertyValue::from("evt-1")),
+                leaf("event_id", PropertyValue::Null)
+            ))
+            .unwrap(),
+            exec::ExecEdgeSecondarySetPlan::Union { .. }
+        ));
+    }
+
+    #[test]
     fn mixed_union_retains_legacy_row_stream_lowering() {
         let ids = ir::ElementIds::new(ir::AtLeast::from_one(7)).expect("test ID is valid");
         let plan = ir::NodeAccessPlan::Union(ir::AtLeast::from_pair(
@@ -637,6 +720,18 @@ mod tests {
         assert!(matches!(
             edge_secondary_set(&edge_dynamic),
             Some(exec::ExecEdgeSecondarySetPlan::DynamicEquality { .. })
+        ));
+        let edge_unique = ir::EdgeAccessPlan::EqualityIndex {
+            index: crate::catalog::EdgeEqualityIndexMeta::try_new("paid_event")
+                .unwrap()
+                .with_uniqueness(crate::catalog::IndexUniqueness::Unique),
+            key: crate::catalog::ScopedPropertyKey::try_new("PAID", "event_id").unwrap(),
+            value: equality_value(PropertyValue::from("evt-1")),
+        };
+        assert!(matches!(
+            edge_secondary_set(&edge_unique),
+            Some(exec::ExecEdgeSecondarySetPlan::Unique { lookup, verification })
+                if lookup.key == verification.key && lookup.value == verification.value
         ));
     }
 

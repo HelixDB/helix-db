@@ -271,6 +271,17 @@ fn hand_written_edge_cases_get_the_same_verdict_and_error() {
         read(&query(r#"{"get_index_operation":{"operation_id":"x"}}"#), ""),
         r#"{"request_type":"write","query":{"write":{"entries":[{"query":{"root":{"create_index":{"if_not_exists":true,"spec":{"node_vector":{"label":"D","property":"v","dimension":0,"metric":"cosine"}}}}}}]}}}"#
             .to_owned(),
+        // Index specs deny unknown fields, in map and sequence form. JSON keys
+        // are strings, so `"0"` is an unknown name, not field index 0; see
+        // `integer_and_byte_field_keys_get_the_same_verdict_and_error`.
+        r#"{"request_type":"write","query":{"write":{"entries":[{"query":{"root":{"create_index":{"if_not_exists":true,"spec":{"edge_equality":{"label":"R","property":"k","unique":true}}}}}}]}}}"#
+            .to_owned(),
+        r#"{"request_type":"write","query":{"write":{"entries":[{"query":{"root":{"create_index":{"if_not_exists":true,"spec":{"edge_unique_equality":{"label":"R","property":"k","0":1}}}}}}]}}}"#
+            .to_owned(),
+        r#"{"request_type":"write","query":{"write":{"entries":[{"query":{"root":{"drop_index":{"spec":{"edge_unique_equality":["R","k",true]}}}}}]}}}"#
+            .to_owned(),
+        r#"{"request_type":"write","query":{"write":{"entries":[{"query":{"root":{"drop_index":{"spec":{"edge_unique_equality":["R","k"]}}}}}]}}}"#
+            .to_owned(),
         // Escapes, unicode and a repeated object key in a property value.
         read(&query(r#"{"has":{"input":"context","property":"é\n🦀","value":{"object":{"k":{"null":null},"k":{"i64":2}}}}}"#), ""),
         // Not JSON, or not a request.
@@ -288,6 +299,61 @@ fn hand_written_edge_cases_get_the_same_verdict_and_error() {
         assert_equivalent("deepest chain + 1", &deep);
         assert!(owned(&deep).is_err());
     });
+}
+
+/// A format with integer or byte keys reaches the field visitors'
+/// `visit_u64` and `visit_bytes`, which JSON never does. An index spec read
+/// that way gets the same verdict and error from both parsers, for declared
+/// and undeclared keys.
+#[test]
+fn integer_and_byte_field_keys_get_the_same_verdict_and_error() {
+    use serde::de::value::{Error, MapAccessDeserializer, MapDeserializer};
+    use serde::de::IntoDeserializer;
+    use serde::Deserialize;
+
+    use crate::index::{ArenaIndexSpec, IndexSpec};
+
+    /// Parses `{"edge_unique_equality": {fields..}}` with both parsers,
+    /// asserts they agree and returns the owned verdict.
+    fn parse<K>(fields: &[(K, &'static str)]) -> Result<IndexSpec, String>
+    where
+        K: Clone + for<'de> IntoDeserializer<'de, Error>,
+    {
+        let spec = || {
+            MapAccessDeserializer::new(MapDeserializer::<_, Error>::new(std::iter::once((
+                "edge_unique_equality",
+                MapDeserializer::<_, Error>::new(fields.iter().cloned()),
+            ))))
+        };
+        let owned = IndexSpec::deserialize(spec()).map_err(|error| error.to_string());
+        let bump = Bump::new();
+        let arena =
+            <ArenaIndexSpec<'_> as arena::ArenaDeserialize<'_>>::deserialize_in(&bump, spec())
+                .map(IntoOwned::into_owned)
+                .map_err(|error| error.to_string());
+        assert_eq!(arena, owned);
+        owned
+    }
+
+    let spec = IndexSpec::edge_unique_equality("R", "k");
+    assert_eq!(parse(&[(0_u64, "R"), (1, "k")]), Ok(spec.clone()));
+    assert_eq!(
+        parse(&[(b"label".as_slice(), "R"), (b"property".as_slice(), "k")]),
+        Ok(spec)
+    );
+    assert_eq!(
+        parse(&[(0_u64, "R"), (1, "k"), (2, "x")]),
+        Err("invalid value: integer `2`, expected field index 0 <= i < 2".to_owned())
+    );
+    assert_eq!(
+        parse(&[(b"label".as_slice(), "R"), (b"unique".as_slice(), "x")]),
+        Err("unknown field `unique`, expected `label` or `property`".to_owned())
+    );
+    // A key that is not UTF-8 is named lossily, as serde_derive names it.
+    assert_eq!(
+        parse(&[(b"\xff".as_slice(), "x")]),
+        Err("unknown field `\u{fffd}`, expected `label` or `property`".to_owned())
+    );
 }
 
 #[test]

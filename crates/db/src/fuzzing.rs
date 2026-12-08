@@ -134,6 +134,7 @@ fn typed_work_value_is_valid(data: &[u8]) -> bool {
             SecondaryEntryLane::EdgeEquality,
             SecondaryEntryLane::EdgeRangeAscending,
             SecondaryEntryLane::EdgeRangeDescending,
+            SecondaryEntryLane::EdgeUniqueEquality,
         ]
         .into_iter()
         .any(|lane| decode_secondary_entry(lane, data).is_ok())

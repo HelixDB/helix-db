@@ -923,6 +923,10 @@ pub(crate) mod wire_fixtures {
                 ),
             ),
             (
+                "equality.edge_unique",
+                equality(SecondaryEntryLane::EdgeUniqueEquality, None),
+            ),
+            (
                 "equality.v4_node_bitmap",
                 ScopedKey::SecondaryEqualityBitmap(
                     SecondaryEqualityBitmapKey::try_new(
@@ -1073,6 +1077,7 @@ pub(crate) mod wire_fixtures {
         }
         for lane in [
             SecondaryEntryLane::NodeUniqueEquality,
+            SecondaryEntryLane::EdgeUniqueEquality,
             SecondaryEntryLane::NodeRangeAscending,
         ] {
             assert!(ScopedKey::secondary_equality_entry_value_prefix(
@@ -1111,6 +1116,7 @@ lifecycle.applied_state=060400000000000000010000000000000002020000000000000003
 equality.node_nonunique=06050000000000000001000000000000000201e9cf50951f33fb140000000b04000000067368617265640000000000000003
 equality.node_unique=06050000000000000001000000000000000202e9cf50951f33fb140000000b0400000006736861726564
 equality.edge_nonunique=06050000000000000001000000000000000205e9cf50951f33fb140000000b04000000067368617265640000000000000003
+equality.edge_unique=06050000000000000001000000000000000208e9cf50951f33fb140000000b0400000006736861726564
 equality.v4_node_bitmap=06130000000000000001000000000000000201e9cf50951f33fb140000000b0400000006736861726564
 range.node_ascending=060500000000000000010000000000000002030373686172656400000000000000000003
 range.node_descending=06050000000000000001000000000000000204fc8c979e8d9a9bffff0000000000000003
