@@ -3369,17 +3369,21 @@ async fn a_substring_epoch_that_took_the_whole_queue_waits_before_the_next() {
     let defaults = DbConfig::new().search_index_backfill();
     let batch = defaults.batch();
     // Epochs of one entity.
+    let epochs = SearchIndexBatchLimits::try_new(
+        NonZeroUsize::MIN,
+        batch.max_input_bytes(),
+        batch.max_output_operations(),
+        batch.max_output_bytes(),
+        batch.max_output_bytes(),
+    )
+    .unwrap();
     let publisher = publisher_with_limits(
         &db,
-        SearchIndexBatchLimits::try_new(
-            NonZeroUsize::MIN,
-            batch.max_input_bytes(),
-            batch.max_output_operations(),
-            batch.max_output_bytes(),
-            batch.max_output_bytes(),
-        )
-        .unwrap(),
-        defaults.active_text_mutation(),
+        epochs,
+        defaults
+            .try_with_text_batch(epochs)
+            .unwrap()
+            .active_text_mutation(),
     );
     let ready = |now| publisher.next_target(&std::collections::HashSet::new(), now);
     assert!(matches!(
@@ -3465,17 +3469,21 @@ async fn a_substring_epoch_behind_its_writes_never_waits() {
     let defaults = DbConfig::new().search_index_backfill();
     let batch = defaults.batch();
     // Epochs of two entities.
+    let epochs = SearchIndexBatchLimits::try_new(
+        NonZeroUsize::new(2).unwrap(),
+        batch.max_input_bytes(),
+        batch.max_output_operations(),
+        batch.max_output_bytes(),
+        batch.max_output_bytes(),
+    )
+    .unwrap();
     let publisher = publisher_with_limits(
         &db,
-        SearchIndexBatchLimits::try_new(
-            NonZeroUsize::new(2).unwrap(),
-            batch.max_input_bytes(),
-            batch.max_output_operations(),
-            batch.max_output_bytes(),
-            batch.max_output_bytes(),
-        )
-        .unwrap(),
-        defaults.active_text_mutation(),
+        epochs,
+        defaults
+            .try_with_text_batch(epochs)
+            .unwrap()
+            .active_text_mutation(),
     );
     let ready = |now| publisher.next_target(&std::collections::HashSet::new(), now);
     assert!(matches!(

@@ -34,6 +34,15 @@ const DEFAULT_BATCH_ENTITIES: usize = 512;
 const DEFAULT_INPUT_BYTES: u64 = 8 * 1024 * 1024;
 const DEFAULT_OUTPUT_OPERATIONS: u64 = 32_768;
 const DEFAULT_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
+// Text steps and publication epochs are bound by per-step costs (a commit
+// that waits for durability, a split upload) rather than per-document work,
+// so text takes eight times the vector batch. At the vector batch, 200,000
+// short documents built in 117 s and queued publication drained 2,500
+// documents a second; at these limits, 55 s and 11,000 a second, on S3.
+const DEFAULT_TEXT_BATCH_ENTITIES: usize = 4_096;
+const DEFAULT_TEXT_INPUT_BYTES: u64 = 32 * 1024 * 1024;
+const DEFAULT_TEXT_OUTPUT_OPERATIONS: u64 = 262_144;
+const DEFAULT_TEXT_OUTPUT_BYTES: u64 = 32 * 1024 * 1024;
 const DEFAULT_SINGLE_VECTOR_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
 const DEFAULT_TEXT_ARTIFACT_ENTRIES: usize = 512;
 const DEFAULT_TEXT_ARTIFACT_BYTES: u64 = 4 * 1024 * 1024;
@@ -244,6 +253,7 @@ impl TextBackfillCompactionLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SearchIndexBackfillLimits {
     batch: SearchIndexBatchLimits,
+    text_batch: SearchIndexBatchLimits,
     edge_property_read_batch: NonZeroUsize,
     text_artifacts: TextBuildArtifactLimits,
     text_compaction: TextBackfillCompactionLimits,
@@ -272,7 +282,7 @@ impl ActiveTextMutationLimits {
     pub const fn from_backfill(limits: SearchIndexBackfillLimits) -> Self {
         Self {
             max_input_bytes: limits.text_compaction.max_input_bytes,
-            batch: limits.batch,
+            batch: limits.text_batch,
             max_split_bytes: limits.text_compaction.max_output_blob_bytes,
             max_manifest_page_bytes: limits.text_compaction.max_manifest_bytes,
         }
@@ -304,6 +314,11 @@ impl ActiveTextMutationLimits {
     /// Returns the maximum distinct graph entities retained by one flush epoch.
     pub const fn max_entities(self) -> NonZeroUsize {
         self.batch.max_entities
+    }
+
+    /// Returns the maximum source bytes one flush epoch reads.
+    pub const fn max_batch_input_bytes(self) -> NonZeroU64 {
+        self.batch.max_input_bytes
     }
 
     /// Returns the maximum database writes across the preflighted request.
@@ -341,6 +356,9 @@ impl SearchIndexBackfillLimits {
     /// allowances must admit the smallest one-term document; otherwise every
     /// text write and build would be rejected. Rejecting those configurations
     /// here keeps workers from starting work that cannot be committed safely.
+    ///
+    /// Text uses `batch` too until [`Self::try_with_text_batch`] gives it its
+    /// own limits, as the default does.
     pub fn try_new(
         batch: SearchIndexBatchLimits,
         edge_property_read_batch: NonZeroUsize,
@@ -352,6 +370,71 @@ impl SearchIndexBackfillLimits {
                 requested_rows: edge_property_read_batch,
             });
         }
+        Self {
+            batch,
+            text_batch: batch,
+            edge_property_read_batch,
+            text_artifacts,
+            text_compaction,
+            vector_build_cache_bytes: default_vector_build_cache_bytes(
+                super::host_memory::memory_ceiling_bytes(),
+            ),
+        }
+        .validated()
+    }
+
+    /// Replaces the source-admission and transaction-staging limits of text
+    /// builders and queued text publication, which otherwise share the
+    /// vector limits, and validates the text constraints against them.
+    ///
+    /// ```
+    /// use std::num::{NonZeroU64, NonZeroUsize};
+    ///
+    /// use db::config::{SearchIndexBackfillLimits, SearchIndexBatchLimits};
+    ///
+    /// let limits = SearchIndexBackfillLimits::default();
+    /// assert!(limits.text_batch().max_entities() > limits.batch().max_entities());
+    ///
+    /// let text = SearchIndexBatchLimits::try_new(
+    ///     NonZeroUsize::new(64).unwrap(),
+    ///     NonZeroU64::new(1 << 20).unwrap(),
+    ///     NonZeroU64::new(4096).unwrap(),
+    ///     NonZeroU64::new(8 << 20).unwrap(),
+    ///     NonZeroU64::new(1 << 20).unwrap(),
+    /// )
+    /// .unwrap();
+    /// let limits = limits.try_with_text_batch(text).unwrap();
+    /// assert_eq!(limits.text_batch(), text);
+    /// assert_eq!(limits.batch(), SearchIndexBackfillLimits::default().batch());
+    ///
+    /// // A text batch too small for an artifact page is rejected.
+    /// let tiny = SearchIndexBatchLimits::try_new(
+    ///     NonZeroUsize::new(64).unwrap(),
+    ///     NonZeroU64::new(1 << 20).unwrap(),
+    ///     NonZeroU64::new(4096).unwrap(),
+    ///     NonZeroU64::new(1 << 10).unwrap(),
+    ///     NonZeroU64::new(1 << 10).unwrap(),
+    /// )
+    /// .unwrap();
+    /// assert!(limits.try_with_text_batch(tiny).is_err());
+    /// ```
+    pub fn try_with_text_batch(
+        self,
+        text_batch: SearchIndexBatchLimits,
+    ) -> Result<Self, SearchIndexBackfillLimitError> {
+        Self { text_batch, ..self }.validated()
+    }
+
+    /// Checks the text constraints against the text batch: artifact pages and
+    /// manifests must fit its transaction, and the smallest document its
+    /// per-document allowance.
+    fn validated(self) -> Result<Self, SearchIndexBackfillLimitError> {
+        let Self {
+            text_batch: batch,
+            text_artifacts,
+            text_compaction,
+            ..
+        } = self;
         if text_artifacts.max_bytes() > batch.max_output_bytes() {
             return Err(
                 SearchIndexBackfillLimitError::ArtifactPageExceedsTransactionBytes {
@@ -368,18 +451,9 @@ impl SearchIndexBackfillLimits {
                 },
             );
         }
-        let limits = Self {
-            batch,
-            edge_property_read_batch,
-            text_artifacts,
-            text_compaction,
-            vector_build_cache_bytes: default_vector_build_cache_bytes(
-                super::host_memory::memory_ceiling_bytes(),
-            ),
-        };
         crate::index_lifecycle::text::active_batch::TextDocumentFootprint::SMALLEST
-            .first_exceeded(limits.active_text_mutation())
-            .map_or(Ok(limits), |(resource, required, allowance)| {
+            .first_exceeded(self.active_text_mutation())
+            .map_or(Ok(self), |(resource, required, allowance)| {
                 Err(
                     SearchIndexBackfillLimitError::TextDocumentAllowanceTooSmall {
                         resource,
@@ -436,10 +510,16 @@ impl SearchIndexBackfillLimits {
         self
     }
 
-    /// Returns the source-admission and transaction-staging limits used by both
-    /// text and vector builders.
+    /// Returns the source-admission and transaction-staging limits of vector
+    /// builders and queued vector publication.
     pub const fn batch(self) -> SearchIndexBatchLimits {
         self.batch
+    }
+
+    /// Returns the source-admission and transaction-staging limits of text
+    /// builders and queued text publication.
+    pub const fn text_batch(self) -> SearchIndexBatchLimits {
+        self.text_batch
     }
 
     /// Returns the edge-property read width used to preserve the input-byte
@@ -503,6 +583,20 @@ impl Default for SearchIndexBackfillLimits {
                     .expect("default manifest bytes are positive"),
             ),
         )
+        .and_then(|limits| {
+            limits.try_with_text_batch(SearchIndexBatchLimits::try_new(
+                NonZeroUsize::new(DEFAULT_TEXT_BATCH_ENTITIES)
+                    .expect("default text entities are positive"),
+                NonZeroU64::new(DEFAULT_TEXT_INPUT_BYTES)
+                    .expect("default text input bytes are positive"),
+                NonZeroU64::new(DEFAULT_TEXT_OUTPUT_OPERATIONS)
+                    .expect("default text output operations are positive"),
+                NonZeroU64::new(DEFAULT_TEXT_OUTPUT_BYTES)
+                    .expect("default text output bytes are positive"),
+                NonZeroU64::new(DEFAULT_SINGLE_VECTOR_OUTPUT_BYTES)
+                    .expect("default vector output bytes are positive"),
+            )?)
+        })
         .expect("default search-index backfill limits are consistent")
     }
 }
@@ -594,16 +688,78 @@ mod tests {
             limits.vector_build_cache_bytes(),
             default_vector_build_cache_bytes(crate::config::host_memory::memory_ceiling_bytes())
         );
-        assert!(limits.text_artifacts().max_bytes() <= limits.batch().max_output_bytes());
-        assert!(limits.text_compaction().max_manifest_bytes() <= limits.batch().max_output_bytes());
+        assert_eq!(limits.text_batch().max_entities().get(), 4_096);
+        assert_eq!(
+            limits.text_batch().max_input_bytes().get(),
+            32 * 1024 * 1024
+        );
+        assert_eq!(limits.text_batch().max_output_operations().get(), 262_144);
+        assert_eq!(
+            limits.text_batch().max_output_bytes().get(),
+            32 * 1024 * 1024
+        );
+        assert!(limits.text_artifacts().max_bytes() <= limits.text_batch().max_output_bytes());
+        assert!(
+            limits.text_compaction().max_manifest_bytes() <= limits.text_batch().max_output_bytes()
+        );
         assert_eq!(
             limits.active_text_mutation().max_input_bytes(),
             limits.text_compaction().max_input_bytes()
         );
         assert_eq!(
             limits.active_text_mutation().max_output_bytes(),
-            limits.batch().max_output_bytes()
+            limits.text_batch().max_output_bytes()
         );
+        assert_eq!(
+            limits.active_text_mutation().max_batch_input_bytes(),
+            limits.text_batch().max_input_bytes()
+        );
+    }
+
+    /// Text takes its own batch; until one is given, it shares the vector
+    /// batch, and a text batch is validated like the shared one.
+    #[test]
+    fn a_text_batch_replaces_only_the_text_limits_and_is_validated() {
+        let shared =
+            SearchIndexBatchLimits::try_new(nzu(7), nz(1 << 20), nz(4096), nz(8 << 20), nz(1))
+                .unwrap();
+        let limits = SearchIndexBackfillLimits::try_new(
+            shared,
+            nzu(1),
+            artifacts(1),
+            SearchIndexBackfillLimits::default().text_compaction(),
+        )
+        .unwrap();
+        assert_eq!(limits.text_batch(), shared);
+        assert_eq!(limits.active_text_mutation().max_entities(), nzu(7));
+
+        let text =
+            SearchIndexBatchLimits::try_new(nzu(9), nz(2 << 20), nz(8192), nz(16 << 20), nz(1))
+                .unwrap();
+        let limits = limits.try_with_text_batch(text).unwrap();
+        assert_eq!((limits.batch(), limits.text_batch()), (shared, text));
+        assert_eq!(limits.active_text_mutation().max_entities(), nzu(9));
+        assert_eq!(
+            limits.active_text_mutation().max_output_bytes(),
+            nz(16 << 20)
+        );
+
+        // The default manifest page (4 MiB) cannot fit a 1 MiB text transaction.
+        let small =
+            SearchIndexBatchLimits::try_new(nzu(9), nz(1 << 20), nz(8192), nz(1 << 20), nz(1))
+                .unwrap();
+        assert!(matches!(
+            limits.try_with_text_batch(small),
+            Err(SearchIndexBackfillLimitError::ManifestExceedsTransactionBytes { .. })
+        ));
+        // One operation cannot admit the smallest document.
+        let starved =
+            SearchIndexBatchLimits::try_new(nzu(9), nz(2 << 20), nz(1), nz(16 << 20), nz(1))
+                .unwrap();
+        assert!(matches!(
+            limits.try_with_text_batch(starved),
+            Err(SearchIndexBackfillLimitError::TextDocumentAllowanceTooSmall { .. })
+        ));
     }
 
     /// A policy with exactly these per-document inputs to the text allowances.
