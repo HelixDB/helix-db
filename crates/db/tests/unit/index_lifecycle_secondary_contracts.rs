@@ -724,7 +724,25 @@ fn value_error_and_property_type_contracts_cover_every_closed_variant() {
             entity,
             SecondaryValueError::UnsupportedEquality("Object")
         ),
-        HelixDbError::UnsupportedUniqueIndexValueType { .. }
+        HelixDbError::UnsupportedUniqueIndexValueType {
+            element: crate::error::ElementKind::Node,
+            entity_id: 9,
+            ..
+        }
+    ));
+    let edge_unique =
+        validated(SecondaryIndexDefinition::edge_unique_equality("PAID", "property").unwrap());
+    assert!(matches!(
+        mutation_value_error(
+            &edge_unique,
+            entity,
+            SecondaryValueError::UnsupportedEquality("Object")
+        ),
+        HelixDbError::UnsupportedUniqueIndexValueType {
+            element: crate::error::ElementKind::Edge,
+            entity_id: 9,
+            ..
+        }
     ));
     assert!(matches!(
         mutation_value_error(

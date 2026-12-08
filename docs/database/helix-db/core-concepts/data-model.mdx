@@ -60,7 +60,8 @@ need to filter, order, or search on it.
 ## Multiple relationships
 
 HelixDB is a multigraph: the same source and target can be connected by more than one
-edge.
+edge. To stop an edge from being written twice, give it a key property backed by a
+[unique edge index](/database/helix-db/query-guides/secondary-indexes#unique-indexes).
 
 ```mermaid
 flowchart LR
@@ -82,7 +83,7 @@ An edge can also connect a node to itself, which is useful for relationships suc
 An index is an optional access path over a node or edge label and a top-level property.
 Its definition also holds family-specific settings:
 
-- Node equality indexes: uniqueness.
+- Equality indexes: uniqueness.
 - Range indexes: sort direction.
 - Vector indexes: dimensions and distance metric.
 - Vector and text indexes: an optional tenant property that partitions the index.
@@ -111,7 +112,7 @@ flowchart LR
 
 | Index | Use |
 | --- | --- |
-| Secondary | Equality, ordering, and range lookup, with optional uniqueness on node labels |
+| Secondary | Equality, ordering, and range lookup, with optional uniqueness on node and edge labels |
 | Text | BM25-ranked search over strings and string arrays |
 | Vector | Similarity search over fixed-dimension numeric arrays |
 
@@ -149,7 +150,8 @@ query examples.
   the old one.
 - Current secondary, text, and vector indexes require top-level properties, and object
   and heterogeneous-array values cannot be indexed.
-- Uniqueness is available on node equality indexes only; there is no unique edge index.
+- A unique edge equality index allows one edge per value across the whole label, not
+  per pair of endpoints. Parallel edges with distinct values are still allowed.
 
 </Accordion>
 

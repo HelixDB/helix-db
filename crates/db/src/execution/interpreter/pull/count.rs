@@ -147,6 +147,15 @@ impl<'a> Program<'a> {
                     },
                 },
             )),
+            C::EdgeUniqueBatch { index, key, values } => source(exec::ExecAccessPlan::Edge(
+                exec::ExecEdgeAccessPlan::SecondarySet {
+                    set: exec::ExecEdgeSecondarySetPlan::UniqueUnion {
+                        index: index.clone(),
+                        key: key.clone(),
+                        values: values.clone(),
+                    },
+                },
+            )),
             C::NodeDynamicMembership { index, key, values } => source(exec::ExecAccessPlan::Node(
                 exec::ExecNodeAccessPlan::DynamicMembership {
                     index: index.clone(),
@@ -269,6 +278,7 @@ impl<'a> Program<'a> {
             )),
             C::EmptyRows
             | C::NodeUnique { .. }
+            | C::EdgeUnique { .. }
             | C::NodePointReads(_)
             | C::EdgePointReads(_)
             | C::NodeRuntimeInput(_)

@@ -40,6 +40,7 @@ pub(crate) enum SecondaryEntryLane {
     EdgeEquality = 0x05,
     EdgeRangeAscending = 0x06,
     EdgeRangeDescending = 0x07,
+    EdgeUniqueEquality = 0x08,
 }
 
 impl SecondaryEntryLane {
@@ -56,6 +57,7 @@ impl SecondaryEntryLane {
             0x05 => Ok(Self::EdgeEquality),
             0x06 => Ok(Self::EdgeRangeAscending),
             0x07 => Ok(Self::EdgeRangeDescending),
+            0x08 => Ok(Self::EdgeUniqueEquality),
             unknown => Err(EncodingError::InvalidKey(format!(
                 "unknown V2 secondary lane {unknown:#04x}"
             ))),
@@ -63,13 +65,16 @@ impl SecondaryEntryLane {
     }
 
     pub(crate) const fn is_unique(self) -> bool {
-        matches!(self, Self::NodeUniqueEquality)
+        matches!(self, Self::NodeUniqueEquality | Self::EdgeUniqueEquality)
     }
 
     pub(crate) const fn is_equality(self) -> bool {
         matches!(
             self,
-            Self::NodeEquality | Self::NodeUniqueEquality | Self::EdgeEquality
+            Self::NodeEquality
+                | Self::NodeUniqueEquality
+                | Self::EdgeEquality
+                | Self::EdgeUniqueEquality
         )
     }
 
@@ -79,7 +84,10 @@ impl SecondaryEntryLane {
             Self::NodeRangeDescending | Self::EdgeRangeDescending => {
                 Some(RangeIndexDirection::Desc)
             }
-            Self::NodeEquality | Self::NodeUniqueEquality | Self::EdgeEquality => None,
+            Self::NodeEquality
+            | Self::NodeUniqueEquality
+            | Self::EdgeEquality
+            | Self::EdgeUniqueEquality => None,
         }
     }
 }

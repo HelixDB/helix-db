@@ -6473,8 +6473,8 @@ mod tests {
                     matches!(
                         error,
                         HelixDbError::UnsupportedIndexStorageVersion {
-                            found: 10,
-                            supported: 9,
+                            found: 11,
+                            supported: 10,
                         }
                     ),
                     "{role}: {error}"

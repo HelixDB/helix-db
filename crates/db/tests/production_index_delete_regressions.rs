@@ -52,7 +52,7 @@ where
 #[derive(Debug, Clone, Copy)]
 enum DeleteCase {
     NodeEquality { unique: bool },
-    EdgeEquality,
+    EdgeEquality { unique: bool },
     NodeRange { direction: RangeIndexDirection },
     EdgeRange { direction: RangeIndexDirection },
     NodeVector { tenant_partitioned: bool },
@@ -66,7 +66,8 @@ impl DeleteCase {
         match self {
             Self::NodeEquality { unique: false } => "node-equality",
             Self::NodeEquality { unique: true } => "node-unique-equality",
-            Self::EdgeEquality => "edge-equality",
+            Self::EdgeEquality { unique: false } => "edge-equality",
+            Self::EdgeEquality { unique: true } => "edge-unique-equality",
             Self::NodeRange {
                 direction: RangeIndexDirection::Asc,
             } => "node-range-ascending",
@@ -138,7 +139,7 @@ impl DeleteCase {
             } => Some(512),
             Self::NodeVector { .. } | Self::EdgeVector { .. } => Some(2),
             Self::NodeEquality { .. }
-            | Self::EdgeEquality
+            | Self::EdgeEquality { .. }
             | Self::NodeRange { .. }
             | Self::EdgeRange { .. }
             | Self::NodeText { .. }
@@ -154,7 +155,12 @@ impl DeleteCase {
             Self::NodeEquality { unique: true } => {
                 IndexSpec::node_unique_equality(NODE_LABEL, INDEX_PROPERTY)
             }
-            Self::EdgeEquality => IndexSpec::edge_equality(EDGE_LABEL, INDEX_PROPERTY),
+            Self::EdgeEquality { unique: false } => {
+                IndexSpec::edge_equality(EDGE_LABEL, INDEX_PROPERTY)
+            }
+            Self::EdgeEquality { unique: true } => {
+                IndexSpec::edge_unique_equality(EDGE_LABEL, INDEX_PROPERTY)
+            }
             Self::NodeRange { direction } => {
                 IndexSpec::node_range_with_direction(NODE_LABEL, INDEX_PROPERTY, direction)
             }
@@ -198,7 +204,7 @@ impl DeleteCase {
 
     fn control_properties(self) -> Vec<(&'static str, PropertyInput)> {
         let indexed_value = match self {
-            Self::NodeEquality { .. } | Self::EdgeEquality => PropertyInput::from("control"),
+            Self::NodeEquality { .. } | Self::EdgeEquality { .. } => PropertyInput::from("control"),
             Self::NodeRange { .. } | Self::EdgeRange { .. } => PropertyInput::from(7_i64),
             Self::NodeVector { .. } | Self::EdgeVector { .. } => {
                 let dimension = self
@@ -366,7 +372,7 @@ async fn control_ids(db: &HelixDB, case: DeleteCase) -> Vec<u64> {
                 )
                 .returning(["ids"]),
         ),
-        DeleteCase::EdgeEquality => QueryRequest::read(
+        DeleteCase::EdgeEquality { .. } => QueryRequest::read(
             batch::read_batch()
                 .var_as(
                     "ids",
@@ -633,14 +639,19 @@ async fn deletes_node_omitted_from_unique_equality_index() {
 
 #[tokio::test]
 async fn deletes_edge_omitted_from_equality_index() {
-    run_direct_delete_case(DeleteCase::EdgeEquality).await;
+    run_direct_delete_case(DeleteCase::EdgeEquality { unique: false }).await;
+}
+
+#[tokio::test]
+async fn deletes_edge_omitted_from_unique_equality_index() {
+    run_direct_delete_case(DeleteCase::EdgeEquality { unique: true }).await;
 }
 
 #[tokio::test]
 async fn deletes_indexed_node_and_edge_equality_members_through_disjoint_deltas() {
     for case in [
         DeleteCase::NodeEquality { unique: false },
-        DeleteCase::EdgeEquality,
+        DeleteCase::EdgeEquality { unique: false },
     ] {
         let db = HelixDB::open(HelixDbSource::InMemory {
             database: format!("production-index-delete-disjoint-{}", case.name()),
