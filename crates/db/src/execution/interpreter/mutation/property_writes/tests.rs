@@ -22,10 +22,9 @@ async fn pending_property_versions_coalesce_without_releasing_shared_index_owner
     )
     .unwrap();
     let retained_index_version = row.clone();
-    let writes = &mut scope.index_context.property_writes;
     let before = budget.available();
     let (result, allocated) = allocation_testing::observe(|| {
-        writes.stage(
+        scope.index_context.stage_property_row(
             &scope.txn,
             context.tenant_scope,
             entity,
@@ -40,8 +39,9 @@ async fn pending_property_versions_coalesce_without_releasing_shared_index_owner
     let replacement =
         CanonicalPropertyRow::new_with_budget(vec![Property::i64("small", 1)], Some(&budget))
             .unwrap();
-    writes
-        .stage(
+    scope
+        .index_context
+        .stage_property_row(
             &scope.txn,
             context.tenant_scope,
             entity,
@@ -61,8 +61,9 @@ async fn pending_property_versions_coalesce_without_releasing_shared_index_owner
         let row =
             CanonicalPropertyRow::new_with_budget(vec![Property::i64("small", 1)], Some(&budget))
                 .unwrap();
-        writes
-            .stage(
+        scope
+            .index_context
+            .stage_property_row(
                 &scope.txn,
                 context.tenant_scope,
                 entity,
@@ -77,9 +78,20 @@ async fn pending_property_versions_coalesce_without_releasing_shared_index_owner
             "overwrites do not accumulate ledger entries"
         );
     }
-    assert_eq!(writes.0.as_ref().unwrap().rows.len(), 1);
-    writes
-        .stage(
+    assert_eq!(
+        scope
+            .index_context
+            .pending_property_writes()
+            .0
+            .as_ref()
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    scope
+        .index_context
+        .stage_property_row(
             &scope.txn,
             context.tenant_scope,
             entity,
@@ -173,7 +185,7 @@ async fn pending_property_admission_precedes_backend_writes_and_survives_prepara
     let encoded = properties::Encoded::new(&prepared, &budget).unwrap();
     let full = budget.reserve(budget.available()).unwrap();
     let (result, allocation) = allocation_testing::observe(|| {
-        scope.index_context.property_writes.stage(
+        scope.index_context.stage_property_row(
             &scope.txn,
             scope_id,
             entity,
@@ -200,8 +212,7 @@ async fn pending_property_admission_precedes_backend_writes_and_survives_prepara
     .unwrap();
     scope
         .index_context
-        .property_writes
-        .stage(
+        .stage_property_row(
             &scope.txn,
             scope_id,
             entity,

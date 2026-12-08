@@ -11,8 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::utils::{ConfigError, ConfigResult};
 use crate::index_lifecycle::{
-    IndexElementKind, SubstringSource, ValidatedDynamicIndexDefinition,
-    ValidatedSubstringIndexDefinition,
+    SubstringSource, ValidatedDynamicIndexDefinition, ValidatedSubstringIndexDefinition,
 };
 use crate::search::vector::{
     CollisionThreshold, Connections, ConstructionBeamWidth, FailureProbability, Layer0Connections,
@@ -529,7 +528,7 @@ pub enum SecondaryIndexDefinition {
         label: String,
         /// Property name indexed for equality.
         property: String,
-        /// Whether one value may belong to at most one node.
+        /// Whether one value may belong to at most one node of the label.
         unique: bool,
     },
     /// Node range index.
@@ -541,12 +540,15 @@ pub enum SecondaryIndexDefinition {
         /// Physical ordering used by range rows.
         direction: RangeIndexDirection,
     },
-    /// Edge equality index.
+    /// Edge equality index, optionally unique.
     EdgeEquality {
         /// Edge label whose property values are indexed.
         label: String,
         /// Property name indexed for equality.
         property: String,
+        /// Whether one value may belong to at most one edge of the label,
+        /// across every pair of endpoints.
+        unique: bool,
     },
     /// Edge range index.
     EdgeRange {
@@ -618,6 +620,28 @@ impl SecondaryIndexDefinition {
         Ok(Self::EdgeEquality {
             label: parse_index_component("secondary index label", label)?,
             property: parse_index_component("secondary index property", property)?,
+            unique: false,
+        })
+    }
+
+    /// Create a unique edge equality index definition.
+    ///
+    /// ```
+    /// use db::config::SecondaryIndexDefinition;
+    ///
+    /// let definition = SecondaryIndexDefinition::edge_unique_equality("PAID", "event_id").unwrap();
+    /// assert!(definition.unique());
+    /// assert!(definition.is_edge());
+    /// assert!(!SecondaryIndexDefinition::edge_equality("PAID", "event_id").unwrap().unique());
+    /// ```
+    pub fn edge_unique_equality(
+        label: impl Into<String>,
+        property: impl Into<String>,
+    ) -> ConfigResult<Self> {
+        Ok(Self::EdgeEquality {
+            label: parse_index_component("secondary index label", label)?,
+            property: parse_index_component("secondary index property", property)?,
+            unique: true,
         })
     }
 
@@ -686,8 +710,8 @@ impl SecondaryIndexDefinition {
     /// Whether this equality index enforces uniqueness for supported non-null values.
     pub const fn unique(&self) -> bool {
         match self {
-            Self::NodeEquality { unique, .. } => *unique,
-            Self::NodeRange { .. } | Self::EdgeEquality { .. } | Self::EdgeRange { .. } => false,
+            Self::NodeEquality { unique, .. } | Self::EdgeEquality { unique, .. } => *unique,
+            Self::NodeRange { .. } | Self::EdgeRange { .. } => false,
         }
     }
 
@@ -707,16 +731,6 @@ impl SecondaryIndexDefinition {
     /// Return a human-readable name for the scoped property.
     pub fn display_scope(&self) -> String {
         format!("{}.{}", self.label(), self.property())
-    }
-
-    /// Whether this definition is a node equality index.
-    pub fn is_node_equality(&self) -> bool {
-        matches!(self, Self::NodeEquality { .. })
-    }
-
-    /// Whether this definition is a unique node equality index.
-    pub fn is_unique_node_equality(&self) -> bool {
-        matches!(self, Self::NodeEquality { unique: true, .. })
     }
 
     /// Whether this definition applies to node properties.
@@ -768,7 +782,7 @@ pub(crate) struct RuntimeIndexCatalog {
     node_range: HashSet<catalog::ScopedPropertyDirectionKey>,
 
     /// Edge equality indexes keyed by `(label, property)`.
-    edge_equality: HashSet<catalog::ScopedPropertyKey>,
+    edge_equality: HashMap<catalog::ScopedPropertyKey, catalog::IndexUniqueness>,
 
     /// Edge range indexes keyed by `(label, property, direction)`.
     edge_range: HashSet<catalog::ScopedPropertyDirectionKey>,
@@ -789,7 +803,7 @@ impl RuntimeIndexCatalog {
         Self {
             node_equality: HashMap::new(),
             node_range: HashSet::new(),
-            edge_equality: HashSet::new(),
+            edge_equality: HashMap::new(),
             edge_range: HashSet::new(),
             vector_indexes: Vec::new(),
             text_indexes: Vec::new(),
@@ -832,6 +846,11 @@ impl RuntimeIndexCatalog {
         match definition {
             ValidatedDynamicIndexDefinition::Secondary(definition) => {
                 let definition = definition.to_runtime();
+                let uniqueness = if definition.unique() {
+                    catalog::IndexUniqueness::Unique
+                } else {
+                    catalog::IndexUniqueness::NonUnique
+                };
                 match (
                     definition.element_type(),
                     definition.kind(),
@@ -844,11 +863,6 @@ impl RuntimeIndexCatalog {
                     ) => {
                         let key = scoped_property_key(definition.label(), definition.property())
                             .expect("validated node equality index has a typed key");
-                        let uniqueness = if definition.unique() {
-                            catalog::IndexUniqueness::Unique
-                        } else {
-                            catalog::IndexUniqueness::NonUnique
-                        };
                         self.node_equality.insert(key, uniqueness);
                     }
                     (SecondaryIndexElementType::Node, SecondaryIndexKind::Range, direction) => {
@@ -867,7 +881,7 @@ impl RuntimeIndexCatalog {
                     ) => {
                         let key = scoped_property_key(definition.label(), definition.property())
                             .expect("validated edge equality index has a typed key");
-                        self.edge_equality.insert(key);
+                        self.edge_equality.insert(key, uniqueness);
                     }
                     (SecondaryIndexElementType::Edge, SecondaryIndexKind::Range, direction) => {
                         let key = scoped_property_direction_key(
@@ -928,12 +942,13 @@ impl RuntimeIndexCatalog {
             }));
         snapshot
             .edge_eq
-            .extend(self.edge_equality.iter().map(|key| {
+            .extend(self.edge_equality.iter().map(|(key, uniqueness)| {
                 (
                     key.clone(),
                     catalog::EdgeEqualityIndexMeta::new(ir::NonEmptyString::from_prefixed_display(
                         "edge_eq:", key,
-                    )),
+                    ))
+                    .with_uniqueness(*uniqueness),
                 )
             }));
         snapshot
@@ -991,10 +1006,7 @@ impl RuntimeIndexCatalog {
             .substring
             .extend(self.substring_indexes.iter().filter_map(|definition| {
                 let key = catalog::SubstringIndexKey::try_new(
-                    match definition.element_kind() {
-                        IndexElementKind::Node => catalog::ElementKind::Node,
-                        IndexElementKind::Edge => catalog::ElementKind::Edge,
-                    },
+                    definition.element_kind().into(),
                     definition.label().as_str(),
                     match definition.source() {
                         SubstringSource::Property(property) => catalog::SubstringSource::Property(

@@ -311,7 +311,7 @@ to address the failure. Each code has one HTTP status at every boundary, except
 | `node_not_found` | A requested node does not exist. | 404 | After fixing state or ID | Yes |
 | `edge_not_found` | A requested edge does not exist. | 404 | After fixing state or endpoints | Yes |
 | `invalid_vector_configuration` | Vector index configuration is invalid. | 400 | After fixing configuration | Yes |
-| `unique_constraint_violation` | A unique index already owns the requested value. | 409 | After choosing a unique value | Yes |
+| `unique_constraint_violation` | A unique index already holds the value for another node or edge. | 409 | After choosing a unique value | Yes |
 | `unsupported_unique_index_value_type` | A unique index does not support the value type. | 400 | After changing the value | Yes |
 | `invalid_vector_dimension` | A vector has the wrong dimension. | 400 | After fixing the vector | Yes |
 | `invalid_vector_component` | A vector contains a non-finite component. | 400 | After fixing the vector | Yes |

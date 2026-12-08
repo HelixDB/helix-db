@@ -34,8 +34,8 @@ use super::{
     NoCursorProgress, OperationCounters, PhysicalGeneration, PrefixScanProgress,
     SecondaryBuildProgress, SecondaryBuildStage, SecondaryCleanupProgress, SourceScanProgress,
     TextBuildProgress, TextBuildStage, TextCleanupProgress, ValidatedDynamicIndexDefinition,
-    VectorBuildProgress, VectorBuildStage, VectorCleanupProgress, VectorGenerationDescriptor,
-    VectorPhysicalIndexId,
+    ValidatedSecondaryIndexDefinition, VectorBuildProgress, VectorBuildStage,
+    VectorCleanupProgress, VectorGenerationDescriptor, VectorPhysicalIndexId,
 };
 
 /// Valid initial BUILD checkpoint supplied by a family source scanner.
@@ -327,8 +327,23 @@ async fn create_index_operation_in_transaction_with_physical(
         },
     };
 
-    if matches!(definition, ValidatedDynamicIndexDefinition::Substring(_)) {
-        admit_substring_indexes(&transaction).await?;
+    match &definition {
+        ValidatedDynamicIndexDefinition::Substring(_) => {
+            admit_storage_version(&transaction, IndexStorageVersion::SUBSTRING_INDEXES).await?;
+        }
+        ValidatedDynamicIndexDefinition::Secondary(
+            ValidatedSecondaryIndexDefinition::EdgeEquality { unique: true, .. },
+        ) => {
+            admit_storage_version(&transaction, IndexStorageVersion::EDGE_UNIQUE_EQUALITY).await?;
+        }
+        ValidatedDynamicIndexDefinition::Secondary(
+            ValidatedSecondaryIndexDefinition::EdgeEquality { unique: false, .. }
+            | ValidatedSecondaryIndexDefinition::NodeEquality { .. }
+            | ValidatedSecondaryIndexDefinition::NodeRange { .. }
+            | ValidatedSecondaryIndexDefinition::EdgeRange { .. },
+        )
+        | ValidatedDynamicIndexDefinition::Vector(_)
+        | ValidatedDynamicIndexDefinition::Text(_) => {}
     }
     let operation_id = super::repository::allocate_operation_id(&transaction, scope).await?;
     let physical =
@@ -392,17 +407,26 @@ async fn create_index_operation_in_transaction_with_physical(
     })
 }
 
-/// Raises the store to [`IndexStorageVersion::SUBSTRING_INDEXES`] in the
-/// transaction that writes a substring index record.
+/// Raises the store to `target` in the transaction that writes the first
+/// index record needing it: [`IndexStorageVersion::SUBSTRING_INDEXES`] for a
+/// substring index, [`IndexStorageVersion::EDGE_UNIQUE_EQUALITY`] for a
+/// unique edge equality index.
 ///
 /// The marker read is conflict-tracked, so concurrent first creates
-/// serialise: the later commit conflicts, and a retry finds version 9 and
-/// writes nothing. Only stores at
-/// [`IndexStorageVersion::DROPPED_GENERATIONS`] move: version 9 includes
-/// version 8, which only a migration-authorized open admits.
-async fn admit_substring_indexes(transaction: &DbTransaction) -> Result<()> {
+/// serialise: the later commit conflicts, and a retry finds `target` (or a
+/// later version, which includes it) and writes nothing. Only stores at
+/// [`IndexStorageVersion::DROPPED_GENERATIONS`] or later move: every target
+/// includes version 8, which only a migration-authorized open admits.
+async fn admit_storage_version(
+    transaction: &DbTransaction,
+    target: IndexStorageVersion,
+) -> Result<()> {
+    assert!(
+        target > IndexStorageVersion::DROPPED_GENERATIONS,
+        "only versions above 8 are admitted by an index create"
+    );
     let version = crate::migrations::startup::storage_version(transaction).await?;
-    if version >= IndexStorageVersion::SUBSTRING_INDEXES {
+    if version >= target {
         return Ok(());
     }
     if version < IndexStorageVersion::DROPPED_GENERATIONS {
@@ -419,9 +443,7 @@ async fn admit_substring_indexes(transaction: &DbTransaction) -> Result<()> {
             kind: GlobalKey::StorageVersion,
         }
         .to_bytes(),
-        encode_metadata_value(&IndexV2MetadataValue::StorageVersion(
-            IndexStorageVersion::SUBSTRING_INDEXES,
-        )),
+        encode_metadata_value(&IndexV2MetadataValue::StorageVersion(target)),
     )?;
     Ok(())
 }
@@ -1140,6 +1162,135 @@ mod tests {
             storage_version(&db).await,
             IndexStorageVersion::SUBSTRING_INDEXES
         );
+        db.close().await.expect("database closes");
+    }
+
+    /// Version 10 is written only by the transaction that creates a unique
+    /// edge equality index, over version 8 or 9; every other secondary shape
+    /// leaves the store where it was, so it can still roll back.
+    #[tokio::test]
+    async fn unique_edge_creates_admit_version_ten_in_their_own_commit() {
+        let db = test_db("lifecycle-edge-unique-version").await;
+        let scope = DataScope::LegacyUnscoped;
+        let create = |definition: SecondaryIndexDefinition| {
+            create_index_operation_from_current_source(
+                &db,
+                scope,
+                ValidatedDynamicIndexDefinition::try_from(definition)
+                    .expect("validated secondary definition"),
+                helix_planner::ir::IndexCreateMode::ErrorIfExists,
+            )
+        };
+        let edge_unique = |label: &str| {
+            SecondaryIndexDefinition::edge_unique_equality(label, "eventId")
+                .expect("unique edge definition")
+        };
+
+        // A store its writer has not admitted to version 8 refuses, and the
+        // refused create writes nothing.
+        let before = storage_version(&db).await;
+        assert!(before < IndexStorageVersion::DROPPED_GENERATIONS);
+        let refused = create(edge_unique("EARLY")).await.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                HelixDbError::WriterMigrationRequired {
+                    requirement: crate::error::WriterMigrationRequirement::StorageVersion {
+                        found,
+                        target,
+                    },
+                } if found == before.get() && target == IndexStorageVersion::DROPPED_GENERATIONS.get()
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(storage_version(&db).await, before);
+
+        crate::index_lifecycle::dropped::admit_fixture(&db).await;
+        // Non-unique edge equality and unique node equality leave version 8.
+        for definition in [
+            SecondaryIndexDefinition::edge_equality("PAID", "eventId").expect("edge definition"),
+            SecondaryIndexDefinition::node_unique_equality("Account", "email")
+                .expect("node unique definition"),
+        ] {
+            create(definition).await.expect("secondary create commits");
+            assert_eq!(
+                storage_version(&db).await,
+                IndexStorageVersion::DROPPED_GENERATIONS
+            );
+        }
+
+        // The first unique edge create raises version 8 to 10 in its own commit.
+        let receipt = create(edge_unique("FIRST"))
+            .await
+            .expect("the first unique edge create commits");
+        let IndexDdlReceipt::Accepted { operation_id, .. } = receipt else {
+            panic!("a new unique edge index is accepted: {receipt:?}");
+        };
+        assert_eq!(
+            storage_version(&db).await,
+            IndexStorageVersion::EDGE_UNIQUE_EQUALITY
+        );
+        let operation = outbox::read_operation(&db, scope, operation_id)
+            .await
+            .unwrap()
+            .expect("the build operation committed with the marker");
+        assert_eq!(
+            operation.identity(),
+            &ValidatedDynamicIndexDefinition::try_from(edge_unique("FIRST"))
+                .unwrap()
+                .identity()
+        );
+        // Version 10 includes version 9: a substring create writes nothing.
+        create_index_operation(
+            &db,
+            scope,
+            substring("After"),
+            helix_planner::ir::IndexCreateMode::ErrorIfExists,
+            initial_progress(scope, &substring("After")),
+        )
+        .await
+        .expect("a substring create commits at version 10");
+        assert_eq!(
+            storage_version(&db).await,
+            IndexStorageVersion::EDGE_UNIQUE_EQUALITY
+        );
+        db.close().await.expect("database closes");
+
+        // A store already at version 9 moves to 10 on its first unique edge
+        // index, and a later one writes nothing.
+        let db = test_db("lifecycle-edge-unique-version-from-nine").await;
+        crate::index_lifecycle::dropped::admit_fixture(&db).await;
+        create_index_operation(
+            &db,
+            scope,
+            substring("Before"),
+            helix_planner::ir::IndexCreateMode::ErrorIfExists,
+            initial_progress(scope, &substring("Before")),
+        )
+        .await
+        .expect("a substring create commits");
+        assert_eq!(
+            storage_version(&db).await,
+            IndexStorageVersion::SUBSTRING_INDEXES
+        );
+        let create = |definition: SecondaryIndexDefinition| {
+            create_index_operation_from_current_source(
+                &db,
+                scope,
+                ValidatedDynamicIndexDefinition::try_from(definition)
+                    .expect("validated secondary definition"),
+                helix_planner::ir::IndexCreateMode::ErrorIfExists,
+            )
+        };
+        for label in ["FIRST", "SECOND"] {
+            create(edge_unique(label))
+                .await
+                .expect("a unique edge create commits");
+            assert_eq!(
+                storage_version(&db).await,
+                IndexStorageVersion::EDGE_UNIQUE_EQUALITY
+            );
+        }
         db.close().await.expect("database closes");
     }
 

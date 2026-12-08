@@ -48,5 +48,30 @@ fn node_source_is_duplicate_free(source: &ir::NodeAccessPlan) -> bool {
 
 fn edge_access_distinct_is_noop(source: &ir::EdgeAccessSourcePlan) -> bool {
     edge_source_hard_cardinality_upper_bound(source).is_some_and(|upper| upper <= 1)
-        || matches!(source.as_ref(), ir::EdgeAccessPlan::PointIds { .. })
+        || edge_source_is_duplicate_free(source.as_ref())
+}
+
+/// The edge counterpart of [`node_source_is_duplicate_free`]: point IDs, a
+/// unique lookup and any intersection with one yield each edge at most once.
+fn edge_source_is_duplicate_free(source: &ir::EdgeAccessPlan) -> bool {
+    match source {
+        ir::EdgeAccessPlan::Empty | ir::EdgeAccessPlan::PointIds { .. } => true,
+        ir::EdgeAccessPlan::EqualityIndex { index, .. } => {
+            matches!(index.uniqueness, catalog::IndexUniqueness::Unique)
+        }
+        ir::EdgeAccessPlan::Intersect(plans) => plans
+            .iter()
+            .any(|plan| edge_source_is_duplicate_free(plan.as_ref())),
+        ir::EdgeAccessPlan::FromParam { .. }
+        | ir::EdgeAccessPlan::FromVar { .. }
+        | ir::EdgeAccessPlan::AllScan
+        | ir::EdgeAccessPlan::LabelScan { .. }
+        | ir::EdgeAccessPlan::RangeIndex { .. }
+        | ir::EdgeAccessPlan::VectorSearch { .. }
+        | ir::EdgeAccessPlan::TextSearch { .. }
+        | ir::EdgeAccessPlan::Union(_)
+        | ir::EdgeAccessPlan::ScanThenFilter { .. }
+        | ir::EdgeAccessPlan::SubstringFilter(_)
+        | ir::EdgeAccessPlan::BranchResidualUnion(_) => false,
+    }
 }

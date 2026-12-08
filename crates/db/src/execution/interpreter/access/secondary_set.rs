@@ -358,6 +358,8 @@ impl<'db> ExecutionContext<'db> {
             }
             exec::ExecEdgeSecondarySetPlan::Empty
             | exec::ExecEdgeSecondarySetPlan::Bitmap(_)
+            | exec::ExecEdgeSecondarySetPlan::UniqueUnion { .. }
+            | exec::ExecEdgeSecondarySetPlan::Unique { .. }
             | exec::ExecEdgeSecondarySetPlan::AuthoritativeScan(
                 exec::ExecEdgeAuthoritativeScanPredicate::Predicate(_),
             )
@@ -701,6 +703,36 @@ impl<'db> ExecutionContext<'db> {
                     .edge_bitmap(bitmap, reads)
                     .await
                     .map(SecondaryIds::Unordered),
+                exec::ExecEdgeSecondarySetPlan::UniqueUnion { index, key, values } => {
+                    super::super::count::validate_edge_equality_index(
+                        &index.metadata().index_id,
+                        key,
+                    )?;
+                    let values = super::super::count::literal::Batch::new(
+                        values.as_ref(),
+                        self.row_memory.as_ref(),
+                    )?;
+                    let ids = self
+                        .lookup_managed_equality_batch(
+                            crate::index_lifecycle::IndexElementKind::Edge,
+                            key,
+                            &values,
+                            true,
+                        )
+                        .await?;
+                    self.check_execution_deadline()?;
+                    Ok(SecondaryIds::Unordered(ids))
+                }
+                exec::ExecEdgeSecondarySetPlan::Unique {
+                    lookup,
+                    verification,
+                } => {
+                    let read = self.verified_edge_unique_owner(lookup, verification);
+                    Ok(SecondaryIds::Unordered(match read.await? {
+                        Some(id) => bitmap::Bitmap::singleton(id, self.row_memory.as_ref())?,
+                        None => bitmap::Bitmap::empty(self.row_memory.as_ref())?,
+                    }))
+                }
                 exec::ExecEdgeSecondarySetPlan::AuthoritativeScan(
                     exec::ExecEdgeAuthoritativeScanPredicate::NullEquality { key },
                 ) => self
