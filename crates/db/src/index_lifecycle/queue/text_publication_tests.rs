@@ -1071,9 +1071,7 @@ async fn text_publication_keeps_its_queue_after_a_conflict_and_rereads_after_an_
     let narrow = publisher_with_limits(
         &db,
         batch_limits(1, 32_768),
-        DbConfig::new()
-            .search_index_backfill()
-            .active_text_mutation(),
+        super::tests::text_limits(batch_limits(1, 32_768)),
     );
     let reads = || narrow.metrics().queue_reads.load(Ordering::Relaxed);
     let retained = || db.index_queue_store().retained().retained_bytes();
@@ -1089,11 +1087,11 @@ async fn text_publication_keeps_its_queue_after_a_conflict_and_rereads_after_an_
     assert_eq!(narrow.metrics().commit_conflicts.load(Ordering::Relaxed), 1);
     assert_eq!((reads(), retained()), (1, queued_bytes));
     assert_eq!(queued_operations().await, 3, "nothing was acknowledged");
-    let mut published = 0;
+    let mut published = Vec::new();
     loop {
         match narrow.publish_once(target).await.unwrap() {
             PublicationOutcome::Empty => break,
-            PublicationOutcome::Published { operations, .. } => published += operations,
+            PublicationOutcome::Published { operations, .. } => published.push(operations),
             outcome @ (PublicationOutcome::Discarded { .. }
             | PublicationOutcome::Deferred
             | PublicationOutcome::Retry
@@ -1102,7 +1100,11 @@ async fn text_publication_keeps_its_queue_after_a_conflict_and_rereads_after_an_
             | PublicationOutcome::Stalled) => panic!("publication stalled: {outcome:?}"),
         }
     }
-    assert_eq!(published, 3);
+    assert_eq!(
+        published,
+        [1, 1, 1],
+        "the add and each rewrite commit separately, in queue order"
+    );
     assert_eq!(
         reads(),
         2,
