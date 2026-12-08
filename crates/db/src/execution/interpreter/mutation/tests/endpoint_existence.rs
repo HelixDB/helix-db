@@ -279,6 +279,46 @@ async fn recorded_answers_keep_the_concurrent_race_outcomes() {
     }
 }
 
+/// A write to a node forgets its recorded answer and the commit dependency
+/// that answer would have taken, but the write itself keeps the race: a
+/// concurrent delete or relabel of the node aborts the transaction.
+#[tokio::test]
+async fn a_forgotten_answer_still_conflicts_through_the_write() {
+    for relabel in [false, true] {
+        let db = test_support::open_db("endpoint-existence-forgotten").await;
+        let target = test_support::add_user(&db, "target").await;
+        let set = |property: &str, value: &str| exec::ExecMutationPlan::SetProperty {
+            name: name(property),
+            value: ir::PropertyInputPlan::Value(PropertyValue::from(value)),
+        };
+        let mut writer = request(&db);
+        writer.enable_request_write_scope().await.unwrap();
+        // An answer no adjacency merge covers, then a write that forgets it.
+        writer.node_rows(vec![target]).await.unwrap();
+        writer
+            .execute_mutation(bound(target), &set("touched", "yes"))
+            .await
+            .unwrap();
+
+        let mut other = request(&db);
+        other.enable_request_write_scope().await.unwrap();
+        if relabel {
+            other
+                .execute_mutation(bound(target), &set("$label", "Note"))
+                .await
+                .unwrap();
+        } else {
+            delete_in(&mut other, target).await;
+        }
+        other.commit_request_write_scope().await.unwrap();
+
+        let error = writer.commit_request_write_scope().await.unwrap_err();
+        assert!(is_conflict(&error), "relabel={relabel}: {error:?}");
+        drop((writer, other));
+        db.close().await.unwrap();
+    }
+}
+
 /// Answers belong to one transaction, which belongs to one tenant scope: the
 /// same ID read in another scope is read again and judged there.
 #[tokio::test]
