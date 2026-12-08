@@ -20,10 +20,17 @@ use crate::encoding::v2::keys::metadata;
 use crate::encoding::v2::values::id_allocation::IdAllocationWatermarkValue;
 
 /// Default number of IDs to lease at a time.
-pub const DEFAULT_LEASE_SIZE: u64 = 10_000;
+///
+/// Each extension is a durable write, so a lease must outlast many WAL
+/// flushes at full ingest rate: with 10,000 IDs, concurrent bulk inserts
+/// claimed past the lease and waited for the extension in the foreground,
+/// capping them near 50,000 rows a second on S3 (about 300,000 with this
+/// lease). IDs are 64-bit, so the up to one lease a writer leaves unused
+/// when it closes costs nothing.
+pub const DEFAULT_LEASE_SIZE: u64 = 1_000_000;
 
 /// Default remaining-ID threshold for starting a proactive lease refill.
-pub const DEFAULT_LEASE_REFILL_THRESHOLD: u64 = 5_000;
+pub const DEFAULT_LEASE_REFILL_THRESHOLD: u64 = DEFAULT_LEASE_SIZE / 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

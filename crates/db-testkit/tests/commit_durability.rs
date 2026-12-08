@@ -14,7 +14,7 @@ use db::query_service::{HelixQueryService, QueryMode, QueryResponse, QueryServic
 use db::HelixDB;
 use helix_ast::batch;
 use helix_ast::index::IndexSpec;
-use helix_ast::query::QueryRequest;
+use helix_ast::query::{QueryRequest, QueryValue};
 use helix_ast::traversal;
 use helix_ast::value::PropertyInput;
 use helix_db_testkit::gated_wal::GatedWalStore;
@@ -601,6 +601,41 @@ async fn first_insert_waits_for_its_durable_id_lease() {
     .await;
     store.release();
     insert.await.expect("first insert applies");
+    db.close().await.unwrap();
+}
+
+/// One lease covers a bulk insert far larger than a request batch: claiming
+/// past the lease would wait for a durable extension in any mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bulk_insert_within_the_default_lease_does_not_wait_for_an_upload() {
+    let store = Arc::new(GatedWalStore::default());
+    let db = open_leased(&store).await;
+    // Twice the former 10,000-ID lease, well inside the current one.
+    let items = (0..20_000)
+        .map(|item| {
+            QueryValue::Object(std::collections::BTreeMap::from([(
+                "name".to_owned(),
+                QueryValue::String(format!("user-{item}")),
+            )]))
+        })
+        .collect();
+    let bulk = QueryRequest::write(
+        batch::write_batch()
+            .for_each_param(
+                "items",
+                batch::write_batch().var_as(
+                    "user",
+                    traversal::g().add_n("User", vec![("name", PropertyInput::param("name"))]),
+                ),
+            )
+            .returning(Vec::<String>::new()),
+    )
+    .with_parameter_value("items", QueryValue::Array(items));
+
+    store.hold();
+    execute(&db, bulk, QueryMode::ExecuteWithoutDurableWait).await;
+    assert_eq!(node_count(&db).await, 20_000);
+    store.release();
     db.close().await.unwrap();
 }
 
