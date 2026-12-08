@@ -1648,13 +1648,23 @@ async fn wait_until(why: &str, mut ready: impl FnMut() -> bool) {
 
 /// Health responses over both transports count the entities the index worker
 /// holds back, here a document indexed under doubled limits that no
-/// publication under today's limits can replace with the one queued for it,
-/// without naming any: the health routes are unauthenticated.
+/// publication under the vector-sized text batch can replace with the one
+/// queued for it, without naming any: the health routes are unauthenticated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn health_counts_the_index_entities_the_worker_holds_back() {
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let defaults = db::config::SearchIndexBackfillLimits::default();
     let batch = defaults.batch();
+    // `try_new` gives text the same batch as vectors, far below the default
+    // text batch, so the document below fits the doubled limits and its
+    // replacement does not fit these.
+    let narrow = db::config::SearchIndexBackfillLimits::try_new(
+        batch,
+        defaults.edge_property_read_batch(),
+        defaults.text_artifacts(),
+        defaults.text_compaction(),
+    )
+    .unwrap();
     let doubled = db::config::SearchIndexBackfillLimits::try_new(
         db::config::SearchIndexBatchLimits::try_new(
             batch.max_entities(),
@@ -1737,9 +1747,13 @@ async fn health_counts_the_index_entities_the_worker_holds_back() {
     db.close().await.unwrap();
 
     let db = Arc::new(
-        HelixDB::open_with_object_store_and_config("health-blocked", store, db::DbConfig::new())
-            .await
-            .unwrap(),
+        HelixDB::open_with_object_store_and_config(
+            "health-blocked",
+            store,
+            db::DbConfig::new().with_search_index_backfill_limits(narrow),
+        )
+        .await
+        .unwrap(),
     );
     write_retrying(&db, || {
         QueryRequest::write(

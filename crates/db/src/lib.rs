@@ -2216,7 +2216,7 @@ impl HelixDB {
             text_driver;
         let text_capability = index_lifecycle::worker::IndexFamilyCapability::new(
             text_operation_driver,
-            config.db().search_index_backfill().batch(),
+            config.db().search_index_backfill().text_batch(),
             automatic_scheduling,
         );
         let secondary_capability = index_lifecycle::worker::IndexFamilyCapability::new(

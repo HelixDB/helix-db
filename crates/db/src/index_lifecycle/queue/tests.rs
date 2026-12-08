@@ -166,6 +166,16 @@ pub(super) async fn add_doc(db: &HelixDB, embedding: Vec<f32>, body: &str) -> cr
         .expect("created node id"))
 }
 
+/// The default text limits with `batch` in place of the text batch, so text
+/// and substring epochs are bounded as narrowly as a test's vector ones.
+pub(super) fn text_limits(batch: SearchIndexBatchLimits) -> ActiveTextMutationLimits {
+    DbConfig::new()
+        .search_index_backfill()
+        .try_with_text_batch(batch)
+        .expect("the batch fits the default text limits")
+        .active_text_mutation()
+}
+
 /// A publisher over `db`'s storage and caches with its own limits and schedule.
 ///
 /// It shares the writer publisher's planning cache, as every publisher of one

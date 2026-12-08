@@ -399,6 +399,8 @@ pub(crate) struct QueuePublisher {
     store: Arc<QueueStore>,
     scope_gates: Arc<IndexScopeGates>,
     vector: VectorPublicationResources,
+    /// Vector and discard batch limits; text and substring epochs take
+    /// theirs from `text`.
     limits: SearchIndexBatchLimits,
     text: TextPublicationResources,
     /// Schedules of targets with outstanding work, or whose last attempt
@@ -815,7 +817,7 @@ impl QueuePublisher {
                 PublicationOutcome::Published { .. } | PublicationOutcome::Discarded { .. }
             );
         let mut schedules = self.schedules.lock();
-        let default_limit = self.limits.max_entities().get();
+        let default_limit = self.text.limits.max_entities().get();
         if drained {
             forget_expired_lingers(&mut schedules, Instant::now());
             let removed = schedules.remove(&target);
@@ -1384,7 +1386,7 @@ impl QueuePublisher {
         self.schedules
             .lock()
             .entry(target)
-            .or_insert_with(|| TargetSchedule::new(self.limits.max_entities().get()))
+            .or_insert_with(|| TargetSchedule::new(self.text.limits.max_entities().get()))
             .last_vector_commit = Some(commit);
         // Fences are taken only once nothing but the commit remains, so an
         // early return never leaves one outstanding. The fenced commit
@@ -1499,7 +1501,7 @@ impl QueuePublisher {
                 .iter()
                 .find(|(drained, _)| *drained == target)
                 .map(|(_, commit)| *commit),
-            ..TargetSchedule::new(self.limits.max_entities().get())
+            ..TargetSchedule::new(self.text.limits.max_entities().get())
         })
     }
 
@@ -1591,7 +1593,7 @@ impl QueuePublisher {
         let mut schedules = self.schedules.lock();
         let schedule = schedules
             .entry(target)
-            .or_insert_with(|| TargetSchedule::new(self.limits.max_entities().get()));
+            .or_insert_with(|| TargetSchedule::new(self.text.limits.max_entities().get()));
         // A held entity is only ever selected alone, as a repair.
         let repair = match selection {
             [only] => schedule.held.get(&only.entity).map(|hold| (only, *hold)),
@@ -1711,7 +1713,7 @@ impl QueuePublisher {
         let mut schedules = self.schedules.lock();
         let schedule = schedules
             .entry(target)
-            .or_insert_with(|| TargetSchedule::new(self.limits.max_entities().get()));
+            .or_insert_with(|| TargetSchedule::new(self.text.limits.max_entities().get()));
         let [only] = failed else {
             debug_assert!(failed.len() > 1, "an attempt selects at least one entity");
             schedule.entity_limit = failed.len() / 2;
@@ -1806,7 +1808,7 @@ impl QueuePublisher {
         let mut schedules = self.schedules.lock();
         let schedule = schedules
             .entry(target)
-            .or_insert_with(|| TargetSchedule::new(self.limits.max_entities().get()));
+            .or_insert_with(|| TargetSchedule::new(self.text.limits.max_entities().get()));
         for selected in selection {
             let (false, Some(acknowledged)) =
                 (selected.superseding.is_empty(), selected.operations.last())
@@ -1855,7 +1857,7 @@ impl QueuePublisher {
             entity_limit.min(self.text.limits.max_entities().get()),
             operation_limit,
             capacity,
-            self.limits.max_input_bytes().get(),
+            self.text.limits.max_batch_input_bytes().get(),
         );
         if selection.is_empty() {
             return Ok(PublicationOutcome::Stalled);
@@ -2000,7 +2002,7 @@ impl QueuePublisher {
             entity_limit.min(self.text.limits.max_entities().get()),
             operation_limit,
             capacity,
-            self.limits.max_input_bytes().get(),
+            self.text.limits.max_batch_input_bytes().get(),
         );
         if selection.is_empty() {
             return Ok(PublicationOutcome::Stalled);
@@ -2037,7 +2039,7 @@ impl QueuePublisher {
         .await?;
         let admitted = crate::index_lifecycle::text::active_batch::substring::admitted_prefix(
             &records,
-            self.limits.max_input_bytes().get(),
+            self.text.limits.max_batch_input_bytes().get(),
         )
         .get();
         selection.truncate(admitted);
@@ -2117,7 +2119,7 @@ impl QueuePublisher {
         // epoch queued since, has caught up: the next one waits, so writes
         // arriving meanwhile share its split. Otherwise the next follows at
         // once, so a backlog drains at the publisher's full rate.
-        let entity_limit = self.limits.max_entities().get();
+        let entity_limit = self.text.limits.max_entities().get();
         if took_every_entity
             && matches!(outcome, PublicationOutcome::Published { .. })
             && self.backlog.operations(target) < u64::try_from(entity_limit).unwrap_or(u64::MAX)

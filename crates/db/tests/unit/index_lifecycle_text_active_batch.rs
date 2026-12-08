@@ -626,7 +626,7 @@ fn document_admission_reserves_page_values_and_halves_every_allowance() {
     // Beneath an unbounded split ceiling, the lone split still has to fit the
     // retained-split budget.
     let unbounded_splits = crate::config::ActiveTextMutationLimits::unchecked_for_tests(
-        SearchIndexBackfillLimits::default().batch(),
+        SearchIndexBackfillLimits::default().text_batch(),
         limits.max_input_bytes(),
         std::num::NonZeroU64::MAX,
         limits.max_manifest_page_bytes(),
