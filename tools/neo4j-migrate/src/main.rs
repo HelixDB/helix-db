@@ -1,16 +1,19 @@
 //! `helix-neo4j-migrate`: live Neo4j to HelixDB migration.
 
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use helix_neo4j_migrate::cdc::ReplayConfig;
+use helix_neo4j_migrate::indexes;
 use helix_neo4j_migrate::migrate::{self, Options, Outcome};
 use helix_neo4j_migrate::model::LabelPolicy;
 use helix_neo4j_migrate::sink::{Sink, SinkConfig};
 use helix_neo4j_migrate::snapshot::Tuning;
 use helix_neo4j_migrate::source::{Source, SourceConfig};
+use helix_neo4j_migrate::state::IndexMirror;
 use helix_neo4j_migrate::stats::{self, Stats};
 use helix_neo4j_migrate::value::VectorPolicy;
 use helix_neo4j_migrate::verify;
@@ -92,8 +95,8 @@ struct Conn {
     /// Neo4j rows pulled per round trip. Each Bolt float costs about 56 bytes
     /// in memory, so with embeddings, memory is about fetch-size x vector
     /// size x 56 B x concurrency.
-    #[arg(long, env = "NEO4J_FETCH_SIZE", default_value_t = 200, global = true)]
-    fetch_size: usize,
+    #[arg(long, env = "NEO4J_FETCH_SIZE", default_value = "200", global = true)]
+    fetch_size: NonZeroUsize,
     /// Emit JSON logs.
     #[arg(long, env = "LOG_JSON", global = true)]
     log_json: bool,
@@ -113,25 +116,25 @@ enum Command {
     },
     /// Print the stored checkpoint.
     Status,
-    /// After cutover (source read-only, replay stopped): make mirrored
-    /// uniqueness constraints unique in Helix.
+    /// After cutover (source read-only, replay stopped): wait for mirrored
+    /// index builds, then make mirrored uniqueness constraints unique in Helix.
     Finalize,
 }
 
 #[derive(Args)]
 struct RunArgs {
     /// Parallel id ranges (and Neo4j sessions).
-    #[arg(long, env = "CONCURRENCY", default_value_t = 16)]
-    concurrency: usize,
+    #[arg(long, env = "CONCURRENCY", default_value = "16")]
+    concurrency: NonZeroUsize,
     /// Internal ids per range.
-    #[arg(long, env = "RANGE_SIZE", default_value_t = 20_000)]
-    range_size: u64,
+    #[arg(long, env = "RANGE_SIZE", default_value = "20000")]
+    range_size: NonZeroU64,
     /// Target request size in bytes (keep under 2 MiB for Helix Cloud).
-    #[arg(long, env = "BATCH_BYTES", default_value_t = 8 << 20)]
-    batch_bytes: usize,
+    #[arg(long, env = "BATCH_BYTES", default_value = "8388608")]
+    batch_bytes: NonZeroUsize,
     /// Most rows per request.
-    #[arg(long, env = "BATCH_ROWS", default_value_t = 2_000)]
-    batch_rows: usize,
+    #[arg(long, env = "BATCH_ROWS", default_value = "2000")]
+    batch_rows: NonZeroUsize,
     /// Skip waiting for WAL durability on snapshot writes (self-hosted only;
     /// checkpoints stay correct across Helix crashes). Replay is always durable.
     #[arg(long, env = "FAST_BULK")]
@@ -143,8 +146,8 @@ struct RunArgs {
     #[arg(long, env = "FOLLOW")]
     follow: bool,
     /// Most CDC events per replay transaction.
-    #[arg(long, env = "CDC_BATCH_EVENTS", default_value_t = 5_000)]
-    cdc_batch_events: usize,
+    #[arg(long, env = "CDC_BATCH_EVENTS", default_value = "5000")]
+    cdc_batch_events: NonZeroUsize,
     /// Start a new checkpoint into a Helix database that already holds
     /// migrated data (every range is reconciled instead of blindly written).
     #[arg(long, env = "ALLOW_EXISTING_DATA")]
@@ -172,7 +175,7 @@ async fn main() -> anyhow::Result<ExitCode> {
     }
     let conn = &cli.conn;
     let concurrency = match &cli.command {
-        Command::Run(args) => args.concurrency,
+        Command::Run(args) => args.concurrency.get(),
         Command::Verify { .. } | Command::Status | Command::Finalize => 4,
     };
     let sink = Sink::new(SinkConfig {
@@ -294,9 +297,17 @@ async fn main() -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Finalize => {
+            // Mirrored builds still running at cutover finish first (one
+            // blocked by source data is aborted): a building index cannot
+            // be dropped, and the app should not meet a blocked build.
+            let mirror = migrate::load_state(&sink, &conn.state_key)
+                .await?
+                .map_or(IndexMirror::Pending, |(state, _)| state.indexes);
+            let mut builds = tokio::task::JoinSet::new();
+            indexes::reattach(&sink, &mirror, &mut builds, indexes::WATCH_EVERY).await;
+            builds.join_all().await;
             let source = source().await?;
-            helix_neo4j_migrate::indexes::finalize(&sink, &source.discover().await?.indexes)
-                .await?;
+            indexes::finalize(&sink, &source.discover().await?.indexes).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Status => {
@@ -336,6 +347,55 @@ async fn main() -> anyhow::Result<ExitCode> {
                 }))?
             );
             Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cli_is_well_formed() {
+        <Cli as clap::CommandFactory>::command().debug_assert();
+    }
+
+    #[test]
+    fn tuning_defaults_parse() {
+        let Command::Run(args) = Cli::try_parse_from(["migrate", "run"]).unwrap().command else {
+            panic!("parsed another command");
+        };
+        assert_eq!(args.concurrency.get(), 16);
+        assert_eq!(args.range_size.get(), 20_000);
+        assert_eq!(args.batch_bytes.get(), 8 << 20);
+        assert_eq!(args.batch_rows.get(), 2_000);
+        assert_eq!(args.cdc_batch_events.get(), 5_000);
+        let cli = Cli::try_parse_from(["migrate", "run", "--fetch-size", "1"]).unwrap();
+        assert_eq!(cli.conn.fetch_size.get(), 1);
+    }
+
+    #[test]
+    fn zero_or_negative_tuning_values_are_refused_at_parse() {
+        for flag in [
+            "--concurrency",
+            "--range-size",
+            "--batch-bytes",
+            "--batch-rows",
+            "--cdc-batch-events",
+            "--fetch-size",
+        ] {
+            for value in ["0", "-1", "x"] {
+                let parsed = Cli::try_parse_from(["migrate", "run", &format!("{flag}={value}")]);
+                let Err(err) = parsed else {
+                    panic!("{flag} {value} parsed");
+                };
+                assert_eq!(
+                    err.kind(),
+                    clap::error::ErrorKind::ValueValidation,
+                    "{flag} {value}: {err}"
+                );
+            }
+            assert!(Cli::try_parse_from(["migrate", "run", flag, "1"]).is_ok());
         }
     }
 }

@@ -4,6 +4,7 @@
 //! (snapshot) or by planned steps (replay).
 
 use std::collections::BTreeMap;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,7 +21,10 @@ use crate::model::{Endpoint, LabelPolicy, NodeRecord, Properties, RelRecord, NEO
 use crate::requests::{self, Fence, Seen, Step};
 use crate::sink::{Idempotence, SendError, Sink, SinkConfig};
 use crate::snapshot::{self, Ctx, Kind, Probe, RangeSource, Rows, Tuning};
-use crate::state::{ChangeCapture, MigrationState, Phase, RangeProgress, FORMAT};
+use crate::source::SourceIndex;
+use crate::state::{
+    ChangeCapture, IndexMirror, MigrationState, MirroredBuild, Phase, RangeProgress, FORMAT,
+};
 use crate::stats::Stats;
 use crate::value::VectorPolicy;
 
@@ -171,11 +175,11 @@ fn state(node_ranges: u64) -> MigrationState {
         format: FORMAT,
         source_database_id: "db".into(),
         capture: ChangeCapture::Cdc { start: "C0".into() },
-        range_size: 10,
+        range_size: NonZeroU64::new(10).unwrap(),
         phase: Phase::Nodes,
-        nodes: RangeProgress::new(node_ranges * 10, 10),
-        rels: RangeProgress::new(node_ranges * 10, 10),
-        indexes_mirrored: false,
+        nodes: RangeProgress::new(node_ranges * 10, NonZeroU64::new(10).unwrap()),
+        rels: RangeProgress::new(node_ranges * 10, NonZeroU64::new(10).unwrap()),
+        indexes: IndexMirror::Pending,
         labels: policy(),
         vectors: VectorPolicy::new(0),
     }
@@ -722,9 +726,9 @@ fn ctx(sink: &Sink, fence: Fence, source: FakeSource, durable: bool) -> Arc<Ctx<
         policy: policy(),
         stats: Arc::new(Stats::default()),
         tuning: Tuning {
-            concurrency: 3,
-            batch_bytes: 8 << 20,
-            batch_rows: 4,
+            concurrency: NonZeroUsize::new(3).unwrap(),
+            batch_bytes: NonZeroUsize::new(8 << 20).unwrap(),
+            batch_rows: NonZeroUsize::new(4).unwrap(),
             durable,
             checkpoint_every: Duration::from_millis(50),
         },
@@ -915,7 +919,7 @@ async fn replay_target(name: &str) -> (Helix, Sink, Arc<Lease>) {
     let spec = IndexSpec::NodeVector {
         label: "Doc".into(),
         property: "embedding".into(),
-        dimension: std::num::NonZeroUsize::new(4).unwrap(),
+        dimension: NonZeroUsize::new(4).unwrap(),
         metric: helix_ast::prelude::VectorDistanceMetric::Cosine,
         tenant_property: None,
     };
@@ -1038,4 +1042,165 @@ async fn a_chunked_event_refused_in_an_early_chunk_is_dead_lettered_whole() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_chunked_event_refused_in_its_last_chunk_is_dead_lettered_whole() {
     chunked_event_is_dead_lettered("chunk-last", 1400).await;
+}
+
+// --- mirrored index builds ---------------------------------------------------
+
+fn doc_vector_index() -> SourceIndex {
+    SourceIndex::Vector {
+        label: "Doc".into(),
+        property: "embedding".into(),
+        dimensions: 4,
+        similarity: "cosine".into(),
+    }
+}
+
+async fn operation_status(sink: &Sink, operation_id: &str) -> String {
+    let response = sink
+        .send(&requests::index_operation(operation_id), false)
+        .await
+        .unwrap();
+    indexes::find_str(&response, "status")
+        .unwrap_or_else(|| panic!("no status in {response}"))
+        .to_string()
+}
+
+/// Poll until the operation reaches `status`.
+async fn await_status(sink: &Sink, operation_id: &str, status: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let current = operation_status(sink, operation_id).await;
+        if current == status {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "operation {operation_id} is {current}, never {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Write Doc nodes with vectors of these lengths (no vector index yet, so
+/// every length is accepted).
+async fn write_docs(sink: &Sink, lease: &Lease, dims: &[usize]) {
+    let fence = lease.fence();
+    let stats = Stats::default();
+    let applier = Applier {
+        sink,
+        fence: &fence,
+        stats: &stats,
+    };
+    let events: Vec<Pending> = dims
+        .iter()
+        .enumerate()
+        .map(|(i, &dims)| Pending {
+            cursor: format!("C{i}"),
+            steps: vec![doc_upsert(i, dims)],
+        })
+        .collect();
+    applier.flush(&events).await.unwrap();
+}
+
+/// A run mirrors a vector index that source data blocks, checkpoints the
+/// build and dies before its watcher looks. The restarted run's checkpoint
+/// still names the build: re-attaching aborts it before replay resumes, and
+/// its watch ends once the abort finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_reattaches_to_a_blocked_mirrored_build_and_aborts_it() {
+    let helix = Helix::start("mirror-blocked").await;
+    let (sink, lease) = leased(&helix, &["Doc"], &[]).await;
+    write_docs(&sink, &lease, &[4, 3]).await;
+
+    let builds = indexes::mirror(&sink, &[doc_vector_index()]).await.unwrap();
+    assert_eq!(builds.len(), 1, "{builds:?}");
+    let operation_id = builds[0].operation_id.clone();
+    await_status(&sink, &operation_id, "blocked").await;
+    let mut first = state(1);
+    first.phase = Phase::Cdc;
+    first.indexes = IndexMirror::Started { builds };
+    sink.send(
+        &requests::write_state(&lease.fence(), &first.to_json(), Some("C9")),
+        true,
+    )
+    .await
+    .unwrap();
+    // The first run "crashes": nothing watches the blocked build any more.
+
+    let (resumed, _) = stored(&sink).await;
+    let resumed = resumed.expect("checkpoint stored");
+    assert_eq!(resumed.indexes, first.indexes);
+    let mut watcher = tokio::task::JoinSet::new();
+    indexes::reattach(
+        &sink,
+        &resumed.indexes,
+        &mut watcher,
+        Duration::from_millis(50),
+    )
+    .await;
+    // Aborted before reattach returns, so before replay could hit it.
+    assert_ne!(operation_status(&sink, &operation_id).await, "blocked");
+    tokio::time::timeout(Duration::from_secs(60), watcher.join_next())
+        .await
+        .expect("the watch ends once the abort finishes")
+        .expect("one watcher")
+        .unwrap();
+    assert_eq!(operation_status(&sink, &operation_id).await, "aborted");
+}
+
+/// `mirror` converges on builds it already started (a crash between it and
+/// the checkpoint reruns it), and a re-attached watch ends once every build
+/// succeeded, including builds Helix no longer knows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rerun_mirroring_converges_and_the_watch_ends_when_builds_succeed() {
+    let helix = Helix::start("mirror-succeeds").await;
+    let (sink, lease) = leased(&helix, &["Doc"], &[]).await;
+    write_docs(&sink, &lease, &[4, 4, 4]).await;
+    let indexes = [
+        doc_vector_index(),
+        SourceIndex::Range {
+            label: "Doc".into(),
+            property: "name".into(),
+        },
+    ];
+
+    let builds = indexes::mirror(&sink, &indexes).await.unwrap();
+    let again = indexes::mirror(&sink, &indexes).await.unwrap();
+    assert!(
+        again.iter().all(|build| builds.contains(build)),
+        "{again:?} not within {builds:?}"
+    );
+
+    let mut tracked = builds.clone();
+    tracked.push(MirroredBuild {
+        index: IndexSpec::NodeEquality {
+            label: "Gone".into(),
+            property: "x".into(),
+            unique: false,
+        },
+        operation_id: "00000000-0000-4000-8000-000000000000".into(),
+    });
+    let mut watcher = tokio::task::JoinSet::new();
+    indexes::reattach(
+        &sink,
+        &IndexMirror::Started { builds: tracked },
+        &mut watcher,
+        Duration::from_millis(50),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(60), watcher.join_next())
+        .await
+        .expect("the watch ends once every build succeeded")
+        .expect("one watcher")
+        .unwrap();
+    for build in &builds {
+        assert_eq!(
+            operation_status(&sink, &build.operation_id).await,
+            "succeeded"
+        );
+    }
+    // Nothing to re-attach before mirroring.
+    let mut idle = tokio::task::JoinSet::<()>::new();
+    indexes::reattach(&sink, &IndexMirror::Pending, &mut idle, Duration::ZERO).await;
+    assert!(idle.is_empty());
 }

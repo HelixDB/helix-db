@@ -5,10 +5,12 @@
 //!   fail on duplicates and gives replay an index seek per node;
 //! - `edge_equality(type, _neo4j_id)` per relationship type: replay's edge seek.
 //!
-//! Mirrored indexes (after the snapshot and first CDC catch-up, not waited on):
-//! Neo4j uniqueness constraints, range, vector and full-text indexes become
-//! their Helix counterparts. Vector and text indexes are built after the bulk
-//! load because their asynchronous publishers would otherwise backpressure it.
+//! Mirrored indexes (after the snapshot and first CDC catch-up): Neo4j
+//! uniqueness constraints, range, vector and full-text indexes become their
+//! Helix counterparts. Vector and text indexes are built after the bulk load
+//! because their asynchronous publishers would otherwise backpressure it.
+//! Their builds are recorded in the checkpoint and [`watch`]ed by every run
+//! until they finish; replay does not wait for them.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
@@ -22,9 +24,10 @@ use crate::model::NEO4J_ID;
 use crate::requests::{self, HEARTBEAT_LABEL, LEASE_LABEL, STATE_KEY, STATE_LABEL};
 use crate::sink::Sink;
 use crate::source::SourceIndex;
+use crate::state::{IndexMirror, MirroredBuild};
 
 /// Find the first string field named `key` anywhere in a JSON value.
-fn find_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn find_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     match value {
         Value::Object(map) => map
             .get(key)
@@ -164,48 +167,66 @@ pub fn mirror_spec(index: &SourceIndex) -> Option<IndexSpec> {
     }
 }
 
-/// Poll mirrored index builds in the background. A build that blocks (data
-/// Neo4j accepts but the Helix index refuses, e.g. a wrong-length vector) is
-/// aborted with an error log, so its queue cannot backpressure replay forever.
-pub fn watch(
-    sink: Sink,
-    mut builds: Vec<(IndexSpec, Option<String>)>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        builds.retain(|(_, op)| op.is_some());
-        while !builds.is_empty() {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            let mut pending = Vec::new();
-            for (spec, op) in builds.drain(..) {
-                let Some(id) = op.as_deref() else { continue };
-                let status = match sink.send(&requests::index_operation(id), false).await {
-                    Ok(response) => find_str(&response, "status").map(str::to_string),
-                    Err(err) => {
-                        tracing::warn!(%err, ?spec, "index status unavailable");
-                        None
-                    }
-                };
-                match status.as_deref() {
-                    Some("succeeded") => tracing::info!(?spec, "mirrored index active"),
-                    Some("aborted") => tracing::warn!(?spec, "mirrored index build aborted"),
-                    Some("blocked") => {
-                        tracing::error!(
-                            ?spec,
-                            operation = id,
-                            "mirrored index build blocked by source data; aborting it"
-                        );
-                        if let Err(err) =
-                            sink.send(&requests::abort_index_operation(id), true).await
-                        {
-                            tracing::error!(%err, operation = id, "aborting blocked index build failed");
-                        }
-                    }
-                    _ => pending.push((spec, op)),
-                }
+/// How often [`watch`] polls mirrored builds.
+pub const WATCH_EVERY: Duration = Duration::from_secs(10);
+
+/// One status pass over mirrored builds; returns those still running.
+///
+/// A finished build (succeeded, aborted, or no longer retained by Helix) is
+/// logged and dropped. A build blocked by source data (data Neo4j accepts but
+/// the Helix index refuses, e.g. a wrong-length vector) is aborted, so its
+/// queue cannot backpressure replay forever; it stays in the result until
+/// the abort finishes. So does a build whose status is unavailable.
+pub async fn poll(sink: &Sink, builds: Vec<MirroredBuild>) -> Vec<MirroredBuild> {
+    let mut running = Vec::with_capacity(builds.len());
+    for build in builds {
+        let (index, id) = (&build.index, build.operation_id.as_str());
+        let status = match sink.send(&requests::index_operation(id), false).await {
+            Ok(response) => find_str(&response, "status").map(str::to_string),
+            Err(err) if err.code() == Some("index_operation_not_found") => {
+                tracing::info!(
+                    ?index,
+                    operation = id,
+                    "mirrored index build no longer retained"
+                );
+                continue;
             }
-            builds = pending;
+            Err(err) => {
+                tracing::warn!(%err, ?index, "index status unavailable");
+                None
+            }
+        };
+        match status.as_deref() {
+            Some("succeeded") => tracing::info!(?index, "mirrored index active"),
+            Some("aborted") => tracing::warn!(?index, "mirrored index build aborted"),
+            Some("blocked") => {
+                tracing::error!(
+                    ?index,
+                    operation = id,
+                    "mirrored index build blocked by source data; aborting it"
+                );
+                // Watched until its abort cleanup finishes; a failed abort is
+                // retried on the next pass.
+                let _ = sink
+                    .send(&requests::abort_index_operation(id), true)
+                    .await
+                    .inspect_err(|err| {
+                        tracing::error!(%err, operation = id, "aborting blocked index build failed");
+                    });
+                running.push(build);
+            }
+            _ => running.push(build),
         }
-    })
+    }
+    running
+}
+
+/// Every `every`, [`poll`] the builds until none is running.
+pub async fn watch(sink: Sink, mut builds: Vec<MirroredBuild>, every: Duration) {
+    while !builds.is_empty() {
+        tokio::time::sleep(every).await;
+        builds = poll(&sink, builds).await;
+    }
 }
 
 /// Make mirrored uniqueness constraints unique, once replay is finished and
@@ -249,18 +270,41 @@ pub async fn finalize(sink: &Sink, indexes: &[SourceIndex]) -> anyhow::Result<()
     Ok(())
 }
 
-/// Start building every mirrored index; returns `(spec, operation id)` pairs.
-pub async fn mirror(
+/// Watch the builds an earlier run started, before this run replays: a
+/// build blocked by source data refuses replay's writes once its queue
+/// fills, so one [`poll`] runs (and aborts it) now; the rest are [`watch`]ed
+/// on `watcher`.
+pub async fn reattach(
     sink: &Sink,
-    indexes: &[SourceIndex],
-) -> anyhow::Result<Vec<(IndexSpec, Option<String>)>> {
-    let mut started = Vec::new();
-    for spec in indexes.iter().filter_map(mirror_spec) {
-        let op = create(sink, spec.clone()).await?;
-        tracing::info!(?spec, ?op, "mirrored index build started");
-        started.push((spec, op));
+    mirror: &IndexMirror,
+    watcher: &mut tokio::task::JoinSet<()>,
+    every: Duration,
+) {
+    let IndexMirror::Started { builds } = mirror else {
+        return;
+    };
+    let running = poll(sink, builds.clone()).await;
+    watcher.spawn(watch(sink.clone(), running, every));
+}
+
+/// Create every mirrored index; returns the builds not active yet.
+///
+/// Rerunnable: an index still building converges on its running build, whose
+/// operation id is returned again.
+pub async fn mirror(sink: &Sink, indexes: &[SourceIndex]) -> anyhow::Result<Vec<MirroredBuild>> {
+    let mut builds = Vec::new();
+    for index in indexes.iter().filter_map(mirror_spec) {
+        let operation = create(sink, index.clone()).await?;
+        tracing::info!(?index, ?operation, "mirrored index created");
+        let Some(operation_id) = operation else {
+            continue;
+        };
+        builds.push(MirroredBuild {
+            index,
+            operation_id,
+        });
     }
-    Ok(started)
+    Ok(builds)
 }
 
 #[cfg(test)]

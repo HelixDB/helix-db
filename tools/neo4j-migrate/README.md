@@ -44,9 +44,11 @@ docker run --rm \
 
 On Kubernetes (or a Helix Cloud cluster), run it as a Job next to the database.
 One migrator per `--state-key` writes at a time (see "Guarantees"); a second
-one waits. `run` exits 0 only when the migration is finished (without
-`--follow`: caught up; with `--follow`: stopped after cutover). Any earlier
-stop, such as a SIGTERM from a node drain, exits 75 so the Job restarts it.
+one waits. `run` exits 0 only when the migration is finished: without
+`--follow`, caught up with every mirrored index build finished; with
+`--follow`, stopped after cutover (builds still running are left to
+`finalize`). Any earlier stop, such as a SIGTERM from a node drain, exits 75
+so the Job restarts it.
 
 ```yaml
 apiVersion: batch/v1
@@ -73,6 +75,7 @@ spec:
    means every change has been replayed. Then stop the migrator with SIGTERM
    or ctrl-c. It finishes the current batch, checks that the source is
    read-only with nothing pending, releases its lease and exits 0 (else 75).
+   It logs any mirrored index build still running.
 4. Run `helix-neo4j-migrate verify --full`, or `--sample N` on very large
    graphs.
    - It checks counts per label and per type.
@@ -80,10 +83,11 @@ spec:
      endpoints exactly.
    - It fails if any event was dead-lettered.
    - It exits non-zero on any difference.
-5. Run `helix-neo4j-migrate finalize`. While replay runs, mirrored uniqueness
-   constraints are non-unique indexes, because one Neo4j transaction can move
-   a unique value between nodes. This step makes them unique. It is safe to
-   rerun.
+5. Run `helix-neo4j-migrate finalize`. It first waits for the mirrored index
+   builds the checkpoint lists (aborting any blocked by source data). While
+   replay runs, mirrored uniqueness constraints are non-unique indexes,
+   because one Neo4j transaction can move a unique value between nodes. This
+   step then makes them unique. It is safe to rerun.
 6. Point the app at Helix. Keep Neo4j read-only as the rollback.
 
 At any time, `helix-neo4j-migrate status` prints the checkpoint, the lease
@@ -140,7 +144,10 @@ If Helix refuses a CDC event outright, the event is stored as a
 instead of wedging. An event too large for one transaction is applied in
 chunks; if any chunk is refused, the whole event is dead-lettered. This happens when a value breaks a mirrored index, such as
 a vector of the wrong length; the `cdc_rejected` counter counts these events.
-A mirrored index build that blocks on such data is aborted with an error log.
+Mirrored index builds are recorded in the checkpoint, and every run (and
+`finalize`) watches the unfinished ones from its start. A build that blocks
+on such data is aborted with an error log, after a restart before replay
+resumes.
 
 ## Failure modes (tested)
 
@@ -183,6 +190,8 @@ scenarios plus the new simultaneous start were rerun: 8 of 8 pass
   are not reported.
 
 ## Tuning
+
+Every value must be at least 1; zero is refused before the run starts.
 
 | Flag | Default | Notes |
 |---|---|---|

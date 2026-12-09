@@ -5,6 +5,7 @@
 //! Internal ids are only a partitioning device: identity is `elementId`.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
 use anyhow::{bail, Context};
 use futures::Stream;
@@ -20,7 +21,7 @@ pub struct SourceConfig {
     pub user: String,
     pub password: String,
     pub database: String,
-    pub fetch_size: usize,
+    pub fetch_size: NonZeroUsize,
     pub max_connections: usize,
 }
 
@@ -106,7 +107,7 @@ impl Source {
             .user(config.user.as_str())
             .password(config.password.as_str())
             .db(config.database.as_str())
-            .fetch_size(config.fetch_size)
+            .fetch_size(config.fetch_size.get())
             .max_connections(config.max_connections)
             .build()?;
         let graph = Graph::connect(bolt)

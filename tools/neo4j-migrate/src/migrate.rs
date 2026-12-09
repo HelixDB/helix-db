@@ -1,6 +1,7 @@
 //! The `run` command: snapshot, then CDC catch-up, index mirroring and tailing.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use crate::requests::{self, Fence};
 use crate::sink::Sink;
 use crate::snapshot::{self, Ctx, Kind, Tuning};
 use crate::source::{Source, SourceIndex};
-use crate::state::{ChangeCapture, MigrationState, Phase, RangeProgress, FORMAT};
+use crate::state::{ChangeCapture, IndexMirror, MigrationState, Phase, RangeProgress, FORMAT};
 use crate::stats::Stats;
 
 /// Options of one `run`.
@@ -24,7 +25,7 @@ pub struct Options {
     /// Capture changes with Neo4j CDC (requires FULL enrichment). Without it
     /// the source must not change while the migration runs.
     pub cdc: bool,
-    pub range_size: u64,
+    pub range_size: NonZeroU64,
     pub tuning: Tuning,
     pub replay: ReplayConfig,
     pub mirror_indexes: bool,
@@ -37,11 +38,14 @@ pub struct Options {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     /// Everything the run was asked to do is done: a run without `--follow`
-    /// caught up, or a stop came after cutover (the source is read-only and
-    /// every CDC event is replayed).
+    /// caught up and every mirrored index build finished (or was aborted,
+    /// blocked by source data); or a stop came after cutover (the source is
+    /// read-only and every CDC event is replayed), which leaves builds still
+    /// running to `finalize`.
     Finished,
-    /// Stopped (SIGTERM / ctrl-c) before the migration finished. A restart
-    /// resumes from the checkpoint.
+    /// Stopped (SIGTERM / ctrl-c) before the migration finished, or, without
+    /// `--follow`, while mirrored index builds still run. A restart resumes
+    /// from the checkpoint and watches those builds again.
     Stopped,
 }
 
@@ -211,7 +215,7 @@ async fn run_leased(
                 phase: Phase::Nodes,
                 nodes: RangeProgress::new(node_id_end, options.range_size),
                 rels: RangeProgress::new(node_id_end, options.range_size),
-                indexes_mirrored: false,
+                indexes: IndexMirror::Pending,
                 // Labels with a uniqueness constraint identify an entity type,
                 // so they outrank incidental labels (fewer re-homes on label churn).
                 labels: policy.then_prefer(schema.indexes.iter().filter_map(|index| {
@@ -275,6 +279,10 @@ async fn run_leased(
         tracing::info!("snapshot complete");
     }
 
+    // Dropping the set aborts the watcher on every early return.
+    let mut watcher = tokio::task::JoinSet::new();
+    indexes::reattach(sink, &state.indexes, &mut watcher, indexes::WATCH_EVERY).await;
+
     let catch_up = ReplayConfig {
         follow: false,
         ..options.replay.clone()
@@ -303,12 +311,16 @@ async fn run_leased(
         tracing::info!("stopped before the migration finished");
         return Ok(Outcome::Stopped);
     }
-    if options.mirror_indexes && !state.indexes_mirrored {
+    if options.mirror_indexes && state.indexes == IndexMirror::Pending {
         set_phase("mirror-indexes");
-        let started = indexes::mirror(sink, &schema.indexes).await?;
-        state.indexes_mirrored = true;
+        // A crash before the save reruns this; `mirror` converges on the
+        // builds it started.
+        let builds = indexes::mirror(sink, &schema.indexes).await?;
+        state.indexes = IndexMirror::Started {
+            builds: builds.clone(),
+        };
         save(sink, fence, &state, None).await?;
-        indexes::watch(sink.clone(), started);
+        watcher.spawn(indexes::watch(sink.clone(), builds, indexes::WATCH_EVERY));
     }
     let outcome = match (&state.capture, options.replay.follow) {
         (ChangeCapture::Cdc { .. }, true) => {
@@ -320,7 +332,25 @@ async fn run_leased(
             // Tailing ends only on a stop request; it finishes the migration
             // only at cutover.
             match source.read_only().await? && source.cdc_pending(&applied, 1).await? == 0 {
-                true => Outcome::Finished,
+                true => {
+                    // The stop asks to exit now, not after builds that can run
+                    // for hours: hand them over to `finalize`. One last look
+                    // also aborts a build blocked by source data.
+                    watcher.abort_all();
+                    let running = match &state.indexes {
+                        IndexMirror::Started { builds } => {
+                            indexes::poll(sink, builds.clone()).await
+                        }
+                        IndexMirror::Pending => Vec::new(),
+                    };
+                    if !running.is_empty() {
+                        tracing::warn!(
+                            operations = ?running.iter().map(|build| &build.operation_id).collect::<Vec<_>>(),
+                            "mirrored index builds still run; `finalize` waits for them"
+                        );
+                    }
+                    Outcome::Finished
+                }
                 false => {
                     tracing::info!(
                         "stopped before cutover (the source is writable or events are pending)"
@@ -329,7 +359,28 @@ async fn run_leased(
                 }
             }
         }
-        (ChangeCapture::Cdc { .. } | ChangeCapture::None, _) => Outcome::Finished,
+        // Caught up: finished once the mirrored builds are, unless a stop
+        // comes first.
+        (ChangeCapture::Cdc { .. } | ChangeCapture::None, _) => {
+            set_phase("index-builds");
+            let mut stopped = stop;
+            tokio::select! {
+                biased;
+                joined = async {
+                    while let Some(joined) = watcher.join_next().await {
+                        joined?;
+                    }
+                    Ok::<_, tokio::task::JoinError>(())
+                } => {
+                    joined.context("mirrored index watcher")?;
+                    Outcome::Finished
+                }
+                Ok(_) = stopped.wait_for(|stop| *stop) => {
+                    tracing::info!("stopped while mirrored index builds run; a restart watches them again");
+                    Outcome::Stopped
+                }
+            }
+        }
     };
     set_phase("done");
     Ok(outcome)

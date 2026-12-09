@@ -14,6 +14,9 @@
 //! - The CDC cursor is not part of this document: each replay batch moves it
 //!   in the same transaction as its data (see `requests::replay`).
 
+use std::num::NonZeroU64;
+
+use helix_ast::prelude::IndexSpec;
 use serde::{Deserialize, Serialize};
 
 /// Half-open intervals `[start, end)` of range indices, sorted and merged.
@@ -81,9 +84,9 @@ pub struct RangeProgress {
 }
 
 impl RangeProgress {
-    pub fn new(id_end: u64, range_size: u64) -> Self {
+    pub fn new(id_end: u64, range_size: NonZeroU64) -> Self {
         Self {
-            total: id_end.div_ceil(range_size),
+            total: id_end.div_ceil(range_size.get()),
             done: RangeSet::default(),
             dispatched: 0,
         }
@@ -114,17 +117,36 @@ pub enum ChangeCapture {
     None,
 }
 
+/// One mirrored index build a run started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirroredBuild {
+    pub index: IndexSpec,
+    pub operation_id: String,
+}
+
+/// Whether the source's own indexes were mirrored into Helix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexMirror {
+    /// Not yet: mirroring starts once replay first catches up.
+    Pending,
+    /// Every mirrored index exists. `builds` lists the builds that were not
+    /// active yet when mirroring started; each run watches those that have
+    /// not finished (aborting any blocked by source data) from its start.
+    Started { builds: Vec<MirroredBuild> },
+}
+
 /// The checkpoint document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MigrationState {
     pub format: u32,
     pub source_database_id: String,
     pub capture: ChangeCapture,
-    pub range_size: u64,
+    pub range_size: NonZeroU64,
     pub phase: Phase,
     pub nodes: RangeProgress,
     pub rels: RangeProgress,
-    pub indexes_mirrored: bool,
+    pub indexes: IndexMirror,
     /// How nodes get their single Helix label; fixed for the whole migration.
     pub labels: crate::model::LabelPolicy,
     /// Which float lists become f32 vectors (including properties a Neo4j
@@ -134,7 +156,7 @@ pub struct MigrationState {
 }
 
 /// Version of [`MigrationState`]'s layout.
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 
 impl MigrationState {
     pub fn to_json(&self) -> String {
@@ -159,10 +181,11 @@ mod tests {
 
     #[test]
     fn ranges_round_up() {
-        assert_eq!(RangeProgress::new(0, 10).total, 0);
-        assert_eq!(RangeProgress::new(10, 10).total, 1);
-        assert_eq!(RangeProgress::new(11, 10).total, 2);
-        assert!(RangeProgress::new(0, 10).complete());
+        let ten = NonZeroU64::new(10).unwrap();
+        assert_eq!(RangeProgress::new(0, ten).total, 0);
+        assert_eq!(RangeProgress::new(10, ten).total, 1);
+        assert_eq!(RangeProgress::new(11, ten).total, 2);
+        assert!(RangeProgress::new(0, ten).complete());
     }
 
     #[test]
@@ -171,11 +194,20 @@ mod tests {
             format: FORMAT,
             source_database_id: "db".into(),
             capture: ChangeCapture::Cdc { start: "C0".into() },
-            range_size: 1000,
+            range_size: NonZeroU64::new(1000).unwrap(),
             phase: Phase::Relationships,
-            nodes: RangeProgress::new(5000, 1000),
-            rels: RangeProgress::new(9000, 1000),
-            indexes_mirrored: false,
+            nodes: RangeProgress::new(5000, NonZeroU64::new(1000).unwrap()),
+            rels: RangeProgress::new(9000, NonZeroU64::new(1000).unwrap()),
+            indexes: IndexMirror::Started {
+                builds: vec![MirroredBuild {
+                    index: IndexSpec::NodeEquality {
+                        label: "A".into(),
+                        property: "k".into(),
+                        unique: false,
+                    },
+                    operation_id: "op".into(),
+                }],
+            },
             labels: crate::model::LabelPolicy::new(vec!["A".into()], "Node".into()),
             vectors: {
                 let mut vectors = crate::value::VectorPolicy::new(0);
@@ -192,10 +224,24 @@ mod tests {
     fn other_formats_are_refused() {
         let text = r#"{"format":99,"source_database_id":"","capture":"none","range_size":1,
             "phase":"nodes","nodes":{"total":0,"done":[],"dispatched":0},
-            "rels":{"total":0,"done":[],"dispatched":0},"indexes_mirrored":false,
+            "rels":{"total":0,"done":[],"dispatched":0},"indexes":"pending",
             "labels":{"priority":[],"unlabeled":"Node"},
             "vectors":{"min_dims":0,"forced":[]}}"#;
         assert!(MigrationState::from_json(text).is_err());
+    }
+
+    #[test]
+    fn a_zero_range_size_is_refused() {
+        let text = r#"{"format":4,"source_database_id":"","capture":"none","range_size":0,
+            "phase":"nodes","nodes":{"total":0,"done":[],"dispatched":0},
+            "rels":{"total":0,"done":[],"dispatched":0},"indexes":"pending",
+            "labels":{"priority":[],"unlabeled":"Node"},
+            "vectors":{"min_dims":0,"forced":[]}}"#;
+        assert!(MigrationState::from_json(text).is_err());
+        assert!(
+            MigrationState::from_json(&text.replace(r#""range_size":0"#, r#""range_size":1"#))
+                .is_ok()
+        );
     }
 
     proptest! {

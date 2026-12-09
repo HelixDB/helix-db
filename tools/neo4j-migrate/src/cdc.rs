@@ -10,6 +10,7 @@
 //! transaction, so a crash never applies a change twice or skips one.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
@@ -293,9 +294,9 @@ fn targets(steps: &[Step]) -> (BTreeSet<String>, BTreeSet<String>) {
 #[derive(Debug, Clone)]
 pub struct ReplayConfig {
     /// Most events per replay request.
-    pub batch_events: usize,
+    pub batch_events: NonZeroUsize,
     /// Approximate most bytes per replay request.
-    pub batch_bytes: usize,
+    pub batch_bytes: NonZeroUsize,
     /// Pause between polls once caught up.
     pub poll_interval: Duration,
     /// Keep tailing after catching up (until SIGTERM / ctrl-c).
@@ -621,9 +622,9 @@ impl Replayer<'_> {
                 cursor = id.clone();
                 pending.push(Pending { cursor: id, steps });
                 events += 1;
-                if pending.len() >= self.config.batch_events
+                if pending.len() >= self.config.batch_events.get()
                     || steps_in_batch >= MAX_STEPS
-                    || bytes_in_batch >= self.config.batch_bytes
+                    || bytes_in_batch >= self.config.batch_bytes.get()
                 {
                     if batches
                         .send(Handover::Batch(std::mem::take(&mut pending)))
@@ -643,7 +644,7 @@ impl Replayer<'_> {
             if !pending.is_empty() && batches.send(Handover::Batch(pending)).await.is_err() {
                 return Ok(());
             }
-            let caught_up = events < self.config.batch_events;
+            let caught_up = events < self.config.batch_events.get();
             if batches.send(Handover::PassEnd { caught_up }).await.is_err() {
                 return Ok(());
             }

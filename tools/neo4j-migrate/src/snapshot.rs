@@ -10,6 +10,7 @@
 //! only the rest, so no node or edge is ever written twice.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,11 +62,11 @@ impl RangeSource for Source {
 #[derive(Debug, Clone)]
 pub struct Tuning {
     /// Ranges in flight.
-    pub concurrency: usize,
+    pub concurrency: NonZeroUsize,
     /// Target request body size.
-    pub batch_bytes: usize,
+    pub batch_bytes: NonZeroUsize,
     /// Most rows per request.
-    pub batch_rows: usize,
+    pub batch_rows: NonZeroUsize,
     /// Wait for WAL durability on every bulk write. Off (self-hosted only) is
     /// much faster; checkpoints stay correct either way.
     pub durable: bool,
@@ -213,9 +214,9 @@ pub async fn run<S: RangeSource>(
     state: &mut MigrationState,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<bool> {
-    let range_size = state.range_size;
-    let concurrency = ctx.tuning.concurrency;
-    let window = (concurrency as u64 * 4).max(1);
+    let range_size = state.range_size.get();
+    let concurrency = ctx.tuning.concurrency.get();
+    let window = concurrency as u64 * 4;
     let (total, reconcile_below, pending) = {
         let p = progress(state, kind);
         let pending: Vec<u64> = (0..p.total).filter(|i| !p.done.contains(*i)).collect();
@@ -332,7 +333,7 @@ async fn node_range<S: RangeSource>(
     while let Some(node) = stream.try_next().await? {
         size += record_len(&node.properties);
         batch.push(node);
-        if batch.len() >= ctx.tuning.batch_rows || size >= ctx.tuning.batch_bytes {
+        if batch.len() >= ctx.tuning.batch_rows.get() || size >= ctx.tuning.batch_bytes.get() {
             probes.extend(write_nodes(ctx, std::mem::take(&mut batch), reconcile, 0).await?);
             size = 0;
         }
@@ -473,7 +474,7 @@ async fn rel_range<S: RangeSource>(
     while let Some(rel) = stream.try_next().await? {
         size += record_len(&rel.properties);
         batch.push(rel);
-        if batch.len() >= ctx.tuning.batch_rows || size >= ctx.tuning.batch_bytes {
+        if batch.len() >= ctx.tuning.batch_rows.get() || size >= ctx.tuning.batch_bytes.get() {
             probes.extend(write_rels(ctx, std::mem::take(&mut batch), reconcile, 0).await?);
             size = 0;
         }
