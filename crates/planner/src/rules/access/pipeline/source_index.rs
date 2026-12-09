@@ -12,9 +12,10 @@
 //! its own, and every other conjunct is evaluated on its candidates (see
 //! [`required_index_access_filter`]).
 //! Root wrappers inline their streams, so the rule also rewrites the leading
-//! filters inside them. A source that may repeat elements (parameter or
-//! variable IDs) is left alone: an intersection would emit each element
-//! once, so index membership decides its node filters instead.
+//! filters inside them. A source whose rows a filter must keep is left alone:
+//! an intersection would emit each parameter or variable ID once, and would
+//! match no search row, which carries `$distance` or `$score`. Index
+//! membership decides its node filters instead.
 //!
 //! A substring index never decides a conjunct exactly: it only narrows the
 //! rows a residual is evaluated on. So once no property index applies, a

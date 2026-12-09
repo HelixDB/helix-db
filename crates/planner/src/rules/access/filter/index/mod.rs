@@ -28,16 +28,16 @@ pub(in crate::rules) use membership::index_membership_filter;
 /// or else the `$label` bitmaps of a finite label domain.
 ///
 /// Both intersect the source with index sets, which emits each element
-/// once, so neither rewrites a source that may repeat elements (see
-/// [`logical::AccessPath::may_repeat_elements`]): its filter stays
-/// row-preserving.
+/// once and keeps no row state, so neither rewrites a source whose rows a
+/// filter must keep (see [`logical::AccessPath::must_keep_rows`]): its
+/// filter stays row-preserving.
 pub(in crate::rules) fn index_access_filter(
     filter: &logical::AccessFilter,
     indexes: &catalog::IndexCatalogSnapshot,
     planner_limits: &context::PlannerLimits,
 ) -> AccessFilterRewrite {
     required_index_access_filter(filter, indexes, planner_limits).or_else(|| {
-        if filter.access().may_repeat_elements() {
+        if filter.access().must_keep_rows() {
             return AccessFilterRewrite::NotApplicable;
         }
         let Ok(analysis::PrunedPredicate::Feasible { predicate, .. }) =
@@ -74,9 +74,11 @@ pub(in crate::rules) fn index_access_filter(
 /// answers, or sits over a unique key, so rewriting the output again yields
 /// [`AccessFilterRewrite::NotApplicable`].
 ///
-/// A source that may repeat elements is never rewritten, since intersecting
-/// it with an index set would collapse its repeats. Index membership decides
-/// such node filters instead, row by row from the set, keeping every repeat.
+/// A source whose rows a filter must keep is never rewritten: intersecting
+/// parameter or variable IDs with an index set would collapse their repeats,
+/// and no search row, which carries `$distance` or `$score`, equals an index
+/// row. Index membership decides such node filters instead, row by row from
+/// the set, keeping every row as it is.
 ///
 /// Within an optimization run each distinct filter is derived once; see
 /// [`with_run_cache`].
@@ -95,7 +97,7 @@ fn derive_required_index_access_filter(
     indexes: &catalog::IndexCatalogSnapshot,
     planner_limits: &context::PlannerLimits,
 ) -> AccessFilterRewrite {
-    if filter.access().may_repeat_elements() {
+    if filter.access().must_keep_rows() {
         return AccessFilterRewrite::NotApplicable;
     }
     let pruned = match analysis::prune_borrowed(filter.predicate().as_ref()) {

@@ -264,6 +264,57 @@ fn rewrites_label_less_leading_filters_and_access_filters() {
     }
 }
 
+/// A vector search over `Attribute`, which the `kind` and `status` indexes
+/// are on.
+fn attribute_search() -> ir::NodeAccessPlan {
+    ir::NodeAccessPlan::VectorSearch {
+        key: catalog::NodeSearchIndexKey::try_new("Attribute", "embedding").unwrap(),
+        index: ir::SearchIndexPlan {
+            index_id: name("attribute_embedding"),
+            tenant: ir::SearchTenantPlan::Unscoped,
+        },
+        query_vector: ir::VectorQueryInputPlan::new(helix_ast::value::PropertyInput::from(
+            helix_ast::value::PropertyValue::F32Array(vec![0.5]),
+        ))
+        .unwrap(),
+        k: ir::SearchLimitPlan::Literal(std::num::NonZeroUsize::new(3).unwrap()),
+    }
+}
+
+#[test]
+fn rewrites_leading_filters_over_search_sources() {
+    // Search rows are ranked and carry `$distance` or `$score`, so the
+    // source-index rule declines their filters although the source has a
+    // label: membership decides them and keeps every row as it is.
+    let source = attribute_search();
+    let filter_expr =
+        node_access_filter_expr(source.clone(), ir::PredicatePlan::new(kind_b()).unwrap());
+    let pipeline = rewritten_access_pipeline(&filter_expr);
+    assert_eq!(pipeline.access(), &node_access_path(source.clone()));
+    let [only] = pipeline.ops() else {
+        panic!("expected one membership: {:?}", pipeline.ops());
+    };
+    assert_eq!(membership_predicate(only), &kind_b());
+    assert_eq!(
+        apply(&logical::LogicalExpr::AccessPipeline(pipeline.clone())),
+        optimizer::RuleResult::NotApplicable
+    );
+
+    let limit = logical::StreamPipelineOp::Limit {
+        count: ir::StreamBoundPlan::Literal(2),
+    };
+    let pipeline = rewritten_access_pipeline(&logical::LogicalExpr::AccessPipeline(pipeline_over(
+        source.clone(),
+        vec![filter(kind_b()), limit.clone()],
+    )));
+    assert_eq!(pipeline.access(), &node_access_path(source));
+    let [leading, kept] = pipeline.ops() else {
+        panic!("expected a membership and the limit: {:?}", pipeline.ops());
+    };
+    assert_eq!(membership_predicate(leading), &kind_b());
+    assert_eq!(kept, &limit);
+}
+
 #[test]
 fn rewrites_unknown_element_streams() {
     for op in [
