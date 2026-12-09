@@ -1646,6 +1646,29 @@ async fn wait_until(why: &str, mut ready: impl FnMut() -> bool) {
     .expect(why);
 }
 
+/// Waits up to a minute for an index operation to succeed.
+async fn await_index_operation(db: &HelixDB, operation: &str) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let status = db
+                .query(QueryRequest::read(
+                    batch::read_batch()
+                        .var_as("status", traversal::g().get_index_operation(operation))
+                        .returning(["status"]),
+                ))
+                .await
+                .unwrap();
+            match status["status"]["status"].as_str() {
+                Some("succeeded") => break,
+                Some("queued" | "running") => tokio::time::sleep(Duration::from_millis(10)).await,
+                other => panic!("the index build did not succeed: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the index activates");
+}
+
 /// Health responses over both transports count the entities the index worker
 /// holds back, here a document indexed under doubled limits that no
 /// publication under the vector-sized text batch can replace with the one
@@ -1851,27 +1874,7 @@ async fn duplicate_unique_values_are_definitive_conflicts_on_every_transport() {
         })
         .await;
         let operation = operation_id(&receipt).expect("the unique index build was accepted");
-        tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                let status = db
-                    .query(QueryRequest::read(
-                        batch::read_batch()
-                            .var_as("status", traversal::g().get_index_operation(&operation))
-                            .returning(["status"]),
-                    ))
-                    .await
-                    .unwrap();
-                match status["status"]["status"].as_str() {
-                    Some("succeeded") => break,
-                    Some("queued" | "running") => {
-                        tokio::time::sleep(Duration::from_millis(10)).await
-                    }
-                    other => panic!("the unique index build did not succeed: {other:?}"),
-                }
-            }
-        })
-        .await
-        .expect("the unique index activates");
+        await_index_operation(&db, &operation).await;
         let properties = |name: &str| {
             vec![
                 (
@@ -2072,4 +2075,207 @@ async fn duplicate_unique_values_are_definitive_conflicts_on_every_transport() {
         assert_eq!(held().await, serde_json::json!(1), "{element}");
         grpc.close().await.unwrap();
     }
+}
+
+/// A write batch whose memo is larger than one query may use still plans and
+/// commits over HTTP (#1361). Each lookup-guarded upsert step seeds four
+/// memo groups, so 6,000 steps exceed the default 10,000-group allowance of
+/// a single root and stay within the request's 50,000-group ceiling; the
+/// planner pools its limits across the batch's roots, and plans the batch
+/// on the blocking pool. The same batch then updates every node it created.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upsert_batch_beyond_one_queries_planner_budget_commits_over_http() {
+    const STEPS: usize = 6_000;
+    let db = fresh_database("transport-large-upsert-batch").await;
+    let receipt = write_retrying(&db, || {
+        QueryRequest::write(
+            batch::write_batch()
+                .var_as(
+                    "index",
+                    traversal::g()
+                        .create_index_if_not_exists(IndexSpec::node_unique_equality("Doc", "key")),
+                )
+                .returning(["index"]),
+        )
+    })
+    .await;
+    await_index_operation(
+        &db,
+        &operation_id(&receipt).expect("the unique index build was accepted"),
+    )
+    .await;
+    let upserts = |rank: i64| {
+        let entries = (0..STEPS)
+            .flat_map(|step| {
+                let found = format!("found{step}");
+                let key = format!("key-{step}");
+                let entry = |name, condition, root| {
+                    batch::BatchEntry::Query(Box::new(batch::NamedQuery {
+                        name,
+                        root,
+                        condition,
+                    }))
+                };
+                [
+                    entry(
+                        Some(found.clone()),
+                        None,
+                        traversal::g()
+                            .n_with_label_where(
+                                "Doc",
+                                helix_ast::expr::Predicate::eq("key", key.as_str()),
+                            )
+                            .into_ast(),
+                    ),
+                    entry(
+                        None,
+                        Some(batch::BatchCondition::VarEmpty(found.clone())),
+                        traversal::g()
+                            .add_n(
+                                "Doc",
+                                vec![
+                                    ("key", helix_ast::value::PropertyInput::from(key.as_str())),
+                                    ("rank", helix_ast::value::PropertyInput::from(rank)),
+                                    ("stale", helix_ast::value::PropertyInput::from(true)),
+                                ],
+                            )
+                            .into_ast(),
+                    ),
+                    entry(
+                        None,
+                        Some(batch::BatchCondition::VarNotEmpty(found.clone())),
+                        traversal::g()
+                            .n(helix_ast::graph::NodeRef::var(found))
+                            .set_property("rank", rank)
+                            .remove_property("stale")
+                            .into_ast(),
+                    ),
+                ]
+            })
+            .collect();
+        QueryRequest::write(batch::WriteBatch {
+            entries,
+            returns: Vec::new(),
+        })
+    };
+    let router = http::router(ServerState::new(
+        Arc::clone(&db),
+        None,
+        crate::StorageConfig::Memory,
+    ));
+    let docs = || async {
+        db.query(QueryRequest::read(
+            batch::read_batch()
+                .var_as(
+                    "docs",
+                    traversal::g()
+                        .n_with_label("Doc")
+                        .value_map(Some(vec!["key", "rank", "stale"])),
+                )
+                .returning(["docs"]),
+        ))
+        .await
+        .unwrap()["docs"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+
+    for rank in [1_i64, 2] {
+        let response = router
+            .clone()
+            .oneshot(
+                HttpRequest::post("/v2/query")
+                    .header("content-type", "application/json")
+                    .header("x-helix-await-durable", "true")
+                    .body(Body::from(simd_json::to_vec(&upserts(rank)).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), MAX_QUERY_BODY_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+        // The first pass creates every node; the second finds each one
+        // through the unique key, updates it, and creates nothing.
+        let docs = docs().await;
+        assert_eq!(docs.len(), STEPS);
+        assert!(docs.iter().all(|doc| doc["rank"] == rank));
+        assert!(docs.iter().all(|doc| (doc["stale"] == true) == (rank == 1)));
+    }
+    db.close().await.unwrap();
+}
+
+/// A batch that needs more planning than any one request may use answers
+/// 429 `query_memory_limit_exceeded` over HTTP, telling the client to split
+/// it, and writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_past_the_planning_ceiling_answers_429_over_http() {
+    let db = fresh_database("transport-planning-ceiling").await;
+    let ceiling = helix_planner::context::OptimizerLimits::default()
+        .request_memo_groups
+        .get();
+    // Every entry is a distinct root with its own memo group.
+    let request = QueryRequest::write(batch::WriteBatch {
+        entries: (0..=ceiling)
+            .map(|entry| {
+                batch::BatchEntry::Query(Box::new(batch::NamedQuery {
+                    name: None,
+                    root: traversal::g()
+                        .add_n(
+                            "Step",
+                            vec![("entry", helix_ast::value::PropertyInput::from(entry as i64))],
+                        )
+                        .into_ast(),
+                    condition: None,
+                }))
+            })
+            .collect(),
+        returns: Vec::new(),
+    });
+    let body = simd_json::to_vec(&request).unwrap();
+    assert!(body.len() < MAX_QUERY_BODY_BYTES);
+
+    let response = http::router(ServerState::new(
+        Arc::clone(&db),
+        None,
+        crate::StorageConfig::Memory,
+    ))
+    .oneshot(
+        HttpRequest::post("/v2/query")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body = to_bytes(response.into_body(), MAX_QUERY_BODY_BYTES)
+        .await
+        .unwrap();
+    let body = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+    assert_eq!(
+        body["error"],
+        helix_ast::error_code::QueryErrorCode::QueryMemoryLimitExceeded.as_str()
+    );
+    assert_eq!(
+        body["msg"],
+        format!(
+            "planner error: the request needs more than {ceiling} memo groups to plan; split the batch into smaller requests"
+        )
+    );
+    let steps = db
+        .query(QueryRequest::read(
+            batch::read_batch()
+                .var_as("steps", traversal::g().n_with_label("Step").count())
+                .returning(["steps"]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(steps["steps"], serde_json::json!(0));
+    db.close().await.unwrap();
 }

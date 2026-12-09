@@ -137,6 +137,55 @@ fn selected_executable_lowering_override_rejects_unknown_step_ids() {
 }
 
 #[test]
+fn selected_executable_lowering_override_finds_any_step_among_many() {
+    let profile = cost::StorageCostProfile::default();
+    let mut lowering = ExecutableDagBuilder::new(&profile);
+    let ids = (0..5)
+        .map(|_| {
+            lowering
+                .push_step(StepDraft {
+                    dependencies: Vec::new(),
+                    output: ir::BatchOutputPlan::Discard,
+                    condition: ExecCondition::Always,
+                    op: ExecOp::Noop,
+                    schedule: ExecSchedule::Pipeline,
+                    delivered: properties::DeliveredProperties::default(),
+                    cost: cost::CostVector::ZERO,
+                })
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+
+    for (latency, id) in [(1, ids[0]), (2, ids[2]), (3, ids[4])] {
+        let cost = cost::CostVector {
+            latency: cost::LatencyEstimate::micros(latency),
+            ..cost::CostVector::ZERO
+        };
+        lowering
+            .override_step_contract(id, properties::DeliveredProperties::default(), cost)
+            .unwrap();
+    }
+    assert_eq!(
+        lowering
+            .steps
+            .iter()
+            .map(|step| step.cost.latency)
+            .collect::<Vec<_>>(),
+        [1, 0, 2, 0, 3].map(cost::LatencyEstimate::micros)
+    );
+
+    let past_last = ids[4].next().unwrap();
+    assert!(matches!(
+        lowering.override_step_contract(
+            past_last,
+            properties::DeliveredProperties::default(),
+            cost::CostVector::ZERO,
+        ),
+        Err(ExecPlanError::UnsupportedSelectedExecutableAlternative { .. })
+    ));
+}
+
+#[test]
 fn selected_executable_batch_lowers_followup_conditions_inside_one_dag() {
     let profile = cost::StorageCostProfile::default();
     let source = node_access_expr(ir::NodeAccessPlan::AllScan);
@@ -163,6 +212,7 @@ fn selected_executable_batch_lowers_followup_conditions_inside_one_dag() {
             )),
         },
         profile: &profile,
+        control: &crate::context::Unstoppable,
     })
     .unwrap();
 
@@ -218,6 +268,7 @@ fn selected_executable_batch_lowers_foreach_body_as_selected_subplan() {
             )),
         },
         profile: &profile,
+        control: &crate::context::Unstoppable,
     })
     .unwrap();
 
@@ -287,6 +338,7 @@ fn selected_executable_batch_lowers_mutation_input_as_selected_run_root() {
             }),
         )),
         profile: &profile,
+        control: &crate::context::Unstoppable,
     })
     .unwrap();
 
@@ -330,6 +382,7 @@ fn selected_executable_batch_lowers_control_payloads_as_selected_subplans() {
                 })),
             ),
             profile: &profile,
+            control: &crate::context::Unstoppable,
         })
         .unwrap();
 
@@ -376,6 +429,7 @@ fn selected_executable_batch_lowers_control_payloads_as_selected_subplans() {
                 })),
             ),
             profile: &profile,
+            control: &crate::context::Unstoppable,
         })
         .unwrap();
 

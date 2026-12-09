@@ -43,7 +43,8 @@ impl<'a> InitialEntryDraft<'a> {
                 Ok((entries::initial_query_entry(query, selected)?, metrics))
             }
             EntryDraft::ForEach { param, body } => {
-                let (body, mut metrics) = body.materialize_with_usage(optimized, profile)?;
+                let (body, mut metrics) =
+                    body.materialize_with_usage(optimized, profile, &context::Unstoppable)?;
                 charge_foreach_wrapper(&mut metrics, profile);
                 Ok((
                     exec::SelectedInitialExecutableBatchEntry::ForEach(
@@ -86,7 +87,8 @@ impl<'a> FollowupEntryDraft<'a> {
                 Ok((entries::followup_query_entry(query, selected)?, metrics))
             }
             EntryDraft::ForEach { param, body } => {
-                let (body, mut metrics) = body.materialize_with_usage(optimized, profile)?;
+                let (body, mut metrics) =
+                    body.materialize_with_usage(optimized, profile, &context::Unstoppable)?;
                 charge_foreach_wrapper(&mut metrics, profile);
                 Ok((
                     exec::SelectedFollowupExecutableBatchEntry::ForEach(

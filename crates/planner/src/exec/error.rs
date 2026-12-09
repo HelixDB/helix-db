@@ -101,6 +101,8 @@ pub enum ExecPlanError {
         /// Stable rejection reason.
         reason: ir::NonEmptyString,
     },
+    /// The caller's [`crate::context::PlanningControl`] stopped lowering.
+    PlanningStopped,
 }
 
 impl std::fmt::Display for ExecPlanError {
@@ -185,6 +187,7 @@ impl std::fmt::Display for ExecPlanError {
             Self::UnsupportedSelectedExecutableAlternative { reason } => {
                 write!(f, "unsupported selected executable alternative: {reason}")
             }
+            Self::PlanningStopped => f.write_str("planning stopped"),
         }
     }
 }
