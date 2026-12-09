@@ -147,10 +147,10 @@ pub mod __private {
                 Shape::Nullable(inner) => lower(inner)
                     .map(|ty| ty.map(|ty| crate::QueryParamType::Nullable(Box::new(ty)))),
                 Shape::Object(fields) => {
-                    let mut types = Vec::with_capacity(fields.len());
-                    for (field, shape) in fields {
-                        types.push((*field, shape, lower(shape)?));
-                    }
+                    let types = fields
+                        .iter()
+                        .map(|(field, shape)| lower(shape).map(|ty| (*field, shape, ty)))
+                        .collect::<Result<Vec<_>, _>>()?;
                     if types.iter().all(|(_, _, ty)| ty.is_none()) {
                         return Ok(None);
                     }
