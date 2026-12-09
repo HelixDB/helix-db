@@ -671,29 +671,30 @@ async fn a_takeover_during_retries_refuses_the_resend() {
 
 // --- snapshot ---------------------------------------------------------------------
 
-/// A Neo4j stand-in: nodes by internal id, relationships by start node id.
+/// A Neo4j stand-in: nodes by internal id, relationships by the internal ids
+/// of their start and end nodes.
 struct FakeSource {
     nodes: Vec<(u64, NodeRecord)>,
-    rels: Vec<(u64, RelRecord)>,
+    rels: Vec<([u64; 2], RelRecord)>,
 }
 
 impl RangeSource for FakeSource {
-    async fn node_range(&self, lo: u64, hi: u64) -> anyhow::Result<Rows<NodeRecord>> {
+    async fn node_range(&self, lo: u64, hi: u64) -> anyhow::Result<Rows<(u64, NodeRecord)>> {
         let rows: Vec<_> = self
             .nodes
             .iter()
             .filter(|(id, _)| (lo..hi).contains(id))
-            .map(|(_, n)| Ok(n.clone()))
+            .map(|row| Ok(row.clone()))
             .collect();
         Ok(futures::stream::iter(rows).boxed())
     }
 
-    async fn rel_range(&self, lo: u64, hi: u64) -> anyhow::Result<Rows<RelRecord>> {
+    async fn rel_range(&self, lo: u64, hi: u64) -> anyhow::Result<Rows<(RelRecord, [u64; 2])>> {
         let rows: Vec<_> = self
             .rels
             .iter()
-            .filter(|(id, _)| (lo..hi).contains(id))
-            .map(|(_, r)| Ok(r.clone()))
+            .filter(|(ends, _)| (lo..hi).contains(&ends[0]))
+            .map(|(ends, r)| Ok((r.clone(), *ends)))
             .collect();
         Ok(futures::stream::iter(rows).boxed())
     }
@@ -712,7 +713,7 @@ fn graph() -> FakeSource {
     let rels = (0..40)
         .map(|i| {
             let (from, to) = (&nodes[i as usize].1, &nodes[((i + 1) % 40) as usize].1);
-            (i, rel(&format!("r{i}"), from, to))
+            ([i, (i + 1) % 40], rel(&format!("r{i}"), from, to))
         })
         .collect();
     FakeSource { nodes, rels }
@@ -725,6 +726,7 @@ fn ctx(sink: &Sink, fence: Fence, source: FakeSource, durable: bool) -> Arc<Ctx<
         fence,
         policy: policy(),
         stats: Arc::new(Stats::default()),
+        node_ids: crate::node_ids::NodeIds::new(40, ["Doc".to_string(), "Person".to_string()]),
         tuning: Tuning {
             concurrency: NonZeroUsize::new(3).unwrap(),
             batch_bytes: NonZeroUsize::new(8 << 20).unwrap(),
@@ -888,6 +890,58 @@ async fn resume_reconciles_partial_ranges_below_dispatched_without_duplicates() 
     let (doc, _) = stored(&sink).await;
     let doc = doc.unwrap();
     assert!(doc.nodes.complete() && doc.rels.complete());
+}
+
+/// Relationship endpoints the node snapshot created come from the node id
+/// table: a run that copied the nodes looks none up. A process started after
+/// the node snapshot (a restart) has an empty table, looks every endpoint up,
+/// and still writes each relationship once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relationship_endpoints_skip_lookups_only_in_the_run_that_created_them() {
+    let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+    let lookups = |ctx: &Ctx<FakeSource>| ctx.stats.endpoint_lookups.load(Ordering::Relaxed);
+
+    let helix = Helix::start("endpoints-fresh").await;
+    let (sink, lease) = leased(&helix, &["Doc", "Person"], &["KNOWS"]).await;
+    let mut progress = state(4);
+    let fresh = ctx(&sink, lease.fence(), graph(), true);
+    assert!(
+        snapshot::run(fresh.clone(), Kind::Nodes, &mut progress, stop.clone())
+            .await
+            .unwrap()
+    );
+    assert!(
+        snapshot::run(fresh.clone(), Kind::Rels, &mut progress, stop.clone())
+            .await
+            .unwrap()
+    );
+    assert_eq!(lookups(&fresh), 0);
+    assert_edges_once(&sink, "KNOWS", (0..40).map(|i| format!("r{i}")).collect()).await;
+    assert_eq!(fresh.stats.rels_missing_endpoint.load(Ordering::Relaxed), 0);
+
+    let helix = Helix::start("endpoints-resumed").await;
+    let (sink, lease) = leased(&helix, &["Doc", "Person"], &["KNOWS"]).await;
+    let mut progress = state(4);
+    let first = ctx(&sink, lease.fence(), graph(), true);
+    assert!(
+        snapshot::run(first.clone(), Kind::Nodes, &mut progress, stop.clone())
+            .await
+            .unwrap()
+    );
+    drop(first);
+    let resumed = ctx(&sink, lease.fence(), graph(), true);
+    assert!(
+        snapshot::run(resumed.clone(), Kind::Rels, &mut progress, stop)
+            .await
+            .unwrap()
+    );
+    // Every node is an endpoint; batches look each of theirs up once.
+    assert!(lookups(&resumed) >= 40, "{}", lookups(&resumed));
+    assert_edges_once(&sink, "KNOWS", (0..40).map(|i| format!("r{i}")).collect()).await;
+    assert_eq!(
+        resumed.stats.rels_missing_endpoint.load(Ordering::Relaxed),
+        0
+    );
 }
 
 // --- replay -------------------------------------------------------------------------
