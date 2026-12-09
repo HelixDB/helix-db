@@ -5,6 +5,7 @@
 //! while Neo4j still takes writes, counts drift by the replay lag.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
 use helix_ast::prelude::PropertyValue;
 use serde::Serialize;
@@ -153,6 +154,21 @@ fn sample_ids(end: u64, n: usize, seed: u64) -> Vec<i64> {
         .collect()
 }
 
+/// Node ids per batch of a full verification.
+const FULL_BATCH: NonZeroU64 = NonZeroU64::new(2_000).unwrap();
+
+/// The ids `0..end` in consecutive batches of at most `size`, each built
+/// only when reached: memory stays one batch, however large the id space.
+fn id_batches(end: u64, size: NonZeroU64) -> impl Iterator<Item = Vec<i64>> {
+    let size = size.get();
+    (0..end.div_ceil(size)).map(move |batch| {
+        let start = batch * size;
+        (start..start.saturating_add(size).min(end))
+            .map(|id| i64::try_from(id).expect("neo4j node ids fit in i64"))
+            .collect()
+    })
+}
+
 /// How much of the graph `run` compares entity by entity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -206,11 +222,10 @@ pub async fn run(
         }
         Scope::Full => {
             // Every node id, and every relationship by its start node.
-            let ids: Vec<i64> = (0..node_id_end as i64).collect();
-            for chunk in ids.chunks(2_000) {
-                let nodes = source.nodes_at(chunk.to_vec()).await?;
+            for ids in id_batches(node_id_end, FULL_BATCH) {
+                let nodes = source.nodes_at(ids.clone()).await?;
                 compare_nodes(sink, policy, &nodes, &mut report).await?;
-                let rels = source.all_rels_from(chunk.to_vec()).await?;
+                let rels = source.all_rels_from(ids).await?;
                 compare_rels(sink, policy, &rels, &mut report).await?;
             }
         }
@@ -391,6 +406,37 @@ mod tests {
         );
         compare("z", &expected, Some(&serde_json::json!({"a": 1})), &mut out);
         assert_eq!(out.len(), 2, "{out:?}");
+    }
+
+    #[test]
+    fn full_batches_cover_the_id_space_exactly_once() {
+        let two = NonZeroU64::new(2).unwrap();
+        assert_eq!(
+            id_batches(5, two).collect::<Vec<_>>(),
+            [vec![0, 1], vec![2, 3], vec![4]]
+        );
+        assert_eq!(
+            id_batches(4, two).collect::<Vec<_>>(),
+            [vec![0, 1], vec![2, 3]]
+        );
+        assert_eq!(id_batches(0, two).count(), 0);
+        assert_eq!(id_batches(1, FULL_BATCH).collect::<Vec<_>>(), [vec![0]]);
+        let all: Vec<i64> = id_batches(4_321, FULL_BATCH).flatten().collect();
+        assert_eq!(all, (0..4_321).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn full_batches_are_built_lazily() {
+        // A sparse id space near one trillion: materializing it would need
+        // about 8 TB; batches cost one batch each.
+        let end = 1u64 << 40;
+        let mut batches = id_batches(end, FULL_BATCH);
+        let batches_total = end.div_ceil(FULL_BATCH.get()) as usize;
+        assert_eq!(batches.size_hint(), (batches_total, Some(batches_total)));
+        let first = batches.next().unwrap();
+        assert_eq!(first.len(), 2_000);
+        assert_eq!((first[0], first[1_999]), (0, 1_999));
+        assert_eq!(batches.next().unwrap()[0], 2_000);
     }
 
     #[test]
