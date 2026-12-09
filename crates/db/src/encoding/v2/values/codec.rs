@@ -362,8 +362,14 @@ pub(super) fn put_definition(
                     encoder.put_bytes(property.as_str().as_bytes());
                     put_range_direction(encoder, *direction);
                 }
-                ValidatedSecondaryIndexDefinition::EdgeEquality { label, property } => {
-                    encoder.put_u8(0x03);
+                ValidatedSecondaryIndexDefinition::EdgeEquality {
+                    label,
+                    property,
+                    unique,
+                } => {
+                    // Unique edge indexes take their own tag so the non-unique
+                    // `0x03` bytes stay exactly as older stores wrote them.
+                    encoder.put_u8(if *unique { 0x05 } else { 0x03 });
                     encoder.put_bytes(label.as_str().as_bytes());
                     encoder.put_bytes(property.as_str().as_bytes());
                 }
@@ -450,9 +456,10 @@ pub(super) fn take_definition(
                     property: take_component(decoder, "property")?,
                     direction: take_range_direction(decoder)?,
                 },
-                0x03 => ValidatedSecondaryIndexDefinition::EdgeEquality {
+                tag @ (0x03 | 0x05) => ValidatedSecondaryIndexDefinition::EdgeEquality {
                     label: take_component(decoder, "label")?,
                     property: take_component(decoder, "property")?,
+                    unique: tag == 0x05,
                 },
                 0x04 => ValidatedSecondaryIndexDefinition::EdgeRange {
                     label: take_component(decoder, "label")?,
@@ -1245,6 +1252,68 @@ mod tests {
             let mut decoded = decoder(frozen);
             assert_eq!(take_definition(&mut decoded).unwrap(), definition);
             decoded.finish().unwrap();
+        }
+    }
+
+    #[test]
+    fn secondary_definitions_have_frozen_bytes_and_round_trip() {
+        let component = |field, value| IndexComponent::try_new(field, value).unwrap();
+        let node_unique = ValidatedSecondaryIndexDefinition::NodeEquality {
+            label: component("label", "L"),
+            property: component("property", "p"),
+            unique: true,
+        };
+        let edge = |unique| ValidatedSecondaryIndexDefinition::EdgeEquality {
+            label: component("label", "L"),
+            property: component("property", "p"),
+            unique,
+        };
+        for (definition, frozen) in [
+            (
+                node_unique,
+                [0x01, 0x01, 0, 0, 0, 1, b'L', 0, 0, 0, 1, b'p', 0x01].as_slice(),
+            ),
+            // Non-unique edge equality keeps its original tag and bytes.
+            (
+                edge(false),
+                [0x01, 0x03, 0, 0, 0, 1, b'L', 0, 0, 0, 1, b'p'].as_slice(),
+            ),
+            // Unique edge equality takes its own tag with no trailing flag.
+            (
+                edge(true),
+                [0x01, 0x05, 0, 0, 0, 1, b'L', 0, 0, 0, 1, b'p'].as_slice(),
+            ),
+        ] {
+            let definition = ValidatedDynamicIndexDefinition::Secondary(definition);
+            let mut encoder = ValueEncoder::with_header(0x01);
+            put_definition(&mut encoder, &definition);
+            let encoded = encoder.finish();
+            assert_eq!(&encoded[U8_LEN + U8_LEN..], frozen);
+            let mut decoded = decoder(frozen);
+            assert_eq!(take_definition(&mut decoded).unwrap(), definition);
+            decoded.finish().unwrap();
+            // Every proper prefix is truncated.
+            for length in 0..frozen.len() {
+                let mut truncated = decoder(&frozen[..length]);
+                assert!(
+                    take_definition(&mut truncated)
+                        .and_then(|_| truncated.finish())
+                        .is_err(),
+                    "{:02x?}",
+                    &frozen[..length]
+                );
+            }
+        }
+        // A trailing flag after a unique edge definition is not consumed, and
+        // an unassigned secondary tag is rejected.
+        let mut trailing = decoder(&[0x01, 0x05, 0, 0, 0, 1, b'L', 0, 0, 0, 1, b'p', 0x01]);
+        take_definition(&mut trailing).unwrap();
+        assert!(trailing.finish().is_err());
+        for tag in [0x00, 0x06, 0xFF] {
+            assert!(take_definition(&mut decoder(&[
+                0x01, tag, 0, 0, 0, 1, b'L', 0, 0, 0, 1, b'p'
+            ]))
+            .is_err());
         }
     }
 

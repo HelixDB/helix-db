@@ -485,7 +485,7 @@ impl PendingSelection {
     /// far more than its length) and bounded by `limit`. Charging stops at
     /// the first token past the bound, so a search never analyzes more than
     /// the bound either. It runs on the blocking pool
-    /// ([`super::blocking::run_blocking`]) and, once the request stops
+    /// ([`crate::execution_control::run_blocking`]) and, once the request stops
     /// awaiting it, stops before the next document it would analyze or within
     /// [`ANALYSIS_CHECK_STEP`] entities of reused ones.
     ///
@@ -549,7 +549,7 @@ impl PendingSelection {
             let entities = self.entities.clone();
             let (target, read, partition, cache) =
                 (self.target, self.read, partition.clone(), Arc::clone(cache));
-            super::blocking::run_blocking(control, move |probe| {
+            crate::execution_control::run_blocking(control, move |probe| {
                 let may_analyze = !strong || turn.is_some();
                 let cached = cache.get(target, &partition);
                 let mut budget = crate::search::text::TextAnalysisMemoryBudget::new(limit);
@@ -934,7 +934,7 @@ impl<'db> ExecutionContext<'db> {
                     }
                 },
             };
-            super::blocking::run_blocking(&self.execution_control, move |probe| {
+            crate::execution_control::run_blocking(&self.execution_control, move |probe| {
                 probe.check()?;
                 let Some(latest) = pending.select(budget)? else {
                     return Ok(CommittedRead::Selected(CommittedPending::new(

@@ -442,6 +442,18 @@ assert.deepEqual(parsed(index).entries[0].query.root, {
   },
 });
 assert.throws(() => IndexSpec.nodeVector("Doc", "embedding", 0, VectorDistanceMetric.Cosine), TypeError);
+assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.nodeEquality("User", "email"))), {
+  node_equality: { label: "User", property: "email", unique: false },
+});
+assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.nodeUniqueEquality("User", "email"))), {
+  node_equality: { label: "User", property: "email", unique: true },
+});
+assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.edgeEquality("PAID", "eventId"))), {
+  edge_equality: { label: "PAID", property: "eventId" },
+});
+assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.edgeUniqueEquality("PAID", "eventId"))), {
+  edge_unique_equality: { label: "PAID", property: "eventId" },
+});
 assert.deepEqual(JSON.parse(stringifyJson(IndexSpec.nodeSubstring("Resource", "payload"))), {
   node_substring: { label: "Resource", source: { property: "payload" } },
 });
@@ -680,6 +692,9 @@ assert.throws(
 assert.throws(() => QueryParamType.object({}), /at least one field/);
 assert.throws(() => QueryParamType.object({ at: "date_time" as never }), /must be a parameter type/);
 assert.throws(() => param.object({}), /at least one field/);
+assert.throws(() => QueryParamType.object({ "": QueryParamType.string() }), /field name must not be empty/);
+assert.throws(() => QueryParamType.object({ at: QueryParamType.dateTime(), "": QueryParamType.string() }), /field name must not be empty/);
+assert.throws(() => param.object({ at: param.dateTime(), "": param.string() }), /field name must not be empty/);
 assert.throws(() => param.object(param.string() as never), /must be a parameter type/);
 assert.deepEqual(QueryParamType.object().toJSON(), "object");
 assert.deepEqual(param.object().toJSON(), "object");

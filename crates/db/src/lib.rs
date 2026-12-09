@@ -2216,7 +2216,7 @@ impl HelixDB {
             text_driver;
         let text_capability = index_lifecycle::worker::IndexFamilyCapability::new(
             text_operation_driver,
-            config.db().search_index_backfill().batch(),
+            config.db().search_index_backfill().text_batch(),
             automatic_scheduling,
         );
         let secondary_capability = index_lifecycle::worker::IndexFamilyCapability::new(
@@ -2925,6 +2925,33 @@ impl HelixDB {
             .await
             .map_err(HelixDbError::from_storage_commit)?;
         Ok(DatabaseSequence(writer.db().snapshot()?.seq()))
+    }
+
+    /// Flushes a writer's memtable to an L0 table and moves the store's WAL
+    /// replay point past it.
+    ///
+    /// The next writer to open the store replays every WAL written since the
+    /// last L0 flush. A writer closes with this flush, but a writer handing
+    /// off to another can be fenced before its close runs, and the new writer
+    /// then replays the whole backlog: thousands of WAL files when writes are
+    /// light. Calling this once writes have drained, before the next writer
+    /// opens, leaves it only the WAL written after the flush.
+    ///
+    /// Read-only handles reject this writer-only operation with a typed mode
+    /// error.
+    pub async fn flush_writer_memtable(&self) -> Result<()> {
+        let HelixStorage::Writer(writer) = self.storage() else {
+            return Err(HelixDbError::WriterModeRequired {
+                actual: self.mode().as_str(),
+            });
+        };
+        writer
+            .db()
+            .flush_with_options(slatedb::config::FlushOptions {
+                flush_type: slatedb::config::FlushType::MemTable,
+            })
+            .await
+            .map_err(HelixDbError::from_storage_commit)
     }
 
     /// Waits until every write visible now is durable, without forcing a WAL
@@ -6446,8 +6473,8 @@ mod tests {
                     matches!(
                         error,
                         HelixDbError::UnsupportedIndexStorageVersion {
-                            found: 10,
-                            supported: 9,
+                            found: 11,
+                            supported: 10,
                         }
                     ),
                     "{role}: {error}"
@@ -6721,6 +6748,89 @@ mod tests {
             Some(b"committed".as_slice())
         );
         assert_eq!(raw_reader.get(b"old-writer").await.unwrap(), None);
+        reader.close().await.expect("reader closes");
+    }
+
+    /// A writer that flushes its memtable before a handoff leaves the next
+    /// writer only the WAL written after the flush and keeps every committed
+    /// row. A reader cannot flush at all.
+    #[tokio::test]
+    async fn flushing_the_writer_memtable_moves_the_replay_point_past_its_rows() {
+        let token = ProcessLocalDatabaseToken::new("facade-flush-writer-memtable").unwrap();
+        let source = || HelixDbSource::InMemoryToken {
+            token: token.clone(),
+        };
+        let old_writer = HelixDB::open_managed_writer_with_config(
+            source(),
+            DbConfig::new(),
+            NonZeroU64::new(1).unwrap(),
+            ManagedWriterOpenIntent::Bootstrap,
+        )
+        .await
+        .expect("epoch 1 writer opens");
+        let storage = old_writer.inner_db();
+        for index in 0..3_u8 {
+            let transaction = storage
+                .begin(slatedb::IsolationLevel::Snapshot)
+                .expect("writer begins");
+            transaction
+                .put([b'k', index], b"committed")
+                .expect("writer stages");
+            transaction.commit().await.expect("writer commits");
+            old_writer
+                .flush_writer()
+                .await
+                .expect("each commit gets a WAL");
+        }
+        let before = storage.manifest();
+        assert!(before.l0().is_empty(), "the commits are only in the WAL");
+
+        old_writer
+            .flush_writer_memtable()
+            .await
+            .expect("an open writer flushes its memtable");
+        let after = storage.manifest();
+        assert!(
+            after.replay_after_wal_id() >= before.replay_after_wal_id() + 3,
+            "the replay point moves past the WAL of every commit: {} then {}",
+            before.replay_after_wal_id(),
+            after.replay_after_wal_id()
+        );
+        assert!(!after.l0().is_empty(), "the memtable became an L0 table");
+
+        let new_writer = HelixDB::open_managed_writer_with_config(
+            source(),
+            DbConfig::new(),
+            NonZeroU64::new(2).unwrap(),
+            ManagedWriterOpenIntent::Failover,
+        )
+        .await
+        .expect("epoch 2 writer fences the flushed writer");
+        assert_eq!(
+            new_writer.inner_db().manifest().replay_after_wal_id(),
+            after.replay_after_wal_id(),
+            "the new writer replays only the WAL written after the flush"
+        );
+        for index in 0..3_u8 {
+            assert_eq!(
+                new_writer
+                    .inner_db()
+                    .get([b'k', index])
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(b"committed".as_slice())
+            );
+        }
+
+        new_writer.close().await.expect("epoch 2 writer closes");
+        old_writer.close().await.expect("fenced writer closes");
+
+        let reader = HelixDB::open_reader(source()).await.expect("reader opens");
+        assert!(matches!(
+            reader.flush_writer_memtable().await,
+            Err(HelixDbError::WriterModeRequired { .. })
+        ));
         reader.close().await.expect("reader closes");
     }
 

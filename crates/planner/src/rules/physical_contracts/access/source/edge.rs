@@ -77,7 +77,10 @@ impl shared::AccessSourceFamily for EdgeAccessFamily {
                     )),
                     index_id: &index.index_id,
                     key,
-                    kind: shared::EqualityIndexKind::NonUnique,
+                    kind: match index.uniqueness {
+                        catalog::IndexUniqueness::Unique => shared::EqualityIndexKind::Unique,
+                        catalog::IndexUniqueness::NonUnique => shared::EqualityIndexKind::NonUnique,
+                    },
                     semantics: value.semantics(),
                     indexed_values: match value {
                         ir::IndexValue::LiteralSet(values) => values

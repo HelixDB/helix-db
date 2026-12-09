@@ -45,6 +45,15 @@ pub(in crate::exec) fn edge_access_hard_upper_bound(plan: &ir::EdgeAccessPlan) -
     match plan {
         ir::EdgeAccessPlan::Empty => Some(0),
         ir::EdgeAccessPlan::PointIds { ids } => Some(ids.as_ref().len()),
+        ir::EdgeAccessPlan::EqualityIndex {
+            index:
+                catalog::EdgeEqualityIndexMeta {
+                    uniqueness: catalog::IndexUniqueness::Unique,
+                    ..
+                },
+            value,
+            ..
+        } => value.unique_hard_upper_bound(),
         ir::EdgeAccessPlan::VectorSearch { k, .. } | ir::EdgeAccessPlan::TextSearch { k, .. } => {
             search_limit_hard_upper_bound(k)
         }

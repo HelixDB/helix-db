@@ -106,6 +106,10 @@ pub mod __private {
     /// no single element type fits together with the elements before it,
     /// such as a datetime in one row and text in another under the same key,
     /// or an object holding a datetime where another row holds an array.
+    ///
+    /// [`crate::QueryError::EmptyObjectFieldName`] when an object holding a
+    /// datetime has an empty key, since its declaration would need a field
+    /// named `""`.
     pub fn declared_type(
         declared: crate::QueryParamType,
         value: &crate::QueryValue,
@@ -133,23 +137,22 @@ pub mod __private {
             Field(&'v str),
         }
         /// The declaration a shape needs, or `None` when it holds no datetime.
-        fn lower(shape: &Shape<'_>) -> Option<crate::QueryParamType> {
+        fn lower(shape: &Shape<'_>) -> Result<Option<crate::QueryParamType>, crate::QueryError> {
             match shape {
-                Shape::Unconstrained | Shape::Null | Shape::Plain => None,
-                Shape::DateTime => Some(crate::QueryParamType::DateTime),
+                Shape::Unconstrained | Shape::Null | Shape::Plain => Ok(None),
+                Shape::DateTime => Ok(Some(crate::QueryParamType::DateTime)),
                 Shape::Array(element) => {
-                    lower(element).map(|ty| crate::QueryParamType::Array(Box::new(ty)))
+                    lower(element).map(|ty| ty.map(|ty| crate::QueryParamType::Array(Box::new(ty))))
                 }
-                Shape::Nullable(inner) => {
-                    lower(inner).map(|ty| crate::QueryParamType::Nullable(Box::new(ty)))
-                }
+                Shape::Nullable(inner) => lower(inner)
+                    .map(|ty| ty.map(|ty| crate::QueryParamType::Nullable(Box::new(ty)))),
                 Shape::Object(fields) => {
                     let types = fields
                         .iter()
-                        .map(|(field, shape)| (*field, shape, lower(shape)))
-                        .collect::<Vec<_>>();
+                        .map(|(field, shape)| lower(shape).map(|ty| (*field, shape, ty)))
+                        .collect::<Result<Vec<_>, _>>()?;
                     if types.iter().all(|(_, _, ty)| ty.is_none()) {
-                        return None;
+                        return Ok(None);
                     }
                     // A field `null` or omitted in some rows is declared
                     // nullable, so the server accepts it omitted too.
@@ -164,9 +167,8 @@ pub mod __private {
                                 ),
                                 _ => (field, ty.unwrap_or(crate::QueryParamType::Value)),
                             }
-                        }))
-                        .expect("an object's field names are distinct and at least one is typed");
-                    Some(crate::QueryParamType::Record(fields))
+                        }))?;
+                    Ok(Some(crate::QueryParamType::Record(fields)))
                 }
             }
         }
@@ -178,8 +180,17 @@ pub mod __private {
             expected: crate::QueryParamType,
             actual: &'static str,
         }
+        enum JoinError<'v> {
+            Conflict(Conflict<'v>),
+            Query(crate::QueryError),
+        }
+        impl From<crate::QueryError> for JoinError<'_> {
+            fn from(error: crate::QueryError) -> Self {
+                Self::Query(error)
+            }
+        }
         /// The shape both `joined`, from earlier elements, and `next` fit.
-        fn join<'v>(joined: Shape<'v>, next: Shape<'v>) -> Result<Shape<'v>, Conflict<'v>> {
+        fn join<'v>(joined: Shape<'v>, next: Shape<'v>) -> Result<Shape<'v>, JoinError<'v>> {
             match (joined, next) {
                 (Shape::Unconstrained, other) | (other, Shape::Unconstrained) => Ok(other),
                 (joined, next) if joined == next => Ok(joined),
@@ -205,17 +216,21 @@ pub mod __private {
                     let earlier = Shape::Array(joined.clone());
                     join(*joined, *next)
                         .map(|element| Shape::Array(Box::new(element)))
-                        .map_err(|_| match lower(&earlier) {
-                            Some(expected) => Conflict {
-                                fields: Vec::new(),
-                                expected,
-                                actual: "an array whose elements do not fit it",
-                            },
-                            None => Conflict {
-                                fields: Vec::new(),
-                                expected: crate::QueryParamType::Value,
-                                actual:
-                                    "an array holding datetimes where earlier elements hold none",
+                        .map_err(|error| match error {
+                            JoinError::Query(err) => JoinError::Query(err),
+                            JoinError::Conflict(_) => match lower(&earlier) {
+                                Ok(Some(expected)) => JoinError::Conflict(Conflict {
+                                    fields: Vec::new(),
+                                    expected,
+                                    actual: "an array whose elements do not fit it",
+                                }),
+                                Ok(None) => JoinError::Conflict(Conflict {
+                                    fields: Vec::new(),
+                                    expected: crate::QueryParamType::Value,
+                                    actual:
+                                        "an array holding datetimes where earlier elements hold none",
+                                }),
+                                Err(err) => JoinError::Query(err),
                             },
                         })
                 }
@@ -233,18 +248,21 @@ pub mod __private {
                             next.remove(field).unwrap_or(Shape::Null),
                         )
                         .map(|shape| (field, shape))
-                        .map_err(|mut conflict| {
-                            conflict.fields.insert(0, field);
-                            conflict
+                        .map_err(|error| match error {
+                            JoinError::Conflict(mut conflict) => {
+                                conflict.fields.insert(0, field);
+                                JoinError::Conflict(conflict)
+                            }
+                            JoinError::Query(err) => JoinError::Query(err),
                         })
                     })
                     .collect::<Result<BTreeMap<_, _>, _>>()
                     .map(Shape::Object),
                 // Differing shapes fit `value` together unless one needs a
                 // datetime declared.
-                (joined, next) => match (lower(&joined), lower(&next)) {
+                (joined, next) => match (lower(&joined)?, lower(&next)?) {
                     (None, None) => Ok(Shape::Plain),
-                    (Some(expected), _) => Err(Conflict {
+                    (Some(expected), _) => Err(JoinError::Conflict(Conflict {
                         fields: Vec::new(),
                         expected,
                         actual: match next {
@@ -256,12 +274,12 @@ pub mod __private {
                             | Shape::Plain
                             | Shape::Nullable(_) => "a value without datetimes",
                         },
-                    }),
-                    (None, Some(_)) => Err(Conflict {
+                    })),
+                    (None, Some(_)) => Err(JoinError::Conflict(Conflict {
                         fields: Vec::new(),
                         expected: crate::QueryParamType::Value,
                         actual: "a datetime where earlier elements hold none",
-                    }),
+                    })),
                 },
             }
         }
@@ -294,27 +312,30 @@ pub mod __private {
                     .try_fold(Shape::Unconstrained, |joined, (index, value)| {
                         segments.push(Segment::Index(index));
                         let element = shape(value, name, segments)?;
-                        let joined = join(joined, element).map_err(|conflict| {
-                            let path = segments
-                                .iter()
-                                .copied()
-                                .chain(conflict.fields.into_iter().map(Segment::Field))
-                                .fold(name.to_owned(), |mut path, segment| {
-                                    match segment {
-                                        Segment::Index(index) => {
-                                            path.push_str(&format!("[{index}]"))
+                        let joined = join(joined, element).map_err(|error| match error {
+                            JoinError::Query(err) => err,
+                            JoinError::Conflict(conflict) => {
+                                let path = segments
+                                    .iter()
+                                    .copied()
+                                    .chain(conflict.fields.into_iter().map(Segment::Field))
+                                    .fold(name.to_owned(), |mut path, segment| {
+                                        match segment {
+                                            Segment::Index(index) => {
+                                                path.push_str(&format!("[{index}]"))
+                                            }
+                                            Segment::Field(field) => {
+                                                path.push('.');
+                                                path.push_str(field);
+                                            }
                                         }
-                                        Segment::Field(field) => {
-                                            path.push('.');
-                                            path.push_str(field);
-                                        }
-                                    }
-                                    path
-                                });
-                            crate::QueryError::ParameterTypeMismatch {
-                                path,
-                                expected: conflict.expected,
-                                actual: conflict.actual,
+                                        path
+                                    });
+                                crate::QueryError::ParameterTypeMismatch {
+                                    path,
+                                    expected: conflict.expected,
+                                    actual: conflict.actual,
+                                }
                             }
                         })?;
                         segments.pop();
@@ -323,7 +344,7 @@ pub mod __private {
                     .map(|element| Shape::Array(Box::new(element))),
             }
         }
-        Ok(lower(&shape(value, name, &mut Vec::new())?).unwrap_or(declared))
+        Ok(lower(&shape(value, name, &mut Vec::new())?)?.unwrap_or(declared))
     }
 }
 

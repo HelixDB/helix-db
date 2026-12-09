@@ -743,7 +743,14 @@ fn param_type() -> impl Strategy<Value = QueryParamType> {
             inner
                 .clone()
                 .prop_map(|inner| QueryParamType::Nullable(Box::new(inner))),
-            prop::collection::btree_map(key(), inner, 1..3).prop_map(|fields| {
+            // Declared field names must be non-empty; object values keep
+            // generating empty keys through `key()` alone.
+            prop::collection::btree_map(
+                key().prop_filter("non-empty field name", |name| !name.is_empty()),
+                inner,
+                1..3,
+            )
+            .prop_map(|fields| {
                 QueryParamType::Record(
                     ObjectFields::new(fields).expect("distinct non-empty fields"),
                 )

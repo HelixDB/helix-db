@@ -1423,6 +1423,15 @@ class IndexSpec:
         return cls("EdgeEquality", {"label": label, "property": property})
 
     @classmethod
+    def edge_unique_equality(cls, label: str, property: str) -> "IndexSpec":
+        """Unique edge equality index over one property of an edge label.
+
+        At most one edge of the label holds each value, across every pair of
+        endpoints. Servers that predate it reject it.
+        """
+        return cls("EdgeUniqueEquality", {"label": label, "property": property})
+
+    @classmethod
     def edge_range(cls, label: str, property: str) -> "IndexSpec":
         return cls.edge_range_with_direction(label, property, RangeIndexDirection.ASC)
 
@@ -3613,9 +3622,9 @@ def write_batch() -> WriteBatch:
 
 def _declared_fields(fields: Any, field_type: type, label: str) -> "Mapping[str, Any]":
     """Copy declared object fields in name order, rejecting an empty or
-    malformed declaration. Values are checked in that order, as the server and
-    every other SDK check them, so the first bad field reported is the same
-    everywhere."""
+    malformed declaration, including an empty field name. Values are checked
+    in that order, as the server and every other SDK check them, so the first
+    bad field reported is the same everywhere."""
     if not isinstance(fields, Mapping):
         raise TypeError("object fields must be a mapping of field names to types")
     if not fields:
@@ -3623,6 +3632,8 @@ def _declared_fields(fields: Any, field_type: type, label: str) -> "Mapping[str,
     for name, field in fields.items():
         if not isinstance(name, str):
             raise TypeError("object field names must be strings")
+        if not name:
+            raise TypeError("object parameter field name must not be empty")
         if not isinstance(field, field_type):
             raise TypeError(f"object field '{name}' must be a {label}")
     return MappingProxyType(dict(sorted(fields.items())))
@@ -4575,6 +4586,7 @@ def _install_aliases() -> None:
             "nodeUniqueEquality": "node_unique_equality",
             "nodeRange": "node_range",
             "edgeEquality": "edge_equality",
+            "edgeUniqueEquality": "edge_unique_equality",
             "edgeRange": "edge_range",
             "nodeVector": "node_vector",
             "nodeText": "node_text",

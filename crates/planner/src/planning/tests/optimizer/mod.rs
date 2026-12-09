@@ -1,6 +1,7 @@
 //! Planner-owned optimizer coverage checklist for semantic lowering helpers
 //! that still exist outside Cascades rules.
 
+mod batch_budget;
 mod batch_controls;
 mod chosen_plans;
 mod control_flow;
@@ -20,3 +21,4 @@ mod terminal_roots;
 mod ordered_range;
 mod selective_equality;
 mod unique_driver;
+mod unique_edge_driver;

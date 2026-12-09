@@ -201,6 +201,9 @@ impl OptimizerLimitClass {
                     rule_fires: one,
                     alternatives_per_group: one,
                     exploration_rule_fires: one,
+                    // A ceiling of one would refuse every batch outright;
+                    // the per-root minimums already bound it.
+                    ..context::OptimizerLimits::default()
                 };
             }
             Self::Default => {}
@@ -211,6 +214,9 @@ impl OptimizerLimitClass {
                     rule_fires: properties::PositiveUsize::at_least_one(2_500_000),
                     alternatives_per_group: properties::PositiveUsize::at_least_one(128),
                     exploration_rule_fires: properties::PositiveUsize::at_least_one(500_000),
+                    request_memo_groups: properties::PositiveUsize::at_least_one(500_000),
+                    request_memo_expressions: properties::PositiveUsize::at_least_one(1_000_000),
+                    request_rule_fires: properties::PositiveUsize::at_least_one(2_500_000),
                 };
             }
         }

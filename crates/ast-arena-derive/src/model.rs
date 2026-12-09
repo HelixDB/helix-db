@@ -19,7 +19,13 @@ pub enum Shape {
     /// A struct with named fields.
     Struct(Vec<Field>),
     /// An externally tagged enum with at least one variant that holds data.
-    Enum(Vec<Variant>),
+    Enum {
+        variants: Vec<Variant>,
+        /// `#[serde(deny_unknown_fields)]`: an undeclared key in any struct
+        /// variant is an error rather than ignored. No request struct denies
+        /// unknown fields, so the derive honours it on enums only.
+        deny_unknown_fields: bool,
+    },
     /// An enum of unit variants only, which is `Copy` and mirrors itself.
     Leaf,
 }
@@ -103,7 +109,7 @@ impl Item {
                 "ArenaMirror does not support generic types",
             ));
         }
-        let rename = container_rename(&input.attrs)?;
+        let (rename, deny_unknown_fields) = container_serde(&input.attrs)?;
         let manual_deserialize = arena_flags(&input.attrs)?
             .iter()
             .try_fold(false, |_, flag| match flag.as_str() {
@@ -121,6 +127,12 @@ impl Item {
                         "ArenaMirror supports structs with named fields only",
                     ));
                 };
+                if deny_unknown_fields {
+                    return Err(syn::Error::new_spanned(
+                        &input.ident,
+                        "ArenaMirror supports deny_unknown_fields on enums only",
+                    ));
+                }
                 Shape::Struct(
                     fields
                         .named
@@ -139,8 +151,13 @@ impl Item {
                     .iter()
                     .all(|variant| matches!(variant.fields, VariantFields::Unit))
                 {
+                    // A leaf deserializes through serde's own impl, which
+                    // honours `deny_unknown_fields` itself.
                     true => Shape::Leaf,
-                    false => Shape::Enum(variants),
+                    false => Shape::Enum {
+                        variants,
+                        deny_unknown_fields,
+                    },
                 }
             }
             Data::Union(_) => {
@@ -262,13 +279,20 @@ fn docs(attrs: &[Attribute]) -> Vec<Attribute> {
         .collect()
 }
 
-fn container_rename(attrs: &[Attribute]) -> syn::Result<RenameRule> {
+/// The container's `rename_all` rule and whether it has
+/// `deny_unknown_fields`, the two serde container attributes a mirror honours.
+fn container_serde(attrs: &[Attribute]) -> syn::Result<(RenameRule, bool)> {
     let mut rule = RenameRule::None;
+    let mut deny_unknown_fields = false;
     attrs
         .iter()
         .filter(|attr| attr.path().is_ident("serde"))
         .try_for_each(|attr| {
             attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("deny_unknown_fields") {
+                    deny_unknown_fields = true;
+                    return Ok(());
+                }
                 if !meta.path.is_ident("rename_all") {
                     return Err(meta.error("ArenaMirror does not support this serde attribute"));
                 }
@@ -285,7 +309,7 @@ fn container_rename(attrs: &[Attribute]) -> syn::Result<RenameRule> {
                 Ok(())
             })
         })?;
-    Ok(rule)
+    Ok((rule, deny_unknown_fields))
 }
 
 fn arena_flags(attrs: &[Attribute]) -> syn::Result<Vec<String>> {

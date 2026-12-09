@@ -1147,6 +1147,10 @@ export class IndexSpec implements Encodable {
   static edgeEquality(label: string, property: string): IndexSpec {
     return new IndexSpec("EdgeEquality", { label, property });
   }
+  /** Unique edge equality index: at most one edge of the label holds each value, across every pair of endpoints. Servers that predate it reject it. */
+  static edgeUniqueEquality(label: string, property: string): IndexSpec {
+    return new IndexSpec("EdgeUniqueEquality", { label, property });
+  }
   static edgeRange(label: string, property: string): IndexSpec {
     return IndexSpec.edgeRangeWithDirection(label, property, RangeIndexDirection.Asc);
   }
@@ -2820,12 +2824,15 @@ type QueryParamTypeState =
   | { readonly variant: "Record"; readonly fields: Readonly<Record<string, QueryParamType>> }
   | { readonly variant: "Array" | "Nullable"; readonly inner: QueryParamType };
 
-/** Copy declared fields, rejecting an empty declaration. */
+/** Copy declared fields, rejecting an empty declaration and an empty field name. */
 function declaredFields<T>(fields: Record<string, T>, isField: (field: unknown) => field is T): Readonly<Record<string, T>> {
   if (typeof fields !== "object" || fields === null || Array.isArray(fields)) throw new TypeError("object fields must be a plain object");
   const entries = Object.entries(fields);
   if (entries.length === 0) throw new TypeError("an object parameter type must declare at least one field");
-  for (const [name, field] of entries) if (!isField(field)) throw new TypeError(`object field '${name}' must be a parameter type`);
+  for (const [name, field] of entries) {
+    if (name === "") throw new TypeError("object parameter field name must not be empty");
+    if (!isField(field)) throw new TypeError(`object field '${name}' must be a parameter type`);
+  }
   return Object.freeze(Object.fromEntries(entries));
 }
 
