@@ -346,6 +346,15 @@ class DslAstTests(unittest.TestCase):
                     QueryParamType.object(invalid)  # type: ignore[arg-type]
                 with self.assertRaises(TypeError):
                     param.object(invalid)  # type: ignore[arg-type]
+        for invalid in [
+            {"": QueryParamType.string()},
+            {"at": QueryParamType.date_time(), "": QueryParamType.string()},
+        ]:
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(TypeError, "field name must not be empty"):
+                    QueryParamType.object(invalid)
+        with self.assertRaisesRegex(TypeError, "field name must not be empty"):
+            param.object({"at": param.date_time(), "": param.string()})
         with self.assertRaises(TypeError):
             param.object(param.string())  # type: ignore[arg-type]
         self.assertEqual(parsed(QueryParamType.object()), "object")

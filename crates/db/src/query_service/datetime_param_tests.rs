@@ -530,6 +530,18 @@ async fn foreach_rows_with_invalid_datetime_or_mismatched_fields_write_nothing()
         .to_string();
     assert!(error.contains("at least one field"), "{error}");
     assert_eq!(event_count(&db).await, json!(0));
+
+    // So is a declared field with an empty name, even beside valid ones.
+    let error = db
+        .query_json(&import_json(
+            json!([valid]),
+            json!({ "array": { "object": { "name": "string", "": "date_time" } } }),
+        ))
+        .await
+        .expect_err("an empty field name is invalid")
+        .to_string();
+    assert!(error.contains("field name must not be empty"), "{error}");
+    assert_eq!(event_count(&db).await, json!(0));
 }
 
 /// Rows declared as a bare `object` keep RFC3339 text as strings: only a

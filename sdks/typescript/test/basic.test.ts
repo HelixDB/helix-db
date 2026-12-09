@@ -692,6 +692,9 @@ assert.throws(
 assert.throws(() => QueryParamType.object({}), /at least one field/);
 assert.throws(() => QueryParamType.object({ at: "date_time" as never }), /must be a parameter type/);
 assert.throws(() => param.object({}), /at least one field/);
+assert.throws(() => QueryParamType.object({ "": QueryParamType.string() }), /field name must not be empty/);
+assert.throws(() => QueryParamType.object({ at: QueryParamType.dateTime(), "": QueryParamType.string() }), /field name must not be empty/);
+assert.throws(() => param.object({ at: param.dateTime(), "": param.string() }), /field name must not be empty/);
 assert.throws(() => param.object(param.string() as never), /must be a parameter type/);
 assert.deepEqual(QueryParamType.object().toJSON(), "object");
 assert.deepEqual(param.object().toJSON(), "object");

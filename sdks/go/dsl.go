@@ -26,6 +26,9 @@ var (
 	ErrInvalidDateTimeParameter  = errors.New("helix: invalid datetime parameter")
 	// ErrEmptyObjectFields rejects an object parameter type declaring no fields.
 	ErrEmptyObjectFields = errors.New("helix: an object parameter type must declare at least one field")
+	// ErrEmptyObjectFieldName rejects an object parameter type declaring a
+	// field with an empty name.
+	ErrEmptyObjectFieldName = errors.New("helix: object parameter field name must not be empty")
 	// ErrObjectFieldMismatch rejects an object whose fields differ from its
 	// declared fields.
 	ErrObjectFieldMismatch = errors.New("helix: object fields do not match the declared fields")
@@ -2630,7 +2633,8 @@ func ParamTypeArray(inner QueryParamType) QueryParamType {
 // field is rejected, and so is a missing one unless it is ParamTypeNullable;
 // nil satisfies only a ParamTypeValue or ParamTypeNullable field. Fields are
 // validated in name order, so the first invalid one reported is stable.
-// Validate rejects an empty field map with ErrEmptyObjectFields.
+// Validate rejects an empty field map with ErrEmptyObjectFields and an empty
+// field name with ErrEmptyObjectFieldName.
 func ParamTypeObjectFields(fields map[string]QueryParamType) QueryParamType {
 	copied := make(map[string]QueryParamType, len(fields))
 	for name, field := range fields {
@@ -2687,6 +2691,9 @@ func (q QueryParamType) Validate() error {
 		}
 		sort.Strings(names)
 		for _, name := range names {
+			if name == "" {
+				return ErrEmptyObjectFieldName
+			}
 			if err := (*q.fields)[name].Validate(); err != nil {
 				return &PathError{Path: name, Err: err}
 			}
