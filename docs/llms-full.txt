@@ -4578,7 +4578,7 @@ runtime. See [Embedded database](/database/helix-db/start-here/local-development
 
 Page type: Guide
 
-The `ghcr.io/helixdb/helixdb:v0.0.21` image runs the standalone HelixDB server.
+The `ghcr.io/helixdb/helixdb:v0.0.22` image runs the standalone HelixDB server.
 It supports Linux on amd64 and arm64.
 It exposes the same operation-tree request contract used by Helix Cloud at
 `POST /v2/query`; gateway-only Cloud features are not included.
@@ -4622,7 +4622,7 @@ helix start dev             # add --disk --persist to switch an existing project
 The standalone server accepts queries at `http://localhost:6969/v2/query`.
 
 `helix init` saves the CLI's default image tag in `helix.toml`, and a saved tag wins,
-so `helix update` alone does not upgrade an existing project. Set `tag = "v0.0.21"` in
+so `helix update` alone does not upgrade an existing project. Set `tag = "v0.0.22"` in
 its `[local.dev]` block before starting it.
 
 A newer image can upgrade a persisted database's index storage version the first time it
@@ -4683,7 +4683,7 @@ Memory mode is selected by leaving `HELIX_DATA_DIR`, `S3_BUCKET`, `GCS_BUCKET` a
 ```bash
 docker run --rm --name helixdb \
   -p 127.0.0.1:6969:8080 \
-  ghcr.io/helixdb/helixdb:v0.0.21
+  ghcr.io/helixdb/helixdb:v0.0.22
 ```
 
 The `127.0.0.1:` prefix publishes the port on host loopback only; see
@@ -4756,7 +4756,7 @@ docker run --rm --name helixdb \
   -p 127.0.0.1:6969:8080 \
   -e HELIX_DATA_DIR=/var/lib/helix \
   --mount type=volume,source=helixdb-data,target=/var/lib/helix \
-  ghcr.io/helixdb/helixdb:v0.0.21
+  ghcr.io/helixdb/helixdb:v0.0.22
 ```
 
 Stop the server with `docker stop helixdb`. Starting a new container with the
@@ -4815,7 +4815,7 @@ services:
       retries: 120
 
   helix:
-    image: ghcr.io/helixdb/helixdb:v0.0.21
+    image: ghcr.io/helixdb/helixdb:v0.0.22
     restart: unless-stopped
     depends_on:
       seaweedfs:
@@ -4925,7 +4925,7 @@ docker run --rm --name helixdb \
   -e HELIX_DISK_CACHE_DIR=/var/cache/helix \
   -e HELIX_DISK_CACHE_BYTES=107374182400 \
   -v /data/helix-cache:/var/cache/helix \
-  ghcr.io/helixdb/helixdb:v0.0.21
+  ghcr.io/helixdb/helixdb:v0.0.22
 ```
 
 In Compose, mount a volume at `/var/cache/helix` on the `helix` service, as the
@@ -5052,7 +5052,7 @@ Install the SDK and its embedded runtime.
 
 ```bash Rust
 # The crates.io helix-db crate has no `embedded` feature, so build it from the repository.
-cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.9.0 --features embedded
+cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.10.0 --features embedded
 ```
 
 ```bash TypeScript
@@ -5067,8 +5067,8 @@ npm install @helix-db/helix-db @helix-db/helix-db-embedded
 python -m pip install helix-db helix-db-embedded
 ```
 
-- **Rust** compiles the engine from source; use a current stable toolchain. `v3.9.0` is
-  the CLI release that defaults to image v0.0.21. Its SDK matches the crates.io 4.1.0
+- **Rust** compiles the engine from source; use a current stable toolchain. `v3.10.0` is
+  the CLI release that defaults to image v0.0.22. Its SDK builds on the crates.io 4.1.0
   release the [Rust SDK guide](/database/helix-db/start-here/sdk-setup/rust-project-setup)
   describes, plus the `embedded` feature.
 - **Go** v0.5.0 publishes no native bindings: `NewEmbeddedClient` and
@@ -5417,7 +5417,7 @@ The crates.io release has no `embedded` feature. Depend on the repository instea
 replacing any crates.io `helix-db` dependency:
 
 ```bash
-cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.9.0 --features embedded
+cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.10.0 --features embedded
 ```
 
 This builds the engine from source; its SDK matches 4.1.0 plus the `embedded` feature. See
@@ -5773,6 +5773,28 @@ Have a feature request? [Let us know on Discord](https://discord.com/invite/2stg
 # Release notes
 
 Page type: Reference
+
+- **CLI 3.10.0** defaults to Docker v0.0.22. `helix query --ts` and `helix chef` still install `@helix-db/helix-db@4.1.0`. Projects that saved a `tag` in `helix.toml` keep using it until you change it.
+
+- **Unique equality indexes on edge properties.** Create one with `{"create_index": {"spec": {"edge_unique_equality": {"label": "PAID", "property": "eventId"}}}}`. Concurrent writers inserting the same key leave exactly one edge; the others get `409 unique_constraint_violation`. Distinct keys still allow parallel edges between the same endpoints, and null or absent values are never claimed. Reads by key are a single verified point read.
+- **Faster bulk writes.**
+  - IDs are leased a million at a time instead of 10,000, so concurrent bulk inserts no longer wait on a lease extension. On S3, 16 clients writing 1,000-row batches went from about 49K to 290K rows/s.
+  - `addE` reads each endpoint row once per write transaction instead of up to three times.
+  - Text and substring index builds use their own, larger batches.
+  - Cypher `r.f`, `$p.f` and `$xs[i]` no longer copy the whole base value, so `UNWIND $rows AS r CREATE (...)` stops copying each row once per field.
+- **Large write batches plan up to a request ceiling.** Past it they fail with `429 query_memory_limit_exceeded` (split the batch) instead of `400 internal_planner_error`.
+- **Fewer write conflicts.** A filter like `out(E).where(k == $v)` inside a write no longer depends on the whole label, so concurrent creates and deletes of that label stop aborting it with `409`.
+- **Faster reads and counts.**
+  - Cypher and SQL `count` over a label, a single-type hop or a relationship type runs on the native count program, up to thousands of times faster.
+  - Filtered counts and substring-indexed `grep`/`matches` counts read records in batches or through index candidates, as fast as returning the rows.
+  - Whole-label and multi-parent expansions read adjacency in sorted batches.
+- **Typed errors for bad row data.** Native queries that hit a type mismatch, division by zero or a non-finite result return `400 type_error` or `400 arithmetic_error` instead of `500 invalid_query`, matching Cypher.
+- **Fixes:**
+  - A vector or text search followed by `where()` on an indexed property returned no rows. It now returns the matching search results.
+  - An invalid grep or regex pattern passed as a parameter is rejected at plan time in every position, not only once a row reaches it.
+  - A writer flushes its memtable before it hands off, so the next writer replays only the WAL written since.
+- **Storage engine:** SlateDB 0.18.1. TLS clients, object storage among them, prefer hybrid post-quantum key exchange.
+- **Upgrading:** creating the first unique edge index writes storage version 10. This is one-way: v0.0.21 and older refuse a version 10 store, so upgrade every reader before you create one. Stores without a unique edge index keep their version and stay readable by v0.0.21.
 
 - **Substring indexes, `grep` and `matches` in every SDK.** TypeScript, Rust, Python and Go build node and edge substring index specs (one property or every String property), the `grep` step and the `matches` predicate with literal, regex and case-insensitive patterns; see [Substring indexes](/database/helix-db/query-guides/substring-indexes).
 - **`addE` returns an edge stream** in TypeScript, Rust and Python, and `setProperty` / `removeProperty` keep the stream they were called on.
@@ -16317,7 +16339,7 @@ later with `helix update`.
     `PATH`; open a new PowerShell afterwards. To pass options, run it as a script block:
 
     ```powershell
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/HelixDB/helix-db/main/crates/cli/install.ps1))) -Version v3.9.0 -NoPathUpdate
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/HelixDB/helix-db/main/crates/cli/install.ps1))) -Version v3.10.0 -NoPathUpdate
     ```
 
     | Option | Effect |
@@ -16333,7 +16355,7 @@ later with `helix update`.
     `-Version`.
 
     ```bash
-    version=v3.9.0
+    version=v3.10.0
     target=x86_64-unknown-linux-gnu
     mkdir -p "$HOME/.local/bin"
     curl -fsSL -o "$HOME/.local/bin/helix" \
@@ -16389,7 +16411,7 @@ live only in the project's `helix.toml`. See
 
 Page type: Guide
 
-Local development runs the prebuilt `ghcr.io/helixdb/helixdb` server container and exposes the standalone server at `POST /v2/query`. Each instance pins its image tag in `helix.toml` (`v0.0.21` for CLI 3.9.0). By default, storage is in-memory. Use `--disk` when you want persistent local data backed by a CLI-managed SeaweedFS volume.
+Local development runs the prebuilt `ghcr.io/helixdb/helixdb` server container and exposes the standalone server at `POST /v2/query`. Each instance pins its image tag in `helix.toml` (`v0.0.22` for CLI 3.10.0). By default, storage is in-memory. Use `--disk` when you want persistent local data backed by a CLI-managed SeaweedFS volume.
 
 ## Prerequisites
 
@@ -16542,7 +16564,7 @@ Each instance is isolated by container name and host port. `helix add local` alw
 ## Upgrading the server image
 
 `helix update` updates the CLI, not your instances' server image. `helix doctor <instance>` names
-the new CLI's tag; then run `helix start dev --image-version v0.0.21 --persist` (an in-memory
+the new CLI's tag; then run `helix start dev --image-version v0.0.22 --persist` (an in-memory
 instance starts empty). See [Image pinning](/cli/configuration#image-pinning). A newer image can
 upgrade persisted data so older images can no longer open it; back up first, see
 [Start with the CLI](/database/helix-db/start-here/local-development/local-server#start-with-the-cli).
@@ -16741,12 +16763,12 @@ workspace_id = "<workspace-id>"
 [local.dev]
 port = 6969
 image = "ghcr.io/helixdb/helixdb"
-tag = "v0.0.21"
+tag = "v0.0.22"
 
 [local.staging]
 port = 7070
 image = "ghcr.io/helixdb/helixdb"
-tag = "v0.0.21"
+tag = "v0.0.22"
 storage = "s3"
 
 [local.staging.s3]
@@ -16796,7 +16818,7 @@ that every `[enterprise.*]` table shares.
 | --- | --- | --- | --- |
 | `port` | integer | `6969` | Host port mapped to the container's port `8080`. `helix add local` and `helix init local` do not check it against other instances. |
 | `image` | string | `"ghcr.io/helixdb/helixdb"` | Server image repository, without a tag. Set it to run a custom build. |
-| `tag` | string | The CLI's default tag (`v0.0.21` for CLI 3.9.0) | 1 to 128 characters (letters, digits, `_`, `.`, `-`; not starting with `.` or `-`), or `sha256:` plus 64 lowercase hex digits to pin a digest. `latest` pulls on every start. See [Image pinning](#image-pinning). |
+| `tag` | string | The CLI's default tag (`v0.0.22` for CLI 3.10.0) | 1 to 128 characters (letters, digits, `_`, `.`, `-`; not starting with `.` or `-`), or `sha256:` plus 64 lowercase hex digits to pin a digest. `latest` pulls on every start. See [Image pinning](#image-pinning). |
 | `pull` | `"always"`, `"missing"`, or `"never"` | `always` for `latest`, else `missing` | When to pull the server image. `always` needs a successful pull; `never` needs a cached image. An explicit value also applies to the disk-mode SeaweedFS image, which otherwise uses `missing`. |
 | `storage` | `"memory"`, `"disk"`, or `"s3"` | `"memory"` | `memory` loses data when the container stops or restarts. `disk` uses a CLI-managed SeaweedFS volume. `s3` uses `[local.<name>.s3]`. |
 
@@ -16864,7 +16886,7 @@ To move an instance to the image the current CLI ships with:
 2. Start on that tag and save it to `[local.dev]`, or edit `tag` by hand and run `helix start dev`:
 
    ```bash
-   helix start dev --image-version v0.0.21 --persist
+   helix start dev --image-version v0.0.22 --persist
    ```
 
    `helix start` replaces the container, so an in-memory instance starts empty. A newer image
@@ -18795,7 +18817,7 @@ helix start [INSTANCE] [OPTIONS]
 
 ## Behavior
 
-- Runs the `image` and `tag` pinned in `[local.<instance>]` (`ghcr.io/helixdb/helixdb` and `v0.0.21` for CLI 3.9.0), which stay after `helix update`; see [Image pinning](/cli/configuration#image-pinning). `--image-version` and `--pull` override the tag and pull policy for this run.
+- Runs the `image` and `tag` pinned in `[local.<instance>]` (`ghcr.io/helixdb/helixdb` and `v0.0.22` for CLI 3.10.0), which stay after `helix update`; see [Image pinning](/cli/configuration#image-pinning). `--image-version` and `--pull` override the tag and pull policy for this run.
 - `always` requires a successful pull, `missing` uses a cached image when available, and `never` fails if the image is not cached. A failed pull never silently falls back to an older cached image.
 - All required images are resolved before overrides are saved or containers are replaced, so a failed resolution leaves `helix.toml` unchanged. Helix and disk-mode dependencies start by their resolved immutable image IDs.
 - The disk-mode SeaweedFS image defaults to `missing` unless a pull policy is explicitly configured.
@@ -18837,7 +18859,7 @@ helix start dev --disk
 helix start dev --image-version latest
 
 # Move to the image this CLI ships with and save it to helix.toml
-helix start dev --image-version v0.0.21 --persist
+helix start dev --image-version v0.0.22 --persist
 
 # Start using cached images only
 helix start dev --pull never
