@@ -126,7 +126,7 @@ fn unwind_range_admits_live_arguments_and_keeps_argument_errors_visible() {
 }
 
 #[test]
-fn overlapping_index_and_slice_operands_are_admitted_together() {
+fn overlapping_slice_operands_are_admitted_together_and_indexing_borrows_its_list() {
     use r::{Expression as E, Function as F, Value as V};
     let large = V::String("x".repeat(1024));
     let list = V::List(vec![large.clone()]);
@@ -143,12 +143,21 @@ fn overlapping_index_and_slice_operands_are_admitted_together() {
         regexes: &r::RegexCache::default(),
     };
     let index = E::Function(F::Size, vec![E::Parameter("large".into())]);
-    // Either operand fits alone. The index expression still needs its large
-    // argument while the list operand is live, even though its result is small.
+    // Either operand fits alone. A slice bound still needs its large argument
+    // while the owned list operand is live, even though its result is small.
     assert_eq!(evaluation.eval(&E::Slot(r::Slot(0))).unwrap(), list);
     assert_eq!(evaluation.eval(&index).unwrap(), V::Integer(1024));
+    // Indexing borrows its list, so only the index argument is live.
+    assert_eq!(
+        evaluation
+            .eval(&E::Index(
+                Box::new(E::Slot(r::Slot(0))),
+                Box::new(index.clone())
+            ))
+            .unwrap(),
+        V::Null
+    );
     for expression in [
-        E::Index(Box::new(E::Slot(r::Slot(0))), Box::new(index.clone())),
         E::Slice {
             value: Box::new(E::Slot(r::Slot(0))),
             start: Some(Box::new(index.clone())),
