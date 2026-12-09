@@ -11993,8 +11993,10 @@ params = define_params(
 }
 ```
 
-- A declaration names at least one field, each once; `{ "object": {} }` and a repeated field
-  name are rejected when the request is parsed.
+- A declaration names at least one field, each with a non-empty name given once;
+  `{ "object": {} }`, an empty field name such as `{ "object": { "": "string" } }`, and a
+  repeated field name are rejected when the request is parsed. The SDKs reject the same
+  declarations when you build them.
 - A value must have the declared fields. A missing field that is not
   [nullable](#nullable-fields), or an undeclared one (such as a misspelled `createdAt`),
   rejects the request, naming the object's path, for example `rows[3]`. To accept free-form
@@ -12016,7 +12018,9 @@ omitted in some rows is declared nullable (a datetime one `{ "nullable": "date_t
 rows may differ by omitted keys and each is sent as given, and an empty array fits any
 element type. Rows that no single type fits, such as a datetime in one row and text in
 another under the same key, fail with `ParameterTypeMismatch` naming that field, for
-example `rows[2].at`.
+example `rows[2].at`. An object holding a datetime cannot have an empty key, since its
+declaration would need a field named `""`; it fails with `EmptyObjectFieldName`. An object
+without datetimes stays untyped and may keep an empty key.
 
 ### Nullable fields
 
