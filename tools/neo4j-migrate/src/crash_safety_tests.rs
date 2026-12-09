@@ -892,6 +892,58 @@ async fn resume_reconciles_partial_ranges_below_dispatched_without_duplicates() 
     assert!(doc.nodes.complete() && doc.rels.complete());
 }
 
+/// Relationship endpoints the node snapshot created come from the node id
+/// table: a run that copied the nodes looks none up. A process started after
+/// the node snapshot (a restart) has an empty table, looks every endpoint up,
+/// and still writes each relationship once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relationship_endpoints_skip_lookups_only_in_the_run_that_created_them() {
+    let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+    let lookups = |ctx: &Ctx<FakeSource>| ctx.stats.endpoint_lookups.load(Ordering::Relaxed);
+
+    let helix = Helix::start("endpoints-fresh").await;
+    let (sink, lease) = leased(&helix, &["Doc", "Person"], &["KNOWS"]).await;
+    let mut progress = state(4);
+    let fresh = ctx(&sink, lease.fence(), graph(), true);
+    assert!(
+        snapshot::run(fresh.clone(), Kind::Nodes, &mut progress, stop.clone())
+            .await
+            .unwrap()
+    );
+    assert!(
+        snapshot::run(fresh.clone(), Kind::Rels, &mut progress, stop.clone())
+            .await
+            .unwrap()
+    );
+    assert_eq!(lookups(&fresh), 0);
+    assert_edges_once(&sink, "KNOWS", (0..40).map(|i| format!("r{i}")).collect()).await;
+    assert_eq!(fresh.stats.rels_missing_endpoint.load(Ordering::Relaxed), 0);
+
+    let helix = Helix::start("endpoints-resumed").await;
+    let (sink, lease) = leased(&helix, &["Doc", "Person"], &["KNOWS"]).await;
+    let mut progress = state(4);
+    let first = ctx(&sink, lease.fence(), graph(), true);
+    assert!(
+        snapshot::run(first.clone(), Kind::Nodes, &mut progress, stop.clone())
+            .await
+            .unwrap()
+    );
+    drop(first);
+    let resumed = ctx(&sink, lease.fence(), graph(), true);
+    assert!(
+        snapshot::run(resumed.clone(), Kind::Rels, &mut progress, stop)
+            .await
+            .unwrap()
+    );
+    // Every node is an endpoint; batches look each of theirs up once.
+    assert!(lookups(&resumed) >= 40, "{}", lookups(&resumed));
+    assert_edges_once(&sink, "KNOWS", (0..40).map(|i| format!("r{i}")).collect()).await;
+    assert_eq!(
+        resumed.stats.rels_missing_endpoint.load(Ordering::Relaxed),
+        0
+    );
+}
+
 // --- replay -------------------------------------------------------------------------
 
 fn doc_upsert(id: usize, dims: usize) -> Step {
