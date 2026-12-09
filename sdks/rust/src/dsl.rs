@@ -106,6 +106,10 @@ pub mod __private {
     /// no single element type fits together with the elements before it,
     /// such as a datetime in one row and text in another under the same key,
     /// or an object holding a datetime where another row holds an array.
+    ///
+    /// [`crate::QueryError::EmptyObjectFieldName`] when an object holding a
+    /// datetime has an empty key, since its declaration would need a field
+    /// named `""`.
     pub fn declared_type(
         declared: crate::QueryParamType,
         value: &crate::QueryValue,

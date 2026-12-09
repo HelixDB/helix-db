@@ -194,7 +194,8 @@ impl<'de> Deserialize<'de> for QueryParamType {
     }
 }
 
-/// The fields of a [`QueryParamType::Record`]: at least one, each named once.
+/// The fields of a [`QueryParamType::Record`]: at least one, each with a
+/// non-empty name given once.
 ///
 /// ```
 /// use helix_ast::query::{ObjectFields, QueryError, QueryParamType};
@@ -219,7 +220,8 @@ impl<'de> Deserialize<'de> for QueryParamType {
 pub struct ObjectFields(BTreeMap<String, QueryParamType>);
 
 impl ObjectFields {
-    /// Declare fields, rejecting an empty list and a repeated name.
+    /// Declare fields, rejecting an empty list, an empty name and a repeated
+    /// name.
     ///
     /// # Errors
     ///
@@ -3187,6 +3189,19 @@ mod tests {
         for (invalid, reason) in [
             (r#"{"object":{}}"#, "at least one field"),
             (r#"{"object":{"a":"i64","a":"i64"}}"#, "declared twice"),
+            (r#"{"object":{"":"i64"}}"#, "field name must not be empty"),
+            (
+                r#"{"object":{"a":"i64","":"i64"}}"#,
+                "field name must not be empty",
+            ),
+            (
+                r#"{"array":{"object":{"":"i64"}}}"#,
+                "field name must not be empty",
+            ),
+            (
+                r#"{"object":{"a":{"nullable":{"object":{"":"date_time"}}}}}"#,
+                "field name must not be empty",
+            ),
             (r#"{"object":{"a":"i64"},"array":"i64"}"#, "exactly one key"),
             (r#"{"array":"i64","object":{"a":"i64"}}"#, "exactly one key"),
             (r#"{"object":"i64"}"#, "ExpectedMap"),
@@ -3207,6 +3222,11 @@ mod tests {
             Some(r#"{"value":{"object":{"a":"i64","a":"i64"}}}"#),
         );
         assert!(ArenaQueryRequest::from_json_slice(&bump, duplicate.as_bytes()).is_err());
+        let empty_name = read_wire(
+            r#"{"value":{"a":1}}"#,
+            Some(r#"{"value":{"object":{"a":"i64","":"i64"}}}"#),
+        );
+        assert!(ArenaQueryRequest::from_json_slice(&bump, empty_name.as_bytes()).is_err());
 
         let error = ObjectFields::new([("a", QueryParamType::I64), ("a", QueryParamType::I64)]);
         assert!(matches!(error, Err(QueryError::DuplicateObjectField(name)) if name == "a"));
@@ -3214,10 +3234,24 @@ mod tests {
             ObjectFields::new(Vec::<(&str, QueryParamType)>::new()),
             Err(QueryError::EmptyObjectFields)
         ));
-        assert!(matches!(
-            ObjectFields::new([("", QueryParamType::I64)]),
-            Err(QueryError::EmptyObjectFieldName)
-        ));
+        // An empty name fails wherever it falls, even beside a duplicate.
+        for fields in [
+            vec![("", QueryParamType::I64)],
+            vec![("a", QueryParamType::I64), ("", QueryParamType::Bool)],
+            vec![("", QueryParamType::I64), ("", QueryParamType::I64)],
+        ] {
+            assert!(
+                matches!(
+                    ObjectFields::new(fields.clone()),
+                    Err(QueryError::EmptyObjectFieldName)
+                ),
+                "{fields:?}"
+            );
+        }
+        assert_eq!(
+            QueryError::EmptyObjectFieldName.to_string(),
+            "object parameter field name must not be empty"
+        );
         let fields =
             ObjectFields::new([("b", QueryParamType::I64), ("a", QueryParamType::Bool)]).unwrap();
         assert_eq!(
