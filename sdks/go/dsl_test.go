@@ -768,6 +768,29 @@ func TestTypedObjectFieldsNormalizeAndDeclareEachField(t *testing.T) {
 	if err := NewWriteQueryRequest(Write()).InsertTypedParameter("row", ParamTypeObjectFields(nil), QueryObject(nil)); !errors.Is(err, ErrEmptyObjectFields) {
 		t.Fatalf("empty object fields should fail: %v", err)
 	}
+	for _, fields := range []map[string]QueryParamType{
+		{"": ParamTypeString()},
+		{"at": ParamTypeDateTime(), "": ParamTypeString()},
+		{"outer": ParamTypeArray(ParamTypeObjectFields(map[string]QueryParamType{"": ParamTypeDateTime()}))},
+	} {
+		candidate := NewWriteQueryRequest(Write())
+		err := candidate.InsertTypedParameter("row", ParamTypeObjectFields(fields), QueryObject(nil))
+		if !errors.Is(err, ErrEmptyObjectFieldName) {
+			t.Fatalf("empty object field name in %#v should fail: %v", fields, err)
+		}
+		if len(candidate.parameters) != 0 || len(candidate.types) != 0 {
+			t.Fatalf("empty field name in %#v partially mutated the request", fields)
+		}
+		if _, err := json.Marshal(ParamTypeObjectFields(fields)); !errors.Is(err, ErrEmptyObjectFieldName) {
+			t.Fatalf("marshaling %#v should fail: %v", fields, err)
+		}
+	}
+	for _, raw := range []string{`{"object":{"":"string"}}`, `{"array":{"object":{"a":"i64","":"i64"}}}`} {
+		var parsed QueryParamType
+		if err := json.Unmarshal([]byte(raw), &parsed); !errors.Is(err, ErrEmptyObjectFieldName) {
+			t.Fatalf("unmarshaling %s should fail: %v", raw, err)
+		}
+	}
 
 	declared := map[string]QueryParamType{"at": ParamTypeDateTime()}
 	fields := ParamTypeObjectFields(declared)
