@@ -1816,6 +1816,13 @@ fn borrowed_property_and_index_access_copy_only_the_selected_value() {
         statement_time: 0,
         regexes: &r::RegexCache::default(),
     };
+    // Room for a copy of every base, so only the allocator peak can tell an
+    // uncharged temporary copy of the base from a borrow.
+    let roomy = r::Evaluation {
+        max_collection_items: usize::MAX,
+        memory: r::EvaluationMemory::new(64 * 1024 * 1024),
+        ..evaluation
+    };
     let slot = |slot| Box::new(r::Expression::Slot(r::Slot(slot)));
     let parameter = |name: &str| Box::new(r::Expression::Parameter(name.into()));
     let literal = |value| Box::new(r::Expression::Literal(value));
@@ -1857,9 +1864,14 @@ fn borrowed_property_and_index_access_copy_only_the_selected_value() {
             r::Value::Null,
         ),
     ] {
-        let (value, peak) = observe(|| evaluation.eval(&expression).unwrap());
-        assert_eq!(value, expected, "{expression:?}");
-        assert!(peak < 64, "{expression:?} copied its base: {peak} bytes");
+        for evaluation in [evaluation, roomy] {
+            let ((value, peak), _) = observe(|| {
+                let value = evaluation.eval(&expression).unwrap();
+                (value, OBSERVATION.with(Cell::get).peak)
+            });
+            assert_eq!(value, expected, "{expression:?}");
+            assert!(peak < 64, "{expression:?} copied its base: {peak} bytes");
+        }
     }
     // The selected value itself is still charged and shape-checked.
     for expression in [
@@ -1873,6 +1885,95 @@ fn borrowed_property_and_index_access_copy_only_the_selected_value() {
         .eval(&r::Expression::Property(parameter("p"), "items".into()))
         .unwrap_err();
     assert_eq!(error.detail, "collection_limit");
+    // A base that cannot be read from is rejected without being copied,
+    // charged or shape-checked, whatever its size.
+    for (expression, detail) in [
+        (
+            r::Expression::Property(parameter("xs"), "k".into()),
+            "invalid_argument_type",
+        ),
+        (
+            r::Expression::Index(parameter("xs"), literal(r::Value::String("k".into()))),
+            "list_element_access_by_non_integer",
+        ),
+        (
+            r::Expression::Index(slot(0), literal(r::Value::Integer(0))),
+            "map_element_access_by_non_string",
+        ),
+    ] {
+        for evaluation in [evaluation, roomy] {
+            let ((error, peak), _) = observe(|| {
+                let error = evaluation.eval(&expression).unwrap_err();
+                (error, OBSERVATION.with(Cell::get).peak)
+            });
+            assert_eq!(error.detail, detail, "{expression:?}");
+            assert!(peak < 4096, "{expression:?} copied its base: {peak} bytes");
+        }
+    }
+}
+
+/// An evaluated map key stays live while the value it selects is copied, so a
+/// borrowed map admits both together, exactly as an entity's key and property
+/// are admitted. Either one fits the budget alone; only both reach the limit,
+/// where the owned path, which also keeps its whole base live, fails as well.
+#[test]
+fn borrowed_index_admits_its_evaluated_key_with_the_selected_value() {
+    struct Graph(r::GraphProperties);
+    impl r::GraphValues for Graph {
+        fn properties(&self, _: r::Entity) -> r::Result<&r::GraphProperties> {
+            Ok(&self.0)
+        }
+        fn label(&self, _: r::Entity) -> r::Result<Option<&str>> {
+            panic!("indexing requested a label")
+        }
+    }
+    let key = "k".repeat(64 * 1024);
+    let miss = "m".repeat(64 * 1024);
+    let hit = r::Value::String("v".repeat(64 * 1024));
+    let map = r::Value::Map(BTreeMap::from([(key.clone(), hit.clone())]));
+    let graph = Graph(BTreeMap::from([(key.clone(), Ok(hit.clone()))]));
+    let parameters = BTreeMap::from([
+        ("m".into(), map.clone()),
+        ("n".into(), r::Value::Entity(r::Entity::Node(1))),
+        ("k".into(), r::Value::String(key.clone())),
+        ("miss".into(), r::Value::String(miss)),
+    ]);
+    let regexes = r::RegexCache::default();
+    let at = |bytes| r::Evaluation {
+        row: &[],
+        parameters: &parameters,
+        graph: &graph,
+        group: None,
+        max_collection_items: 10,
+        memory: r::EvaluationMemory::new(bytes),
+        statement_time: 0,
+        regexes: &regexes,
+    };
+    let parameter = |name: &str| Box::new(r::Expression::Parameter(name.into()));
+    let index = |base, key| r::Expression::Index(base, parameter(key));
+    // The evaluated key is a fresh copy, so its capacity is its length.
+    let both = key.len() + hit.allocated_bytes();
+    let key_bytes = r::Value::String(key).allocated_bytes();
+    assert!(key_bytes < both - 1 && hit.allocated_bytes() < both - 1);
+    for base in [parameter("m"), parameter("n")] {
+        let expression = index(base, "k");
+        assert_eq!(at(both).eval(&expression).unwrap(), hit, "{expression:?}");
+        let error = at(both - 1).eval(&expression).unwrap_err();
+        assert_eq!(error.detail, "memory_limit", "{expression:?}");
+    }
+    // A miss copies nothing, so its key alone is admitted.
+    assert_eq!(
+        at(both - 1).eval(&index(parameter("m"), "miss")).unwrap(),
+        r::Value::Null
+    );
+    let owned = index(Box::new(r::Expression::Literal(map.clone())), "k");
+    let error = at(both - 1).eval(&owned).unwrap_err();
+    assert_eq!(error.detail, "memory_limit");
+    let owned_bytes = map.allocated_bytes() + key_bytes;
+    assert!(owned_bytes > both);
+    assert_eq!(at(owned_bytes).eval(&owned).unwrap(), hit);
+    let error = at(owned_bytes - 1).eval(&owned).unwrap_err();
+    assert_eq!(error.detail, "memory_limit");
 }
 
 /// Borrowed bases keep the owned path's null, type and lookup semantics.
@@ -1884,6 +1985,12 @@ fn borrowed_property_and_index_access_keep_owned_semantics() {
         ("time".into(), r::Value::DateTime(0)),
         ("xs".into(), r::Value::List(vec![r::Value::Integer(1)])),
         ("m".into(), r::Value::Map(BTreeMap::new())),
+        ("node".into(), r::Value::Entity(r::Entity::Node(1))),
+        (
+            "path".into(),
+            r::Value::Path(r::Path::new(vec![1], vec![]).unwrap()),
+        ),
+        ("flag".into(), r::Value::Boolean(true)),
     ]);
     let evaluation = r::Evaluation {
         row: &[],
@@ -1941,6 +2048,22 @@ fn borrowed_property_and_index_access_keep_owned_semantics() {
         ),
         (
             r::Expression::Index(parameter("number"), literal(r::Value::Integer(0))),
+            "invalid_argument_type",
+        ),
+        (
+            r::Expression::Index(parameter("node"), literal(r::Value::Integer(0))),
+            "map_element_access_by_non_string",
+        ),
+        (
+            r::Expression::Index(parameter("path"), literal(r::Value::Integer(0))),
+            "invalid_argument_type",
+        ),
+        (
+            r::Expression::Property(parameter("path"), "k".into()),
+            "invalid_argument_type",
+        ),
+        (
+            r::Expression::Property(parameter("flag"), "k".into()),
             "invalid_argument_type",
         ),
     ] {

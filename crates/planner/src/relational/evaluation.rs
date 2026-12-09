@@ -111,7 +111,16 @@ impl Evaluation<'_> {
                 Some(Value::Map(map)) => map
                     .get(key)
                     .map_or(Ok(Value::Null), |value| self.charged(value))?,
-                Some(base) => self.property(self.charged(base)?, key)?,
+                // Every other base that has properties owns no heap memory,
+                // so its copy is free; the rest are rejected without a copy.
+                Some(base @ (Value::Null | Value::Entity(_) | Value::DateTime(_))) => {
+                    self.property(base.clone(), key)?
+                }
+                Some(_) => {
+                    return Err(type_error(
+                        "property access requires a map, node, relationship, or datetime",
+                    ))
+                }
                 None => self.property(self.eval(value)?, key)?,
             },
             // As for properties, a borrowed list or map yields one charged
@@ -123,10 +132,16 @@ impl Evaluation<'_> {
                         position(index, values.len())
                             .map_or(Ok(Value::Null), |i| self.charged(&values[i]))?
                     }
-                    (Value::Map(values), Value::String(key)) => values
-                        .get(&key)
-                        .map_or(Ok(Value::Null), |value| self.charged(value))?,
-                    (base, index) => self.index(self.charged(base)?, index)?,
+                    // The evaluated key stays live while the selected value
+                    // is copied, so both are admitted together, as `index`
+                    // admits an entity's key with its property.
+                    (Value::Map(values), Value::String(key)) => {
+                        values.get(&key).map_or(Ok(Value::Null), |value| {
+                            self.remaining(key.capacity())?.charged(value)
+                        })?
+                    }
+                    (&Value::Entity(entity), index) => self.index(Value::Entity(entity), index)?,
+                    (base, _) => return Err(index_error(base)),
                 },
                 None => {
                     let value = self.eval(value)?;
@@ -468,13 +483,6 @@ impl Evaluation<'_> {
             (Value::List(mut values), Value::Integer(index)) => position(index, values.len())
                 .map(|i| values.swap_remove(i))
                 .unwrap_or(Value::Null),
-            (Value::List(_), _) => {
-                return Err(QueryError::runtime(
-                    category::TYPE_ERROR,
-                    detail::LIST_ELEMENT_ACCESS_BY_NON_INTEGER,
-                    "list index must be an integer",
-                ))
-            }
             (Value::Map(mut values), Value::String(key)) => {
                 values.remove(&key).unwrap_or(Value::Null)
             }
@@ -484,14 +492,7 @@ impl Evaluation<'_> {
                 self.remaining(key.capacity().saturating_add(value.allocated_bytes()))?;
                 value.clone()
             }
-            (Value::Map(_) | Value::Entity(_), _) => {
-                return Err(QueryError::runtime(
-                    category::TYPE_ERROR,
-                    detail::MAP_ELEMENT_ACCESS_BY_NON_STRING,
-                    "map index must be a string",
-                ))
-            }
-            _ => return Err(type_error("value is not indexable")),
+            (base, _) => return Err(index_error(&base)),
         })
     }
 
@@ -1016,6 +1017,23 @@ fn truth(value: Option<bool>) -> Value {
 }
 pub(super) fn type_error(message: &str) -> QueryError {
     QueryError::runtime(category::TYPE_ERROR, detail::INVALID_ARGUMENT_TYPE, message)
+}
+/// The error for indexing a non-null `base` with a non-null index it does
+/// not accept.
+fn index_error(base: &Value) -> QueryError {
+    match base {
+        Value::List(_) => QueryError::runtime(
+            category::TYPE_ERROR,
+            detail::LIST_ELEMENT_ACCESS_BY_NON_INTEGER,
+            "list index must be an integer",
+        ),
+        Value::Map(_) | Value::Entity(_) => QueryError::runtime(
+            category::TYPE_ERROR,
+            detail::MAP_ELEMENT_ACCESS_BY_NON_STRING,
+            "map index must be a string",
+        ),
+        _ => type_error("value is not indexable"),
+    }
 }
 /// A datetime outside chrono's range of years has no text or calendar fields.
 pub fn unrenderable_datetime() -> QueryError {
