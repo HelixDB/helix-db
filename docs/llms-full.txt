@@ -14880,6 +14880,185 @@ Capture the SDK version, request JSON with secrets removed, complete error, oper
 ID for lifecycle failures, and deployment mode. Include them when contacting
 [founders@helix-db.com](mailto:founders@helix-db.com).
 
+# Migrate from Neo4j
+
+Page type: Guide
+
+`helix-neo4j-migrate` moves a live Neo4j database into HelixDB. It copies a parallel
+snapshot of your nodes and relationships, then replays Neo4j CDC (change data capture)
+until you switch over. Neo4j keeps taking writes until cutover.
+
+The migrator runs as one stateless container. All progress lives in a checkpoint in the
+target Helix database, so a killed or rescheduled run resumes where it stopped. It talks to
+Helix only through `/v2/query`, so the same image works against a self-hosted Helix server
+or a Helix Cloud gateway.
+
+A run works in four steps:
+
+1. Capture the Neo4j CDC cursor before reading any data.
+2. Snapshot nodes, then relationships, checkpointing each range in Helix.
+3. Replay CDC from the captured cursor. Each replay transaction also moves the cursor, so every change is applied exactly once.
+4. Mirror Neo4j indexes in Helix, and keep tailing changes until cutover when you pass `--follow`.
+
+## Requirements
+
+- Neo4j 5.13 or later, Enterprise or Aura, with CDC in `FULL` mode. Run this on the `system` database before you start:
+
+  ```cypher
+  ALTER DATABASE neo4j SET OPTION txLogEnrichment "FULL"
+  ```
+
+  Set `db.tx_log.rotation.retention_policy` to cover the snapshot time plus any planned pause.
+- Neo4j Community edition has no CDC. Run with `--no-cdc` while the source is read-only, which makes the migration offline.
+- Helix v0.0.19 or later.
+
+## Build the image
+
+Build the image from the root of the [helix-db repository](https://github.com/HelixDB/helix-db):
+
+```bash
+docker build -f tools/neo4j-migrate/Dockerfile -t helix-neo4j-migrate .
+```
+
+The image runs `run --follow` when you pass no arguments.
+
+## Run the migration
+
+Against a self-hosted Helix server, use `--fast-bulk` to skip the WAL durability wait during the snapshot:
+
+```bash
+docker run --rm \
+  -e NEO4J_URI=neo4j-host:7687 -e NEO4J_USER=neo4j -e NEO4J_PASSWORD=... \
+  -e HELIX_URL=http://helix:8080 \
+  helix-neo4j-migrate run --fast-bulk --follow
+```
+
+Against Helix Cloud, pass your API key and database ID, gzip request bodies, and keep requests under the 2 MiB gateway limit:
+
+```bash
+docker run --rm \
+  -e NEO4J_URI=... -e NEO4J_PASSWORD=... \
+  -e HELIX_URL=https://<gateway> -e HELIX_API_KEY=... -e HELIX_DATABASE_ID=... \
+  -e HELIX_GZIP=true -e BATCH_BYTES=1500000 \
+  helix-neo4j-migrate run --follow
+```
+
+`--fast-bulk` is for self-hosted Helix only. Replay writes always wait for durability.
+
+### Run as a Kubernetes Job
+
+On Kubernetes, or a Helix Cloud cluster, run the migrator as a Job next to the database. Every restart resumes from the checkpoint:
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata: {name: neo4j-migration}
+spec:
+  parallelism: 1
+  backoffLimit: 100
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: migrate
+          image: helix-neo4j-migrate
+          args: ["run", "--follow"]
+          envFrom: [{secretRef: {name: neo4j-migration}}]  # NEO4J_*, HELIX_*
+```
+
+`run` exits `0` only when the migration is finished. Without `--follow`, that means caught up with every mirrored index build finished. With `--follow`, it means stopped after cutover. Any earlier stop, such as a SIGTERM from a node drain, exits `75` so the Job restarts it.
+
+Only one migrator per `--state-key` writes at a time. A lease stored next to the checkpoint names the owner, and a second migrator waits until the owner's heartbeat is 180 seconds old or the lease is released.
+
+## Cut over
+
+1. Wait until the progress log shows `cdc_caught_up=true`.
+2. Set Neo4j read-only:
+
+   ```cypher
+   ALTER DATABASE neo4j SET ACCESS READ ONLY
+   ```
+
+3. Run `helix-neo4j-migrate status` until `pending_cdc_events` is `0`. Then stop the migrator with SIGTERM or Ctrl+C. It finishes the current batch, checks that the source is read-only with nothing pending, releases its lease, and exits `0` (otherwise `75`).
+4. Run `helix-neo4j-migrate verify --full`, or `verify --sample N` on very large graphs. `verify` checks counts per label and relationship type, compares properties and endpoints exactly, and fails if any event was dead-lettered. It exits non-zero on any difference.
+5. Run `helix-neo4j-migrate finalize`. It waits for the mirrored index builds, then makes mirrored uniqueness constraints unique. During replay they are non-unique indexes, because one Neo4j transaction can move a unique value between nodes. You can rerun `finalize` safely.
+6. Point your application at Helix. Keep Neo4j read-only as the rollback.
+
+At any time, `helix-neo4j-migrate status` prints the checkpoint, the lease owner, dead letters, and pending events.
+
+## How Neo4j maps to Helix
+
+| Neo4j | Helix |
+| --- | --- |
+| Node | Node under one label, with `_neo4j_id` set to the Neo4j `elementId` (unique index per label) |
+| Several labels | The first `--label-priority` match, otherwise the alphabetically first label. All labels are stored in `_neo4j_labels`. |
+| Node without labels | Node under the `--unlabeled-label` label (default `Node`) |
+| Relationship | Edge of the same type, with `_neo4j_id` set to the `elementId` (edge equality index) |
+| Property a Neo4j vector index covers, or a `--vector-properties` entry | Compact `f32_array` |
+| Any float list of at least `--vector-min-dims` entries (off by default) | Compact `f32_array` |
+| `DateTime`, `LocalDateTime`, `Date` | `date_time` (UTC epoch milliseconds; `Date` at midnight UTC) |
+| `Time`, `LocalTime`, `Duration` | ISO-8601 string |
+| `Point` | `{srid, x, y[, z]}` object |
+| Uniqueness, range, vector, and fulltext indexes | Unique equality, equality, vector, and text indexes, built after the catch-up |
+
+If a node's primary label changes in Neo4j, the migrator re-creates the node under the new label together with its relationships, because Helix labels are immutable. The label policy and vector settings are stored in the checkpoint, so resumed runs and `verify` convert exactly as the first run did.
+
+Pass `--no-mirror-indexes` to skip creating Helix counterparts of Neo4j indexes and constraints.
+
+If Helix refuses a CDC event, for example a vector of the wrong length for a mirrored index, the migrator stores it as a `_HelixMigrationRejected` node and moves on. The `cdc_rejected` counter counts these events.
+
+## Configuration
+
+Every option can be passed as a flag or an environment variable.
+
+### Connection
+
+| Flag | Environment variable | Default | Description |
+| --- | --- | --- | --- |
+| `--neo4j-uri` | `NEO4J_URI` | `127.0.0.1:7687` | Neo4j Bolt address, such as `neo4j://host:7687` or `host:7687` |
+| `--neo4j-user` | `NEO4J_USER` | `neo4j` | Neo4j user |
+| `--neo4j-password` | `NEO4J_PASSWORD` | empty | Neo4j password |
+| `--neo4j-database` | `NEO4J_DATABASE` | `neo4j` | Neo4j database to migrate |
+| `--helix-url` | `HELIX_URL` | `http://127.0.0.1:8080` | Self-hosted Helix server or Helix Cloud gateway URL |
+| `--helix-api-key` | `HELIX_API_KEY` | none | Helix Cloud API key |
+| `--helix-database-id` | `HELIX_DATABASE_ID` | none | Helix Cloud database ID |
+| `--gzip` | `HELIX_GZIP` | off | Gzip request bodies (Helix Cloud) |
+| `--state-key` | `MIGRATION_STATE_KEY` | `neo4j` | Name of this migration's checkpoint in Helix |
+
+### Run options
+
+| Flag | Environment variable | Default | Description |
+| --- | --- | --- | --- |
+| `--follow` | `FOLLOW` | off | Keep replaying CDC after catching up, until SIGTERM or Ctrl+C |
+| `--fast-bulk` | `FAST_BULK` | off | Skip the WAL durability wait on snapshot writes (self-hosted only) |
+| `--no-cdc` | `NO_CDC` | off | Offline mode with no CDC. The source must not change during the run. |
+| `--allow-existing-data` | `ALLOW_EXISTING_DATA` | off | Start a new checkpoint in a Helix database that already holds migrated data, reconciling every range instead of writing blindly |
+| `--no-mirror-indexes` | `NO_MIRROR_INDEXES` | off | Don't create Helix counterparts of Neo4j indexes and constraints |
+| `--label-priority` | `LABEL_PRIORITY` | none | Comma-separated labels preferred as a node's single Helix label, in order |
+| `--unlabeled-label` | `UNLABELED_LABEL` | `Node` | Helix label for Neo4j nodes without labels |
+| `--vector-properties` | `VECTOR_PROPERTIES` | none | Comma-separated `Label.property` pairs always stored as `f32` vectors |
+| `--vector-min-dims` | `VECTOR_MIN_DIMS` | `0` (off) | Store float lists at least this long as `f32` vectors |
+
+### Tuning
+
+Every tuning value must be at least 1. The migrator refuses zero before the run starts.
+
+| Flag | Environment variable | Default | Description |
+| --- | --- | --- | --- |
+| `--concurrency` | `CONCURRENCY` | `16` | Parallel ranges, each with its own Neo4j session |
+| `--range-size` | `RANGE_SIZE` | `20000` | Internal node IDs per range. Relationships are split by their start node. |
+| `--batch-bytes` | `BATCH_BYTES` | `8388608` (8 MiB) | Target request size. Use about 1.5 MB for Helix Cloud. |
+| `--batch-rows` | `BATCH_ROWS` | `2000` | Maximum rows per request |
+| `--cdc-batch-events` | `CDC_BATCH_EVENTS` | `5000` | Maximum events per replay transaction. `--batch-bytes` also bounds it. |
+| `--fetch-size` | `NEO4J_FETCH_SIZE` | `200` | Neo4j rows per round trip. Memory is about fetch size × vector length × 56 B × concurrency. |
+
+## Known limits
+
+- Zoned `DateTime` values inside the hour a DST change repeats can land one hour off.
+- Temporal values outside the supported range fail the run, naming the node.
+- A Neo4j `VECTOR`-typed property (Neo4j 2025.10 and later) isn't read. Convert it to `LIST<FLOAT>` first.
+- `verify` checks labels and types that exist in Neo4j. It doesn't report data that exists only in Helix.
+
 # Get started with Helix Cloud
 
 Page type: Tutorial
