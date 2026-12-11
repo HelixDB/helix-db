@@ -1,9 +1,14 @@
-//! Canonical ordered node secondary-index key codecs.
+//! Legacy v1 ordered node secondary-index key codec, and the range direction
+//! that current indexes share with it.
 //!
+//! Nothing writes [`RangeIndexKey`] rows any more. Migrations retire the rows
+//! older stores hold and the merge operator still parses these keys to route
+//! them, so the layout must stay byte-for-byte as those stores wrote it.
 //! Ascending values retain their UTF-8 bytes. Descending values invert bytes,
-//! escape embedded zeroes, and end with a fixed terminator. V2 generation
-//! Generation-qualified entries reuse this value encoding through [`decode_range_value`], keeping
-//! ordering and validation identical across both physical namespaces.
+//! escape embedded zeroes, and end with a fixed terminator.
+//!
+//! Current range rows are generation-qualified and take their value bytes from
+//! [`crate::encoding::v2::values::property::range_index_value`].
 
 use crate::encoding::{
     error::EncodingError,
@@ -128,18 +133,17 @@ impl<'a> RangeIndexKey<'a> {
         IndexPrefix::Range(self.range_direction)
     }
 
-    pub(crate) fn value(&self) -> &str {
-        self.value.as_ref()
-    }
-
+    #[cfg(test)]
     pub(crate) const fn node_id(&self) -> NodeId {
         self.node_id
     }
 
+    #[cfg(test)]
     pub(crate) const fn property_hash(&self) -> &PropertyHash {
         &self.property_hash
     }
 
+    #[cfg(test)]
     pub(crate) const fn direction(&self) -> RangeIndexDirection {
         self.range_direction
     }

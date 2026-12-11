@@ -651,8 +651,8 @@ impl<'db> ExecutionContext<'db> {
         let keyspace = exec::ElementKeyspace::NodeProperty;
         let mut iter = self
             .open_raw_range(
-                access::kv::element_prefix(keyspace).into(),
-                access::kv::element_prefix_end(keyspace).into(),
+                access::kv::physical_element_rows(keyspace).start(),
+                access::kv::physical_element_rows(keyspace).end(),
             )
             .await?;
         let mut accepted = 0usize;
@@ -710,8 +710,8 @@ impl<'db> ExecutionContext<'db> {
         let keyspace = exec::ElementKeyspace::EdgeEndpoints;
         let mut iter = self
             .open_raw_range(
-                access::kv::element_prefix(keyspace).into(),
-                access::kv::element_prefix_end(keyspace).into(),
+                access::kv::physical_element_rows(keyspace).start(),
+                access::kv::physical_element_rows(keyspace).end(),
             )
             .await?;
         let mut accepted = 0usize;

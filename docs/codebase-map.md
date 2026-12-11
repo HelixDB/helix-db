@@ -228,7 +228,7 @@ flowchart LR
 | [encoding/v1](../crates/db/src/encoding/v1), [migrations](../crates/db/src/migrations), [migration_parity](../crates/db/src/migration_parity.rs) | Compatibility/migration code, not a second layout for Cypher. |
 | [index_lifecycle](../crates/db/src/index_lifecycle) | Validated catalog records, generations, DDL, mutation catalog, scope gates, repository, outbox and bounded work. |
 | [unique equality batches](../crates/db/src/index_lifecycle/secondary/exact/unique.rs) | One owner multi-get, same-view authoritative checks and admitted result ownership. Failed verification never returns a partial owner set. |
-| [search](../crates/db/src/search), [text](../crates/db/src/search/text), [vector](../crates/db/src/search/vector) | Secondary lookup, text and vector algorithms backed by typed codecs and lifecycle state. |
+| [search](../crates/db/src/search), [text](../crates/db/src/search/text), [vector](../crates/db/src/search/vector) | Label, edge-pair and edge-endpoint row readers, retirement of legacy v1 secondary rows, and text and vector algorithms backed by typed codecs and lifecycle state. Secondary equality and range lookups are served by `index_lifecycle::secondary`. |
 | [id_allocator](../crates/db/src/id_allocator.rs), [merge_operator](../crates/db/src/merge_operator.rs) | Identity allocation and backend merge interpretation; preserve existing persistence semantics. |
 
 Cypher support and the bounded-window change do not introduce a storage-format

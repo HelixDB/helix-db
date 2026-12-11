@@ -3,7 +3,6 @@
 use super::*;
 use crate::encoding::v2::values::property::view;
 use access::kv;
-use bytes::Bytes;
 use helix_planner::properties;
 
 /// Most unverified IDs checked for existence per `multi_get`.
@@ -440,14 +439,12 @@ impl<'a> Source<'a> {
             }
             Plan::Kv(exec::KvReadPlan::PrefixScan {
                 keyspace, prefix, ..
-            }) => {
-                let mut bytes = kv::element_prefix(*keyspace);
-                bytes.extend_from_slice(prefix.as_ref());
-                Ok(State::Scan {
-                    iter: ctx.open_raw_prefix(Bytes::from(bytes)).await?,
-                    keyspace: *keyspace,
-                })
-            }
+            }) => Ok(State::Scan {
+                iter: ctx
+                    .open_raw_prefix(kv::physical_element_rows(*keyspace).key(prefix.as_ref()))
+                    .await?,
+                keyspace: *keyspace,
+            }),
             // Keep the planner-selected point and multi-get primitives intact.
             Plan::Kv(plan @ (exec::KvReadPlan::Get { .. } | exec::KvReadPlan::MultiGet(_))) => Ok(
                 State::Rows(Items::new(Box::pin(ctx.execute_kv_read(plan)).await?)),
@@ -506,8 +503,8 @@ impl<'a> Source<'a> {
         Ok(State::Scan {
             iter: ctx
                 .open_raw_range(
-                    Bytes::from(kv::element_prefix(keyspace)),
-                    Bytes::from(kv::element_prefix_end(keyspace)),
+                    kv::physical_element_rows(keyspace).start(),
+                    kv::physical_element_rows(keyspace).end(),
                 )
                 .await?,
             keyspace,
@@ -718,6 +715,7 @@ impl<'a> Source<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
     use std::sync::atomic::Ordering;
 
     #[tokio::test]

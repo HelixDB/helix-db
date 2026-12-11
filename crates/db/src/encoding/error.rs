@@ -49,9 +49,6 @@ pub enum EncodingError {
     #[error("Label is {len} bytes, longer than the {maximum}-byte label index bound")]
     LabelTooLong { len: usize, maximum: usize },
 
-    /// Invalid range index direction
-    #[error("Invalid range index direction: {0}")]
-    InvalidRangeIndexDirection(u8),
     /// Invalid edge equality direction
     #[error("Invalid edge equality direction: {0}")]
     InvalidEdgeIndexDirection(u8),

@@ -143,7 +143,9 @@ impl IndexPrefix {
     }
 }
 
-pub(crate) fn exclusive_prefix_end_bound(prefix: &Bytes) -> Option<Bytes> {
+/// Returns the smallest key greater than every key that starts with `prefix`,
+/// or `None` when `prefix` is empty or all `0xFF` and so has no such key.
+pub(crate) fn exclusive_prefix_end_bound(prefix: &[u8]) -> Option<Bytes> {
     let mut end = prefix.to_vec();
     let offset = end.iter().rposition(|byte| *byte != u8::MAX)?;
     end[offset] += 1;
@@ -154,34 +156,23 @@ pub(crate) fn exclusive_prefix_end_bound(prefix: &Bytes) -> Option<Bytes> {
 #[cfg(test)]
 mod tests {
     use super::super::direction::EdgeDirection as RangeEdgeDirection;
-    use super::super::equality::{scans::*, EdgeDirection as EqualityEdgeDirection};
+    use super::super::equality::scans::*;
     use super::super::label::LabelScanPrefix;
     use super::super::range::scans::*;
     use super::*;
-    use crate::encoding::indexes::{PropertyHash, ValueHash};
+    use crate::encoding::indexes::PropertyHash;
 
     const PROP: PropertyHash = [1, 2, 3, 4];
-    const VALUE: ValueHash = [5, 6, 7, 8, 9, 10, 11, 12];
 
     #[test]
-    fn equality_prefixes_encode_only_valid_segments() {
-        assert_eq!(EqualityScanPrefix::Index.to_bytes().as_ref(), &[0x03, 0x00]);
+    fn equality_property_prefix_encodes_existing_layout() {
         assert_eq!(
-            EqualityScanPrefix::Property {
+            EqualityScanPrefix {
                 property_hash: PROP,
             }
             .to_bytes()
             .as_ref(),
             &[0x03, 0x00, 1, 2, 3, 4]
-        );
-        assert_eq!(
-            EqualityScanPrefix::PropertyValue {
-                property_hash: PROP,
-                value_hash: VALUE,
-            }
-            .to_bytes()
-            .as_ref(),
-            &[0x03, 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
     }
 
@@ -226,81 +217,19 @@ mod tests {
     }
 
     #[test]
-    fn edge_equality_prefixes_encode_source_before_optional_segments() {
-        let source = 0x0102_0304_0506_0708u64;
-        assert_eq!(
-            EdgeEqualityScanPrefix::Index.to_bytes().as_ref(),
-            &[0x03, 0x02]
-        );
-        assert_eq!(
-            EdgeEqualityScanPrefix::Direction {
-                direction: EqualityEdgeDirection::Out,
-            }
-            .to_bytes()
-            .as_ref(),
-            &[0x03, 0x02, 0x00]
-        );
-
-        let mut expected = vec![0x03, 0x02, EqualityEdgeDirection::Out.as_u8()];
-        expected.extend_from_slice(&source.to_be_bytes());
-        assert_eq!(
-            EdgeEqualityScanPrefix::Source {
-                direction: EqualityEdgeDirection::Out,
-                source,
-            }
-            .to_bytes()
-            .as_ref(),
-            expected.as_slice()
-        );
-
-        expected.extend_from_slice(&PROP);
-        assert_eq!(
-            EdgeEqualityScanPrefix::Property {
-                direction: EqualityEdgeDirection::Out,
-                source,
-                property_hash: PROP,
-            }
-            .to_bytes()
-            .as_ref(),
-            expected.as_slice()
-        );
-
-        expected.extend_from_slice(&VALUE);
-        assert_eq!(
-            EdgeEqualityScanPrefix::PropertyValue {
-                direction: EqualityEdgeDirection::Out,
-                source,
-                property_hash: PROP,
-                value_hash: VALUE,
-            }
-            .to_bytes()
-            .as_ref(),
-            expected.as_slice()
-        );
+    fn edge_equality_index_prefix_encodes_existing_layout() {
+        assert_eq!(EdgeEqualityScanPrefix.to_bytes().as_ref(), &[0x03, 0x02]);
     }
 
     #[test]
-    fn global_edge_equality_prefixes_encode_only_valid_segments() {
+    fn global_edge_equality_property_prefix_encodes_existing_layout() {
         assert_eq!(
-            GlobalEdgeEqualityScanPrefix::Index.to_bytes().as_ref(),
-            &[0x03, 0x08]
-        );
-        assert_eq!(
-            GlobalEdgeEqualityScanPrefix::Property {
+            GlobalEdgeEqualityScanPrefix {
                 property_hash: PROP,
             }
             .to_bytes()
             .as_ref(),
             &[0x03, 0x08, 1, 2, 3, 4]
-        );
-        assert_eq!(
-            GlobalEdgeEqualityScanPrefix::PropertyValue {
-                property_hash: PROP,
-                value_hash: VALUE,
-            }
-            .to_bytes()
-            .as_ref(),
-            &[0x03, 0x08, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
     }
 
@@ -339,17 +268,9 @@ mod tests {
     }
 
     #[test]
-    fn range_prefixes_and_bounds_encode_existing_layout() {
+    fn range_property_prefix_encodes_existing_layout() {
         assert_eq!(
-            RangeScanPrefix::Direction {
-                direction: RangeIndexDirection::Asc,
-            }
-            .to_bytes()
-            .as_ref(),
-            &[0x03, 0x01]
-        );
-        assert_eq!(
-            RangeScanPrefix::Property {
+            RangeScanPrefix {
                 direction: RangeIndexDirection::Desc,
                 property_hash: PROP,
             }
@@ -357,37 +278,12 @@ mod tests {
             .as_ref(),
             &[0x03, 0x05, 1, 2, 3, 4]
         );
-
-        let value_prefix = RangeScanValuePrefix::new(RangeIndexDirection::Desc, PROP, "a\0");
-        assert_eq!(
-            value_prefix.to_bytes().as_ref(),
-            &[0x03, 0x05, 1, 2, 3, 4, 0x9E, 0xFF, 0x00, 0xFF, 0xFE]
-        );
-        assert_eq!(
-            value_prefix.exclusive_end_bound().as_ref(),
-            &[0x03, 0x05, 1, 2, 3, 4, 0x9E, 0xFF, 0x00, 0xFF, 0xFE, 0xFF,]
-        );
-
-        let inclusive_end =
-            RangeScanValuePrefix::new(RangeIndexDirection::Asc, PROP, "a").inclusive_end_bound();
-        let mut expected = vec![0x03, 0x01, 1, 2, 3, 4, b'a'];
-        expected.extend_from_slice(&u64::MAX.to_be_bytes());
-        expected.push(0);
-        assert_eq!(inclusive_end.as_ref(), expected.as_slice());
     }
 
     #[test]
-    fn global_edge_range_prefixes_and_bounds_encode_existing_layout() {
+    fn global_edge_range_property_prefix_encodes_existing_layout() {
         assert_eq!(
-            GlobalEdgeRangeScanPrefix::Direction {
-                direction: RangeIndexDirection::Asc,
-            }
-            .to_bytes()
-            .as_ref(),
-            &[0x03, 0x09]
-        );
-        assert_eq!(
-            GlobalEdgeRangeScanPrefix::Property {
+            GlobalEdgeRangeScanPrefix {
                 direction: RangeIndexDirection::Desc,
                 property_hash: PROP,
             }
@@ -395,34 +291,12 @@ mod tests {
             .as_ref(),
             &[0x03, 0x0a, 1, 2, 3, 4]
         );
-
-        let value_prefix =
-            GlobalEdgeRangeScanValuePrefix::new(RangeIndexDirection::Desc, PROP, "a\0");
-        assert_eq!(
-            value_prefix.to_bytes().as_ref(),
-            &[0x03, 0x0a, 1, 2, 3, 4, 0x9E, 0xFF, 0x00, 0xFF, 0xFE]
-        );
-        assert_eq!(
-            GlobalEdgeRangeScanPrefix::PropertyValue(value_prefix)
-                .exclusive_end_bound()
-                .as_ref(),
-            &[0x03, 0x0a, 1, 2, 3, 4, 0x9E, 0xFF, 0x00, 0xFF, 0xFE, 0xFF,]
-        );
-
-        let inclusive_end =
-            GlobalEdgeRangeScanValuePrefix::new(RangeIndexDirection::Asc, PROP, "a")
-                .inclusive_end_bound();
-        let mut expected = vec![0x03, 0x09, 1, 2, 3, 4, b'a'];
-        expected.extend_from_slice(&u64::MAX.to_be_bytes());
-        expected.push(0);
-        assert_eq!(inclusive_end.as_ref(), expected.as_slice());
     }
 
     #[test]
-    fn edge_range_prefixes_include_endpoint_before_property() {
-        let endpoint = 0x0102_0304_0506_0708u64;
+    fn edge_range_direction_prefix_encodes_existing_layout() {
         assert_eq!(
-            EdgeRangeScanPrefix::Direction {
+            EdgeRangeScanPrefix {
                 edge_direction: RangeEdgeDirection::Out,
                 range_direction: EdgeRangeIndexDirection::Asc,
             }
@@ -430,68 +304,14 @@ mod tests {
             .as_ref(),
             &[0x03, 0x03, 0x00]
         );
-
-        let mut endpoint_expected = vec![0x03, 0x03, 0x00];
-        endpoint_expected.extend_from_slice(&endpoint.to_be_bytes());
         assert_eq!(
-            EdgeRangeScanPrefix::Endpoint {
-                edge_direction: RangeEdgeDirection::Out,
-                range_direction: EdgeRangeIndexDirection::Asc,
-                endpoint,
-            }
-            .to_bytes()
-            .as_ref(),
-            endpoint_expected.as_slice()
-        );
-
-        let mut property_expected = vec![0x03, 0x06, 0x00];
-        property_expected.extend_from_slice(&endpoint.to_be_bytes());
-        property_expected.extend_from_slice(&PROP);
-        assert_eq!(
-            EdgeRangeScanPrefix::Property {
-                edge_direction: RangeEdgeDirection::Out,
+            EdgeRangeScanPrefix {
+                edge_direction: RangeEdgeDirection::In,
                 range_direction: EdgeRangeIndexDirection::Desc,
-                endpoint,
-                property_hash: PROP,
             }
             .to_bytes()
             .as_ref(),
-            property_expected.as_slice()
-        );
-
-        let mut value_expected = vec![0x03, 0x03, 0x01];
-        value_expected.extend_from_slice(&endpoint.to_be_bytes());
-        value_expected.extend_from_slice(&PROP);
-        value_expected.push(b'a');
-        let value_prefix = EdgeRangeScanValuePrefix::new(
-            RangeEdgeDirection::In,
-            EdgeRangeIndexDirection::Asc,
-            endpoint,
-            PROP,
-            "a",
-        );
-        assert_eq!(value_prefix.to_bytes().as_ref(), value_expected.as_slice());
-        value_expected.push(0xFF);
-        assert_eq!(
-            value_prefix.exclusive_end_bound().as_ref(),
-            value_expected.as_slice()
-        );
-
-        let mut desc_value_expected = vec![0x03, 0x06, 0x00];
-        desc_value_expected.extend_from_slice(&endpoint.to_be_bytes());
-        desc_value_expected.extend_from_slice(&PROP);
-        desc_value_expected.extend_from_slice(&[0x9E, 0xFF, 0x00, 0xFF, 0xFE]);
-        assert_eq!(
-            EdgeRangeScanValuePrefix::new(
-                RangeEdgeDirection::Out,
-                EdgeRangeIndexDirection::Desc,
-                endpoint,
-                PROP,
-                "a\0",
-            )
-            .to_bytes()
-            .as_ref(),
-            desc_value_expected.as_slice()
+            &[0x03, 0x06, 0x01]
         );
     }
 }

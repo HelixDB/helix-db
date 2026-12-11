@@ -18,7 +18,7 @@ use range_cache::{CacheCapacity, RangeCache};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use slatedb::object_store::{
-    path::Path as ObjectStorePath, ObjectMeta, ObjectStore, ObjectStoreExt, PutPayload,
+    path::Path as ObjectStorePath, ObjectStore, ObjectStoreExt, PutPayload,
 };
 use tantivy::collector::{FilterCollector, TopDocs};
 use tantivy::directory::RamDirectory;
@@ -32,24 +32,14 @@ use tantivy::tokenizer::{
 use tantivy::{Index, IndexReader, IndexSettings, ReloadPolicy, TantivyDocument, Term};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
-use uuid::Uuid;
 
 use crate::config::{TextAnalyzerKind, TextIndexDefinition};
 use crate::encoding::keys::scope::DataScope;
-use crate::encoding::property::decode_properties;
-use crate::encoding::property::property::Property;
 use crate::encoding::property::property_value::PropertyValue;
-use crate::encoding::{keys, EdgeId, NodeId};
 use crate::error::HelixDbError;
 use crate::index_lifecycle::work::{self, SplitPruning};
-use crate::search::{
-    get_edge_properties_by_id, make_text_index_live_state_key_scoped,
-    make_text_index_manifest_key_scoped, make_text_index_manifest_prefix_scoped,
-    make_text_index_manifest_scan_prefix_scoped, text_index_name, text_tenant_index_name,
-};
+use crate::search::make_text_index_manifest_prefix_scoped;
 use slatedb::DbReadOps;
-#[cfg(test)]
-use slatedb::{Db, IsolationLevel};
 
 const BODY_FIELD_NAME: &str = "body";
 const ENTITY_ID_FIELD_NAME: &str = "entity_id";
@@ -74,7 +64,12 @@ mod prefilter_benchmark;
 mod restricted;
 mod split;
 mod storage_directory;
+#[cfg(test)]
+mod test_support;
 mod warmup;
+
+#[cfg(test)]
+pub(crate) use test_support::{list_blob_hashes, persist_documents_as_manifest};
 
 use bundle_storage::{CachedSplitStorage, ObjectStoreSplitBundleStorage};
 pub(crate) use cache::{FtsCache, FtsCacheConfig, OpenedTextSplit};
@@ -354,34 +349,6 @@ impl TextDocumentInput {
     }
 }
 
-pub async fn load_manifest(
-    reader: &(impl DbReadOps + Send + Sync),
-    index_name: &str,
-) -> Result<Option<TextIndexGenerationManifest>, HelixDbError> {
-    load_manifest_scoped(reader, DataScope::LegacyUnscoped, index_name).await
-}
-
-pub async fn load_manifest_scoped(
-    reader: &(impl DbReadOps + Send + Sync),
-    scope: DataScope,
-    index_name: &str,
-) -> Result<Option<TextIndexGenerationManifest>, HelixDbError> {
-    let Some(bytes) = reader
-        .get(make_text_index_manifest_key_scoped(scope, index_name))
-        .await?
-    else {
-        return Ok(None);
-    };
-    decode_manifest_bytes(&bytes).map(Some)
-}
-
-pub async fn load_manifests_for_definition(
-    reader: &(impl DbReadOps + Send + Sync),
-    definition: &TextIndexDefinition,
-) -> Result<Vec<(Bytes, TextIndexGenerationManifest)>, HelixDbError> {
-    load_manifests_for_definition_scoped(reader, DataScope::LegacyUnscoped, definition).await
-}
-
 pub async fn load_manifests_for_definition_scoped(
     reader: &(impl DbReadOps + Send + Sync),
     scope: DataScope,
@@ -403,133 +370,16 @@ pub async fn load_manifests_for_definition_scoped(
     Ok(manifests)
 }
 
-pub async fn load_all_manifests(
-    reader: &(impl DbReadOps + Send + Sync),
-) -> Result<Vec<(Bytes, TextIndexGenerationManifest)>, HelixDbError> {
-    load_all_manifests_scoped(reader, DataScope::LegacyUnscoped).await
-}
-
-pub async fn load_all_manifests_scoped(
-    reader: &(impl DbReadOps + Send + Sync),
-    scope: DataScope,
-) -> Result<Vec<(Bytes, TextIndexGenerationManifest)>, HelixDbError> {
-    let prefix = make_text_index_manifest_scan_prefix_scoped(scope);
-    let mut iter = reader.scan_prefix(prefix, ..).await?;
-    let mut manifests = Vec::new();
-    while let Some(kv) = iter.next().await? {
-        let manifest = decode_manifest_bytes(&kv.value)?;
-        manifests.push((kv.key, manifest));
-    }
-    Ok(manifests)
-}
-
 fn decode_manifest_bytes(bytes: &[u8]) -> Result<TextIndexGenerationManifest, HelixDbError> {
     crate::encoding::v2::legacy::text::manifest::decode(bytes)
         .map_err(|error| HelixDbError::Config(error.to_string()))
 }
 
-pub async fn search_manifest(
-    store: &Arc<dyn ObjectStore>,
-    db_path: &str,
-    manifest: &TextIndexGenerationManifest,
-    query: &str,
-    k: usize,
-) -> Result<Vec<TextSearchHit>, HelixDbError> {
-    if k == 0 {
-        return Ok(Vec::new());
-    }
-
-    let (_index, fields, reader) = open_manifest_index(store, db_path, manifest).await?;
-    warm_searcher(&reader, fields, manifest.analyzer, query).await?;
-    search_split_index_bytes(
-        &reader,
-        fields,
-        manifest.analyzer,
-        manifest.positions_enabled,
-        query,
-        k,
-    )
-}
-
-pub async fn search_manifest_with_live_state(
-    reader: &(impl DbReadOps + Send + Sync),
-    store: &Arc<dyn ObjectStore>,
-    db_path: &str,
-    manifest: &TextIndexGenerationManifest,
-    query: &str,
-    k: usize,
-) -> Result<Vec<TextSearchHit>, HelixDbError> {
-    search_manifest_with_live_state_scoped(
-        reader,
-        DataScope::LegacyUnscoped,
-        store,
-        db_path,
-        manifest,
-        query,
-        k,
-    )
-    .await
-}
-
-pub async fn search_manifest_with_live_state_scoped(
-    reader: &(impl DbReadOps + Send + Sync),
-    scope: DataScope,
-    store: &Arc<dyn ObjectStore>,
-    db_path: &str,
-    manifest: &TextIndexGenerationManifest,
-    query: &str,
-    k: usize,
-) -> Result<Vec<TextSearchHit>, HelixDbError> {
-    search_manifest_with_state_source(
-        reader,
-        TextSearchRuntime::new(store, db_path, None),
-        manifest,
-        TextLiveStateSource::Legacy {
-            scope,
-            index_name: &manifest.physical_index_name,
-        },
-        None,
-        TextSearchRequest::new(query, k, TextSearchScope::Unrestricted),
-    )
-    .await
-}
-
-/// Searches one V2 generation manifest using generation-qualified live state.
+/// Searches one V2 generation manifest using the generation-owned live
+/// state under `root`, an exact Active V2 manifest root.
 ///
 /// The caller holds the matching blob reference guards across this future,
 /// including split footer/cache/blob I/O and every candidate state point read.
-pub(crate) async fn search_manifest_with_v2_live_state_scoped_and_scope(
-    reader: &(impl DbReadOps + Send + Sync),
-    runtime: TextSearchRuntime<'_>,
-    root: &crate::index_lifecycle::text::serving::ValidatedActiveTextManifestRoot,
-    manifest: &TextIndexGenerationManifest,
-    statistics: &crate::index_lifecycle::text::statistics::TextBm25Statistics,
-    request: TextSearchRequest<'_>,
-) -> Result<Vec<TextSearchHit>, HelixDbError> {
-    search_manifest_with_state_source(
-        reader,
-        runtime,
-        manifest,
-        TextLiveStateSource::V2(root),
-        Some(statistics),
-        request,
-    )
-    .await
-}
-
-#[derive(Clone, Copy)]
-/// Selects the persisted live-state contract for a split search.
-enum TextLiveStateSource<'a> {
-    /// Compatibility search against the pre-V2 physical manifest contract.
-    Legacy {
-        scope: DataScope,
-        index_name: &'a str,
-    },
-    /// Generation-owned state under an exact Active V2 manifest root.
-    V2(&'a crate::index_lifecycle::text::serving::ValidatedActiveTextManifestRoot),
-}
-
-/// Runs the common split search while keeping live-state ownership explicit.
 ///
 /// Returns the `k` best live hits in [`HitRank`] order, exactly as an
 /// exhaustive search of every split would after dropping each candidate whose
@@ -546,15 +396,15 @@ enum TextLiveStateSource<'a> {
 ///
 /// Corruption is reported only where it is read: a missing or foreign state
 /// row, or live copies of one entity with different scores, fail the search
-/// when the candidate is resolved, and a served V2 hit's statistics marker is
+/// when the candidate is resolved, and a served hit's statistics marker is
 /// validated before return. Candidates ranked below every resolved batch are
 /// never read, so corruption confined to them is not reported.
-async fn search_manifest_with_state_source(
+pub(crate) async fn search_manifest_with_v2_live_state_scoped_and_scope(
     reader: &(impl DbReadOps + Send + Sync),
     runtime: TextSearchRuntime<'_>,
+    root: &crate::index_lifecycle::text::serving::ValidatedActiveTextManifestRoot,
     manifest: &TextIndexGenerationManifest,
-    state_source: TextLiveStateSource<'_>,
-    statistics: Option<&crate::index_lifecycle::text::statistics::TextBm25Statistics>,
+    statistics: &crate::index_lifecycle::text::statistics::TextBm25Statistics,
     request: TextSearchRequest<'_>,
 ) -> Result<Vec<TextSearchHit>, HelixDbError> {
     const SPLIT_READ_CONCURRENCY: usize = 8;
@@ -612,8 +462,8 @@ async fn search_manifest_with_state_source(
         .collect::<Vec<_>>()
         .await;
     let mut splits = opened.into_iter().collect::<Result<Vec<_>, _>>()?;
-    // Resolved live state per entity; `None` is a legacy entity without state.
-    let mut live_states = BTreeMap::<u64, Option<TextIndexLiveState>>::new();
+    // Resolved live state per entity.
+    let mut live_states = BTreeMap::new();
     // Rank of every resolved live hit, keyed by entity to merge split copies.
     let mut hit_ranks = BTreeMap::<u64, HitRank>::new();
     // The best `k` hit ranks, worst on top, so its top is the `k`-th hit.
@@ -647,17 +497,18 @@ async fn search_manifest_with_state_source(
                 .into_iter()
                 .collect::<Vec<_>>();
             if !missing.is_empty() {
-                load_text_live_states_batch(reader, state_source, &missing, &mut live_states)
-                    .await?;
+                live_states.append(
+                    &mut crate::index_lifecycle::text::serving::load_active_entity_states(
+                        reader, root, &missing,
+                    )
+                    .await?,
+                );
             }
             for (rank, logical_version) in batch {
                 let state = live_states
                     .get(&rank.entity_id.0)
                     .expect("every candidate in a resolved batch has loaded live state");
-                if !state
-                    .as_ref()
-                    .is_none_or(|state| state.live && state.logical_version == logical_version)
-                {
+                if !(state.is_live() && state.logical_version() == logical_version) {
                     continue;
                 }
                 match hit_ranks.insert(rank.entity_id.0, rank) {
@@ -700,12 +551,12 @@ async fn search_manifest_with_state_source(
         let searched = futures::stream::iter(selected)
             .map(|(index, split_reader, limit)| {
                 let query = query.to_owned();
-                let statistics = statistics.cloned();
+                let statistics = statistics.clone();
                 let scope = scope.clone();
                 async move {
                     tokio::task::spawn_blocking(move || {
                         split_reader
-                            .search_candidates(analyzer, &query, limit, statistics.as_ref(), &scope)
+                            .search_candidates(analyzer, &query, limit, Some(&statistics), &scope)
                             .map(|candidates| (index, limit, candidates))
                     })
                     .await
@@ -755,13 +606,11 @@ async fn search_manifest_with_state_source(
             score: f32::from_bits(rank.score_bits),
         })
         .collect::<Vec<_>>();
-    if let TextLiveStateSource::V2(root) = state_source {
-        let served = hits.iter().map(|hit| hit.entity_id).collect::<Vec<_>>();
-        crate::index_lifecycle::text::serving::validate_live_entity_contributions(
-            reader, root, &served,
-        )
-        .await?;
-    }
+    let served = hits.iter().map(|hit| hit.entity_id).collect::<Vec<_>>();
+    crate::index_lifecycle::text::serving::validate_live_entity_contributions(
+        reader, root, &served,
+    )
+    .await?;
     if demand == SplitDemand::Record
         && let Some(cache) = runtime.cache
     {
@@ -874,71 +723,6 @@ impl SplitSearchReader {
     }
 }
 
-/// Reads the live state of at most 512 distinct entities into `live_states`.
-///
-/// A legacy entity without a state row maps to `None`, which accepts every
-/// version; a V2 entity must have a state row.
-async fn load_text_live_states_batch(
-    reader: &(impl DbReadOps + Send + Sync),
-    state_source: TextLiveStateSource<'_>,
-    entity_ids: &[u64],
-    live_states: &mut BTreeMap<u64, Option<TextIndexLiveState>>,
-) -> Result<(), HelixDbError> {
-    match state_source {
-        TextLiveStateSource::Legacy { scope, index_name } => {
-            let keys = entity_ids
-                .iter()
-                .copied()
-                .map(|entity_id| {
-                    make_text_index_live_state_key_scoped(scope, index_name, entity_id)
-                })
-                .collect::<Vec<_>>();
-            let values = reader.multi_get(&keys).await?;
-            for (entity_id, value) in entity_ids.iter().copied().zip(values) {
-                let state = value.as_deref().map(decode_live_state_bytes).transpose()?;
-                live_states.insert(entity_id, state);
-            }
-        }
-        TextLiveStateSource::V2(root) => {
-            let states = crate::index_lifecycle::text::serving::load_active_entity_states(
-                reader, root, entity_ids,
-            )
-            .await?;
-            live_states.extend(states.into_iter().map(|(entity_id, state)| {
-                (
-                    entity_id,
-                    Some(TextIndexLiveState {
-                        logical_version: state.logical_version(),
-                        live: state.is_live(),
-                    }),
-                )
-            }));
-        }
-    }
-    Ok(())
-}
-
-async fn open_manifest_index(
-    store: &Arc<dyn ObjectStore>,
-    db_path: &str,
-    manifest: &TextIndexGenerationManifest,
-) -> Result<(Index, TextSchemaFields, IndexReader), HelixDbError> {
-    let split_refs = manifest.split_refs();
-    if split_refs.len() != 1 {
-        return Err(HelixDbError::Config(format!(
-            "multi-split text manifest search is not available yet for '{}'",
-            manifest.physical_index_name
-        )));
-    }
-
-    let split_ref = manifest.primary_split_ref();
-    let index = open_remote_split_index(store, db_path, split_ref).await?;
-    register_analyzers(&index, manifest.analyzer);
-    let fields = lookup_schema_fields(&index.schema())?;
-    let reader = build_reader(&index)?;
-    Ok((index, fields, reader))
-}
-
 pub(crate) async fn open_remote_split_index(
     store: &Arc<dyn ObjectStore>,
     db_path: &str,
@@ -988,43 +772,6 @@ fn open_split_index_with_hotcache(
     Index::open(hot_directory).map_err(|err| {
         HelixDbError::Config(format!("failed to open split-backed Tantivy index: {err}"))
     })
-}
-
-pub fn search_documents(
-    definition: &TextIndexDefinition,
-    documents: &[TextDocumentInput],
-    query: &str,
-    k: usize,
-) -> Result<Vec<TextSearchHit>, HelixDbError> {
-    if k == 0 || documents.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let (index, fields) = create_ram_index(definition)?;
-    populate_index(&index, fields, documents)?;
-    search_index(&index, fields, definition.analyzer(), query, k)
-}
-
-pub async fn persist_documents_as_manifest(
-    store: &Arc<dyn ObjectStore>,
-    db_path: &str,
-    definition: &TextIndexDefinition,
-    index_name: &str,
-    documents: &[TextDocumentInput],
-) -> Result<Option<TextIndexGenerationManifest>, HelixDbError> {
-    let Some(split) = persist_documents_as_split(store, db_path, definition, documents).await?
-    else {
-        return Ok(None);
-    };
-    let generation_id = Uuid::new_v4().to_string();
-
-    Ok(Some(TextIndexGenerationManifest::new_split(
-        index_name,
-        generation_id,
-        definition.analyzer(),
-        definition.positions_enabled(),
-        split,
-    )))
 }
 
 /// Builds one unchanged current-format immutable text split without object I/O.
@@ -1089,6 +836,7 @@ pub(crate) fn build_analyzed_documents_as_split(
     Ok(Some(UnpublishedTextSplit::from_built_split(built, pruning)))
 }
 
+#[cfg(any(test, feature = "bench-internals"))]
 /// Configured-static convenience wrapper that directly uploads one text split.
 ///
 /// V2 lifecycle and configured indexes both use the same content-addressed
@@ -1109,166 +857,6 @@ pub(crate) async fn persist_documents_as_split(
         "the shared content-addressed constructor must return the precomputed split identity"
     );
     Ok(Some(split_ref))
-}
-
-pub async fn collect_node_documents_from_reader(
-    reader: &(impl DbReadOps + Send + Sync),
-    definition: &TextIndexDefinition,
-    tenant_value: Option<&PropertyValue>,
-) -> Result<Vec<TextDocumentInput>, HelixDbError> {
-    let prefix = keys::KeyPrefix::NodeProperty.as_slice();
-    let mut iter = reader.scan_prefix(prefix, ..).await?;
-    let mut docs = Vec::new();
-
-    while let Some(kv) = iter.next().await? {
-        if kv.key.len() < 9 {
-            continue;
-        }
-        let key = keys::DataKeyKind::parse_from_slice(&kv.key)?;
-        if let keys::DataKeyKind::NodeProperty(node_property_key) = key {
-            let properties = decode_properties(&kv.value)?;
-            if let Some(document) = make_node_document(
-                node_property_key.node_id(),
-                &properties,
-                definition,
-                tenant_value,
-            )? {
-                docs.push(document);
-            }
-        } else {
-            continue;
-        }
-    }
-
-    Ok(docs)
-}
-
-pub async fn collect_edge_documents_from_reader(
-    reader: &(impl DbReadOps + Send + Sync),
-    definition: &TextIndexDefinition,
-    tenant_value: Option<&PropertyValue>,
-) -> Result<Vec<TextDocumentInput>, HelixDbError> {
-    let prefix = keys::KeyPrefix::EdgeEndpoints.as_slice();
-    let mut iter = reader.scan_prefix(prefix, ..).await?;
-    let mut docs = Vec::new();
-
-    while let Some(kv) = iter.next().await? {
-        if kv.key.len() < 9 {
-            continue;
-        }
-        let edge_id = EdgeId::from_be_bytes(kv.key[1..9].try_into().unwrap());
-        let properties = get_edge_properties_by_id(reader, edge_id).await?;
-        if let Some(document) = make_edge_document(edge_id, &properties, definition, tenant_value)?
-        {
-            docs.push(document);
-        }
-    }
-
-    Ok(docs)
-}
-
-pub fn make_node_document(
-    node_id: NodeId,
-    properties: &[Property],
-    definition: &TextIndexDefinition,
-    tenant_value: Option<&PropertyValue>,
-) -> Result<Option<TextDocumentInput>, HelixDbError> {
-    if !label_matches_definition(properties, definition) {
-        return Ok(None);
-    }
-
-    let Some(value) = property_value(properties, definition.property()) else {
-        return Ok(None);
-    };
-    let text = normalize_indexed_text_value(value)?;
-
-    if !tenant_matches_definition(properties, definition, tenant_value)? {
-        return Ok(None);
-    }
-
-    Ok(Some(TextDocumentInput::new(node_id, text)))
-}
-
-pub fn make_edge_document(
-    edge_id: EdgeId,
-    properties: &[Property],
-    definition: &TextIndexDefinition,
-    tenant_value: Option<&PropertyValue>,
-) -> Result<Option<TextDocumentInput>, HelixDbError> {
-    if !label_matches_definition(properties, definition) {
-        return Ok(None);
-    }
-
-    let Some(value) = property_value(properties, definition.property()) else {
-        return Ok(None);
-    };
-    let text = normalize_indexed_text_value(value)?;
-
-    if !tenant_matches_definition(properties, definition, tenant_value)? {
-        return Ok(None);
-    }
-
-    Ok(Some(TextDocumentInput::new(edge_id, text)))
-}
-
-pub fn validate_node_properties_for_definition(
-    definition: &TextIndexDefinition,
-    properties: &[Property],
-) -> Result<(), HelixDbError> {
-    if !label_matches_definition(properties, definition) {
-        return Ok(());
-    }
-
-    let Some(value) = property_value(properties, definition.property()) else {
-        return Ok(());
-    };
-    let _ = normalize_indexed_text_value(value)?;
-
-    if let Some(tenant_property) = definition.tenant_property()
-        && property_value(properties, tenant_property)
-            .and_then(normalize_tenant_value)
-            .is_none()
-    {
-        return Err(HelixDbError::Query(format!(
-            "text index {}:{} requires tenant property '{}' when '{}' is present",
-            definition.label(),
-            definition.property(),
-            tenant_property,
-            definition.property()
-        )));
-    }
-
-    Ok(())
-}
-
-pub fn validate_edge_properties_for_definition(
-    definition: &TextIndexDefinition,
-    properties: &[Property],
-) -> Result<(), HelixDbError> {
-    if !label_matches_definition(properties, definition) {
-        return Ok(());
-    }
-
-    let Some(value) = property_value(properties, definition.property()) else {
-        return Ok(());
-    };
-    let _ = normalize_indexed_text_value(value)?;
-
-    if let Some(tenant_property) = definition.tenant_property()
-        && property_value(properties, tenant_property)
-            .and_then(normalize_tenant_value)
-            .is_none()
-    {
-        return Err(HelixDbError::Query(format!(
-            "text index {}:{} requires tenant property '{}' when '{}' is present",
-            definition.label(),
-            definition.property(),
-            tenant_property,
-            definition.property()
-        )));
-    }
-
-    Ok(())
 }
 
 /// Converts a supported text property into the exact document text.
@@ -1300,40 +888,6 @@ pub fn normalize_indexed_text_value(value: &PropertyValue) -> Result<String, Hel
     }
 }
 
-pub fn resolve_physical_index_name(
-    definition: &TextIndexDefinition,
-    tenant_value: Option<&PropertyValue>,
-) -> Result<String, HelixDbError> {
-    match (
-        definition.tenant_property(),
-        tenant_value.and_then(normalize_tenant_value),
-    ) {
-        (Some(tenant_property), Some(tenant_value)) => Ok(text_tenant_index_name(
-            definition.element_type(),
-            definition.label(),
-            definition.property(),
-            tenant_property,
-            tenant_value,
-        )),
-        (Some(tenant_property), None) => Err(HelixDbError::Query(format!(
-            "text search for {}:{} requires tenant value for partition property '{}'",
-            definition.label(),
-            definition.property(),
-            tenant_property
-        ))),
-        (None, Some(_)) => Err(HelixDbError::Query(format!(
-            "text search for {}:{} does not support tenant values",
-            definition.label(),
-            definition.property()
-        ))),
-        (None, None) => Ok(text_index_name(
-            definition.element_type(),
-            definition.label(),
-            definition.property(),
-        )),
-    }
-}
-
 pub fn normalize_tenant_value(value: &PropertyValue) -> Option<&PropertyValue> {
     match value {
         PropertyValue::Null => None,
@@ -1352,13 +906,6 @@ pub fn normalize_tenant_value(value: &PropertyValue) -> Option<&PropertyValue> {
         | PropertyValue::Object(_)
         | PropertyValue::DateTimeArray(_) => Some(value),
     }
-}
-
-pub fn manifest_blob_hashes(manifests: &[TextIndexGenerationManifest]) -> BTreeSet<[u8; 32]> {
-    manifests
-        .iter()
-        .flat_map(|manifest| manifest.split_refs().iter().map(|split| split.blob.sha256))
-        .collect()
 }
 
 pub fn encode_live_state_bytes(state: &TextIndexLiveState) -> Result<Vec<u8>, HelixDbError> {
@@ -1403,48 +950,6 @@ pub(crate) async fn materialize_split_ref_to_file(
         ))
     })?;
     Ok(())
-}
-
-pub async fn copy_blob_set(
-    store: &Arc<dyn ObjectStore>,
-    source_db_path: &str,
-    target_db_path: &str,
-    blob_hashes: &BTreeSet<[u8; 32]>,
-) -> Result<(), HelixDbError> {
-    for sha256 in blob_hashes {
-        let source_path = blob_object_store_path(source_db_path, *sha256);
-        let target_path = blob_object_store_path(target_db_path, *sha256);
-        if source_path == target_path {
-            continue;
-        }
-        let payload = store.get(&source_path).await?.bytes().await?;
-        store
-            .put(&target_path, PutPayload::from_bytes(payload))
-            .await?;
-    }
-    Ok(())
-}
-
-pub async fn list_blob_hashes(
-    store: &Arc<dyn ObjectStore>,
-    db_path: &str,
-) -> Result<Vec<(ObjectStorePath, ObjectMeta)>, HelixDbError> {
-    let prefix = blob_prefix_object_store_path(db_path);
-    let mut stream = store.list(Some(&prefix));
-    let mut blobs = Vec::new();
-    while let Some(meta) = stream.next().await.transpose()? {
-        blobs.push((meta.location.clone(), meta));
-    }
-    Ok(blobs)
-}
-
-fn create_ram_index(
-    definition: &TextIndexDefinition,
-) -> Result<(Index, TextSchemaFields), HelixDbError> {
-    let (schema, fields) = build_schema(definition.analyzer(), definition.positions_enabled());
-    let index = Index::create_in_ram(schema);
-    register_analyzers(&index, definition.analyzer());
-    Ok((index, fields))
 }
 
 fn create_disk_index(
@@ -1798,29 +1303,6 @@ async fn warm_up_fieldnorms(
     try_join_all(warmup_futures).await.map(|_| ())
 }
 
-fn search_split_index_bytes(
-    reader: &IndexReader,
-    fields: TextSchemaFields,
-    analyzer: TextAnalyzerKind,
-    positions_enabled: bool,
-    query: &str,
-    k: usize,
-) -> Result<Vec<TextSearchHit>, HelixDbError> {
-    let _ = positions_enabled;
-    search_reader(reader, fields, analyzer, query, k)
-}
-
-fn search_index(
-    index: &Index,
-    fields: TextSchemaFields,
-    analyzer: TextAnalyzerKind,
-    query: &str,
-    k: usize,
-) -> Result<Vec<TextSearchHit>, HelixDbError> {
-    let reader = build_reader(index)?;
-    search_reader(&reader, fields, analyzer, query, k)
-}
-
 /// Analysis bytes of the pending documents each overlay scored, by index
 /// label, so a test bounds its own searches' analysis without observing
 /// searches of tests running beside it.
@@ -1959,42 +1441,6 @@ pub(crate) fn build_reader(index: &Index) -> Result<IndexReader, HelixDbError> {
         .reload()
         .map_err(|err| HelixDbError::Config(format!("failed to reload Tantivy reader: {err}")))?;
     Ok(reader)
-}
-
-fn search_reader(
-    reader: &IndexReader,
-    fields: TextSchemaFields,
-    analyzer: TextAnalyzerKind,
-    query: &str,
-    k: usize,
-) -> Result<Vec<TextSearchHit>, HelixDbError> {
-    Ok(
-        search_reader_candidates(reader, fields, analyzer, query, k)?
-            .into_iter()
-            .map(|candidate| TextSearchHit {
-                entity_id: candidate.entity_id,
-                score: candidate.score,
-            })
-            .collect(),
-    )
-}
-
-pub(crate) fn search_reader_candidates(
-    reader: &IndexReader,
-    fields: TextSchemaFields,
-    analyzer: TextAnalyzerKind,
-    query: &str,
-    k: usize,
-) -> Result<Vec<TextSearchCandidate>, HelixDbError> {
-    search_reader_candidates_with_statistics(
-        reader,
-        fields,
-        analyzer,
-        query,
-        k,
-        None,
-        &TextSearchScope::Unrestricted,
-    )
 }
 
 pub(crate) fn search_reader_candidates_with_statistics(
@@ -2464,68 +1910,6 @@ fn analyze_query_terms(analyzer: TextAnalyzerKind, query: &str) -> Vec<String> {
         .collect()
 }
 
-fn property_value<'a>(properties: &'a [Property], name: &str) -> Option<&'a PropertyValue> {
-    properties
-        .iter()
-        .find(|property| property.name == name)
-        .map(|property| &property.value)
-}
-
-fn label_matches_definition(properties: &[Property], definition: &TextIndexDefinition) -> bool {
-    extract_label(properties)
-        .map(|label| label == definition.label())
-        .unwrap_or(false)
-}
-
-fn tenant_matches_definition(
-    properties: &[Property],
-    definition: &TextIndexDefinition,
-    tenant_value: Option<&PropertyValue>,
-) -> Result<bool, HelixDbError> {
-    if let Some(expected_tenant) = tenant_value {
-        let Some(tenant_property) = definition.tenant_property() else {
-            return Err(HelixDbError::Query(format!(
-                "text search for {}:{} does not support tenant values",
-                definition.label(),
-                definition.property()
-            )));
-        };
-        let current_tenant = property_value(properties, tenant_property)
-            .and_then(normalize_tenant_value)
-            .ok_or_else(|| {
-                HelixDbError::Query(format!(
-                    "text index {}:{} requires tenant property '{}' when '{}' is present",
-                    definition.label(),
-                    definition.property(),
-                    tenant_property,
-                    definition.property()
-                ))
-            })?;
-        return Ok(current_tenant == expected_tenant);
-    }
-
-    if let Some(tenant_property) = definition.tenant_property() {
-        let _current_tenant = property_value(properties, tenant_property)
-            .and_then(normalize_tenant_value)
-            .ok_or_else(|| {
-                HelixDbError::Query(format!(
-                    "text index {}:{} requires tenant property '{}' when '{}' is present",
-                    definition.label(),
-                    definition.property(),
-                    tenant_property,
-                    definition.property()
-                ))
-            })?;
-        return Ok(false);
-    }
-
-    Ok(true)
-}
-
-fn extract_label(properties: &[Property]) -> Option<&str> {
-    property_value(properties, "$label").and_then(PropertyValue::as_str)
-}
-
 fn should_persist_file(file_name: &str) -> bool {
     file_name != META_JSON_FILE && !file_name.ends_with(".lock")
 }
@@ -2585,25 +1969,17 @@ pub(crate) fn blob_object_store_path(db_path: &str, sha256: [u8; 32]) -> ObjectS
     }
 }
 
-fn blob_prefix_object_store_path(db_path: &str) -> ObjectStorePath {
-    let base = db_path.trim_matches('/');
-    if base.is_empty() {
-        ObjectStorePath::from("fts/blobs")
-    } else {
-        ObjectStorePath::from(format!("{base}/fts/blobs"))
-    }
-}
-
 fn sha256_hex(sha256: [u8; 32]) -> String {
     sha256.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::{
+        create_ram_index, search_documents, search_reader, search_reader_candidates,
+    };
     use super::*;
     use crate::config::{TextAnalyzerKind, TextIndexDefinition};
-    use crate::encoding::keys::scope::TenantId;
-    use crate::encoding::property::encode_properties;
     use proptest::prelude::*;
     use slatedb::object_store::memory::InMemory;
     use std::sync::Arc;
@@ -2678,46 +2054,6 @@ mod tests {
     }
 
     #[test]
-    fn manifest_blob_hashes_includes_split_artifacts() {
-        let left = TextIndexGenerationManifest::new_split(
-            "fts:n:1:2",
-            "gen-1",
-            TextAnalyzerKind::Standard,
-            false,
-            TextSplitRef {
-                blob: TextBlobRef {
-                    sha256: [7u8; 32],
-                    size_bytes: 42,
-                },
-                footer_offset: 10,
-                footer_len: 12,
-                hotcache_len: 0,
-                total_size_bytes: 42,
-            },
-        );
-        let right = TextIndexGenerationManifest::new_split(
-            "fts:n:1:2",
-            "gen-2",
-            TextAnalyzerKind::Standard,
-            false,
-            TextSplitRef {
-                blob: TextBlobRef {
-                    sha256: [9u8; 32],
-                    size_bytes: 99,
-                },
-                footer_offset: 10,
-                footer_len: 20,
-                hotcache_len: 0,
-                total_size_bytes: 99,
-            },
-        );
-
-        let hashes = manifest_blob_hashes(&[left, right]);
-        assert!(hashes.contains(&[7u8; 32]));
-        assert!(hashes.contains(&[9u8; 32]));
-    }
-
-    #[test]
     fn live_state_roundtrip_preserves_version_and_liveness() {
         let state = TextIndexLiveState::live(7);
         let encoded = encode_live_state_bytes(&state).expect("encode live state");
@@ -2763,7 +2099,7 @@ mod tests {
             TextDocumentInput::new(4, "needle filler filler"),
             TextDocumentInput::new(5, "unrelated"),
         ];
-        let (index, fields) = create_ram_index(&definition).unwrap();
+        let (index, fields) = create_ram_index(&definition);
         populate_index(&index, fields, &documents).unwrap();
         let reader = build_reader(&index).unwrap();
         let candidates = Arc::new(RestrictedTextCandidates::from_ids([2, 3, 4, 4]).unwrap());
@@ -2823,7 +2159,7 @@ mod tests {
                     )
                 })
                 .collect::<Vec<_>>();
-            let (index, fields) = create_ram_index(&definition).unwrap();
+            let (index, fields) = create_ram_index(&definition);
             populate_index(&index, fields, &documents).unwrap();
             let reader = build_reader(&index).unwrap();
             let candidates = Arc::new(
@@ -2908,7 +2244,7 @@ mod tests {
         scope: &TextSearchScope,
     ) -> Vec<TextSearchHit> {
         let definition = TextIndexDefinition::new_node("Doc", "body").unwrap();
-        let (index, fields) = create_ram_index(&definition).unwrap();
+        let (index, fields) = create_ram_index(&definition);
         populate_analyzed_index(
             &index,
             fields,
@@ -3345,11 +2681,17 @@ mod tests {
                 .into_iter()
                 .map(|hit| hit.entity_id)
                 .collect::<Vec<_>>();
-            let actual = search_index(&index, fields, definition.analyzer(), query, 10)
-                .expect("search analyzed split")
-                .into_iter()
-                .map(|hit| hit.entity_id)
-                .collect::<Vec<_>>();
+            let actual = search_reader(
+                &build_reader(&index).unwrap(),
+                fields,
+                definition.analyzer(),
+                query,
+                10,
+            )
+            .expect("search analyzed split")
+            .into_iter()
+            .map(|hit| hit.entity_id)
+            .collect::<Vec<_>>();
             assert_eq!(actual, expected, "query '{query}' changed semantics");
         }
         assert!(build_analyzed_documents_as_split(&definition, Vec::new())
@@ -3392,11 +2734,16 @@ mod tests {
             TextDocumentInput::new(1000, "helix staging fts postgamma20260417T170219"),
         ];
 
-        let manifest =
-            persist_documents_as_manifest(&store, "db", &definition, "fts:n:Doc:body", &documents)
-                .await
-                .expect("persist manifest")
-                .expect("manifest exists");
+        let split = persist_documents_as_split(&store, "db", &definition, &documents)
+            .await
+            .expect("persist split")
+            .expect("non-empty documents produce a split");
+        let index = open_remote_split_index(&store, "db", &split)
+            .await
+            .expect("reopen split");
+        register_analyzers(&index, definition.analyzer());
+        let fields = lookup_schema_fields(&index.schema()).expect("split schema has its fields");
+        let reader = build_reader(&index).expect("split reader builds");
 
         for query in [
             "helix",
@@ -3405,8 +2752,10 @@ mod tests {
             "postgamma20260417T170219",
             "helix staging fts",
         ] {
-            let hits = search_manifest(&store, "db", &manifest, query, 10)
+            warm_searcher(&reader, fields, definition.analyzer(), query)
                 .await
+                .unwrap_or_else(|err| panic!("warming '{query}' failed: {err}"));
+            let hits = search_reader(&reader, fields, definition.analyzer(), query, 10)
                 .unwrap_or_else(|err| panic!("search '{query}' failed: {err}"));
             let ids = hits
                 .into_iter()
@@ -3595,327 +2944,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manifest_loaders_isolate_definitions_and_storage_scopes() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let db = Db::builder("text-manifest-loaders", store)
-            .build()
-            .await
-            .unwrap();
-        let node_definition = TextIndexDefinition::new_node("Doc", "body").unwrap();
-        let edge_definition = TextIndexDefinition::new_edge("MENTIONS", "body").unwrap();
-        let tenant_definition = TextIndexDefinition::new_node("Doc", "body")
-            .unwrap()
-            .with_tenant_property("firmId")
-            .unwrap();
-        let node_name = resolve_physical_index_name(&node_definition, None).unwrap();
-        let edge_name = resolve_physical_index_name(&edge_definition, None).unwrap();
-        let tenant_value = PropertyValue::String("tenant-a".into());
-        let tenant_name =
-            resolve_physical_index_name(&tenant_definition, Some(&tenant_value)).unwrap();
-        let scope =
-            DataScope::Tenant(TenantId::from_ulid_str("0000000000000000000000000A").unwrap());
-        let split = TextSplitRef {
-            blob: TextBlobRef {
-                sha256: [7; 32],
-                size_bytes: 42,
-            },
-            footer_offset: 10,
-            footer_len: 12,
-            hotcache_len: 0,
-            total_size_bytes: 42,
-        };
-        let node_manifest = TextIndexGenerationManifest::new_split(
-            &node_name,
-            "node-generation",
-            TextAnalyzerKind::Standard,
-            false,
-            split.clone(),
-        );
-        let edge_manifest = TextIndexGenerationManifest::new_split(
-            &edge_name,
-            "edge-generation",
-            TextAnalyzerKind::Standard,
-            false,
-            split.clone(),
-        );
-        let tenant_manifest = TextIndexGenerationManifest::new_split(
-            &tenant_name,
-            "tenant-generation",
-            TextAnalyzerKind::Standard,
-            false,
-            split,
-        );
-
-        assert!(load_manifest(&db, "missing").await.unwrap().is_none());
-        let tx = db.begin(IsolationLevel::Snapshot).unwrap();
-        tx.put(
-            make_text_index_manifest_key_scoped(DataScope::LegacyUnscoped, &node_name),
-            Bytes::from(serde_json::to_vec(&node_manifest).unwrap()),
-        )
-        .unwrap();
-        tx.put(
-            make_text_index_manifest_key_scoped(DataScope::LegacyUnscoped, &edge_name),
-            Bytes::from(serde_json::to_vec(&edge_manifest).unwrap()),
-        )
-        .unwrap();
-        tx.put(
-            make_text_index_manifest_key_scoped(scope, &tenant_name),
-            Bytes::from(serde_json::to_vec(&tenant_manifest).unwrap()),
-        )
-        .unwrap();
-        tx.commit().await.unwrap();
-
-        assert_eq!(
-            load_manifest(&db, &node_name).await.unwrap(),
-            Some(node_manifest)
-        );
-        assert_eq!(
-            load_manifest_scoped(&db, scope, &tenant_name)
-                .await
-                .unwrap(),
-            Some(tenant_manifest)
-        );
-        assert!(
-            load_manifest_scoped(&db, DataScope::LegacyUnscoped, &tenant_name)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            load_manifests_for_definition(&db, &node_definition)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            load_manifests_for_definition_scoped(&db, scope, &tenant_definition)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(load_all_manifests(&db).await.unwrap().len(), 2);
-        assert_eq!(
-            load_all_manifests_scoped(&db, scope).await.unwrap().len(),
-            1
-        );
-
-        let tx = db.begin(IsolationLevel::Snapshot).unwrap();
-        tx.put(
-            make_text_index_manifest_key_scoped(DataScope::LegacyUnscoped, "malformed"),
-            Bytes::from_static(b"not-json"),
-        )
-        .unwrap();
-        tx.commit().await.unwrap();
-        assert!(load_manifest(&db, "malformed").await.is_err());
-        assert!(load_all_manifests(&db).await.is_err());
-        assert!(decode_manifest_bytes(b"{").is_err());
-    }
-
-    #[tokio::test]
-    async fn live_state_search_filters_versions_and_deduplicates_splits() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let db = Db::builder("text-live-search", Arc::clone(&store))
-            .build()
-            .await
-            .unwrap();
-        let definition = TextIndexDefinition::new_node("Doc", "body").unwrap();
-        let index_name = resolve_physical_index_name(&definition, None).unwrap();
-        let left = persist_documents_as_manifest(
-            &store,
-            "live-db",
-            &definition,
-            &index_name,
-            &[
-                TextDocumentInput::new(1, "common alpha"),
-                TextDocumentInput::new(2, "common alpha").with_logical_version(2),
-                TextDocumentInput::new(3, "common alpha"),
-            ],
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let right = persist_documents_as_manifest(
-            &store,
-            "live-db",
-            &definition,
-            &index_name,
-            &[
-                TextDocumentInput::new(1, "common alpha"),
-                TextDocumentInput::new(4, "common beta"),
-                TextDocumentInput::new(3, "common gamma"),
-            ],
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let mut manifest = left;
-        manifest.splits.push(right.primary_split_ref().clone());
-
-        let tx = db.begin(IsolationLevel::Snapshot).unwrap();
-        for (entity_id, state) in [
-            (1, TextIndexLiveState::live(1)),
-            (2, TextIndexLiveState::live(1)),
-            (3, TextIndexLiveState::dead(1)),
-        ] {
-            tx.put(
-                make_text_index_live_state_key_scoped(
-                    DataScope::LegacyUnscoped,
-                    &index_name,
-                    entity_id,
-                ),
-                Bytes::from(encode_live_state_bytes(&state).unwrap()),
-            )
-            .unwrap();
-        }
-        tx.commit().await.unwrap();
-
-        assert!(
-            search_manifest_with_live_state(&db, &store, "live-db", &manifest, "common", 0)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        let hits = search_manifest_with_live_state(&db, &store, "live-db", &manifest, "common", 10)
-            .await
-            .unwrap();
-        assert_eq!(
-            hits.into_iter()
-                .map(|hit| hit.entity_id)
-                .collect::<Vec<_>>(),
-            vec![1, 4]
-        );
-        assert!(search_manifest(&store, "live-db", &manifest, "common", 10)
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn live_state_search_overfetches_past_stale_top_candidates() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let db = Db::builder("text-live-overfetch", Arc::clone(&store))
-            .build()
-            .await
-            .unwrap();
-        let definition = TextIndexDefinition::new_node("Doc", "body").unwrap();
-        let index_name = resolve_physical_index_name(&definition, None).unwrap();
-        let manifest = persist_documents_as_manifest(
-            &store,
-            "overfetch-db",
-            &definition,
-            &index_name,
-            &[
-                TextDocumentInput::new(1, "needle"),
-                TextDocumentInput::new(2, "needle padding padding padding padding"),
-            ],
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let unfiltered = search_manifest(&store, "overfetch-db", &manifest, "needle", 2)
-            .await
-            .unwrap();
-        assert_eq!(
-            unfiltered
-                .iter()
-                .map(|hit| hit.entity_id)
-                .collect::<Vec<_>>(),
-            vec![1, 2]
-        );
-
-        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-        for (entity_id, state) in [
-            (1, TextIndexLiveState::dead(1)),
-            (2, TextIndexLiveState::live(1)),
-        ] {
-            transaction
-                .put(
-                    make_text_index_live_state_key_scoped(
-                        DataScope::LegacyUnscoped,
-                        &index_name,
-                        entity_id,
-                    ),
-                    Bytes::from(encode_live_state_bytes(&state).unwrap()),
-                )
-                .unwrap();
-        }
-        transaction.commit().await.unwrap();
-
-        let hits =
-            search_manifest_with_live_state(&db, &store, "overfetch-db", &manifest, "needle", 1)
-                .await
-                .unwrap();
-        assert_eq!(
-            hits.into_iter()
-                .map(|hit| hit.entity_id)
-                .collect::<Vec<_>>(),
-            vec![2]
-        );
-    }
-
-    #[tokio::test]
-    async fn restricted_live_state_search_refills_past_stale_version_in_same_split() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let db = Db::builder("restricted-text-same-split-refill", Arc::clone(&store))
-            .build()
-            .await
-            .unwrap();
-        let definition = TextIndexDefinition::new_node("Doc", "body").unwrap();
-        let index_name = resolve_physical_index_name(&definition, None).unwrap();
-        let manifest = persist_documents_as_manifest(
-            &store,
-            "restricted-text-same-split-refill",
-            &definition,
-            &index_name,
-            &[
-                TextDocumentInput::new(1, "needle").with_logical_version(1),
-                TextDocumentInput::new(1, "needle padding padding padding padding")
-                    .with_logical_version(2),
-            ],
-        )
-        .await
-        .unwrap()
-        .unwrap();
-
-        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-        transaction
-            .put(
-                make_text_index_live_state_key_scoped(DataScope::LegacyUnscoped, &index_name, 1),
-                Bytes::from(encode_live_state_bytes(&TextIndexLiveState::live(2)).unwrap()),
-            )
-            .unwrap();
-        transaction.commit().await.unwrap();
-
-        let candidates = Arc::new(RestrictedTextCandidates::from_ids([1]).unwrap());
-        let hits = search_manifest_with_state_source(
-            &db,
-            TextSearchRuntime::new(&store, "restricted-text-same-split-refill", None),
-            &manifest,
-            TextLiveStateSource::Legacy {
-                scope: DataScope::LegacyUnscoped,
-                index_name: &index_name,
-            },
-            None,
-            TextSearchRequest::new(
-                "needle",
-                1,
-                TextSearchScope::restricted(Arc::clone(&candidates)),
-            ),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            hits.into_iter()
-                .map(|hit| hit.entity_id)
-                .collect::<Vec<_>>(),
-            vec![1]
-        );
-    }
-
-    #[tokio::test]
-    async fn blob_uploads_are_idempotent_and_copy_content_addressed_objects() {
+    async fn blob_uploads_are_idempotent_and_content_addressed() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let referenced = upload_blob(&store, "/source/", b"referenced")
             .await
@@ -3926,15 +2955,6 @@ mod tests {
             .unwrap();
         assert_eq!(referenced, duplicate);
         assert_eq!(list_blob_hashes(&store, "source").await.unwrap().len(), 2);
-
-        let referenced_hashes = BTreeSet::from([referenced.sha256]);
-        copy_blob_set(&store, "source", "source", &referenced_hashes)
-            .await
-            .unwrap();
-        copy_blob_set(&store, "source", "/target/", &referenced_hashes)
-            .await
-            .unwrap();
-        assert_eq!(list_blob_hashes(&store, "target").await.unwrap().len(), 1);
         assert!(store
             .head(&blob_object_store_path("source", referenced.sha256))
             .await
@@ -3942,200 +2962,12 @@ mod tests {
         assert_eq!(sha256_hex([0xab; 32]), "ab".repeat(32));
     }
 
-    #[tokio::test]
-    async fn document_collectors_read_typed_node_and_edge_rows() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let db = Db::builder("text-document-collectors", store)
-            .build()
-            .await
-            .unwrap();
-        let node_definition = TextIndexDefinition::new_node("Doc", "body").unwrap();
-        let edge_definition = TextIndexDefinition::new_edge("MENTIONS", "body").unwrap();
-        let tx = db.begin(IsolationLevel::Snapshot).unwrap();
-        tx.put(Bytes::from_static(&[0x02]), Bytes::new()).unwrap();
-        tx.put(
-            keys::DataKey::Data {
-                scope: DataScope::LegacyUnscoped,
-                kind: keys::DataKeyKind::NodeProperty(keys::NodePropertyKey::new(1)),
-            }
-            .to_bytes(),
-            encode_properties(&[
-                Property::string("$label", "Doc"),
-                Property::string("body", "alpha node"),
-            ]),
-        )
-        .unwrap();
-        tx.put(
-            keys::DataKey::Data {
-                scope: DataScope::LegacyUnscoped,
-                kind: keys::DataKeyKind::NodeProperty(keys::NodePropertyKey::new(2)),
-            }
-            .to_bytes(),
-            encode_properties(&[
-                Property::string("$label", "Other"),
-                Property::string("body", "ignored node"),
-            ]),
-        )
-        .unwrap();
-        crate::search::store_edge_endpoints(&tx, 10, 1, 2)
-            .await
-            .unwrap();
-        crate::search::store_edge_properties_by_id(
-            &tx,
-            10,
-            &[
-                Property::string("$label", "MENTIONS"),
-                Property::new(
-                    "body",
-                    PropertyValue::StringArray(vec!["alpha".into(), "edge".into()]),
-                ),
-            ],
-        )
-        .await
-        .unwrap();
-        crate::search::store_edge_endpoints(&tx, 11, 1, 2)
-            .await
-            .unwrap();
-        tx.put(Bytes::from_static(&[0x04]), Bytes::new()).unwrap();
-        tx.commit().await.unwrap();
-
-        assert_eq!(
-            collect_node_documents_from_reader(&db, &node_definition, None)
-                .await
-                .unwrap(),
-            vec![TextDocumentInput::new(1, "alpha node")]
-        );
-        assert_eq!(
-            collect_edge_documents_from_reader(&db, &edge_definition, None)
-                .await
-                .unwrap(),
-            vec![TextDocumentInput::new(10, "alpha\nedge")]
-        );
-
-        let tx = db.begin(IsolationLevel::Snapshot).unwrap();
-        tx.put(
-            keys::DataKey::Data {
-                scope: DataScope::LegacyUnscoped,
-                kind: keys::DataKeyKind::NodeProperty(keys::NodePropertyKey::new(3)),
-            }
-            .to_bytes(),
-            Bytes::from_static(b"invalid-properties"),
-        )
-        .unwrap();
-        tx.commit().await.unwrap();
-        assert!(
-            collect_node_documents_from_reader(&db, &node_definition, None)
-                .await
-                .is_err()
-        );
-    }
-
     #[test]
-    fn document_construction_and_validation_cover_value_and_tenant_contracts() {
-        let node_definition = TextIndexDefinition::new_node("Doc", "body").unwrap();
-        let edge_definition = TextIndexDefinition::new_edge("MENTIONS", "body").unwrap();
-        let tenant_definition = TextIndexDefinition::new_node("Doc", "body")
-            .unwrap()
-            .with_tenant_property("firmId")
-            .unwrap();
-        let tenant_a = PropertyValue::String("tenant-a".into());
-        let tenant_b = PropertyValue::String("tenant-b".into());
-        let node_properties = vec![
-            Property::string("$label", "Doc"),
-            Property::string("body", "alpha"),
-        ];
-
-        assert!(make_node_document(1, &[], &node_definition, None)
-            .unwrap()
-            .is_none());
-        assert!(make_node_document(
-            1,
-            &[Property::string("$label", "Doc")],
-            &node_definition,
-            None,
-        )
-        .unwrap()
-        .is_none());
-        assert_eq!(
-            make_node_document(1, &node_properties, &node_definition, None)
-                .unwrap()
-                .unwrap(),
-            TextDocumentInput::new(1, "alpha")
-        );
-        assert!(
-            make_node_document(1, &node_properties, &node_definition, Some(&tenant_a)).is_err()
-        );
-
-        let tenant_properties = vec![
-            Property::string("$label", "Doc"),
-            Property::string("body", "tenant text"),
-            Property::new("firmId", tenant_a.clone()),
-        ];
-        assert!(
-            make_node_document(2, &tenant_properties, &tenant_definition, None)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            make_node_document(2, &tenant_properties, &tenant_definition, Some(&tenant_b))
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            make_node_document(2, &tenant_properties, &tenant_definition, Some(&tenant_a))
-                .unwrap()
-                .unwrap()
-                .text,
-            "tenant text"
-        );
-        assert!(
-            make_node_document(2, &node_properties, &tenant_definition, Some(&tenant_a)).is_err()
-        );
-
-        let wrong_node_label = [Property::string("$label", "Other")];
-        let missing_node_body = [Property::string("$label", "Doc")];
-        let invalid_node_body = [
-            Property::string("$label", "Doc"),
-            Property::new("body", PropertyValue::Bool(true)),
-        ];
-        validate_node_properties_for_definition(&node_definition, &wrong_node_label).unwrap();
-        validate_node_properties_for_definition(&node_definition, &missing_node_body).unwrap();
-        assert!(
-            validate_node_properties_for_definition(&node_definition, &invalid_node_body).is_err()
-        );
-        assert!(
-            validate_node_properties_for_definition(&tenant_definition, &node_properties).is_err()
-        );
-        validate_node_properties_for_definition(&tenant_definition, &tenant_properties).unwrap();
-
-        let wrong_edge_label = [Property::string("$label", "Other")];
-        let missing_edge_body = [Property::string("$label", "MENTIONS")];
-        let invalid_edge_body = [
-            Property::string("$label", "MENTIONS"),
-            Property::new("body", PropertyValue::I64(1)),
-        ];
-        validate_edge_properties_for_definition(&edge_definition, &wrong_edge_label).unwrap();
-        validate_edge_properties_for_definition(&edge_definition, &missing_edge_body).unwrap();
-        assert!(
-            validate_edge_properties_for_definition(&edge_definition, &invalid_edge_body).is_err()
-        );
-        assert!(make_edge_document(9, &[], &edge_definition, None)
-            .unwrap()
-            .is_none());
-        assert!(make_edge_document(
-            9,
-            &[Property::string("$label", "MENTIONS")],
-            &edge_definition,
-            None,
-        )
-        .unwrap()
-        .is_none());
-
+    fn indexed_text_and_tenant_values_normalize_or_are_refused() {
         assert!(normalize_indexed_text_value(&PropertyValue::Null).is_err());
         assert!(normalize_indexed_text_value(&PropertyValue::Bool(true)).is_err());
         assert!(normalize_tenant_value(&PropertyValue::Null).is_none());
-        assert!(normalize_tenant_value(&tenant_a).is_some());
-        assert!(resolve_physical_index_name(&node_definition, Some(&tenant_a)).is_err());
+        assert!(normalize_tenant_value(&PropertyValue::String("tenant-a".into())).is_some());
     }
 
     #[tokio::test]
@@ -4172,32 +3004,5 @@ mod tests {
         let mut entity_only = Schema::builder();
         entity_only.add_u64_field(ENTITY_ID_FIELD_NAME, NumericOptions::default());
         assert!(lookup_schema_fields(&entity_only.build()).is_err());
-    }
-
-    #[test]
-    fn resolve_physical_index_name_requires_tenant_when_configured() {
-        let definition = TextIndexDefinition::new_node("Doc", "body")
-            .expect("test text definition is valid")
-            .with_tenant_property("firmId")
-            .expect("test tenant property is valid");
-        let tenant = PropertyValue::String("tenant-a".into());
-        assert!(resolve_physical_index_name(&definition, Some(&tenant)).is_ok());
-        assert!(resolve_physical_index_name(&definition, None).is_err());
-    }
-
-    #[test]
-    fn make_edge_document_respects_label_and_tenant() {
-        let definition = TextIndexDefinition::new_edge("REL", "body")
-            .expect("test text definition is valid")
-            .with_tenant_property("firmId")
-            .expect("test tenant property is valid");
-        let properties = vec![
-            Property::new("$label", "REL"),
-            Property::new("firmId", "tenant-a"),
-            Property::new("body", "alice edge"),
-        ];
-        let tenant = PropertyValue::String("tenant-a".into());
-        let doc = make_edge_document(9, &properties, &definition, Some(&tenant)).expect("edge doc");
-        assert_eq!(doc.expect("present").entity_id, 9);
     }
 }

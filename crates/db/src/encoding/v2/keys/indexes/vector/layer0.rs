@@ -14,6 +14,17 @@ impl VectorLayer0NeighborsKey {
         Self { index_id, node_id }
     }
 
+    /// Whether `slice` is exactly one layer-0 neighbors key.
+    ///
+    /// Agrees with [`Self::parse_from_slice`] succeeding, without building
+    /// its error for the keys of every other family the merge operator
+    /// classifies.
+    pub(crate) fn matches(slice: &[u8]) -> bool {
+        slice.len() == VECTOR_NODE_KEY_LEN
+            && slice[0] == VECTOR_HOT_KEYSPACE_PREFIX
+            && slice[VECTOR_KIND_OFFSET] == KEY_KIND_LAYER0_VEC_KS
+    }
+
     pub(crate) fn parse_from_slice(slice: &[u8]) -> Result<Self, EncodingError> {
         match slice.len().cmp(&VECTOR_NODE_KEY_LEN) {
             core::cmp::Ordering::Less => {
@@ -73,5 +84,38 @@ impl VectorLayer0NeighborsKey {
         buf.put_u64(self.index_id);
         buf.put_u8(KEY_KIND_LAYER0_VEC_KS);
         buf.put_u64(self.node_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_agrees_with_parsing() {
+        let mut key = Vec::new();
+        VectorLayer0NeighborsKey::new(9, 3).encode_into(&mut key);
+        let mut other_kind = key.clone();
+        other_kind[VECTOR_KIND_OFFSET] = KEY_KIND_SIMHASH;
+        let mut other_prefix = key.clone();
+        other_prefix[0] = 0x03;
+        let mut longer = key.clone();
+        longer.push(0);
+
+        for candidate in [
+            key.as_slice(),
+            &key[..key.len() - 1],
+            longer.as_slice(),
+            other_kind.as_slice(),
+            other_prefix.as_slice(),
+            &[],
+        ] {
+            assert_eq!(
+                VectorLayer0NeighborsKey::matches(candidate),
+                VectorLayer0NeighborsKey::parse_from_slice(candidate).is_ok(),
+                "{candidate:?}"
+            );
+        }
+        assert!(VectorLayer0NeighborsKey::matches(&key));
     }
 }

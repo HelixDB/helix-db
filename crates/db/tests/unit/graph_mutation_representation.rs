@@ -436,7 +436,6 @@ fn query_value_semantics_are_total_and_type_aware() {
         )])),
     ];
     for value in &values {
-        assert!(!value.to_index_string().is_empty());
         assert!(!value.to_string().is_empty());
         serde_json::to_value(value).expect("property value serializes");
     }

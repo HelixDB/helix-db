@@ -455,6 +455,7 @@ impl SecondaryEqualityValue {
     }
 
     /// Encodes identifiers with the exact current portable Roaring format.
+    #[cfg(test)]
     pub(crate) fn encode_ids(ids: &RoaringTreemap) -> Bytes {
         let mut bytes = Vec::new();
         ids.serialize_into(&mut bytes)

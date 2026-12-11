@@ -1,10 +1,9 @@
 //! Equivalence and read-cost contracts for lazily resolved BM25 live state.
 //!
 //! A manifest search must return exactly what an exhaustive search of every
-//! split returns after dropping each candidate whose version is not live, for
-//! legacy and V2 live state alike, while reading state only for candidates
-//! that can still reach the top `k` and statistics markers only for the hits
-//! it serves.
+//! split returns after dropping each candidate whose version is not live,
+//! while reading state only for candidates that can still reach the top `k`
+//! and statistics markers only for the hits it serves.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -42,8 +41,6 @@ const FOREIGN_MARKER: &str = "live Active text entity disagrees with its statist
 /// Live state of one entity in a generated model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModelState {
-    /// No legacy state row, so every version is live. V2 stores `Live(1)`.
-    Missing,
     Live(u64),
     Dead(u64),
 }
@@ -59,21 +56,6 @@ struct Model {
 }
 
 impl Model {
-    /// The state V2 stores for each entity: V2 has no stateless entities.
-    fn v2_states(&self) -> BTreeMap<u64, ModelState> {
-        self.states
-            .iter()
-            .map(|(entity_id, state)| {
-                let state = match state {
-                    ModelState::Missing => ModelState::Live(1),
-                    ModelState::Live(version) => ModelState::Live(*version),
-                    ModelState::Dead(version) => ModelState::Dead(*version),
-                };
-                (*entity_id, state)
-            })
-            .collect()
-    }
-
     fn scope(&self) -> TextSearchScope {
         self.restricted
             .as_ref()
@@ -116,20 +98,13 @@ fn model_strategy() -> impl Strategy<Value = Model> {
                         ModelState::Live(u64::from(state_version) % (versions.len() as u64 + 1) + 1)
                     }
                     1 => ModelState::Dead(u64::from(state_version) % versions.len() as u64 + 1),
-                    _ => ModelState::Missing,
+                    _ => ModelState::Live(1),
                 };
                 for (version_index, (body, placement)) in versions.iter().enumerate() {
-                    // Every version of a stateless entity is live, so its
-                    // copies must score equally to be consistent.
-                    let body = if state == ModelState::Missing {
-                        versions[0].0
-                    } else {
-                        *body
-                    };
                     let mask = usize::from(*placement) % ((1 << split_count) - 1) + 1;
                     for (split_index, split) in splits.iter_mut().enumerate() {
                         if mask & (1 << split_index) != 0 {
-                            split.push((entity_id, version_index as u64 + 1, body));
+                            split.push((entity_id, version_index as u64 + 1, *body));
                         }
                     }
                 }
@@ -154,11 +129,10 @@ fn model_strategy() -> impl Strategy<Value = Model> {
         })
 }
 
-/// Persisted splits, legacy and V2 state rows, and the V2 root of a model.
+/// Persisted splits, state rows, and the manifest root of a model.
 struct Fixture {
     store: Arc<dyn ObjectStore>,
-    db: Db,
-    index_name: String,
+    db: slatedb::Db,
     manifest: TextIndexGenerationManifest,
     statistics: TextBm25Statistics,
     authority: serving::ActiveTextServingAuthority,
@@ -170,7 +144,7 @@ impl Fixture {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         // Commits wait for the next WAL flush; a short interval keeps the
         // per-case fixture from waiting out the default 100 ms on each one.
-        let db = Db::builder(DB_PATH, Arc::clone(&store))
+        let db = slatedb::Db::builder(DB_PATH, Arc::clone(&store))
             .with_settings(slatedb::config::Settings {
                 flush_interval: Some(std::time::Duration::from_millis(1)),
                 ..Default::default()
@@ -179,7 +153,11 @@ impl Fixture {
             .await
             .unwrap();
         let definition = TextIndexDefinition::new_node("Doc", "body").unwrap();
-        let index_name = resolve_physical_index_name(&definition, None).unwrap();
+        let index_name = crate::search::text_index_name(
+            definition.element_type(),
+            definition.label(),
+            definition.property(),
+        );
         let mut split_refs = Vec::new();
         for documents in &model.splits {
             let documents = documents
@@ -188,7 +166,7 @@ impl Fixture {
                     TextDocumentInput::new(*entity_id, BODIES[*body]).with_logical_version(*version)
                 })
                 .collect::<Vec<_>>();
-            let manifest = persist_documents_as_manifest(
+            let manifest = test_support::persist_documents_as_manifest(
                 &store,
                 DB_PATH,
                 &definition,
@@ -201,7 +179,7 @@ impl Fixture {
             split_refs.push(manifest.primary_split_ref().clone());
         }
         let mut manifest = TextIndexGenerationManifest::new_split(
-            index_name.clone(),
+            index_name,
             "lazy-live-state",
             definition.analyzer(),
             definition.positions_enabled(),
@@ -222,24 +200,7 @@ impl Fixture {
             generation: authority.generation(),
             partition: partition.fingerprint(),
         };
-        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-        for (entity_id, state) in &model.states {
-            let state = match state {
-                ModelState::Missing => continue,
-                ModelState::Live(version) => TextIndexLiveState::live(*version),
-                ModelState::Dead(version) => TextIndexLiveState::dead(*version),
-            };
-            transaction
-                .put(
-                    make_text_index_live_state_key_scoped(
-                        DataScope::LegacyUnscoped,
-                        &index_name,
-                        *entity_id,
-                    ),
-                    Bytes::from(encode_live_state_bytes(&state).unwrap()),
-                )
-                .unwrap();
-        }
+        let transaction = db.begin(slatedb::IsolationLevel::Snapshot).unwrap();
         transaction
             .put(
                 scoped(
@@ -283,16 +244,15 @@ impl Fixture {
                 ),
             )
             .unwrap();
-        for (entity_id, state) in model.v2_states() {
+        for (entity_id, state) in &model.states {
             let (version, live) = match state {
-                ModelState::Live(version) => (version, true),
-                ModelState::Dead(version) => (version, false),
-                ModelState::Missing => unreachable!("V2 states are never missing"),
+                ModelState::Live(version) => (*version, true),
+                ModelState::Dead(version) => (*version, false),
             };
-            let entity = node_entity(entity_id);
+            let entity = node_entity(*entity_id);
             transaction
                 .put(
-                    state_key(&authority, entity_id),
+                    state_key(&authority, *entity_id),
                     index_values::encode_text_entity_state(&work::TextEntityStateValue {
                         index_id: authority.index_id(),
                         generation: authority.generation(),
@@ -308,10 +268,10 @@ impl Fixture {
             if live {
                 transaction
                     .put(
-                        marker_key(&authority, entity_id),
+                        marker_key(&authority, *entity_id),
                         marker_value(
                             &authority,
-                            entity_id,
+                            *entity_id,
                             present_contribution(partition.clone()),
                         ),
                     )
@@ -326,7 +286,6 @@ impl Fixture {
         Self {
             store,
             db,
-            index_name,
             manifest,
             statistics,
             authority,
@@ -334,28 +293,18 @@ impl Fixture {
         }
     }
 
-    /// Searches through `reader` with legacy (`v2 == false`) or V2 state.
     async fn search(
         &self,
         reader: &(impl DbReadOps + Send + Sync),
-        v2: bool,
         k: usize,
         scope: TextSearchScope,
     ) -> Result<Vec<TextSearchHit>, HelixDbError> {
-        let state_source = if v2 {
-            TextLiveStateSource::V2(&self.root)
-        } else {
-            TextLiveStateSource::Legacy {
-                scope: DataScope::LegacyUnscoped,
-                index_name: &self.index_name,
-            }
-        };
-        search_manifest_with_state_source(
+        search_manifest_with_v2_live_state_scoped_and_scope(
             reader,
             TextSearchRuntime::new(&self.store, DB_PATH, None),
+            &self.root,
             &self.manifest,
-            state_source,
-            Some(&self.statistics),
+            &self.statistics,
             TextSearchRequest::new(QUERY, k, scope),
         )
         .await
@@ -393,7 +342,6 @@ impl Fixture {
             );
             for (candidate, rank) in candidates.iter().zip(ranks) {
                 let accepted = match states[&candidate.entity_id] {
-                    ModelState::Missing => true,
                     ModelState::Live(version) => version == candidate.logical_version,
                     ModelState::Dead(_) => false,
                 };
@@ -518,13 +466,13 @@ fn present_contribution(partition: work::TextPartition) -> work::TextStatisticsC
 /// Reader that records the keys of every live-state `multi_get` and counts
 /// point reads, which a search issues only for statistics markers.
 struct CountingReader<'a> {
-    inner: &'a Db,
+    inner: &'a slatedb::Db,
     state_batches: Mutex<Vec<Vec<Vec<u8>>>>,
     point_reads: AtomicUsize,
 }
 
 impl<'a> CountingReader<'a> {
-    fn new(inner: &'a Db) -> Self {
+    fn new(inner: &'a slatedb::Db) -> Self {
         Self {
             inner,
             state_batches: Mutex::new(Vec::new()),
@@ -581,16 +529,15 @@ impl DbReadOps for CountingReader<'_> {
 
 /// Runs one search through a fresh [`CountingReader`] and checks the read
 /// invariants every search keeps: a state batch never exceeds the V2
-/// loader's 512 bound, no entity's state is read twice, and a V2 search
+/// loader's 512 bound, no entity's state is read twice, and a search
 /// point-reads exactly one statistics marker per served hit.
 async fn counted_search(
     fixture: &Fixture,
-    v2: bool,
     k: usize,
     scope: TextSearchScope,
 ) -> (Result<Vec<TextSearchHit>, HelixDbError>, Vec<usize>) {
     let reader = CountingReader::new(&fixture.db);
-    let result = fixture.search(&reader, v2, k, scope).await;
+    let result = fixture.search(&reader, k, scope).await;
     let batches = reader.state_batches.into_inner().unwrap();
     assert!(batches.iter().all(|batch| (1..=512).contains(&batch.len())));
     let keys = batches.iter().flatten().collect::<Vec<_>>();
@@ -600,11 +547,7 @@ async fn counted_search(
         "a search reads each entity's live state at most once"
     );
     if let Ok(hits) = &result {
-        let expected_marker_reads = if v2 { hits.len() } else { 0 };
-        assert_eq!(
-            reader.point_reads.load(Ordering::Relaxed),
-            expected_marker_reads
-        );
+        assert_eq!(reader.point_reads.load(Ordering::Relaxed), hits.len());
     }
     (result, batches.iter().map(Vec::len).collect())
 }
@@ -633,8 +576,8 @@ fn hit_rank_orders_by_score_then_lower_entity() {
 }
 
 /// Lazy resolution equals an exhaustive search for each `k` at an edge, from
-/// 1 to past the candidate count, under both live-state sources, and a V2 hit
-/// without a statistics marker fails exactly when it is served.
+/// 1 to past the candidate count, and a hit without a statistics marker
+/// fails exactly when it is served.
 ///
 /// The edges are the first two `k`, both sides of the 64-state minimum batch,
 /// of each split's document count, where a split's first page ends, and of
@@ -659,7 +602,6 @@ fn lazy_search_matches_an_exhaustive_search_of_every_split() {
                 let fixture = Fixture::new(&model).await;
                 let scope = model.scope();
                 let candidate_count = model.splits.iter().map(Vec::len).sum::<usize>();
-                let v2_states = model.v2_states();
                 let ks = [
                     1,
                     2,
@@ -683,17 +625,15 @@ fn lazy_search_matches_an_exhaustive_search_of_every_split() {
                 .collect::<BTreeSet<_>>();
                 // The exhaustive search ranks every live hit in one total
                 // order, so its best `k` are a prefix of that ranking.
-                let legacy_ranking = fixture.exhaustive(&model.states, usize::MAX, &scope).await;
-                let v2_ranking = fixture.exhaustive(&v2_states, usize::MAX, &scope).await;
-                let best = |ranking: &[TextSearchHit], k: usize| ranking[..k.min(ranking.len())].to_vec();
+                let ranking = fixture.exhaustive(&model.states, usize::MAX, &scope).await;
+                let best = |k: usize| ranking[..k.min(ranking.len())].to_vec();
                 for &k in &ks {
-                    let (legacy, _) = counted_search(&fixture, false, k, scope.clone()).await;
-                    assert_eq!(legacy.unwrap(), best(&legacy_ranking, k), "legacy k={k}");
-                    let (v2, _) = counted_search(&fixture, true, k, scope.clone()).await;
-                    assert_eq!(v2.unwrap(), best(&v2_ranking, k), "V2 k={k}");
+                    let (hits, _) = counted_search(&fixture, k, scope.clone()).await;
+                    assert_eq!(hits.unwrap(), best(k), "k={k}");
                 }
 
-                let live = v2_states
+                let live = model
+                    .states
                     .iter()
                     .filter(|(_, state)| matches!(state, ModelState::Live(_)))
                     .map(|(entity_id, _)| *entity_id)
@@ -708,8 +648,8 @@ fn lazy_search_matches_an_exhaustive_search_of_every_split() {
                     .await
                     .unwrap();
                 for &k in &ks {
-                    let expected = best(&v2_ranking, k);
-                    let (result, _) = counted_search(&fixture, true, k, scope.clone()).await;
+                    let expected = best(k);
+                    let (result, _) = counted_search(&fixture, k, scope.clone()).await;
                     if expected.iter().any(|hit| hit.entity_id == victim) {
                         assert!(
                             matches!(
@@ -758,16 +698,14 @@ fn all_live_model(split_sizes: &[usize]) -> Model {
 async fn many_splits_resolve_one_batch_and_validate_only_served_markers() {
     let model = all_live_model(&[20; 12]);
     let fixture = Fixture::new(&model).await;
-    for v2 in [false, true] {
-        let (hits, batches) = counted_search(&fixture, v2, 10, TextSearchScope::Unrestricted).await;
-        assert_eq!(
-            hits.unwrap(),
-            fixture
-                .exhaustive(&model.states, 10, &TextSearchScope::Unrestricted)
-                .await
-        );
-        assert_eq!(batches, [64], "v2={v2}");
-    }
+    let (hits, batches) = counted_search(&fixture, 10, TextSearchScope::Unrestricted).await;
+    assert_eq!(
+        hits.unwrap(),
+        fixture
+            .exhaustive(&model.states, 10, &TextSearchScope::Unrestricted)
+            .await
+    );
+    assert_eq!(batches, [64]);
 }
 
 /// A batch resolves `k` minus the known hits, clamped to [64, 512], or every
@@ -790,12 +728,9 @@ async fn state_batches_are_clamped_between_64_and_512() {
             .exhaustive(&model.states, k, &TextSearchScope::Unrestricted)
             .await;
         assert_eq!(reference.len(), k.min(700));
-        for v2 in [false, true] {
-            let (hits, batches) =
-                counted_search(&fixture, v2, k, TextSearchScope::Unrestricted).await;
-            assert_eq!(hits.unwrap(), reference, "k={k} v2={v2}");
-            assert_eq!(batches, expected, "k={k} v2={v2}");
-        }
+        let (hits, batches) = counted_search(&fixture, k, TextSearchScope::Unrestricted).await;
+        assert_eq!(hits.unwrap(), reference, "k={k}");
+        assert_eq!(batches, expected, "k={k}");
     }
 
     // Two exhausted splits queue 600 candidates, so once 512 hits are known
@@ -805,12 +740,9 @@ async fn state_batches_are_clamped_between_64_and_512() {
     let reference = fixture
         .exhaustive(&model.states, 513, &TextSearchScope::Unrestricted)
         .await;
-    for v2 in [false, true] {
-        let (hits, batches) =
-            counted_search(&fixture, v2, 513, TextSearchScope::Unrestricted).await;
-        assert_eq!(hits.unwrap(), reference, "v2={v2}");
-        assert_eq!(batches, [512, 64], "v2={v2}");
-    }
+    let (hits, batches) = counted_search(&fixture, 513, TextSearchScope::Unrestricted).await;
+    assert_eq!(hits.unwrap(), reference);
+    assert_eq!(batches, [512, 64]);
 }
 
 /// With two of every three entities dead or stale at every score, candidates
@@ -827,19 +759,15 @@ async fn dead_and_stale_candidates_are_resolved_until_k_live_hits_exist() {
         };
     }
     let fixture = Fixture::new(&model).await;
-    let v2_states = model.v2_states();
     for k in [1, 5, 64, 99, 100, 101, 300] {
-        for v2 in [false, true] {
-            let states = if v2 { &v2_states } else { &model.states };
-            let (hits, _) = counted_search(&fixture, v2, k, TextSearchScope::Unrestricted).await;
-            assert_eq!(
-                hits.unwrap(),
-                fixture
-                    .exhaustive(states, k, &TextSearchScope::Unrestricted)
-                    .await,
-                "k={k} v2={v2}"
-            );
-        }
+        let (hits, _) = counted_search(&fixture, k, TextSearchScope::Unrestricted).await;
+        assert_eq!(
+            hits.unwrap(),
+            fixture
+                .exhaustive(&model.states, k, &TextSearchScope::Unrestricted)
+                .await,
+            "k={k}"
+        );
     }
 
     let mut dead = all_live_model(&[40, 40, 40]);
@@ -848,12 +776,9 @@ async fn dead_and_stale_candidates_are_resolved_until_k_live_hits_exist() {
     }
     let fixture = Fixture::new(&dead).await;
     for k in [1, 10, 120, 500] {
-        for v2 in [false, true] {
-            let (hits, batches) =
-                counted_search(&fixture, v2, k, TextSearchScope::Unrestricted).await;
-            assert!(hits.unwrap().is_empty(), "k={k} v2={v2}");
-            assert_eq!(batches.iter().sum::<usize>(), 120, "k={k} v2={v2}");
-        }
+        let (hits, batches) = counted_search(&fixture, k, TextSearchScope::Unrestricted).await;
+        assert!(hits.unwrap().is_empty(), "k={k}");
+        assert_eq!(batches.iter().sum::<usize>(), 120, "k={k}");
     }
 }
 
@@ -894,7 +819,7 @@ async fn served_hit_markers_fail_closed_with_the_eager_errors() {
             None => fixture.db.delete(&key).await.map(drop),
         }
         .unwrap();
-        let (served, _) = counted_search(&fixture, true, 16, TextSearchScope::Unrestricted).await;
+        let (served, _) = counted_search(&fixture, 16, TextSearchScope::Unrestricted).await;
         let served = served.expect_err("the damaged marker belongs to a served hit");
         let point = serving::load_active_entity_state(&fixture.db, &fixture.root, worst)
             .await
@@ -906,10 +831,8 @@ async fn served_hit_markers_fail_closed_with_the_eager_errors() {
                 HelixDbError::IndexCatalogCorruption(reason) if reason == expected
             ));
         }
-        let (unserved, _) = counted_search(&fixture, true, 15, TextSearchScope::Unrestricted).await;
+        let (unserved, _) = counted_search(&fixture, 15, TextSearchScope::Unrestricted).await;
         assert_eq!(unserved.unwrap(), hits[..15]);
-        let (legacy, _) = counted_search(&fixture, false, 16, TextSearchScope::Unrestricted).await;
-        assert_eq!(legacy.unwrap(), hits);
         fixture
             .db
             .put(
@@ -925,7 +848,7 @@ async fn served_hit_markers_fail_closed_with_the_eager_errors() {
     }
 }
 
-/// A V2 candidate without a state row fails the search with the eager
+/// A candidate without a state row fails the search with the eager
 /// search's error once it is resolved, served or not. One ranked below every
 /// resolved batch is never read, so its missing row goes unreported, although
 /// the eager search read it as one of its split's top `k`.
@@ -959,8 +882,7 @@ async fn missing_v2_state_fails_only_when_its_candidate_is_resolved() {
         let key = state_key(&fixture.authority, ranked[position].entity_id);
         let state = fixture.db.get(&key).await.unwrap().expect("state row");
         fixture.db.delete(&key).await.unwrap();
-        let (result, batches) =
-            counted_search(&fixture, true, 10, TextSearchScope::Unrestricted).await;
+        let (result, batches) = counted_search(&fixture, 10, TextSearchScope::Unrestricted).await;
         assert_eq!(batches, [64], "position {position}");
         if resolved {
             assert!(
@@ -977,7 +899,7 @@ async fn missing_v2_state_fails_only_when_its_candidate_is_resolved() {
     }
 }
 
-/// A V2 search whose served hit fails marker validation is not successful,
+/// A search whose served hit fails marker validation is not successful,
 /// so it records no split demand: only a split's second successful search
 /// admits it to the disk tier.
 #[tokio::test]
@@ -1003,12 +925,12 @@ async fn failed_marker_validation_records_no_split_demand() {
         .unwrap(),
     );
     let search = || {
-        search_manifest_with_state_source(
+        search_manifest_with_v2_live_state_scoped_and_scope(
             &fixture.db,
             TextSearchRuntime::new(&fixture.store, DB_PATH, Some(&cache)),
+            &fixture.root,
             &fixture.manifest,
-            TextLiveStateSource::V2(&fixture.root),
-            Some(&fixture.statistics),
+            &fixture.statistics,
             TextSearchRequest::new(QUERY, 1, TextSearchScope::Unrestricted),
         )
     };
@@ -1054,12 +976,12 @@ async fn failed_marker_validation_records_no_split_demand() {
 #[tokio::test]
 async fn live_copies_of_an_entity_merge_or_fail_on_different_scores() {
     let model = Model {
-        splits: vec![vec![(1, 1, 0), (2, 1, 2)], vec![(1, 1, 0), (2, 2, 3)]],
-        states: BTreeMap::from([(1, ModelState::Live(1)), (2, ModelState::Missing)]),
+        splits: vec![vec![(1, 1, 0), (2, 1, 2)], vec![(1, 1, 0), (2, 1, 3)]],
+        states: BTreeMap::from([(1, ModelState::Live(1)), (2, ModelState::Live(1))]),
         restricted: None,
     };
     let fixture = Fixture::new(&model).await;
-    let (merged, batches) = counted_search(&fixture, false, 1, TextSearchScope::Unrestricted).await;
+    let (merged, batches) = counted_search(&fixture, 1, TextSearchScope::Unrestricted).await;
     assert_eq!(
         merged
             .unwrap()
@@ -1069,10 +991,31 @@ async fn live_copies_of_an_entity_merge_or_fail_on_different_scores() {
         [1]
     );
     assert_eq!(batches, [1], "both copies of entity 1 share one state read");
-    let (conflict, _) = counted_search(&fixture, false, 2, TextSearchScope::Unrestricted).await;
+    let (conflict, _) = counted_search(&fixture, 2, TextSearchScope::Unrestricted).await;
     assert!(matches!(
         conflict,
         Err(HelixDbError::IndexCatalogCorruption(reason))
             if reason == "duplicate live text versions have different BM25 score bits"
     ));
+}
+
+/// A restricted search that meets a stale version of its only candidate
+/// first is searched again in the same split until the live version is
+/// served.
+#[tokio::test]
+async fn restricted_search_refills_past_a_stale_version_in_the_same_split() {
+    let model = Model {
+        splits: vec![vec![(1, 1, 0), (1, 2, 3)]],
+        states: BTreeMap::from([(1, ModelState::Live(2))]),
+        restricted: Some(BTreeSet::from([1])),
+    };
+    let fixture = Fixture::new(&model).await;
+    let (hits, _) = counted_search(&fixture, 1, model.scope()).await;
+    assert_eq!(
+        hits.unwrap()
+            .into_iter()
+            .map(|hit| hit.entity_id)
+            .collect::<Vec<_>>(),
+        [1]
+    );
 }

@@ -97,11 +97,9 @@ impl<'db> ExecutionContext<'db> {
                 limit,
             } => {
                 let keyspace = *keyspace;
-                let mut physical_prefix = element_prefix(keyspace);
-                physical_prefix.extend_from_slice(prefix.as_ref());
                 let ids = self
                     .scan_raw_prefix_limited(
-                        Bytes::from(physical_prefix),
+                        physical_element_rows(keyspace).key(prefix.as_ref()),
                         limit.map(|limit| limit.get()),
                     )
                     .await?
@@ -120,8 +118,8 @@ impl<'db> ExecutionContext<'db> {
     ) -> Result<Vec<u64>> {
         Ok(self
             .scan_raw_range_limited(
-                Bytes::from(element_prefix(keyspace)),
-                Bytes::from(element_prefix_end(keyspace)),
+                physical_element_rows(keyspace).start(),
+                physical_element_rows(keyspace).end(),
                 limit.map(|limit| limit.get()),
             )
             .await?
@@ -160,21 +158,13 @@ pub(in crate::execution::interpreter) fn physical_element_key(
     (keyspace, id, physical)
 }
 
-pub(in crate::execution::interpreter) fn element_prefix(
+/// The physical keyspace that holds the planner keyspace's rows.
+pub(in crate::execution::interpreter) const fn physical_element_rows(
     keyspace: exec::ElementKeyspace,
-) -> Vec<u8> {
+) -> keys::ElementRows {
     match keyspace {
-        exec::ElementKeyspace::NodeProperty => vec![keys::KeyPrefix::NodeProperty.as_u8()],
-        exec::ElementKeyspace::EdgeEndpoints => vec![keys::KeyPrefix::EdgeEndpoints.as_u8()],
-    }
-}
-
-pub(in crate::execution::interpreter) fn element_prefix_end(
-    keyspace: exec::ElementKeyspace,
-) -> Vec<u8> {
-    match keyspace {
-        exec::ElementKeyspace::NodeProperty => vec![keys::KeyPrefix::PropertyIndex.as_u8()],
-        exec::ElementKeyspace::EdgeEndpoints => vec![keys::KeyPrefix::EdgePairIndex.as_u8()],
+        exec::ElementKeyspace::NodeProperty => keys::ElementRows::NodeProperties,
+        exec::ElementKeyspace::EdgeEndpoints => keys::ElementRows::EdgeEndpoints,
     }
 }
 
@@ -183,29 +173,18 @@ pub(in crate::execution::interpreter) fn element_range_bounds(
     start: &exec::KvKeyBound,
     end: &exec::KvKeyBound,
 ) -> (Bytes, Bytes) {
+    let rows = physical_element_rows(keyspace);
     let start = match start {
-        exec::KvKeyBound::Unbounded => Bytes::from(element_prefix(keyspace)),
-        exec::KvKeyBound::Included(key) => Bytes::from(element_bound_key(keyspace, key)),
-        exec::KvKeyBound::Excluded(key) => Bytes::from(element_bound_key_after(keyspace, key)),
+        exec::KvKeyBound::Unbounded => rows.start(),
+        exec::KvKeyBound::Included(key) => rows.key(key.bytes()),
+        exec::KvKeyBound::Excluded(key) => rows.key_after(key.bytes()),
     };
     let end = match end {
-        exec::KvKeyBound::Unbounded => Bytes::from(element_prefix_end(keyspace)),
-        exec::KvKeyBound::Included(key) => Bytes::from(element_bound_key_after(keyspace, key)),
-        exec::KvKeyBound::Excluded(key) => Bytes::from(element_bound_key(keyspace, key)),
+        exec::KvKeyBound::Unbounded => rows.end(),
+        exec::KvKeyBound::Included(key) => rows.key_after(key.bytes()),
+        exec::KvKeyBound::Excluded(key) => rows.key(key.bytes()),
     };
     (start, end)
-}
-
-fn element_bound_key(keyspace: exec::ElementKeyspace, key: &exec::KvBoundKey) -> Vec<u8> {
-    let mut bytes = element_prefix(keyspace);
-    bytes.extend_from_slice(key.bytes());
-    bytes
-}
-
-fn element_bound_key_after(keyspace: exec::ElementKeyspace, key: &exec::KvBoundKey) -> Vec<u8> {
-    let mut bytes = element_bound_key(keyspace, key);
-    bytes.push(0xFF);
-    bytes
 }
 
 pub(in crate::execution::interpreter) fn parse_element_id(
