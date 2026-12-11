@@ -95,6 +95,8 @@ Only one migrator per `--state-key` writes at a time. A lease stored next to the
 
 ## Cut over
 
+These steps apply to a migration with CDC. For an offline migration with `--no-cdc`, see [Offline cutover](#offline-cutover).
+
 1. Wait until the progress log shows `cdc_caught_up=true`.
 2. Set Neo4j read-only:
 
@@ -107,6 +109,16 @@ Only one migrator per `--state-key` writes at a time. A lease stored next to the
 5. Run `helix-neo4j-migrate finalize`. It waits for the mirrored index builds, then makes mirrored uniqueness constraints unique. During replay they are non-unique indexes, because one Neo4j transaction can move a unique value between nodes. You can rerun `finalize` safely.
 6. Point your application at Helix. Keep Neo4j read-only as the rollback.
 
+### Offline cutover
+
+With `--no-cdc`, the checkpoint has no CDC cursor, so `status` reports `pending_cdc_events` as `null` and the migrator ignores `--follow`.
+
+1. Keep Neo4j unchanged for the whole run.
+2. Wait for `run` to exit `0`. It exits once the snapshot is done and every mirrored index build has finished.
+3. Run `helix-neo4j-migrate verify --full`, or `verify --sample N` on very large graphs.
+4. Run `helix-neo4j-migrate finalize`.
+5. Point your application at Helix.
+
 At any time, `helix-neo4j-migrate status` prints the checkpoint, the lease owner, dead letters, and pending events.
 
 ## How Neo4j maps to Helix
@@ -114,7 +126,7 @@ At any time, `helix-neo4j-migrate status` prints the checkpoint, the lease owner
 | Neo4j | Helix |
 | --- | --- |
 | Node | Node under one label, with `_neo4j_id` set to the Neo4j `elementId` (unique index per label) |
-| Several labels | The first `--label-priority` match, otherwise the alphabetically first label. All labels are stored in `_neo4j_labels`. |
+| Several labels | The first `--label-priority` match, then the first label that has a single-property uniqueness constraint in Neo4j, otherwise the alphabetically first label. All labels are stored in `_neo4j_labels`. |
 | Node without labels | Node under the `--unlabeled-label` label (default `Node`) |
 | Relationship | Edge of the same type, with `_neo4j_id` set to the `elementId` (edge equality index) |
 | Property a Neo4j vector index covers, or a `--vector-properties` entry | Compact `f32_array` |
@@ -123,6 +135,8 @@ At any time, `helix-neo4j-migrate status` prints the checkpoint, the lease owner
 | `Time`, `LocalTime`, `Duration` | ISO-8601 string |
 | `Point` | `{srid, x, y[, z]}` object |
 | Uniqueness, range, vector, and fulltext indexes | Unique equality, equality, vector, and text indexes, built after the catch-up |
+
+The migrator mirrors only single-property uniqueness constraints and range indexes. It skips composite ones, so Helix doesn't enforce a composite uniqueness constraint after `finalize`. A mirrored node index covers only nodes stored under that label in Helix, so it doesn't cover nodes that carry the indexed label only as a secondary label.
 
 If a node's primary label changes in Neo4j, the migrator re-creates the node under the new label together with its relationships, because Helix labels are immutable. The label policy and vector settings are stored in the checkpoint, so resumed runs and `verify` convert exactly as the first run did.
 
