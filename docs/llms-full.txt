@@ -1078,11 +1078,12 @@ When moving a document would cut someone off, Foundry lists who and asks first.
 
 Page type: Reference
 
-Foundry reads fourteen kinds of source, and takes data your apps and agents send to an
+Foundry reads thirty kinds of source, and takes data your apps and agents send to an
 [API source](/foundry/data/api-sources). Apps sync every table their credential can
-read; databases and Amazon S3 sync the tables you choose. Granola, Slack, Notion and
-Google Workspace also keep text as [documents](/foundry/data/documents) in sets of their
-own, which loads read with AI models. Every credential only needs read access, and
+read; databases, warehouses and Amazon S3 sync the tables you choose. Granola, Slack,
+Notion, Google Workspace, Attio, HubSpot, Atlassian, Microsoft 365 and SharePoint Server
+also keep text as [documents](/foundry/data/documents) in sets of their own, which loads
+read with AI models. Every credential only needs read access, and
 every plan offers every kind: plans differ in
 [how often they sync](/foundry/data/connect-data#syncs-on-a-schedule).
 
@@ -1099,9 +1100,26 @@ every plan offers every kind: plans differ in
 | [Notion](#notion) | Internal integration secret (`ntn_`) | Pages, databases and people, each page kept as a document too |
 | [Google Workspace](#google-workspace) | Service account JSON key with domain-wide delegation | Drive files, calendars, events and people; Google Docs, meeting transcripts and PDFs kept as documents too |
 | [Databuddy](#databuddy) | API key (`dbdy_`) | Websites' daily metrics, pages, referrers, custom events, sessions and visitors |
+| [Attio](#attio) | Sign in with Attio, or an access token | Records of every object, lists, notes and tasks, notes kept as documents too |
+| [HubSpot](#hubspot) | Sign in with HubSpot, or a service key or private app token (`pat-`) | Contacts, companies, deals, tickets, activities and custom objects, with activities kept as documents too |
+| [Salesforce](#salesforce) | An External Client App's consumer key and secret | Accounts, contacts, opportunities, cases and custom objects |
+| [Atlassian](#atlassian) | API token and the account's email | Jira projects, issues and comments, and Confluence pages, kept as documents too |
+| [Microsoft 365](#microsoft-365) | An Entra app's client secret | SharePoint and OneDrive files, lists, people and groups, with files kept as documents too |
+| [Microsoft Teams](#microsoft-teams) | The Microsoft 365 app, and the Teams package | Channels, messages and replies, kept as documents too |
+| [Power BI](#power-bi) | An Entra app's client secret | Semantic models' tables and measures |
 | [PostgreSQL](#postgresql) | Database user and password | The tables you choose |
 | [MySQL](#mysql) | Database user and password | The tables you choose |
+| [SQL Server](#sql-server) | Database user and password | The tables you choose |
+| [Snowflake](#snowflake) | Service user and key pair | The tables you choose |
+| [BigQuery](#bigquery) | Service account JSON key | The tables you choose |
+| [ClickHouse](#clickhouse) | Database user and password | The tables you choose |
+| [MongoDB](#mongodb) | Connection string | The collections you choose |
+| [Oracle](#oracle) | Database user and password | The tables you choose |
+| [Amazon Redshift](#amazon-redshift) | Database user and password, or an IAM role | The tables you choose |
+| [Databricks](#databricks) | Service principal, or a personal access token (`dapi`) | The tables you choose |
+| [SAP HANA](#sap-hana) | Database user and password | The tables you choose |
 | [Amazon S3](#amazon-s3) | IAM role, or an access key | Parquet, JSON and CSV files as tables |
+| [SharePoint Server](#sharepoint-server) | None: your Helix Gateway pushes | Document libraries, kept as documents too |
 | [API source](/foundry/data/api-sources) | None: senders use send tokens | The pieces your apps and agents send |
 
 ## Stripe
@@ -1303,6 +1321,164 @@ ones to sync. Databuddy shows the key once.
 Syncs `websites`, and `daily_metrics`, `pages`, `referrers`, `custom_events`, `sessions`
 and `profiles` for each website over the days of history.
 
+## Attio
+
+When the form offers **Connect with Attio**, select it and authorize Helix Foundry. Only
+an admin of the Attio workspace can authorize it. An access token works instead:
+
+In Attio, open **Workspace settings** → **Developers** and select **New access
+token**. Only a workspace admin can. Name it "Helix Foundry" and give it **Read** on
+**Records**, **Object configuration**, **List entries**, **List configuration**,
+**Notes**, **Tasks** and **User management**. A table whose scope the token lacks isn't
+read. Attio tokens don't expire.
+
+Syncs `workspace_members`, `objects`, `lists`, `notes`, `tasks`, `task_assignees` and
+`task_records`, a table per object named after its slug, and a `list_<slug>` table per
+list. Each note is also kept as a Markdown document in the connection's **Notes** set.
+
+Every sync reads the whole workspace, so Attio syncs at most once a day on every plan:
+Attio's rate limits are shared by every app the workspace connects.
+
+## HubSpot
+
+When the form offers **Connect with HubSpot**, select it and authorize Helix Foundry. A
+service key works instead: in HubSpot, open **Development** → **Keys** → **Service
+keys** and create one named "Helix Foundry". An existing private app's access token
+(`pat-…`) works too. Give it these read scopes:
+
+```text
+crm.objects.contacts.read crm.objects.companies.read crm.objects.deals.read
+crm.objects.tickets.read crm.objects.owners.read sales-email-read
+crm.objects.products.read crm.objects.line_items.read crm.objects.quotes.read
+crm.schemas.custom.read crm.objects.custom.read
+```
+
+Notes, calls, meetings and tasks are read with the contacts scope; emails also need
+`sales-email-read`.
+
+Syncs `contacts`, `companies`, `deals`, `tickets`, `tasks`, `notes`, `emails`, `calls`,
+`meetings`, `products`, `line_items`, `quotes`, `owners`, `pipelines` and
+`pipeline_stages`, a table per custom object (custom objects need HubSpot Enterprise),
+and the associations between them, such as `contact_companies` and `deal_contacts`.
+Notes, emails, calls and meetings are also kept as documents, in sets of those names.
+
+On Pro and Max, syncs read only the records and associations that changed since the
+last sync; owners and pipelines are read in full.
+
+## Salesforce
+
+Foundry reads as an integration user through an External Client App with the client
+credentials flow. There is no sign-in.
+
+1. Create a user with the **Salesforce Integration** licence, the **Minimum Access - API
+   Only Integrations** profile and the **Salesforce API Integration** permission set
+   licence.
+2. Give it a permission set with **API Enabled** and, on each object to sync, **Read**,
+   **View All** and read access to its fields.
+3. Create an External Client App with the OAuth scope **Manage user data via APIs
+   (api)**, turn on **Enable Client Credentials Flow**, and set **Run As** to that user.
+
+| Field | Notes |
+| --- | --- |
+| My Domain URL | Required, such as `https://acme.my.salesforce.com`. |
+| Consumer key, Consumer secret | The External Client App's. |
+
+Syncs `Account`, `Contact`, `Lead`, `Opportunity`, `OpportunityContactRole`,
+`OpportunityLineItem`, `Case`, `CaseComment`, `User`, `Campaign`, `CampaignMember`,
+`Task`, `Event`, `Contract`, `Order`, `OrderItem`, `Product2`, `Pricebook2`,
+`PricebookEntry` and `Quote`, and every custom object (`…__c`) the user can query.
+
+On Pro and Max, syncs read only the records changed since the last sync, and the ones
+deleted. Each read leaves 10% of the org's daily API requests to your other
+integrations.
+
+## Atlassian
+
+Foundry reads Jira and Confluence Cloud with an API token and its account's email.
+Use an account that can browse only what Foundry should read; in Jira it also needs the
+**Browse users and groups** global permission. In your Atlassian account, open
+**Security** → **API tokens** and select **Create API token**, not **Create API token
+with scopes**. Tokens last at most a year.
+
+| Field | Notes |
+| --- | --- |
+| Site | Required, such as `https://acme.atlassian.net`. |
+| Account email, API token | The account's. |
+| Jira, Confluence | Both on by default. |
+| Jira projects, Confluence spaces | Optional: up to 100 keys, one per line. Blank reads every project or space the account can browse. |
+
+Syncs `projects`, `issues`, `issue_comments`, `issue_links` and `users` from Jira, and
+`spaces` and `pages` from Confluence. Each page is also kept as a document in the
+connection's **Pages** set.
+
+On Pro and Max, syncs read only the issues, comments, links and pages updated since the
+last sync. Deleted issues and archived pages drop out when Foundry next reads them in
+full, about once a day.
+
+## Microsoft 365
+
+Foundry reads SharePoint Online, OneDrive and Microsoft Teams with an app registration
+of your own in Microsoft Entra and its client secret. There is no sign-in.
+
+1. In the Entra admin center, register an app named "Helix Foundry" and add a client
+   secret.
+2. Add these Microsoft Graph application permissions and grant admin consent:
+   `Sites.Read.All` (or `Sites.Selected` when you list sites), `User.Read.All` and
+   `GroupMember.Read.All`, `Files.Read.All` with OneDrive on, and
+   `Team.ReadBasic.All` with Teams on.
+3. With `Sites.Selected`, a SharePoint admin grants the app `read` on each listed site.
+
+| Field | Notes |
+| --- | --- |
+| Directory (tenant) ID, Application (client) ID, Client secret value | The app's. |
+| Sites | Optional: one site address per line, up to 100. Blank reads every site, up to 2,000. |
+| OneDrive | Off by default. Reads every user's OneDrive. |
+| Microsoft Teams | Off by default. See [Microsoft Teams](#microsoft-teams). |
+
+Syncs `sites`, `drives`, `files`, `users`, `groups` and `group_members`, and each
+SharePoint list as a table of its own. Files are kept as documents in **Files** and
+**Text files** sets, and in **OneDrive** and **OneDrive text files** with OneDrive on.
+PDFs are kept up to 3 MiB; Office files up to 50 MiB are converted to PDF first.
+
+On Pro and Max, syncs read only the files that changed since the last sync; sites,
+lists, users and groups are read in full.
+
+## Microsoft Teams
+
+**Microsoft Teams** in **Add data** opens the Microsoft 365 form with Teams on. Teams
+needs the Microsoft 365 app above, and an app in Teams that reads the teams you add it
+to:
+
+1. Select **Download Teams package** and upload `helix-foundry-teams.zip` in the Teams
+   admin center.
+2. Add **Helix Foundry** to each team, and to each private or shared channel to read.
+   A team's owner may need to consent.
+
+Syncs `teams`, `team_members`, `channels`, `channel_members`, `messages` and
+`channel_days` for the last 90 days, and keeps each channel's days as documents in a
+**Teams conversations** set. Turning Teams on or off syncs the connection again in full.
+
+## Power BI
+
+Foundry runs DAX queries on your semantic models as a service principal: an app
+registration in Microsoft Entra with a client secret and no API permissions.
+
+1. Add the app to a security group.
+2. In the Fabric admin portal, turn on **Service principals can call Fabric public
+   APIs** for that group, and check that **Semantic Model Execute Queries REST API** is
+   on.
+3. Add the app to each workspace to read as a **Contributor**. A **Viewer** reads only
+   the models it has Build permission on, and not their measures' DAX.
+
+| Field | Notes |
+| --- | --- |
+| Directory (tenant) ID, Application (client) ID, Client secret value | The app's. |
+| Workspaces | Optional: blank reads every workspace the app is in. |
+
+Syncs each model's tables, named `<model>__<id>.<table>`, with `semantic_models` and
+`measures`. Models with row-level security can't be queried. Power BI has no change
+feed, so every sync reads every table in full, and syncs run at most once an hour.
+
 ## PostgreSQL
 
 Create a read-only user as an administrator, replacing the database name and password:
@@ -1330,6 +1506,14 @@ again.
 
 The same fields as PostgreSQL, with port `3306` and no schema: Foundry reads the
 database you name. Give the user `SELECT` on it only.
+
+## Hosted PostgreSQL and MySQL
+
+**Add data** also has cards for Supabase, Neon, Amazon RDS and Aurora, Google Cloud SQL
+and Azure Database. Each opens the PostgreSQL or MySQL form with that service's own
+guide: which host and port to use (Supabase's session pooler, Neon without pooling),
+which certificate to trust, and where to allow Helix's addresses. Foundry also
+recognizes these services, and PlanetScale, from the host you type.
 
 ## Amazon S3
 
@@ -1368,10 +1552,232 @@ The test lists each table with its format, files, size, columns and key, a previ
 its rows, and any file Foundry can't read. Choose the tables to sync; the form adds up
 their size, and a connection syncs at most 20 GiB.
 
+## SQL Server
+
+For SQL Server, Azure SQL Database, Azure SQL Managed Instance and Amazon RDS. Create a
+read-only login and user, replacing the database name and password:
+
+```sql
+CREATE LOGIN foundry_readonly WITH PASSWORD = 'choose-a-password';
+USE app;
+CREATE USER foundry_readonly FOR LOGIN foundry_readonly;
+GRANT SELECT ON SCHEMA::[dbo] TO foundry_readonly;
+```
+
+On Azure SQL Database, create a contained user in the database instead:
+`CREATE USER foundry_readonly WITH PASSWORD = '…'`, then the same `GRANT`.
+
+| Field | Default |
+| --- | --- |
+| Host, Database, Username, Password | Required. Give the TCP port, not a `host\instance` name. |
+| Port | `1433` (`3342` for a Managed Instance's public endpoint) |
+| Schema | `dbo` |
+| Encryption (under **Connection options**) | Require TLS with certificate verification, or no TLS but the login's. |
+| Cursor columns (under **Connection options**) | Optional: one table and its `rowversion` column per line, such as `orders rv`. |
+
+## Snowflake
+
+Foundry signs in as a service user with a key pair, and runs on a warehouse of its own.
+As an administrator, create an extra-small warehouse with `AUTO_SUSPEND = 60`, a role
+with `USAGE` on it, on the database and its schemas, and `SELECT` on their tables,
+including future, dynamic and Iceberg tables, and a user of `TYPE = SERVICE` with that
+role and your RSA public key.
+
+| Field | Notes |
+| --- | --- |
+| Account identifier | `orgname-account_name`. |
+| Username, Role | The service user, and optionally its role. |
+| Private key | Its unencrypted PKCS#8 private key, in PEM. |
+| Warehouse, Database | Required. |
+| Schemas | Optional: blank reads every schema the role can. |
+| Cursor columns | Optional: `SCHEMA.TABLE COLUMN`, one per line. The table needs a declared primary key. |
+
+Every read spends warehouse credits. A connection that reads any table in full syncs at
+most every 6 hours.
+
+## BigQuery
+
+Create a service account and a JSON key for it. Give it **BigQuery Job User** on the
+project, and **BigQuery Data Viewer** on each dataset to read, or on the project for
+every dataset. An organization policy may block key creation.
+
+| Field | Notes |
+| --- | --- |
+| Service account JSON key | Required. |
+| Project ID | Optional: the key's project by default. |
+| Datasets | Optional: blank reads every dataset the account can. |
+| Cursor columns | Optional: `dataset.table column`, a `TIMESTAMP`, `DATETIME`, `DATE` or `INT64` column. The table needs a primary key declared `NOT ENFORCED`. |
+
+BigQuery bills by the bytes a query scans, and the test reports what a full read
+scans. A table partitioned by its cursor column is read only from its recent
+partitions. Unless every chosen table has a cursor column, the connection syncs at most
+every 6 hours.
+
+## ClickHouse
+
+For ClickHouse and ClickHouse Cloud, over the HTTP interface. Create a read-only user:
+
+```sql
+CREATE USER foundry_reader IDENTIFIED BY 'choose-a-Long-password-1'
+  SETTINGS readonly = 2;
+GRANT SELECT ON analytics.* TO foundry_reader;
+```
+
+`readonly = 1` is refused.
+
+| Field | Notes |
+| --- | --- |
+| Host | A host name, or the Cloud service's HTTPS URL. |
+| Port | `8443` with TLS, `8123` without. |
+| Username, Password | Required. |
+| Databases | Optional: blank reads every database the user can. |
+| Key columns, Cursor columns (under **Connection options**) | Optional. |
+
+Views are read through their query, and a materialized view from its target table.
+Tables of a merging engine, such as `ReplacingMergeTree`, are read with `FINAL` and keyed
+by their sorting key. Other tables have no key, so they are read in full, unless you set
+key columns. Each sync wakes an idle Cloud service.
+
+## MongoDB
+
+For MongoDB and MongoDB Atlas. On Atlas, create a database user with
+`readAnyDatabase`, or `read` on each database. On your own server, create one in
+`admin` with `read` on each database and add `authSource=admin` to the connection
+string.
+
+| Field | Notes |
+| --- | --- |
+| Connection string | Required. Its password is taken out and stored apart. |
+| Password | Optional, if it isn't in the connection string. |
+| Databases | Optional: blank reads every database the user can. |
+| Cursor fields, Sample size (under **Connection options**) | Optional. Foundry samples 1,000 documents (100 to 10,000) for each collection's columns. |
+
+Each collection becomes a table keyed by `_id`. On Max, a replica set or sharded cluster
+(Atlas always is) is followed through change streams. On Pro, or on a standalone
+server, a collection with a cursor field reads only what changed. Otherwise every sync
+reads it in full.
+
+## Oracle
+
+For Oracle Database and Autonomous Database. Create a user with `CREATE SESSION`, then
+on 23ai and later `GRANT READ ANY TABLE ON SCHEMA app TO foundry`, or on earlier
+versions `READ` on each table. On Autonomous Database, add Helix's addresses to its
+access control list, turn off required mTLS and use port 1522.
+
+| Field | Notes |
+| --- | --- |
+| Host, Service name, Username, Password | Required. |
+| Port | `1521`; TCPS is often on `2484`. |
+| Schemas | Optional. |
+| Encryption (under **Connection options**) | TCPS with certificate verification, or no TLS: the password is never sent either way. |
+| Cursor columns (under **Connection options**) | Optional: `SCHEMA.TABLE` and a `DATE`, `TIMESTAMP` or `NUMBER` column. The table needs a primary key. |
+
+## Amazon Redshift
+
+For a provisioned cluster or a Serverless workgroup. Create a read-only user:
+
+```sql
+CREATE USER foundry_reader PASSWORD 'Choose-a-passw0rd';
+GRANT USAGE ON SCHEMA public TO foundry_reader;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO foundry_reader;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO foundry_reader;
+```
+
+Turn on **Publicly accessible** and allow port 5439 from Helix's addresses. Where Foundry
+offers it, an **IAM role** can sign in instead of a password, as with
+[Amazon S3](#amazon-s3); Redshift then reads as the database user `IAMR:<role name>`.
+Connections always use TLS, verified against Amazon's certificates.
+
+| Field | Notes |
+| --- | --- |
+| Endpoint | Pasting it fills the port and database. |
+| Database | Required. |
+| Schema | `public` by default. |
+| Username and Password, or Role ARN | As you chose under **Sign in**. |
+| Port, Cursor columns (under **Advanced**) | `5439`. A cursor column needs a declared primary key, and a timestamp cursor must hold UTC. |
+
+Serverless bills full reads as compute.
+
+## Databricks
+
+Foundry reads Unity Catalog tables through a SQL warehouse, as a service principal
+(OAuth, recommended) or with a personal access token (`dapi…`). Either needs the `sql`
+scope with **Read + Restricted query** access, **Can use** on the warehouse, and:
+
+```sql
+GRANT USE CATALOG ON CATALOG `main` TO `<principal>`;
+GRANT USE SCHEMA ON CATALOG `main` TO `<principal>`;
+GRANT SELECT ON CATALOG `main` TO `<principal>`;
+```
+
+| Field | Notes |
+| --- | --- |
+| Workspace URL, SQL warehouse ID | Required. The ID or the warehouse's HTTP path. |
+| Client ID and OAuth secret, or token | As you chose under **Sign in with**. |
+| Catalogs | Required. |
+| Schemas | Optional. |
+| Cursor columns | Optional: `catalog.schema.table column`. The table needs a primary key. |
+
+A stopped warehouse is started, and reads spend DBUs. Unless every chosen table has a
+cursor column, the connection syncs at most every 6 hours.
+
+## SAP HANA
+
+For SAP HANA and SAP HANA Cloud. Create a user that never has to change its password,
+and grant it `SELECT` on each schema to read:
+
+```sql
+CREATE USER FOUNDRY PASSWORD "Choose-a-password1" NO FORCE_FIRST_PASSWORD_CHANGE;
+ALTER USER FOUNDRY DISABLE PASSWORD LIFETIME;
+GRANT SELECT ON SCHEMA SALES TO FOUNDRY;
+```
+
+For an HDI container, grant through its `GRANT_CONTAINER_SCHEMA_PRIVILEGES` procedure.
+On HANA Cloud, copy the host from **Copy SQL Endpoint** and allow Helix's addresses
+under **Allow specific IP addresses and IP ranges (in addition to BTP)**.
+
+| Field | Notes |
+| --- | --- |
+| Host, Username, Password | Required. |
+| Port | `443` for HANA Cloud; on premises, the tenant's SQL port `3<instance>15`. |
+| Schemas | Optional: blank reads every schema but SAP's own. |
+| Encryption (under **Connection options**) | TLS is required for HANA Cloud. |
+| Cursor columns (under **Connection options**) | Optional: a timestamp, integer, ABAP timestamp or `NVARCHAR(8)` date column. The table needs a primary key. |
+
+## Tables you choose
+
+After the test of a database or warehouse, choose the tables to sync. They are named
+after their schema, dataset or database where the source has several, such as
+`SALES.ORDERS`. Views are not synced, except as ClickHouse and Databricks say above.
+
+On Pro and Max, a table with a cursor column, a column that grows whenever a row
+changes, reads only the rows changed since the last sync. Without one, every sync reads
+the table in full. Rows deleted since are found when Foundry next reads the table in
+full, about once a day.
+
+## SharePoint Server
+
+Foundry reads document libraries on SharePoint Server 2016, 2019 and Subscription
+Edition through a Helix Gateway that you run beside the farm. Foundry never connects to
+the farm: the gateway pushes documents to it, every 15 minutes. The connection has no
+credential, only a name and a description. Ask your Helix contact for the gateway and
+its setup guide. Then:
+
+1. Add the Microsoft Graph application permissions `User.Read.All` and
+   `GroupMember.Read.All` to the gateway's Entra app, with admin consent.
+2. Give the gateway's service account a **Full Read** user policy.
+3. Allow outbound HTTPS to the ingest host the form shows,
+   `login.microsoftonline.com` and `graph.microsoft.com`.
+4. Create a send token for the connection, put it and the key the form shows in the
+   gateway's settings, and restart the gateway. Then select **Turn on sync**.
+
+Syncs a `documents` table and a **Documents** set, up to 1,000 documents, about a
+minute after the gateway sends them. **Sync now** doesn't make the gateway push.
+
 ## Network access for databases
 
-Foundry connects to a database over the internet from Helix's network, so the
-database must accept connections from outside your network. If it only accepts known
+Foundry connects to a database or warehouse over the internet from Helix's network, so
+it must accept connections from outside your network. If it only accepts known
 addresses, allow the outbound addresses the form lists, and select **Copy** to copy
 them.
 
@@ -1385,7 +1791,7 @@ redirects.
 | Rows per table | 2,000,000, and 2 GiB. A larger table fails the sync: for a database, leave it out; for PostHog, shorten the event history. |
 | Size of an S3 connection's tables, per sync | 20 GiB. Choose fewer tables, or a narrower folder. |
 | Documents a connection keeps, per set | The newest 1,000 |
-| Scheduled syncs | Free daily, Pro hourly, Max every 15 minutes; PostHog daily on every plan |
+| Scheduled syncs | Free daily, Pro hourly, Max every 15 minutes; PostHog and Attio daily on every plan, Power BI at most hourly, and Snowflake, BigQuery and Databricks at most every 6 hours while they read a table in full |
 | One sync attempt | 2 hours |
 | Attempts per sync | 3 |
 | Syncs running per connection | 1 |
