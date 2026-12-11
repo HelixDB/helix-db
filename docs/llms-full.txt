@@ -1570,7 +1570,7 @@ and how it is read:
   documents in a set of the source's own, which loads read like any
   [document](/foundry/data/documents).
 
-A generation reads at most 50 tables and 20 document sets. A source read through
+A generation reads at most 200 tables and 20 document sets. A source read through
 structured mappings counts as one of the tables, and one read by entity extraction as one
 of the sets.
 
@@ -3873,7 +3873,7 @@ The limits Foundry applies, by area. Each guide explains what happens when you r
 | Limit | Value |
 | --- | --- |
 | Goal | 2,000 characters |
-| Tables per generation | 50: synced tables, table files and API sources read through structured mappings together |
+| Tables per generation | 200: synced tables, table files and API sources read through structured mappings together |
 | Document sets per generation | 20; each API source read by entity extraction counts as one |
 | Documents the agent reads | Up to 5 of the newest in each set |
 | Attempts per generation | 3 |
@@ -4221,7 +4221,7 @@ Find the message Foundry shows, then its cause and fix.
 | Retrying | An attempt failed for a passing reason and Foundry will try again; the page says why and when. Nothing to do. |
 | Failed | The generation failed for good. Open it from **Schema versions** and select **Try again** to reopen the form with the same goal, connectors and document sets; choosing fewer tables or a clearer goal helps. |
 | A generation reads at most 20 document sets | Untick a set to choose another. An API source read by entity extraction counts as a set. |
-| One generation covers at most 50 tables | Choose fewer connectors, sets or API sources: table files, and API sources read as tables, count as tables. |
+| One generation covers at most 200 tables | Choose fewer connectors, sets or API sources: table files, and API sources read as tables, count as tables. |
 | A workspace may start 10 ontology generations an hour | New generations are capped per workspace; version edits don't count. Try again later. |
 | Syncing… or Reading its files… you can continue once … | A connection you added is on its first sync, or an uploaded table file is still being read. Wait for it, or choose a source that's ready. |
 | … is used by …. Choose another. | A database holds one ontology. Choose another database, or create a new one. |
