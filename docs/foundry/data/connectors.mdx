@@ -675,6 +675,9 @@ GRANT SELECT ON CATALOG `main` TO `<principal>`;
 | Schemas | Optional. |
 | Cursor columns | Optional: `catalog.schema.table column`. The table needs a primary key. |
 
+Views, materialized views and streaming tables are listed with the tables and read like
+them. Metric views are not listed, since a plain `SELECT` cannot read them.
+
 A stopped warehouse is started, and reads spend DBUs. Unless every chosen table has a
 cursor column, the connection syncs at most every 6 hours.
 

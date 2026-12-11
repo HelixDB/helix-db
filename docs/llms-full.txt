@@ -1718,6 +1718,9 @@ GRANT SELECT ON CATALOG `main` TO `<principal>`;
 | Schemas | Optional. |
 | Cursor columns | Optional: `catalog.schema.table column`. The table needs a primary key. |
 
+Views, materialized views and streaming tables are listed with the tables and read like
+them. Metric views are not listed, since a plain `SELECT` cannot read them.
+
 A stopped warehouse is started, and reads spend DBUs. Unless every chosen table has a
 cursor column, the connection syncs at most every 6 hours.
 
@@ -4224,7 +4227,7 @@ The limits Foundry applies, by area. Each guide explains what happens when you r
 
 | Limit | Value |
 | --- | --- |
-| Scheduled syncs | Free once a day, Pro every hour, Max every 15 minutes; PostHog once a day on every plan |
+| Scheduled syncs | Free once a day, Pro every hour, Max every 15 minutes; PostHog and Attio once a day on every plan, Power BI at most every hour, and Snowflake, BigQuery and Databricks at most every 6 hours while they read a table in full |
 | Rows per table | 2,000,000, and 2 GiB |
 | One sync attempt | 2 hours |
 | Attempts per sync | 3 |
