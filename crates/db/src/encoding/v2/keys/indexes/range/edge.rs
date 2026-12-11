@@ -1,9 +1,11 @@
-//! Edge ordered secondary-index key codecs.
+//! Legacy v1 edge ordered secondary-index key codecs.
 //!
+//! Nothing writes these rows any more. Migrations retire the rows older
+//! stores hold and the merge operator still parses these keys to route them,
+//! so the layouts must stay byte-for-byte as those stores wrote them.
 //! Ascending values retain their UTF-8 bytes. Descending values invert bytes,
-//! escape embedded zeroes, and end with a fixed terminator. V2 generation
-//! entries reuse this value encoding through [`decode_range_value`], keeping
-//! ordering and validation identical across both physical namespaces.
+//! escape embedded zeroes, and end with a fixed terminator, as
+//! [`decode_range_value`] reads them.
 
 use crate::encoding::{
     error::EncodingError,
@@ -74,6 +76,7 @@ pub(crate) struct EdgeRangeIndexKey<'a> {
 }
 
 impl<'a> EdgeRangeIndexKey<'a> {
+    #[cfg(test)]
     pub fn new(
         edge_direction: EdgeDirection,
         range_direction: EdgeRangeIndexDirection,
@@ -102,20 +105,20 @@ impl<'a> EdgeRangeIndexKey<'a> {
         IndexPrefix::EdgeRange(self.range_direction, self.edge_direction)
     }
 
-    pub(crate) fn value(&self) -> &str {
-        self.value.as_ref()
-    }
-
     pub(crate) const fn property_hash(&self) -> &PropertyHash {
         &self.property_hash
     }
 
-    pub(crate) const fn edge_id(&self) -> EdgeId {
-        self.edge_id
+    /// The endpoint the row is filed under: the edge's source in the
+    /// outgoing index and its target in the incoming one.
+    #[cfg(test)]
+    pub(crate) const fn source(&self) -> NodeId {
+        self.source
     }
 
-    pub(crate) const fn range_direction(&self) -> EdgeRangeIndexDirection {
-        self.range_direction
+    #[cfg(test)]
+    pub(crate) const fn edge_id(&self) -> EdgeId {
+        self.edge_id
     }
 
     /// Parse the edge range key from a slice.
@@ -323,18 +326,17 @@ impl<'a> GlobalEdgeRangeIndexKey<'a> {
         IndexPrefix::GlobalEdgeRange(self.range_direction)
     }
 
-    pub(crate) fn value(&self) -> &str {
-        self.value.as_ref()
-    }
-
+    #[cfg(test)]
     pub(crate) const fn edge_id(&self) -> EdgeId {
         self.edge_id
     }
 
+    #[cfg(test)]
     pub(crate) const fn property_hash(&self) -> &PropertyHash {
         &self.property_hash
     }
 
+    #[cfg(test)]
     pub(crate) const fn direction(&self) -> RangeIndexDirection {
         self.range_direction
     }
@@ -564,7 +566,7 @@ mod tests {
         };
         assert_eq!(parsed.edge_id(), 11);
         assert_eq!(parsed.property_hash(), &PROP);
-        assert_eq!(parsed.range_direction(), EdgeRangeIndexDirection::Desc);
+        assert_eq!(parsed.range_direction, EdgeRangeIndexDirection::Desc);
         assert_eq!(
             DataKeyKind::parse_from_slice(&in_asc).unwrap(),
             DataKeyKind::PropertyIndex(PropertyIndexKey::EdgeRange(EdgeRangeIndexKey::new(

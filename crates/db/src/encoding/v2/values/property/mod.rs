@@ -14,7 +14,4 @@ pub(crate) mod write;
 
 pub use property::Property;
 pub use row::decode_properties;
-pub(crate) use row::{
-    datetime_millis_to_rfc3339, encode_index_partition_value, encode_properties,
-    sortable_i64_index_string,
-};
+pub(crate) use row::{datetime_millis_to_rfc3339, encode_index_partition_value, encode_properties};

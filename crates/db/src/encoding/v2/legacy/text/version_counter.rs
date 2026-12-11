@@ -1,11 +1,12 @@
 //! Retired text version-counter JSON number.
+//!
+//! No migration reads this row; only fixtures and the fuzz target decode it.
 
 use std::num::NonZeroU64;
 
 #[cfg(test)]
 use bytes::Bytes;
 
-#[allow(dead_code)]
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum LegacyTextVersionCounterError {
     #[error("legacy text version-counter JSON failed: {0}")]
@@ -23,7 +24,6 @@ pub(crate) fn encode_for_contract(
         .map_err(LegacyTextVersionCounterError::Json)
 }
 
-#[allow(dead_code)]
 pub(crate) fn decode(data: &[u8]) -> Result<NonZeroU64, LegacyTextVersionCounterError> {
     let version =
         serde_json::from_slice::<u64>(data).map_err(LegacyTextVersionCounterError::Json)?;

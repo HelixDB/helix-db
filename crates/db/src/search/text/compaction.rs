@@ -976,7 +976,7 @@ mod tests {
     #[test]
     fn stale_document_helpers_accept_empty_deletes_and_reject_invalid_overlays() {
         let definition = TextIndexDefinition::new_node("Doc", "body").unwrap();
-        let (index, fields) = super::super::create_ram_index(&definition).unwrap();
+        let (index, fields) = super::super::test_support::create_ram_index(&definition);
         let fields = DocumentIdentityFields {
             entity_id: fields.entity_id,
             logical_version: fields.logical_version,
@@ -1142,20 +1142,35 @@ mod tests {
         let reader = super::super::build_reader(&index).expect("build merged reader");
         assert_eq!(reader.searcher().num_docs(), 1);
 
-        let live_hits =
-            super::super::search_reader(&reader, fields, definition.analyzer(), "bob", 10)
-                .expect("search live doc");
+        let live_hits = super::super::test_support::search_reader(
+            &reader,
+            fields,
+            definition.analyzer(),
+            "bob",
+            10,
+        )
+        .expect("search live doc");
         assert_eq!(live_hits.len(), 1);
         assert_eq!(live_hits[0].entity_id, 1);
 
-        let stale_hits =
-            super::super::search_reader(&reader, fields, definition.analyzer(), "alice", 10)
-                .expect("search stale doc");
+        let stale_hits = super::super::test_support::search_reader(
+            &reader,
+            fields,
+            definition.analyzer(),
+            "alice",
+            10,
+        )
+        .expect("search stale doc");
         assert!(stale_hits.is_empty());
 
-        let deleted_hits =
-            super::super::search_reader(&reader, fields, definition.analyzer(), "vector", 10)
-                .expect("search deleted doc");
+        let deleted_hits = super::super::test_support::search_reader(
+            &reader,
+            fields,
+            definition.analyzer(),
+            "vector",
+            10,
+        )
+        .expect("search deleted doc");
         assert!(deleted_hits.is_empty());
     }
 
