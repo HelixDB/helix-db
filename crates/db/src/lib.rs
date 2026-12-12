@@ -23,6 +23,7 @@ mod allocation_testing;
 #[cfg(test)]
 mod test_isolation;
 
+pub mod backup;
 mod batch_reads;
 #[cfg(feature = "async-index-benchmark")]
 #[doc(hidden)]
@@ -434,6 +435,40 @@ pub enum HelixDbSource {
         /// The bucket and the service that holds it.
         bucket: ObjectStorageBucket,
     },
+    /// An object store the caller built: its own credentials, a wrapper, or a
+    /// test store.
+    ///
+    /// Writers advance GC boundary files as their settings say, so the store
+    /// must support conditional overwrites (`PutMode::Update`), as S3, GCS,
+    /// Azure and the in-memory store do. Opens get the general runtime
+    /// defaults, as [`Self::ObjectStorage`] does.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use db::{HelixDB, HelixDbSource};
+    /// use slatedb::object_store::{memory::InMemory, ObjectStore};
+    ///
+    /// # tokio_test::block_on(async {
+    /// let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    /// let source = || HelixDbSource::ObjectStore {
+    ///     database: "db".to_string(),
+    ///     store: Arc::clone(&store),
+    /// };
+    /// let writer = HelixDB::open(source()).await.unwrap();
+    /// writer.close().await.unwrap();
+    /// // The database lives in the caller's store, where a second handle finds it.
+    /// let reader = HelixDB::open_reader(source()).await.unwrap();
+    /// reader.close().await.unwrap();
+    /// assert!(source().telemetry_deployment_id().is_none());
+    /// # });
+    /// ```
+    ObjectStore {
+        /// Logical database path inside the store.
+        database: String,
+        /// The store that holds the database.
+        store: Arc<dyn ObjectStore>,
+    },
 }
 
 /// The bucket an [`HelixDbSource::ObjectStorage`] database lives in, and the
@@ -541,7 +576,10 @@ impl HelixDbSource {
                     ))
                 }
             },
-            Self::InMemory { .. } | Self::InMemoryToken { .. } | Self::Disk { .. } => None,
+            Self::InMemory { .. }
+            | Self::InMemoryToken { .. }
+            | Self::Disk { .. }
+            | Self::ObjectStore { .. } => None,
         }
     }
 
@@ -556,7 +594,7 @@ impl HelixDbSource {
                 DbConfig::embedded_default(EmbeddedStorageProfile::InMemory)
             }
             Self::Disk { .. } => DbConfig::embedded_default(EmbeddedStorageProfile::Disk),
-            Self::ObjectStorage { .. } => DbConfig::new(),
+            Self::ObjectStorage { .. } | Self::ObjectStore { .. } => DbConfig::new(),
         }
     }
 
@@ -566,9 +604,10 @@ impl HelixDbSource {
         // LocalFileSystem cannot advance GC boundary files: it has no conditional overwrite.
         let gc_boundary_files = match &self {
             Self::Disk { .. } => GcBoundaryFiles::Off,
-            Self::InMemory { .. } | Self::InMemoryToken { .. } | Self::ObjectStorage { .. } => {
-                GcBoundaryFiles::AsConfigured
-            }
+            Self::InMemory { .. }
+            | Self::InMemoryToken { .. }
+            | Self::ObjectStorage { .. }
+            | Self::ObjectStore { .. } => GcBoundaryFiles::AsConfigured,
         };
         let (path, object_store): (String, Arc<dyn ObjectStore>) = match self {
             Self::InMemory { database } => {
@@ -624,6 +663,7 @@ impl HelixDbSource {
                 };
                 (database, object_store)
             }
+            Self::ObjectStore { database, store } => (database, store),
         };
         Ok((path, object_store, gc_boundary_files))
     }
@@ -1695,7 +1735,7 @@ impl HelixDB {
         let slate_db_cache = build_slate_db_cache(config.cache().mode()).await?;
         log_stage("slatedb_cache_construction", stage_started);
         let write_runtime = write_runtime::WriteRuntime::start()?;
-        let settings = gc_boundary_files.writer_settings(&config);
+        let mut settings = gc_boundary_files.writer_settings(&config);
         let dropped = Arc::<index_lifecycle::dropped::Registry>::default();
         let compactor = index_lifecycle::dropped::compactor(
             &settings,
@@ -1704,12 +1744,30 @@ impl HelixDB {
             Arc::clone(&dropped),
         );
         let compaction_slots = index_lifecycle::dropped::compaction_slots(&settings);
+        // A filter needs its own collector builder, which SlateDB then prefers
+        // to the settings' collector options: move the options into the
+        // builder so the collector runs exactly as the settings say, and only
+        // when they enable one (SlateDB skips empty options the same way).
+        let gc_builder = config.gc_filter().and_then(|filter| {
+            let options = settings
+                .garbage_collector_options
+                .take_if(|options| !options.is_empty())?;
+            Some(
+                slatedb::GarbageCollectorBuilder::new(path.clone(), Arc::clone(&object_store))
+                    .with_options(options)
+                    .with_gc_filter(Arc::clone(filter)),
+            )
+        });
         let builder = Db::builder(path.clone(), Arc::clone(&object_store))
             .with_merge_operator(Arc::new(merge_operator::HelixMergeOperator::new()))
             .with_settings(settings)
             .with_write_runtime(write_runtime.handle());
-        let mut builder = match compactor {
+        let builder = match compactor {
             Some(compactor) => builder.with_compactor_builder(compactor),
+            None => builder,
+        };
+        let mut builder = match gc_builder {
+            Some(gc_builder) => builder.with_gc_builder(gc_builder),
             None => builder,
         };
         if let WriterOpenMode::Managed { writer_epoch, .. } = &open_mode {
