@@ -598,6 +598,57 @@ impl HelixDbSource {
         }
     }
 
+    /// The writer epoch this source's newest manifest records, read without
+    /// opening a handle: one LIST of the manifest directory and one GET.
+    ///
+    /// `None` until a writer first opens the database. The read writes
+    /// nothing, takes no fence and starts no background task, so it is safe
+    /// beside a live writer and on storage that needs a writer migration
+    /// before a handle can open. Epochs only grow, and a writer may open right
+    /// after the read, so the answer is a lower bound on the current epoch.
+    /// [`Self::InMemory`] builds a new store every time, so it always reads
+    /// `None`; share one in-memory store through [`Self::InMemoryToken`].
+    ///
+    /// ```
+    /// use std::num::NonZeroU64;
+    ///
+    /// use db::{DbConfig, HelixDB, HelixDbSource, ManagedWriterOpenIntent, ProcessLocalDatabaseToken};
+    ///
+    /// # tokio_test::block_on(async {
+    /// let token = ProcessLocalDatabaseToken::new("db").unwrap();
+    /// let source = || HelixDbSource::InMemoryToken { token: token.clone() };
+    /// assert_eq!(source().read_stored_writer_epoch().await.unwrap(), None);
+    ///
+    /// let epoch = NonZeroU64::new(7).unwrap();
+    /// let writer = HelixDB::open_managed_writer_with_config(
+    ///     source(),
+    ///     DbConfig::new(),
+    ///     epoch,
+    ///     ManagedWriterOpenIntent::Bootstrap,
+    /// )
+    /// .await
+    /// .unwrap();
+    /// assert_eq!(source().read_stored_writer_epoch().await.unwrap(), Some(epoch));
+    /// writer.close().await.unwrap();
+    /// # });
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Building the object store fails (a [`Self::Disk`] root that does not
+    /// exist, say), or the store refuses a request with a permanent error.
+    /// `SlateDB` retries transient store errors without limit, so against a
+    /// store that never recovers the call never returns: callers bound it with
+    /// a timeout.
+    pub async fn read_stored_writer_epoch(&self) -> Result<Option<NonZeroU64>> {
+        let (path, store, _) = self.clone().into_parts()?;
+        let manifest = slatedb::admin::Admin::builder(path, store)
+            .build()
+            .read_manifest(None)
+            .await?;
+        Ok(manifest.and_then(|manifest| NonZeroU64::new(manifest.writer_epoch())))
+    }
+
     /// The database path, its object store, and whether a writer's garbage
     /// collector may advance boundary files on that store.
     fn into_parts(self) -> Result<(String, Arc<dyn ObjectStore>, GcBoundaryFiles)> {
