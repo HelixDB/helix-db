@@ -257,3 +257,7 @@ pub async fn storage_version(read: &(impl DbReadOps + Sync)) -> Result<Option<St
         .await?
         .map(StorageVersion::of))
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/backup.rs"]
+mod tests;
