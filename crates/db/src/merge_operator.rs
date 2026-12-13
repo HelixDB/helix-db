@@ -10,32 +10,25 @@ use slatedb::{MergeOperator, MergeOperatorError, MergeResult};
 
 use crate::encoding::error::EncodingError;
 use crate::encoding::keys::scope::DataScope;
+#[cfg(test)]
+use crate::encoding::v2::keys::indexes::vector::KEY_KIND_LAYER0_VEC_KS;
 use crate::encoding::v2::keys::indexes::vector::{
-    KEY_KIND_LAYER0_VEC_KS, VECTOR_HOT_KEYSPACE_PREFIX,
+    VectorLayer0NeighborsKey, VECTOR_HOT_KEYSPACE_PREFIX,
 };
 use crate::encoding::v2::keys::indexes::{IndexPrefix, PropertyIndexKey};
 use crate::encoding::v2::keys::{DataKeyKind, KeyPrefix};
 use crate::encoding::v2::keys::{ManagedIndexKey as V2Key, ScopedKey as V2ScopedKey};
 use crate::encoding::v2::legacy::label_hash;
+use crate::encoding::v2::legacy::merge_operands;
 use crate::encoding::v2::values::indexes::operation_queue;
 use crate::encoding::v2::values::indexes::SecondaryEqualityValue;
 use crate::encoding::v2::values::{adjacency as edges, indexes::vector as vectors};
 use crate::encoding::v2::values::{BitmapMembershipDelta, SecondaryEqualityBitmapValue};
 use crate::encoding::NodeId;
 
-const EDGE_DELTA_MIN_LEN: usize = core::mem::size_of::<u8>();
-const EDGE_DELTA_NODE_LEN: usize = core::mem::size_of::<u8>() + core::mem::size_of::<NodeId>();
-const LAYER0_SIMHASH_LEN: usize = core::mem::size_of::<u8>() + core::mem::size_of::<u64>();
 const ADJACENCY_PREFIX: u8 = KeyPrefix::Adjacency.as_u8();
 const PROPERTY_INDEX_PREFIX: u8 = KeyPrefix::PropertyIndex.as_u8();
 const EDGE_PAIR_INDEX_PREFIX: u8 = KeyPrefix::EdgePairIndex.as_u8();
-const METADATA_PREFIX: u8 = KeyPrefix::Metadata.as_u8();
-const VECTOR_INDEX_ID_LEN: usize = core::mem::size_of::<u64>();
-const VECTOR_KIND_OFFSET: usize = core::mem::size_of::<u8>() + VECTOR_INDEX_ID_LEN;
-const VECTOR_LAYER0_KEY_LEN: usize = core::mem::size_of::<u8>()
-    + VECTOR_INDEX_ID_LEN
-    + core::mem::size_of::<u8>()
-    + size_of::<NodeId>();
 // Only a tenant envelope is ever stripped before dispatch: no unscoped key
 // can start with its prefix.
 const _: () = {
@@ -44,41 +37,9 @@ const _: () = {
         tenant != ADJACENCY_PREFIX
             && tenant != PROPERTY_INDEX_PREFIX
             && tenant != EDGE_PAIR_INDEX_PREFIX
-            && tenant != METADATA_PREFIX
             && tenant != VECTOR_HOT_KEYSPACE_PREFIX
     );
 };
-const BITMAP_DELTA_MAGIC: &[u8; 8] = b"HLXRBM1\0";
-const BITMAP_DELTA_OP_LEN: usize = core::mem::size_of::<u8>();
-const BITMAP_DELTA_ID_LEN: usize = core::mem::size_of::<u64>();
-const BITMAP_DELTA_LEN: usize =
-    BITMAP_DELTA_MAGIC.len() + BITMAP_DELTA_OP_LEN + BITMAP_DELTA_ID_LEN;
-const BITMAP_ADD: u8 = 0x00;
-
-#[cfg(any(test, feature = "fuzzing"))]
-pub(crate) fn encode_bitmap_add(id: u64) -> Bytes {
-    let mut bytes = Vec::with_capacity(BITMAP_DELTA_LEN);
-    bytes.extend_from_slice(BITMAP_DELTA_MAGIC);
-    bytes.push(BITMAP_ADD);
-    bytes.extend_from_slice(&id.to_be_bytes());
-    Bytes::from(bytes)
-}
-
-fn decode_bitmap_add(bytes: &[u8]) -> Option<u64> {
-    if bytes.len() != BITMAP_DELTA_LEN
-        || &bytes[0..BITMAP_DELTA_MAGIC.len()] != BITMAP_DELTA_MAGIC
-        || bytes[BITMAP_DELTA_MAGIC.len()] != BITMAP_ADD
-    {
-        return None;
-    }
-    Some(u64::from_be_bytes(
-        bytes[BITMAP_DELTA_MAGIC.len() + BITMAP_DELTA_OP_LEN
-            ..BITMAP_DELTA_MAGIC.len() + BITMAP_DELTA_OP_LEN + BITMAP_DELTA_ID_LEN]
-            .try_into()
-            .expect("validated bitmap delta has exactly eight id bytes"),
-    ))
-}
-
 /// How a bitmap row's stored value decodes, matching that row's readers.
 ///
 /// Only the stored row differs: operands always decode strictly, and a
@@ -122,7 +83,7 @@ struct BitmapMergeOperator {
 
 impl BitmapMergeOperator {
     fn decode_operand(bytes: &[u8]) -> Result<BitmapMembershipDelta, MergeOperatorError> {
-        if let Some(id) = decode_bitmap_add(bytes) {
+        if let Some(id) = merge_operands::decode_bitmap_add(bytes) {
             let mut delta = BitmapMembershipDelta::default();
             delta.add(id);
             return Ok(delta);
@@ -228,73 +189,10 @@ impl MergeOperator for BitmapMergeOperator {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EdgeDeltaOp {
-    AddOut,
-    RemoveOut,
-    AddIn,
-    RemoveIn,
-    ResetOut,
-}
-
-impl EdgeDeltaOp {
-    const fn from_byte(byte: u8) -> Option<Self> {
-        match byte {
-            0x00 => Some(Self::AddOut),
-            0x01 => Some(Self::RemoveOut),
-            0x02 => Some(Self::AddIn),
-            0x03 => Some(Self::RemoveIn),
-            0x04 => Some(Self::ResetOut),
-            _ => None,
-        }
-    }
-}
-
-fn decode_edge_delta(data: &[u8]) -> Option<(EdgeDeltaOp, NodeId)> {
-    if data.len() < EDGE_DELTA_MIN_LEN {
-        return None;
-    }
-    let op = EdgeDeltaOp::from_byte(data[0])?;
-    if op == EdgeDeltaOp::ResetOut {
-        return Some((op, 0));
-    }
-    if data.len() < EDGE_DELTA_NODE_LEN {
-        return None;
-    }
-    Some((
-        op,
-        NodeId::from_be_bytes(
-            data[EDGE_DELTA_MIN_LEN..EDGE_DELTA_MIN_LEN + core::mem::size_of::<NodeId>()]
-                .try_into()
-                .expect("edge delta node id slice is 8 bytes"),
-        ),
-    ))
-}
-
-fn is_edge_delta(data: &[u8]) -> bool {
-    data.first()
-        .is_some_and(|byte| EdgeDeltaOp::from_byte(*byte).is_some())
-}
-
 #[derive(Debug, Clone, Default)]
 struct EdgeMergeOperator;
 
 impl EdgeMergeOperator {
-    #[cfg(test)]
-    fn apply_delta(edges: &mut edges::Edges, op: EdgeDeltaOp, node_id: NodeId) {
-        match op {
-            EdgeDeltaOp::AddOut => edges.add_out(node_id),
-            EdgeDeltaOp::RemoveOut => {
-                edges.remove_out(node_id);
-            }
-            EdgeDeltaOp::AddIn => edges.add_in(node_id),
-            EdgeDeltaOp::RemoveIn => {
-                edges.remove_in(node_id);
-            }
-            EdgeDeltaOp::ResetOut => edges.nxts_out.clear(),
-        }
-    }
-
     fn decode_operand(
         operand: &[u8],
     ) -> Result<edges::AdjacencyMembershipDelta, MergeOperatorError> {
@@ -303,18 +201,18 @@ impl EdgeMergeOperator {
         {
             return Ok(delta);
         }
-        if let Some((op, node_id)) = decode_edge_delta(operand) {
+        if let Some(single) = merge_operands::EdgeDelta::decode(operand) {
             let mut delta = edges::AdjacencyMembershipDelta::default();
-            match op {
-                EdgeDeltaOp::AddOut => delta.add_out(node_id),
-                EdgeDeltaOp::RemoveOut => delta.remove_out(node_id),
-                EdgeDeltaOp::AddIn => delta.add_in(node_id),
-                EdgeDeltaOp::RemoveIn => delta.remove_in(node_id),
-                EdgeDeltaOp::ResetOut => delta.reset_out(),
+            match single {
+                merge_operands::EdgeDelta::AddOut(node_id) => delta.add_out(node_id),
+                merge_operands::EdgeDelta::RemoveOut(node_id) => delta.remove_out(node_id),
+                merge_operands::EdgeDelta::AddIn(node_id) => delta.add_in(node_id),
+                merge_operands::EdgeDelta::RemoveIn(node_id) => delta.remove_in(node_id),
+                merge_operands::EdgeDelta::ResetOut => delta.reset_out(),
             }
             return Ok(delta);
         }
-        if is_edge_delta(operand) {
+        if merge_operands::EdgeDelta::has_operation_byte(operand) {
             return Err(merge_decode_error("malformed adjacency delta"));
         }
         edges::decode_edges(operand)
@@ -340,7 +238,7 @@ impl MergeOperator for EdgeMergeOperator {
             delta.compose(&operand);
             return Ok(delta.encode());
         }
-        if is_edge_delta(&existing) {
+        if merge_operands::EdgeDelta::has_operation_byte(&existing) {
             let mut delta = Self::decode_operand(&existing)?;
             delta.compose(&operand);
             return Ok(delta.encode());
@@ -370,7 +268,7 @@ impl MergeOperator for EdgeMergeOperator {
             existing_delta.compose(&delta);
             return Ok(existing_delta.encode());
         }
-        if is_edge_delta(&existing) {
+        if merge_operands::EdgeDelta::has_operation_byte(&existing) {
             let mut existing_delta = Self::decode_operand(&existing)?;
             existing_delta.compose(&delta);
             return Ok(existing_delta.encode());
@@ -418,23 +316,6 @@ impl MergeOperator for EdgeMergeOperator {
     }
 }
 
-const LAYER0_SIMHASH_SET: u8 = 0x05;
-const LAYER0_SIMHASH_CLEAR: u8 = 0x06;
-
-fn decode_layer0_simhash_operand(data: &[u8]) -> Option<Option<u64>> {
-    match data.first().copied() {
-        Some(LAYER0_SIMHASH_SET) if data.len() == LAYER0_SIMHASH_LEN => {
-            Some(Some(u64::from_le_bytes(
-                data[EDGE_DELTA_MIN_LEN..EDGE_DELTA_MIN_LEN + core::mem::size_of::<u64>()]
-                    .try_into()
-                    .expect("simhash operand slice is 8 bytes"),
-            )))
-        }
-        Some(LAYER0_SIMHASH_CLEAR) if data.len() == EDGE_DELTA_MIN_LEN => Some(None),
-        _ => None,
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 struct Layer0State {
     neighbors: Vec<NodeId>,
@@ -445,30 +326,30 @@ struct Layer0State {
 struct Layer0NeighborMergeOperator;
 
 impl Layer0NeighborMergeOperator {
-    fn apply_delta(state: &mut Layer0State, op: EdgeDeltaOp, node_id: NodeId) {
-        match op {
-            EdgeDeltaOp::AddOut => {
+    fn apply_delta(state: &mut Layer0State, delta: merge_operands::EdgeDelta) {
+        match delta {
+            merge_operands::EdgeDelta::AddOut(node_id) => {
                 if let Err(index) = state.neighbors.binary_search(&node_id) {
                     state.neighbors.insert(index, node_id);
                 }
             }
-            EdgeDeltaOp::RemoveOut => {
+            merge_operands::EdgeDelta::RemoveOut(node_id) => {
                 if let Ok(index) = state.neighbors.binary_search(&node_id) {
                     state.neighbors.remove(index);
                 }
             }
-            EdgeDeltaOp::ResetOut => state.neighbors.clear(),
-            EdgeDeltaOp::AddIn | EdgeDeltaOp::RemoveIn => {}
+            merge_operands::EdgeDelta::ResetOut => state.neighbors.clear(),
+            merge_operands::EdgeDelta::AddIn(_) | merge_operands::EdgeDelta::RemoveIn(_) => {}
         }
     }
 
     fn apply_operand(state: &mut Layer0State, operand: &[u8]) -> Result<(), MergeOperatorError> {
-        if let Some(simhash_bits) = decode_layer0_simhash_operand(operand) {
+        if let Some(simhash_bits) = merge_operands::decode_layer0_simhash_operand(operand) {
             state.simhash_bits = simhash_bits;
             return Ok(());
         }
-        if let Some((op, node_id)) = decode_edge_delta(operand) {
-            Self::apply_delta(state, op, node_id);
+        if let Some(delta) = merge_operands::EdgeDelta::decode(operand) {
+            Self::apply_delta(state, delta);
             return Ok(());
         }
 
@@ -517,54 +398,6 @@ impl MergeOperator for Layer0NeighborMergeOperator {
             &state.neighbors,
             state.simhash_bits,
         ))
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-struct CounterMergeOperator;
-
-impl CounterMergeOperator {
-    fn decode(data: &[u8]) -> i64 {
-        data.get(0..core::mem::size_of::<i64>())
-            .and_then(|bytes| bytes.try_into().ok())
-            .map(i64::from_be_bytes)
-            .unwrap_or_default()
-    }
-
-    fn encode(value: i64) -> Bytes {
-        Bytes::copy_from_slice(&value.to_be_bytes())
-    }
-}
-
-impl MergeOperator for CounterMergeOperator {
-    fn merge(
-        &self,
-        _key: &Bytes,
-        existing_value: Option<Bytes>,
-        operand: Bytes,
-    ) -> Result<Bytes, MergeOperatorError> {
-        let existing = existing_value
-            .as_deref()
-            .map(Self::decode)
-            .unwrap_or_default();
-        let delta = Self::decode(&operand);
-        Ok(Self::encode((existing + delta).max(0)))
-    }
-
-    fn merge_batch(
-        &self,
-        _key: &Bytes,
-        existing_value: Option<Bytes>,
-        operands: &[Bytes],
-    ) -> Result<Bytes, MergeOperatorError> {
-        let mut total = existing_value
-            .as_deref()
-            .map(Self::decode)
-            .unwrap_or_default();
-        for operand in operands {
-            total += Self::decode(operand);
-        }
-        Ok(Self::encode(total.max(0)))
     }
 }
 
@@ -849,7 +682,6 @@ impl MembershipRow {
             MergeKeyType::Edge => Some(Self::Adjacency),
             MergeKeyType::Presence
             | MergeKeyType::Layer0
-            | MergeKeyType::Counter
             | MergeKeyType::OperationQueue
             | MergeKeyType::Other => None,
         }
@@ -884,7 +716,6 @@ pub(crate) struct HelixMergeOperator {
     /// Lifecycle-managed equality bitmaps and range presence rows.
     strict_bitmap: BitmapMergeOperator,
     layer0: Layer0NeighborMergeOperator,
-    counter: CounterMergeOperator,
     operation_queue: OperationQueueMergeOperator,
 }
 
@@ -899,7 +730,6 @@ impl Default for HelixMergeOperator {
                 base: BitmapBase::Strict,
             },
             layer0: Layer0NeighborMergeOperator,
-            counter: CounterMergeOperator,
             operation_queue: OperationQueueMergeOperator::default(),
         }
     }
@@ -920,12 +750,6 @@ impl HelixMergeOperator {
         }
     }
 
-    fn is_hnsw_layer0_key(key: &[u8]) -> bool {
-        key.len() == VECTOR_LAYER0_KEY_LEN
-            && key[0] == VECTOR_HOT_KEYSPACE_PREFIX
-            && key[VECTOR_KIND_OFFSET] == KEY_KIND_LAYER0_VEC_KS
-    }
-
     fn key_type(key: &[u8]) -> MergeKeyType {
         match V2Key::parse_data_from_slice(key) {
             Ok(V2Key::Data {
@@ -939,7 +763,7 @@ impl HelixMergeOperator {
             Ok(_) | Err(_) => {}
         }
         let logical = logical_key(key);
-        if Self::is_hnsw_layer0_key(logical) {
+        if VectorLayer0NeighborsKey::matches(logical) {
             return MergeKeyType::Layer0;
         }
         match logical.first().copied() {
@@ -975,7 +799,6 @@ impl HelixMergeOperator {
                     Ok(_) | Err(_) => MergeKeyType::Other,
                 }
             }
-            Some(prefix) if prefix == KeyPrefix::Metadata.as_u8() => MergeKeyType::Counter,
             _ => MergeKeyType::Other,
         }
     }
@@ -997,7 +820,6 @@ impl MergeOperator for HelixMergeOperator {
                 self.strict_bitmap.merge(key, existing_value, operand)
             }
             MergeKeyType::Layer0 => self.layer0.merge(key, existing_value, operand),
-            MergeKeyType::Counter => self.counter.merge(key, existing_value, operand),
             MergeKeyType::OperationQueue => {
                 self.operation_queue.merge(key, existing_value, operand)
             }
@@ -1020,7 +842,6 @@ impl MergeOperator for HelixMergeOperator {
                 .strict_bitmap
                 .merge_batch(key, existing_value, operands),
             MergeKeyType::Layer0 => self.layer0.merge_batch(key, existing_value, operands),
-            MergeKeyType::Counter => self.counter.merge_batch(key, existing_value, operands),
             MergeKeyType::OperationQueue => {
                 self.operation_queue
                     .merge_batch(key, existing_value, operands)
@@ -1052,10 +873,6 @@ impl MergeOperator for HelixMergeOperator {
                 .merge_batch_with_base(key, existing_value, operands),
             MergeKeyType::Layer0 => self
                 .layer0
-                .merge_batch(key, existing_value, operands)
-                .map(MergeResult::Value),
-            MergeKeyType::Counter => self
-                .counter
                 .merge_batch(key, existing_value, operands)
                 .map(MergeResult::Value),
             MergeKeyType::OperationQueue => {
@@ -1091,10 +908,6 @@ impl MergeOperator for HelixMergeOperator {
                 self.layer0
                     .validate_merge_with_base(key, existing_value, operands)
             }
-            MergeKeyType::Counter => {
-                self.counter
-                    .validate_merge_with_base(key, existing_value, operands)
-            }
             MergeKeyType::OperationQueue => {
                 self.operation_queue
                     .validate_merge_with_base(key, existing_value, operands)
@@ -1116,7 +929,6 @@ enum MergeKeyType {
     /// bitmap dispatch, but hold empty values and never receive merges.
     Presence,
     Layer0,
-    Counter,
     OperationQueue,
     Other,
 }
@@ -1134,7 +946,6 @@ fn logical_key(key: &[u8]) -> &[u8] {
                 logical.first().copied(),
                 Some(
                     ADJACENCY_PREFIX
-                        | METADATA_PREFIX
                         | VECTOR_HOT_KEYSPACE_PREFIX
                         | PROPERTY_INDEX_PREFIX
                         | EDGE_PAIR_INDEX_PREFIX
@@ -1174,12 +985,6 @@ mod tests {
         project_equality_value, EqualityValueProjection,
     };
     use crate::index_lifecycle::{IndexElementKind, IndexEntityId, IndexGenerationId, IndexId};
-
-    fn edge_delta(op: u8, node_id: NodeId) -> Bytes {
-        let mut bytes = vec![op];
-        bytes.extend_from_slice(&node_id.to_be_bytes());
-        Bytes::from(bytes)
-    }
 
     fn v4_bitmap_key(scope: DataScope) -> Bytes {
         let EqualityValueProjection::Indexed(value) = project_equality_value(
@@ -1228,9 +1033,9 @@ mod tests {
                 &key,
                 None,
                 &[
-                    edge_delta(0x00, 7),
-                    edge_delta(0x01, 5),
-                    edge_delta(0x00, 5),
+                    merge_operands::EdgeDelta::AddOut(7).encode(),
+                    merge_operands::EdgeDelta::RemoveOut(5).encode(),
+                    merge_operands::EdgeDelta::AddOut(5).encode(),
                 ],
             )
             .expect("merge succeeds");
@@ -1254,7 +1059,11 @@ mod tests {
             .merge_batch(
                 &key,
                 None,
-                &[base, encode_bitmap_add(42), encode_bitmap_add(42)],
+                &[
+                    base,
+                    merge_operands::encode_bitmap_add(42),
+                    merge_operands::encode_bitmap_add(42),
+                ],
             )
             .expect("bitmap operands merge");
         assert_eq!(decode_bitmap(merged), vec![41, 42]);
@@ -1442,7 +1251,7 @@ mod tests {
         let values = [
             portable_bitmap([1, 2]),
             bitmap_delta.encode(),
-            encode_bitmap_add(1),
+            merge_operands::encode_bitmap_add(1),
             edges::encode_edges(&edges),
             adjacency_delta.encode(),
             Bytes::new(),
@@ -1488,14 +1297,14 @@ mod tests {
                     (
                         key,
                         MembershipRow::Bitmap(BitmapBase::PortablePrefix),
-                        encode_bitmap_add(9),
+                        merge_operands::encode_bitmap_add(9),
                     )
                 });
             let rows = built_in.chain([
                 (
                     v4_bitmap_key(scope),
                     MembershipRow::Bitmap(BitmapBase::Strict),
-                    encode_bitmap_add(9),
+                    merge_operands::encode_bitmap_add(9),
                 ),
                 (
                     DataKey::Data {
@@ -1586,7 +1395,7 @@ mod tests {
         operand_delta.add(2);
         operand_delta.remove(3);
         let operands = [
-            encode_bitmap_add(9),
+            merge_operands::encode_bitmap_add(9),
             operand_delta.encode(),
             portable_bitmap([4, 5]),
         ];
@@ -1676,13 +1485,25 @@ mod tests {
             Bytes::new(),
         ] {
             assert!(operator
-                .merge_batch_with_base(&key, Some(malformed.clone()), &[encode_bitmap_add(1)])
+                .merge_batch_with_base(
+                    &key,
+                    Some(malformed.clone()),
+                    &[merge_operands::encode_bitmap_add(1)]
+                )
                 .is_err());
             assert!(operator
-                .merge(&key, Some(malformed.clone()), encode_bitmap_add(1))
+                .merge(
+                    &key,
+                    Some(malformed.clone()),
+                    merge_operands::encode_bitmap_add(1)
+                )
                 .is_err());
             assert!(operator
-                .validate_merge_with_base(&key, Some(malformed), &[encode_bitmap_add(1)])
+                .validate_merge_with_base(
+                    &key,
+                    Some(malformed),
+                    &[merge_operands::encode_bitmap_add(1)]
+                )
                 .is_err());
         }
         for operand in [
@@ -1804,20 +1625,24 @@ mod tests {
         let operator = HelixMergeOperator::new();
 
         let absent = operator
-            .merge(&key, None, encode_bitmap_add(8))
+            .merge(&key, None, merge_operands::encode_bitmap_add(8))
             .expect("absent-base bitmap merge succeeds");
         assert_eq!(decode_bitmap(absent), vec![8]);
 
         let existing = operator
-            .merge(&key, Some(portable_bitmap([1, 8])), encode_bitmap_add(13))
+            .merge(
+                &key,
+                Some(portable_bitmap([1, 8])),
+                merge_operands::encode_bitmap_add(13),
+            )
             .expect("existing-base bitmap merge succeeds");
         assert_eq!(decode_bitmap(existing), vec![1, 8, 13]);
 
         let operands = [
-            encode_bitmap_add(21),
+            merge_operands::encode_bitmap_add(21),
             portable_bitmap([3, 5]),
-            encode_bitmap_add(3),
-            encode_bitmap_add(21),
+            merge_operands::encode_bitmap_add(3),
+            merge_operands::encode_bitmap_add(21),
         ];
         let forward = operator
             .merge_batch(&key, Some(portable_bitmap([1, 3])), &operands)
@@ -1839,14 +1664,14 @@ mod tests {
             .merge(
                 &key,
                 Some(Bytes::from_static(b"not-roaring")),
-                encode_bitmap_add(1)
+                merge_operands::encode_bitmap_add(1)
             )
             .is_err());
         assert!(operator
             .merge(&key, Some(portable_bitmap([1])), Bytes::from_static(b"bad"))
             .is_err());
-        let mut malformed_delta = encode_bitmap_add(1).to_vec();
-        malformed_delta[BITMAP_DELTA_MAGIC.len()] = 0xFF;
+        let mut malformed_delta = merge_operands::encode_bitmap_add(1).to_vec();
+        malformed_delta[b"HLXRBM1\0".len()] = 0xFF;
         assert!(operator
             .merge_batch(
                 &key,
@@ -1861,14 +1686,14 @@ mod tests {
             .merge(
                 &key,
                 Some(Bytes::from(trailing_base.clone())),
-                encode_bitmap_add(2),
+                merge_operands::encode_bitmap_add(2),
             )
             .is_err());
         assert!(operator
             .merge_batch(
                 &key,
                 Some(Bytes::from(trailing_base)),
-                &[encode_bitmap_add(2)],
+                &[merge_operands::encode_bitmap_add(2)],
             )
             .is_err());
 
@@ -1927,7 +1752,14 @@ mod tests {
                 assert_eq!(key.first().copied(), Some(0xFD));
             }
             let merged = HelixMergeOperator::new()
-                .merge_batch(&key, None, &[encode_bitmap_add(5), encode_bitmap_add(8)])
+                .merge_batch(
+                    &key,
+                    None,
+                    &[
+                        merge_operands::encode_bitmap_add(5),
+                        merge_operands::encode_bitmap_add(8),
+                    ],
+                )
                 .unwrap();
             assert_eq!(decode_bitmap(merged), vec![5, 8]);
         }
@@ -2026,7 +1858,7 @@ mod tests {
         for id in 0..128 {
             let db = Arc::clone(&db);
             let key = key.clone();
-            tasks.spawn(async move { db.merge(&key, encode_bitmap_add(id)).await });
+            tasks.spawn(async move { db.merge(&key, merge_operands::encode_bitmap_add(id)).await });
         }
         while let Some(result) = tasks.join_next().await {
             result
@@ -2131,12 +1963,20 @@ mod tests {
         let operator = HelixMergeOperator::new();
 
         let left_then_right = operator
-            .merge(&key, Some(existing.clone()), encode_bitmap_add(42))
-            .and_then(|value| operator.merge(&key, Some(value), encode_bitmap_add(43)))
+            .merge(
+                &key,
+                Some(existing.clone()),
+                merge_operands::encode_bitmap_add(42),
+            )
+            .and_then(|value| {
+                operator.merge(&key, Some(value), merge_operands::encode_bitmap_add(43))
+            })
             .expect("left-then-right bitmap operands merge");
         let right_then_left = operator
-            .merge(&key, Some(existing), encode_bitmap_add(43))
-            .and_then(|value| operator.merge(&key, Some(value), encode_bitmap_add(42)))
+            .merge(&key, Some(existing), merge_operands::encode_bitmap_add(43))
+            .and_then(|value| {
+                operator.merge(&key, Some(value), merge_operands::encode_bitmap_add(42))
+            })
             .expect("right-then-left bitmap operands merge");
 
         let left_then_right = RoaringTreemap::deserialize_from(Cursor::new(left_then_right))
@@ -2154,13 +1994,16 @@ mod tests {
         key.push(KEY_KIND_LAYER0_VEC_KS);
         key.extend_from_slice(&3_u64.to_be_bytes());
         let operator = HelixMergeOperator::new();
-        let mut simhash = vec![LAYER0_SIMHASH_SET];
+        let mut simhash = vec![merge_operands::LAYER0_SIMHASH_SET];
         simhash.extend_from_slice(&0x0102_0304_0506_0708_u64.to_le_bytes());
         let merged = operator
             .merge_batch(
                 &Bytes::from(key),
                 None,
-                &[edge_delta(0x00, 7), Bytes::from(simhash)],
+                &[
+                    merge_operands::EdgeDelta::AddOut(7).encode(),
+                    Bytes::from(simhash),
+                ],
             )
             .expect("merge succeeds");
         assert_eq!(
@@ -2170,29 +2013,30 @@ mod tests {
     }
 
     #[test]
-    fn edge_delta_decoder_and_state_machine_cover_every_closed_operation() {
-        assert_eq!(decode_edge_delta(&[]), None);
-        assert_eq!(decode_edge_delta(&[0xFF]), None);
-        assert_eq!(decode_edge_delta(&[0x00]), None);
-        assert_eq!(decode_edge_delta(&[0x04]), Some((EdgeDeltaOp::ResetOut, 0)));
-        assert!(is_edge_delta(&[0x00]));
-        assert!(!is_edge_delta(&[]));
+    fn edge_operands_cover_every_closed_operation() {
+        assert!(EdgeMergeOperator::decode_operand(&[0x00]).is_err());
 
         let mut state = edges::Edges::new();
-        for (operation, node_id) in [
-            (EdgeDeltaOp::AddOut, 11),
-            (EdgeDeltaOp::AddIn, 12),
-            (EdgeDeltaOp::RemoveOut, 11),
-            (EdgeDeltaOp::RemoveIn, 12),
-        ] {
-            EdgeMergeOperator::apply_delta(&mut state, operation, node_id);
-        }
+        let apply = |state: &mut edges::Edges, delta: merge_operands::EdgeDelta| {
+            EdgeMergeOperator::decode_operand(&delta.encode())
+                .expect("a single-membership operand decodes")
+                .apply_to(state);
+        };
+        apply(&mut state, merge_operands::EdgeDelta::AddOut(11));
+        apply(&mut state, merge_operands::EdgeDelta::AddIn(12));
+        assert!(state.contains_out(11));
+        assert!(state.contains_in(12));
+        apply(&mut state, merge_operands::EdgeDelta::RemoveOut(11));
+        apply(&mut state, merge_operands::EdgeDelta::RemoveIn(12));
         assert_eq!(state.num_edges_out(), 0);
         assert_eq!(state.num_edges_in(), 0);
 
         state.add_out(13);
-        EdgeMergeOperator::apply_delta(&mut state, EdgeDeltaOp::ResetOut, 0);
+        state.add_in(14);
+        apply(&mut state, merge_operands::EdgeDelta::ResetOut);
         assert_eq!(state.num_edges_out(), 0);
+        assert!(state.contains_in(14));
+        state.remove_in(14);
 
         let mut encoded = edges::Edges::new();
         encoded.add_out(17);
@@ -2211,7 +2055,11 @@ mod tests {
         let operator = EdgeMergeOperator;
 
         let merged = operator
-            .merge(&key, Some(edge_delta(0x00, 5)), edge_delta(0x02, 7))
+            .merge(
+                &key,
+                Some(merge_operands::EdgeDelta::AddOut(5).encode()),
+                merge_operands::EdgeDelta::AddIn(7).encode(),
+            )
             .expect("delta-valued existing state is applied");
         let decoded = edges::decode_edges(&merged).expect("merged edges decode");
         assert!(decoded.contains_out(5));
@@ -2220,8 +2068,11 @@ mod tests {
         let batch = operator
             .merge_batch(
                 &key,
-                Some(edge_delta(0x00, 3)),
-                &[edge_delta(0x04, 0), edge_delta(0x00, 9)],
+                Some(merge_operands::EdgeDelta::AddOut(3).encode()),
+                &[
+                    merge_operands::EdgeDelta::ResetOut.encode(),
+                    merge_operands::EdgeDelta::AddOut(9).encode(),
+                ],
             )
             .expect("batch deltas merge from oldest to newest");
         let decoded = edges::decode_edges(&batch).expect("batch edges decode");
@@ -2231,14 +2082,14 @@ mod tests {
             .merge(
                 &key,
                 Some(Bytes::from_static(b"malformed-base")),
-                edge_delta(0x00, 1),
+                merge_operands::EdgeDelta::AddOut(1).encode(),
             )
             .is_err());
         assert!(operator
             .merge_batch(
                 &key,
                 Some(Bytes::from_static(b"malformed-base")),
-                &[edge_delta(0x00, 1)],
+                &[merge_operands::EdgeDelta::AddOut(1).encode()],
             )
             .is_err());
     }
@@ -2246,35 +2097,56 @@ mod tests {
     #[test]
     fn layer_zero_operand_contract_covers_clear_reset_deduplication_and_failures() {
         let bits = 0xABCD_EF01_2345_6789_u64;
-        let mut set = vec![LAYER0_SIMHASH_SET];
+        let mut set = vec![merge_operands::LAYER0_SIMHASH_SET];
         set.extend_from_slice(&bits.to_le_bytes());
-        assert_eq!(decode_layer0_simhash_operand(&set), Some(Some(bits)));
         assert_eq!(
-            decode_layer0_simhash_operand(&[LAYER0_SIMHASH_CLEAR]),
+            merge_operands::decode_layer0_simhash_operand(&set),
+            Some(Some(bits))
+        );
+        assert_eq!(
+            merge_operands::decode_layer0_simhash_operand(&[merge_operands::LAYER0_SIMHASH_CLEAR]),
             Some(None)
         );
-        assert_eq!(decode_layer0_simhash_operand(&[LAYER0_SIMHASH_SET]), None);
         assert_eq!(
-            decode_layer0_simhash_operand(&[LAYER0_SIMHASH_CLEAR, 0]),
+            merge_operands::decode_layer0_simhash_operand(&[merge_operands::LAYER0_SIMHASH_SET]),
+            None
+        );
+        assert_eq!(
+            merge_operands::decode_layer0_simhash_operand(&[
+                merge_operands::LAYER0_SIMHASH_CLEAR,
+                0
+            ]),
             None
         );
 
         let mut state = Layer0State::default();
-        Layer0NeighborMergeOperator::apply_delta(&mut state, EdgeDeltaOp::AddOut, 9);
-        Layer0NeighborMergeOperator::apply_delta(&mut state, EdgeDeltaOp::AddOut, 9);
-        Layer0NeighborMergeOperator::apply_delta(&mut state, EdgeDeltaOp::AddOut, 3);
+        Layer0NeighborMergeOperator::apply_delta(&mut state, merge_operands::EdgeDelta::AddOut(9));
+        Layer0NeighborMergeOperator::apply_delta(&mut state, merge_operands::EdgeDelta::AddOut(9));
+        Layer0NeighborMergeOperator::apply_delta(&mut state, merge_operands::EdgeDelta::AddOut(3));
         assert_eq!(state.neighbors, vec![3, 9]);
-        Layer0NeighborMergeOperator::apply_delta(&mut state, EdgeDeltaOp::RemoveOut, 7);
-        Layer0NeighborMergeOperator::apply_delta(&mut state, EdgeDeltaOp::RemoveOut, 3);
-        Layer0NeighborMergeOperator::apply_delta(&mut state, EdgeDeltaOp::AddIn, 1);
-        Layer0NeighborMergeOperator::apply_delta(&mut state, EdgeDeltaOp::RemoveIn, 1);
+        Layer0NeighborMergeOperator::apply_delta(
+            &mut state,
+            merge_operands::EdgeDelta::RemoveOut(7),
+        );
+        Layer0NeighborMergeOperator::apply_delta(
+            &mut state,
+            merge_operands::EdgeDelta::RemoveOut(3),
+        );
+        Layer0NeighborMergeOperator::apply_delta(&mut state, merge_operands::EdgeDelta::AddIn(1));
+        Layer0NeighborMergeOperator::apply_delta(
+            &mut state,
+            merge_operands::EdgeDelta::RemoveIn(1),
+        );
         assert_eq!(state.neighbors, vec![9]);
 
         Layer0NeighborMergeOperator::apply_operand(&mut state, &set)
             .expect("SimHash set operand is valid");
         assert_eq!(state.simhash_bits, Some(bits));
-        Layer0NeighborMergeOperator::apply_operand(&mut state, &[LAYER0_SIMHASH_CLEAR])
-            .expect("SimHash clear operand is valid");
+        Layer0NeighborMergeOperator::apply_operand(
+            &mut state,
+            &[merge_operands::LAYER0_SIMHASH_CLEAR],
+        )
+        .expect("SimHash clear operand is valid");
         assert_eq!(state.simhash_bits, None);
 
         Layer0NeighborMergeOperator::apply_operand(
@@ -2292,7 +2164,7 @@ mod tests {
         assert_eq!(state.neighbors, vec![8]);
         assert_eq!(state.simhash_bits, Some(bits));
 
-        Layer0NeighborMergeOperator::apply_delta(&mut state, EdgeDeltaOp::ResetOut, 0);
+        Layer0NeighborMergeOperator::apply_delta(&mut state, merge_operands::EdgeDelta::ResetOut);
         assert!(state.neighbors.is_empty());
         assert!(
             Layer0NeighborMergeOperator::apply_operand(&mut state, b"malformed-layer-zero")
@@ -2301,39 +2173,7 @@ mod tests {
     }
 
     #[test]
-    fn counter_other_and_dispatch_contracts_cover_every_merge_shape() {
-        let counter = CounterMergeOperator;
-        let key = Bytes::from_static(b"counter");
-        assert_eq!(CounterMergeOperator::decode(b"short"), 0);
-        assert_eq!(CounterMergeOperator::decode(&7_i64.to_be_bytes()), 7);
-        assert_eq!(
-            CounterMergeOperator::decode(
-                &counter
-                    .merge(
-                        &key,
-                        Some(CounterMergeOperator::encode(2)),
-                        CounterMergeOperator::encode(-7),
-                    )
-                    .expect("counter merge succeeds")
-            ),
-            0
-        );
-        assert_eq!(
-            CounterMergeOperator::decode(
-                &counter
-                    .merge_batch(
-                        &key,
-                        None,
-                        &[
-                            CounterMergeOperator::encode(3),
-                            CounterMergeOperator::encode(4),
-                        ],
-                    )
-                    .expect("counter batch succeeds")
-            ),
-            7
-        );
-
+    fn other_and_dispatch_contracts_cover_every_merge_shape() {
         let operator = HelixMergeOperator::new();
         let other = Bytes::from_static(b"unowned-key");
         assert_eq!(
@@ -2364,10 +2204,58 @@ mod tests {
         );
         assert!(operator.merge_batch(&other, None, &[]).is_err());
 
-        assert_eq!(
-            HelixMergeOperator::key_type(&[METADATA_PREFIX]),
-            MergeKeyType::Counter
-        );
         assert_eq!(HelixMergeOperator::key_type(&other), MergeKeyType::Other);
+    }
+
+    /// No write stages a merge on a metadata row, so the operator owns no
+    /// layout there: a metadata key, unscoped or in a tenant envelope, takes
+    /// the same dispatch as any key without a merge-maintained prefix on every
+    /// merge path. A single merge returns its operand, and a batch returns its
+    /// first-listed operand, or the existing value when it has none.
+    #[test]
+    fn metadata_keys_take_the_unowned_key_dispatch() {
+        let operator = HelixMergeOperator::new();
+        let old = Bytes::from_static(b"old");
+        let first = Bytes::from_static(b"first");
+        let second = Bytes::from_static(b"second");
+        let metadata = KeyPrefix::Metadata.as_u8();
+        let enveloped = [crate::encoding::v2::keys::scope::TENANT_KEY_PREFIX]
+            .into_iter()
+            .chain(7_u128.to_be_bytes())
+            .chain([metadata, b'c'])
+            .collect::<Bytes>();
+        assert!(DataScope::strip_tenant_envelope(&enveloped).is_some());
+        for key in [
+            Bytes::copy_from_slice(&[metadata]),
+            Bytes::copy_from_slice(&[metadata, b'c']),
+            enveloped,
+        ] {
+            assert_eq!(HelixMergeOperator::key_type(&key), MergeKeyType::Other);
+            assert_eq!(
+                operator
+                    .merge(&key, Some(old.clone()), second.clone())
+                    .expect("a metadata merge returns the operand"),
+                second
+            );
+            assert_eq!(
+                operator
+                    .merge_batch(&key, Some(old.clone()), &[first.clone(), second.clone()])
+                    .expect("a metadata batch returns its first operand"),
+                first
+            );
+            assert!(matches!(
+                operator.merge_batch_with_base(&key, Some(old.clone()), &[first.clone(), second.clone()]),
+                Ok(MergeResult::Value(value)) if value == first
+            ));
+            assert!(matches!(
+                operator.merge_batch_with_base(&key, Some(old.clone()), &[]),
+                Ok(MergeResult::Value(value)) if value == old
+            ));
+            assert!(operator.merge_batch_with_base(&key, None, &[]).is_err());
+            assert!(operator
+                .validate_merge_with_base(&key, None, std::slice::from_ref(&first))
+                .is_ok());
+            assert!(operator.validate_merge_with_base(&key, None, &[]).is_err());
+        }
     }
 }

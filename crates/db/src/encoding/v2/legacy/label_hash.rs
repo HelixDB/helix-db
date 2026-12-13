@@ -241,7 +241,7 @@ impl LegacyLabelScanPrefix {
 
     pub(crate) fn to_bytes(self) -> Bytes {
         match self {
-            Self::NodeLabels => EqualityScanPrefix::Property {
+            Self::NodeLabels => EqualityScanPrefix {
                 property_hash: hash_property_name(LABEL_PROPERTY),
             }
             .to_bytes(),
@@ -432,7 +432,7 @@ mod tests {
             LegacyLabelScanPrefix::of(&node),
             Some(LegacyLabelScanPrefix::NodeLabels)
         );
-        let other = EqualityScanPrefix::Property {
+        let other = EqualityScanPrefix {
             property_hash: hash_property_name("name"),
         }
         .to_bytes();

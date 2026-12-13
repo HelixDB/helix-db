@@ -2,6 +2,7 @@
 
 pub(crate) mod codec;
 mod data;
+mod element_rows;
 pub(crate) mod global;
 pub(crate) mod graph;
 pub mod indexes;
@@ -26,6 +27,7 @@ pub mod tenant {
 
 pub(crate) use data::{DataKey, DataKeyKind, GlobalKeyKind, KeyPrefix, ID_LEN, PREFIX_LEN};
 pub use data::{EdgeId, NodeId};
+pub(crate) use element_rows::ElementRows;
 pub(crate) use global::{GlobalKey, GlobalKind, TextCompactionTarget, GLOBAL_SENTINEL};
 pub(crate) use graph::{
     AdjacencyKey, EdgeEndpointsKey, EdgePairIndexKey, EdgePropertyByIdKey, NodePropertyKey,

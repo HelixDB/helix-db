@@ -2,7 +2,6 @@
 use super::*;
 use crate::encoding::v2::keys;
 use crate::execution::interpreter::{access::kv as raw, ElementRef, ExecutionContext};
-use bytes::Bytes;
 
 fn create_node() -> exec::ExecStep {
     test_support::step(
@@ -68,7 +67,7 @@ async fn resumable_cursors_keep_scope_snapshot_and_transaction_visibility() {
         &exec::KvKeyBound::Unbounded,
         &exec::KvKeyBound::Unbounded,
     );
-    let prefix = Bytes::from(raw::element_prefix(keyspace));
+    let prefix = raw::physical_element_rows(keyspace).start();
     for db in [&writer, &reader] {
         for (scope, ids) in &scoped_ids {
             // Direct test adapters and production request views must agree.

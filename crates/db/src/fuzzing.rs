@@ -11,6 +11,7 @@ use roaring::RoaringTreemap;
 use slatedb::MergeOperator;
 
 use crate::encoding::property::property_value::PropertyValue;
+use crate::encoding::v2::legacy::merge_operands::encode_bitmap_add;
 use crate::encoding::v2::legacy::{
     text::{live_state, manifest, version_counter},
     vector::transaction_guard,
@@ -31,7 +32,7 @@ use crate::encoding::v2::{
     },
 };
 use crate::index_lifecycle::{IndexElementKind, IndexGenerationId, IndexId};
-use crate::merge_operator::{encode_bitmap_add, HelixMergeOperator};
+use crate::merge_operator::HelixMergeOperator;
 
 /// Exercises the complete physical framing boundary for V2 index keys.
 ///
@@ -165,10 +166,10 @@ pub fn decode_current_secondary_record(selector: u8, data: &[u8]) {
     }
 }
 
-/// Exercises one deployed text or vector value decoder.
+/// Exercises one text or vector value decoder.
 ///
-/// The selector covers current text manifests/version/live-state rows, every
-/// vector row component. Decoders receive the
+/// The selector covers the retired text manifest, version-counter and
+/// live-state rows and every vector row component. Decoders receive the
 /// caller's bytes unchanged; the harness never synthesizes a replacement
 /// physical representation.
 pub fn decode_current_search_record(selector: u8, data: &[u8]) {

@@ -20,11 +20,6 @@ pub(crate) fn datetime_millis_to_rfc3339(millis: i64) -> Option<String> {
         .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
-const SIGNED_I64_SORT_MASK: u64 = 0x8000_0000_0000_0000;
-pub(crate) fn sortable_i64_index_string(value: i64) -> String {
-    format!("{:020}", (value as u64) ^ SIGNED_I64_SORT_MASK)
-}
-
 // Align the elements as well as the vector root. Numeric property payloads can
 // require stricter alignment than the archived vector's relative pointer.
 pub(super) const PROPERTY_ALIGNMENT: usize = core::mem::align_of::<rkyv::Archived<Property>>();
@@ -215,17 +210,11 @@ mod tests {
     }
 
     #[test]
-    fn datetime_and_sortable_i64_helpers_cover_boundaries() {
+    fn datetime_helper_covers_boundaries() {
         assert_eq!(
             datetime_millis_to_rfc3339(0).as_deref(),
             Some("1970-01-01T00:00:00.000Z")
         );
         assert_eq!(datetime_millis_to_rfc3339(i64::MAX), None);
-
-        let ordered = [i64::MIN, -1, 0, 1, i64::MAX]
-            .into_iter()
-            .map(sortable_i64_index_string)
-            .collect::<Vec<_>>();
-        assert!(ordered.windows(2).all(|pair| pair[0] < pair[1]));
     }
 }

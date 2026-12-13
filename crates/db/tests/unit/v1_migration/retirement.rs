@@ -209,19 +209,20 @@ async fn physical_ids(raw: &slatedb::Db, family: Family) -> (Vec<u64>, Vec<u64>,
             (out, incoming, global)
         }
         Family::Range => {
-            let out = crate::search::scan_edge_range_index_out_prefix_with_direction(
+            let out = crate::search::scan_edge_range_index_prefix_with_direction(
                 raw,
+                crate::encoding::indexes::EdgeDirection::Out,
                 SOURCE,
                 &scoped_property,
                 RangeIndexDirection::Asc,
             )
             .await
             .expect("retirement outgoing range reads");
-            let incoming = crate::search::scan_edge_range_index_in_with_direction(
+            let incoming = crate::search::scan_edge_range_index_prefix_with_direction(
                 raw,
+                crate::encoding::indexes::EdgeDirection::In,
                 TARGET,
                 &scoped_property,
-                crate::search::RangeQuery::Between("", "\u{10ffff}"),
                 RangeIndexDirection::Asc,
             )
             .await
