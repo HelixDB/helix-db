@@ -166,6 +166,15 @@ async fn backup_object_store_source_managed_writer_and_reader_share_the_callers_
     let observed = Arc::new(ObservedStore::default());
     let caller: Arc<dyn ObjectStore> = Arc::clone(&observed) as Arc<dyn ObjectStore>;
 
+    // A caller-built store gets the general runtime defaults, as object
+    // storage does, and no telemetry deployment.
+    let caller_source = source(Arc::clone(&caller));
+    assert_eq!(
+        format!("{:?}", caller_source.embedded_default_config()),
+        format!("{:?}", DbConfig::new())
+    );
+    assert!(caller_source.telemetry_deployment_id().is_none());
+
     let writer = HelixDB::open_managed_writer_with_config(
         source(Arc::clone(&caller)),
         DbConfig::new(),
