@@ -29,7 +29,6 @@ use crate::encoding::NodeId;
 const ADJACENCY_PREFIX: u8 = KeyPrefix::Adjacency.as_u8();
 const PROPERTY_INDEX_PREFIX: u8 = KeyPrefix::PropertyIndex.as_u8();
 const EDGE_PAIR_INDEX_PREFIX: u8 = KeyPrefix::EdgePairIndex.as_u8();
-const METADATA_PREFIX: u8 = KeyPrefix::Metadata.as_u8();
 // Only a tenant envelope is ever stripped before dispatch: no unscoped key
 // can start with its prefix.
 const _: () = {
@@ -38,7 +37,6 @@ const _: () = {
         tenant != ADJACENCY_PREFIX
             && tenant != PROPERTY_INDEX_PREFIX
             && tenant != EDGE_PAIR_INDEX_PREFIX
-            && tenant != METADATA_PREFIX
             && tenant != VECTOR_HOT_KEYSPACE_PREFIX
     );
 };
@@ -948,7 +946,6 @@ fn logical_key(key: &[u8]) -> &[u8] {
                 logical.first().copied(),
                 Some(
                     ADJACENCY_PREFIX
-                        | METADATA_PREFIX
                         | VECTOR_HOT_KEYSPACE_PREFIX
                         | PROPERTY_INDEX_PREFIX
                         | EDGE_PAIR_INDEX_PREFIX
@@ -2211,17 +2208,27 @@ mod tests {
     }
 
     /// No write stages a merge on a metadata row, so the operator owns no
-    /// layout there: a metadata key takes the same newest-operand dispatch as
-    /// any key without a merge-maintained prefix, on every merge path.
+    /// layout there: a metadata key, unscoped or in a tenant envelope, takes
+    /// the same dispatch as any key without a merge-maintained prefix on every
+    /// merge path. A single merge returns its operand, and a batch returns its
+    /// first-listed operand, or the existing value when it has none.
     #[test]
     fn metadata_keys_take_the_unowned_key_dispatch() {
         let operator = HelixMergeOperator::new();
         let old = Bytes::from_static(b"old");
         let first = Bytes::from_static(b"first");
         let second = Bytes::from_static(b"second");
+        let metadata = KeyPrefix::Metadata.as_u8();
+        let enveloped = [crate::encoding::v2::keys::scope::TENANT_KEY_PREFIX]
+            .into_iter()
+            .chain(7_u128.to_be_bytes())
+            .chain([metadata, b'c'])
+            .collect::<Bytes>();
+        assert!(DataScope::strip_tenant_envelope(&enveloped).is_some());
         for key in [
-            Bytes::from_static(&[METADATA_PREFIX]),
-            Bytes::from_static(&[METADATA_PREFIX, b'c']),
+            Bytes::copy_from_slice(&[metadata]),
+            Bytes::copy_from_slice(&[metadata, b'c']),
+            enveloped,
         ] {
             assert_eq!(HelixMergeOperator::key_type(&key), MergeKeyType::Other);
             assert_eq!(
