@@ -471,6 +471,60 @@ pub enum HelixDbSource {
     },
 }
 
+/// Reads the writer epoch a database's newest manifest records, without
+/// opening a handle, through one object store built by
+/// [`HelixDbSource::stored_writer_epoch_reader`].
+///
+/// Each [`Self::read`] is one LIST of the manifest directory and one GET. It
+/// writes nothing, takes no fence and starts no background task, so it is safe
+/// beside a live writer and on storage that needs a writer migration before a
+/// handle can open.
+pub struct StoredWriterEpochReader(slatedb::admin::Admin);
+
+impl std::fmt::Debug for StoredWriterEpochReader {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StoredWriterEpochReader")
+            .finish_non_exhaustive()
+    }
+}
+
+impl StoredWriterEpochReader {
+    /// The writer epoch of the newest manifest; `None` until a writer first
+    /// opens the database.
+    ///
+    /// Epochs only grow, and a writer may open right after the read, so the
+    /// answer is a lower bound on the current epoch.
+    ///
+    /// ```
+    /// use db::HelixDbSource;
+    ///
+    /// # tokio_test::block_on(async {
+    /// let root = tempfile::tempdir().unwrap();
+    /// let reader = HelixDbSource::Disk {
+    ///     root: root.path().to_path_buf(),
+    ///     database: "db".to_string(),
+    /// }
+    /// .stored_writer_epoch_reader()
+    /// .unwrap();
+    /// // Reading creates nothing, so fresh storage stays fresh.
+    /// assert_eq!(reader.read().await.unwrap(), None);
+    /// assert_eq!(reader.read().await.unwrap(), None);
+    /// assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    /// # });
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The store refuses a request with a permanent error. `SlateDB` retries
+    /// transient store errors without limit, so against a store that never
+    /// recovers the call never returns: callers bound it with a timeout.
+    pub async fn read(&self) -> Result<Option<NonZeroU64>> {
+        let manifest = self.0.read_manifest(None).await?;
+        Ok(manifest.and_then(|manifest| NonZeroU64::new(manifest.writer_epoch())))
+    }
+}
+
 /// The bucket an [`HelixDbSource::ObjectStorage`] database lives in, and the
 /// service that holds it.
 ///
@@ -598,16 +652,15 @@ impl HelixDbSource {
         }
     }
 
-    /// The writer epoch this source's newest manifest records, read without
-    /// opening a handle: one LIST of the manifest directory and one GET.
+    /// A reader of the writer epoch this source's newest manifest records,
+    /// which needs no handle ([`StoredWriterEpochReader`]).
     ///
-    /// `None` until a writer first opens the database. The read writes
-    /// nothing, takes no fence and starts no background task, so it is safe
-    /// beside a live writer and on storage that needs a writer migration
-    /// before a handle can open. Epochs only grow, and a writer may open right
-    /// after the read, so the answer is a lower bound on the current epoch.
-    /// [`Self::InMemory`] builds a new store every time, so it always reads
-    /// `None`; share one in-memory store through [`Self::InMemoryToken`].
+    /// Builds the source's object store now, once: every
+    /// [`StoredWriterEpochReader::read`] reuses its client, so a caller that
+    /// polls keeps one credential cache and one connection pool instead of
+    /// building them for each read. [`Self::InMemory`] builds a store no one
+    /// else holds, so its reader always reads `None`; share one in-memory
+    /// store through [`Self::InMemoryToken`].
     ///
     /// ```
     /// use std::num::NonZeroU64;
@@ -617,7 +670,8 @@ impl HelixDbSource {
     /// # tokio_test::block_on(async {
     /// let token = ProcessLocalDatabaseToken::new("db").unwrap();
     /// let source = || HelixDbSource::InMemoryToken { token: token.clone() };
-    /// assert_eq!(source().read_stored_writer_epoch().await.unwrap(), None);
+    /// let reader = source().stored_writer_epoch_reader().unwrap();
+    /// assert_eq!(reader.read().await.unwrap(), None);
     ///
     /// let epoch = NonZeroU64::new(7).unwrap();
     /// let writer = HelixDB::open_managed_writer_with_config(
@@ -628,25 +682,21 @@ impl HelixDbSource {
     /// )
     /// .await
     /// .unwrap();
-    /// assert_eq!(source().read_stored_writer_epoch().await.unwrap(), Some(epoch));
+    /// assert_eq!(reader.read().await.unwrap(), Some(epoch));
     /// writer.close().await.unwrap();
     /// # });
     /// ```
     ///
     /// # Errors
     ///
-    /// Building the object store fails (a [`Self::Disk`] root that does not
-    /// exist, say), or the store refuses a request with a permanent error.
-    /// `SlateDB` retries transient store errors without limit, so against a
-    /// store that never recovers the call never returns: callers bound it with
-    /// a timeout.
-    pub async fn read_stored_writer_epoch(&self) -> Result<Option<NonZeroU64>> {
-        let (path, store, _) = self.clone().into_parts()?;
-        let manifest = slatedb::admin::Admin::builder(path, store)
-            .build()
-            .read_manifest(None)
-            .await?;
-        Ok(manifest.and_then(|manifest| NonZeroU64::new(manifest.writer_epoch())))
+    /// Building the object store fails: a [`Self::Disk`] root that does not
+    /// exist, say, or an [`Self::ObjectStorage`] configuration its builder
+    /// rejects.
+    pub fn stored_writer_epoch_reader(self) -> Result<StoredWriterEpochReader> {
+        let (path, store, _) = self.into_parts()?;
+        Ok(StoredWriterEpochReader(
+            slatedb::admin::Admin::builder(path, store).build(),
+        ))
     }
 
     /// The database path, its object store, and whether a writer's garbage
