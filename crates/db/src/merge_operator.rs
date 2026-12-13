@@ -403,69 +403,6 @@ impl MergeOperator for Layer0NeighborMergeOperator {
     }
 }
 
-/// Folds metadata counter operands into a signed sum.
-///
-/// SlateDB folds a run of operands without its base and stages the result as
-/// one more operand, so a fold must keep a negative sum: flooring it there
-/// would drop the decrements before they meet the stored count. Only
-/// [`MergeOperator::merge_batch_with_base`], which resolves a run against the
-/// row's whole history, floors the count at zero.
-///
-/// Sums saturate at the `i64` bounds.
-#[derive(Debug, Clone, Default)]
-struct CounterMergeOperator;
-
-impl CounterMergeOperator {
-    fn sum(existing_value: Option<&[u8]>, operands: &[Bytes]) -> i64 {
-        operands
-            .iter()
-            .map(|operand| merge_operands::decode_counter(operand))
-            .fold(
-                existing_value
-                    .map(merge_operands::decode_counter)
-                    .unwrap_or_default(),
-                i64::saturating_add,
-            )
-    }
-}
-
-impl MergeOperator for CounterMergeOperator {
-    fn merge(
-        &self,
-        _key: &Bytes,
-        existing_value: Option<Bytes>,
-        operand: Bytes,
-    ) -> Result<Bytes, MergeOperatorError> {
-        Ok(merge_operands::encode_counter(Self::sum(
-            existing_value.as_deref(),
-            std::slice::from_ref(&operand),
-        )))
-    }
-
-    fn merge_batch(
-        &self,
-        _key: &Bytes,
-        existing_value: Option<Bytes>,
-        operands: &[Bytes],
-    ) -> Result<Bytes, MergeOperatorError> {
-        Ok(merge_operands::encode_counter(Self::sum(
-            existing_value.as_deref(),
-            operands,
-        )))
-    }
-
-    fn merge_batch_with_base(
-        &self,
-        _key: &Bytes,
-        existing_value: Option<Bytes>,
-        operands: &[Bytes],
-    ) -> Result<MergeResult, MergeOperatorError> {
-        Ok(MergeResult::Value(merge_operands::encode_counter(
-            Self::sum(existing_value.as_deref(), operands).max(0),
-        )))
-    }
-}
-
 /// Process-wide cost of one kind of operation-queue merge call.
 ///
 /// SlateDB never hands a whole merge chain to one call: it folds raw operands
@@ -747,7 +684,6 @@ impl MembershipRow {
             MergeKeyType::Edge => Some(Self::Adjacency),
             MergeKeyType::Presence
             | MergeKeyType::Layer0
-            | MergeKeyType::Counter
             | MergeKeyType::OperationQueue
             | MergeKeyType::Other => None,
         }
@@ -782,7 +718,6 @@ pub(crate) struct HelixMergeOperator {
     /// Lifecycle-managed equality bitmaps and range presence rows.
     strict_bitmap: BitmapMergeOperator,
     layer0: Layer0NeighborMergeOperator,
-    counter: CounterMergeOperator,
     operation_queue: OperationQueueMergeOperator,
 }
 
@@ -797,7 +732,6 @@ impl Default for HelixMergeOperator {
                 base: BitmapBase::Strict,
             },
             layer0: Layer0NeighborMergeOperator,
-            counter: CounterMergeOperator,
             operation_queue: OperationQueueMergeOperator::default(),
         }
     }
@@ -867,7 +801,6 @@ impl HelixMergeOperator {
                     Ok(_) | Err(_) => MergeKeyType::Other,
                 }
             }
-            Some(prefix) if prefix == KeyPrefix::Metadata.as_u8() => MergeKeyType::Counter,
             _ => MergeKeyType::Other,
         }
     }
@@ -889,7 +822,6 @@ impl MergeOperator for HelixMergeOperator {
                 self.strict_bitmap.merge(key, existing_value, operand)
             }
             MergeKeyType::Layer0 => self.layer0.merge(key, existing_value, operand),
-            MergeKeyType::Counter => self.counter.merge(key, existing_value, operand),
             MergeKeyType::OperationQueue => {
                 self.operation_queue.merge(key, existing_value, operand)
             }
@@ -912,7 +844,6 @@ impl MergeOperator for HelixMergeOperator {
                 .strict_bitmap
                 .merge_batch(key, existing_value, operands),
             MergeKeyType::Layer0 => self.layer0.merge_batch(key, existing_value, operands),
-            MergeKeyType::Counter => self.counter.merge_batch(key, existing_value, operands),
             MergeKeyType::OperationQueue => {
                 self.operation_queue
                     .merge_batch(key, existing_value, operands)
@@ -946,10 +877,6 @@ impl MergeOperator for HelixMergeOperator {
                 .layer0
                 .merge_batch(key, existing_value, operands)
                 .map(MergeResult::Value),
-            MergeKeyType::Counter => {
-                self.counter
-                    .merge_batch_with_base(key, existing_value, operands)
-            }
             MergeKeyType::OperationQueue => {
                 self.operation_queue
                     .merge_batch_with_base(key, existing_value, operands)
@@ -983,10 +910,6 @@ impl MergeOperator for HelixMergeOperator {
                 self.layer0
                     .validate_merge_with_base(key, existing_value, operands)
             }
-            MergeKeyType::Counter => {
-                self.counter
-                    .validate_merge_with_base(key, existing_value, operands)
-            }
             MergeKeyType::OperationQueue => {
                 self.operation_queue
                     .validate_merge_with_base(key, existing_value, operands)
@@ -1008,7 +931,6 @@ enum MergeKeyType {
     /// bitmap dispatch, but hold empty values and never receive merges.
     Presence,
     Layer0,
-    Counter,
     OperationQueue,
     Other,
 }
@@ -2254,107 +2176,7 @@ mod tests {
     }
 
     #[test]
-    fn counter_other_and_dispatch_contracts_cover_every_merge_shape() {
-        let counter = CounterMergeOperator;
-        let key = Bytes::from_static(b"counter");
-        assert_eq!(merge_operands::decode_counter(b"short"), 0);
-        assert_eq!(merge_operands::decode_counter(&7_i64.to_be_bytes()), 7);
-        assert_eq!(
-            merge_operands::decode_counter(
-                &counter
-                    .merge(
-                        &key,
-                        Some(merge_operands::encode_counter(2)),
-                        merge_operands::encode_counter(-7)
-                    )
-                    .expect("counter merge succeeds")
-            ),
-            -5
-        );
-        assert_eq!(
-            merge_operands::decode_counter(
-                &counter
-                    .merge_batch(
-                        &key,
-                        None,
-                        &[
-                            merge_operands::encode_counter(3),
-                            merge_operands::encode_counter(4)
-                        ]
-                    )
-                    .expect("counter batch succeeds")
-            ),
-            7
-        );
-        assert_eq!(
-            merge_operands::decode_counter(
-                &counter
-                    .merge_batch(
-                        &key,
-                        None,
-                        &[
-                            merge_operands::encode_counter(i64::MAX),
-                            merge_operands::encode_counter(1)
-                        ]
-                    )
-                    .expect("counter batch saturates")
-            ),
-            i64::MAX
-        );
-        assert_eq!(
-            merge_operands::decode_counter(
-                &counter
-                    .merge(
-                        &key,
-                        Some(merge_operands::encode_counter(i64::MIN)),
-                        merge_operands::encode_counter(-1)
-                    )
-                    .expect("counter merge saturates")
-            ),
-            i64::MIN
-        );
-
-        // However SlateDB splits a run of operands into base-less folds, the
-        // count resolved against the base is the floored sum of them all.
-        let resolve = |base: i64, folds: &[&[i64]]| {
-            let folded = folds
-                .iter()
-                .map(|fold| {
-                    let operands = fold
-                        .iter()
-                        .copied()
-                        .map(merge_operands::encode_counter)
-                        .collect::<Vec<_>>();
-                    counter
-                        .merge_batch(&key, None, &operands)
-                        .expect("counter fold succeeds")
-                })
-                .collect::<Vec<_>>();
-            let MergeResult::Value(resolved) = counter
-                .merge_batch_with_base(&key, Some(merge_operands::encode_counter(base)), &folded)
-                .expect("counter resolution succeeds")
-            else {
-                panic!("a counter never resolves to a tombstone");
-            };
-            merge_operands::decode_counter(&resolved)
-        };
-        assert_eq!(resolve(2, &[&[-5, 3]]), 0);
-        assert_eq!(resolve(2, &[&[-5], &[3]]), 0);
-        assert_eq!(resolve(10, &[&[-5]]), 5);
-        assert_eq!(resolve(10, &[&[-5], &[-2, 1]]), 4);
-        assert_eq!(resolve(2, &[&[-7]]), 0);
-        let pairwise = [-5, 3].into_iter().fold(None, |folded, operand| {
-            Some(
-                counter
-                    .merge(&key, folded, merge_operands::encode_counter(operand))
-                    .expect("counter merge succeeds"),
-            )
-        });
-        assert_eq!(
-            pairwise.as_deref().map(merge_operands::decode_counter),
-            Some(-2)
-        );
-
+    fn other_and_dispatch_contracts_cover_every_merge_shape() {
         let operator = HelixMergeOperator::new();
         let other = Bytes::from_static(b"unowned-key");
         assert_eq!(
@@ -2385,23 +2207,48 @@ mod tests {
         );
         assert!(operator.merge_batch(&other, None, &[]).is_err());
 
-        assert_eq!(
-            HelixMergeOperator::key_type(&[METADATA_PREFIX]),
-            MergeKeyType::Counter
-        );
         assert_eq!(HelixMergeOperator::key_type(&other), MergeKeyType::Other);
-        let metadata_key = Bytes::from_static(&[METADATA_PREFIX, b'c']);
-        let folded = operator
-            .merge_batch(&metadata_key, None, &[merge_operands::encode_counter(-5)])
-            .expect("a metadata key folds as a counter");
-        assert_eq!(merge_operands::decode_counter(&folded), -5);
-        assert!(matches!(
-            operator.merge_batch_with_base(
-                &metadata_key,
-                Some(merge_operands::encode_counter(2)),
-                &[folded],
-            ),
-            Ok(MergeResult::Value(resolved)) if merge_operands::decode_counter(&resolved) == 0
-        ));
+    }
+
+    /// No write stages a merge on a metadata row, so the operator owns no
+    /// layout there: a metadata key takes the same newest-operand dispatch as
+    /// any key without a merge-maintained prefix, on every merge path.
+    #[test]
+    fn metadata_keys_take_the_unowned_key_dispatch() {
+        let operator = HelixMergeOperator::new();
+        let old = Bytes::from_static(b"old");
+        let first = Bytes::from_static(b"first");
+        let second = Bytes::from_static(b"second");
+        for key in [
+            Bytes::from_static(&[METADATA_PREFIX]),
+            Bytes::from_static(&[METADATA_PREFIX, b'c']),
+        ] {
+            assert_eq!(HelixMergeOperator::key_type(&key), MergeKeyType::Other);
+            assert_eq!(
+                operator
+                    .merge(&key, Some(old.clone()), second.clone())
+                    .expect("a metadata merge returns the operand"),
+                second
+            );
+            assert_eq!(
+                operator
+                    .merge_batch(&key, Some(old.clone()), &[first.clone(), second.clone()])
+                    .expect("a metadata batch returns its first operand"),
+                first
+            );
+            assert!(matches!(
+                operator.merge_batch_with_base(&key, Some(old.clone()), &[first.clone(), second.clone()]),
+                Ok(MergeResult::Value(value)) if value == first
+            ));
+            assert!(matches!(
+                operator.merge_batch_with_base(&key, Some(old.clone()), &[]),
+                Ok(MergeResult::Value(value)) if value == old
+            ));
+            assert!(operator.merge_batch_with_base(&key, None, &[]).is_err());
+            assert!(operator
+                .validate_merge_with_base(&key, None, std::slice::from_ref(&first))
+                .is_ok());
+            assert!(operator.validate_merge_with_base(&key, None, &[]).is_err());
+        }
     }
 }

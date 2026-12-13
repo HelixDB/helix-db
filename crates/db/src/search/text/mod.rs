@@ -836,11 +836,13 @@ pub(crate) fn build_analyzed_documents_as_split(
     Ok(Some(UnpublishedTextSplit::from_built_split(built, pruning)))
 }
 
-#[cfg(any(test, feature = "bench-internals"))]
-/// Configured-static convenience wrapper that directly uploads one text split.
+/// Builds one text split from `documents` and uploads it to the object store,
+/// returning its reference, or `None` when `documents` is empty.
 ///
-/// V2 lifecycle and configured indexes both use the same content-addressed
-/// object-store upload boundary before their SlateDB visibility commit.
+/// Test and benchmark fixture: it stops at the content-addressed upload and
+/// makes no SlateDB visibility commit, so nothing serves the split until the
+/// caller publishes it.
+#[cfg(any(test, feature = "bench-internals"))]
 pub(crate) async fn persist_documents_as_split(
     store: &Arc<dyn ObjectStore>,
     db_path: &str,

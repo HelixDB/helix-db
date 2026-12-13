@@ -142,20 +142,6 @@ pub(crate) fn decode_layer0_simhash_operand(data: &[u8]) -> Option<Option<u64>> 
     }
 }
 
-/// Reads a metadata counter value or operand, the big-endian `i64` at the
-/// start of `data`; a shorter value reads as zero.
-pub(crate) fn decode_counter(data: &[u8]) -> i64 {
-    data.get(0..core::mem::size_of::<i64>())
-        .and_then(|bytes| bytes.try_into().ok())
-        .map(i64::from_be_bytes)
-        .unwrap_or_default()
-}
-
-/// Encodes a merged metadata counter as a big-endian `i64`.
-pub(crate) fn encode_counter(value: i64) -> Bytes {
-    Bytes::copy_from_slice(&value.to_be_bytes())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,13 +191,5 @@ mod tests {
         assert_eq!(EdgeDelta::decode(&[0x05, 1, 2, 3, 4, 5, 6, 7, 8]), None);
         assert!(!EdgeDelta::has_operation_byte(&[]));
         assert!(!EdgeDelta::has_operation_byte(&[0x05]));
-    }
-
-    #[test]
-    fn counter_layout_is_frozen() {
-        assert_eq!(encode_counter(-2).as_ref(), &(-2_i64).to_be_bytes());
-        assert_eq!(decode_counter(&encode_counter(-2)), -2);
-        assert_eq!(decode_counter(&[0, 0, 0, 0, 0, 0, 0, 7, 0xFF]), 7);
-        assert_eq!(decode_counter(&[0, 0, 0, 7]), 0);
     }
 }
