@@ -785,6 +785,7 @@ fn runtime_index_catalog_projects_typed_planner_snapshot() {
         SecondaryIndexDefinition::edge_equality("FOLLOWS", "kind").unwrap(),
         SecondaryIndexDefinition::edge_range_desc("FOLLOWS", "since").unwrap(),
         SecondaryIndexDefinition::node_unique_equality("User", "email").unwrap(),
+        SecondaryIndexDefinition::edge_unique_equality("PAID", "eventId").unwrap(),
     ] {
         indexes.insert_dynamic_index(&v2_secondary(definition));
     }
@@ -811,7 +812,17 @@ fn runtime_index_catalog_projects_typed_planner_snapshot() {
         Some(catalog::IndexUniqueness::Unique)
     );
     assert!(snapshot.node_range.contains_key(&age));
-    assert!(snapshot.edge_eq.contains_key(&edge_kind));
+    assert_eq!(
+        snapshot.edge_eq.get(&edge_kind).map(|meta| meta.uniqueness),
+        Some(catalog::IndexUniqueness::NonUnique)
+    );
+    assert_eq!(
+        snapshot
+            .edge_eq
+            .get(&catalog::ScopedPropertyKey::try_new("PAID", "eventId").expect("valid key"))
+            .map(|meta| meta.uniqueness),
+        Some(catalog::IndexUniqueness::Unique)
+    );
     assert!(snapshot.edge_range.contains_key(&edge_since));
     assert!(
         indexes.contains_node_equality_scoped(&scoped_secondary_index_property("User", "email"))
@@ -825,6 +836,7 @@ fn secondary_index_definition_constructors_preserve_validated_semantics() {
         SecondaryIndexDefinition::node_unique_equality("User", "slug").expect("unique equality"),
         SecondaryIndexDefinition::node_range_desc("User", "age").expect("node range"),
         SecondaryIndexDefinition::edge_equality("LIKES", "kind").expect("edge equality"),
+        SecondaryIndexDefinition::edge_unique_equality("LIKES", "id").expect("edge unique"),
         SecondaryIndexDefinition::edge_range("LIKES", "rank").expect("edge ascending range"),
         SecondaryIndexDefinition::edge_range_desc("LIKES", "createdAt").expect("edge range"),
     ];
@@ -855,13 +867,18 @@ fn secondary_index_definition_constructors_preserve_validated_semantics() {
     assert_eq!(unique.element_type(), SecondaryIndexElementType::Node);
     assert_eq!(unique.kind(), SecondaryIndexKind::Equality);
     assert!(unique.unique());
-    assert!(unique.is_node_equality());
-    assert!(unique.is_unique_node_equality());
     assert!(unique.is_node());
     assert!(!unique.is_edge());
     assert!(!SecondaryIndexDefinition::edge_equality("LIKES", "kind")
         .unwrap()
         .unique());
+    let edge_unique = SecondaryIndexDefinition::edge_unique_equality("LIKES", "id").unwrap();
+    assert_eq!(edge_unique.element_type(), SecondaryIndexElementType::Edge);
+    assert_eq!(edge_unique.kind(), SecondaryIndexKind::Equality);
+    assert_eq!(edge_unique.direction(), RangeIndexDirection::Asc);
+    assert!(edge_unique.unique());
+    assert!(edge_unique.is_edge());
+    assert!(SecondaryIndexDefinition::edge_unique_equality("LIKES\u{1f}internal", "id").is_err());
     assert!(SecondaryIndexDefinition::node_equality("User\u{1f}internal", "email").is_err());
 }
 
@@ -938,15 +955,27 @@ fn runtime_catalog_converts_planner_create_and_drop_specs() {
     let edge_eq = super::runtime_catalog::dynamic_index_definition_from_create_spec(
         &ir::IndexDdlCreateSpec::EdgeEquality {
             key: edge_eq_key.clone(),
+            uniqueness: catalog::IndexUniqueness::NonUnique,
         },
     )
     .expect("edge equality converts");
     assert!(matches!(
         edge_eq,
         ValidatedDynamicIndexDefinition::Secondary(
-            ValidatedSecondaryIndexDefinition::EdgeEquality { .. }
+            ValidatedSecondaryIndexDefinition::EdgeEquality { unique: false, .. }
         )
     ));
+    let edge_unique_eq = super::runtime_catalog::dynamic_index_definition_from_create_spec(
+        &ir::IndexDdlCreateSpec::EdgeEquality {
+            key: edge_eq_key.clone(),
+            uniqueness: catalog::IndexUniqueness::Unique,
+        },
+    )
+    .expect("unique edge equality converts");
+    assert_eq!(
+        edge_unique_eq,
+        v2_secondary(SecondaryIndexDefinition::edge_unique_equality("FOLLOWS", "kind").unwrap())
+    );
 
     let edge_range = super::runtime_catalog::dynamic_index_definition_from_create_spec(
         &ir::IndexDdlCreateSpec::EdgeRange {
@@ -1142,6 +1171,7 @@ fn runtime_catalog_converts_planner_create_and_drop_specs() {
     let edge_eq_drop = super::runtime_catalog::dynamic_index_definition_from_drop_spec(
         &ir::IndexDdlDropSpec::EdgeEquality {
             key: edge_eq_key.clone(),
+            uniqueness: catalog::IndexUniqueness::NonUnique,
         },
         &drop_catalog,
     )
@@ -1153,12 +1183,51 @@ fn runtime_catalog_converts_planner_create_and_drop_specs() {
     assert!(
         super::runtime_catalog::dynamic_index_definition_from_drop_spec(
             &ir::IndexDdlDropSpec::EdgeEquality {
+                key: edge_eq_key.clone(),
+                uniqueness: catalog::IndexUniqueness::Unique,
+            },
+            &drop_catalog,
+        )
+        .is_err(),
+        "a unique drop never resolves a non-unique edge index"
+    );
+    assert!(
+        super::runtime_catalog::dynamic_index_definition_from_drop_spec(
+            &ir::IndexDdlDropSpec::EdgeEquality {
                 key: catalog::ScopedPropertyKey::try_new("Missing", "kind")
                     .expect("valid missing edge equality key"),
+                uniqueness: catalog::IndexUniqueness::NonUnique,
             },
             &drop_catalog,
         )
         .is_err()
+    );
+    let edge_unique_key = catalog::ScopedPropertyKey::try_new("PAID", "eventId").expect("key");
+    let mut edge_unique_catalog = RuntimeIndexCatalog::new();
+    edge_unique_catalog.insert_dynamic_index(&v2_secondary(
+        SecondaryIndexDefinition::edge_unique_equality("PAID", "eventId").unwrap(),
+    ));
+    assert_eq!(
+        super::runtime_catalog::dynamic_index_definition_from_drop_spec(
+            &ir::IndexDdlDropSpec::EdgeEquality {
+                key: edge_unique_key.clone(),
+                uniqueness: catalog::IndexUniqueness::Unique,
+            },
+            &edge_unique_catalog,
+        )
+        .expect("unique edge equality drop converts"),
+        v2_secondary(SecondaryIndexDefinition::edge_unique_equality("PAID", "eventId").unwrap())
+    );
+    assert!(
+        super::runtime_catalog::dynamic_index_definition_from_drop_spec(
+            &ir::IndexDdlDropSpec::EdgeEquality {
+                key: edge_unique_key,
+                uniqueness: catalog::IndexUniqueness::NonUnique,
+            },
+            &edge_unique_catalog,
+        )
+        .is_err(),
+        "a non-unique drop never resolves a unique edge index"
     );
 
     let edge_range_drop = super::runtime_catalog::dynamic_index_definition_from_drop_spec(
@@ -1282,7 +1351,10 @@ fn runtime_catalog_converts_planner_create_and_drop_specs() {
     .is_err());
 
     assert!(super::runtime_catalog::text_definition_from_drop_spec(
-        &ir::IndexDdlDropSpec::EdgeEquality { key: edge_eq_key },
+        &ir::IndexDdlDropSpec::EdgeEquality {
+            key: edge_eq_key,
+            uniqueness: catalog::IndexUniqueness::NonUnique,
+        },
         &drop_catalog
     )
     .expect("non-text drop is accepted")
@@ -1366,6 +1438,15 @@ fn canonical_drop_resolution_preserves_settings_and_validates_every_identity_lan
         (
             ir::IndexDdlDropSpec::EdgeEquality {
                 key: property_key(),
+                uniqueness: catalog::IndexUniqueness::NonUnique,
+            },
+            IndexIdentityFamily::SecondaryEquality,
+            IndexElementKind::Edge,
+        ),
+        (
+            ir::IndexDdlDropSpec::EdgeEquality {
+                key: property_key(),
+                uniqueness: catalog::IndexUniqueness::Unique,
             },
             IndexIdentityFamily::SecondaryEquality,
             IndexElementKind::Edge,
@@ -1443,6 +1524,30 @@ fn canonical_drop_resolution_preserves_settings_and_validates_every_identity_lan
             &unique,
         )
         .is_err()
+    );
+
+    let edge_unique =
+        v2_secondary(SecondaryIndexDefinition::edge_unique_equality("Indexed", "value").unwrap());
+    assert!(
+        super::runtime_catalog::dynamic_index_definition_from_canonical_drop_spec(
+            &ir::IndexDdlDropSpec::EdgeEquality {
+                key: property_key(),
+                uniqueness: catalog::IndexUniqueness::NonUnique,
+            },
+            &edge_unique,
+        )
+        .is_err()
+    );
+    assert_eq!(
+        super::runtime_catalog::dynamic_index_definition_from_canonical_drop_spec(
+            &ir::IndexDdlDropSpec::EdgeEquality {
+                key: property_key(),
+                uniqueness: catalog::IndexUniqueness::Unique,
+            },
+            &edge_unique,
+        )
+        .expect("unique edge DROP resolves its canonical definition"),
+        edge_unique
     );
 }
 

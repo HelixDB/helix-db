@@ -187,6 +187,7 @@ fn required_for_count(plan: &exec::ExecCountPlan) -> RequiredMutationVisibility 
         exec::ExecCountPlan::NodeBitmap(_)
         | exec::ExecCountPlan::EdgeBitmap(_)
         | exec::ExecCountPlan::NodeUnique(_)
+        | exec::ExecCountPlan::EdgeUnique(_)
         | exec::ExecCountPlan::NodeRange(_)
         | exec::ExecCountPlan::EdgeRange(_)
         | exec::ExecCountPlan::NodeAuthoritativeScan(_)
@@ -244,6 +245,7 @@ fn required_for_access(plan: &exec::ExecAccessPlan) -> RequiredMutationVisibilit
         },
         exec::ExecAccessPlan::Edge(plan) => match plan {
             exec::ExecEdgeAccessPlan::Bitmap { .. }
+            | exec::ExecEdgeAccessPlan::Unique { .. }
             | exec::ExecEdgeAccessPlan::RangeIndex { .. } => {
                 RequiredMutationVisibility::one(DeferredMutationFamily::Secondary)
             }

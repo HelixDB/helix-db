@@ -46,6 +46,8 @@ impl ProjectionReadCounters {
 pub(in crate::execution::interpreter) struct ActiveWriteTx {
     pub(in crate::execution::interpreter) txn: crate::transaction::Owned,
     pub(in crate::execution::interpreter) index_context: super::mutation::MutationIndexContext,
+    /// Rows this transaction's index memberships marked as dependencies.
+    pub(in crate::execution::interpreter) membership_marks: super::stream::MembershipMarks,
 }
 
 /// Complete request-scoped write ownership state.

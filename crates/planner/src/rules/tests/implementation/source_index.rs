@@ -312,3 +312,107 @@ fn redundant_filter_on_equal_index_source_is_dropped() {
         ))
     );
 }
+
+#[test]
+fn search_source_filters_never_intersect_index_sets() {
+    // Search rows are ranked and carry `$distance` or `$score`, which no
+    // index row carries, so an intersection with an index set would match
+    // none of them. The source-index rule declines their filters although
+    // the source has a label an index is on: membership decides node
+    // filters, and edge filters, which have no membership, stay per row.
+    let indexes =
+        indexes().with_edge_eq(catalog::ScopedPropertyKey::try_new("Link", "p0").unwrap());
+    let p0 = ir::PredicatePlan::new(helix_ast::expr::Predicate::eq("p0", 7)).unwrap();
+    let search_index = |index_id: &str| ir::SearchIndexPlan {
+        index_id: name(index_id),
+        tenant: ir::SearchTenantPlan::Unscoped,
+    };
+    let k = || ir::SearchLimitPlan::Literal(std::num::NonZeroUsize::new(3).unwrap());
+    let query_vector = || {
+        ir::VectorQueryInputPlan::new(helix_ast::value::PropertyInput::from(
+            helix_ast::value::PropertyValue::F32Array(vec![0.5]),
+        ))
+        .unwrap()
+    };
+    let query_text = || {
+        ir::TextQueryInputPlan::new(helix_ast::value::PropertyInput::from(
+            helix_ast::value::PropertyValue::from("planner"),
+        ))
+        .unwrap()
+    };
+
+    for source in [
+        ir::NodeAccessPlan::VectorSearch {
+            key: catalog::NodeSearchIndexKey::try_new("Item", "embedding").unwrap(),
+            index: search_index("item_embedding"),
+            query_vector: query_vector(),
+            k: k(),
+        },
+        ir::NodeAccessPlan::TextSearch {
+            key: catalog::NodeSearchIndexKey::try_new("Item", "body").unwrap(),
+            index: search_index("item_body"),
+            query_text: query_text(),
+            k: k(),
+        },
+    ] {
+        let lone = node_access_filter_expr(source.clone(), p0.clone());
+        let leading = logical::LogicalExpr::AccessPipeline(
+            logical::AccessPipeline::new(
+                node_access_path(source),
+                ir::AtLeast::<_, 1>::from_one_and_rest(
+                    logical::StreamPipelineOp::Filter {
+                        predicate: p0.clone(),
+                    },
+                    vec![expand()],
+                ),
+            )
+            .unwrap(),
+        );
+        for expr in [lone, leading] {
+            assert_eq!(
+                source_index_rewrite(&expr, &indexes, default_planner_limits()),
+                None,
+                "{expr:?}"
+            );
+            let membership = membership_rewrite(&expr, &indexes, default_planner_limits())
+                .unwrap_or_else(|| panic!("expected index membership for {expr:?}"));
+            assert_eq!(stream_filter_predicates(&membership), [], "{membership:?}");
+        }
+    }
+
+    for source in [
+        ir::EdgeAccessPlan::VectorSearch {
+            key: catalog::EdgeSearchIndexKey::try_new("Link", "embedding").unwrap(),
+            index: search_index("link_embedding"),
+            query_vector: query_vector(),
+            k: k(),
+        },
+        ir::EdgeAccessPlan::TextSearch {
+            key: catalog::EdgeSearchIndexKey::try_new("Link", "note").unwrap(),
+            index: search_index("link_note"),
+            query_text: query_text(),
+            k: k(),
+        },
+    ] {
+        let expr = edge_access_filter_expr(source, p0.clone());
+        assert_eq!(
+            source_index_rewrite(&expr, &indexes, default_planner_limits()),
+            None,
+            "{expr:?}"
+        );
+        assert_eq!(
+            membership_rewrite(&expr, &indexes, default_planner_limits()),
+            None,
+            "{expr:?}"
+        );
+        // Nothing would rewrite the filter, so it is implemented per row.
+        let implemented = AccessFilterImplementationRule::default().apply(optimizer::RuleInput {
+            expr: &expr,
+            storage: &cost::StorageCostProfile::default(),
+            indexes: &indexes,
+            planner_limits: default_planner_limits(),
+            stats: default_stats(),
+        });
+        assert!(is_physical(&implemented), "{expr:?}");
+    }
+}

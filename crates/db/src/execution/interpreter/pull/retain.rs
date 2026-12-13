@@ -22,9 +22,12 @@
 //!   stops earlier never sees it, as with per-row evaluation. A row's error
 //!   precedes the input error that ended its batch, since per-row evaluation
 //!   decides the row before pulling further input. Only a read error of the
-//!   batch's multi-get (storage, deadline) fails before the batch's rows.
-//! - Index membership resolves its set on the first node row it decides; see
-//!   [`stream::MembershipCursor`].
+//!   batch's multi-get (storage, deadline), or a membership's failure to mark
+//!   the batch's decisions (the request budget), fails before the batch's
+//!   rows.
+//! - Index membership resolves its set on the first node row it decides, and
+//!   marks each batch's label decisions with one call before any row of the
+//!   batch is emitted; see [`stream::MembershipCursor`].
 use super::*;
 
 /// Rows of the largest batch, shared with dispatch record batches.
@@ -106,35 +109,75 @@ impl<'a> Retain<'a> {
         }
     }
 
-    /// Pull and decide up to `batch_rows` input rows into `batch`, in order,
-    /// stopping at the first error. Answers whether the input may hold more
-    /// rows.
+    /// Pull up to `batch_rows` input rows, stopping at the first input
+    /// error, and decide them into `batch`, in order. Answers whether the
+    /// input may hold more rows.
+    ///
+    /// A membership decides the whole batch at once (see
+    /// [`stream::MembershipCursor::decide_batch`]), so it marks the batch's
+    /// label decisions with one call. A decision error precedes the input
+    /// error that ended the batch.
     async fn pull(
         &mut self,
         ctx: &mut ExecutionContext<'_>,
         batch: &mut Vec<(stream::RowDecision<'a>, ExecutionRow)>,
     ) -> Result<bool> {
-        while batch.len() < self.batch_rows {
+        let mut rows = Vec::with_capacity(self.batch_rows);
+        let pulled = self.pull_rows(ctx, &mut rows).await;
+        match self.rule {
+            Rule::Filter(predicate) => batch.extend(
+                rows.into_iter()
+                    .map(|row| (stream::RowDecision::Evaluate(predicate), row)),
+            ),
+            Rule::IndexMembership {
+                plan,
+                ref mut membership,
+            } => Box::pin(membership.decide_batch(ctx, plan, rows, batch)).await?,
+        }
+        pulled
+    }
+
+    /// Pull up to `batch_rows` input rows into `rows`, stopping at the first
+    /// error. Answers whether the input may hold more rows.
+    async fn pull_rows(
+        &mut self,
+        ctx: &mut ExecutionContext<'_>,
+        rows: &mut Vec<ExecutionRow>,
+    ) -> Result<bool> {
+        let operator = match self.rule {
+            Rule::Filter(_) => "filter",
+            Rule::IndexMembership { .. } => "index membership",
+        };
+        while rows.len() < self.batch_rows {
             let Some(item) = self.input.next(ctx).await? else {
                 return Ok(false);
             };
-            let operator = match self.rule {
-                Rule::Filter(_) => "filter",
-                Rule::IndexMembership { .. } => "index membership",
-            };
-            for row in ctx.stream_rows(item, operator)? {
-                let decision = match self.rule {
-                    Rule::Filter(predicate) => stream::RowDecision::Evaluate(predicate),
-                    Rule::IndexMembership {
-                        plan,
-                        ref mut membership,
-                    } => Box::pin(membership.decide(ctx, plan, &row)).await?,
-                };
-                batch.push((decision, row));
-            }
+            rows.extend(ctx.stream_rows(item, operator)?);
         }
         Ok(true)
     }
+}
+
+/// Keeps `rows` through a pull membership cursor over `plan`, as a pull
+/// region runs it, until the first error.
+#[cfg(test)]
+pub(in crate::execution::interpreter) async fn retain_membership(
+    ctx: &mut ExecutionContext<'_>,
+    plan: &exec::ExecNodeIndexMembershipPlan,
+    rows: Vec<ExecutionRow>,
+) -> Result<Vec<ExecutionRow>> {
+    let mut retain = Retain::new(
+        Box::new(Cursor::materialized(ExecutionValue::Stream(rows))?),
+        Rule::IndexMembership {
+            plan,
+            membership: stream::MembershipCursor::default(),
+        },
+    );
+    let mut kept = Vec::new();
+    while let Some(item) = retain.next(ctx).await? {
+        kept.extend(ctx.stream_rows(item, "index membership")?);
+    }
+    Ok(kept)
 }
 
 #[cfg(test)]

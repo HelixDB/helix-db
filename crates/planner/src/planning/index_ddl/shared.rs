@@ -24,6 +24,14 @@ pub(super) fn scoped_property_direction_key(
     ))
 }
 
+pub(super) fn index_uniqueness(unique: bool) -> catalog::IndexUniqueness {
+    if unique {
+        catalog::IndexUniqueness::Unique
+    } else {
+        catalog::IndexUniqueness::NonUnique
+    }
+}
+
 pub(super) fn search_scope(
     tenant_property: &Option<String>,
 ) -> Result<catalog::SearchIndexScope, error::PlannerError> {

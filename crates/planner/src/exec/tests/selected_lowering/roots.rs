@@ -312,6 +312,7 @@ fn selected_root_pipeline_lowers_variable_source_stream_to_native_dag() {
             }),
         )),
         profile: &profile,
+        control: &crate::context::Unstoppable,
     })
     .unwrap();
 

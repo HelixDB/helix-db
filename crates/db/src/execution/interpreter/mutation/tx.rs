@@ -25,6 +25,7 @@ use super::*;
 pub(super) struct MutationWriteScope {
     pub(super) txn: crate::transaction::Owned,
     pub(super) index_context: MutationIndexContext,
+    membership_marks: super::super::stream::MembershipMarks,
     request_scoped: bool,
 }
 
@@ -50,8 +51,11 @@ impl<'db> ExecutionContext<'db> {
         // Sets read before the transaction came from another snapshot.
         self.prepared_memberships.clear();
         self.pending_sets = Arc::default();
-        self.request_write_scope =
-            RequestWriteScopeState::Active(Box::new(ActiveWriteTx { txn, index_context }));
+        self.request_write_scope = RequestWriteScopeState::Active(Box::new(ActiveWriteTx {
+            txn,
+            index_context,
+            membership_marks: Default::default(),
+        }));
         Ok(())
     }
 
@@ -150,6 +154,7 @@ impl<'db> ExecutionContext<'db> {
             RequestWriteScopeState::Active(active) => Ok(MutationWriteScope {
                 txn: active.txn,
                 index_context: active.index_context,
+                membership_marks: active.membership_marks,
                 request_scoped: true,
             }),
             RequestWriteScopeState::Disabled => {
@@ -157,6 +162,7 @@ impl<'db> ExecutionContext<'db> {
                 Ok(MutationWriteScope {
                     txn,
                     index_context,
+                    membership_marks: Default::default(),
                     request_scoped: false,
                 })
             }
@@ -182,6 +188,7 @@ impl<'db> ExecutionContext<'db> {
             self.request_write_scope = RequestWriteScopeState::Active(Box::new(ActiveWriteTx {
                 txn: scope.txn,
                 index_context: scope.index_context,
+                membership_marks: scope.membership_marks,
             }));
             return Ok(());
         }
@@ -192,6 +199,7 @@ impl<'db> ExecutionContext<'db> {
             .commit_write_tx(ActiveWriteTx {
                 txn: scope.txn,
                 index_context: scope.index_context,
+                membership_marks: scope.membership_marks,
             })
             .await?;
         self.commit_timings.add(timings);
@@ -206,15 +214,9 @@ impl<'db> ExecutionContext<'db> {
         active: &ActiveWriteTx,
         node_ids: &[u64],
     ) -> Result<Vec<bool>> {
-        active.index_context.admit_existence_reads(node_ids.len())?;
         let existing = self
-            .observe_node_existence(&active.txn, node_ids.iter().copied())
+            .observe_node_existence(&active.txn, &active.index_context, node_ids.iter().copied())
             .await?;
-        active.index_context.record_existence_reads(
-            node_ids
-                .iter()
-                .map(|node_id| (*node_id, existing.contains(*node_id))),
-        );
         Ok(node_ids
             .iter()
             .map(|node_id| existing.contains(*node_id))
@@ -299,7 +301,9 @@ impl<'db> ExecutionContext<'db> {
             self.db.index_operand_limit(),
             self.db.active_text_mutation_limits(),
         )?;
-        let ActiveWriteTx { txn, index_context } = active;
+        let ActiveWriteTx {
+            txn, index_context, ..
+        } = active;
         let prepared_index_context = index_context.into_prepared()?;
         // Reserve every touched index atomically, then stage one blind
         // operand per queue key in the same transaction as the graph change.
@@ -1142,8 +1146,7 @@ mod additional_tests {
             let mut scope = context.take_or_begin_write_scope().await.unwrap();
             scope
                 .index_context
-                .property_writes
-                .stage(
+                .stage_property_row(
                     &scope.txn,
                     context.tenant_scope,
                     entity,

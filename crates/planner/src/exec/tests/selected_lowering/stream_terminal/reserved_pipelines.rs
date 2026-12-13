@@ -55,6 +55,7 @@ fn selected_reserved_root_stream_pipeline_lowers_to_native_dag() {
             }),
         )),
         profile: &profile,
+        control: &crate::context::Unstoppable,
     })
     .unwrap();
 
@@ -136,6 +137,7 @@ fn selected_reserved_root_stream_variable_pipeline_lowers_to_native_dag() {
             }),
         )),
         profile: &profile,
+        control: &crate::context::Unstoppable,
     })
     .unwrap();
 

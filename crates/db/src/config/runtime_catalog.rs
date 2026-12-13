@@ -35,12 +35,22 @@ pub(crate) fn dynamic_index_definition_from_create_spec(
             )?
             .try_into()?)
         }
-        ir::IndexDdlCreateSpec::EdgeEquality { key } => {
-            Ok(config::SecondaryIndexDefinition::edge_equality(
-                key.label.as_ref(),
-                key.property.as_ref(),
-            )?
-            .try_into()?)
+        ir::IndexDdlCreateSpec::EdgeEquality { key, uniqueness } => {
+            let definition = match uniqueness {
+                catalog::IndexUniqueness::Unique => {
+                    config::SecondaryIndexDefinition::edge_unique_equality(
+                        key.label.as_ref(),
+                        key.property.as_ref(),
+                    )
+                }
+                catalog::IndexUniqueness::NonUnique => {
+                    config::SecondaryIndexDefinition::edge_equality(
+                        key.label.as_ref(),
+                        key.property.as_ref(),
+                    )
+                }
+            }?;
+            Ok(definition.try_into()?)
         }
         ir::IndexDdlCreateSpec::EdgeRange { key } => {
             Ok(config::SecondaryIndexDefinition::edge_range_with_direction(
@@ -136,7 +146,7 @@ pub(crate) fn dynamic_index_identity_from_drop_spec(
             key.label.as_ref(),
             key.property.as_ref(),
         ),
-        ir::IndexDdlDropSpec::EdgeEquality { key } => (
+        ir::IndexDdlDropSpec::EdgeEquality { key, .. } => (
             index_lifecycle::IndexIdentityFamily::SecondaryEquality,
             index_lifecycle::IndexElementKind::Edge,
             key.label.as_ref(),
@@ -271,10 +281,7 @@ pub(crate) fn dynamic_index_definition_from_drop_spec(
                 .ok_or_else(|| {
                     HelixDbError::IndexNotFound(format!(
                         "substring index `{}:{}:{}`",
-                        match identity.element_kind() {
-                            index_lifecycle::IndexElementKind::Node => catalog::ElementKind::Node,
-                            index_lifecycle::IndexElementKind::Edge => catalog::ElementKind::Edge,
-                        },
+                        catalog::ElementKind::from(identity.element_kind()),
                         identity.label(),
                         identity.property()
                     ))
@@ -329,14 +336,27 @@ pub(crate) fn secondary_definition_from_drop_spec(
                 config_range_direction(key.direction),
             )?
         }
-        ir::IndexDdlDropSpec::EdgeEquality { key } => {
-            if !snapshot.edge_eq.contains_key(key) {
+        ir::IndexDdlDropSpec::EdgeEquality { key, uniqueness } => {
+            let Some(existing) = snapshot.edge_eq.get(key) else {
+                return Err(index_not_found("edge equality", key));
+            };
+            if existing.uniqueness != *uniqueness {
                 return Err(index_not_found("edge equality", key));
             }
-            config::SecondaryIndexDefinition::edge_equality(
-                key.label.as_ref(),
-                key.property.as_ref(),
-            )?
+            match uniqueness {
+                catalog::IndexUniqueness::Unique => {
+                    config::SecondaryIndexDefinition::edge_unique_equality(
+                        key.label.as_ref(),
+                        key.property.as_ref(),
+                    )
+                }
+                catalog::IndexUniqueness::NonUnique => {
+                    config::SecondaryIndexDefinition::edge_equality(
+                        key.label.as_ref(),
+                        key.property.as_ref(),
+                    )
+                }
+            }?
         }
         ir::IndexDdlDropSpec::EdgeRange { key } => {
             if !snapshot.edge_range.contains_key(key) {

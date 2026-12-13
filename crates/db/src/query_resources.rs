@@ -253,6 +253,13 @@ pub(crate) struct Reservation {
     budget: Budget,
     bytes: usize,
 }
+impl std::fmt::Debug for Reservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reservation")
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
+}
 impl Reservation {
     /// The bytes this reservation currently admits.
     pub(crate) const fn bytes(&self) -> usize {

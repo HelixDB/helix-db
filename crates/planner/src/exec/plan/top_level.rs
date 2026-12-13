@@ -116,6 +116,7 @@ impl ExecutablePlan {
         let subplan = selected::lowering::lower_selected_executable_batch_entries(
             request.entries,
             request.profile,
+            request.control,
         )?;
         let (steps, root) = subplan.into_parts();
         Self::new(

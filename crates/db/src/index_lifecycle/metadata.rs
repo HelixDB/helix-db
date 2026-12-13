@@ -36,6 +36,14 @@ use super::{
 /// at bootstrap: the transaction that creates the first substring index
 /// writes it, so a store without one stays at version 8 and can roll back.
 /// Binaries that support at most version 8 refuse it.
+///
+/// Version 10 ([`IndexStorageVersion::EDGE_UNIQUE_EQUALITY`]) marks stores
+/// that may hold unique edge equality indexes: definition tag `0x05` and
+/// secondary lane `0x08`, in both entry keys and entry values. It is never
+/// written at bootstrap: the transaction that creates the first unique edge
+/// equality index writes it, so a store without one stays at version 8 or 9
+/// and can roll back. It includes version 9. Binaries that support at most
+/// version 9 refuse it.
 pub(crate) const CURRENT_INDEX_STORAGE_VERSION: u16 = 0x0008;
 
 /// Decoded non-zero index storage format.
@@ -46,7 +54,7 @@ impl IndexStorageVersion {
     /// The version bootstrap and the automatic moves write.
     pub(crate) const CURRENT: Self = Self::DROPPED_GENERATIONS;
     /// The newest version this binary reads and writes.
-    pub(crate) const MAX_SUPPORTED: Self = Self::SUBSTRING_INDEXES;
+    pub(crate) const MAX_SUPPORTED: Self = Self::EDGE_UNIQUE_EQUALITY;
     /// First version with equality bitmaps and the V4 cleanup marker. Older
     /// stores need the equality-bitmap migration; this and later versions
     /// share one equality layout.
@@ -65,6 +73,9 @@ impl IndexStorageVersion {
     /// First version that may hold substring indexes. Only the creation of
     /// the first substring index writes it, in that index's transaction.
     pub(crate) const SUBSTRING_INDEXES: Self = Self(0x0009);
+    /// First version that may hold unique edge equality indexes. Only the
+    /// creation of the first one writes it, in that index's transaction.
+    pub(crate) const EDGE_UNIQUE_EQUALITY: Self = Self(0x000A);
 
     pub(crate) fn new(value: u16) -> Result<Self, crate::encoding::error::EncodingError> {
         if value == 0 {

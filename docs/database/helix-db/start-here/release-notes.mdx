@@ -10,6 +10,44 @@ pageType: "Reference"
 <Update
   label="December 2026"
   rss={{
+    title: "CLI 3.10.0",
+    description: "The CLI defaults to Docker v0.0.22"
+  }}
+>
+- **CLI 3.10.0** defaults to Docker v0.0.22. `helix query --ts` and `helix chef` still install `@helix-db/helix-db@4.1.0`. Projects that saved a `tag` in `helix.toml` keep using it until you change it.
+</Update>
+
+<Update
+  label="December 2026"
+  rss={{
+    title: "Docker v0.0.22: unique edge indexes, faster bulk writes and counts, SlateDB 0.18.1",
+    description: "Unique equality indexes on edge properties, 3-6x faster bulk inserts, native Cypher and SQL counts, typed 400 and 429 errors. Creating the first unique edge index writes storage version 10, which older images cannot open"
+  }}
+>
+- **Unique equality indexes on edge properties.** Create one with `{"create_index": {"spec": {"edge_unique_equality": {"label": "PAID", "property": "eventId"}}}}`. Concurrent writers inserting the same key leave exactly one edge; the others get `409 unique_constraint_violation`. Distinct keys still allow parallel edges between the same endpoints, and null or absent values are never claimed. Reads by key are a single verified point read.
+- **Faster bulk writes.**
+  - IDs are leased a million at a time instead of 10,000, so concurrent bulk inserts no longer wait on a lease extension. On S3, 16 clients writing 1,000-row batches went from about 49K to 290K rows/s.
+  - `addE` reads each endpoint row once per write transaction instead of up to three times.
+  - Text and substring index builds use their own, larger batches.
+  - Cypher `r.f`, `$p.f` and `$xs[i]` no longer copy the whole base value, so `UNWIND $rows AS r CREATE (...)` stops copying each row once per field.
+- **Large write batches plan up to a request ceiling.** Past it they fail with `429 query_memory_limit_exceeded` (split the batch) instead of `400 internal_planner_error`.
+- **Fewer write conflicts.** A filter like `out(E).where(k == $v)` inside a write no longer depends on the whole label, so concurrent creates and deletes of that label stop aborting it with `409`.
+- **Faster reads and counts.**
+  - Cypher and SQL `count` over a label, a single-type hop or a relationship type runs on the native count program, up to thousands of times faster.
+  - Filtered counts and substring-indexed `grep`/`matches` counts read records in batches or through index candidates, as fast as returning the rows.
+  - Whole-label and multi-parent expansions read adjacency in sorted batches.
+- **Typed errors for bad row data.** Native queries that hit a type mismatch, division by zero or a non-finite result return `400 type_error` or `400 arithmetic_error` instead of `500 invalid_query`, matching Cypher.
+- **Fixes:**
+  - A vector or text search followed by `where()` on an indexed property returned no rows. It now returns the matching search results.
+  - An invalid grep or regex pattern passed as a parameter is rejected at plan time in every position, not only once a row reaches it.
+  - A writer flushes its memtable before it hands off, so the next writer replays only the WAL written since.
+- **Storage engine:** SlateDB 0.18.1. TLS clients, object storage among them, prefer hybrid post-quantum key exchange.
+- **Upgrading:** creating the first unique edge index writes storage version 10. This is one-way: v0.0.21 and older refuse a version 10 store, so upgrade every reader before you create one. Stores without a unique edge index keep their version and stay readable by v0.0.21.
+</Update>
+
+<Update
+  label="December 2026"
+  rss={{
     title: "SDKs TypeScript 4.1.0, Rust 4.1.0, Python 0.5.0 and Go v0.5.0, embedded 0.4.0 and CLI 3.9.0",
     description: "Every SDK builds substring indexes, the grep step and the matches predicate; the CLI defaults to Docker v0.0.21"
   }}

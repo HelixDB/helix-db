@@ -19,7 +19,7 @@ Install the SDK and its embedded runtime.
 
 ```bash Rust
 # The crates.io helix-db crate has no `embedded` feature, so build it from the repository.
-cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.9.0 --features embedded
+cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.10.0 --features embedded
 ```
 
 ```bash TypeScript
@@ -36,8 +36,8 @@ python -m pip install helix-db helix-db-embedded
 
 </CodeGroup>
 
-- **Rust** compiles the engine from source; use a current stable toolchain. `v3.9.0` is
-  the CLI release that defaults to image v0.0.21. Its SDK matches the crates.io 4.1.0
+- **Rust** compiles the engine from source; use a current stable toolchain. `v3.10.0` is
+  the CLI release that defaults to image v0.0.22. Its SDK builds on the crates.io 4.1.0
   release the [Rust SDK guide](/database/helix-db/start-here/sdk-setup/rust-project-setup)
   describes, plus the `embedded` feature.
 - **Go** v0.5.0 publishes no native bindings: `NewEmbeddedClient` and

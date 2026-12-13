@@ -208,13 +208,25 @@ fn catalog_keys_and_index_metadata_reject_empty_names() {
         r#"{"index_id":"","uniqueness":"non_unique"}"#
     )
     .is_err());
-    assert!(serde_json::from_str::<EdgeEqualityIndexMeta>(r#"{"index_id":""}"#).is_err());
-    assert!(serde_json::from_str::<NodeRangeIndexMeta>(r#"{"index_id":""}"#).is_err());
-    assert!(serde_json::from_str::<EdgeRangeIndexMeta>(r#"{"index_id":""}"#).is_err());
     assert!(serde_json::from_str::<EdgeEqualityIndexMeta>(
-        r#"{"index_id":"edge_eq:FOLLOWS:status","uniqueness":"unique"}"#
+        r#"{"index_id":"","uniqueness":"non_unique"}"#
     )
     .is_err());
+    assert!(serde_json::from_str::<EdgeEqualityIndexMeta>(
+        r#"{"index_id":"edge_eq:FOLLOWS:status"}"#
+    )
+    .is_err());
+    assert!(serde_json::from_str::<NodeRangeIndexMeta>(r#"{"index_id":""}"#).is_err());
+    assert!(serde_json::from_str::<EdgeRangeIndexMeta>(r#"{"index_id":""}"#).is_err());
+    assert_eq!(
+        serde_json::from_str::<EdgeEqualityIndexMeta>(
+            r#"{"index_id":"edge_eq:FOLLOWS:status","uniqueness":"unique"}"#
+        )
+        .unwrap(),
+        EdgeEqualityIndexMeta::try_new("edge_eq:FOLLOWS:status")
+            .unwrap()
+            .with_uniqueness(IndexUniqueness::Unique)
+    );
     assert!(serde_json::from_str::<NodeRangeIndexMeta>(
         r#"{"index_id":"node_range:User:age","uniqueness":"unique"}"#
     )

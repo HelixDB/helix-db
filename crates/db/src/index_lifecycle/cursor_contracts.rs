@@ -251,7 +251,8 @@ fn valid_stage_cases(scope: DataScope) -> Vec<CursorStageCase> {
                     lane,
                     CanonicalSecondaryValue::equality_string("shared"),
                     match lane {
-                        SecondaryEntryLane::NodeUniqueEquality => None,
+                        SecondaryEntryLane::NodeUniqueEquality
+                        | SecondaryEntryLane::EdgeUniqueEquality => None,
                         SecondaryEntryLane::NodeEquality | SecondaryEntryLane::EdgeEquality => {
                             Some(IndexEntityId::new(11))
                         }
@@ -374,6 +375,26 @@ fn valid_stage_cases(scope: DataScope) -> Vec<CursorStageCase> {
                 WRONG_INDEX_ID,
                 WRONG_GENERATION,
                 SecondaryEntryLane::NodeEquality,
+            ),
+        },
+        CursorStageCase {
+            name: "secondary unique edge equality cleanup",
+            operation: operation(
+                40,
+                IndexIdentityFamily::SecondaryEquality,
+                IndexElementKind::Edge,
+                IndexOperationProgress::SecondaryCleanup(SecondaryCleanupProgress::DeleteEntries(
+                    prefix(equality_entry(
+                        VALID_INDEX_ID,
+                        VALID_GENERATION,
+                        SecondaryEntryLane::EdgeUniqueEquality,
+                    )),
+                )),
+            ),
+            wrong_owner: equality_entry(
+                VALID_INDEX_ID,
+                VALID_GENERATION,
+                SecondaryEntryLane::NodeUniqueEquality,
             ),
         },
         CursorStageCase {

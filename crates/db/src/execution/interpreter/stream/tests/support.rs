@@ -337,3 +337,17 @@ pub(super) fn resolved(db: &crate::HelixDB) -> usize {
         .resolved_index_memberships
         .load(std::sync::atomic::Ordering::Relaxed)
 }
+
+/// Read-set mark calls memberships of `db` made for label decisions.
+pub(super) fn mark_calls(db: &crate::HelixDB) -> usize {
+    db.inner
+        .membership_mark_calls
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `$label` rows memberships of `db` read to decide nodes.
+pub(super) fn label_reads(db: &crate::HelixDB) -> usize {
+    db.inner
+        .label_domain_reads
+        .load(std::sync::atomic::Ordering::Relaxed)
+}

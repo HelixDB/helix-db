@@ -15,7 +15,11 @@ fn all_sources_share_one_budget_and_have_deterministic_fallbacks() {
         .explain()
         .notices
         .contains(&r::PlanNotice::OptimizerBudgetExhausted));
-    assert!(first.metrics.memo_groups <= 1);
+    // Every root is seeded (three sources, the pattern and the row
+    // pipeline), but the sources share one query's budget, so nothing
+    // grows past the seed and only one rule fires.
+    assert_eq!(first.metrics.memo_groups, 5);
+    assert_eq!(first.metrics.memo_exprs, 5);
     assert!(first.metrics.rule_fires <= 1);
     assert_eq!(first.matches()[&0].steps, second.matches()[&0].steps);
     assert_eq!(first.matches()[&0].cartesian_products, 2);

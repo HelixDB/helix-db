@@ -19,7 +19,7 @@ use super::recovery_tests::{enqueue, ledger, queue_target, raw_db, text, vector}
 use super::storage::{QueueStore, StagedAcknowledgement};
 use super::tests::{add_doc, add_text, install_text, open, publisher_with_limits, queue, queued};
 use super::QueueTarget;
-use crate::config::{DbConfig, IndexOperationQueueTuning, QueueLayout, SearchIndexBatchLimits};
+use crate::config::{IndexOperationQueueTuning, QueueLayout, SearchIndexBatchLimits};
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::encoding::v2::values::indexes::operation_queue::{
     QueueFamily, QueueOperand, QueuedOperation,
@@ -162,9 +162,7 @@ async fn text_publication_deletes_only_a_drained_queue() {
     let one_entity = publisher_with_limits(
         &db,
         one_entity_limits(),
-        DbConfig::new()
-            .search_index_backfill()
-            .active_text_mutation(),
+        super::tests::text_limits(one_entity_limits()),
     );
     assert_eq!(one_entity.publish_once(target).await.unwrap(), published(1));
     assert_eq!(
@@ -211,9 +209,7 @@ async fn an_uncertain_removal_that_committed_is_not_counted_as_a_delete() {
     let one_entity = publisher_with_limits(
         &db,
         one_entity_limits(),
-        DbConfig::new()
-            .search_index_backfill()
-            .active_text_mutation(),
+        super::tests::text_limits(one_entity_limits()),
     );
     one_entity
         .hooks()
@@ -379,9 +375,7 @@ async fn a_stale_retained_read_never_deletes_an_operation_it_did_not_see() {
     let one_entity = publisher_with_limits(
         &db,
         one_entity_limits(),
-        DbConfig::new()
-            .search_index_backfill()
-            .active_text_mutation(),
+        super::tests::text_limits(one_entity_limits()),
     );
     let deletes = || {
         one_entity

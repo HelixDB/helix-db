@@ -662,31 +662,40 @@ async fn writes_forget_only_sets_whose_footprint_they_reach_contract() {
     let fixture = fixture("retention-writes").await;
     // The first two plans differ only in their residual, so they share one
     // entry: the second finds the set the first resolved.
-    for (write, resolves) in [
-        (Write::CreateNote, [0, 0, 0, 0]),
-        (Write::AddEdge, [0, 0, 0, 0]),
-        (Write::DropEdge, [0, 0, 0, 0]),
-        (Write::SetTitle, [0, 0, 0, 0]),
-        (Write::SetUnindexed, [0, 0, 0, 0]),
-        (Write::SetKindUnchanged, [0, 0, 0, 0]),
-        (Write::SetKind, [1, 0, 0, 0]),
-        (Write::RemoveKind, [1, 0, 0, 0]),
-        (Write::SetUid, [0, 0, 1, 0]),
-        (Write::CreateAttribute, [1, 0, 1, 1]),
-        (Write::DropAttribute, [1, 0, 1, 1]),
-        (Write::Relabel, [1, 0, 1, 1]),
+    //
+    // The two `Index` sets share one read of the `Attribute` label row, and
+    // the `Labels` set reads it on its own, so warming reads it twice. A
+    // write keeps the shared row unless it creates, deletes, or relabels an
+    // `Attribute` node, edge writes and the endpoint reads they make
+    // included; then the first `Index` set and the `Labels` set read it
+    // again.
+    for (write, resolves, label_rows) in [
+        (Write::CreateNote, [0, 0, 0, 0], 0),
+        (Write::AddEdge, [0, 0, 0, 0], 0),
+        (Write::DropEdge, [0, 0, 0, 0], 0),
+        (Write::SetTitle, [0, 0, 0, 0], 0),
+        (Write::SetUnindexed, [0, 0, 0, 0], 0),
+        (Write::SetKindUnchanged, [0, 0, 0, 0], 0),
+        (Write::SetKind, [1, 0, 0, 0], 0),
+        (Write::RemoveKind, [1, 0, 0, 0], 0),
+        (Write::SetUid, [0, 0, 1, 0], 0),
+        (Write::CreateAttribute, [1, 0, 1, 1], 2),
+        (Write::DropAttribute, [1, 0, 1, 1], 2),
+        (Write::Relabel, [1, 0, 1, 1], 2),
     ] {
         let mut ctx = write_context(&fixture, context::ParamBindings::default()).await;
         let before = live_rows(&fixture, None, None);
-        let start = resolved(&fixture.db);
+        let (start, labels) = (resolved(&fixture.db), label_reads(&fixture.db));
         let mut warm = Vec::new();
         for set in &sets {
             warm.push(exact(&mut ctx, set, &before).await);
         }
         assert_eq!(resolved(&fixture.db) - start, sets.len() - 1, "{write:?}");
         assert_eq!(ctx.prepared_memberships.len(), sets.len() - 1, "{write:?}");
+        assert_eq!(label_reads(&fixture.db) - labels, 2, "{write:?}");
 
         let (created, deleted) = write.apply(&mut ctx, &fixture).await;
+        let labels = label_reads(&fixture.db);
         let after = live_rows(&fixture, created, deleted);
         let mut actual = Vec::new();
         let mut changed = Vec::new();
@@ -697,6 +706,7 @@ async fn writes_forget_only_sets_whose_footprint_they_reach_contract() {
             changed.push(rows != *warm);
         }
         assert_eq!(actual, resolves, "{write:?}");
+        assert_eq!(label_reads(&fixture.db) - labels, label_rows, "{write:?}");
         if matches!(write, Write::SetTitle) {
             // The kept set evaluates the new title per row.
             assert_eq!(changed, [false, true, false, false]);

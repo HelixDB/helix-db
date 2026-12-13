@@ -98,9 +98,10 @@ fn secondary_set_wire_contract_round_trips_logical_identity_only() {
 fn exact_equality_access_round_trips() {
     let access = ExecAccessPlan::Edge(ExecEdgeAccessPlan::Bitmap {
         bitmap: crate::exec::ExecEdgeBitmapExpr::PointRead {
-            index: crate::exec::ExecEdgeNonUniqueEqualityIndex::new(
+            index: crate::exec::ExecEdgeNonUniqueEqualityIndex::try_from(
                 crate::catalog::EdgeEqualityIndexMeta::try_new("follows_status").unwrap(),
-            ),
+            )
+            .unwrap(),
             key: crate::catalog::ScopedPropertyKey::try_new("FOLLOWS", "status").unwrap(),
             value: crate::exec::ExecIndexedEqualityValue::try_from(
                 crate::ir::SecondaryIndexLiteral::new(helix_ast::value::PropertyValue::from(
@@ -186,9 +187,12 @@ fn node_equality_classification_covers_every_literal_and_runtime_family() {
 }
 
 #[test]
-fn edge_equality_classification_has_no_unique_algorithm() {
+fn edge_equality_classification_covers_unique_and_non_unique_algorithms() {
     let key = crate::catalog::ScopedPropertyKey::try_new("FOLLOWS", "status").unwrap();
     let index = crate::catalog::EdgeEqualityIndexMeta::try_new("edge_eq:FOLLOWS:status").unwrap();
+    let unique = index
+        .clone()
+        .with_uniqueness(crate::catalog::IndexUniqueness::Unique);
     assert!(matches!(
         ExecEdgeAccessPlan::exact_equality(
             index.clone(),
@@ -199,29 +203,111 @@ fn edge_equality_classification_has_no_unique_algorithm() {
             bitmap: crate::exec::ExecEdgeBitmapExpr::PointRead { .. }
         }
     ));
-    assert!(matches!(
-        ExecEdgeAccessPlan::exact_equality(
-            index.clone(),
-            key.clone(),
-            equality_literal(helix_ast::value::PropertyValue::Null),
-        ),
-        ExecEdgeAccessPlan::AuthoritativeScan { .. }
-    ));
+    let ExecEdgeAccessPlan::Unique {
+        lookup,
+        verification,
+    } = ExecEdgeAccessPlan::exact_equality(
+        unique.clone(),
+        key.clone(),
+        equality_literal(helix_ast::value::PropertyValue::from("active")),
+    )
+    else {
+        panic!("a unique edge index reads one verified owner")
+    };
+    assert_eq!(lookup.index.metadata(), &unique);
+    assert_eq!(lookup.key, verification.key);
+    assert_eq!(lookup.value, verification.value);
+    // Null equality, NaN and runtime parameters keep their unique-agnostic
+    // primitives; the runtime ones carry the unique metadata to the executor.
+    for index in [index.clone(), unique.clone()] {
+        assert!(matches!(
+            ExecEdgeAccessPlan::exact_equality(
+                index.clone(),
+                key.clone(),
+                equality_literal(helix_ast::value::PropertyValue::Null),
+            ),
+            ExecEdgeAccessPlan::AuthoritativeScan { .. }
+        ));
+        assert_eq!(
+            ExecEdgeAccessPlan::exact_equality(
+                index.clone(),
+                key.clone(),
+                equality_literal(helix_ast::value::PropertyValue::F64(f64::NAN)),
+            ),
+            ExecEdgeAccessPlan::Empty
+        );
+        assert!(matches!(
+            ExecEdgeAccessPlan::exact_equality(
+                index.clone(),
+                key.clone(),
+                crate::ir::IndexValue::Param(crate::ir::NonEmptyString::new("late_status").unwrap()),
+            ),
+            ExecEdgeAccessPlan::DynamicEquality { index: actual, .. } if actual == index
+        ));
+    }
+    let access = ExecAccessPlan::Edge(ExecEdgeAccessPlan::Unique {
+        lookup,
+        verification,
+    });
+    let json = serde_json::to_value(&access).unwrap();
     assert_eq!(
-        ExecEdgeAccessPlan::exact_equality(
-            index.clone(),
-            key.clone(),
-            equality_literal(helix_ast::value::PropertyValue::F64(f64::NAN)),
-        ),
-        ExecEdgeAccessPlan::Empty
+        serde_json::from_value::<ExecAccessPlan>(json.clone()).unwrap(),
+        access
     );
+    let mut non_unique = json;
+    non_unique["edge"]["unique"]["lookup"]["index"]["uniqueness"] = serde_json::json!("non_unique");
+    assert!(serde_json::from_value::<ExecAccessPlan>(non_unique).is_err());
+}
+
+#[test]
+fn edge_exact_equalities_cover_unique_owner_batches() {
+    let key = crate::catalog::ScopedPropertyKey::try_new("PAID", "event_id").unwrap();
+    let unique = crate::catalog::EdgeEqualityIndexMeta::try_new("edge_eq:PAID:event_id")
+        .unwrap()
+        .with_uniqueness(crate::catalog::IndexUniqueness::Unique);
+    let literal = |value: &str| equality_literal(helix_ast::value::PropertyValue::from(value));
     assert!(matches!(
-        ExecEdgeAccessPlan::exact_equality(
-            index,
-            key,
-            crate::ir::IndexValue::Param(crate::ir::NonEmptyString::new("late_status").unwrap()),
+        ExecEdgeSecondarySetPlan::exact_equalities(
+            unique.clone(),
+            key.clone(),
+            crate::ir::AtLeast::from_one(literal("evt-1")),
         ),
-        ExecEdgeAccessPlan::DynamicEquality { .. }
+        ExecEdgeSecondarySetPlan::Unique { .. }
+    ));
+    let mixed = ExecEdgeSecondarySetPlan::exact_equalities(
+        unique.clone(),
+        key.clone(),
+        crate::ir::AtLeast::try_from_vec(vec![
+            literal("evt-1"),
+            equality_literal(helix_ast::value::PropertyValue::Null),
+            literal("evt-2"),
+            equality_literal(helix_ast::value::PropertyValue::F64(f64::NAN)),
+        ])
+        .unwrap(),
+    );
+    // Indexed owners share one verified batch in the place of the first;
+    // null stays its own ordered union child and NaN is dropped.
+    let ExecEdgeSecondarySetPlan::Union { driver, rest } = mixed else {
+        panic!("different physical families must remain an explicit ordered union")
+    };
+    assert!(matches!(
+        driver.as_ref(),
+        ExecEdgeSecondarySetPlan::UniqueUnion { index, values, .. }
+            if values.len() == 2 && index.metadata() == &unique
+    ));
+    assert!(matches!(
+        rest.as_ref(),
+        [ExecEdgeSecondarySetPlan::AuthoritativeScan(_)]
+    ));
+    assert!(matches!(
+        ExecEdgeSecondarySetPlan::exact_equalities(
+            unique,
+            key,
+            crate::ir::AtLeast::from_one(crate::ir::IndexValue::Param(
+                crate::ir::NonEmptyString::new("late_event").unwrap()
+            )),
+        ),
+        ExecEdgeSecondarySetPlan::DynamicEquality { .. }
     ));
 }
 

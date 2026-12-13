@@ -101,7 +101,9 @@ fn family(plan: &exec::ExecCountPlan) -> PhysicalCardinality {
         exec::ExecCountPlan::Constant(_) => PhysicalCardinality::Constant,
         exec::ExecCountPlan::NodeBitmap(plan) => node_bitmap_family(&plan.bitmap),
         exec::ExecCountPlan::EdgeBitmap(plan) => edge_bitmap_family(&plan.bitmap),
-        exec::ExecCountPlan::NodeUnique(_) => PhysicalCardinality::UniqueVerified,
+        exec::ExecCountPlan::NodeUnique(_) | exec::ExecCountPlan::EdgeUnique(_) => {
+            PhysicalCardinality::UniqueVerified
+        }
         exec::ExecCountPlan::NodeRange(_) | exec::ExecCountPlan::EdgeRange(_) => {
             PhysicalCardinality::VerifiedRange
         }
@@ -159,7 +161,9 @@ fn cursor_family(cursor: &exec::ExecCountCursorPlan) -> PhysicalCardinality {
         exec::ExecCountCursorPlan::NodeBitmap(bitmap) => node_bitmap_family(bitmap),
         exec::ExecCountCursorPlan::EdgeBitmap(bitmap) => edge_bitmap_family(bitmap),
         exec::ExecCountCursorPlan::NodeUnique { .. }
-        | exec::ExecCountCursorPlan::NodeUniqueBatch { .. } => PhysicalCardinality::UniqueVerified,
+        | exec::ExecCountCursorPlan::NodeUniqueBatch { .. }
+        | exec::ExecCountCursorPlan::EdgeUnique { .. }
+        | exec::ExecCountCursorPlan::EdgeUniqueBatch { .. } => PhysicalCardinality::UniqueVerified,
         exec::ExecCountCursorPlan::NodeRange(_) | exec::ExecCountCursorPlan::EdgeRange(_) => {
             PhysicalCardinality::VerifiedRange
         }
@@ -247,9 +251,10 @@ mod tests {
 
     fn edge_point(value: &str) -> exec::ExecEdgeBitmapExpr {
         exec::ExecEdgeBitmapExpr::PointRead {
-            index: exec::ExecEdgeNonUniqueEqualityIndex::new(catalog::EdgeEqualityIndexMeta::new(
-                name("edge-equality"),
-            )),
+            index: exec::ExecEdgeNonUniqueEqualityIndex::try_from(
+                catalog::EdgeEqualityIndexMeta::new(name("edge-equality")),
+            )
+            .unwrap(),
             key: catalog::ScopedPropertyKey::try_new("LIKES", "status").unwrap(),
             value: indexed(value),
         }
@@ -297,6 +302,25 @@ mod tests {
                 value: value.clone(),
             },
             exec::ExecNodeAuthoritativeVerificationPlan { key, value },
+        )
+    }
+
+    fn edge_unique_parts() -> (
+        exec::ExecEdgeUniqueOwnerReadPlan,
+        exec::ExecEdgeAuthoritativeVerificationPlan,
+    ) {
+        let key = catalog::ScopedPropertyKey::try_new("PAID", "event_id").unwrap();
+        let value = indexed("evt-1");
+        (
+            exec::ExecEdgeUniqueOwnerReadPlan {
+                index: catalog::EdgeEqualityIndexMeta::new(name("edge-unique"))
+                    .with_uniqueness(catalog::IndexUniqueness::Unique)
+                    .try_into()
+                    .unwrap(),
+                key: key.clone(),
+                value: value.clone(),
+            },
+            exec::ExecEdgeAuthoritativeVerificationPlan { key, value },
         )
     }
 
@@ -404,6 +428,17 @@ mod tests {
                     verification,
                     window: window.clone(),
                 }),
+                PhysicalCardinality::UniqueVerified,
+            ),
+            (
+                {
+                    let (lookup, verification) = edge_unique_parts();
+                    exec::ExecCountPlan::EdgeUnique(exec::ExecEdgeUniqueCountPlan {
+                        lookup,
+                        verification,
+                        window: window.clone(),
+                    })
+                },
                 PhysicalCardinality::UniqueVerified,
             ),
             (
@@ -589,9 +624,10 @@ mod tests {
             ),
             (
                 exec::ExecCountCursorPlan::EdgeBitmap(exec::ExecEdgeBitmapExpr::BatchedUnionRead {
-                    index: exec::ExecEdgeNonUniqueEqualityIndex::new(
+                    index: exec::ExecEdgeNonUniqueEqualityIndex::try_from(
                         catalog::EdgeEqualityIndexMeta::new(name("edge-equality")),
-                    ),
+                    )
+                    .unwrap(),
                     key: catalog::ScopedPropertyKey::try_new("LIKES", "status").unwrap(),
                     values: ir::AtLeast::from_pair(indexed("active"), indexed("inactive")),
                 }),
@@ -615,6 +651,27 @@ mod tests {
                 exec::ExecCountCursorPlan::NodeUnique {
                     lookup,
                     verification,
+                },
+                PhysicalCardinality::UniqueVerified,
+            ),
+            (
+                {
+                    let (lookup, verification) = edge_unique_parts();
+                    exec::ExecCountCursorPlan::EdgeUnique {
+                        lookup,
+                        verification,
+                    }
+                },
+                PhysicalCardinality::UniqueVerified,
+            ),
+            (
+                {
+                    let (lookup, _) = edge_unique_parts();
+                    exec::ExecCountCursorPlan::EdgeUniqueBatch {
+                        index: lookup.index,
+                        key: lookup.key,
+                        values: ir::AtLeast::from_pair(lookup.value, indexed("evt-2")),
+                    }
                 },
                 PhysicalCardinality::UniqueVerified,
             ),

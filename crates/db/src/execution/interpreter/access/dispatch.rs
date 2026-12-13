@@ -390,9 +390,10 @@ pub(super) mod tests {
             value: indexed("active"),
         };
         let edge_bitmap = exec::ExecEdgeBitmapExpr::PointRead {
-            index: exec::ExecEdgeNonUniqueEqualityIndex::new(catalog::EdgeEqualityIndexMeta::new(
-                test_support::name("edge_eq:FOLLOWS:status"),
-            )),
+            index: exec::ExecEdgeNonUniqueEqualityIndex::try_from(
+                catalog::EdgeEqualityIndexMeta::new(test_support::name("edge_eq:FOLLOWS:status")),
+            )
+            .unwrap(),
             key: catalog::ScopedPropertyKey::try_new("FOLLOWS", "status").unwrap(),
             value: indexed("active"),
         };
@@ -581,11 +582,12 @@ pub(super) mod tests {
                         driver: edge_range,
                         filters: ir::AtLeast::from_one(exec::ExecEdgeSecondarySetPlan::Bitmap(
                             exec::ExecEdgeBitmapExpr::PointRead {
-                                index: exec::ExecEdgeNonUniqueEqualityIndex::new(
+                                index: exec::ExecEdgeNonUniqueEqualityIndex::try_from(
                                     catalog::EdgeEqualityIndexMeta::new(test_support::name(
                                         "edge_eq:FOLLOWS:status",
                                     )),
-                                ),
+                                )
+                                .unwrap(),
                                 key: catalog::ScopedPropertyKey::try_new("FOLLOWS", "status")
                                     .unwrap(),
                                 value: indexed("active"),

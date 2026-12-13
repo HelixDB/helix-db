@@ -28,7 +28,39 @@ pub fn plan_with_diagnostics(
     query: &BatchQuery,
     ctx: &context::PlannerContext,
 ) -> Result<PlanningOutput, error::PlannerError> {
-    executable::executable_from_query(query, ctx, Instant::now())
+    plan_with_diagnostics_controlled(query, ctx, &context::Unstoppable)
+}
+
+/// [`plan_with_diagnostics`] under the caller's `control`, which may stop a
+/// request between bounded units of work, such as once its deadline passes
+/// (see [`context::PlanningControl`]). A stopped request fails with
+/// [`error::PlannerError::PlanningStopped`]; one that runs to completion
+/// gets the same plan it would without the control.
+///
+/// ```
+/// use helix_ast::batch::{read_batch, BatchQuery};
+/// use helix_ast::traversal::g;
+/// use helix_planner::context::PlannerContext;
+/// use helix_planner::error::PlannerError;
+/// use helix_planner::planning::{plan_with_diagnostics, plan_with_diagnostics_controlled};
+///
+/// let query = BatchQuery::Read(read_batch().var_as("people", g().n_with_label("Person")));
+/// let ctx = PlannerContext::default();
+///
+/// let planned = plan_with_diagnostics_controlled(&query, &ctx, &|| false).unwrap();
+/// let unlimited = plan_with_diagnostics(&query, &ctx).unwrap();
+/// assert_eq!(planned.plan().steps(), unlimited.plan().steps());
+/// assert_eq!(
+///     plan_with_diagnostics_controlled(&query, &ctx, &|| true).err(),
+///     Some(PlannerError::PlanningStopped)
+/// );
+/// ```
+pub fn plan_with_diagnostics_controlled(
+    query: &BatchQuery,
+    ctx: &context::PlannerContext,
+    control: &dyn context::PlanningControl,
+) -> Result<PlanningOutput, error::PlannerError> {
+    executable::executable_from_query(query, ctx, Instant::now(), control)
         .map(|plan| PlanningOutput::new(plan, ctx))
 }
 

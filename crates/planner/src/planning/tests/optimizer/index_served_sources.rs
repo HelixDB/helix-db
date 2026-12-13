@@ -714,6 +714,103 @@ fn filters_over_parameter_and_variable_ids_keep_every_repeat() {
 }
 
 #[test]
+fn filters_over_search_sources_keep_every_search_row() {
+    // Search rows are ranked and carry `$distance` or `$score`, which no
+    // index row carries, so an intersection with an index set would match
+    // none of them. Node filters decide rows by index membership, and edge
+    // filters, which have no membership yet, evaluate per row over the k
+    // search rows: neither intersects the search with an index set.
+    let searchable = |indexes: IndexCatalogSnapshot| {
+        indexes
+            .with_vector(
+                SearchIndexKey::try_new(ElementKind::Node, "Item", "embedding").unwrap(),
+                SearchIndexScope::Unscoped,
+            )
+            .with_text(
+                SearchIndexKey::try_new(ElementKind::Node, "Item", "body").unwrap(),
+                SearchIndexScope::Unscoped,
+            )
+            .with_vector(
+                SearchIndexKey::try_new(ElementKind::Edge, "Link", "embedding").unwrap(),
+                SearchIndexScope::Unscoped,
+            )
+            .with_text(
+                SearchIndexKey::try_new(ElementKind::Edge, "Link", "note").unwrap(),
+                SearchIndexScope::Unscoped,
+            )
+    };
+    let vector = || g().vector_search_nodes("Item", "embedding", vec![0.1f32, 0.2], 10, None);
+    let text = || g().text_search_nodes("Item", "body", "planner", 10, None);
+    for (context_name, planner_ctx) in contexts() {
+        let planner_ctx = PlannerContext {
+            indexes: searchable(planner_ctx.indexes.clone()),
+            ..planner_ctx
+        };
+        for shape in [
+            vector().where_(Predicate::eq("p0", 1)).values(vec!["p0"]),
+            vector().where_(Predicate::eq("p0", 1)).count(),
+            text().where_(Predicate::eq("p0", 1)).values(vec!["p0"]),
+            text().where_(Predicate::eq("p0", 1)).count(),
+            vector()
+                .where_(Predicate::is_in(
+                    "p0",
+                    PropertyValue::I64Array(vec![1, 2, 3]),
+                ))
+                .values(vec!["p0"]),
+            vector()
+                .where_(Predicate::or(vec![
+                    Predicate::eq("p0", 1),
+                    Predicate::eq("p1", 2),
+                ]))
+                .values(vec!["p0"]),
+            text()
+                .where_(Predicate::and(vec![
+                    Predicate::eq("p0", 1),
+                    Predicate::gte("rank", 3),
+                ]))
+                .values(vec!["p0"]),
+            text()
+                .where_(Predicate::eq("p0", 1))
+                .order_by("rank", Order::Asc)
+                .limit(3usize)
+                .values(vec!["p0"]),
+        ] {
+            let json = semantic(&executable_traversal(shape.clone(), planner_ctx.clone()));
+            assert!(
+                !mentions(&json, "intersect"),
+                "{context_name} {shape:?}: {json:#}"
+            );
+            assert!(
+                mentions(&json, "index_membership"),
+                "{context_name} {shape:?}: {json:#}"
+            );
+            assert!(
+                !filter_strings(&json).contains(&"p0".to_string()),
+                "{context_name} {shape:?}: {json:#}"
+            );
+        }
+        for shape in [
+            g().vector_search_edges("Link", "embedding", vec![0.3f32, 0.4], 10, None)
+                .where_(Predicate::eq("p0", 1))
+                .values(vec!["p0"]),
+            g().text_search_edges("Link", "note", "planner", 10, None)
+                .where_(Predicate::eq("p0", 1))
+                .count(),
+        ] {
+            let json = semantic(&executable_traversal(shape.clone(), planner_ctx.clone()));
+            assert!(
+                !mentions(&json, "intersect"),
+                "{context_name} {shape:?}: {json:#}"
+            );
+            assert!(
+                filter_strings(&json).contains(&"p0".to_string()),
+                "{context_name} {shape:?}: {json:#}"
+            );
+        }
+    }
+}
+
+#[test]
 fn partly_indexed_ors_merge_their_branches_in_id_order() {
     // Branch sets each filtered by their own residual are merged in element
     // order, as the label scan they replace would deliver, never in branch

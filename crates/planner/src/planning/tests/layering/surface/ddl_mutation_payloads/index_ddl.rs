@@ -25,6 +25,14 @@ fn index_ddl_terminals_preserve_specs() {
             IndexSpec::edge_equality("FOLLOWS", "status"),
             IndexDdlCreateSpec::EdgeEquality {
                 key: ScopedPropertyKey::try_new("FOLLOWS", "status").unwrap(),
+                uniqueness: IndexUniqueness::NonUnique,
+            },
+        ),
+        (
+            IndexSpec::edge_unique_equality("PAID", "eventId"),
+            IndexDdlCreateSpec::EdgeEquality {
+                key: ScopedPropertyKey::try_new("PAID", "eventId").unwrap(),
+                uniqueness: IndexUniqueness::Unique,
             },
         ),
         (
@@ -134,6 +142,14 @@ fn index_ddl_terminals_preserve_specs() {
             IndexSpec::edge_equality("FOLLOWS", "status"),
             IndexDdlDropSpec::EdgeEquality {
                 key: ScopedPropertyKey::try_new("FOLLOWS", "status").unwrap(),
+                uniqueness: IndexUniqueness::NonUnique,
+            },
+        ),
+        (
+            IndexSpec::edge_unique_equality("PAID", "eventId"),
+            IndexDdlDropSpec::EdgeEquality {
+                key: ScopedPropertyKey::try_new("PAID", "eventId").unwrap(),
+                uniqueness: IndexUniqueness::Unique,
             },
         ),
         (

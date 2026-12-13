@@ -334,6 +334,9 @@ async fn retained_queues_stay_within_the_writer_budget_across_many_targets() {
     const DOCS: usize = 4_000;
     const PROPERTIES: [&str; 4] = ["p0", "p1", "p2", "p3"];
     const CEILING: u64 = 120_000 + DOCS as u64 * super::backlog::OPERATION_OVERHEAD_BYTES;
+    // Text epochs of the vector batch's 512 entities, so each target takes
+    // several.
+    let limits = DbConfig::new().search_index_backfill();
     let db = open(
         "queue-retained-budget",
         Arc::new(InMemory::new()),
@@ -341,7 +344,8 @@ async fn retained_queues_stay_within_the_writer_budget_across_many_targets() {
             IndexOperationQueueTuning::default()
                 .with_max_retained_bytes(NonZeroU64::new(CEILING).unwrap())
                 .unwrap(),
-        ),
+        )
+        .with_search_index_backfill_limits(limits.try_with_text_batch(limits.batch()).unwrap()),
     )
     .await;
     for property in PROPERTIES {

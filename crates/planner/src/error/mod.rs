@@ -45,6 +45,22 @@ pub enum PlannerError {
         /// Memo/optimizer failure.
         memo_error: memo::MemoError,
     },
+    /// The request needs more optimizer work than any one request may use
+    /// (see [`crate::context::HardCap::Ceiling`]). Its entries would plan in
+    /// smaller requests, so the caller should split the batch.
+    #[error(
+        "the request needs more than {ceiling} {limit} to plan; split the batch into smaller requests"
+    )]
+    PlanningLimitExceeded {
+        /// The work the request ran out of.
+        limit: crate::context::HardLimit,
+        /// The request-wide ceiling it reached.
+        ceiling: usize,
+    },
+    /// The caller's [`crate::context::PlanningControl`] stopped planning
+    /// before it finished.
+    #[error("planning stopped before it finished")]
+    PlanningStopped,
     /// Cascades optimizer produced a result, but physical selection failed.
     #[error("optimizer selection failed: {selection_error}")]
     OptimizerSelectionFailure {
@@ -300,6 +316,10 @@ impl PlannerError {
             | Self::OptimizerSelectionFailure { .. } => {
                 error_code::QueryErrorCode::InternalPlannerError
             }
+            Self::PlanningLimitExceeded { .. } => {
+                error_code::QueryErrorCode::QueryMemoryLimitExceeded
+            }
+            Self::PlanningStopped => error_code::QueryErrorCode::QueryDeadlineExceeded,
             Self::UnsupportedEdgeAllTarget => error_code::QueryErrorCode::UnsupportedEdgeAllTarget,
             Self::NonLiteralIndexExpression { .. } => {
                 error_code::QueryErrorCode::NonLiteralIndexExpression
@@ -438,6 +458,14 @@ mod tests {
             .all(|error| error.error_code() == Code::InternalPlannerError));
 
         let errors = vec![
+            (
+                PlannerError::PlanningLimitExceeded {
+                    limit: crate::context::HardLimit::MemoGroups,
+                    ceiling: 50_000,
+                },
+                Code::QueryMemoryLimitExceeded,
+            ),
+            (PlannerError::PlanningStopped, Code::QueryDeadlineExceeded),
             (
                 PlannerError::InvalidIndexOperationId(
                     crate::ir::IndexOperationId::try_new("").unwrap_err(),

@@ -110,7 +110,7 @@ impl<'db> ExecutionContext<'db> {
             .expect("a create transition has an after row")
             .write_payload();
         index_context.maintain_graph_indexes(transition, self.row_memory.as_ref())?;
-        index_context.property_writes.stage(
+        index_context.stage_property_row(
             txn,
             self.tenant_scope,
             GraphEntity::node(node_id),
@@ -226,7 +226,7 @@ impl<'db> ExecutionContext<'db> {
             .expect("a replacement transition has an after row")
             .clone();
         index_context.maintain_graph_indexes(transition, self.row_memory.as_ref())?;
-        index_context.property_writes.stage(
+        index_context.stage_property_row(
             txn,
             self.tenant_scope,
             GraphEntity::node(node_id),
@@ -303,7 +303,7 @@ impl<'db> ExecutionContext<'db> {
             .expect("a replacement transition has an after row")
             .clone();
         index_context.maintain_graph_indexes(transition, self.row_memory.as_ref())?;
-        index_context.property_writes.stage(
+        index_context.stage_property_row(
             txn,
             self.tenant_scope,
             GraphEntity::node(node_id),
@@ -381,26 +381,41 @@ impl<'db> ExecutionContext<'db> {
         })
     }
 
-    /// One read of which `node_ids` exist in the transaction's view, its own
-    /// writes included, taking no read dependency on their rows. The caller
-    /// must stage an adjacency merge on each node it relies on, or record the
-    /// read so commit restores the dependency: see `ExistenceReads`.
+    /// Which `node_ids` exist in the transaction's view, its own writes
+    /// included, taking no read dependency on their rows.
+    ///
+    /// A node a recorded read already answers, with no write to its row
+    /// since, is not read again; the rest take one multi-get. Each answer is
+    /// recorded in `index_context`, admitted before the read, and becomes a
+    /// dependency at commit unless an adjacency merge covers it: see
+    /// `ExistenceReads`.
     pub(super) async fn observe_node_existence(
         &self,
         txn: &impl crate::transaction::Mutation,
+        index_context: &MutationIndexContext,
         node_ids: impl IntoIterator<Item = u64>,
     ) -> Result<ObservedNodeExistence> {
+        let mut present = BTreeSet::new();
         let requested = super::observations::RowKeys::new(
-            node_ids,
+            node_ids.into_iter().filter(|node_id| {
+                match index_context.known_node_existence(*node_id) {
+                    Some(exists) => {
+                        if exists {
+                            present.insert(*node_id);
+                        }
+                        false
+                    }
+                    None => true,
+                }
+            }),
             super::observations::Kind::Nodes,
             self.tenant_scope,
             self.row_memory.as_ref(),
         )?;
         if requested.ids.is_empty() {
-            return Ok(ObservedNodeExistence {
-                present: BTreeSet::new(),
-            });
+            return Ok(ObservedNodeExistence { present });
         }
+        index_context.admit_existence_reads(requested.ids.len())?;
         let request = crate::query_resources::properties::ReadRequest::new(
             requested.keys.len(),
             self.row_memory.as_ref(),
@@ -413,15 +428,20 @@ impl<'db> ExecutionContext<'db> {
             })
         });
         let values = request.attach(txn.read_without_dependency(&requested.keys).await?)?;
-        Ok(ObservedNodeExistence {
-            present: requested
+        index_context.record_existence_reads(
+            requested
                 .ids
                 .iter()
                 .copied()
                 .zip(values)
-                .filter_map(|(id, value)| value.map(|_| id))
-                .collect(),
-        })
+                .map(|(node_id, value)| (node_id, value.is_some()))
+                .inspect(|(node_id, exists)| {
+                    if *exists {
+                        present.insert(*node_id);
+                    }
+                }),
+        );
+        Ok(ObservedNodeExistence { present })
     }
 
     /// One read of each node's row and adjacency row, stopping at the node
@@ -615,7 +635,7 @@ impl<'db> ExecutionContext<'db> {
                     })
                     .transpose()?;
                 index_context.maintain_graph_indexes(transition, self.row_memory.as_ref())?;
-                index_context.property_writes.stage(
+                index_context.stage_property_row(
                     txn,
                     self.tenant_scope,
                     GraphEntity::node(node_id),

@@ -43,6 +43,7 @@ fn selected_executable_batch_lowers_control_root_pipeline_with_selected_input() 
             }),
         )),
         profile: &profile,
+        control: &crate::context::Unstoppable,
     })
     .unwrap();
 
@@ -168,6 +169,7 @@ fn selected_executable_batch_lowers_control_root_terminals_with_selected_input()
                     )),
                 ),
                 profile: &profile,
+                control: &crate::context::Unstoppable,
             })
             .unwrap();
 

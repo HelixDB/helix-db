@@ -60,6 +60,7 @@ fn selected_executable_batch_lowers_reserved_root_pipeline_input() {
             }),
         )),
         profile: &profile,
+        control: &crate::context::Unstoppable,
     })
     .unwrap();
 
@@ -153,6 +154,7 @@ fn selected_executable_batch_lowers_reserved_root_variable_pipeline_input() {
             }),
         )),
         profile: &profile,
+        control: &crate::context::Unstoppable,
     })
     .unwrap();
 

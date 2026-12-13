@@ -15,7 +15,7 @@ use super::super::{
     ExecStepId, ExecVariableOp, ExecutableDagBuilder, ExecutableSubplan, StepDraft,
 };
 use super::*;
-use crate::{cost, ir, logical, physical, properties};
+use crate::{context, cost, ir, logical, physical, properties};
 
 mod access;
 mod alternative;

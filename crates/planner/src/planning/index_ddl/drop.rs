@@ -9,7 +9,7 @@ mod secondary;
 use helix_ast::index::IndexSpec;
 
 use super::shared;
-use crate::{error, ir};
+use crate::{catalog, error, ir};
 
 pub(in crate::planning) fn index_ddl_drop_spec(
     spec: &IndexSpec,
@@ -25,7 +25,12 @@ pub(in crate::planning) fn index_ddl_drop_spec(
             property,
             direction,
         } => secondary::node_range(label, property, *direction),
-        IndexSpec::EdgeEquality { label, property } => secondary::edge_equality(label, property),
+        IndexSpec::EdgeEquality { label, property } => {
+            secondary::edge_equality(label, property, catalog::IndexUniqueness::NonUnique)
+        }
+        IndexSpec::EdgeUniqueEquality { label, property } => {
+            secondary::edge_equality(label, property, catalog::IndexUniqueness::Unique)
+        }
         IndexSpec::EdgeRange {
             label,
             property,

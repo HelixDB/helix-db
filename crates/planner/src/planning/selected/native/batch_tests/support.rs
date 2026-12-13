@@ -37,7 +37,7 @@ pub(super) fn lower_batch(
     query: &batch::BatchQuery,
     ctx: &context::PlannerContext,
 ) -> Result<(exec::SelectedExecutableBatchEntries, exec::PlannerMetrics), error::PlannerError> {
-    cascades_batch_entries_from_ast(query, ctx)
+    cascades_batch_entries_from_ast(query, ctx, &crate::context::Unstoppable)
 }
 
 pub(super) fn selected_group(root: &exec::SelectedExecutableRunRoot) -> usize {

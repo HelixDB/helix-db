@@ -1519,34 +1519,41 @@ mod tests {
         .await
         .unwrap();
 
-        let unique_id = index_lifecycle::IndexEntityId::new(54);
-        let unique_kind = ScopedKey::SecondaryEntry(
-            SecondaryEntryKey::try_new(
-                IndexId::new(34).unwrap(),
-                IndexGenerationId::new(44).unwrap(),
-                SecondaryEntryLane::NodeUniqueEquality,
-                CanonicalSecondaryValue::equality_string("preserved-unique"),
-                None,
+        // Unique node and edge owner rows are not V3 bitmap members.
+        let mut preserved = Vec::new();
+        for (index, lane) in [
+            (34, SecondaryEntryLane::NodeUniqueEquality),
+            (35, SecondaryEntryLane::EdgeUniqueEquality),
+        ] {
+            let unique_kind = ScopedKey::SecondaryEntry(
+                SecondaryEntryKey::try_new(
+                    IndexId::new(index).unwrap(),
+                    IndexGenerationId::new(index + 10).unwrap(),
+                    lane,
+                    CanonicalSecondaryValue::equality_string("preserved-unique"),
+                    None,
+                )
+                .unwrap(),
+            );
+            let unique_key = ManagedIndexKey::Data {
+                scope: tenant,
+                kind: unique_kind.clone(),
+            }
+            .to_bytes();
+            let unique_value = encode_secondary_entry(&SecondaryEntryValue {
+                index_id: IndexId::new(index).unwrap(),
+                generation: IndexGenerationId::new(index + 10).unwrap(),
+                lane,
+                entity_id: index_lifecycle::IndexEntityId::new(index + 20),
+            });
+            db.put(
+                tenant_envelope_migration::legacy_data_key(tenant, unique_kind),
+                unique_value.clone(),
             )
-            .unwrap(),
-        );
-        let unique_key = ManagedIndexKey::Data {
-            scope: tenant,
-            kind: unique_kind.clone(),
+            .await
+            .unwrap();
+            preserved.push((unique_key, unique_value));
         }
-        .to_bytes();
-        let unique_value = encode_secondary_entry(&SecondaryEntryValue {
-            index_id: IndexId::new(34).unwrap(),
-            generation: IndexGenerationId::new(44).unwrap(),
-            lane: SecondaryEntryLane::NodeUniqueEquality,
-            entity_id: unique_id,
-        });
-        db.put(
-            tenant_envelope_migration::legacy_data_key(tenant, unique_kind),
-            unique_value.clone(),
-        )
-        .await
-        .unwrap();
 
         crate::migrations::startup::bootstrap_writer(&db)
             .await
@@ -1560,7 +1567,9 @@ mod tests {
                 row.key
             );
         }
-        assert_eq!(db.get(unique_key).await.unwrap(), Some(unique_value));
+        for (unique_key, unique_value) in preserved {
+            assert_eq!(db.get(unique_key).await.unwrap(), Some(unique_value));
+        }
         assert!(crate::migrations::index_storage_v4_cleanup_ready(&db)
             .await
             .unwrap());

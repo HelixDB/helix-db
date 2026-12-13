@@ -225,5 +225,5 @@ pub(super) fn selectable_root(expr: logical::LogicalExpr) -> SelectableRunRoot {
 pub(super) fn selected_planner(
     ctx: &crate::context::PlannerContext,
 ) -> SelectedCascadesPlanner<'_> {
-    SelectedCascadesPlanner::new(ctx)
+    SelectedCascadesPlanner::new(ctx, &crate::context::Unstoppable)
 }

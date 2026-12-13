@@ -121,6 +121,10 @@ name = "concurrent_request_throughput"
 harness = false
 
 [[bench]]
+name = "edge_insert_existence"
+harness = false
+
+[[bench]]
 name = "secondary_equality_hot_path"
 harness = false
 required-features = ["bench-internals"]

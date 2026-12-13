@@ -9,6 +9,7 @@ mod dependencies;
 mod grep;
 mod matches;
 mod membership;
+mod membership_conflicts;
 mod membership_retention;
 mod projection_order;
 mod record_batches;

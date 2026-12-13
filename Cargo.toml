@@ -16,6 +16,7 @@ members = [
     "crates/db-testkit",
     "crates/value-semantics",
     "tools/opencypher-tck",
+    "tools/neo4j-migrate",
 ]
 exclude = ["bindings/uniffi-bindgen"]
 resolver = "3"

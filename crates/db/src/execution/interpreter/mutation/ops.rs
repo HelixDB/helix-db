@@ -167,6 +167,7 @@ impl<'db> ExecutionContext<'db> {
         let endpoint_existence = self
             .observe_node_existence(
                 &scope.txn,
+                &scope.index_context,
                 source_rows_and_properties
                     .iter()
                     .map(|(_, from, _)| *from)

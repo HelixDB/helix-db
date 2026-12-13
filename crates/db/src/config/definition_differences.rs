@@ -332,6 +332,32 @@ mod tests {
             "secondary_kind, uniqueness, direction"
         );
         assert!(NonEmptyDefinitionDifferences::between(&existing, &existing).is_none());
+
+        let edge = |definition: SecondaryIndexDefinition| {
+            ValidatedDynamicIndexDefinition::try_from(definition).unwrap()
+        };
+        let plain = edge(SecondaryIndexDefinition::edge_equality("PAID", "eventId").unwrap());
+        let unique =
+            edge(SecondaryIndexDefinition::edge_unique_equality("PAID", "eventId").unwrap());
+        assert_eq!(
+            NonEmptyDefinitionDifferences::between(&plain, &unique)
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![DefinitionDifference::Uniqueness]
+        );
+        assert!(NonEmptyDefinitionDifferences::between(&unique, &unique).is_none());
+        let node_unique = ValidatedDynamicIndexDefinition::try_from(
+            SecondaryIndexDefinition::node_unique_equality("PAID", "eventId").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            NonEmptyDefinitionDifferences::between(&node_unique, &unique)
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![DefinitionDifference::ElementType]
+        );
     }
 
     #[test]

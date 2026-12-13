@@ -15,6 +15,8 @@ mod value;
 
 use super::*;
 use futures::future::BoxFuture;
+#[cfg(test)]
+pub(super) use retain::retain_membership;
 use std::collections::{BTreeMap, BTreeSet};
 use value::{Items, Shape};
 

@@ -1752,6 +1752,90 @@ mod tests {
         ));
     }
 
+    /// A datetime under an empty key would need a declared field named "",
+    /// which the server rejects, so `#[query]` fails with
+    /// [`QueryError::EmptyObjectFieldName`] instead of panicking, wherever
+    /// the empty key sits. Without datetimes the value stays untyped and
+    /// keeps the empty key.
+    #[test]
+    fn empty_object_keys_holding_datetimes_fail_to_declare() {
+        let dt = || PropertyValue::DateTime(0);
+        let empty = |value: PropertyValue| PropertyValue::object(vec![("", value)]);
+        let row = |entries: Vec<(&str, PropertyValue)>| {
+            entries
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .collect::<ParamObject>()
+        };
+
+        // `#[query]` objects: the empty key holds the datetime, or sits
+        // beside one and would be declared `value`.
+        for obj in [
+            row(vec![("", dt())]),
+            row(vec![("", PropertyValue::from("x")), ("at", dt())]),
+        ] {
+            assert!(
+                matches!(q_object(obj.clone()), Err(QueryError::EmptyObjectFieldName)),
+                "{obj:?}"
+            );
+        }
+        assert!(matches!(
+            q_datetime_map(BTreeMap::from([(String::new(), DateTime::from_millis(0))])),
+            Err(QueryError::EmptyObjectFieldName)
+        ));
+        // Rows of objects, alike or joined with a row missing the key.
+        for rows in [
+            vec![row(vec![("", dt())]), row(vec![("", dt())])],
+            vec![row(vec![("", dt())]), row(vec![("at", dt())])],
+        ] {
+            assert!(
+                matches!(q_rows(rows.clone()), Err(QueryError::EmptyObjectFieldName)),
+                "{rows:?}"
+            );
+        }
+        // Elements whose shapes differ fail on the empty key rather than
+        // reporting a type mismatch: an object beside text, a nested object
+        // beside text, and arrays whose objects conflict under the empty key.
+        for value in [
+            vec![empty(dt()), PropertyValue::from("x")],
+            vec![
+                PropertyValue::object(vec![("a", empty(dt()))]),
+                PropertyValue::object(vec![("a", PropertyValue::from("x"))]),
+            ],
+            vec![
+                PropertyValue::array(vec![empty(dt())]),
+                PropertyValue::array(vec![PropertyValue::from("x")]),
+            ],
+            vec![
+                PropertyValue::array(vec![empty(dt())]),
+                PropertyValue::array(vec![empty(PropertyValue::array(vec![
+                    PropertyValue::from("x"),
+                ]))]),
+            ],
+        ] {
+            let value = PropertyValue::array(value);
+            assert!(
+                matches!(
+                    q_value(value.clone()),
+                    Err(QueryError::EmptyObjectFieldName)
+                ),
+                "{value:?}"
+            );
+        }
+
+        // Without a datetime, nothing is declared and the empty key is sent.
+        let untyped = q_object(row(vec![("", PropertyValue::from("x"))])).unwrap();
+        assert_eq!(
+            declared_and_reparsed(&untyped, "obj"),
+            QueryParamType::Object
+        );
+        let untyped_rows = q_rows(vec![row(vec![("", PropertyValue::from("x"))])]).unwrap();
+        assert_eq!(
+            declared_and_reparsed(&untyped_rows, "rows"),
+            QueryParamType::Array(Box::new(QueryParamType::Object))
+        );
+    }
+
     /// Rows that differ only by omitted keys are accepted: a key missing
     /// from some rows is declared nullable, which the server accepts omitted
     /// and keeps omitted, so every row is sent and stored as given.

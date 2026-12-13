@@ -1049,6 +1049,7 @@ func fixtureRawWriteSteps() fixture {
 		"901-exhaustive-raw-write-steps",
 		write().
 			VarAs("raw_unique_index", helix.G().CreateIndexIfNotExists(helix.NodeUniqueEqualityIndex("ParityUser", "externalId"))).
+			VarAs("raw_edge_unique_index", helix.G().CreateIndexIfNotExists(helix.EdgeUniqueEqualityIndex("FOLLOWS", "eventId"))).
 			VarAs("raw_drop_range_index", helix.G().DropIndex(helix.NodeRangeIndex("ParityUser", "age"))).
 			VarAs("raw_node_vector_index", helix.G().CreateVectorIndexNodes("ParityUser", "embedding", 3, helix.VectorDistanceCosine, "tenantId")).
 			VarAs("raw_edge_vector_index", helix.G().CreateVectorIndexEdges("FOLLOWS", "embedding", 2, helix.VectorDistanceCosine, "tenantId")).
@@ -1057,7 +1058,7 @@ func fixtureRawWriteSteps() fixture {
 			VarAs("raw_mutations", helix.G().AddN("RawNode", helix.Props{helix.Prop("name", "raw")}).SetProperty("name", helix.ExprParam("name")).RemoveProperty("old").DropEdge(helix.NodeID(999_999)).DropEdgeLabeled(helix.NodeID(999_999), "RAW_EDGE").DropEdgeByID(helix.EdgeID(999_999)).AddE("RAW_EDGE", helix.NodeVar("raw_mutations"), helix.Props{helix.Prop("weight", int64(1))}).Drop()).
 			VarAs("retry_index_operation", helix.G().RetryIndexOperation("018f0c58-6bc7-7c56-8d3d-9c5f18a0f001")).
 			VarAs("abort_index_operation", helix.G().AbortIndexOperation("018f0c58-6bc7-7c56-8d3d-9c5f18a0f001")).
-			Returning("raw_unique_index", "raw_drop_range_index", "raw_node_vector_index", "raw_edge_vector_index", "raw_node_text_index", "raw_edge_text_index", "raw_mutations", "retry_index_operation", "abort_index_operation"),
+			Returning("raw_unique_index", "raw_edge_unique_index", "raw_drop_range_index", "raw_node_vector_index", "raw_edge_vector_index", "raw_node_text_index", "raw_edge_text_index", "raw_mutations", "retry_index_operation", "abort_index_operation"),
 	)
 }
 

@@ -204,8 +204,8 @@ graph of nodes and directed edges with typed properties. You build queries with 
 SDKs in Rust, TypeScript, Go, and Python, or as raw JSON, rather than writing SQL.
 Several relational ideas carry over:
 
-- **Indexes.** Secondary indexes provide equality, unique equality (node labels only),
-  and ascending or descending range lookups, on nodes or edges. See
+- **Indexes.** Secondary indexes provide equality, unique equality, and ascending or
+  descending range lookups, on nodes or edges. See
   [secondary indexes](/database/helix-db/query-guides/secondary-indexes).
 - **Transactions.** Each request is one ACID transaction over a committed snapshot with
   serializable snapshot isolation, and conflicting writes are detected at commit. All

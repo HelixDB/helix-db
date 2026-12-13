@@ -604,7 +604,7 @@ impl<'db> ExecutionContext<'db> {
             let definition = definition.clone();
             let query = query.to_string();
             let statistics = statistics.clone();
-            super::blocking::run_blocking(&self.execution_control, move |probe| {
+            crate::execution_control::run_blocking(&self.execution_control, move |probe| {
                 crate::search::text::search_pending_documents(
                     &definition,
                     &documents,
@@ -808,7 +808,7 @@ async fn score_pending_vectors<D: crate::search::vector::Distance>(
     let entities = pending.entities().clone();
     let candidates = candidates.cloned();
     let query = query.to_vec();
-    super::blocking::run_blocking(control, move |probe| {
+    crate::execution_control::run_blocking(control, move |probe| {
         let rank = |left: &crate::search::vector::SearchResult,
                     right: &crate::search::vector::SearchResult| {
             left.score()

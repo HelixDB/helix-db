@@ -259,6 +259,7 @@ fn selected_run_root_plan(
             }),
         )),
         profile,
+        control: &crate::context::Unstoppable,
     })
     .expect("selected test root must lower to an executable plan")
 }

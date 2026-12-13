@@ -12,7 +12,7 @@ pub(super) fn node_equality(
 ) -> Result<ir::IndexDdlCreateSpec, error::PlannerError> {
     Ok(ir::IndexDdlCreateSpec::NodeEquality {
         key: shared::scoped_property_key(label, property)?,
-        uniqueness: index_uniqueness(unique),
+        uniqueness: shared::index_uniqueness(unique),
     })
 }
 
@@ -29,9 +29,11 @@ pub(super) fn node_range(
 pub(super) fn edge_equality(
     label: &str,
     property: &str,
+    uniqueness: catalog::IndexUniqueness,
 ) -> Result<ir::IndexDdlCreateSpec, error::PlannerError> {
     Ok(ir::IndexDdlCreateSpec::EdgeEquality {
         key: shared::scoped_property_key(label, property)?,
+        uniqueness,
     })
 }
 
@@ -43,12 +45,4 @@ pub(super) fn edge_range(
     Ok(ir::IndexDdlCreateSpec::EdgeRange {
         key: shared::scoped_property_direction_key(label, property, direction)?,
     })
-}
-
-fn index_uniqueness(unique: bool) -> catalog::IndexUniqueness {
-    if unique {
-        catalog::IndexUniqueness::Unique
-    } else {
-        catalog::IndexUniqueness::NonUnique
-    }
 }

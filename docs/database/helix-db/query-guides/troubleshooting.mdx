@@ -96,7 +96,7 @@ Nothing committed. Branch on `retryable`:
 | `retryable` | Cause | Fix |
 | --- | --- | --- |
 | `true`: `transaction_conflict`, `request_read_view_changed`, `stale_index_generation` | The request could not commit against current state. | Resend the whole request with bounded backoff, never only part of a multi-mutation request. Re-read first if you built it from an earlier read. |
-| `false`, such as `unique_constraint_violation` | It conflicts with the database's state, such as another node owning a unique value. | Choose another value or update the existing node; resent unchanged, it fails again. To upsert, see [upsert without MERGE](/database/helix-db/query-guides/cypher#upsert-without-merge). |
+| `false`, such as `unique_constraint_violation` | It conflicts with the database's state, such as another node or edge owning a unique value. | Choose another value or update the existing node or edge; resent unchanged, it fails again. A replayed single-event edge write that fails this way was [already written](/database/helix-db/query-guides/writing-data#create-an-edge-once); a batch of several events is rolled back whole, so resend only the events that do not exist yet; replays are only reliably rejected once the unique index's operation has `succeeded`. To upsert, see [upsert without MERGE](/database/helix-db/query-guides/cypher#upsert-without-merge). |
 
 ## Write returns HTTP 408 after 30 seconds
 
@@ -116,7 +116,9 @@ Cypher and SQL statements also return this code after 30 seconds of execution;
 
 **Cause:** a Cypher or SQL statement exceeded the per-query budget named in
 `details.detail` (HTTP 429); `query_memory_limit_exceeded` is the same for
-`POST /v2/query`. Nothing was written, and retrying unchanged fails the same way.
+`POST /v2/query`, which also returns it for a batch that needs more planning
+than one request may use (roughly 12,000 to 50,000 distinct entries, by
+shape). Nothing was written, and retrying unchanged fails the same way.
 
 **Fix:** add `LIMIT`, return fewer or smaller values, or split a batch. See
 [Cypher limits](/database/helix-db/query-guides/cypher#limits).

@@ -8,7 +8,6 @@ use crate::{exec, ir, memo, optimizer};
 /// Build the public optimization result and finish request-scoped metrics.
 pub(super) fn finish(
     memo: memo::Memo,
-    root: memo::MemoGroupId,
     roots: ir::AtLeast<memo::MemoGroupId, 1>,
     physical: BTreeMap<memo::MemoGroupId, Vec<optimizer::result::PendingPhysicalAlternative>>,
     mut metrics: exec::PlannerMetrics,
@@ -20,5 +19,5 @@ pub(super) fn finish(
     metrics.alternatives_considered = physical.values().map(Vec::len).sum();
     metrics.optimization_micros = started.elapsed().as_micros() as u64;
     metrics.guardrail_hit = guardrail.is_some();
-    optimizer::OptimizationResult::new(memo, root, roots, physical, metrics, guardrail)
+    optimizer::OptimizationResult::new(memo, roots[0], roots, physical, metrics, guardrail)
 }

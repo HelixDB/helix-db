@@ -33,6 +33,14 @@ fn drop_spec_keeps_secondary_index_identity_fields() {
             IndexSpec::edge_equality("FOLLOWS", "status"),
             ir::IndexDdlDropSpec::EdgeEquality {
                 key: catalog::ScopedPropertyKey::try_new("FOLLOWS", "status").unwrap(),
+                uniqueness: catalog::IndexUniqueness::NonUnique,
+            },
+        ),
+        (
+            IndexSpec::edge_unique_equality("PAID", "eventId"),
+            ir::IndexDdlDropSpec::EdgeEquality {
+                key: catalog::ScopedPropertyKey::try_new("PAID", "eventId").unwrap(),
+                uniqueness: catalog::IndexUniqueness::Unique,
             },
         ),
         (

@@ -346,6 +346,15 @@ class DslAstTests(unittest.TestCase):
                     QueryParamType.object(invalid)  # type: ignore[arg-type]
                 with self.assertRaises(TypeError):
                     param.object(invalid)  # type: ignore[arg-type]
+        for invalid in [
+            {"": QueryParamType.string()},
+            {"at": QueryParamType.date_time(), "": QueryParamType.string()},
+        ]:
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(TypeError, "field name must not be empty"):
+                    QueryParamType.object(invalid)
+        with self.assertRaisesRegex(TypeError, "field name must not be empty"):
+            param.object({"at": param.date_time(), "": param.string()})
         with self.assertRaises(TypeError):
             param.object(param.string())  # type: ignore[arg-type]
         self.assertEqual(parsed(QueryParamType.object()), "object")
@@ -1209,6 +1218,26 @@ class DslAstTests(unittest.TestCase):
         self.assertEqual(
             parsed(Projection.expr("score_copy", Expr.prop("metadata.score"))),
             {"expr": {"alias": "score_copy", "expr": {"property": "metadata.score"}}},
+        )
+        self.assertEqual(
+            parsed(IndexSpec.node_equality("User", "email")),
+            {"node_equality": {"label": "User", "property": "email", "unique": False}},
+        )
+        self.assertEqual(
+            parsed(IndexSpec.node_unique_equality("User", "email")),
+            {"node_equality": {"label": "User", "property": "email", "unique": True}},
+        )
+        self.assertEqual(
+            parsed(IndexSpec.edge_equality("PAID", "eventId")),
+            {"edge_equality": {"label": "PAID", "property": "eventId"}},
+        )
+        self.assertEqual(
+            parsed(IndexSpec.edge_unique_equality("PAID", "eventId")),
+            {"edge_unique_equality": {"label": "PAID", "property": "eventId"}},
+        )
+        self.assertEqual(
+            parsed(IndexSpec.edgeUniqueEquality("PAID", "eventId")),
+            parsed(IndexSpec.edge_unique_equality("PAID", "eventId")),
         )
         self.assertEqual(
             parsed(IndexSpec.node_range("User", "age")),

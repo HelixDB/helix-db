@@ -98,93 +98,57 @@ impl Evaluation<'_> {
                 self.remaining(v.allocated_bytes())?;
                 v.clone()
             }
-            E::Slot(slot) => {
-                let value = self.row.get(slot.0 as usize).ok_or_else(|| {
-                    QueryError::runtime(
-                        category::INTERNAL_PLANNER_ERROR,
-                        detail::INVALID_SLOT,
-                        "row schema does not contain a referenced slot",
-                    )
-                })?;
-                value.validate_collections(0, self.max_collection_items)?;
-                self.remaining(value.allocated_bytes())?;
-                value.clone()
+            E::Slot(_) | E::Parameter(_) => {
+                let value = self
+                    .borrowed(expression)?
+                    .expect("slots and parameters are borrowed");
+                self.charged(value)?
             }
-            E::Parameter(name) => {
-                let value = self.parameters.get(name).ok_or_else(|| {
-                    QueryError::runtime(
-                        category::PARAMETER_MISSING,
-                        detail::MISSING_PARAMETER,
-                        format!("missing parameter ${name}"),
-                    )
-                })?;
-                value.validate_collections(0, self.max_collection_items)?;
-                self.remaining(value.allocated_bytes())?;
-                value.clone()
-            }
-            E::Property(value, key) => match self.eval(value)? {
-                Value::Null => Value::Null,
-                Value::Map(mut map) => map.remove(key).unwrap_or(Value::Null),
-                Value::Entity(entity) => {
-                    let value = self.graph.property(entity, key)?;
-                    value.validate_collections(0, self.max_collection_items)?;
-                    self.remaining(value.allocated_bytes())?;
-                    value.clone()
+            // A borrowed map yields one charged copy of the selected value,
+            // not a copy of the whole map per access: `r.f` over an UNWIND
+            // row or `$p.f` would otherwise clone every field of the row.
+            E::Property(value, key) => match self.borrowed(value)? {
+                Some(Value::Map(map)) => map
+                    .get(key)
+                    .map_or(Ok(Value::Null), |value| self.charged(value))?,
+                // Every other base that has properties owns no heap memory,
+                // so its copy is free; the rest are rejected without a copy.
+                Some(base @ (Value::Null | Value::Entity(_) | Value::DateTime(_))) => {
+                    self.property(base.clone(), key)?
                 }
-                Value::DateTime(millis) => {
-                    let field = super::DatetimeField::from_key(key).ok_or_else(|| {
-                        QueryError::runtime(
-                            category::TYPE_ERROR,
-                            detail::INVALID_ARGUMENT_TYPE,
-                            format!("a datetime has no property `{key}`"),
-                        )
-                    })?;
-                    Value::Integer(field.of(millis).ok_or_else(unrenderable_datetime)?)
-                }
-                _ => {
+                Some(_) => {
                     return Err(type_error(
                         "property access requires a map, node, relationship, or datetime",
                     ))
                 }
+                None => self.property(self.eval(value)?, key)?,
             },
-            E::Index(value, index) => {
-                let value = self.eval(value)?;
-                let index = self.remaining(value.allocated_bytes())?.eval(index)?;
-                match (value, index) {
+            // As for properties, a borrowed list or map yields one charged
+            // copy of the selected element, not a copy of the whole value.
+            E::Index(value, index) => match self.borrowed(value)? {
+                Some(base) => match (base, self.eval(index)?) {
                     (Value::Null, _) | (_, Value::Null) => Value::Null,
-                    // This list is an owned temporary. Moving its selected element
-                    // avoids cloning nested values; the remaining list is discarded.
-                    (Value::List(mut values), Value::Integer(index)) => {
+                    (Value::List(values), Value::Integer(index)) => {
                         position(index, values.len())
-                            .map(|i| values.swap_remove(i))
-                            .unwrap_or(Value::Null)
+                            .map_or(Ok(Value::Null), |i| self.charged(&values[i]))?
                     }
-                    (Value::List(_), _) => {
-                        return Err(QueryError::runtime(
-                            category::TYPE_ERROR,
-                            detail::LIST_ELEMENT_ACCESS_BY_NON_INTEGER,
-                            "list index must be an integer",
-                        ))
+                    // The evaluated key stays live while the selected value
+                    // is copied, so both are admitted together, as `index`
+                    // admits an entity's key with its property.
+                    (Value::Map(values), Value::String(key)) => {
+                        values.get(&key).map_or(Ok(Value::Null), |value| {
+                            self.remaining(key.capacity())?.charged(value)
+                        })?
                     }
-                    (Value::Map(mut values), Value::String(key)) => {
-                        values.remove(&key).unwrap_or(Value::Null)
-                    }
-                    (Value::Entity(entity), Value::String(key)) => {
-                        let value = self.graph.property(entity, &key)?;
-                        value.validate_collections(0, self.max_collection_items)?;
-                        self.remaining(key.capacity().saturating_add(value.allocated_bytes()))?;
-                        value.clone()
-                    }
-                    (Value::Map(_) | Value::Entity(_), _) => {
-                        return Err(QueryError::runtime(
-                            category::TYPE_ERROR,
-                            detail::MAP_ELEMENT_ACCESS_BY_NON_STRING,
-                            "map index must be a string",
-                        ))
-                    }
-                    _ => return Err(type_error("value is not indexable")),
+                    (&Value::Entity(entity), index) => self.index(Value::Entity(entity), index)?,
+                    (base, _) => return Err(index_error(base)),
+                },
+                None => {
+                    let value = self.eval(value)?;
+                    let index = self.remaining(value.allocated_bytes())?.eval(index)?;
+                    self.index(value, index)?
                 }
-            }
+            },
             E::Slice { value, start, end } => {
                 let value = self.eval(value)?;
                 if value == Value::Null {
@@ -449,6 +413,86 @@ impl Evaluation<'_> {
         Ok(Self {
             memory: self.memory.remaining(bytes)?,
             ..*self
+        })
+    }
+
+    /// Borrows a slot or parameter without validating or charging it; any
+    /// other expression is not borrowable and yields `None`.
+    fn borrowed(&self, expression: &Expression) -> Result<Option<&Value>> {
+        match expression {
+            Expression::Slot(slot) => self.row.get(slot.0 as usize).map(Some).ok_or_else(|| {
+                QueryError::runtime(
+                    category::INTERNAL_PLANNER_ERROR,
+                    detail::INVALID_SLOT,
+                    "row schema does not contain a referenced slot",
+                )
+            }),
+            Expression::Parameter(name) => self.parameters.get(name).map(Some).ok_or_else(|| {
+                QueryError::runtime(
+                    category::PARAMETER_MISSING,
+                    detail::MISSING_PARAMETER,
+                    format!("missing parameter ${name}"),
+                )
+            }),
+            _ => Ok(None),
+        }
+    }
+
+    /// Validates and charges `value`, then returns an owned copy of it.
+    fn charged(&self, value: &Value) -> Result<Value> {
+        value.validate_collections(0, self.max_collection_items)?;
+        self.remaining(value.allocated_bytes())?;
+        Ok(value.clone())
+    }
+
+    /// Reads `key` from an owned property-access base.
+    fn property(&self, base: Value, key: &str) -> Result<Value> {
+        Ok(match base {
+            Value::Null => Value::Null,
+            Value::Map(mut map) => map.remove(key).unwrap_or(Value::Null),
+            Value::Entity(entity) => {
+                let value = self.graph.property(entity, key)?;
+                value.validate_collections(0, self.max_collection_items)?;
+                self.remaining(value.allocated_bytes())?;
+                value.clone()
+            }
+            Value::DateTime(millis) => {
+                let field = super::DatetimeField::from_key(key).ok_or_else(|| {
+                    QueryError::runtime(
+                        category::TYPE_ERROR,
+                        detail::INVALID_ARGUMENT_TYPE,
+                        format!("a datetime has no property `{key}`"),
+                    )
+                })?;
+                Value::Integer(field.of(millis).ok_or_else(unrenderable_datetime)?)
+            }
+            _ => {
+                return Err(type_error(
+                    "property access requires a map, node, relationship, or datetime",
+                ))
+            }
+        })
+    }
+
+    /// Selects `index` from an owned indexing base.
+    fn index(&self, value: Value, index: Value) -> Result<Value> {
+        Ok(match (value, index) {
+            (Value::Null, _) | (_, Value::Null) => Value::Null,
+            // This list is an owned temporary. Moving its selected element
+            // avoids cloning nested values; the remaining list is discarded.
+            (Value::List(mut values), Value::Integer(index)) => position(index, values.len())
+                .map(|i| values.swap_remove(i))
+                .unwrap_or(Value::Null),
+            (Value::Map(mut values), Value::String(key)) => {
+                values.remove(&key).unwrap_or(Value::Null)
+            }
+            (Value::Entity(entity), Value::String(key)) => {
+                let value = self.graph.property(entity, &key)?;
+                value.validate_collections(0, self.max_collection_items)?;
+                self.remaining(key.capacity().saturating_add(value.allocated_bytes()))?;
+                value.clone()
+            }
+            (base, _) => return Err(index_error(&base)),
         })
     }
 
@@ -973,6 +1017,23 @@ fn truth(value: Option<bool>) -> Value {
 }
 pub(super) fn type_error(message: &str) -> QueryError {
     QueryError::runtime(category::TYPE_ERROR, detail::INVALID_ARGUMENT_TYPE, message)
+}
+/// The error for indexing a non-null `base` with a non-null index it does
+/// not accept.
+fn index_error(base: &Value) -> QueryError {
+    match base {
+        Value::List(_) => QueryError::runtime(
+            category::TYPE_ERROR,
+            detail::LIST_ELEMENT_ACCESS_BY_NON_INTEGER,
+            "list index must be an integer",
+        ),
+        Value::Map(_) | Value::Entity(_) => QueryError::runtime(
+            category::TYPE_ERROR,
+            detail::MAP_ELEMENT_ACCESS_BY_NON_STRING,
+            "map index must be a string",
+        ),
+        _ => type_error("value is not indexable"),
+    }
 }
 /// A datetime outside chrono's range of years has no text or calendar fields.
 pub fn unrenderable_datetime() -> QueryError {

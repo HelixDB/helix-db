@@ -13,13 +13,14 @@
 //!
 //! An enum of unit variants only is its own mirror: `type ArenaX<'a> = X`.
 //!
-//! The derive reads serde's `rename_all` (`snake_case`, `lowercase`) and
-//! field `default`, ignores `skip_serializing_if`, and rejects every other
-//! serde attribute, so a mirror cannot quietly disagree with the owned type's
-//! wire format. `#[arena(copy)]` keeps a field's named types (already `Copy`
-//! aliases such as `NodeId`), `#[arena(owned)]` keeps a field owned and
-//! deserialized by serde, and `#[arena(manual_deserialize)]` leaves the
-//! `ArenaDeserialize` impl to hand-written validation.
+//! The derive reads serde's `rename_all` (`snake_case`, `lowercase`),
+//! `deny_unknown_fields` on enums and field `default`, ignores
+//! `skip_serializing_if`, and rejects every other serde attribute, so a
+//! mirror cannot quietly disagree with the owned type's wire format.
+//! `#[arena(copy)]` keeps a field's named types (already `Copy` aliases such
+//! as `NodeId`), `#[arena(owned)]` keeps a field owned and deserialized by
+//! serde, and `#[arena(manual_deserialize)]` leaves the `ArenaDeserialize`
+//! impl to hand-written validation.
 //!
 //! The generated code names `crate::arena` and `::serde`, so the derive is for
 //! helix-ast's own types; `helix_ast::arena` documents and tests the result.

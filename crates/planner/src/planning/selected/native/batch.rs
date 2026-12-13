@@ -15,20 +15,22 @@ use crate::{context, error, exec};
 pub(in crate::planning) fn cascades_batch_entries_from_ast(
     query: &BatchQuery,
     ctx: &context::PlannerContext,
+    control: &dyn context::PlanningControl,
 ) -> Result<(exec::SelectedExecutableBatchEntries, exec::PlannerMetrics), error::PlannerError> {
     let entries = match query {
         BatchQuery::Read(batch) => batch.entries(),
         BatchQuery::Write(batch) => batch.entries.as_slice(),
     };
-    cascades_batch_entries_from_ast_entries(entries, ctx, error::BatchOp::Batch)
+    cascades_batch_entries_from_ast_entries(entries, ctx, error::BatchOp::Batch, control)
 }
 
 pub(in crate::planning) fn cascades_batch_entries_from_ast_entries(
     entries: &[BatchEntry],
     ctx: &context::PlannerContext,
     op: error::BatchOp,
+    control: &dyn context::PlanningControl,
 ) -> Result<(exec::SelectedExecutableBatchEntries, exec::PlannerMetrics), error::PlannerError> {
-    SelectedCascadesPlanner::new(ctx).selected_ast_batch_entries(entries, op)
+    SelectedCascadesPlanner::new(ctx, control).selected_ast_batch_entries(entries, op)
 }
 
 impl SelectedCascadesPlanner<'_> {
@@ -43,6 +45,6 @@ impl SelectedCascadesPlanner<'_> {
             draft::SelectedBatchDraft::prepare(self, entries, op, self.ctx(), &mut pending)?;
 
         let optimized = self.selected_uncached_logical_run_roots(pending)?;
-        draft.materialize(optimized, &self.ctx().storage)
+        draft.materialize(optimized, &self.ctx().storage, self.control())
     }
 }

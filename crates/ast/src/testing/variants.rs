@@ -622,6 +622,10 @@ pub fn index_specs() -> Vec<IndexSpec> {
             label: String::from("R"),
             property: String::from("k"),
         },
+        IndexSpec::EdgeUniqueEquality {
+            label: String::from("R"),
+            property: String::from("id"),
+        },
         IndexSpec::EdgeRange {
             label: String::from("R"),
             property: String::from("t"),
@@ -830,6 +834,7 @@ variant_guard!(index_spec_variant, INDEX_SPEC_VARIANTS, IndexSpec, {
     IndexSpec::NodeEquality { .. } => "node_equality",
     IndexSpec::NodeRange { .. } => "node_range",
     IndexSpec::EdgeEquality { .. } => "edge_equality",
+    IndexSpec::EdgeUniqueEquality { .. } => "edge_unique_equality",
     IndexSpec::EdgeRange { .. } => "edge_range",
     IndexSpec::NodeVector { .. } => "node_vector",
     IndexSpec::NodeText { .. } => "node_text",

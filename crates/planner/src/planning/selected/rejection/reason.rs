@@ -3,12 +3,8 @@
 /// Unsupported selected-root reconstruction boundary reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in crate::planning::selected) enum Reason {
-    /// A multi-root optimizer result did not contain one root per pending input.
-    OptimizerRootCountMismatch,
     /// A memo group did not have a best selected physical alternative.
     BestPlanMissing,
-    /// Optimized selected roots did not align with pending-root indexes.
-    OptimizedRootBatchMismatch,
     /// A selected root family was paired with the wrong physical root shape.
     SelectedRootPhysicalMismatch,
     /// A selected root pipeline physical plan is shorter than its logical suffix.
@@ -48,9 +44,7 @@ pub(in crate::planning::selected) enum Reason {
 impl Reason {
     #[cfg(test)]
     pub(super) const ALL: &'static [Self] = &[
-        Self::OptimizerRootCountMismatch,
         Self::BestPlanMissing,
-        Self::OptimizedRootBatchMismatch,
         Self::SelectedRootPhysicalMismatch,
         Self::SelectedRootPipelineLogicalSuffixTooLong,
         Self::SelectedRootPipelinePhysicalSuffixMismatch,
@@ -72,14 +66,8 @@ impl Reason {
 
     pub(super) const fn as_str(self) -> &'static str {
         match self {
-            Self::OptimizerRootCountMismatch => {
-                "selected optimizer result root count did not match pending roots"
-            }
             Self::BestPlanMissing => {
                 "selected optimizer result did not contain a best physical alternative"
-            }
-            Self::OptimizedRootBatchMismatch => {
-                "selected optimized roots did not match pending-root batch indexes"
             }
             Self::SelectedRootPhysicalMismatch => {
                 "selected logical root family did not match physical alternative shape"

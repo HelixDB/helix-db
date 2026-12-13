@@ -9,10 +9,12 @@
 //! element-free rows exactly like the filter. A leading filter the
 //! source-index rule declines qualifies as well: over a label-less node
 //! source (point IDs, a parameter, a variable, or an all-node scan) whose
-//! predicate names no label, or over a parameter or variable source, whose
-//! repeated IDs an index intersection would collapse. So does the same filter
-//! as a lone [`logical::AccessFilter`]. Root wrappers inline their streams, so
-//! the rule also rewrites the pipelines inside them.
+//! predicate names no label, or over a source whose rows a filter must keep:
+//! a parameter or variable source, whose repeated IDs an index intersection
+//! would collapse, or a search, whose ranked rows carry `$distance` or
+//! `$score`. So does the same filter as a lone [`logical::AccessFilter`]. Root
+//! wrappers inline their streams, so the rule also rewrites the pipelines
+//! inside them.
 //!
 //! The rewrite is required, not an alternative. The implementation rules for
 //! every expression kind it matches refuse any expression
@@ -83,8 +85,8 @@ struct Rewrite<'a> {
 }
 
 impl super::StreamFilterRewrite for Rewrite<'_> {
-    /// A lone filter the source-index rule declines (over a node source that
-    /// may repeat elements, or a label-less one with an unscoped predicate)
+    /// A lone filter the source-index rule declines (over a node source whose
+    /// rows it must keep, or a label-less one with an unscoped predicate)
     /// becomes a membership pipeline over the same source.
     fn access_filter(&self, filter: &logical::AccessFilter) -> Option<logical::AccessStream> {
         if !declined_leading_node_filter(filter.access(), filter.predicate()) {
@@ -177,9 +179,9 @@ impl Rewrite<'_> {
 }
 
 /// Whether a leading `predicate` filter over the non-empty node source
-/// `access` is one the source-index rule declines: the source may repeat
-/// elements, which an index intersection would collapse, or it has no common
-/// label and `predicate` names none.
+/// `access` is one the source-index rule declines: a filter must keep the
+/// source's rows (see [`logical::AccessPath::must_keep_rows`]), or the source
+/// has no common label and `predicate` names none.
 fn declined_leading_node_filter(
     access: &logical::AccessPath,
     predicate: &crate::ir::PredicatePlan,
@@ -188,7 +190,7 @@ fn declined_leading_node_filter(
         return false;
     };
     !access.is_direct_empty()
-        && (access.may_repeat_elements()
+        && (access.must_keep_rows()
             || (path.common_label().is_none()
                 && matches!(
                     analysis::prune_borrowed(predicate.as_ref()),

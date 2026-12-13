@@ -859,7 +859,7 @@ async fn narrow_streams_resolve_the_set_and_read_no_label_records() {
             fixture.attribute_none,
         ],
     ] {
-        let before = resolved(&fixture.db);
+        let (before, labels_before) = (resolved(&fixture.db), label_reads(&fixture.db));
         let (rows, reads) = assert_matches_filter(
             &fixture,
             &op,
@@ -876,6 +876,8 @@ async fn narrow_streams_resolve_the_set_and_read_no_label_records() {
         );
         assert_eq!(reads, 0);
         assert_eq!(resolved(&fixture.db) - before, 1);
+        // The label row drops label nodes outside the set unread.
+        assert_eq!(label_reads(&fixture.db) - labels_before, 1);
     }
 }
 

@@ -253,6 +253,15 @@ pub enum IndexElementKind {
     Edge = 0x02,
 }
 
+impl From<IndexElementKind> for helix_planner::catalog::ElementKind {
+    fn from(kind: IndexElementKind) -> Self {
+        match kind {
+            IndexElementKind::Node => Self::Node,
+            IndexElementKind::Edge => Self::Edge,
+        }
+    }
+}
+
 /// Logical identity lane. Full settings remain in the validated definition.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -336,12 +345,14 @@ pub enum ValidatedSecondaryIndexDefinition {
         /// Physical ordering.
         direction: RangeIndexDirection,
     },
-    /// Edge equality lane.
+    /// Edge equality lane, optionally unique.
     EdgeEquality {
         /// Label scope.
         label: IndexComponent,
         /// Indexed property.
         property: IndexComponent,
+        /// Whether values must be unique across every edge of the label.
+        unique: bool,
     },
     /// Edge range lane.
     EdgeRange {
@@ -374,7 +385,9 @@ impl ValidatedSecondaryIndexDefinition {
                 label,
                 property,
             ),
-            Self::EdgeEquality { label, property } => (
+            Self::EdgeEquality {
+                label, property, ..
+            } => (
                 IndexIdentityFamily::SecondaryEquality,
                 IndexElementKind::Edge,
                 label,
@@ -430,9 +443,12 @@ impl ValidatedSecondaryIndexDefinition {
         }
     }
 
-    /// Returns whether this is a unique node-equality definition.
+    /// Returns whether this is a unique node- or edge-equality definition.
     pub const fn unique(&self) -> bool {
-        matches!(self, Self::NodeEquality { unique: true, .. })
+        match self {
+            Self::NodeEquality { unique, .. } | Self::EdgeEquality { unique, .. } => *unique,
+            Self::NodeRange { .. } | Self::EdgeRange { .. } => false,
+        }
     }
 
     /// Returns range ordering; equality definitions have canonical ascending ordering.
@@ -468,10 +484,18 @@ impl ValidatedSecondaryIndexDefinition {
                 *direction,
             )
             .expect("V2 components satisfy runtime validation"),
-            Self::EdgeEquality { label, property } => {
-                SecondaryIndexDefinition::edge_equality(label.as_str(), property.as_str())
-                    .expect("V2 components satisfy runtime validation")
-            }
+            Self::EdgeEquality {
+                label,
+                property,
+                unique: false,
+            } => SecondaryIndexDefinition::edge_equality(label.as_str(), property.as_str())
+                .expect("V2 components satisfy runtime validation"),
+            Self::EdgeEquality {
+                label,
+                property,
+                unique: true,
+            } => SecondaryIndexDefinition::edge_unique_equality(label.as_str(), property.as_str())
+                .expect("V2 components satisfy runtime validation"),
             Self::EdgeRange {
                 label,
                 property,
@@ -509,9 +533,14 @@ impl TryFrom<SecondaryIndexDefinition> for ValidatedSecondaryIndexDefinition {
                 property: IndexComponent::try_new("property", property)?,
                 direction,
             },
-            SecondaryIndexDefinition::EdgeEquality { label, property } => Self::EdgeEquality {
+            SecondaryIndexDefinition::EdgeEquality {
+                label,
+                property,
+                unique,
+            } => Self::EdgeEquality {
                 label: IndexComponent::try_new("label", label)?,
                 property: IndexComponent::try_new("property", property)?,
+                unique,
             },
             SecondaryIndexDefinition::EdgeRange {
                 label,

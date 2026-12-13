@@ -301,10 +301,10 @@ The sidebar is on every page. From the top:
 - The workspace menu, to switch workspaces.
 - The sections, by name: [**Founder**](/foundry/ask/founder),
   [**Dashboards**](/foundry/automate/dashboards),
-  [**Workflows**](/foundry/automate/workflows) and **Ontologies**.
+  [**Agents**](/foundry/automate/workflows) and **Ontologies**.
   The Explorer has no link of its own: open it from an ontology in the Ontologies panel.
 - What the open section adds below them: for Founder, **New chat**, your threads and any
-  **Earlier questions**; for Dashboards, its dashboards; for Workflows, while one is
+  **Earlier questions**; for Dashboards, its dashboards; for Agents, while one is
   open, the workflows.
 - Jobs in progress, while there are any, then **Connectors** and **Feedback**.
 - Your account menu, the **Founder** button (<kbd>⌘</kbd> <kbd>J</kbd>, <kbd>Ctrl</kbd>
@@ -1078,11 +1078,12 @@ When moving a document would cut someone off, Foundry lists who and asks first.
 
 Page type: Reference
 
-Foundry reads fourteen kinds of source, and takes data your apps and agents send to an
+Foundry reads thirty kinds of source, and takes data your apps and agents send to an
 [API source](/foundry/data/api-sources). Apps sync every table their credential can
-read; databases and Amazon S3 sync the tables you choose. Granola, Slack, Notion and
-Google Workspace also keep text as [documents](/foundry/data/documents) in sets of their
-own, which loads read with AI models. Every credential only needs read access, and
+read; databases, warehouses and Amazon S3 sync the tables you choose. Granola, Slack,
+Notion, Google Workspace, Attio, HubSpot, Atlassian, Microsoft 365 and SharePoint Server
+also keep text as [documents](/foundry/data/documents) in sets of their own, which loads
+read with AI models. Every credential only needs read access, and
 every plan offers every kind: plans differ in
 [how often they sync](/foundry/data/connect-data#syncs-on-a-schedule).
 
@@ -1093,15 +1094,32 @@ every plan offers every kind: plans differ in
 | [PostHog](#posthog) | Personal API key (`phx_`) | Persons, groups and events |
 | [GitHub](#github) | Sign in with GitHub, or a fine-grained (`github_pat_`) or classic (`ghp_`) token | Issues, pull requests, comments and reviews |
 | [Linear](#linear) | Sign in with Linear, or a personal API key (`lin_api_`) | Teams, projects, cycles, issues and comments |
-| [Cal.com](#calcom) | API key (`cal_live_`) | Bookings, attendees, event types and schedules |
+| [Cal.com](#cal-com) | API key (`cal_live_`) | Bookings, attendees, event types and schedules |
 | [Granola](#granola) | API key (`grn_`) | Meeting notes and attendees, kept as documents too |
 | [Slack](#slack) | An app's bot token (`xoxb-`) | Channels, members and messages, each channel's days kept as documents too |
 | [Notion](#notion) | Internal integration secret (`ntn_`) | Pages, databases and people, each page kept as a document too |
 | [Google Workspace](#google-workspace) | Service account JSON key with domain-wide delegation | Drive files, calendars, events and people; Google Docs, meeting transcripts and PDFs kept as documents too |
 | [Databuddy](#databuddy) | API key (`dbdy_`) | Websites' daily metrics, pages, referrers, custom events, sessions and visitors |
+| [Attio](#attio) | Sign in with Attio, or an access token | Records of every object, lists, notes and tasks, notes kept as documents too |
+| [HubSpot](#hubspot) | Sign in with HubSpot, or a service key or private app token (`pat-`) | Contacts, companies, deals, tickets, activities and custom objects, with activities kept as documents too |
+| [Salesforce](#salesforce) | An External Client App's consumer key and secret | Accounts, contacts, opportunities, cases and custom objects |
+| [Atlassian](#atlassian) | API token and the account's email | Jira projects, issues and comments, and Confluence pages, kept as documents too |
+| [Microsoft 365](#microsoft-365) | An Entra app's client secret | SharePoint and OneDrive files, lists, people and groups, with files kept as documents too |
+| [Microsoft Teams](#microsoft-teams) | The Microsoft 365 app, and the Teams package | Channels, messages and replies, kept as documents too |
+| [Power BI](#power-bi) | An Entra app's client secret | Semantic models' tables and measures |
 | [PostgreSQL](#postgresql) | Database user and password | The tables you choose |
 | [MySQL](#mysql) | Database user and password | The tables you choose |
+| [SQL Server](#sql-server) | Database user and password | The tables you choose |
+| [Snowflake](#snowflake) | Service user and key pair | The tables you choose |
+| [BigQuery](#bigquery) | Service account JSON key | The tables you choose |
+| [ClickHouse](#clickhouse) | Database user and password | The tables you choose |
+| [MongoDB](#mongodb) | Connection string | The collections you choose |
+| [Oracle](#oracle) | Database user and password | The tables you choose |
+| [Amazon Redshift](#amazon-redshift) | Database user and password, or an IAM role | The tables you choose |
+| [Databricks](#databricks) | Service principal, or a personal access token (`dapi`) | The tables you choose |
+| [SAP HANA](#sap-hana) | Database user and password | The tables you choose |
 | [Amazon S3](#amazon-s3) | IAM role, or an access key | Parquet, JSON and CSV files as tables |
+| [SharePoint Server](#sharepoint-server) | None: your Helix Gateway pushes | Document libraries, kept as documents too |
 | [API source](/foundry/data/api-sources) | None: senders use send tokens | The pieces your apps and agents send |
 
 ## Stripe
@@ -1303,6 +1321,164 @@ ones to sync. Databuddy shows the key once.
 Syncs `websites`, and `daily_metrics`, `pages`, `referrers`, `custom_events`, `sessions`
 and `profiles` for each website over the days of history.
 
+## Attio
+
+When the form offers **Connect with Attio**, select it and authorize Helix Foundry. Only
+an admin of the Attio workspace can authorize it. An access token works instead:
+
+In Attio, open **Workspace settings** → **Developers** and select **New access
+token**. Only a workspace admin can. Name it "Helix Foundry" and give it **Read** on
+**Records**, **Object configuration**, **List entries**, **List configuration**,
+**Notes**, **Tasks** and **User management**. A table whose scope the token lacks isn't
+read. Attio tokens don't expire.
+
+Syncs `workspace_members`, `objects`, `lists`, `notes`, `tasks`, `task_assignees` and
+`task_records`, a table per object named after its slug, and a `list_<slug>` table per
+list. Each note is also kept as a Markdown document in the connection's **Notes** set.
+
+Every sync reads the whole workspace, so Attio syncs at most once a day on every plan:
+Attio's rate limits are shared by every app the workspace connects.
+
+## HubSpot
+
+When the form offers **Connect with HubSpot**, select it and authorize Helix Foundry. A
+service key works instead: in HubSpot, open **Development** → **Keys** → **Service
+keys** and create one named "Helix Foundry". An existing private app's access token
+(`pat-…`) works too. Give it these read scopes:
+
+```text
+crm.objects.contacts.read crm.objects.companies.read crm.objects.deals.read
+crm.objects.tickets.read crm.objects.owners.read sales-email-read
+crm.objects.products.read crm.objects.line_items.read crm.objects.quotes.read
+crm.schemas.custom.read crm.objects.custom.read
+```
+
+Notes, calls, meetings and tasks are read with the contacts scope; emails also need
+`sales-email-read`.
+
+Syncs `contacts`, `companies`, `deals`, `tickets`, `tasks`, `notes`, `emails`, `calls`,
+`meetings`, `products`, `line_items`, `quotes`, `owners`, `pipelines` and
+`pipeline_stages`, a table per custom object (custom objects need HubSpot Enterprise),
+and the associations between them, such as `contact_companies` and `deal_contacts`.
+Notes, emails, calls and meetings are also kept as documents, in sets of those names.
+
+On Pro and Max, syncs read only the records and associations that changed since the
+last sync; owners and pipelines are read in full.
+
+## Salesforce
+
+Foundry reads as an integration user through an External Client App with the client
+credentials flow. There is no sign-in.
+
+1. Create a user with the **Salesforce Integration** licence, the **Minimum Access - API
+   Only Integrations** profile and the **Salesforce API Integration** permission set
+   licence.
+2. Give it a permission set with **API Enabled** and, on each object to sync, **Read**,
+   **View All** and read access to its fields.
+3. Create an External Client App with the OAuth scope **Manage user data via APIs
+   (api)**, turn on **Enable Client Credentials Flow**, and set **Run As** to that user.
+
+| Field | Notes |
+| --- | --- |
+| My Domain URL | Required, such as `https://acme.my.salesforce.com`. |
+| Consumer key, Consumer secret | The External Client App's. |
+
+Syncs `Account`, `Contact`, `Lead`, `Opportunity`, `OpportunityContactRole`,
+`OpportunityLineItem`, `Case`, `CaseComment`, `User`, `Campaign`, `CampaignMember`,
+`Task`, `Event`, `Contract`, `Order`, `OrderItem`, `Product2`, `Pricebook2`,
+`PricebookEntry` and `Quote`, and every custom object (`…__c`) the user can query.
+
+On Pro and Max, syncs read only the records changed since the last sync, and the ones
+deleted. Each read leaves 10% of the org's daily API requests to your other
+integrations.
+
+## Atlassian
+
+Foundry reads Jira and Confluence Cloud with an API token and its account's email.
+Use an account that can browse only what Foundry should read; in Jira it also needs the
+**Browse users and groups** global permission. In your Atlassian account, open
+**Security** → **API tokens** and select **Create API token**, not **Create API token
+with scopes**. Tokens last at most a year.
+
+| Field | Notes |
+| --- | --- |
+| Site | Required, such as `https://acme.atlassian.net`. |
+| Account email, API token | The account's. |
+| Jira, Confluence | Both on by default. |
+| Jira projects, Confluence spaces | Optional: up to 100 keys, one per line. Blank reads every project or space the account can browse. |
+
+Syncs `projects`, `issues`, `issue_comments`, `issue_links` and `users` from Jira, and
+`spaces` and `pages` from Confluence. Each page is also kept as a document in the
+connection's **Pages** set.
+
+On Pro and Max, syncs read only the issues, comments, links and pages updated since the
+last sync. Deleted issues and archived pages drop out when Foundry next reads them in
+full, about once a day.
+
+## Microsoft 365
+
+Foundry reads SharePoint Online, OneDrive and Microsoft Teams with an app registration
+of your own in Microsoft Entra and its client secret. There is no sign-in.
+
+1. In the Entra admin center, register an app named "Helix Foundry" and add a client
+   secret.
+2. Add these Microsoft Graph application permissions and grant admin consent:
+   `Sites.Read.All` (or `Sites.Selected` when you list sites), `User.Read.All` and
+   `GroupMember.Read.All`, `Files.Read.All` with OneDrive on, and
+   `Team.ReadBasic.All` with Teams on.
+3. With `Sites.Selected`, a SharePoint admin grants the app `read` on each listed site.
+
+| Field | Notes |
+| --- | --- |
+| Directory (tenant) ID, Application (client) ID, Client secret value | The app's. |
+| Sites | Optional: one site address per line, up to 100. Blank reads every site, up to 2,000. |
+| OneDrive | Off by default. Reads every user's OneDrive. |
+| Microsoft Teams | Off by default. See [Microsoft Teams](#microsoft-teams). |
+
+Syncs `sites`, `drives`, `files`, `users`, `groups` and `group_members`, and each
+SharePoint list as a table of its own. Files are kept as documents in **Files** and
+**Text files** sets, and in **OneDrive** and **OneDrive text files** with OneDrive on.
+PDFs are kept up to 3 MiB; Office files up to 50 MiB are converted to PDF first.
+
+On Pro and Max, syncs read only the files that changed since the last sync; sites,
+lists, users and groups are read in full.
+
+## Microsoft Teams
+
+**Microsoft Teams** in **Add data** opens the Microsoft 365 form with Teams on. Teams
+needs the Microsoft 365 app above, and an app in Teams that reads the teams you add it
+to:
+
+1. Select **Download Teams package** and upload `helix-foundry-teams.zip` in the Teams
+   admin center.
+2. Add **Helix Foundry** to each team, and to each private or shared channel to read.
+   A team's owner may need to consent.
+
+Syncs `teams`, `team_members`, `channels`, `channel_members`, `messages` and
+`channel_days` for the last 90 days, and keeps each channel's days as documents in a
+**Teams conversations** set. Turning Teams on or off syncs the connection again in full.
+
+## Power BI
+
+Foundry runs DAX queries on your semantic models as a service principal: an app
+registration in Microsoft Entra with a client secret and no API permissions.
+
+1. Add the app to a security group.
+2. In the Fabric admin portal, turn on **Service principals can call Fabric public
+   APIs** for that group, and check that **Semantic Model Execute Queries REST API** is
+   on.
+3. Add the app to each workspace to read as a **Contributor**. A **Viewer** reads only
+   the models it has Build permission on, and not their measures' DAX.
+
+| Field | Notes |
+| --- | --- |
+| Directory (tenant) ID, Application (client) ID, Client secret value | The app's. |
+| Workspaces | Optional: blank reads every workspace the app is in. |
+
+Syncs each model's tables, named `<model>__<id>.<table>`, with `semantic_models` and
+`measures`. Models with row-level security can't be queried. Power BI has no change
+feed, so every sync reads every table in full, and syncs run at most once an hour.
+
 ## PostgreSQL
 
 Create a read-only user as an administrator, replacing the database name and password:
@@ -1330,6 +1506,14 @@ again.
 
 The same fields as PostgreSQL, with port `3306` and no schema: Foundry reads the
 database you name. Give the user `SELECT` on it only.
+
+## Hosted PostgreSQL and MySQL
+
+**Add data** also has cards for Supabase, Neon, Amazon RDS and Aurora, Google Cloud SQL
+and Azure Database. Each opens the PostgreSQL or MySQL form with that service's own
+guide: which host and port to use (Supabase's session pooler, Neon without pooling),
+which certificate to trust, and where to allow Helix's addresses. Foundry also
+recognizes these services, and PlanetScale, from the host you type.
 
 ## Amazon S3
 
@@ -1368,10 +1552,235 @@ The test lists each table with its format, files, size, columns and key, a previ
 its rows, and any file Foundry can't read. Choose the tables to sync; the form adds up
 their size, and a connection syncs at most 20 GiB.
 
+## SQL Server
+
+For SQL Server, Azure SQL Database, Azure SQL Managed Instance and Amazon RDS. Create a
+read-only login and user, replacing the database name and password:
+
+```sql
+CREATE LOGIN foundry_readonly WITH PASSWORD = 'choose-a-password';
+USE app;
+CREATE USER foundry_readonly FOR LOGIN foundry_readonly;
+GRANT SELECT ON SCHEMA::[dbo] TO foundry_readonly;
+```
+
+On Azure SQL Database, create a contained user in the database instead:
+`CREATE USER foundry_readonly WITH PASSWORD = '…'`, then the same `GRANT`.
+
+| Field | Default |
+| --- | --- |
+| Host, Database, Username, Password | Required. Give the TCP port, not a `host\instance` name. |
+| Port | `1433` (`3342` for a Managed Instance's public endpoint) |
+| Schema | `dbo` |
+| Encryption (under **Connection options**) | Require TLS with certificate verification, or no TLS but the login's. |
+| Cursor columns (under **Connection options**) | Optional: one table and its `rowversion` column per line, such as `orders rv`. |
+
+## Snowflake
+
+Foundry signs in as a service user with a key pair, and runs on a warehouse of its own.
+As an administrator, create an extra-small warehouse with `AUTO_SUSPEND = 60`, a role
+with `USAGE` on it, on the database and its schemas, and `SELECT` on their tables,
+including future, dynamic and Iceberg tables, and a user of `TYPE = SERVICE` with that
+role and your RSA public key.
+
+| Field | Notes |
+| --- | --- |
+| Account identifier | `orgname-account_name`. |
+| Username, Role | The service user, and optionally its role. |
+| Private key | Its unencrypted PKCS#8 private key, in PEM. |
+| Warehouse, Database | Required. |
+| Schemas | Optional: blank reads every schema the role can. |
+| Cursor columns | Optional: `SCHEMA.TABLE COLUMN`, one per line. The table needs a declared primary key. |
+
+Every read spends warehouse credits. A connection that reads any table in full syncs at
+most every 6 hours.
+
+## BigQuery
+
+Create a service account and a JSON key for it. Give it **BigQuery Job User** on the
+project, and **BigQuery Data Viewer** on each dataset to read, or on the project for
+every dataset. An organization policy may block key creation.
+
+| Field | Notes |
+| --- | --- |
+| Service account JSON key | Required. |
+| Project ID | Optional: the key's project by default. |
+| Datasets | Optional: blank reads every dataset the account can. |
+| Cursor columns | Optional: `dataset.table column`, a `TIMESTAMP`, `DATETIME`, `DATE` or `INT64` column. The table needs a primary key declared `NOT ENFORCED`. |
+
+BigQuery bills by the bytes a query scans, and the test reports what a full read
+scans. A table partitioned by its cursor column is read only from its recent
+partitions. Unless every chosen table has a cursor column, the connection syncs at most
+every 6 hours.
+
+## ClickHouse
+
+For ClickHouse and ClickHouse Cloud, over the HTTP interface. Create a read-only user:
+
+```sql
+CREATE USER foundry_reader IDENTIFIED BY 'choose-a-Long-password-1'
+  SETTINGS readonly = 2;
+GRANT SELECT ON analytics.* TO foundry_reader;
+```
+
+`readonly = 1` is refused.
+
+| Field | Notes |
+| --- | --- |
+| Host | A host name, or the Cloud service's HTTPS URL. |
+| Port | `8443` with TLS, `8123` without. |
+| Username, Password | Required. |
+| Databases | Optional: blank reads every database the user can. |
+| Key columns, Cursor columns (under **Connection options**) | Optional. |
+
+Views are read through their query, and a materialized view from its target table.
+Tables of a merging engine, such as `ReplacingMergeTree`, are read with `FINAL` and keyed
+by their sorting key. Other tables have no key, so they are read in full, unless you set
+key columns. Each sync wakes an idle Cloud service.
+
+## MongoDB
+
+For MongoDB and MongoDB Atlas. On Atlas, create a database user with
+`readAnyDatabase`, or `read` on each database. On your own server, create one in
+`admin` with `read` on each database and add `authSource=admin` to the connection
+string.
+
+| Field | Notes |
+| --- | --- |
+| Connection string | Required. Its password is taken out and stored apart. |
+| Password | Optional, if it isn't in the connection string. |
+| Databases | Optional: blank reads every database the user can. |
+| Cursor fields, Sample size (under **Connection options**) | Optional. Foundry samples 1,000 documents (100 to 10,000) for each collection's columns. |
+
+Each collection becomes a table keyed by `_id`. On Max, a replica set or sharded cluster
+(Atlas always is) is followed through change streams. On Pro, or on a standalone
+server, a collection with a cursor field reads only what changed. Otherwise every sync
+reads it in full.
+
+## Oracle
+
+For Oracle Database and Autonomous Database. Create a user with `CREATE SESSION`, then
+on 23ai and later `GRANT READ ANY TABLE ON SCHEMA app TO foundry`, or on earlier
+versions `READ` on each table. On Autonomous Database, add Helix's addresses to its
+access control list, turn off required mTLS and use port 1522.
+
+| Field | Notes |
+| --- | --- |
+| Host, Service name, Username, Password | Required. |
+| Port | `1521`; TCPS is often on `2484`. |
+| Schemas | Optional. |
+| Encryption (under **Connection options**) | TCPS with certificate verification, or no TLS: the password is never sent either way. |
+| Cursor columns (under **Connection options**) | Optional: `SCHEMA.TABLE` and a `DATE`, `TIMESTAMP` or `NUMBER` column. The table needs a primary key. |
+
+## Amazon Redshift
+
+For a provisioned cluster or a Serverless workgroup. Create a read-only user:
+
+```sql
+CREATE USER foundry_reader PASSWORD 'Choose-a-passw0rd';
+GRANT USAGE ON SCHEMA public TO foundry_reader;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO foundry_reader;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO foundry_reader;
+```
+
+Turn on **Publicly accessible** and allow port 5439 from Helix's addresses. Where Foundry
+offers it, an **IAM role** can sign in instead of a password, as with
+[Amazon S3](#amazon-s3); Redshift then reads as the database user `IAMR:<role name>`.
+Connections always use TLS, verified against Amazon's certificates.
+
+| Field | Notes |
+| --- | --- |
+| Endpoint | Pasting it fills the port and database. |
+| Database | Required. |
+| Schema | `public` by default. |
+| Username and Password, or Role ARN | As you chose under **Sign in**. |
+| Port, Cursor columns (under **Advanced**) | `5439`. A cursor column needs a declared primary key, and a timestamp cursor must hold UTC. |
+
+Serverless bills full reads as compute.
+
+## Databricks
+
+Foundry reads Unity Catalog tables through a SQL warehouse, as a service principal
+(OAuth, recommended) or with a personal access token (`dapi…`). Either needs the `sql`
+scope with **Read + Restricted query** access, **Can use** on the warehouse, and:
+
+```sql
+GRANT USE CATALOG ON CATALOG `main` TO `<principal>`;
+GRANT USE SCHEMA ON CATALOG `main` TO `<principal>`;
+GRANT SELECT ON CATALOG `main` TO `<principal>`;
+```
+
+| Field | Notes |
+| --- | --- |
+| Workspace URL, SQL warehouse ID | Required. The ID or the warehouse's HTTP path. |
+| Client ID and OAuth secret, or token | As you chose under **Sign in with**. |
+| Catalogs | Required. |
+| Schemas | Optional. |
+| Cursor columns | Optional: `catalog.schema.table column`. The table needs a primary key. |
+
+Views, materialized views and streaming tables are listed with the tables and read like
+them. Metric views are not listed, since a plain `SELECT` cannot read them.
+
+A stopped warehouse is started, and reads spend DBUs. Unless every chosen table has a
+cursor column, the connection syncs at most every 6 hours.
+
+## SAP HANA
+
+For SAP HANA and SAP HANA Cloud. Create a user that never has to change its password,
+and grant it `SELECT` on each schema to read:
+
+```sql
+CREATE USER FOUNDRY PASSWORD "Choose-a-password1" NO FORCE_FIRST_PASSWORD_CHANGE;
+ALTER USER FOUNDRY DISABLE PASSWORD LIFETIME;
+GRANT SELECT ON SCHEMA SALES TO FOUNDRY;
+```
+
+For an HDI container, grant through its `GRANT_CONTAINER_SCHEMA_PRIVILEGES` procedure.
+On HANA Cloud, copy the host from **Copy SQL Endpoint** and allow Helix's addresses
+under **Allow specific IP addresses and IP ranges (in addition to BTP)**.
+
+| Field | Notes |
+| --- | --- |
+| Host, Username, Password | Required. |
+| Port | `443` for HANA Cloud; on premises, the tenant's SQL port `3<instance>15`. |
+| Schemas | Optional: blank reads every schema but SAP's own. |
+| Encryption (under **Connection options**) | TLS is required for HANA Cloud. |
+| Cursor columns (under **Connection options**) | Optional: a timestamp, integer, ABAP timestamp or `NVARCHAR(8)` date column. The table needs a primary key. |
+
+## Tables you choose
+
+After the test of a database or warehouse, choose the tables to sync. They are named
+after their schema, dataset or database where the source has several, such as
+`SALES.ORDERS`. Views are not synced, except as ClickHouse and Databricks say above.
+
+On Pro and Max, a table with a cursor column, a column that grows whenever a row
+changes, reads only the rows changed since the last sync. Without one, every sync reads
+the table in full. Rows deleted since are found when Foundry next reads the table in
+full, about once a day.
+
+## SharePoint Server
+
+Foundry reads document libraries on SharePoint Server 2016, 2019 and Subscription
+Edition through a Helix Gateway that you run beside the farm. Foundry never connects to
+the farm: the gateway pushes documents to it, every 15 minutes. The connection has no
+credential, only a name and a description. Ask your Helix contact for the gateway and
+its setup guide. Then:
+
+1. Add the Microsoft Graph application permissions `User.Read.All` and
+   `GroupMember.Read.All` to the gateway's Entra app, with admin consent.
+2. Give the gateway's service account a **Full Read** user policy.
+3. Allow outbound HTTPS to the ingest host the form shows,
+   `login.microsoftonline.com` and `graph.microsoft.com`.
+4. Create a send token for the connection, put it and the key the form shows in the
+   gateway's settings, and restart the gateway. Then select **Turn on sync**.
+
+Syncs a `documents` table and a **Documents** set, up to 1,000 documents, about a
+minute after the gateway sends them. **Sync now** doesn't make the gateway push.
+
 ## Network access for databases
 
-Foundry connects to a database over the internet from Helix's network, so the
-database must accept connections from outside your network. If it only accepts known
+Foundry connects to a database or warehouse over the internet from Helix's network, so
+it must accept connections from outside your network. If it only accepts known
 addresses, allow the outbound addresses the form lists, and select **Copy** to copy
 them.
 
@@ -1385,7 +1794,7 @@ redirects.
 | Rows per table | 2,000,000, and 2 GiB. A larger table fails the sync: for a database, leave it out; for PostHog, shorten the event history. |
 | Size of an S3 connection's tables, per sync | 20 GiB. Choose fewer tables, or a narrower folder. |
 | Documents a connection keeps, per set | The newest 1,000 |
-| Scheduled syncs | Free daily, Pro hourly, Max every 15 minutes; PostHog daily on every plan |
+| Scheduled syncs | Free daily, Pro hourly, Max every 15 minutes; PostHog and Attio daily on every plan, Power BI at most hourly, and Snowflake, BigQuery and Databricks at most every 6 hours while they read a table in full |
 | One sync attempt | 2 hours |
 | Attempts per sync | 3 |
 | Syncs running per connection | 1 |
@@ -1570,7 +1979,7 @@ and how it is read:
   documents in a set of the source's own, which loads read like any
   [document](/foundry/data/documents).
 
-A generation reads at most 50 tables and 20 document sets. A source read through
+A generation reads at most 200 tables and 20 document sets. A source read through
 structured mappings counts as one of the tables, and one read by entity extraction as one
 of the sets.
 
@@ -2771,13 +3180,14 @@ A snapshot past its size is refused: show fewer rows. All of Foundry's limits ar
 
 Page type: Guide
 
-A workflow is a set of steps that [Foundry](/foundry/start-here/introduction) runs
-for you. It runs on a schedule, or when a sync, a load, an upload or a draft ends. Its
-steps can sync a connection, load an ontology, have Founder check your data, and email
-you what Founder found. A workflow runs as the person who made it, with only what they
-may do, and nothing runs until they approve its steps.
+A workflow is a set of steps that [Foundry](/foundry/start-here/introduction) runs for
+you. It runs on a schedule, when a sync, a load, an upload or a draft ends, or when
+reviews wait in an ontology. Its steps can sync a connection, load an ontology, have
+Founder check your data, and email you what Founder found. A workflow runs as the person
+who made it, with only what they may do, and nothing runs until they approve its steps.
 
-**Workflows** is a section of the sidebar. Every member sees all the workspace's
+Workflows live in the **Agents** section of the sidebar, at `/agents`. Older
+`/workflows` and `/automations` links open it too. Every member sees all the workspace's
 workflows and can create their own. Members limited to
 [source grants](/foundry/workspace/access) don't see any. Workflows are on every plan.
 
@@ -2788,7 +3198,7 @@ workflows and can create their own. Members limited to
 
 ## Create a workflow
 
-Select **New workflow** on the Workflows page. You can start in three ways:
+Select **New agent** on the Agents page. You can start in three ways:
 
 - **Describe it.** Under **What should happen?**, say in your own words when the
   workflow starts and what it does. [Founder](/foundry/ask/founder) drafts the steps
@@ -2797,7 +3207,7 @@ Select **New workflow** on the Workflows page. You can start in three ways:
   your ontologies with a current version, or general examples when none has one.
   Select a suggestion to put it in the composer. If several ontologies have a current
   version, **Suggestions for** picks which one.
-- **Start from a template.** If the workspace has no workflows yet, the Workflows page
+- **Start from a template.** If the workspace has no workflows yet, the Agents page
   lists templates: **Weekly summary by email**, **Sync, then summarise**, **Load after
   every sync**, **Check new documents** and **Report on each new load**. You can change
   every step before it runs.
@@ -2818,11 +3228,12 @@ Each workflow has one trigger, the **When** step at the top of the canvas.
 | **When a load of an ontology is ready** | After a load of one ontology finishes, fully or partly |
 | **When documents arrive in a set** | After documents land in one document set, whether uploaded or written by a sync |
 | **When a draft of an ontology ends** | After a generation of one ontology succeeds, fails, or either. Version edits don't count. |
+| **When reviews wait in an ontology** | When at least the number of cards you set, up to 10,000, wait for review in one ontology's current load, including the load that is current when you turn it on. It runs again for a new load, or after the count drops below that number and rises past it again. |
 | **Only when I run it** | Never on its own. You run it from its page. |
 
-Foundry checks for finished work about every half minute. It starts a run a couple of
-minutes after the work ends. If several syncs or uploads end close together, they start
-one run.
+For a sync, load, upload or draft, Foundry checks for finished work about every half
+minute. It starts a run a couple of minutes after the work ends. If several syncs or
+uploads end close together, they start one run.
 
 You can run any approved workflow by hand, whatever its trigger.
 
@@ -2834,8 +3245,11 @@ After the trigger, add steps with **Add step** (or press `A`).
 | --- | --- |
 | **Ask Founder** | Gives Founder an instruction of up to 2,000 characters and runs it as you, like a message you send Founder. Write it as you would ask a colleague. To branch on the result, ask a yes-or-no question, or ask how many. |
 | **Sync, load or refresh** | Syncs a connection, loads an ontology's current version, or refreshes the public snapshot of a published [dashboard](/foundry/automate/dashboards). The step waits for the sync or load to finish. |
-| **Check an answer or a count** | Shown as **If**. It reads the step just before it: Founder's yes or no, or a count. The count can be Founder's, the documents that arrived, or the rows a sync wrote. It then goes the **When met** way or the **Otherwise** way. |
+| **Check an answer or a count** | Shown as **If**. It reads the step just before it: Founder's yes or no, or a count. The count can be Founder's, the documents that arrived, the rows a sync wrote, or the cards waiting for review. It then goes the **When met** way or the **Otherwise** way. |
 | **Email me** | Emails you what the Founder steps before it found, with a link to the run and any actions waiting for you. The subject is the workflow's name and the optional subject you set. Links are taken out of Founder's words. |
+
+  Foundry on your own computer sends no email. There an **Email me** step is recorded as
+  skipped, and the run's page holds what Founder found.
 
 A dashboard refresh only publishes the version of the dashboard that a person last
 published. Edits made since then are never published unattended. A load runs within
@@ -2893,9 +3307,9 @@ trigger then starts runs from that moment on.
 
 Foundry pauses a workflow by itself in two cases:
 
-- **Its runs fail 3 times in a row.** Foundry emails the owner with what the last run
-  said. Fix the cause, then resume the workflow. After each failed run, Foundry also
-  waits longer before the next run, up to a day.
+- **Its runs fail 3 times in a row.** Where Foundry sends email, it emails the owner
+  with what the last run said. Fix the cause, then resume the workflow. After each
+  failed run, Foundry also waits longer before the next run, up to a day.
 - **Its owner can no longer act in the workspace.**
 
 Deleting a workflow deletes its runs and stops a run that's still going. Nothing a run
@@ -2924,7 +3338,7 @@ steps share one conversation, which stays out of the owner's Founder threads. Th
 actions those steps left waiting appear on the run's page, and only the owner can run
 them. Foundry keeps runs for 90 days after they end.
 
-The Workflows page sums up the runs of the last 7 or 30 days: **Runs**, **Succeeded**,
+The Agents page sums up the runs of the last 7 or 30 days: **Runs**, **Succeeded**,
 **Failed**, **Waiting for someone** (actions their owners still have to run or
 dismiss) and **Spend**. Below that, it lists every workflow with its status (**Live**,
 **Paused**, **Paused after failures** or **Needs approval**), its runs, its last run and its last failed run.
@@ -3681,7 +4095,7 @@ may say queries are paused.
 Foundry links to Helix billing when a new database can't be created (**Open Helix
 billing**): the workspace's Helix plan has ended, or the workspace signed up through the
 Helix website, which has its own offer. The
-[Explorer](/foundry/explore/explorer#when-theres-nothing-to-read), Records and entity
+[Explorer](/foundry/explore/explorer#when-there%E2%80%99s-nothing-to-read), Records and entity
 pages link there too when queries are paused: **Choose a plan** when the workspace has no
 Helix plan, else **Open Helix billing**.
 
@@ -3818,7 +4232,7 @@ The limits Foundry applies, by area. Each guide explains what happens when you r
 
 | Limit | Value |
 | --- | --- |
-| Scheduled syncs | Free once a day, Pro every hour, Max every 15 minutes; PostHog once a day on every plan |
+| Scheduled syncs | Free once a day, Pro every hour, Max every 15 minutes; PostHog and Attio once a day on every plan, Power BI at most every hour, and Snowflake, BigQuery and Databricks at most every 6 hours while they read a table in full |
 | Rows per table | 2,000,000, and 2 GiB |
 | One sync attempt | 2 hours |
 | Attempts per sync | 3 |
@@ -3873,7 +4287,7 @@ The limits Foundry applies, by area. Each guide explains what happens when you r
 | Limit | Value |
 | --- | --- |
 | Goal | 2,000 characters |
-| Tables per generation | 50: synced tables, table files and API sources read through structured mappings together |
+| Tables per generation | 200: synced tables, table files and API sources read through structured mappings together |
 | Document sets per generation | 20; each API source read by entity extraction counts as one |
 | Documents the agent reads | Up to 5 of the newest in each set |
 | Attempts per generation | 3 |
@@ -4221,7 +4635,7 @@ Find the message Foundry shows, then its cause and fix.
 | Retrying | An attempt failed for a passing reason and Foundry will try again; the page says why and when. Nothing to do. |
 | Failed | The generation failed for good. Open it from **Schema versions** and select **Try again** to reopen the form with the same goal, connectors and document sets; choosing fewer tables or a clearer goal helps. |
 | A generation reads at most 20 document sets | Untick a set to choose another. An API source read by entity extraction counts as a set. |
-| One generation covers at most 50 tables | Choose fewer connectors, sets or API sources: table files, and API sources read as tables, count as tables. |
+| One generation covers at most 200 tables | Choose fewer connectors, sets or API sources: table files, and API sources read as tables, count as tables. |
 | A workspace may start 10 ontology generations an hour | New generations are capped per workspace; version edits don't count. Try again later. |
 | Syncing… or Reading its files… you can continue once … | A connection you added is on its first sync, or an uploaded table file is still being read. Wait for it, or choose a source that's ready. |
 | … is used by …. Choose another. | A database holds one ontology. Choose another database, or create a new one. |
@@ -4578,7 +4992,7 @@ runtime. See [Embedded database](/database/helix-db/start-here/local-development
 
 Page type: Guide
 
-The `ghcr.io/helixdb/helixdb:v0.0.21` image runs the standalone HelixDB server.
+The `ghcr.io/helixdb/helixdb:v0.0.22` image runs the standalone HelixDB server.
 It supports Linux on amd64 and arm64.
 It exposes the same operation-tree request contract used by Helix Cloud at
 `POST /v2/query`; gateway-only Cloud features are not included.
@@ -4622,7 +5036,7 @@ helix start dev             # add --disk --persist to switch an existing project
 The standalone server accepts queries at `http://localhost:6969/v2/query`.
 
 `helix init` saves the CLI's default image tag in `helix.toml`, and a saved tag wins,
-so `helix update` alone does not upgrade an existing project. Set `tag = "v0.0.21"` in
+so `helix update` alone does not upgrade an existing project. Set `tag = "v0.0.22"` in
 its `[local.dev]` block before starting it.
 
 A newer image can upgrade a persisted database's index storage version the first time it
@@ -4683,7 +5097,7 @@ Memory mode is selected by leaving `HELIX_DATA_DIR`, `S3_BUCKET`, `GCS_BUCKET` a
 ```bash
 docker run --rm --name helixdb \
   -p 127.0.0.1:6969:8080 \
-  ghcr.io/helixdb/helixdb:v0.0.21
+  ghcr.io/helixdb/helixdb:v0.0.22
 ```
 
 The `127.0.0.1:` prefix publishes the port on host loopback only; see
@@ -4756,7 +5170,7 @@ docker run --rm --name helixdb \
   -p 127.0.0.1:6969:8080 \
   -e HELIX_DATA_DIR=/var/lib/helix \
   --mount type=volume,source=helixdb-data,target=/var/lib/helix \
-  ghcr.io/helixdb/helixdb:v0.0.21
+  ghcr.io/helixdb/helixdb:v0.0.22
 ```
 
 Stop the server with `docker stop helixdb`. Starting a new container with the
@@ -4815,7 +5229,7 @@ services:
       retries: 120
 
   helix:
-    image: ghcr.io/helixdb/helixdb:v0.0.21
+    image: ghcr.io/helixdb/helixdb:v0.0.22
     restart: unless-stopped
     depends_on:
       seaweedfs:
@@ -4925,7 +5339,7 @@ docker run --rm --name helixdb \
   -e HELIX_DISK_CACHE_DIR=/var/cache/helix \
   -e HELIX_DISK_CACHE_BYTES=107374182400 \
   -v /data/helix-cache:/var/cache/helix \
-  ghcr.io/helixdb/helixdb:v0.0.21
+  ghcr.io/helixdb/helixdb:v0.0.22
 ```
 
 In Compose, mount a volume at `/var/cache/helix` on the `helix` service, as the
@@ -5052,7 +5466,7 @@ Install the SDK and its embedded runtime.
 
 ```bash Rust
 # The crates.io helix-db crate has no `embedded` feature, so build it from the repository.
-cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.9.0 --features embedded
+cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.10.0 --features embedded
 ```
 
 ```bash TypeScript
@@ -5067,8 +5481,8 @@ npm install @helix-db/helix-db @helix-db/helix-db-embedded
 python -m pip install helix-db helix-db-embedded
 ```
 
-- **Rust** compiles the engine from source; use a current stable toolchain. `v3.9.0` is
-  the CLI release that defaults to image v0.0.21. Its SDK matches the crates.io 4.1.0
+- **Rust** compiles the engine from source; use a current stable toolchain. `v3.10.0` is
+  the CLI release that defaults to image v0.0.22. Its SDK builds on the crates.io 4.1.0
   release the [Rust SDK guide](/database/helix-db/start-here/sdk-setup/rust-project-setup)
   describes, plus the `embedded` feature.
 - **Go** v0.5.0 publishes no native bindings: `NewEmbeddedClient` and
@@ -5417,7 +5831,7 @@ The crates.io release has no `embedded` feature. Depend on the repository instea
 replacing any crates.io `helix-db` dependency:
 
 ```bash
-cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.9.0 --features embedded
+cargo add helix-db --git https://github.com/HelixDB/helix-db --tag v3.10.0 --features embedded
 ```
 
 This builds the engine from source; its SDK matches 4.1.0 plus the `embedded` feature. See
@@ -5774,6 +6188,28 @@ Have a feature request? [Let us know on Discord](https://discord.com/invite/2stg
 
 Page type: Reference
 
+- **CLI 3.10.0** defaults to Docker v0.0.22. `helix query --ts` and `helix chef` still install `@helix-db/helix-db@4.1.0`. Projects that saved a `tag` in `helix.toml` keep using it until you change it.
+
+- **Unique equality indexes on edge properties.** Create one with `{"create_index": {"spec": {"edge_unique_equality": {"label": "PAID", "property": "eventId"}}}}`. Concurrent writers inserting the same key leave exactly one edge; the others get `409 unique_constraint_violation`. Distinct keys still allow parallel edges between the same endpoints, and null or absent values are never claimed. Reads by key are a single verified point read.
+- **Faster bulk writes.**
+  - IDs are leased a million at a time instead of 10,000, so concurrent bulk inserts no longer wait on a lease extension. On S3, 16 clients writing 1,000-row batches went from about 49K to 290K rows/s.
+  - `addE` reads each endpoint row once per write transaction instead of up to three times.
+  - Text and substring index builds use their own, larger batches.
+  - Cypher `r.f`, `$p.f` and `$xs[i]` no longer copy the whole base value, so `UNWIND $rows AS r CREATE (...)` stops copying each row once per field.
+- **Large write batches plan up to a request ceiling.** Past it they fail with `429 query_memory_limit_exceeded` (split the batch) instead of `400 internal_planner_error`.
+- **Fewer write conflicts.** A filter like `out(E).where(k == $v)` inside a write no longer depends on the whole label, so concurrent creates and deletes of that label stop aborting it with `409`.
+- **Faster reads and counts.**
+  - Cypher and SQL `count` over a label, a single-type hop or a relationship type runs on the native count program, up to thousands of times faster.
+  - Filtered counts and substring-indexed `grep`/`matches` counts read records in batches or through index candidates, as fast as returning the rows.
+  - Whole-label and multi-parent expansions read adjacency in sorted batches.
+- **Typed errors for bad row data.** Native queries that hit a type mismatch, division by zero or a non-finite result return `400 type_error` or `400 arithmetic_error` instead of `500 invalid_query`, matching Cypher.
+- **Fixes:**
+  - A vector or text search followed by `where()` on an indexed property returned no rows. It now returns the matching search results.
+  - An invalid grep or regex pattern passed as a parameter is rejected at plan time in every position, not only once a row reaches it.
+  - A writer flushes its memtable before it hands off, so the next writer replays only the WAL written since.
+- **Storage engine:** SlateDB 0.18.1. TLS clients, object storage among them, prefer hybrid post-quantum key exchange.
+- **Upgrading:** creating the first unique edge index writes storage version 10. This is one-way: v0.0.21 and older refuse a version 10 store, so upgrade every reader before you create one. Stores without a unique edge index keep their version and stay readable by v0.0.21.
+
 - **Substring indexes, `grep` and `matches` in every SDK.** TypeScript, Rust, Python and Go build node and edge substring index specs (one property or every String property), the `grep` step and the `matches` predicate with literal, regex and case-insensitive patterns; see [Substring indexes](/database/helix-db/query-guides/substring-indexes).
 - **`addE` returns an edge stream** in TypeScript, Rust and Python, and `setProperty` / `removeProperty` keep the stream they were called on.
 - **SDK fixes:**
@@ -6023,7 +6459,8 @@ need to filter, order, or search on it.
 ## Multiple relationships
 
 HelixDB is a multigraph: the same source and target can be connected by more than one
-edge.
+edge. To stop an edge from being written twice, give it a key property backed by a
+[unique edge index](/database/helix-db/query-guides/secondary-indexes#unique-indexes).
 
 ```mermaid
 flowchart LR
@@ -6045,7 +6482,7 @@ An edge can also connect a node to itself, which is useful for relationships suc
 An index is an optional access path over a node or edge label and a top-level property.
 Its definition also holds family-specific settings:
 
-- Node equality indexes: uniqueness.
+- Equality indexes: uniqueness.
 - Range indexes: sort direction.
 - Vector indexes: dimensions and distance metric.
 - Vector and text indexes: an optional tenant property that partitions the index.
@@ -6074,7 +6511,7 @@ flowchart LR
 
 | Index | Use |
 | --- | --- |
-| Secondary | Equality, ordering, and range lookup, with optional uniqueness on node labels |
+| Secondary | Equality, ordering, and range lookup, with optional uniqueness on node and edge labels |
 | Text | BM25-ranked search over strings and string arrays |
 | Vector | Similarity search over fixed-dimension numeric arrays |
 
@@ -6110,7 +6547,8 @@ query examples.
   the old one.
 - Current secondary, text, and vector indexes require top-level properties, and object
   and heterogeneous-array values cannot be indexed.
-- Uniqueness is available on node equality indexes only; there is no unique edge index.
+- A unique edge equality index allows one edge per value across the whole label, not
+  per pair of endpoints. Parallel edges with distinct values are still allowed.
 
 ## Next steps
 
@@ -7094,8 +7532,13 @@ VALUES (?, ?, '2026-07-24');
 - `addE(label, to, properties)` creates an edge from every current node to every target
   (two sources and three targets make six edges) and returns the new edges, so `count()`
   counts edges and edge steps such as `outN` / `out_n` continue from them.
-- Edges are never deduplicated: running the same `addE` twice creates parallel edges
-  with different IDs.
+- Edges are not deduplicated: running the same `addE` twice creates parallel edges
+  with different IDs, unless a
+  [unique edge index](/database/helix-db/query-guides/secondary-indexes#unique-indexes)
+  covers a property the edge sets. Once the index is active, the second write fails
+  with `unique_constraint_violation`; while it builds, an edge written before the build
+  started can be written again until the backfill reaches it. See
+  [Create an edge once](#create-an-edge-once).
 - An empty source stream creates nothing. Otherwise, a target reference that resolves
   to no nodes fails with `invalid_query`, and a missing target ID fails with
   `node_not_found`.
@@ -7501,6 +7944,118 @@ Exactly one of `created` and `updated` runs; the other returns `[]`. Back the ke
 of two concurrent upserts of the same key creates the node. The other fails with
 `unique_constraint_violation` or a retryable `transaction_conflict`; its retry takes the
 update branch.
+
+## Create an edge once
+
+To make an edge write safe to replay, such as an event consumer that can see an event
+twice, give each edge a key property and back it with a
+[unique edge index](/database/helix-db/query-guides/secondary-indexes#unique-indexes).
+Create the index once, in its own request: `edgeUniqueEquality("PAID", "eventId")`
+(`edge_unique_equality` in Rust and Python, `EdgeUniqueEqualityIndex` in Go), and
+[poll its operation](/database/helix-db/query-guides/secondary-indexes#track-an-index-operation)
+until it reports `succeeded` before relying on it. Then write each event with its key:
+
+```rust Rust
+write_batch()
+    .var_as(
+        "paid",
+        g()
+            .n(NodeRef::id(1))
+            .add_e("PAID", NodeRef::id(2), vec![("eventId", "evt_1042")])
+            .count(),
+    )
+    .returning(["paid"]);
+```
+
+```ts TypeScript
+writeBatch()
+  .varAs(
+    "paid",
+    g()
+      .n(NodeRef.id(1))
+      .addE("PAID", NodeRef.id(2), { eventId: "evt_1042" })
+      .count(),
+  )
+  .returning(["paid"]);
+```
+
+```go Go
+helix.WriteQuery("record_payment").
+	VarAs(
+		"paid",
+		helix.G().
+			N(helix.NodeID(1)).
+			AddE("PAID", helix.NodeID(2), helix.Props{helix.Prop("eventId", "evt_1042")}).
+			Count(),
+	).
+	Returning("paid")
+```
+
+```python Python
+(
+    write_batch()
+    .var_as(
+        "paid",
+        g()
+        .n(NodeRef.id(1))
+        .add_e("PAID", NodeRef.id(2), {"eventId": "evt_1042"})
+        .count(),
+    )
+    .returning(["paid"])
+)
+```
+
+```json JSON
+{
+  "request_type": "write",
+  "query_name": "record_payment",
+  "query": {
+    "write": {
+      "entries": [{
+        "query": {
+          "name": "paid",
+          "root": {
+            "count": {
+              "input": {
+                "add_e": {
+                  "input": { "nodes": { "reference": { "ids": [1] } } },
+                  "label": "PAID",
+                  "to": { "ids": [2] },
+                  "properties": [
+                    ["eventId", { "value": { "string": "evt_1042" } }]
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }],
+      "returns": ["paid"]
+    }
+  }
+}
+```
+
+The first write creates the edge. Once the index is active, a replay of the same
+`eventId` fails with HTTP 409 `unique_constraint_violation` (`"retryable": false`) and
+writes nothing. For a request that writes one event, treat that error as "already
+written". The violation rolls back the whole batch, including any other rows it writes,
+so a batch of several events that fails this way may have new events that were not
+saved: check which `eventId`s exist and resend only the missing ones. Of two concurrent
+writes of one key, one
+commits; the other fails with `unique_constraint_violation`, or with a retryable
+`transaction_conflict` whose retry then fails with `unique_constraint_violation`.
+
+While the index builds, a replay is rejected only if its first write came after the
+build started or the backfill has already reached it. A replay of an older event the
+backfill has not reached is written as a second edge, and the build then
+[blocks](/database/helix-db/query-guides/troubleshooting#index-operation-is-blocked) on
+the duplicate instead of activating; delete or re-key one edge of the pair, then retry
+the operation.
+
+The index covers every `PAID` edge, not each pair of endpoints, so an `eventId` cannot
+repeat between other nodes either. Different events between the same two nodes still
+create parallel edges, and an edge without `eventId` is never checked.
 
 ## Transaction behavior
 
@@ -8123,10 +8678,10 @@ graph's.
 | Family | Entities | Use |
 | --- | --- | --- |
 | Equality | Nodes and edges | `eq` and `isIn` matches |
-| Unique equality | Nodes only | Equality matches, plus at most one node per value |
+| Unique equality | Nodes and edges | Equality matches, plus at most one node or edge of the label per value |
 | Range, ascending or descending | Nodes and edges | `gt`, `gte`, `lt`, `lte`, and `between` comparisons, and sorted reads |
 
-A definition names the entity kind, label, and property, plus `unique` (node equality
+A definition names the entity kind, label, and property, plus uniqueness (equality
 only) or the range direction. A label and property can hold one equality index and one
 range index, but not both range directions.
 
@@ -8265,7 +8820,7 @@ Repeating the same CREATE:
 | Active | `already_active`, no `operation_id` |
 | Aborted or dropped | A new build with a new `operation_id` |
 | Still aborting or dropping | Fails with `index_busy`; retry once that finishes |
-| Building or active with a different `unique` flag or range direction | Fails with `index_definition_conflict`; drop it first |
+| Building or active with different uniqueness or range direction | Fails with `index_definition_conflict`; drop it first |
 
 The two failures apply even with `createIndexIfNotExists`.
 
@@ -8293,7 +8848,7 @@ source predicate without a label scans every node.
   `eq(property, null)` there are tested row by row.
 
 Cypher and [SQL](/database/helix-db/query-guides/sql#indexes-and-performance)
-statements use these indexes automatically, without naming them. An equality or
+statements use node indexes automatically, without naming them. An equality or
 `IN` match on a labeled node reads an equality index, and range comparisons and
 ordered `LIMIT` reads use a range index:
 
@@ -8302,6 +8857,10 @@ ordered `LIMIT` reads use a range index:
 MATCH (u:User {status: $status})
 RETURN u.name AS name
 ```
+
+They do not read edge indexes: a relationship property match such as
+`()-[p:PAID {eventId: $eventId}]->()` is tested edge by edge. A unique edge index still
+checks their writes.
 
 Explain the statement to see which index the plan reads. See
 [Cypher indexes and performance](/database/helix-db/query-guides/cypher#indexes-and-performance)
@@ -8403,8 +8962,95 @@ write, and existing rows holding one block a build. `eq(property, null)` scans t
 ## Unique indexes
 
 Create one with `nodeUniqueEquality` / `node_unique_equality`
-(`NodeUniqueEqualityIndex` in Go). Any number of nodes may have the property missing,
-`null`, or `NaN`, since those are not indexed.
+(`NodeUniqueEqualityIndex` in Go) for nodes, or `edgeUniqueEquality` /
+`edge_unique_equality` (`EdgeUniqueEqualityIndex`) for edges. This one allows at most one
+`PAID` edge per `eventId`:
+
+```rust Rust
+write_batch()
+    .var_as(
+        "index",
+        g().create_index_if_not_exists(IndexSpec::edge_unique_equality("PAID", "eventId")),
+    )
+    .returning(["index"]);
+```
+
+```ts TypeScript
+writeBatch()
+  .varAs(
+    "index",
+    g().createIndexIfNotExists(IndexSpec.edgeUniqueEquality("PAID", "eventId")),
+  )
+  .returning(["index"]);
+```
+
+```go Go
+helix.WriteQuery("create_paid_event_index").
+	VarAs(
+		"index",
+		helix.G().CreateIndexIfNotExists(
+			helix.EdgeUniqueEqualityIndex("PAID", "eventId"),
+		),
+	).
+	Returning("index")
+```
+
+```python Python
+(
+    write_batch()
+    .var_as(
+        "index",
+        g().create_index_if_not_exists(
+            IndexSpec.edge_unique_equality("PAID", "eventId")
+        ),
+    )
+    .returning(["index"])
+)
+```
+
+```json JSON
+{
+  "request_type": "write",
+  "query_name": "create_paid_event_index",
+  "query": {
+    "write": {
+      "entries": [{
+        "query": {
+          "name": "index",
+          "root": {
+            "create_index": {
+              "spec": {
+                "edge_unique_equality": {
+                  "label": "PAID",
+                  "property": "eventId"
+                }
+              },
+              "if_not_exists": true
+            }
+          }
+        }
+      }],
+      "returns": ["index"]
+    }
+  }
+}
+```
+
+Any number of nodes or edges may have the property missing, `null`, or `NaN`, since
+those are not indexed. An edge index covers every edge of its label, not each pair of
+endpoints: two `PAID` edges cannot share an `eventId` even between different nodes, while
+the same two nodes can still be joined by parallel edges with distinct values. Deleting
+an edge, removing its property, or deleting either endpoint node frees its value. See
+[Create an edge once](/database/helix-db/query-guides/writing-data#create-an-edge-once)
+for making event replay idempotent this way.
+
+Node specs carry uniqueness as a `unique` flag, while a unique edge index has its own
+spec, `edge_unique_equality`, and `edge_equality` takes no `unique` field. A server
+without unique edge indexes rejects that spec instead of building a plain index, and
+every index spec rejects fields it does not define.
+
+To drop a unique index, pass the unique spec to `dropIndex`; a plain spec for a unique
+index, or a unique spec for a plain one, fails with `index_not_found`.
 
 A unique index checks writes from the moment its build starts: a write that would
 duplicate a value the index already holds fails with `unique_constraint_violation`,
@@ -8413,6 +9059,17 @@ yet is not visible to that check, so the backfill becomes blocked when it reache
 pair, as it does if existing data contains duplicates. Writes stay checked while it is
 blocked; fix the source data, then retry the same operation instead of creating a new
 definition.
+
+### Storage version
+
+Creating the first unique edge index moves the database's index storage format from
+version 8 or 9 to version 10, in the same commit that creates the index. Unique node
+indexes and plain edge indexes leave the version unchanged. Version 10 is one-way:
+releases that support at most version 9 refuse to open the database
+(`Unsupported index storage version 10`), and it stays at 10 even if the build blocks
+or the index is later dropped. Upgrade every server, readers and standbys included,
+before the first CREATE. A database still below version 8 refuses the create with
+`writer_migration_required` until a writer opens and migrates it.
 
 ## Next steps
 
@@ -9370,10 +10027,13 @@ row by row, which is still exact but slower.
 ## Storage version
 
 Creating the first substring index moves the database's index storage format from
-version 8 to version 9, in the same commit that creates the index. A database without a
-substring index stays at version 8. Version 9 is one-way: releases that support at most
-version 8 refuse to open the database, and dropping every substring index does not move
-it back. Upgrade every reader before you create the first substring index.
+version 8 to version 9, in the same commit that creates the index. A database already at
+version 9 or later, such as one at version 10 from a
+[unique edge index](/database/helix-db/query-guides/secondary-indexes#storage-version),
+keeps its version. A database with neither index stays at version 8. Version 9 is
+one-way: releases that support at most version 8 refuse to open the database, and
+dropping every substring index does not move it back. Upgrade every reader before you
+create the first substring index.
 
 ## Next steps
 
@@ -11769,8 +12429,10 @@ params = define_params(
 }
 ```
 
-- A declaration names at least one field, each once; `{ "object": {} }` and a repeated field
-  name are rejected when the request is parsed.
+- A declaration names at least one field, each with a non-empty name given once;
+  `{ "object": {} }`, an empty field name such as `{ "object": { "": "string" } }`, and a
+  repeated field name are rejected when the request is parsed. The SDKs reject the same
+  declarations when you build them.
 - A value must have the declared fields. A missing field that is not
   [nullable](#nullable-fields), or an undeclared one (such as a misspelled `createdAt`),
   rejects the request, naming the object's path, for example `rows[3]`. To accept free-form
@@ -11792,7 +12454,9 @@ omitted in some rows is declared nullable (a datetime one `{ "nullable": "date_t
 rows may differ by omitted keys and each is sent as given, and an empty array fits any
 element type. Rows that no single type fits, such as a datetime in one row and text in
 another under the same key, fail with `ParameterTypeMismatch` naming that field, for
-example `rows[2].at`.
+example `rows[2].at`. An object holding a datetime cannot have an empty key, since its
+declaration would need a field named `""`; it fails with `EmptyObjectFieldName`. An object
+without datetimes stays untyped and may keep an empty key.
 
 ### Nullable fields
 
@@ -12757,6 +13421,12 @@ whole on its first duplicate, so to upsert a batch, `MATCH` its keys first, `CRE
 missing rows, and update the rest; the index still rejects a row another client created
 meanwhile.
 
+A unique edge index checks relationship `CREATE`s the same way, so once an index on
+`PAID.eventId` is active, `CREATE (a)-[:PAID {eventId: $eventId}]->(b)` writes each event
+at most once. While it builds, an event written before the build started can be written
+again until the backfill reaches it; see
+[Create an edge once](/database/helix-db/query-guides/writing-data#create-an-edge-once).
+
 ## Functions, aggregation, and grouping
 
 - `toInteger()` and `toInt()` convert decimal strings exactly, including
@@ -12907,6 +13577,9 @@ in the statement; explain shows which one was chosen.
   `UNWIND $ids AS k MATCH (u:User {uid: k})`, looks up the index once per row.
 - An expansion only reads the relationship types it names, so
   `-[:WROTE|LIVES_IN]->` skips a node's other relationships.
+- Relationship properties are never read from an index: `-[p:PAID {eventId: $id}]->`
+  tests each `PAID` edge it reaches, even with an edge index on `eventId`. A unique
+  edge index still checks relationship writes.
 - `LIMIT` stops scans and expansions early when the clauses before it cannot fail.
   Reading a stored property in `RETURN` can fail, so return whole nodes, or apply
   `WITH ... LIMIT` first and read properties afterwards:
@@ -14294,14 +14967,14 @@ to address the failure. Each code has one HTTP status at every boundary, except
 | Code | Meaning | HTTP | Retry | Correctable |
 | --- | --- | --- | --- | --- |
 | `query_deadline_exceeded` | Execution exceeded its cooperative deadline, or a durable write waited 30 seconds for its WAL upload after it was applied. | 408 | With a larger deadline or less work; reconcile a write first | Sometimes |
-| `query_memory_limit_exceeded` | Request-owned storage or execution buffers exceeded the memory budget. Cypher maps this to `resource_limit` / `memory_limit` with HTTP 429. | 429 | After reducing retained data or increasing the embedded query budget | Sometimes |
+| `query_memory_limit_exceeded` | Request-owned storage or execution buffers exceeded the memory budget, or a batch needs more planning than one request may use (roughly 12,000 to 50,000 distinct entries, by shape). Cypher maps this to `resource_limit` / `memory_limit` with HTTP 429. | 429 | After reducing retained data, splitting the batch, or increasing the embedded query budget | Sometimes |
 | `type_error` | A value read while evaluating an expression has the wrong type for its operator, such as a string, `null` or missing property in arithmetic, or a float in `modulo`. `msg` names the operand and the type it found. | 400 | After fixing the expression or the data | Yes |
 | `arithmetic_error` | Arithmetic failed while evaluating a native expression (in a projection, filter, bound or written property), `sack_add` or `aggregateBy`: `div` or `modulo` by zero, a `neg`, `modulo` or `sack_add` result outside the signed 64-bit range, or a float that is not finite (past the `f64` range, or a stored infinity or NaN), which a native response cannot carry. | 400 | After guarding the divisor or fixing the expression or the data | Yes |
 | `invalid_node_id` | A supplied node ID is invalid. | 400 | After fixing the ID | Yes |
 | `node_not_found` | A requested node does not exist. | 404 | After fixing state or ID | Yes |
 | `edge_not_found` | A requested edge does not exist. | 404 | After fixing state or endpoints | Yes |
 | `invalid_vector_configuration` | Vector index configuration is invalid. | 400 | After fixing configuration | Yes |
-| `unique_constraint_violation` | A unique index already owns the requested value. | 409 | After choosing a unique value | Yes |
+| `unique_constraint_violation` | A unique index already holds the value for another node or edge. | 409 | After choosing a unique value | Yes |
 | `unsupported_unique_index_value_type` | A unique index does not support the value type. | 400 | After changing the value | Yes |
 | `invalid_vector_dimension` | A vector has the wrong dimension. | 400 | After fixing the vector | Yes |
 | `invalid_vector_component` | A vector contains a non-finite component. | 400 | After fixing the vector | Yes |
@@ -14513,7 +15186,7 @@ Nothing committed. Branch on `retryable`:
 | `retryable` | Cause | Fix |
 | --- | --- | --- |
 | `true`: `transaction_conflict`, `request_read_view_changed`, `stale_index_generation` | The request could not commit against current state. | Resend the whole request with bounded backoff, never only part of a multi-mutation request. Re-read first if you built it from an earlier read. |
-| `false`, such as `unique_constraint_violation` | It conflicts with the database's state, such as another node owning a unique value. | Choose another value or update the existing node; resent unchanged, it fails again. To upsert, see [upsert without MERGE](/database/helix-db/query-guides/cypher#upsert-without-merge). |
+| `false`, such as `unique_constraint_violation` | It conflicts with the database's state, such as another node or edge owning a unique value. | Choose another value or update the existing node or edge; resent unchanged, it fails again. A replayed single-event edge write that fails this way was [already written](/database/helix-db/query-guides/writing-data#create-an-edge-once); a batch of several events is rolled back whole, so resend only the events that do not exist yet; replays are only reliably rejected once the unique index's operation has `succeeded`. To upsert, see [upsert without MERGE](/database/helix-db/query-guides/cypher#upsert-without-merge). |
 
 ## Write returns HTTP 408 after 30 seconds
 
@@ -14533,7 +15206,9 @@ Cypher and SQL statements also return this code after 30 seconds of execution;
 
 **Cause:** a Cypher or SQL statement exceeded the per-query budget named in
 `details.detail` (HTTP 429); `query_memory_limit_exceeded` is the same for
-`POST /v2/query`. Nothing was written, and retrying unchanged fails the same way.
+`POST /v2/query`, which also returns it for a batch that needs more planning
+than one request may use (roughly 12,000 to 50,000 distinct entries, by
+shape). Nothing was written, and retrying unchanged fails the same way.
 
 **Fix:** add `LIMIT`, return fewer or smaller values, or split a batch. See
 [Cypher limits](/database/helix-db/query-guides/cypher#limits).
@@ -14618,6 +15293,199 @@ See [local development](/database/helix-db/start-here/local-development/local-se
 Capture the SDK version, request JSON with secrets removed, complete error, operation
 ID for lifecycle failures, and deployment mode. Include them when contacting
 [founders@helix-db.com](mailto:founders@helix-db.com).
+
+# Migrate from Neo4j
+
+Page type: Guide
+
+`helix-neo4j-migrate` moves a live Neo4j database into HelixDB. It copies a parallel
+snapshot of your nodes and relationships, then replays Neo4j CDC (change data capture)
+until you switch over. Neo4j keeps taking writes until cutover.
+
+The migrator runs as one stateless container. All progress lives in a checkpoint in the
+target Helix database, so a killed or rescheduled run resumes where it stopped. It talks to
+Helix only through `/v2/query`, so the same image works against a self-hosted Helix server
+or a Helix Cloud gateway.
+
+A run works in four steps:
+
+1. Capture the Neo4j CDC cursor before reading any data.
+2. Snapshot nodes, then relationships, checkpointing each range in Helix.
+3. Replay CDC from the captured cursor. Each replay transaction also moves the cursor, so every change is applied exactly once.
+4. Mirror Neo4j indexes in Helix, and keep tailing changes until cutover when you pass `--follow`.
+
+## Requirements
+
+- Neo4j 5.13 or later, Enterprise or Aura, with CDC in `FULL` mode. Run this on the `system` database before you start:
+
+  ```cypher
+  ALTER DATABASE neo4j SET OPTION txLogEnrichment "FULL"
+  ```
+
+  Set `db.tx_log.rotation.retention_policy` to cover the snapshot time plus any planned pause.
+- Neo4j Community edition has no CDC. Run with `--no-cdc` while the source is read-only, which makes the migration offline.
+- Helix v0.0.19 or later.
+
+## Build the image
+
+Build the image from the root of the [helix-db repository](https://github.com/HelixDB/helix-db):
+
+```bash
+docker build -f tools/neo4j-migrate/Dockerfile -t helix-neo4j-migrate .
+```
+
+The image runs `run --follow` when you pass no arguments.
+
+## Run the migration
+
+Against a self-hosted Helix server, use `--fast-bulk` to skip the WAL durability wait during the snapshot:
+
+```bash
+docker run --rm \
+  -e NEO4J_URI=neo4j-host:7687 -e NEO4J_USER=neo4j -e NEO4J_PASSWORD=... \
+  -e HELIX_URL=http://helix:8080 \
+  helix-neo4j-migrate run --fast-bulk --follow
+```
+
+Against Helix Cloud, pass your API key and database ID, gzip request bodies, and keep requests under the 2 MiB gateway limit:
+
+```bash
+docker run --rm \
+  -e NEO4J_URI=... -e NEO4J_PASSWORD=... \
+  -e HELIX_URL=https://<gateway> -e HELIX_API_KEY=... -e HELIX_DATABASE_ID=... \
+  -e HELIX_GZIP=true -e BATCH_BYTES=1500000 \
+  helix-neo4j-migrate run --follow
+```
+
+`--fast-bulk` is for self-hosted Helix only. Replay writes always wait for durability.
+
+### Run as a Kubernetes Job
+
+On Kubernetes, or a Helix Cloud cluster, run the migrator as a Job next to the database. Every restart resumes from the checkpoint:
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata: {name: neo4j-migration}
+spec:
+  parallelism: 1
+  backoffLimit: 100
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: migrate
+          image: helix-neo4j-migrate
+          args: ["run", "--follow"]
+          envFrom: [{secretRef: {name: neo4j-migration}}]  # NEO4J_*, HELIX_*
+```
+
+`run` exits `0` only when the migration is finished. Without `--follow`, that means caught up with every mirrored index build finished. With `--follow`, it means stopped after cutover. Any earlier stop, such as a SIGTERM from a node drain, exits `75` so the Job restarts it.
+
+Only one migrator per `--state-key` writes at a time. A lease stored next to the checkpoint names the owner, and a second migrator waits until the owner's heartbeat is 180 seconds old or the lease is released.
+
+## Cut over
+
+These steps apply to a migration with CDC. For an offline migration with `--no-cdc`, see [Offline cutover](#offline-cutover).
+
+1. Wait until the progress log shows `cdc_caught_up=true`.
+2. Set Neo4j read-only:
+
+   ```cypher
+   ALTER DATABASE neo4j SET ACCESS READ ONLY
+   ```
+
+3. Run `helix-neo4j-migrate status` until `pending_cdc_events` is `0`. Then stop the migrator with SIGTERM or Ctrl+C. It finishes the current batch, checks that the source is read-only with nothing pending, releases its lease, and exits `0` (otherwise `75`).
+4. Run `helix-neo4j-migrate verify --full`, or `verify --sample N` on very large graphs. `verify` checks counts per label and relationship type, compares properties and endpoints exactly, and fails if any event was dead-lettered. It exits non-zero on any difference.
+5. Run `helix-neo4j-migrate finalize`. It waits for the mirrored index builds, then makes mirrored uniqueness constraints unique. During replay they are non-unique indexes, because one Neo4j transaction can move a unique value between nodes. You can rerun `finalize` safely.
+6. Point your application at Helix. Keep Neo4j read-only as the rollback.
+
+### Offline cutover
+
+With `--no-cdc`, the checkpoint has no CDC cursor, so `status` reports `pending_cdc_events` as `null` and the migrator ignores `--follow`.
+
+1. Keep Neo4j unchanged for the whole run.
+2. Wait for `run` to exit `0`. It exits once the snapshot is done and every mirrored index build has finished.
+3. Run `helix-neo4j-migrate verify --full`, or `verify --sample N` on very large graphs.
+4. Run `helix-neo4j-migrate finalize`.
+5. Point your application at Helix.
+
+At any time, `helix-neo4j-migrate status` prints the checkpoint, the lease owner, dead letters, and pending events.
+
+## How Neo4j maps to Helix
+
+| Neo4j | Helix |
+| --- | --- |
+| Node | Node under one label, with `_neo4j_id` set to the Neo4j `elementId` (unique index per label) |
+| Several labels | The first `--label-priority` match, then the first label that has a single-property uniqueness constraint in Neo4j, otherwise the alphabetically first label. All labels are stored in `_neo4j_labels`. |
+| Node without labels | Node under the `--unlabeled-label` label (default `Node`) |
+| Relationship | Edge of the same type, with `_neo4j_id` set to the `elementId` (edge equality index) |
+| Property a Neo4j vector index covers, or a `--vector-properties` entry | Compact `f32_array` |
+| Any float list of at least `--vector-min-dims` entries (off by default) | Compact `f32_array` |
+| `DateTime`, `LocalDateTime`, `Date` | `date_time` (UTC epoch milliseconds; `Date` at midnight UTC) |
+| `Time`, `LocalTime`, `Duration` | ISO-8601 string |
+| `Point` | `{srid, x, y[, z]}` object |
+| Uniqueness, range, vector, and fulltext indexes | Unique equality, equality, vector, and text indexes, built after the catch-up |
+
+The migrator mirrors only single-property uniqueness constraints and range indexes. It skips composite ones, so Helix doesn't enforce a composite uniqueness constraint after `finalize`. A mirrored node index covers only nodes stored under that label in Helix, so it doesn't cover nodes that carry the indexed label only as a secondary label.
+
+If a node's primary label changes in Neo4j, the migrator re-creates the node under the new label together with its relationships, because Helix labels are immutable. The label policy and vector settings are stored in the checkpoint, so resumed runs and `verify` convert exactly as the first run did.
+
+Pass `--no-mirror-indexes` to skip creating Helix counterparts of Neo4j indexes and constraints.
+
+If Helix refuses a CDC event, for example a vector of the wrong length for a mirrored index, the migrator stores it as a `_HelixMigrationRejected` node and moves on. The `cdc_rejected` counter counts these events.
+
+## Configuration
+
+Every option can be passed as a flag or an environment variable.
+
+### Connection
+
+| Flag | Environment variable | Default | Description |
+| --- | --- | --- | --- |
+| `--neo4j-uri` | `NEO4J_URI` | `127.0.0.1:7687` | Neo4j Bolt address, such as `neo4j://host:7687` or `host:7687` |
+| `--neo4j-user` | `NEO4J_USER` | `neo4j` | Neo4j user |
+| `--neo4j-password` | `NEO4J_PASSWORD` | empty | Neo4j password |
+| `--neo4j-database` | `NEO4J_DATABASE` | `neo4j` | Neo4j database to migrate |
+| `--helix-url` | `HELIX_URL` | `http://127.0.0.1:8080` | Self-hosted Helix server or Helix Cloud gateway URL |
+| `--helix-api-key` | `HELIX_API_KEY` | none | Helix Cloud API key |
+| `--helix-database-id` | `HELIX_DATABASE_ID` | none | Helix Cloud database ID |
+| `--gzip` | `HELIX_GZIP` | off | Gzip request bodies (Helix Cloud) |
+| `--state-key` | `MIGRATION_STATE_KEY` | `neo4j` | Name of this migration's checkpoint in Helix |
+
+### Run options
+
+| Flag | Environment variable | Default | Description |
+| --- | --- | --- | --- |
+| `--follow` | `FOLLOW` | off | Keep replaying CDC after catching up, until SIGTERM or Ctrl+C |
+| `--fast-bulk` | `FAST_BULK` | off | Skip the WAL durability wait on snapshot writes (self-hosted only) |
+| `--no-cdc` | `NO_CDC` | off | Offline mode with no CDC. The source must not change during the run. |
+| `--allow-existing-data` | `ALLOW_EXISTING_DATA` | off | Start a new checkpoint in a Helix database that already holds migrated data, reconciling every range instead of writing blindly |
+| `--no-mirror-indexes` | `NO_MIRROR_INDEXES` | off | Don't create Helix counterparts of Neo4j indexes and constraints |
+| `--label-priority` | `LABEL_PRIORITY` | none | Comma-separated labels preferred as a node's single Helix label, in order |
+| `--unlabeled-label` | `UNLABELED_LABEL` | `Node` | Helix label for Neo4j nodes without labels |
+| `--vector-properties` | `VECTOR_PROPERTIES` | none | Comma-separated `Label.property` pairs always stored as `f32` vectors |
+| `--vector-min-dims` | `VECTOR_MIN_DIMS` | `0` (off) | Store float lists at least this long as `f32` vectors |
+
+### Tuning
+
+Every tuning value must be at least 1. The migrator refuses zero before the run starts.
+
+| Flag | Environment variable | Default | Description |
+| --- | --- | --- | --- |
+| `--concurrency` | `CONCURRENCY` | `16` | Parallel ranges, each with its own Neo4j session |
+| `--range-size` | `RANGE_SIZE` | `20000` | Internal node IDs per range. Relationships are split by their start node. |
+| `--batch-bytes` | `BATCH_BYTES` | `8388608` (8 MiB) | Target request size. Use about 1.5 MB for Helix Cloud. |
+| `--batch-rows` | `BATCH_ROWS` | `2000` | Maximum rows per request |
+| `--cdc-batch-events` | `CDC_BATCH_EVENTS` | `5000` | Maximum events per replay transaction. `--batch-bytes` also bounds it. |
+| `--fetch-size` | `NEO4J_FETCH_SIZE` | `200` | Neo4j rows per round trip. Memory is about fetch size × vector length × 56 B × concurrency. |
+
+## Known limits
+
+- Zoned `DateTime` values inside the hour a DST change repeats can land one hour off.
+- Temporal values outside the supported range fail the run, naming the node.
+- A Neo4j `VECTOR`-typed property (Neo4j 2025.10 and later) needs Bolt 6, which the migrator doesn't use. Convert it to `LIST<FLOAT>` first.
+- `verify` checks labels and types that exist in Neo4j. It doesn't report data that exists only in Helix.
 
 # Get started with Helix Cloud
 
@@ -15893,7 +16761,7 @@ HTTP statuses above are the compatibility surface.
 Database engine failures pass through with the engine's code and its
 [class status](/database/helix-db/query-guides/error-handling#failure-classes),
 for example HTTP 409 `unique_constraint_violation` with `"retryable": false` when
-another node already owns a unique value. The gateway reports a failed write as
+another node or edge already owns a unique value. The gateway reports a failed write as
 `write_outcome_unknown` only when the engine cannot prove it committed nothing.
 
 ## Other responses
@@ -16078,7 +16946,7 @@ later with `helix update`.
     `PATH`; open a new PowerShell afterwards. To pass options, run it as a script block:
 
     ```powershell
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/HelixDB/helix-db/main/crates/cli/install.ps1))) -Version v3.9.0 -NoPathUpdate
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/HelixDB/helix-db/main/crates/cli/install.ps1))) -Version v3.10.0 -NoPathUpdate
     ```
 
     | Option | Effect |
@@ -16094,7 +16962,7 @@ later with `helix update`.
     `-Version`.
 
     ```bash
-    version=v3.9.0
+    version=v3.10.0
     target=x86_64-unknown-linux-gnu
     mkdir -p "$HOME/.local/bin"
     curl -fsSL -o "$HOME/.local/bin/helix" \
@@ -16150,7 +17018,7 @@ live only in the project's `helix.toml`. See
 
 Page type: Guide
 
-Local development runs the prebuilt `ghcr.io/helixdb/helixdb` server container and exposes the standalone server at `POST /v2/query`. Each instance pins its image tag in `helix.toml` (`v0.0.21` for CLI 3.9.0). By default, storage is in-memory. Use `--disk` when you want persistent local data backed by a CLI-managed SeaweedFS volume.
+Local development runs the prebuilt `ghcr.io/helixdb/helixdb` server container and exposes the standalone server at `POST /v2/query`. Each instance pins its image tag in `helix.toml` (`v0.0.22` for CLI 3.10.0). By default, storage is in-memory. Use `--disk` when you want persistent local data backed by a CLI-managed SeaweedFS volume.
 
 ## Prerequisites
 
@@ -16303,7 +17171,7 @@ Each instance is isolated by container name and host port. `helix add local` alw
 ## Upgrading the server image
 
 `helix update` updates the CLI, not your instances' server image. `helix doctor <instance>` names
-the new CLI's tag; then run `helix start dev --image-version v0.0.21 --persist` (an in-memory
+the new CLI's tag; then run `helix start dev --image-version v0.0.22 --persist` (an in-memory
 instance starts empty). See [Image pinning](/cli/configuration#image-pinning). A newer image can
 upgrade persisted data so older images can no longer open it; back up first, see
 [Start with the CLI](/database/helix-db/start-here/local-development/local-server#start-with-the-cli).
@@ -16502,12 +17370,12 @@ workspace_id = "<workspace-id>"
 [local.dev]
 port = 6969
 image = "ghcr.io/helixdb/helixdb"
-tag = "v0.0.21"
+tag = "v0.0.22"
 
 [local.staging]
 port = 7070
 image = "ghcr.io/helixdb/helixdb"
-tag = "v0.0.21"
+tag = "v0.0.22"
 storage = "s3"
 
 [local.staging.s3]
@@ -16557,7 +17425,7 @@ that every `[enterprise.*]` table shares.
 | --- | --- | --- | --- |
 | `port` | integer | `6969` | Host port mapped to the container's port `8080`. `helix add local` and `helix init local` do not check it against other instances. |
 | `image` | string | `"ghcr.io/helixdb/helixdb"` | Server image repository, without a tag. Set it to run a custom build. |
-| `tag` | string | The CLI's default tag (`v0.0.21` for CLI 3.9.0) | 1 to 128 characters (letters, digits, `_`, `.`, `-`; not starting with `.` or `-`), or `sha256:` plus 64 lowercase hex digits to pin a digest. `latest` pulls on every start. See [Image pinning](#image-pinning). |
+| `tag` | string | The CLI's default tag (`v0.0.22` for CLI 3.10.0) | 1 to 128 characters (letters, digits, `_`, `.`, `-`; not starting with `.` or `-`), or `sha256:` plus 64 lowercase hex digits to pin a digest. `latest` pulls on every start. See [Image pinning](#image-pinning). |
 | `pull` | `"always"`, `"missing"`, or `"never"` | `always` for `latest`, else `missing` | When to pull the server image. `always` needs a successful pull; `never` needs a cached image. An explicit value also applies to the disk-mode SeaweedFS image, which otherwise uses `missing`. |
 | `storage` | `"memory"`, `"disk"`, or `"s3"` | `"memory"` | `memory` loses data when the container stops or restarts. `disk` uses a CLI-managed SeaweedFS volume. `s3` uses `[local.<name>.s3]`. |
 
@@ -16625,7 +17493,7 @@ To move an instance to the image the current CLI ships with:
 2. Start on that tag and save it to `[local.dev]`, or edit `tag` by hand and run `helix start dev`:
 
    ```bash
-   helix start dev --image-version v0.0.21 --persist
+   helix start dev --image-version v0.0.22 --persist
    ```
 
    `helix start` replaces the container, so an in-memory instance starts empty. A newer image
@@ -18556,7 +19424,7 @@ helix start [INSTANCE] [OPTIONS]
 
 ## Behavior
 
-- Runs the `image` and `tag` pinned in `[local.<instance>]` (`ghcr.io/helixdb/helixdb` and `v0.0.21` for CLI 3.9.0), which stay after `helix update`; see [Image pinning](/cli/configuration#image-pinning). `--image-version` and `--pull` override the tag and pull policy for this run.
+- Runs the `image` and `tag` pinned in `[local.<instance>]` (`ghcr.io/helixdb/helixdb` and `v0.0.22` for CLI 3.10.0), which stay after `helix update`; see [Image pinning](/cli/configuration#image-pinning). `--image-version` and `--pull` override the tag and pull policy for this run.
 - `always` requires a successful pull, `missing` uses a cached image when available, and `never` fails if the image is not cached. A failed pull never silently falls back to an older cached image.
 - All required images are resolved before overrides are saved or containers are replaced, so a failed resolution leaves `helix.toml` unchanged. Helix and disk-mode dependencies start by their resolved immutable image IDs.
 - The disk-mode SeaweedFS image defaults to `missing` unless a pull policy is explicitly configured.
@@ -18598,7 +19466,7 @@ helix start dev --disk
 helix start dev --image-version latest
 
 # Move to the image this CLI ships with and save it to helix.toml
-helix start dev --image-version v0.0.21 --persist
+helix start dev --image-version v0.0.22 --persist
 
 # Start using cached images only
 helix start dev --pull never
@@ -19469,8 +20337,8 @@ graph of nodes and directed edges with typed properties. You build queries with 
 SDKs in Rust, TypeScript, Go, and Python, or as raw JSON, rather than writing SQL.
 Several relational ideas carry over:
 
-- **Indexes.** Secondary indexes provide equality, unique equality (node labels only),
-  and ascending or descending range lookups, on nodes or edges. See
+- **Indexes.** Secondary indexes provide equality, unique equality, and ascending or
+  descending range lookups, on nodes or edges. See
   [secondary indexes](/database/helix-db/query-guides/secondary-indexes).
 - **Transactions.** Each request is one ACID transaction over a committed snapshot with
   serializable snapshot isolation, and conflicting writes are detected at commit. All
@@ -19890,7 +20758,7 @@ HelixDB stores all data as one labeled property graph:
 - **Indexes on nodes or edges.** Equality, range,
   [BM25](/learn/full-text-search/what-is-bm25) text, and
   [vector](/learn/vector-search/what-is-vector-search) indexes can target edge labels as
-  well as node labels; unique equality indexes are available on node labels only.
+  well as node labels, and so can unique equality indexes.
   Vector and BM25 search can also run inside a traversal-defined candidate set; see
   [filtered vector search](/learn/vector-search/filtered-vector-search).
 
@@ -19938,7 +20806,7 @@ typed SDK builders instead of a text language.
 
     Labels, properties, multigraph edges, and indexes in HelixDB.
 
-    Equality and range lookups on nodes and edges, plus unique lookups on nodes.
+    Equality, unique, and range lookups on nodes and edges.
 
 # What is the difference between a property graph and RDF?
 

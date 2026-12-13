@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 
 use crate::error::{HelixDbError, Result};
 
+mod blocking;
+
+pub(crate) use self::blocking::run_blocking;
+
 #[derive(Debug)]
 struct ReaderRetirementCancellationInner {
     cancelled: AtomicBool,

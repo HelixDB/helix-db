@@ -6,7 +6,7 @@
 
 use super::super::{ExecCondition, PlannerMetrics};
 use super::batch::SelectedExecutableBatchEntries;
-use crate::{cost, ir, logical, physical, trace};
+use crate::{context, cost, ir, logical, physical, trace};
 
 /// Request to lower a Cascades-selected physical alternative into an executable
 /// subplan.
@@ -46,4 +46,7 @@ pub struct SelectedExecutableBatchPlanRequest<'a> {
     pub entries: SelectedExecutableBatchEntries,
     /// Storage cost profile.
     pub profile: &'a cost::StorageCostProfile,
+    /// Asked before each top-level entry is lowered; a foreach body lowers
+    /// with its entry.
+    pub control: &'a dyn context::PlanningControl,
 }

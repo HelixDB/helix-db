@@ -86,6 +86,20 @@ impl TestDbConfig {
         self
     }
 
+    pub(crate) fn with_edge_unique_equality_index(
+        mut self,
+        label: impl Into<String>,
+        property: impl Into<String>,
+    ) -> Self {
+        self.indexes.push(
+            config::SecondaryIndexDefinition::edge_unique_equality(label, property)
+                .expect("valid unique edge equality index")
+                .try_into()
+                .expect("valid v2 unique edge equality index"),
+        );
+        self
+    }
+
     pub(crate) fn with_range_index(
         mut self,
         label: impl Into<String>,

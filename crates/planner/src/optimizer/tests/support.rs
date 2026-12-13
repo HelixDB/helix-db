@@ -52,6 +52,22 @@ pub(super) fn optimize_many(
         .expect("test optimizer memo allocation should fit")
 }
 
+/// Explore independent roots, each with its own allowance.
+pub(super) fn optimize_independent(
+    optimizer: &optimizer::CascadesOptimizer<'_>,
+    roots: ir::AtLeast<logical::LogicalExpr, 1>,
+    config: &optimizer::OptimizerConfig,
+) -> optimizer::OptimizationResult {
+    optimizer
+        .optimize_independent(
+            roots.map(|root| ((), root)),
+            config,
+            &crate::context::Unstoppable,
+        )
+        .expect("test optimizer memo allocation should fit")
+        .0
+}
+
 pub(super) struct RewriteNestedPipelineChildRule;
 
 impl optimizer::OptimizerRule for RewriteNestedPipelineChildRule {
@@ -269,6 +285,7 @@ pub(super) fn config() -> optimizer::OptimizerConfig<'static> {
             rule_fires: properties::PositiveUsize::new(16).unwrap(),
             alternatives_per_group: properties::PositiveUsize::new(8).unwrap(),
             exploration_rule_fires: properties::PositiveUsize::new(16).unwrap(),
+            ..context::OptimizerLimits::default()
         },
         planner_limits: context::PlannerLimits::default(),
         stats: std::borrow::Cow::Owned(context::StatsSnapshot::default()),

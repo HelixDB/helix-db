@@ -1,0 +1,36 @@
+[package]
+name = "helix-neo4j-migrate"
+version = "0.1.0"
+edition = "2024"
+description = "Live Neo4j to HelixDB migration: parallel snapshot plus CDC replay"
+license = "Apache-2.0"
+
+[[bin]]
+name = "helix-neo4j-migrate"
+path = "src/main.rs"
+
+[dependencies]
+helix-ast = { workspace = true }
+neo4rs = "0.8.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
+futures = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip: parse Helix responses exactly, so verify compares f64 bit for bit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+chrono = "0.4"
+
+[dev-dependencies]
+proptest = "1"
+# Crash-safety tests run against an in-process Helix server.
+db = { workspace = true }
+server = { path = "../../crates/server" }
+
+[lints]
+workspace = true

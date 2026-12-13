@@ -426,21 +426,48 @@ fn edge_secondary_set_cost(
             (cost::CostVector::ZERO, cost::EstimatedRows::ZERO)
         }
         exec::ExecEdgeSecondarySetPlan::Bitmap(bitmap) => edge_bitmap_cost(bitmap, profile),
+        exec::ExecEdgeSecondarySetPlan::UniqueUnion { values, .. } => {
+            let rows = cost::EstimatedRows::rows(values.len() as u64);
+            (
+                profile.unique_equality_batch(
+                    properties::PositiveUsize::at_least_one(values.len()),
+                    rows,
+                ),
+                rows,
+            )
+        }
+        exec::ExecEdgeSecondarySetPlan::Unique { .. } => {
+            let rows = profile.unique_equality_rows(None);
+            (profile.unique_equality_lookup(rows), rows)
+        }
         exec::ExecEdgeSecondarySetPlan::AuthoritativeScan(_) => {
             let rows = profile.default_unknown_scan_rows;
             (profile.null_equality_scan(rows), rows)
         }
-        exec::ExecEdgeSecondarySetPlan::DynamicEquality { .. } => {
-            let rows = profile.equality_index_rows(None);
-            (profile.bitmap_equality_lookup(rows), rows)
+        exec::ExecEdgeSecondarySetPlan::DynamicEquality { index, .. } => {
+            let rows = match index.uniqueness {
+                catalog::IndexUniqueness::Unique => profile.unique_equality_rows(None),
+                catalog::IndexUniqueness::NonUnique => profile.equality_index_rows(None),
+            };
+            let cost = match index.uniqueness {
+                catalog::IndexUniqueness::Unique => profile.unique_equality_lookup(rows),
+                catalog::IndexUniqueness::NonUnique => profile.bitmap_equality_lookup(rows),
+            };
+            (cost, rows)
         }
-        exec::ExecEdgeSecondarySetPlan::DynamicMembership { values, .. } => {
-            let one = profile.equality_index_rows(None);
+        exec::ExecEdgeSecondarySetPlan::DynamicMembership { index, values, .. } => {
+            let one = match index.uniqueness {
+                catalog::IndexUniqueness::Unique => profile.unique_equality_rows(None),
+                catalog::IndexUniqueness::NonUnique => profile.equality_index_rows(None),
+            };
+            let lookup = match index.uniqueness {
+                catalog::IndexUniqueness::Unique => profile.unique_equality_lookup(one),
+                catalog::IndexUniqueness::NonUnique => profile.bitmap_equality_lookup(one),
+            };
             let max_values = values.max_values().get() as u64;
             let rows = cost::EstimatedRows::rows(one.as_rows().saturating_mul(max_values));
             (
-                profile
-                    .bitmap_equality_lookup(one)
+                lookup
                     .saturating_mul(max_values)
                     .serial(profile.null_equality_scan(profile.default_unknown_scan_rows)),
                 rows,
@@ -663,5 +690,71 @@ mod tests {
             edge_access_cost(&ir::EdgeAccessPlan::AllScan, &profile),
             profile.element_scan(profile.default_unknown_scan_rows)
         );
+    }
+
+    #[test]
+    fn unique_edge_secondary_sets_cost_as_unique_node_sets_do() {
+        let profile = cost::StorageCostProfile::default();
+        let node_key = catalog::ScopedPropertyKey::try_new("User", "email").unwrap();
+        let edge_key = catalog::ScopedPropertyKey::try_new("PAID", "event_id").unwrap();
+        let node_index = catalog::NodeEqualityIndexMeta::try_new("user-email")
+            .unwrap()
+            .with_uniqueness(catalog::IndexUniqueness::Unique);
+        let edge_index = catalog::EdgeEqualityIndexMeta::try_new("paid-event")
+            .unwrap()
+            .with_uniqueness(catalog::IndexUniqueness::Unique);
+        let literal = |value: &str| {
+            ir::IndexValue::Literal(
+                ir::SecondaryIndexLiteral::new(helix_ast::value::PropertyValue::from(value))
+                    .unwrap(),
+            )
+        };
+        let param = || ir::NonEmptyString::new("value").unwrap();
+        let domain =
+            || ir::RuntimeEqualitySet::new(param(), std::num::NonZeroUsize::new(4).unwrap());
+        let cases = [
+            ir::AtLeast::from_one(literal("a")),
+            ir::AtLeast::from_one_and_rest(literal("a"), vec![literal("b")]),
+            ir::AtLeast::from_one(ir::IndexValue::Param(param())),
+            ir::AtLeast::from_one(ir::IndexValue::ParamSet(domain())),
+        ];
+        for values in cases {
+            let node = exec::ExecNodeSecondarySetPlan::exact_equalities(
+                node_index.clone(),
+                node_key.clone(),
+                values.clone(),
+            );
+            let edge = exec::ExecEdgeSecondarySetPlan::exact_equalities(
+                edge_index.clone(),
+                edge_key.clone(),
+                values,
+            );
+            assert!(!matches!(edge, exec::ExecEdgeSecondarySetPlan::Bitmap(_)));
+            assert_eq!(
+                edge_secondary_set_cost(&edge, &profile),
+                node_secondary_set_cost(&node, &profile),
+                "{edge:?}"
+            );
+        }
+        let one = edge_secondary_set_cost(
+            &exec::ExecEdgeSecondarySetPlan::exact_equalities(
+                edge_index.clone(),
+                edge_key.clone(),
+                ir::AtLeast::from_one(literal("a")),
+            ),
+            &profile,
+        );
+        let rows = profile.unique_equality_rows(None);
+        assert_eq!(one, (profile.unique_equality_lookup(rows), rows));
+        // A unique lookup is cheaper than the bitmap read of a non-unique one.
+        let bitmap = edge_secondary_set_cost(
+            &exec::ExecEdgeSecondarySetPlan::exact_equalities(
+                catalog::EdgeEqualityIndexMeta::try_new("paid-currency").unwrap(),
+                edge_key,
+                ir::AtLeast::from_one(literal("a")),
+            ),
+            &profile,
+        );
+        assert!(one.1 < bitmap.1, "{one:?} {bitmap:?}");
     }
 }

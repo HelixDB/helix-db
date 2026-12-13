@@ -94,7 +94,7 @@ fn native_batch_boundary_optimizes_foreach_body_roots_in_parent_memo() {
     assert_ne!(
         support::selected_group(&first.root),
         support::selected_group(&body.root),
-        "foreach body roots should share the parent optimize_many memo instead of starting a fresh memo"
+        "foreach body roots should share the parent optimize_independent memo instead of starting a fresh memo"
     );
 }
 

@@ -8,6 +8,15 @@ pub(super) fn hard_cardinality_upper_bound(source: &EdgeAccessPlan) -> Option<us
     match source {
         EdgeAccessPlan::Empty => Some(0),
         EdgeAccessPlan::PointIds { ids } => Some(ids.as_ref().len()),
+        EdgeAccessPlan::EqualityIndex {
+            index:
+                catalog::EdgeEqualityIndexMeta {
+                    uniqueness: catalog::IndexUniqueness::Unique,
+                    ..
+                },
+            value,
+            ..
+        } => value.unique_hard_upper_bound(),
         EdgeAccessPlan::VectorSearch { k, .. } | EdgeAccessPlan::TextSearch { k, .. } => {
             super::super::search_limit_hard_cardinality_upper_bound(k)
         }

@@ -37,7 +37,36 @@ impl Bitmap {
                 ..Default::default()
             });
         }
-        let Some(bytes) = reader.get(key).await? else {
+        Self::admit_builtin(reader.get(key).await?, budget)
+    }
+
+    /// [`Self::read`] through a write transaction that records no conflict
+    /// dependency on `key`; see [`Mutation::read_without_dependency`] for the
+    /// caller's obligation. The transaction's own writes stay visible, and
+    /// the read is one single-key multi-get under the same budget contract.
+    ///
+    /// [`Mutation::read_without_dependency`]: crate::transaction::Mutation::read_without_dependency
+    pub(crate) async fn read_without_dependency(
+        txn: &impl crate::transaction::Mutation,
+        key: bytes::Bytes,
+        budget: Option<&Budget>,
+    ) -> Result<Self> {
+        if let Some(budget) = budget {
+            budget.record_reads(super::StorageReadUsage {
+                multi_get_batches: 1,
+                multi_get_keys: 1,
+                ..Default::default()
+            });
+        }
+        let keys = [key];
+        let row = txn.read_without_dependency(&keys).await?.into_iter().next();
+        Self::admit_builtin(row.flatten(), budget)
+    }
+
+    /// Decode one read built-in row, a missing row as empty, holding its raw
+    /// bytes admitted while decoding.
+    fn admit_builtin(row: Option<bytes::Bytes>, budget: Option<&Budget>) -> Result<Self> {
+        let Some(bytes) = row else {
             return Self::empty(budget);
         };
         let _raw = budget
@@ -365,6 +394,78 @@ mod tests {
         assert!(Bitmap::retain_legacy(roaring::RoaringTreemap::new(), None)
             .unwrap()
             .is_empty());
+    }
+
+    /// A dependency-free read decodes exactly as a tracked read, sees the
+    /// transaction's own writes, fails on corrupt rows and over-budget rows
+    /// without keeping any charge, and leaves no conflict dependency: a
+    /// concurrent commit to the row aborts a tracked reader only.
+    #[tokio::test]
+    async fn reads_without_dependency_decode_like_reads_and_leave_no_conflict() {
+        use crate::transaction::{CommitDurability, Mutation, Owned};
+        let db = crate::HelixDB::open(crate::HelixDbSource::InMemory {
+            database: "bitmap-read-without-dependency".into(),
+        })
+        .await
+        .unwrap();
+        let row = |ids: &[u64]| {
+            equality::SecondaryEqualityValue::encode_ids(&ids.iter().copied().collect())
+        };
+        let key = |name: &str| bytes::Bytes::copy_from_slice(name.as_bytes());
+        let ids = |bitmap: Bitmap| bitmap.into_iter().collect::<Vec<_>>();
+        db.inner_db().put(key("row"), row(&[1, 2])).await.unwrap();
+        db.inner_db().put(key("corrupt"), [0_u8]).await.unwrap();
+        let exact = Some(crate::index_lifecycle::repository::LabelRowWrites::Exact);
+        // The transaction's own ledgers draw on a budget of their own, so
+        // `budget` shows exactly what the bitmap reads hold.
+        let ledgers = Budget::new(1024 * 1024);
+        let budget = Budget::new(1024 * 1024);
+        let limit = budget.available();
+        let untracked = Owned::begin(&db.inner_db(), Some(&ledgers), exact)
+            .await
+            .unwrap();
+        let tracked = Owned::begin(&db.inner_db(), None, exact).await.unwrap();
+        untracked.put(key("own"), row(&[3])).unwrap();
+        for (name, expected) in [("row", vec![1, 2]), ("own", vec![3]), ("missing", vec![])] {
+            let read = Bitmap::read_without_dependency(&untracked, key(name), Some(&budget))
+                .await
+                .unwrap();
+            assert_eq!(ids(read), expected, "{name}");
+            assert_eq!(budget.available(), limit, "{name}");
+        }
+        assert_eq!(
+            ids(Bitmap::read(&tracked, b"row", None).await.unwrap()),
+            [1, 2]
+        );
+        assert!(matches!(
+            Bitmap::read_without_dependency(&untracked, key("corrupt"), Some(&budget)).await,
+            Err(HelixDbError::Encoding(_))
+        ));
+        assert!(matches!(
+            Bitmap::read(&tracked, b"corrupt", None).await,
+            Err(HelixDbError::Encoding(_))
+        ));
+        let tiny = Budget::new(1);
+        assert!(matches!(
+            Bitmap::read_without_dependency(&untracked, key("row"), Some(&tiny)).await,
+            Err(HelixDbError::QueryMemoryLimitExceeded)
+        ));
+        assert_eq!(tiny.available(), 1);
+        assert_eq!(budget.available(), limit);
+
+        db.inner_db()
+            .put(key("row"), row(&[1, 2, 9]))
+            .await
+            .unwrap();
+        untracked.put(key("untracked"), row(&[4])).unwrap();
+        tracked.put(key("tracked"), row(&[5])).unwrap();
+        untracked.commit(CommitDurability::Durable).await.unwrap();
+        let conflict =
+            HelixDbError::from(tracked.commit(CommitDurability::Durable).await.unwrap_err());
+        assert!(conflict.is_transaction_conflict(), "{conflict}");
+        assert_eq!(budget.available(), limit);
+        assert_eq!(ledgers.available(), 1024 * 1024);
+        db.close().await.unwrap();
     }
 
     #[test]

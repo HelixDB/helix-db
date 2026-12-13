@@ -24,7 +24,7 @@ mod vector_simhash_directory;
 #[cfg(test)]
 pub(crate) use indexes::equality_bitmap::make_legacy_equality_fixture;
 #[cfg(test)]
-pub(crate) use indexes::label_identity::{LabelStage, LabelTimeline};
+pub(crate) use indexes::label_identity::{make_legacy_label_fixture, LabelStage, LabelTimeline};
 pub(crate) use tenant::envelope::legacy_key_requires_migration;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -305,6 +305,16 @@ pub fn migration_parity_legacy_catalog_row(
     use crate::index_lifecycle::{IndexElementKind, ValidatedDynamicIndexDefinition};
 
     let legacy = match definition {
+        ValidatedDynamicIndexDefinition::Secondary(
+            crate::index_lifecycle::ValidatedSecondaryIndexDefinition::EdgeEquality {
+                unique: true,
+                ..
+            },
+        ) => {
+            return Err(HelixDbError::InvariantViolation(
+                "unique edge equality indexes have no legacy catalog form".to_string(),
+            ));
+        }
         ValidatedDynamicIndexDefinition::Secondary(definition) => {
             let runtime = definition.to_runtime();
             LegacyDynamicIndexDefinition::Secondary(LegacySecondaryIndexDefinition {

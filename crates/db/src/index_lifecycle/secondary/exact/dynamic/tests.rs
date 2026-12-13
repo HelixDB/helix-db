@@ -137,6 +137,7 @@ async fn runtime_unique_hits_verify_graph_and_native_null_preserves_missing_valu
         crate::config::SecondaryIndexDefinition::node_equality("User", "value").unwrap(),
         crate::config::SecondaryIndexDefinition::node_unique_equality("User", "value").unwrap(),
         crate::config::SecondaryIndexDefinition::edge_equality("KNOWS", "value").unwrap(),
+        crate::config::SecondaryIndexDefinition::edge_unique_equality("KNOWS", "value").unwrap(),
     ] {
         let db = fixture::test_db("dynamic-equality-authority").await;
         let handle = fixture::active_read_handle(&db, definition).await;
@@ -268,6 +269,69 @@ async fn runtime_unique_hits_verify_graph_and_native_null_preserves_missing_valu
         }
         db.close().await.unwrap();
     }
+}
+
+/// A unique edge lane batch of two or more values verifies each owner
+/// against its authoritative edge row, as node unique batches do, and a stale
+/// edge row is corruption rather than a wrong answer.
+#[tokio::test]
+async fn unique_edge_batches_verify_owners_against_their_edge_rows() {
+    let db = fixture::test_db("dynamic-unique-edge-batch").await;
+    let handle = fixture::active_read_handle(
+        &db,
+        crate::config::SecondaryIndexDefinition::edge_unique_equality("PAID", "value").unwrap(),
+    )
+    .await;
+    let put_edge = |id: u64, value: &'static str| {
+        db.put(
+            authoritative_property_key(
+                handle.scope(),
+                IndexEntity {
+                    kind: IndexElementKind::Edge,
+                    id: IndexEntityId::new(id),
+                },
+            ),
+            encode_properties(&[
+                Property::string("$label", "PAID"),
+                Property::string("value", value),
+            ]),
+        )
+    };
+    for (value, id) in [("a", 4), ("b", 9)] {
+        fixture::put_read_entry(&db, &handle, value, id).await;
+        put_edge(id, value).await.unwrap();
+    }
+    let values = ["a", "b", "missing"].map(|value| PropertyValue::String(value.into()));
+    let budget = query_resources::Budget::new(1024 * 1024);
+    let ids = lookup_active_equality_generations_admitted(
+        &db,
+        &handle,
+        &values,
+        ReaderStorageCompatibility::Current,
+        Some(&budget),
+        &|| Ok(()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids.into_iter().collect::<Vec<_>>(), vec![4, 9]);
+    // One owner multi-get and one authoritative edge-row multi-get.
+    assert_eq!(budget.reads().multi_get_batches, 2);
+
+    put_edge(9, "moved").await.unwrap();
+    assert!(matches!(
+        lookup_active_equality_generations_admitted(
+            &db,
+            &handle,
+            &values,
+            ReaderStorageCompatibility::Current,
+            None,
+            &|| Ok(()),
+        )
+        .await,
+        Err(HelixDbError::IndexCatalogCorruption(message))
+            if message.contains("authoritative row")
+    ));
+    db.close().await.unwrap();
 }
 
 #[tokio::test]

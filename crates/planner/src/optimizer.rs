@@ -16,7 +16,7 @@ mod rule;
 
 pub use self::{
     config::OptimizerConfig,
-    driver::CascadesOptimizer,
+    driver::{CascadesOptimizer, OptimizeError},
     provenance::RuleProvenance,
     registry::{OptimizerRuleRegistry, OptimizerRuleRegistryError},
     result::{

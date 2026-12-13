@@ -4,8 +4,6 @@ use super::selected::SelectedRunRoot;
 /// Optimized-root consumption failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::planning::selected) enum OptimizedSelectedRunRootsError {
-    /// Optimizer output count did not match the pending-root request count.
-    BatchLengthMismatch { roots: usize, pending: usize },
     /// A pending-root use refers to a root outside this optimized batch.
     PendingRootMissing { index: usize, available: usize },
 }
@@ -25,21 +23,13 @@ impl OptimizedSelectedRunRoots {
         Self { slots: Vec::new() }
     }
 
-    pub(in crate::planning::selected) fn new(
-        roots: Vec<SelectedRunRoot>,
-        pending_len: usize,
-    ) -> Result<Self, OptimizedSelectedRunRootsError> {
-        if roots.len() != pending_len {
-            return Err(OptimizedSelectedRunRootsError::BatchLengthMismatch {
-                roots: roots.len(),
-                pending: pending_len,
-            });
-        }
+    /// Wrap selected roots built from one pending batch, in pending order.
+    pub(in crate::planning::selected) fn new(roots: Vec<SelectedRunRoot>) -> Self {
         let slots = roots
             .into_iter()
             .map(|root| OptimizedSelectedRunRootSlot { root, used: false })
             .collect();
-        Ok(Self { slots })
+        Self { slots }
     }
 
     pub(in crate::planning::selected) fn select(

@@ -75,9 +75,14 @@ struct EntityEdit {
 /// pending edits first when a read needs them ([`Self::changes`]) or a change
 /// cannot join them ([`Self::blocks`]). Index checks see only the folded row,
 /// so a clause that sets an indexed value and the property its index needs
-/// alongside it is accepted in either order. Transitions keep first-edit order, and an entity
-/// only extends the most recent edit, because a unique index claims values in
-/// transition order: a value one entity releases can only be claimed after.
+/// alongside it is accepted in either order. Transitions keep first-edit
+/// order, and an entity only extends the most recent edit, so transitions
+/// follow the order the statement wrote them in. A unique index judges only
+/// the values a flush leaves (see
+/// [`SecondaryMutationRuntime::flush`](crate::index_lifecycle::secondary::SecondaryMutationRuntime::flush)),
+/// so the order of writes within one flush never decides whether a statement
+/// commits. An index read between two writes flushes before it (see
+/// `flush_required_mutations`), so it judges the first write alone.
 pub(in crate::execution::interpreter) struct EntityEdits {
     entities: BTreeMap<r::Entity, EntityEdit>,
     order: Vec<r::Entity>,
@@ -271,7 +276,7 @@ impl ExecutionContext<'_> {
                 scope
                     .index_context
                     .maintain_graph_indexes(transition, self.row_memory.as_ref())?;
-                scope.index_context.property_writes.stage(
+                scope.index_context.stage_property_row(
                     &scope.txn,
                     self.tenant_scope,
                     entity,
@@ -390,7 +395,7 @@ impl ExecutionContext<'_> {
         }
         let scope = self.take_or_begin_write_scope().await?;
         let existing = self
-            .observe_node_existence(&scope.txn, ids.iter().copied())
+            .observe_node_existence(&scope.txn, &scope.index_context, ids.iter().copied())
             .await?;
         ids.iter().try_for_each(|id| existing.require(*id))?;
         self.finish_write_scope(scope).await?;
