@@ -646,11 +646,6 @@ fn equality_property_prefix(property: &str) -> Bytes {
     .to_bytes()
 }
 
-#[cfg(any(
-    test,
-    feature = "index-lifecycle-testing",
-    feature = "production-scale"
-))]
 fn node_label_key(scope: DataScope, identity: label::LabelIdentity<'_>) -> Bytes {
     DataKey::Data {
         scope,
