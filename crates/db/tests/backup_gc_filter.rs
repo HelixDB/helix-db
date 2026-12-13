@@ -4,12 +4,13 @@
 //! double-config warning) live alone in `backup_gc_filter_logs.rs`.
 
 use std::collections::{BTreeSet, HashSet};
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use db::config::DbConfig;
-use db::{HelixDB, HelixDbSource};
+use db::{HelixDB, HelixDbSource, ManagedWriterOpenIntent};
 use helix_ast::query::QueryRequest;
 use helix_ast::value::PropertyInput;
 use helix_ast::{batch, traversal};
@@ -146,16 +147,42 @@ async fn wal_objects(store: &Arc<dyn ObjectStore>) -> BTreeSet<Path> {
         .expect("WAL lists")
 }
 
+/// The two ways a writer opens; both must hand the filter to the collector.
+#[derive(Clone, Copy, Debug)]
+enum Writer {
+    Embedded,
+    Managed,
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn backup_gc_filter_keeps_wal_through_collections_that_still_delete_the_rest() {
+    keeps_wal_through_collections(Writer::Embedded).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backup_gc_filter_keeps_wal_for_a_managed_writer() {
+    keeps_wal_through_collections(Writer::Managed).await;
+}
+
+async fn keeps_wal_through_collections(writer: Writer) {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let filter = Arc::new(KeepWal::default());
     let config = DbConfig::new()
         .with_slate_settings(collecting())
         .with_gc_filter(Arc::clone(&filter) as Arc<dyn GcFilter>);
-    let db = HelixDB::open_with_config(source(&store), config)
-        .await
-        .expect("writer opens");
+    let db = match writer {
+        Writer::Embedded => HelixDB::open_with_config(source(&store), config).await,
+        Writer::Managed => {
+            HelixDB::open_managed_writer_with_config(
+                source(&store),
+                config,
+                NonZeroU64::new(1).expect("non-zero epoch"),
+                ManagedWriterOpenIntent::Bootstrap,
+            )
+            .await
+        }
+    }
+    .unwrap_or_else(|error| panic!("{writer:?} writer opens: {error}"));
 
     // Keep flushing until the WAL task has offered WAL three times and both
     // a manifest and a compacted table went through the filter.
