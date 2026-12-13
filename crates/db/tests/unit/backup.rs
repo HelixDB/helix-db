@@ -10,10 +10,11 @@ use bytes::Bytes;
 use helix_ast::graph::NodeRef;
 use helix_ast::index::IndexSpec;
 use helix_ast::query::QueryRequest;
-use helix_ast::value::PropertyInput;
+use helix_ast::value::{PropertyInput, PropertyValue};
 use helix_ast::{batch, traversal};
 use proptest::prelude::*;
 use slatedb::object_store::memory::InMemory;
+use slatedb::object_store::path::Path as ObjectStorePath;
 use slatedb::object_store::{ObjectStore, ObjectStoreExt as _};
 use slatedb::{Db, DbReader, DbReaderMode, ValueDeletable};
 
@@ -656,17 +657,24 @@ async fn referenced_text_blobs_rejects_a_key_too_short_for_its_tenant_envelope()
 }
 
 #[tokio::test]
-async fn referenced_text_blobs_rejects_an_undecodable_page_in_any_scope() {
-    for scope in scopes() {
+async fn referenced_text_blobs_rejects_an_undecodable_page_or_legacy_manifest_in_any_scope() {
+    let rows = scopes().into_iter().flat_map(|scope| {
+        [
+            (scope, page_key(scope, root(1, 1, 1), 0)),
+            (
+                scope,
+                crate::search::make_text_index_manifest_key_scoped(scope, "fts:garbage"),
+            ),
+        ]
+    });
+    for (scope, key) in rows {
         let raw = Db::open(DATABASE, Arc::new(InMemory::new())).await.unwrap();
-        raw.put(page_key(scope, root(1, 1, 1), 0), b"garbage")
-            .await
-            .unwrap();
+        raw.put(&key, b"garbage").await.unwrap();
         let result = referenced_text_blobs(&raw).await;
         raw.close().await.unwrap();
         assert!(
             matches!(result, Err(HelixDbError::IndexCatalogCorruption(_))),
-            "{scope:?}: {result:?}"
+            "{scope:?} {key:02x?}: {result:?}"
         );
     }
 }
@@ -864,18 +872,141 @@ async fn backup_merge_operator_reads_a_checkpoint_as_a_helix_reader_does() {
     );
 }
 
+/// IDs of the `Doc` nodes (or, with a tenant, the `Note` nodes) whose body
+/// matches `query`, or the error the search failed with.
+async fn text_hits(db: &HelixDB, query: &str, tenant: Option<&str>) -> Result<Vec<u64>, String> {
+    let (label, tenant) = match tenant {
+        None => ("Doc", None),
+        Some(tenant) => ("Note", Some(PropertyValue::from(tenant))),
+    };
+    let response = db
+        .query(QueryRequest::read(
+            batch::read_batch()
+                .var_as(
+                    "ids",
+                    traversal::g()
+                        .text_search_nodes(label, "body", query, 32, tenant)
+                        .id(),
+                )
+                .returning(["ids"]),
+        ))
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut ids = response["ids"]
+        .as_array()
+        .ok_or_else(|| format!("no ID array: {response}"))?
+        .iter()
+        .map(|id| id.as_u64().ok_or_else(|| format!("not an ID: {id}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+/// A copy of every object in `store` except the text blobs not in `keep`.
+async fn restore_copy(
+    store: &Arc<dyn ObjectStore>,
+    keep: &BTreeSet<BlobRef>,
+) -> Arc<dyn ObjectStore> {
+    use futures::TryStreamExt as _;
+    let blob_dir = format!("{DATABASE}/fts/blobs/");
+    let kept = keep
+        .iter()
+        .map(|blob| text_blob_key(DATABASE, blob))
+        .collect::<BTreeSet<_>>();
+    let objects: Vec<_> = store.list(None).try_collect().await.unwrap();
+    let restored: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    for object in objects {
+        if object.location.as_ref().starts_with(&blob_dir) && !kept.contains(&object.location) {
+            continue;
+        }
+        let bytes = store
+            .get(&object.location)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        restored.put(&object.location, bytes.into()).await.unwrap();
+    }
+    restored
+}
+
+/// The direction that loses data: a restore that copies the store's rows and
+/// only the blobs `referenced_text_blobs` names must answer every text search
+/// as the source did. The source has an unscoped and a tenant-scoped index,
+/// documents from the build and from Active mutations after it (each uploads
+/// its own split), so a blob-bearing row kind the function missed would leave
+/// a restored search failing or short.
 #[tokio::test(flavor = "multi_thread")]
-async fn referenced_text_blobs_of_an_active_text_index_live_at_their_keys() {
+async fn referenced_text_blobs_are_all_a_restore_needs_to_answer_every_text_search() {
+    use futures::TryStreamExt as _;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let db = HelixDB::open(source(&store)).await.unwrap();
-    for text in ["alpha beta", "gamma delta", "epsilon"] {
-        add_node(&db, "Doc", vec![("body", PropertyInput::from(text))]).await;
+    let mut expected = BTreeMap::new();
+    let mut add = async |word: &str, tenant: Option<&str>| {
+        let id = match tenant {
+            None => add_node(&db, "Doc", vec![("body", PropertyInput::from(word))]).await,
+            Some(tenant) => {
+                add_node(
+                    &db,
+                    "Note",
+                    vec![
+                        ("body", PropertyInput::from(word)),
+                        ("tenant", PropertyInput::from(tenant)),
+                    ],
+                )
+                .await
+            }
+        };
+        expected.insert((word.to_owned(), tenant.map(str::to_owned)), vec![id]);
+    };
+    for (word, tenant) in [
+        ("alpha", None),
+        ("beta", None),
+        ("gamma", None),
+        ("iota", Some("t1")),
+        ("kappa", Some("t2")),
+    ] {
+        add(word, tenant).await;
     }
     create_index(&db, IndexSpec::node_text("Doc", "body", None::<String>)).await;
-    for text in ["zeta eta", "theta"] {
-        add_node(&db, "Doc", vec![("body", PropertyInput::from(text))]).await;
+    create_index(&db, IndexSpec::node_text("Note", "body", Some("tenant"))).await;
+    let built: BTreeSet<_> = store
+        .list(Some(&ObjectStorePath::from(format!(
+            "{DATABASE}/fts/blobs"
+        ))))
+        .map_ok(|object| object.location)
+        .try_collect()
+        .await
+        .unwrap();
+    for (word, tenant) in [
+        ("delta", None),
+        ("epsilon", None),
+        ("zeta", None),
+        ("eta", None),
+        ("theta", None),
+        ("lambda", Some("t1")),
+        ("mu", Some("t2")),
+        ("nu", Some("t1")),
+    ] {
+        add(word, tenant).await;
+    }
+    for ((word, tenant), ids) in &expected {
+        assert_eq!(&text_hits(&db, word, tenant.as_deref()).await.unwrap(), ids);
     }
     db.close().await.unwrap();
+    let uploaded: BTreeMap<_, _> = store
+        .list(Some(&ObjectStorePath::from(format!(
+            "{DATABASE}/fts/blobs"
+        ))))
+        .map_ok(|object| (object.location, object.size))
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(
+        uploaded.keys().any(|location| !built.contains(location)),
+        "Active mutations after the build upload splits of their own"
+    );
 
     let reader = DbReader::builder(DATABASE, Arc::clone(&store))
         .with_merge_operator(super::merge_operator())
@@ -884,14 +1015,38 @@ async fn referenced_text_blobs_of_an_active_text_index_live_at_their_keys() {
         .unwrap();
     let blobs = referenced_text_blobs(&reader).await.unwrap();
     reader.close().await.unwrap();
-    assert!(!blobs.is_empty(), "an active text index names blobs");
-    for blob in blobs {
-        let meta = store
-            .head(&text_blob_key(DATABASE, &blob))
-            .await
-            .expect("every referenced blob was uploaded at its key");
-        assert_eq!(meta.size, blob.size());
+    for blob in &blobs {
+        assert_eq!(
+            uploaded.get(&text_blob_key(DATABASE, blob)),
+            Some(&blob.size()),
+            "{blob:?} was uploaded at its key with its size"
+        );
     }
+
+    let restored = HelixDB::open_reader(source(&restore_copy(&store, &blobs).await))
+        .await
+        .unwrap();
+    for ((word, tenant), ids) in &expected {
+        assert_eq!(
+            text_hits(&restored, word, tenant.as_deref()).await.as_ref(),
+            Ok(ids),
+            "{word} in {tenant:?} after a restore of the referenced blobs"
+        );
+    }
+    restored.close().await.unwrap();
+
+    // Control: the searches do read blobs, so a restore without them fails.
+    let bare = HelixDB::open_reader(source(&restore_copy(&store, &BTreeSet::new()).await))
+        .await
+        .unwrap();
+    for ((word, tenant), ids) in &expected {
+        assert_ne!(
+            text_hits(&bare, word, tenant.as_deref()).await.as_ref(),
+            Ok(ids),
+            "{word} in {tenant:?} needs its blob"
+        );
+    }
+    bare.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

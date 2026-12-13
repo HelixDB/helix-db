@@ -344,3 +344,19 @@ async fn backup_gc_filter_never_turns_a_disabled_collector_on() {
         .iter()
         .any(|line| line.contains(DOUBLE_CONFIG_WARNING)));
 }
+
+/// Control for the warning checks above: SlateDB's double-config warning,
+/// when it fires, reaches the capture.
+#[tokio::test]
+async fn backup_gc_filter_capture_hears_the_double_config_warning() {
+    capture();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let _builder = slatedb::Db::builder(DATABASE, Arc::clone(&store))
+        .with_gc_builder(slatedb::GarbageCollectorBuilder::new(DATABASE, store))
+        .with_settings(collecting());
+    let logs = logs();
+    assert!(
+        logs.iter().any(|line| line.contains(DOUBLE_CONFIG_WARNING)),
+        "{logs:#?}"
+    );
+}

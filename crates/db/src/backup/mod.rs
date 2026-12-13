@@ -110,7 +110,8 @@ pub fn text_blob_refs(key: &[u8], value: &ValueDeletable) -> Result<Vec<BlobRef>
 /// Tenants are found by seeking from one tenant envelope to the next, so the
 /// cost grows with the number of tenants and text rows, not with the store.
 /// `read` is any reader: a [`slatedb::DbReader`] at a checkpoint gives the
-/// blobs that checkpoint needs.
+/// blobs that checkpoint needs. A row that names blobs but does not decode,
+/// legacy manifests included, is [`HelixDbError::IndexCatalogCorruption`].
 ///
 /// ```
 /// use std::sync::Arc;
@@ -123,9 +124,7 @@ pub fn text_blob_refs(key: &[u8], value: &ValueDeletable) -> Result<Vec<BlobRef>
 /// store.close().await.unwrap();
 /// # });
 /// ```
-pub async fn referenced_text_blobs(
-    read: &(impl DbReadOps + Send + Sync),
-) -> Result<BTreeSet<BlobRef>> {
+pub async fn referenced_text_blobs(read: &(impl DbReadOps + Sync)) -> Result<BTreeSet<BlobRef>> {
     let mut blobs = BTreeSet::new();
     scope_text_blobs(read, DataScope::LegacyUnscoped, &mut blobs).await?;
     let mut tenant_keys = read
@@ -151,7 +150,7 @@ pub async fn referenced_text_blobs(
 
 /// Adds the blobs of one scope's text rows and legacy manifests to `blobs`.
 async fn scope_text_blobs(
-    read: &(impl DbReadOps + Send + Sync),
+    read: &(impl DbReadOps + Sync),
     scope: DataScope,
     blobs: &mut BTreeSet<BlobRef>,
 ) -> Result<()> {
@@ -162,12 +161,22 @@ async fn scope_text_blobs(
             blobs.extend(text_blob_refs(&row.key, &ValueDeletable::Value(row.value))?);
         }
     }
-    let manifests = crate::search::text::load_all_manifests_scoped(read, scope).await?;
-    blobs.extend(manifests.iter().flat_map(|(_, manifest)| {
-        std::iter::once(&manifest.split)
-            .chain(&manifest.splits)
-            .map(|split| BlobRef::new(split.blob.sha256, split.blob.size_bytes))
-    }));
+    let prefix = crate::search::make_text_index_manifest_scan_prefix_scoped(scope);
+    let mut manifests = read.scan_prefix(prefix, ..).await?;
+    while let Some(row) = manifests.next().await? {
+        let manifest =
+            crate::encoding::v2::legacy::text::manifest::decode(&row.value).map_err(|error| {
+                HelixDbError::IndexCatalogCorruption(format!(
+                    "legacy text manifest {:02x?} does not decode: {error}",
+                    row.key.as_ref()
+                ))
+            })?;
+        blobs.extend(
+            std::iter::once(&manifest.split)
+                .chain(&manifest.splits)
+                .map(|split| BlobRef::new(split.blob.sha256, split.blob.size_bytes)),
+        );
+    }
     Ok(())
 }
 
@@ -203,8 +212,19 @@ pub struct StorageVersion(NonZeroU16);
 
 impl StorageVersion {
     /// The version this binary's bootstrap writes.
+    ///
+    /// ```
+    /// assert_eq!(db::backup::StorageVersion::CURRENT.get().get(), 0x0008);
+    /// ```
     pub const CURRENT: Self = Self::of(IndexStorageVersion::CURRENT);
     /// The newest version this binary opens.
+    ///
+    /// ```
+    /// use db::backup::StorageVersion;
+    ///
+    /// assert_eq!(StorageVersion::MAX_SUPPORTED.get().get(), 0x000A);
+    /// assert!(StorageVersion::CURRENT <= StorageVersion::MAX_SUPPORTED);
+    /// ```
     pub const MAX_SUPPORTED: Self = Self::of(IndexStorageVersion::MAX_SUPPORTED);
 
     const fn of(version: IndexStorageVersion) -> Self {
