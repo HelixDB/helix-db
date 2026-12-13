@@ -1,10 +1,11 @@
 //! `DbConfig::with_gc_filter`: a writer's collector asks the filter before it
-//! deletes anything, runs with the settings' options, and never warns about a
-//! second collector configuration.
+//! deletes anything and runs with the settings' options. The checks that read
+//! SlateDB's process-wide log (no collector when the settings disable it, no
+//! double-config warning) live alone in `backup_gc_filter_logs.rs`.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use db::config::DbConfig;
@@ -21,43 +22,6 @@ use slatedb::object_store::{ObjectStore, ObjectStoreExt as _};
 use slatedb::{GcFilter, ObjectMetadata, Settings};
 
 const DATABASE: &str = "db";
-const DOUBLE_CONFIG_WARNING: &str = "gc_builder and settings.garbage_collector_options both set";
-
-/// Every `log` record of the test process.
-struct Capture(Mutex<Vec<String>>);
-
-impl log::Log for Capture {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::Level::Info
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            self.0.lock().expect("capture lock").push(format!(
-                "{}: {}",
-                record.target(),
-                record.args()
-            ));
-        }
-    }
-
-    fn flush(&self) {}
-}
-
-fn capture() -> &'static Capture {
-    static CAPTURE: OnceLock<&'static Capture> = OnceLock::new();
-    CAPTURE.get_or_init(|| {
-        let capture: &'static Capture = Box::leak(Box::new(Capture(Mutex::default())));
-        log::set_logger(capture).expect("the test installs the only logger");
-        log::set_max_level(log::LevelFilter::Info);
-        capture
-    })
-}
-
-fn logs() -> Vec<String> {
-    capture().0.lock().expect("capture lock").clone()
-}
-
 fn is_wal(location: &Path) -> bool {
     location.as_ref().contains("/wal/")
 }
@@ -184,7 +148,6 @@ async fn wal_objects(store: &Arc<dyn ObjectStore>) -> BTreeSet<Path> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn backup_gc_filter_keeps_wal_through_collections_that_still_delete_the_rest() {
-    capture();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let filter = Arc::new(KeepWal::default());
     let config = DbConfig::new()
@@ -251,21 +214,10 @@ async fn backup_gc_filter_keeps_wal_through_collections_that_still_delete_the_re
         .expect("reader opens");
     assert_eq!(count(&reader).await, rounds as u64);
     reader.close().await.expect("reader closes");
-
-    let logs = logs();
-    assert!(
-        logs.iter().any(|line| line.starts_with("slatedb")),
-        "the capture sees SlateDB's records"
-    );
-    assert!(
-        !logs.iter().any(|line| line.contains(DOUBLE_CONFIG_WARNING)),
-        "{logs:#?}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn backup_gc_filter_control_without_a_filter_deletes_wal() {
-    capture();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     // A filter nobody attached hears nothing.
     let unattached = KeepWal::default();
@@ -294,69 +246,16 @@ async fn backup_gc_filter_control_without_a_filter_deletes_wal() {
     assert_eq!(count(&db).await, rounds as u64);
     db.close().await.expect("writer closes");
     assert_eq!(unattached.calls.load(Ordering::SeqCst), 0);
-    assert!(!logs()
-        .iter()
-        .any(|line| line.contains(DOUBLE_CONFIG_WARNING)));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn backup_gc_filter_never_turns_a_disabled_collector_on() {
-    capture();
-    for settings in [
-        Settings {
-            garbage_collector_options: None,
-            ..Settings::default()
-        },
-        Settings {
-            garbage_collector_options: Some(GarbageCollectorOptions {
-                manifest_options: None,
-                wal_options: None,
-                wal_fence_options: None,
-                compacted_options: None,
-                compactions_options: None,
-                ..GarbageCollectorOptions::default()
-            }),
-            ..Settings::default()
-        },
-    ] {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let filter = Arc::new(KeepWal::default());
-        let config = DbConfig::new()
-            .with_slate_settings(settings)
-            .with_gc_filter(Arc::clone(&filter) as Arc<dyn GcFilter>);
-        let db = HelixDB::open_with_config(source(&store), config)
-            .await
-            .expect("writer opens");
-        let first = {
-            write_and_flush(&db, 0).await;
-            wal_objects(&store).await
-        };
-        for round in 1..6 {
-            write_and_flush(&db, round).await;
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let now = wal_objects(&store).await;
-        assert!(first.is_subset(&now), "no collector deletes WAL");
-        assert_eq!(filter.calls.load(Ordering::SeqCst), 0);
-        db.close().await.expect("writer closes");
-    }
-    assert!(!logs()
-        .iter()
-        .any(|line| line.contains(DOUBLE_CONFIG_WARNING)));
-}
-
-/// Control for the warning checks above: SlateDB's double-config warning,
-/// when it fires, reaches the capture.
-#[tokio::test]
-async fn backup_gc_filter_capture_hears_the_double_config_warning() {
-    capture();
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let _builder = slatedb::Db::builder(DATABASE, Arc::clone(&store))
-        .with_gc_builder(slatedb::GarbageCollectorBuilder::new(DATABASE, store))
-        .with_settings(collecting());
-    let logs = logs();
-    assert!(
-        logs.iter().any(|line| line.contains(DOUBLE_CONFIG_WARNING)),
-        "{logs:#?}"
-    );
+#[test]
+fn backup_gc_filter_config_debug_names_the_filter_without_printing_it() {
+    let plain = format!("{:?}", DbConfig::new());
+    assert!(plain.contains("gc_filter: None"), "{plain}");
+    let filtered =
+        DbConfig::new().with_gc_filter(Arc::new(KeepWal::default()) as Arc<dyn GcFilter>);
+    let printed = format!("{filtered:?}");
+    assert!(printed.contains("gc_filter: Some(GcFilter)"), "{printed}");
+    // The alternate form goes through the same slot.
+    assert!(format!("{filtered:#?}").contains("GcFilter"));
 }
