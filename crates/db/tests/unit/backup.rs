@@ -654,7 +654,7 @@ async fn referenced_text_blobs_reads_legacy_manifests_the_migration_fixtures_wri
         let key = crate::search::make_text_index_manifest_key_scoped(scope, &name);
         raw.put(
             &key,
-            crate::encoding::v1::values::text_index::encode_manifest(&manifest).unwrap(),
+            crate::encoding::v2::legacy::text::manifest::encode_for_contract(&manifest).unwrap(),
         )
         .await
         .unwrap();

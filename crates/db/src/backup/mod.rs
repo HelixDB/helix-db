@@ -130,8 +130,8 @@ pub fn text_blob_refs(key: &[u8], value: &ValueDeletable) -> Result<Vec<BlobRef>
         BlobRow::Artifact => decode_build_artifact(value)
             .map(|artifact| vec![artifact.split.blob()])
             .map_err(|error| error.to_string()),
-        // `decode` checks the primary split is the first of `splits`.
-        BlobRow::LegacyManifest => crate::encoding::v2::legacy::text::manifest::decode(value)
+        // The legacy decoder checks the primary split is the first of `splits`.
+        BlobRow::LegacyManifest => crate::search::text::decode_manifest_bytes(value)
             .map(|manifest| {
                 manifest
                     .split_refs()
