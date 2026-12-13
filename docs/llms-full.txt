@@ -301,10 +301,10 @@ The sidebar is on every page. From the top:
 - The workspace menu, to switch workspaces.
 - The sections, by name: [**Founder**](/foundry/ask/founder),
   [**Dashboards**](/foundry/automate/dashboards),
-  [**Workflows**](/foundry/automate/workflows) and **Ontologies**.
+  [**Agents**](/foundry/automate/workflows) and **Ontologies**.
   The Explorer has no link of its own: open it from an ontology in the Ontologies panel.
 - What the open section adds below them: for Founder, **New chat**, your threads and any
-  **Earlier questions**; for Dashboards, its dashboards; for Workflows, while one is
+  **Earlier questions**; for Dashboards, its dashboards; for Agents, while one is
   open, the workflows.
 - Jobs in progress, while there are any, then **Connectors** and **Feedback**.
 - Your account menu, the **Founder** button (<kbd>⌘</kbd> <kbd>J</kbd>, <kbd>Ctrl</kbd>
@@ -2771,13 +2771,14 @@ A snapshot past its size is refused: show fewer rows. All of Foundry's limits ar
 
 Page type: Guide
 
-A workflow is a set of steps that [Foundry](/foundry/start-here/introduction) runs
-for you. It runs on a schedule, or when a sync, a load, an upload or a draft ends. Its
-steps can sync a connection, load an ontology, have Founder check your data, and email
-you what Founder found. A workflow runs as the person who made it, with only what they
-may do, and nothing runs until they approve its steps.
+A workflow is a set of steps that [Foundry](/foundry/start-here/introduction) runs for
+you. It runs on a schedule, when a sync, a load, an upload or a draft ends, or when
+reviews wait in an ontology. Its steps can sync a connection, load an ontology, have
+Founder check your data, and email you what Founder found. A workflow runs as the person
+who made it, with only what they may do, and nothing runs until they approve its steps.
 
-**Workflows** is a section of the sidebar. Every member sees all the workspace's
+Workflows live in the **Agents** section of the sidebar, at `/agents`. Older
+`/workflows` and `/automations` links open it too. Every member sees all the workspace's
 workflows and can create their own. Members limited to
 [source grants](/foundry/workspace/access) don't see any. Workflows are on every plan.
 
@@ -2788,7 +2789,7 @@ workflows and can create their own. Members limited to
 
 ## Create a workflow
 
-Select **New workflow** on the Workflows page. You can start in three ways:
+Select **New agent** on the Agents page. You can start in three ways:
 
 - **Describe it.** Under **What should happen?**, say in your own words when the
   workflow starts and what it does. [Founder](/foundry/ask/founder) drafts the steps
@@ -2797,7 +2798,7 @@ Select **New workflow** on the Workflows page. You can start in three ways:
   your ontologies with a current version, or general examples when none has one.
   Select a suggestion to put it in the composer. If several ontologies have a current
   version, **Suggestions for** picks which one.
-- **Start from a template.** If the workspace has no workflows yet, the Workflows page
+- **Start from a template.** If the workspace has no workflows yet, the Agents page
   lists templates: **Weekly summary by email**, **Sync, then summarise**, **Load after
   every sync**, **Check new documents** and **Report on each new load**. You can change
   every step before it runs.
@@ -2818,11 +2819,12 @@ Each workflow has one trigger, the **When** step at the top of the canvas.
 | **When a load of an ontology is ready** | After a load of one ontology finishes, fully or partly |
 | **When documents arrive in a set** | After documents land in one document set, whether uploaded or written by a sync |
 | **When a draft of an ontology ends** | After a generation of one ontology succeeds, fails, or either. Version edits don't count. |
+| **When reviews wait in an ontology** | When at least the number of cards you set, up to 10,000, wait for review in one ontology's current load, including the load that is current when you turn it on. It runs again for a new load, or after the count drops below that number and rises past it again. |
 | **Only when I run it** | Never on its own. You run it from its page. |
 
-Foundry checks for finished work about every half minute. It starts a run a couple of
-minutes after the work ends. If several syncs or uploads end close together, they start
-one run.
+For a sync, load, upload or draft, Foundry checks for finished work about every half
+minute. It starts a run a couple of minutes after the work ends. If several syncs or
+uploads end close together, they start one run.
 
 You can run any approved workflow by hand, whatever its trigger.
 
@@ -2834,8 +2836,11 @@ After the trigger, add steps with **Add step** (or press `A`).
 | --- | --- |
 | **Ask Founder** | Gives Founder an instruction of up to 2,000 characters and runs it as you, like a message you send Founder. Write it as you would ask a colleague. To branch on the result, ask a yes-or-no question, or ask how many. |
 | **Sync, load or refresh** | Syncs a connection, loads an ontology's current version, or refreshes the public snapshot of a published [dashboard](/foundry/automate/dashboards). The step waits for the sync or load to finish. |
-| **Check an answer or a count** | Shown as **If**. It reads the step just before it: Founder's yes or no, or a count. The count can be Founder's, the documents that arrived, or the rows a sync wrote. It then goes the **When met** way or the **Otherwise** way. |
+| **Check an answer or a count** | Shown as **If**. It reads the step just before it: Founder's yes or no, or a count. The count can be Founder's, the documents that arrived, the rows a sync wrote, or the cards waiting for review. It then goes the **When met** way or the **Otherwise** way. |
 | **Email me** | Emails you what the Founder steps before it found, with a link to the run and any actions waiting for you. The subject is the workflow's name and the optional subject you set. Links are taken out of Founder's words. |
+
+  Foundry on your own computer sends no email. There an **Email me** step is recorded as
+  skipped, and the run's page holds what Founder found.
 
 A dashboard refresh only publishes the version of the dashboard that a person last
 published. Edits made since then are never published unattended. A load runs within
@@ -2893,9 +2898,9 @@ trigger then starts runs from that moment on.
 
 Foundry pauses a workflow by itself in two cases:
 
-- **Its runs fail 3 times in a row.** Foundry emails the owner with what the last run
-  said. Fix the cause, then resume the workflow. After each failed run, Foundry also
-  waits longer before the next run, up to a day.
+- **Its runs fail 3 times in a row.** Where Foundry sends email, it emails the owner
+  with what the last run said. Fix the cause, then resume the workflow. After each
+  failed run, Foundry also waits longer before the next run, up to a day.
 - **Its owner can no longer act in the workspace.**
 
 Deleting a workflow deletes its runs and stops a run that's still going. Nothing a run
@@ -2924,7 +2929,7 @@ steps share one conversation, which stays out of the owner's Founder threads. Th
 actions those steps left waiting appear on the run's page, and only the owner can run
 them. Foundry keeps runs for 90 days after they end.
 
-The Workflows page sums up the runs of the last 7 or 30 days: **Runs**, **Succeeded**,
+The Agents page sums up the runs of the last 7 or 30 days: **Runs**, **Succeeded**,
 **Failed**, **Waiting for someone** (actions their owners still have to run or
 dismiss) and **Spend**. Below that, it lists every workflow with its status (**Live**,
 **Paused**, **Paused after failures** or **Needs approval**), its runs, its last run and its last failed run.
