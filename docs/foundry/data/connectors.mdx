@@ -26,11 +26,11 @@ every plan offers every kind: plans differ in
 | [Cal.com](#cal-com) | API key (`cal_live_`) | Bookings, attendees, event types and schedules |
 | [Granola](#granola) | API key (`grn_`) | Meeting notes and attendees, kept as documents too |
 | [Slack](#slack) | An app's bot token (`xoxb-`) | Channels, members and messages, each channel's days kept as documents too |
-| [Notion](#notion) | Internal integration secret (`ntn_`) | Pages, databases and people, each page kept as a document too |
+| [Notion](#notion) | A connection's API token (`ntn_`) | Pages, databases and people, each page kept as a document too |
 | [Google Workspace](#google-workspace) | Service account JSON key with domain-wide delegation | Drive files, calendars, events and people; Google Docs, meeting transcripts and PDFs kept as documents too |
 | [Databuddy](#databuddy) | API key (`dbdy_`) | Websites' daily metrics, pages, referrers, custom events, sessions and visitors |
-| [Attio](#attio) | Sign in with Attio, or an access token | Records of every object, lists, notes and tasks, notes kept as documents too |
-| [HubSpot](#hubspot) | Sign in with HubSpot, or a service key or private app token (`pat-`) | Contacts, companies, deals, tickets, activities and custom objects, with activities kept as documents too |
+| [Attio](#attio) | Access token | Records of every object, lists, notes and tasks, notes kept as documents too |
+| [HubSpot](#hubspot) | Service key, or a private app token (`pat-`) | Contacts, companies, deals, tickets, activities and custom objects, with activities kept as documents too |
 | [Salesforce](#salesforce) | An External Client App's consumer key and secret | Accounts, contacts, opportunities, cases and custom objects |
 | [Atlassian](#atlassian) | API token and the account's email | Jira projects, issues and comments, and Confluence pages, kept as documents too |
 | [Microsoft 365](#microsoft-365) | An Entra app's client secret | SharePoint and OneDrive files, lists, people and groups, with files kept as documents too |
@@ -85,8 +85,9 @@ Syncs `organizations`, `users`, `organization_memberships`, `invitations`,
 ## PostHog
 
 In PostHog, open **Settings** → **Personal API keys** and select **Create personal API
-key**. Give it the **Query** and **Project** read scopes only, limited to the project you
-want to import.
+key**. Give it the **Query**, **Project** and **Group** read scopes only, limited to the
+project you want to import. Without **Group**, groups are read but their types show as
+`group_0`, `group_1` and so on.
 
 | Field | Notes |
 | --- | --- |
@@ -201,22 +202,25 @@ days are left out.
 
 ## Notion
 
-You need an internal Notion integration and its secret.
+You need a Notion connection with an API token.
 
-1. In [Integrations](https://www.notion.so/profile/integrations), select **New
-   integration** and make an **Internal** one named "Helix Foundry" for your workspace.
-2. Under **Capabilities**, keep **Read content** only, and choose **Read user
-   information including email addresses**.
-3. Copy the **Internal Integration Secret** (`ntn_…`) and paste it under **Integration
+1. As a Workspace Owner, open
+   [Developer connections](https://app.notion.com/developers/connections), select
+   **New connection**, name it "Helix Foundry", choose **API token** as its
+   **Authentication method** and select **Create connection**.
+2. On its **Configuration** tab, keep **Read content** only, and choose **User
+   information with email addresses**.
+3. Copy the **API token** (`ntn_…`) from the same tab and paste it under **Integration
    secret**.
-4. Share each page or database to sync with the integration, from its **•••** menu →
-   **Connections**. Sharing a page shares the pages under it.
+4. Give it each page or database to sync: on its **Content access** tab select **Edit
+   access**, or from the page's **•••** menu → **Connections** → **+ Add connection**.
+   Sharing a page shares the pages under it.
 
 Syncs:
 
-- `pages`: every page shared with the integration, database rows included;
+- `pages`: every page shared with the connection, database rows included;
 - a table per shared database, named after its title, with a column per property;
-- `users`, when the integration can read user information.
+- `users`, when the connection can read user information.
 
 Each shared page is also kept as a Markdown document in the connection's **Pages** set.
 
@@ -268,9 +272,6 @@ and `profiles` for each website over the days of history.
 
 ## Attio
 
-When the form offers **Connect with Attio**, select it and authorize Helix Foundry. Only
-an admin of the Attio workspace can authorize it. An access token works instead:
-
 In Attio, open **Workspace settings** → **Developers** and select **New access
 token**. Only a workspace admin can. Name it "Helix Foundry" and give it **Read** on
 **Records**, **Object configuration**, **List entries**, **List configuration**,
@@ -286,10 +287,10 @@ Attio's rate limits are shared by every app the workspace connects.
 
 ## HubSpot
 
-When the form offers **Connect with HubSpot**, select it and authorize Helix Foundry. A
-service key works instead: in HubSpot, open **Development** → **Keys** → **Service
-keys** and create one named "Helix Foundry". An existing private app's access token
-(`pat-…`) works too. Give it these read scopes:
+In HubSpot, open **Development** → **Keys** → **Service keys** and create one named
+"Helix Foundry". Super admins and users with the Developer tools access permission
+can. An existing private app's access token (`pat-…`) works too. Give it these read
+scopes:
 
 ```text
 crm.objects.contacts.read crm.objects.companies.read crm.objects.deals.read
