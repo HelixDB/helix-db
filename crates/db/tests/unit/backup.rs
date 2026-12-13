@@ -350,6 +350,54 @@ fn text_blob_refs_rejects_merge_operands_and_malformed_text_rows() {
     }
 }
 
+#[test]
+fn text_blob_refs_reads_legacy_manifests_in_every_scope() {
+    let blobs = [blob(5, 50), blob(6, 60), blob(7, 70)];
+    let name = "fts:n:Doc:body";
+    let manifest = legacy_manifest(name, &blobs);
+    for scope in scopes() {
+        let key = crate::search::make_text_index_manifest_key_scoped(scope, name);
+        assert_eq!(
+            text_blob_refs(&key, &value(manifest.clone())).unwrap(),
+            blobs,
+            "{scope:?}"
+        );
+        assert_eq!(
+            text_blob_refs(&key, &ValueDeletable::Tombstone).unwrap(),
+            []
+        );
+        let operand = ValueDeletable::Merge(manifest.clone());
+        assert!(is_corruption(text_blob_refs(&key, &operand)), "{scope:?}");
+        for garbage in [&b"garbage"[..], b"", b"{}"] {
+            let garbage = value(Bytes::copy_from_slice(garbage));
+            assert!(is_corruption(text_blob_refs(&key, &garbage)), "{scope:?}");
+        }
+        // The bare manifest prefix is a manifest key with an empty name.
+        let bare = crate::search::make_text_index_manifest_scan_prefix_scoped(scope);
+        assert_eq!(
+            text_blob_refs(&bare, &value(manifest.clone())).unwrap(),
+            blobs
+        );
+        // Other legacy text metadata rows, and a metadata name one byte short
+        // of the manifest prefix, name no blob whatever their value.
+        let short = &bare[..bare.len() - 1];
+        let others = [
+            crate::encoding::v2::legacy::text::storage_keys::transaction_guard_key(scope, name),
+            crate::encoding::v2::legacy::text::storage_keys::version_counter_key(scope, name),
+            crate::encoding::v2::legacy::text::storage_keys::live_state_key(scope, name, 9),
+            Bytes::copy_from_slice(short),
+        ];
+        for other in others {
+            assert_eq!(
+                text_blob_refs(&other, &value(manifest.clone())).unwrap(),
+                [],
+                "{other:02x?}"
+            );
+            assert_eq!(text_blob_refs(&other, &value(Bytes::new())).unwrap(), []);
+        }
+    }
+}
+
 /// One row the skip-scan property writes into one scope.
 #[derive(Debug, Clone)]
 enum RowSpec {
@@ -525,28 +573,12 @@ fn tenant_spec() -> impl Strategy<Value = u128> {
     ]
 }
 
-/// The blobs a full scan finds: every row through `text_blob_refs`, and every
-/// legacy manifest row of its own scope.
+/// The blobs a full scan finds: every row through `text_blob_refs`.
 async fn brute_force_blobs(store: &Db) -> BTreeSet<BlobRef> {
     let mut blobs = BTreeSet::new();
     let mut rows = store.scan(..).await.unwrap();
     while let Some(row) = rows.next().await.unwrap() {
-        blobs.extend(text_blob_refs(&row.key, &value(row.value.clone())).unwrap());
-        let (scope, _) = DataScope::split_physical_key(&row.key).unwrap();
-        if row
-            .key
-            .starts_with(&crate::search::make_text_index_manifest_scan_prefix_scoped(
-                scope,
-            ))
-        {
-            let manifest = crate::encoding::v2::legacy::text::manifest::decode(&row.value).unwrap();
-            blobs.extend(
-                manifest
-                    .splits
-                    .iter()
-                    .map(|split| BlobRef::new(split.blob.sha256, split.blob.size_bytes)),
-            );
-        }
+        blobs.extend(text_blob_refs(&row.key, &value(row.value)).unwrap());
     }
     blobs
 }
@@ -688,32 +720,34 @@ fn source(store: &Arc<dyn ObjectStore>) -> HelixDbSource {
 
 async fn write<S: traversal::TraversalState>(
     db: &HelixDB,
+    scope: DataScope,
     statement: traversal::Traversal<S, traversal::WriteEnabled>,
 ) -> serde_json::Value {
-    db.query(QueryRequest::write(
+    let request = QueryRequest::write(
         batch::write_batch()
             .var_as("out", statement)
             .returning(["out"]),
-    ))
-    .await
-    .expect("write lands")
+    );
+    Box::pin(db.query_scoped(request, scope))
+        .await
+        .expect("write lands")
 }
 
-/// Creates an index and waits for its operation to succeed.
-async fn create_index(db: &HelixDB, spec: IndexSpec) {
-    let receipt = write(db, traversal::g().create_index_if_not_exists(spec)).await;
+/// Creates an index in `scope` and waits for its operation to succeed.
+async fn create_index(db: &HelixDB, scope: DataScope, spec: IndexSpec) {
+    let receipt = write(db, scope, traversal::g().create_index_if_not_exists(spec)).await;
     let operation = receipt["out"]["operation_id"]
         .as_str()
         .expect("DDL returns its operation")
         .to_owned();
     tokio::time::timeout(Duration::from_secs(120), async {
         loop {
-            let status = db
-                .query(QueryRequest::read(
-                    batch::read_batch()
-                        .var_as("status", traversal::g().get_index_operation(&operation))
-                        .returning(["status"]),
-                ))
+            let request = QueryRequest::read(
+                batch::read_batch()
+                    .var_as("status", traversal::g().get_index_operation(&operation))
+                    .returning(["status"]),
+            );
+            let status = Box::pin(db.query_scoped(request, scope))
                 .await
                 .expect("status reads");
             match status["status"]["status"].as_str() {
@@ -727,8 +761,13 @@ async fn create_index(db: &HelixDB, spec: IndexSpec) {
     .expect("index operation finishes");
 }
 
-async fn add_node(db: &HelixDB, label: &str, properties: Vec<(&str, PropertyInput)>) -> u64 {
-    let created = write(db, traversal::g().add_n(label, properties).id()).await;
+async fn add_node(
+    db: &HelixDB,
+    scope: DataScope,
+    label: &str,
+    properties: Vec<(&str, PropertyInput)>,
+) -> u64 {
+    let created = write(db, scope, traversal::g().add_n(label, properties).id()).await;
     created["out"][0].as_u64().expect("node ID")
 }
 
@@ -765,15 +804,29 @@ async fn all_rows(
 async fn backup_merge_operator_reads_a_checkpoint_as_a_helix_reader_does() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let db = HelixDB::open(source(&store)).await.unwrap();
-    create_index(&db, IndexSpec::node_equality("Account", "tier")).await;
+    create_index(
+        &db,
+        DataScope::LegacyUnscoped,
+        IndexSpec::node_equality("Account", "tier"),
+    )
+    .await;
     let mut accounts = Vec::new();
     for position in 0..24_u64 {
         let tier = PropertyInput::from(format!("tier-{}", position % 3));
-        accounts.push(add_node(&db, "Account", vec![("tier", tier)]).await);
+        accounts.push(
+            add_node(
+                &db,
+                DataScope::LegacyUnscoped,
+                "Account",
+                vec![("tier", tier)],
+            )
+            .await,
+        );
     }
     for pair in accounts.windows(2) {
         write(
             &db,
+            DataScope::LegacyUnscoped,
             traversal::g()
                 .n(NodeRef::id(pair[0]))
                 .add_e(
@@ -786,7 +839,12 @@ async fn backup_merge_operator_reads_a_checkpoint_as_a_helix_reader_does() {
         .await;
     }
     db.flush_writer_memtable().await.unwrap();
-    create_index(&db, IndexSpec::node_text("Doc", "body", None::<String>)).await;
+    create_index(
+        &db,
+        DataScope::LegacyUnscoped,
+        IndexSpec::node_text("Doc", "body", None::<String>),
+    )
+    .await;
     db.close().await.unwrap();
     // With publication paused, text writes leave their queue rows behind,
     // beside the edge and bitmap operands still in the WAL.
@@ -797,11 +855,18 @@ async fn backup_merge_operator_reads_a_checkpoint_as_a_helix_reader_does() {
         .await
         .unwrap();
     for text in ["queued alpha", "queued beta"] {
-        add_node(&db, "Doc", vec![("body", PropertyInput::from(text))]).await;
+        add_node(
+            &db,
+            DataScope::LegacyUnscoped,
+            "Doc",
+            vec![("body", PropertyInput::from(text))],
+        )
+        .await;
     }
     for pair in accounts[..4].windows(2) {
         write(
             &db,
+            DataScope::LegacyUnscoped,
             traversal::g()
                 .n(NodeRef::id(pair[1]))
                 .add_e(
@@ -872,24 +937,35 @@ async fn backup_merge_operator_reads_a_checkpoint_as_a_helix_reader_does() {
     );
 }
 
-/// IDs of the `Doc` nodes (or, with a tenant, the `Note` nodes) whose body
-/// matches `query`, or the error the search failed with.
-async fn text_hits(db: &HelixDB, query: &str, tenant: Option<&str>) -> Result<Vec<u64>, String> {
-    let (label, tenant) = match tenant {
-        None => ("Doc", None),
-        Some(tenant) => ("Note", Some(PropertyValue::from(tenant))),
-    };
-    let response = db
-        .query(QueryRequest::read(
-            batch::read_batch()
-                .var_as(
-                    "ids",
-                    traversal::g()
-                        .text_search_nodes(label, "body", query, 32, tenant)
-                        .id(),
-                )
-                .returning(["ids"]),
-        ))
+/// One text search: in `scope`, the `label` nodes whose body matches `word`,
+/// within the tenant property value `tenant` if the index has one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Search {
+    scope: DataScope,
+    label: &'static str,
+    word: &'static str,
+    tenant: Option<&'static str>,
+}
+
+/// IDs of the nodes `search` matches, or the error the search failed with.
+async fn text_hits(db: &HelixDB, search: &Search) -> Result<Vec<u64>, String> {
+    let request = QueryRequest::read(
+        batch::read_batch()
+            .var_as(
+                "ids",
+                traversal::g()
+                    .text_search_nodes(
+                        search.label,
+                        "body",
+                        search.word,
+                        32,
+                        search.tenant.map(PropertyValue::from),
+                    )
+                    .id(),
+            )
+            .returning(["ids"]),
+    );
+    let response = Box::pin(db.query_scoped(request, search.scope))
         .await
         .map_err(|error| error.to_string())?;
     let mut ids = response["ids"]
@@ -933,44 +1009,83 @@ async fn restore_copy(
 
 /// The direction that loses data: a restore that copies the store's rows and
 /// only the blobs `referenced_text_blobs` names must answer every text search
-/// as the source did. The source has an unscoped and a tenant-scoped index,
+/// as the source did. The source has an unscoped index, a property-tenant
+/// index (unscoped namespace) and the same index in two physical tenant
+/// namespaces (rows under tenant envelopes, found by the skip-scan), with
 /// documents from the build and from Active mutations after it (each uploads
-/// its own split), so a blob-bearing row kind the function missed would leave
-/// a restored search failing or short.
+/// its own split). A blob-bearing row kind or a tenant namespace the function
+/// missed would leave a restored search failing or short.
 #[tokio::test(flavor = "multi_thread")]
 async fn referenced_text_blobs_are_all_a_restore_needs_to_answer_every_text_search() {
     use futures::TryStreamExt as _;
+    const UNSCOPED: DataScope = DataScope::LegacyUnscoped;
+    let tenants = ["01HZX3K7Q5M8N2P4R6T8V0W2Y4", "01JA9B7C5D3E1F0G2H4J6K8M0N"]
+        .map(|ulid| DataScope::Tenant(TenantId::from_ulid_str(ulid).expect("valid ULID")));
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let db = HelixDB::open(source(&store)).await.unwrap();
-    let mut expected = BTreeMap::new();
-    let mut add = async |word: &str, tenant: Option<&str>| {
-        let id = match tenant {
-            None => add_node(&db, "Doc", vec![("body", PropertyInput::from(word))]).await,
-            Some(tenant) => {
-                add_node(
-                    &db,
-                    "Note",
-                    vec![
-                        ("body", PropertyInput::from(word)),
-                        ("tenant", PropertyInput::from(tenant)),
-                    ],
-                )
-                .await
-            }
-        };
-        expected.insert((word.to_owned(), tenant.map(str::to_owned)), vec![id]);
+    let mut expected = BTreeMap::<Search, Vec<u64>>::new();
+    // Writes one document and records the search that must find it.
+    let mut add = async |search: Search| {
+        let mut properties = vec![("body", PropertyInput::from(search.word))];
+        properties.extend(
+            search
+                .tenant
+                .map(|tenant| ("tenant", PropertyInput::from(tenant))),
+        );
+        let id = add_node(&db, search.scope, search.label, properties).await;
+        expected.entry(search).or_default().push(id);
     };
-    for (word, tenant) in [
-        ("alpha", None),
-        ("beta", None),
-        ("gamma", None),
-        ("iota", Some("t1")),
-        ("kappa", Some("t2")),
+    let doc = |word| Search {
+        scope: UNSCOPED,
+        label: "Doc",
+        word,
+        tenant: None,
+    };
+    let note = |word, tenant| Search {
+        scope: UNSCOPED,
+        label: "Note",
+        word,
+        tenant: Some(tenant),
+    };
+    let page = |scope, word| Search {
+        scope,
+        label: "Page",
+        word,
+        tenant: None,
+    };
+    for search in [
+        doc("alpha"),
+        doc("beta"),
+        doc("gamma"),
+        note("iota", "t1"),
+        note("kappa", "t2"),
+        page(tenants[0], "rho"),
+        page(tenants[0], "omega"),
+        page(tenants[1], "sigma"),
+        page(tenants[1], "omega"),
     ] {
-        add(word, tenant).await;
+        add(search).await;
     }
-    create_index(&db, IndexSpec::node_text("Doc", "body", None::<String>)).await;
-    create_index(&db, IndexSpec::node_text("Note", "body", Some("tenant"))).await;
+    create_index(
+        &db,
+        UNSCOPED,
+        IndexSpec::node_text("Doc", "body", None::<String>),
+    )
+    .await;
+    create_index(
+        &db,
+        UNSCOPED,
+        IndexSpec::node_text("Note", "body", Some("tenant")),
+    )
+    .await;
+    for tenant in tenants {
+        create_index(
+            &db,
+            tenant,
+            IndexSpec::node_text("Page", "body", None::<String>),
+        )
+        .await;
+    }
     let built: BTreeSet<_> = store
         .list(Some(&ObjectStorePath::from(format!(
             "{DATABASE}/fts/blobs"
@@ -979,20 +1094,32 @@ async fn referenced_text_blobs_are_all_a_restore_needs_to_answer_every_text_sear
         .try_collect()
         .await
         .unwrap();
-    for (word, tenant) in [
-        ("delta", None),
-        ("epsilon", None),
-        ("zeta", None),
-        ("eta", None),
-        ("theta", None),
-        ("lambda", Some("t1")),
-        ("mu", Some("t2")),
-        ("nu", Some("t1")),
+    for search in [
+        doc("delta"),
+        doc("epsilon"),
+        doc("zeta"),
+        doc("eta"),
+        doc("theta"),
+        note("lambda", "t1"),
+        note("mu", "t2"),
+        note("nu", "t1"),
+        page(tenants[0], "tau"),
+        page(tenants[0], "psi"),
+        page(tenants[1], "upsilon"),
+        page(tenants[1], "psi"),
     ] {
-        add(word, tenant).await;
+        add(search).await;
     }
-    for ((word, tenant), ids) in &expected {
-        assert_eq!(&text_hits(&db, word, tenant.as_deref()).await.unwrap(), ids);
+    // Each tenant namespace sees only its own documents: the other tenant's
+    // words find nothing, and shared words only the namespace's own document.
+    for (scope, word) in tenants
+        .into_iter()
+        .flat_map(|scope| ["rho", "sigma", "tau", "upsilon"].map(|word| (scope, word)))
+    {
+        expected.entry(page(scope, word)).or_default();
+    }
+    for (search, ids) in &expected {
+        assert_eq!(&text_hits(&db, search).await.unwrap(), ids, "{search:?}");
     }
     db.close().await.unwrap();
     let uploaded: BTreeMap<_, _> = store
@@ -1014,7 +1141,27 @@ async fn referenced_text_blobs_are_all_a_restore_needs_to_answer_every_text_sear
         .await
         .unwrap();
     let blobs = referenced_text_blobs(&reader).await.unwrap();
+    // The blobs rows under tenant envelopes name: the skip-scan's share.
+    let mut tenant_rows = reader
+        .scan([TENANT_KEY_PREFIX]..[TENANT_KEY_PREFIX + 1])
+        .await
+        .unwrap();
+    let mut tenant_blobs = BTreeMap::<DataScope, BTreeSet<BlobRef>>::new();
+    while let Some(row) = tenant_rows.next().await.unwrap() {
+        let (scope, _) = DataScope::split_physical_key(&row.key).unwrap();
+        let refs = text_blob_refs(&row.key, &value(row.value)).unwrap();
+        tenant_blobs.entry(scope).or_default().extend(refs);
+    }
     reader.close().await.unwrap();
+    for tenant in tenants {
+        let own = tenant_blobs.get(&tenant).map_or(0, BTreeSet::len);
+        assert!(own >= 2, "{tenant:?} holds its build and mutation splits");
+    }
+    let tenant_blobs = tenant_blobs
+        .into_values()
+        .flatten()
+        .collect::<BTreeSet<_>>();
+    assert!(tenant_blobs.is_subset(&blobs));
     for blob in &blobs {
         assert_eq!(
             uploaded.get(&text_blob_key(DATABASE, blob)),
@@ -1026,27 +1173,42 @@ async fn referenced_text_blobs_are_all_a_restore_needs_to_answer_every_text_sear
     let restored = HelixDB::open_reader(source(&restore_copy(&store, &blobs).await))
         .await
         .unwrap();
-    for ((word, tenant), ids) in &expected {
+    for (search, ids) in &expected {
         assert_eq!(
-            text_hits(&restored, word, tenant.as_deref()).await.as_ref(),
+            text_hits(&restored, search).await.as_ref(),
             Ok(ids),
-            "{word} in {tenant:?} after a restore of the referenced blobs"
+            "{search:?} after a restore of the referenced blobs"
         );
     }
     restored.close().await.unwrap();
 
-    // Control: the searches do read blobs, so a restore without them fails.
-    let bare = HelixDB::open_reader(source(&restore_copy(&store, &BTreeSet::new()).await))
-        .await
-        .unwrap();
-    for ((word, tenant), ids) in &expected {
-        assert_ne!(
-            text_hits(&bare, word, tenant.as_deref()).await.as_ref(),
-            Ok(ids),
-            "{word} in {tenant:?} needs its blob"
-        );
+    // Controls: the searches do read blobs, so a restore without them fails,
+    // and the tenant namespaces' searches need the blobs only their rows name.
+    let found = |search: &Search| !expected[search].is_empty();
+    let unscoped_blobs = blobs
+        .difference(&tenant_blobs)
+        .copied()
+        .collect::<BTreeSet<_>>();
+    for (keep, scopes) in [
+        (BTreeSet::new(), vec![UNSCOPED, tenants[0], tenants[1]]),
+        (unscoped_blobs, vec![tenants[0], tenants[1]]),
+    ] {
+        let partial = HelixDB::open_reader(source(&restore_copy(&store, &keep).await))
+            .await
+            .unwrap();
+        for (search, ids) in expected
+            .iter()
+            .filter(|(search, _)| found(search) && scopes.contains(&search.scope))
+        {
+            assert_ne!(
+                text_hits(&partial, search).await.as_ref(),
+                Ok(ids),
+                "{search:?} needs its blob ({} kept)",
+                keep.len()
+            );
+        }
+        partial.close().await.unwrap();
     }
-    bare.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1065,7 +1227,12 @@ async fn storage_version_tracks_bootstrap_and_unique_edge_indexes() {
         storage_version(writer.db.as_ref()).await.unwrap(),
         Some(StorageVersion::CURRENT)
     );
-    create_index(&db, IndexSpec::edge_unique_equality("PAID", "eventId")).await;
+    create_index(
+        &db,
+        DataScope::LegacyUnscoped,
+        IndexSpec::edge_unique_equality("PAID", "eventId"),
+    )
+    .await;
     db.close().await.unwrap();
     let reader = DbReader::builder(DATABASE, Arc::clone(&store))
         .with_merge_operator(super::merge_operator())

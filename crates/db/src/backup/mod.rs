@@ -15,7 +15,7 @@ use slatedb::object_store::path::Path as ObjectStorePath;
 use slatedb::{DbReadOps, ValueDeletable};
 
 use crate::encoding::v2::keys::scope::{DataScope, TenantId, TENANT_KEY_PREFIX};
-use crate::encoding::v2::keys::{ManagedIndexKey, RecordKind, ScopedKey};
+use crate::encoding::v2::keys::{KeyPrefix, ManagedIndexKey, RecordKind, ScopedKey};
 use crate::encoding::v2::values::{decode_build_artifact, decode_manifest_page};
 use crate::error::{HelixDbError, Result};
 pub use crate::index_lifecycle::BlobRef;
@@ -52,12 +52,15 @@ pub fn merge_operator() -> Arc<dyn slatedb::MergeOperator + Send + Sync> {
 
 /// The blobs one physical row references.
 ///
-/// Only text manifest pages and text build artifacts reference blobs, in any
-/// data scope. Every other key, and a tombstone on a text key, gives
-/// `Ok(vec![])`. Text rows are only ever put whole, so a merge operand on one,
-/// a text key that does not parse, or a value that does not decode is
-/// [`HelixDbError::IndexCatalogCorruption`]. Works on WAL rows
-/// ([`slatedb::RowEntry`]) as well as on resolved reads.
+/// Three row kinds reference blobs, in any data scope: text manifest pages,
+/// text build artifacts and legacy JSON text manifests (retired: no current
+/// writer puts one, but a store or WAL from before their migration still
+/// holds them). Every other key, and a tombstone on any of the three, gives
+/// `Ok(vec![])`. These rows are only ever put whole, so a merge operand on
+/// one, a page or artifact key that does not parse, or a value that does not
+/// decode is [`HelixDbError::IndexCatalogCorruption`]. Works on WAL rows
+/// ([`slatedb::RowEntry`]) as well as on resolved reads, so the union over a
+/// store's rows is [`referenced_text_blobs`].
 ///
 /// ```
 /// use slatedb::bytes::Bytes;
@@ -71,34 +74,72 @@ pub fn merge_operator() -> Arc<dyn slatedb::MergeOperator + Send + Sync> {
 /// // A text manifest page key that does not parse is corrupt, whatever its value.
 /// let page_key = [0x06, 0x07];
 /// assert!(db::backup::text_blob_refs(&page_key, &ValueDeletable::Tombstone).is_err());
+///
+/// // So is a legacy text manifest whose value does not decode.
+/// let legacy_key = b"\xfftext_manifest:fts:n:Doc:body";
+/// assert!(db::backup::text_blob_refs(legacy_key, &value).is_err());
+/// assert!(db::backup::text_blob_refs(legacy_key, &ValueDeletable::Tombstone).unwrap().is_empty());
 /// ```
 pub fn text_blob_refs(key: &[u8], value: &ValueDeletable) -> Result<Vec<BlobRef>> {
+    /// The row kinds that reference blobs.
+    enum BlobRow {
+        Page,
+        Artifact,
+        LegacyManifest,
+    }
     const PAGE: u8 = RecordKind::TextManifestPage.as_u8();
     const ARTIFACT: u8 = RecordKind::TextBuildArtifact.as_u8();
     const DATA_PREFIX: u8 = ScopedKey::key_prefix();
+    const METADATA_PREFIX: u8 = KeyPrefix::Metadata.as_u8();
     // A key that opens a tenant envelope too short to hold a tenant ID is no
-    // data key, so no text key either.
+    // data key, so no blob row either.
     let Ok((scope, logical)) = DataScope::split_physical_key(key) else {
         return Ok(Vec::new());
     };
-    let kind = match logical {
-        [DATA_PREFIX, kind @ (PAGE | ARTIFACT), ..] => *kind,
+    let row = match logical {
+        [DATA_PREFIX, PAGE, ..] => BlobRow::Page,
+        [DATA_PREFIX, ARTIFACT, ..] => BlobRow::Artifact,
+        [METADATA_PREFIX, ..]
+            if logical.starts_with(
+                &crate::search::make_text_index_manifest_scan_prefix_scoped(
+                    DataScope::LegacyUnscoped,
+                ),
+            ) =>
+        {
+            BlobRow::LegacyManifest
+        }
         _ => return Ok(Vec::new()),
     };
     let corrupt = |reason: String| {
         HelixDbError::IndexCatalogCorruption(format!("text row {key:02x?}: {reason}"))
     };
-    ManagedIndexKey::parse_from_slice(scope, key)
-        .map_err(|error| corrupt(format!("key does not parse: {error}")))?;
+    // Legacy manifest names are free-form; page and artifact keys have a shape.
+    if !matches!(row, BlobRow::LegacyManifest) {
+        ManagedIndexKey::parse_from_slice(scope, key)
+            .map_err(|error| corrupt(format!("key does not parse: {error}")))?;
+    }
     let value = match value {
         ValueDeletable::Tombstone => return Ok(Vec::new()),
         ValueDeletable::Merge(_) => return Err(corrupt("merge operand".to_string())),
         ValueDeletable::Value(value) => value,
     };
-    let refs = if kind == PAGE {
-        decode_manifest_page(value).map(|page| page.entries().iter().map(|s| s.blob()).collect())
-    } else {
-        decode_build_artifact(value).map(|artifact| vec![artifact.split.blob()])
+    let refs = match row {
+        BlobRow::Page => decode_manifest_page(value)
+            .map(|page| page.entries().iter().map(|split| split.blob()).collect())
+            .map_err(|error| error.to_string()),
+        BlobRow::Artifact => decode_build_artifact(value)
+            .map(|artifact| vec![artifact.split.blob()])
+            .map_err(|error| error.to_string()),
+        // `decode` checks the primary split is the first of `splits`.
+        BlobRow::LegacyManifest => crate::encoding::v2::legacy::text::manifest::decode(value)
+            .map(|manifest| {
+                manifest
+                    .split_refs()
+                    .iter()
+                    .map(|split| BlobRef::new(split.blob.sha256, split.blob.size_bytes))
+                    .collect()
+            })
+            .map_err(|error| error.to_string()),
     };
     refs.map_err(|error| corrupt(format!("value does not decode: {error}")))
 }
@@ -154,28 +195,14 @@ async fn scope_text_blobs(
     scope: DataScope,
     blobs: &mut BTreeSet<BlobRef>,
 ) -> Result<()> {
-    for kind in [RecordKind::TextManifestPage, RecordKind::TextBuildArtifact] {
-        let prefix = ManagedIndexKey::data_prefix(scope, ScopedKey::logical_prefix(kind));
+    let prefixes = [RecordKind::TextManifestPage, RecordKind::TextBuildArtifact]
+        .map(|kind| ManagedIndexKey::data_prefix(scope, ScopedKey::logical_prefix(kind)));
+    let legacy = crate::search::make_text_index_manifest_scan_prefix_scoped(scope);
+    for prefix in prefixes.into_iter().chain([legacy]) {
         let mut rows = read.scan_prefix(prefix, ..).await?;
         while let Some(row) = rows.next().await? {
             blobs.extend(text_blob_refs(&row.key, &ValueDeletable::Value(row.value))?);
         }
-    }
-    let prefix = crate::search::make_text_index_manifest_scan_prefix_scoped(scope);
-    let mut manifests = read.scan_prefix(prefix, ..).await?;
-    while let Some(row) = manifests.next().await? {
-        let manifest =
-            crate::encoding::v2::legacy::text::manifest::decode(&row.value).map_err(|error| {
-                HelixDbError::IndexCatalogCorruption(format!(
-                    "legacy text manifest {:02x?} does not decode: {error}",
-                    row.key.as_ref()
-                ))
-            })?;
-        blobs.extend(
-            std::iter::once(&manifest.split)
-                .chain(&manifest.splits)
-                .map(|split| BlobRef::new(split.blob.sha256, split.blob.size_bytes)),
-        );
     }
     Ok(())
 }
