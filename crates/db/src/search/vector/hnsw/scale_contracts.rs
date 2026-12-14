@@ -106,7 +106,13 @@ async fn seed_scale_index(entity_count: u64) -> (std::sync::Arc<slatedb::Db>, Ve
         .with_m(32)
         .with_m0(64)
         .with_ef_construction(200);
-    let simhash = SimHashCache::new(index.scale_index_id(), DIMENSION);
+    let simhash = SimHashCache::try_new_scoped_in(
+        index.scale_index_id(),
+        DIMENSION,
+        crate::encoding::keys::scope::DataScope::LegacyUnscoped,
+        &crate::search::vector::SimHasherRegistry::default(),
+    )
+    .expect("the scale dimension fits the default registry");
 
     let mut first_entity = 1_u64;
     while first_entity <= entity_count {
