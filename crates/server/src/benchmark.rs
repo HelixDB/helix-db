@@ -193,6 +193,7 @@ mod tests {
             db_path: "benchmark-sample".to_string(),
             storage: StorageConfig::Memory,
             wal_flush_interval_ms: None,
+            wal_flush_mode: db::config::WalFlushMode::default(),
             sst_compression: db::config::SstCompression::default(),
             vector_bulk_build_memory: db::config::VectorBulkBuildMemory::default(),
             index_operation_queue: db::config::IndexOperationQueueTuning::default()
@@ -308,6 +309,7 @@ mod tests {
                 cache: crate::config::CacheConfig::Memory,
             },
             wal_flush_interval_ms: None,
+            wal_flush_mode: db::config::WalFlushMode::default(),
             sst_compression: db::config::SstCompression::default(),
             vector_bulk_build_memory: db::config::VectorBulkBuildMemory::default(),
             index_operation_queue: db::config::IndexOperationQueueTuning::default(),

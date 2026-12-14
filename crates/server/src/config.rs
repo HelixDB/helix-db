@@ -75,6 +75,9 @@ pub struct ServerConfig {
     /// Milliseconds between WAL uploads from `HELIX_WAL_FLUSH_INTERVAL_MS`, or
     /// `None` for SlateDB's default of 100 ms.
     pub wal_flush_interval_ms: Option<NonZeroU64>,
+    /// How durable write requests trigger WAL flushes (`HELIX_WAL_FLUSH_MODE`,
+    /// `interval` when unset).
+    pub wal_flush_mode: db::config::WalFlushMode,
     /// Block codec of the SSTs the writer produces, WAL SSTs included
     /// (`HELIX_SST_COMPRESSION`, none when unset).
     pub sst_compression: db::config::SstCompression,
@@ -103,6 +106,9 @@ impl ServerConfig {
     /// [`db::config::IndexOperationQueueTuning::strong_text_search_max_analysis_bytes`]).
     /// `HELIX_WAL_FLUSH_INTERVAL_MS`, from 1 to 60000, replaces the default of
     /// 100 ms between WAL uploads ([`db::DbConfig::with_wal_flush_interval_ms`]).
+    /// `HELIX_WAL_FLUSH_MODE`, `interval` (the default) or `coalesced` in any
+    /// case, chooses whether durable writes wait for the periodic interval or
+    /// coalesce foreground WAL flush requests ([`db::config::WalFlushMode`]).
     /// `HELIX_SST_COMPRESSION`, `none` (the default) or `zstd` in any case,
     /// picks the block codec of the SSTs the writer produces
     /// ([`db::config::SstCompression`]).
@@ -150,6 +156,14 @@ impl ServerConfig {
                     })
             })
             .transpose()?;
+        let wal_flush_mode = text(&mut lookup, &["HELIX_WAL_FLUSH_MODE"])?
+            .map(|(_, value)| {
+                value
+                    .parse()
+                    .map_err(|_| ServerConfigError::WalFlushMode { value })
+            })
+            .transpose()?
+            .unwrap_or_default();
         let sst_compression = text(&mut lookup, &["HELIX_SST_COMPRESSION"])?
             .map(|(_, value)| {
                 value
@@ -190,6 +204,7 @@ impl ServerConfig {
             storage,
             index_operation_queue,
             wal_flush_interval_ms,
+            wal_flush_mode,
             sst_compression,
             vector_bulk_build_memory,
         })
@@ -241,6 +256,7 @@ impl ServerConfig {
     ///         db_path: "db/".to_string(),
     ///         storage,
     ///         wal_flush_interval_ms: None,
+    ///         wal_flush_mode: db::config::WalFlushMode::default(),
     ///         sst_compression: db::config::SstCompression::default(),
     ///         vector_bulk_build_memory: db::config::VectorBulkBuildMemory::default(),
     ///         index_operation_queue: db::config::IndexOperationQueueTuning::default(),
@@ -281,6 +297,7 @@ impl ServerConfig {
             StorageConfig::ObjectStorage { cache, .. } => cache.db_config(true),
         }
         .with_index_operation_queue_tuning(self.index_operation_queue)
+        .with_wal_flush_mode(self.wal_flush_mode)
         .with_sst_compression(self.sst_compression);
         let throughput = config.index_lifecycle_throughput();
         let config = config.with_index_lifecycle_throughput_tuning(
@@ -310,6 +327,7 @@ impl ServerConfig {
     ///     db_path: "db/".to_string(),
     ///     storage: StorageConfig::Memory,
     ///     wal_flush_interval_ms: None,
+    ///     wal_flush_mode: db::config::WalFlushMode::default(),
     ///     sst_compression: db::config::SstCompression::default(),
     ///     vector_bulk_build_memory: db::config::VectorBulkBuildMemory::default(),
     ///     index_operation_queue: db::config::IndexOperationQueueTuning::default(),
@@ -1015,6 +1033,12 @@ pub enum ServerConfigError {
         /// Largest accepted interval, in milliseconds.
         maximum: u64,
     },
+    /// `HELIX_WAL_FLUSH_MODE` was neither `interval` nor `coalesced`.
+    #[error("invalid HELIX_WAL_FLUSH_MODE `{value}`: expected interval or coalesced")]
+    WalFlushMode {
+        /// Raw value.
+        value: String,
+    },
     /// `HELIX_VECTOR_BULK_BUILD_MEMORY_BYTES` was neither `auto` nor a byte
     /// count.
     #[error(
@@ -1270,6 +1294,7 @@ mod tests {
                 storage,
                 index_operation_queue: db::config::IndexOperationQueueTuning::default(),
                 wal_flush_interval_ms: None,
+                wal_flush_mode: db::config::WalFlushMode::default(),
                 sst_compression: db::config::SstCompression::default(),
                 vector_bulk_build_memory: db::config::VectorBulkBuildMemory::default(),
             };
@@ -1281,6 +1306,126 @@ mod tests {
             assert_eq!(
                 db_config.slate().to_writer_settings(None).flush_interval,
                 Some(std::time::Duration::from_millis(20)),
+                "{:?}",
+                config.storage
+            );
+            assert_eq!(db_config.cache(), &default_cache);
+        }
+    }
+
+    #[test]
+    fn the_wal_flush_mode_is_interval_or_coalesced() {
+        const VARIABLE: &str = "HELIX_WAL_FLUSH_MODE";
+
+        let unset = ServerConfig::from_lookup(|_| None).unwrap();
+        assert_eq!(unset.wal_flush_mode, db::config::WalFlushMode::Interval);
+        assert_eq!(
+            unset.db_config().wal_flush_mode(),
+            db::config::WalFlushMode::Interval
+        );
+
+        for (raw, expected) in [
+            ("interval", db::config::WalFlushMode::Interval),
+            ("INTERVAL", db::config::WalFlushMode::Interval),
+            ("coalesced", db::config::WalFlushMode::Coalesced),
+            ("Coalesced", db::config::WalFlushMode::Coalesced),
+            ("  coalesced  ", db::config::WalFlushMode::Coalesced),
+        ] {
+            let config =
+                ServerConfig::from_lookup(|name| (name == VARIABLE).then(|| OsString::from(raw)))
+                    .unwrap();
+            assert_eq!(config.wal_flush_mode, expected, "{raw:?}");
+            assert_eq!(config.db_config().wal_flush_mode(), expected, "{raw:?}");
+        }
+
+        for value in ["", "immediate", "sync", "true", "0"] {
+            let cache_root = tempfile::tempdir().unwrap().path().join("never-created");
+            let error = ServerConfig::from_lookup(|name| match name {
+                VARIABLE => Some(OsString::from(value)),
+                "S3_BUCKET" => Some(OsString::from("bucket")),
+                "HELIX_DISK_CACHE_DIR" => Some(cache_root.clone().into_os_string()),
+                _ => None,
+            })
+            .unwrap_err();
+            assert!(
+                matches!(&error, ServerConfigError::WalFlushMode { value: raw } if raw == value),
+                "{VARIABLE}={value:?} produced {error:?}"
+            );
+            assert!(!cache_root.exists(), "{value:?} created a cache directory");
+        }
+    }
+
+    #[test]
+    fn the_wal_flush_mode_applies_to_every_storage_kind_and_keeps_defaults_unchanged() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = HybridCache::try_new(
+            directory.path().join("cache"),
+            DEFAULT_CACHE_MEMORY_BYTES,
+            NonZeroUsize::new(MIN_CACHE_DISK_BYTES).unwrap(),
+        )
+        .unwrap();
+        let root = directory.path().join("data");
+        for storage in [
+            StorageConfig::Memory,
+            StorageConfig::Disk {
+                root: root.clone(),
+                cache: CacheConfig::Memory,
+            },
+            StorageConfig::Disk {
+                root,
+                cache: CacheConfig::Hybrid(Box::new(cache.clone())),
+            },
+            StorageConfig::ObjectStorage {
+                bucket: db::ObjectStorageBucket::S3 {
+                    name: "bucket".to_string(),
+                    region: "us-east-1".to_string(),
+                    endpoint: None,
+                    allow_http: false,
+                },
+                cache: Box::new(cache.clone()),
+            },
+            StorageConfig::ObjectStorage {
+                bucket: db::ObjectStorageBucket::Gcs {
+                    name: "bucket".to_string(),
+                },
+                cache: Box::new(cache.clone()),
+            },
+            StorageConfig::ObjectStorage {
+                bucket: db::ObjectStorageBucket::Azure {
+                    account: "account".to_string(),
+                    container: "container".to_string(),
+                },
+                cache: Box::new(cache),
+            },
+        ] {
+            let mut config = ServerConfig {
+                http_addr: "127.0.0.1:0".parse().unwrap(),
+                grpc_addr: "127.0.0.1:0".parse().unwrap(),
+                db_path: "db/".to_string(),
+                storage,
+                index_operation_queue: db::config::IndexOperationQueueTuning::default(),
+                wal_flush_interval_ms: None,
+                wal_flush_mode: db::config::WalFlushMode::default(),
+                sst_compression: db::config::SstCompression::default(),
+                vector_bulk_build_memory: db::config::VectorBulkBuildMemory::default(),
+            };
+            let default_db = config.db_config();
+            assert_eq!(
+                default_db.wal_flush_mode(),
+                db::config::WalFlushMode::Interval
+            );
+            assert_eq!(
+                default_db.slate().to_writer_settings(None).flush_interval,
+                Some(std::time::Duration::from_millis(100))
+            );
+            let default_cache = default_db.cache().clone();
+
+            config.wal_flush_mode = db::config::WalFlushMode::Coalesced;
+
+            let db_config = config.db_config();
+            assert_eq!(
+                db_config.wal_flush_mode(),
+                db::config::WalFlushMode::Coalesced,
                 "{:?}",
                 config.storage
             );

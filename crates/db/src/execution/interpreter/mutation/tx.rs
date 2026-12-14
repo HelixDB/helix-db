@@ -401,7 +401,8 @@ impl<'db> ExecutionContext<'db> {
             unreachable!("a prepared write retains its original writer runtime");
         };
         let durable_through = |sequence| async move {
-            crate::transaction::await_durable_through(writer.db(), sequence)
+            writer
+                .await_durable_through(sequence)
                 .await
                 .map_err(HelixDbError::from_storage_commit)
         };
@@ -832,6 +833,54 @@ mod additional_tests {
             db.inner_db().get(property_key(1)).await.unwrap(),
             Some(Bytes::from_static(b"row")),
             "the commit is applied"
+        );
+        gate.uploads.send_replace(WalUploads::Open);
+        let sequence = db.inner_db().snapshot().unwrap().seq();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::transaction::await_durable_through(&db.inner_db(), sequence),
+        )
+        .await
+        .expect("the write becomes durable once uploads resume")
+        .unwrap();
+        db.close().await.unwrap();
+    }
+
+    /// A durable write whose WAL never uploads fails with a timeout once its
+    /// durable wait limit passes, even with coalesced foreground flushing.
+    #[tokio::test]
+    async fn a_coalesced_durable_write_stops_waiting_for_a_stuck_wal_at_its_limit() {
+        use crate::search::vector::gated_wal::WalUploads;
+        let gate = Arc::new(crate::search::vector::gated_wal::GatedWalStore::new());
+        let config = crate::config::DbConfig::new()
+            .with_wal_flush_mode(crate::config::WalFlushMode::Coalesced);
+        let db = crate::HelixDB::open_with_object_store_and_config(
+            "coalesced-durable-write-stuck-wal",
+            Arc::clone(&gate) as Arc<dyn slatedb::object_store::ObjectStore>,
+            config,
+        )
+        .await
+        .unwrap();
+        gate.uploads.send_replace(WalUploads::Held);
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            commit_row(
+                &db,
+                1,
+                CommitDurability::Durable,
+                Duration::from_millis(200),
+            ),
+        )
+        .await
+        .expect("the limit ends the wait")
+        .expect_err("a WAL that never uploads cannot make the write durable");
+        assert!(
+            matches!(error, HelixDbError::QueryDeadlineExceeded),
+            "{error}"
+        );
+        assert!(
+            !error.error_code().failure_class().rejects_before_commit(),
+            "a timeout after the commit leaves the caller to reconcile"
         );
         gate.uploads.send_replace(WalUploads::Open);
         let sequence = db.inner_db().snapshot().unwrap().seq();
