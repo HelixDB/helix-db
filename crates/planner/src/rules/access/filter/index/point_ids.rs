@@ -61,13 +61,16 @@ pub(super) fn point_id_filter(
         .filter(|term| **term != driver)
         .map(|term| (*term).clone())
         .collect::<Vec<_>>();
-    if let Some(label) = &label
-        && !terms
-            .iter()
-            .any(|term| analysis::label_equality_atom(term) == Some(label.as_ref()))
-    {
-        residual.push(Predicate::eq("$label", label.as_ref()));
-    }
+    residual.extend(
+        label
+            .as_ref()
+            .filter(|label| {
+                !terms
+                    .iter()
+                    .any(|term| analysis::label_equality_atom(term) == Some(label.as_ref()))
+            })
+            .map(|label| Predicate::eq("$label", label.as_ref())),
+    );
     let ids = ir::AtLeast::try_from_vec(ids.into_iter().collect())
         .map(|ids| ir::ElementIds::new(ids).expect("a set holds distinct IDs"));
     let source = match access {
@@ -105,8 +108,11 @@ fn admitted_ids(predicate: &Predicate) -> Option<BTreeSet<u64>> {
         Expr::Property(property) => property == "$id",
         _ => false,
     };
-    // `Some(None)` is an integer no element ID equals.
+    // `Some(None)` is an integer no element ID equals. An ID evaluates
+    // saturated to `i64::MAX`, which so equals every ID from `i64::MAX` up:
+    // no point read names them all, so that value is not served.
     let id = |value: &PropertyValue| match value {
+        PropertyValue::I64(i64::MAX) => None,
         PropertyValue::I64(id) => Some(u64::try_from(*id).ok()),
         _ => None,
     };
@@ -127,12 +133,11 @@ fn admitted_ids(predicate: &Predicate) -> Option<BTreeSet<u64>> {
             value,
             values: Expr::Constant(values),
         } if is_id(value) => match values {
-            PropertyValue::I64Array(values) => Some(
-                values
-                    .iter()
-                    .filter_map(|id| u64::try_from(*id).ok())
-                    .collect(),
-            ),
+            PropertyValue::I64Array(values) => values
+                .iter()
+                .map(|value| id(&PropertyValue::I64(*value)))
+                .collect::<Option<Vec<_>>>()
+                .map(|ids| ids.into_iter().flatten().collect()),
             PropertyValue::Array(values) => values
                 .iter()
                 .map(id)
@@ -195,6 +200,17 @@ mod tests {
                 None,
             ),
             (Predicate::is_in("$id", PropertyValue::I64(5)), None),
+            // An ID saturates to `i64::MAX`, so that value equals every ID
+            // from `i64::MAX` up: no point read names them all.
+            (Predicate::eq("$id", i64::MAX), None),
+            (id_array(vec![1, i64::MAX]), None),
+            (
+                Predicate::is_in(
+                    "$id",
+                    PropertyValue::Array(vec![PropertyValue::I64(i64::MAX)]),
+                ),
+                None,
+            ),
             (
                 Predicate::IsIn {
                     value: Expr::Property("$id".to_owned()),

@@ -189,9 +189,14 @@ fn missing_duplicate_negative_and_empty_ids_read_what_can_match() {
     assert_reads_no_set(&repeated, &context);
 
     // An ID no element has is still read once: the read finds nothing.
-    let missing =
-        executable_traversal(g().n_where(Predicate::eq("$id", i64::MAX)), context.clone());
-    assert_eq!(point_read_ids(&missing), [u64::try_from(i64::MAX).unwrap()]);
+    let missing = executable_traversal(
+        g().n_where(Predicate::eq("$id", i64::MAX - 1)),
+        context.clone(),
+    );
+    assert_eq!(
+        point_read_ids(&missing),
+        [u64::try_from(i64::MAX - 1).unwrap()]
+    );
 
     // Filters no ID satisfies read nothing at all.
     for predicate in [
@@ -382,6 +387,8 @@ fn id_tests_point_reads_cannot_decide_keep_their_filter() {
             &context,
         ),
         (Predicate::not(Predicate::eq("$id", 1_i64)), &context),
+        // Every ID from `i64::MAX` up evaluates to `i64::MAX`.
+        (Predicate::eq("$id", i64::MAX), &context),
     ] {
         let plan = executable_traversal(g().n_where(predicate.clone()), context.clone());
         assert!(point_read_ids(&plan).is_empty(), "{predicate:?}");
@@ -426,4 +433,48 @@ fn windows_over_id_filters_read_every_listed_id_and_count_rows_found() {
             plan.steps()
         );
     }
+}
+
+#[test]
+fn a_single_id_drives_before_a_unique_key_and_a_list_after_it() {
+    let mut indexes = IndexCatalogSnapshot::default();
+    indexes.node_eq.insert(
+        ScopedPropertyKey::try_new("User", "email").unwrap(),
+        NodeEqualityIndexMeta::try_new("user-email")
+            .unwrap()
+            .with_uniqueness(IndexUniqueness::Unique),
+    );
+    let context = ctx(indexes);
+    let email = Predicate::eq("email", "a@x");
+    let equality_lookups = |plan: &ExecutablePlan| {
+        crate::diagnostics::analyze(plan, &context)
+            .statistics
+            .node_accesses
+            .equality_index_lookups
+    };
+
+    // One ID reads at most one record, as the key does.
+    let one = executable_traversal(
+        g().n_with_label_where(
+            "User",
+            Predicate::and(vec![Predicate::eq("$id", 5_i64), email.clone()]),
+        ),
+        context.clone(),
+    );
+    assert_eq!(point_read_ids(&one), [5]);
+    assert_eq!(equality_lookups(&one), 0, "{:#?}", one.steps());
+
+    // A list of IDs would read each; the unique key reads one record.
+    let ids = Predicate::is_in("$id", id_list(&(0..1_000).collect::<Vec<_>>()));
+    let many = executable_traversal(
+        g().n_with_label_where("User", Predicate::and(vec![ids.clone(), email])),
+        context.clone(),
+    );
+    assert!(point_read_ids(&many).len() <= 1, "{:#?}", many.steps());
+    assert_eq!(equality_lookups(&many), 1, "{:#?}", many.steps());
+    assert!(
+        filter_predicates(&many).contains(&&ids),
+        "{:#?}",
+        many.steps()
+    );
 }

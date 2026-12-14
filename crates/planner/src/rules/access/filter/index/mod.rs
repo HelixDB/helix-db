@@ -57,13 +57,15 @@ pub(in crate::rules) fn index_access_filter(
 /// index-served conjuncts and keeps only the rest as its own residual. Only a
 /// disjunction with a branch no index narrows stays a per-row filter.
 ///
-/// An element-ID test comes first. Over a broad source, a top-level conjunct
-/// `$id == v` or `$id IN [...]` of integer constants becomes a point read of
-/// those IDs, and every other conjunct, with the label the source or
-/// predicate requires, its residual (see `point_ids`): the read is bounded by
-/// the listed IDs, never by the graph or the label.
+/// Element-ID tests and unique keys come first. Over a broad source, a
+/// top-level conjunct `$id == v` or `$id IN [...]` of integer constants
+/// becomes a point read of those IDs, and every other conjunct, with the
+/// label the source or predicate requires, its residual (see `point_ids`):
+/// the read is bounded by the listed IDs, never by the graph or the label. A
+/// test admitting at most one ID drives before any key; a longer list drives
+/// only when no unique key applies.
 ///
-/// A unique key comes next. Over a broad source, a top-level conjunct that
+/// A unique key otherwise drives. Over a broad source, a top-level conjunct that
 /// equates a unique-indexed property with non-null values (a literal, a
 /// parameter, or a list of them through `IN` or `OR`) becomes the source, a
 /// single value before a list, and every other conjunct its residual, even
@@ -174,15 +176,27 @@ fn derive_required_index_access_filter(
             filter.access(),
         ),
     };
-    let ids = || {
-        point_ids::point_id_filter(filter.access(), &predicate, &label).map_or(
-            AccessFilterRewrite::NotApplicable,
-            |application| {
-                partial_index_application_rewrite(application, |path| path, filter.access())
-            },
+    let point_ids = point_ids::point_id_filter(filter.access(), &predicate, &label);
+    // At most one ID reads no more than any key; a longer list yields to a
+    // unique key, which reads one record per value it equates.
+    let at_most_one_id = point_ids.as_ref().is_some_and(|application| {
+        matches!(
+            application,
+            PartialIndexFilterApplication::Rewritten { source, .. }
+                if source.hard_cardinality_upper_bound().is_some_and(|rows| rows <= 1)
         )
+    });
+    let ids = || {
+        point_ids.map_or(AccessFilterRewrite::NotApplicable, |application| {
+            partial_index_application_rewrite(application, |path| path, filter.access())
+        })
     };
-    ids().or_else(keyed).or_else(full).or_else(partial)
+    let driven = if at_most_one_id {
+        ids().or_else(keyed)
+    } else {
+        keyed().or_else(ids)
+    };
+    driven.or_else(full).or_else(partial)
 }
 
 /// `unchanged` is the filtered source, kept as the whole result when the

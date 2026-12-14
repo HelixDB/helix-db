@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, ops::Range};
+use std::collections::BTreeSet;
 
 use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -42,30 +42,6 @@ impl ElementIds {
             }
         }
         Ok(Self { ids })
-    }
-
-    /// Return a non-empty ordered subset while preserving uniqueness by
-    /// construction.
-    ///
-    /// ```
-    /// use helix_planner::ir::{AtLeast, ElementIds};
-    ///
-    /// let ids = ElementIds::new(AtLeast::<_, 1>::from_one_and_rest(
-    ///     10,
-    ///     vec![20, 30, 40],
-    /// ))
-    /// .unwrap();
-    ///
-    /// assert_eq!(ids.slice(1..3).unwrap().as_ref(), &[20, 30]);
-    /// assert!(ids.slice(1..1).is_none());
-    /// assert!(ids.slice(4..5).is_none());
-    /// ```
-    pub fn slice(&self, range: Range<usize>) -> Option<Self> {
-        let slice = self.ids.as_ref().get(range)?;
-        let (first, rest) = slice.split_first()?;
-        Some(Self {
-            ids: AtLeast::from_one_and_rest(*first, rest.to_vec()),
-        })
     }
 
     /// Borrow concrete IDs with their non-empty invariant preserved.
