@@ -44,7 +44,7 @@ pub(super) fn matchable_range_direction_source<'a>(
 ) -> contracts::RangeDirectionRewriteMatch<'a> {
     let Some(required) = ordering.lead_with_ascending_id_ties() else {
         return contracts::RangeDirectionRewriteMatch::NotApplicable(
-            contracts::RangeDirectionRewriteRejection::MultiKeyOrdering,
+            contracts::RangeDirectionRewriteRejection::UnservableTieOrdering,
         );
     };
     let (key, range) = match source.range_index_parts() {
@@ -134,7 +134,7 @@ mod tests {
                 &two_key_ordering(),
             ),
             contracts::RangeDirectionRewriteMatch::NotApplicable(
-                contracts::RangeDirectionRewriteRejection::MultiKeyOrdering
+                contracts::RangeDirectionRewriteRejection::UnservableTieOrdering
             )
         );
         assert_eq!(

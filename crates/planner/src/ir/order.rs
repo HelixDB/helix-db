@@ -149,7 +149,11 @@ impl OrderKeys {
     pub fn lead_with_ascending_id_ties(&self) -> Option<&OrderKey> {
         match self.as_ref() {
             [lead] => Some(lead),
-            [lead, tie] if tie == &OrderKey::element_id_ascending() => Some(lead),
+            [lead, tie]
+                if tie.property.as_ref() == ELEMENT_ID_PROPERTY && tie.order == Order::Asc =>
+            {
+                Some(lead)
+            }
             _ => None,
         }
     }
