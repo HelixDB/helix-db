@@ -136,7 +136,7 @@ impl<'a> Cursor<'a> {
             }
             exec::ExecOp::Repeat { plan } => {
                 shape.require_rows("repeat")?;
-                Node::Repeat(repeat::Repeat::new(plan, input))
+                Node::Repeat(repeat::Repeat::new(ctx, plan, input))
             }
             exec::ExecOp::Count { plan }
                 if matches!(
