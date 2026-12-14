@@ -86,3 +86,120 @@ async fn id_predicates_read_nodes_directly_with_scan_semantics() {
     );
     db.close().await.unwrap();
 }
+
+/// Storage reads of one request, as `(keys read by point, rows scanned)`.
+fn reads(response: &cypher::Response) -> (usize, usize) {
+    let reads = response.resources.reads;
+    (reads.point_gets + reads.multi_get_keys, reads.scan_rows)
+}
+
+/// `id(n) IN $ids`, labelled or not, reads only the listed nodes: the reads
+/// of each request are the same in a graph of 40 nodes and one of 4,000.
+/// Each result equals the same query written so that it scans: repeats,
+/// negative and missing IDs, null, an empty list, nodes of another label,
+/// literal lists and lists of parameters included.
+#[tokio::test]
+async fn id_membership_reads_do_not_grow_with_the_graph() {
+    let mut per_size = Vec::new();
+    for size in [20, 2_000] {
+        let db = database().await;
+        run(
+            &db,
+            &format!("UNWIND range(0, {size}) AS i CREATE (:Item {{k: i}})-[:R]->(:Other {{k: i}})"),
+        )
+        .await;
+        let ids = |label: &str| {
+            let db = &db;
+            let text = format!("MATCH (n:{label}) WHERE n.k < 3 RETURN id(n) AS id ORDER BY id");
+            async move {
+                run(db, &text)
+                    .await
+                    .rows
+                    .iter()
+                    .map(|row| row[0].as_i64().unwrap())
+                    .collect::<Vec<_>>()
+            }
+        };
+        let items = ids("Item").await;
+        let others = ids("Other").await;
+        let listed = json!([
+            items[0], items[1], items[1], others[0], -5, 9_000_000, items[2]
+        ]);
+        let literal = format!(
+            "MATCH (n:Item) WHERE id(n) IN [{}, {}, {}] RETURN n.k AS k ORDER BY k",
+            items[0], others[0], items[2]
+        );
+        let mut size_reads = Vec::new();
+        for (text, parameters) in [
+            ("MATCH (n) WHERE id(n) IN $ids RETURN n.k AS k ORDER BY k", json!({"ids": listed})),
+            ("MATCH (n:Item) WHERE id(n) IN $ids RETURN n.k AS k ORDER BY k", json!({"ids": listed})),
+            ("MATCH (n:Other) WHERE id(n) IN $ids RETURN n.k AS k ORDER BY k", json!({"ids": listed})),
+            ("MATCH (n) WHERE id(n) IN $ids RETURN count(n) AS c", json!({"ids": listed})),
+            ("MATCH (n) WHERE id(n) IN $ids RETURN n.k AS k", json!({"ids": []})),
+            ("MATCH (n) WHERE id(n) IN $ids RETURN n.k AS k", json!({"ids": null})),
+            ("MATCH (n:Item) WHERE id(n) IN $ids RETURN n.k AS k", json!({"ids": [-1, null]})),
+            (
+                "MATCH (n) WHERE id(n) IN [$a, $b, 9000000] RETURN n.k AS k ORDER BY k",
+                json!({"a": items[0], "b": others[1]}),
+            ),
+            (literal.as_str(), json!({})),
+            ("MATCH (n) WHERE id(n) = $id RETURN n.k AS k", json!({"id": others[2]})),
+            (
+                "MATCH (n:Item)-[:R]->(m) WHERE id(n) IN $ids RETURN m.k AS k ORDER BY k",
+                json!({"ids": listed}),
+            ),
+        ] {
+            let direct = db
+                .cypher(request(text, parameters.clone()))
+                .await
+                .unwrap_or_else(|error| panic!("{text}: {error}"));
+            let scanned = db
+                .cypher(request(&text.replace("id(n)", "(id(n) + 0)"), parameters.clone()))
+                .await
+                .unwrap();
+            assert_eq!(direct.rows, scanned.rows, "{text} {parameters}");
+            let (keys, scanned_rows) = reads(&direct);
+            assert_eq!(scanned_rows, 0, "{text} {parameters}");
+            // Each listed node, its properties and an expansion's edges and
+            // targets: a few reads per listed ID.
+            assert!(keys <= 40, "{text} {parameters}: {keys}");
+            size_reads.push(reads(&direct));
+        }
+        per_size.push(size_reads);
+        db.close().await.unwrap();
+    }
+    assert_eq!(per_size[0], per_size[1]);
+}
+
+/// A list wider than any union reads by point reads, not the label or the
+/// graph: every listed ID once.
+#[tokio::test]
+async fn long_id_lists_read_each_listed_node_once() {
+    let db = database().await;
+    run(&db, "UNWIND range(0, 2999) AS i CREATE (:Item {k: i}), (:Other {k: i})").await;
+    let listed = run(&db, "MATCH (n:Item) WHERE n.k % 2 = 0 RETURN id(n) AS id")
+        .await
+        .rows
+        .iter()
+        .map(|row| row[0].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(listed.len(), 1_500);
+    for text in [
+        "MATCH (n) WHERE id(n) IN $ids RETURN count(n.k) AS c",
+        "MATCH (n:Item) WHERE id(n) IN $ids RETURN count(n.k) AS c",
+        "MATCH (n:Other) WHERE id(n) IN $ids RETURN count(n.k) AS c",
+    ] {
+        let response = db
+            .cypher(request(text, json!({"ids": listed})))
+            .await
+            .unwrap();
+        let expected = if text.contains(":Other") { 0 } else { 1_500 };
+        assert_eq!(response.rows, vec![vec![json!(expected)]], "{text}");
+        let (keys, scanned_rows) = reads(&response);
+        assert_eq!(scanned_rows, 0, "{text}");
+        // A few keys per listed node (its row, its label check and its
+        // properties): never the other 4,500 nodes.
+        assert!(keys <= 3 * 1_500 + 8, "{text}: {keys}");
+    }
+    db.close().await.unwrap();
+}
