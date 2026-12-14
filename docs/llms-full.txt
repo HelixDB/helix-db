@@ -8931,7 +8931,7 @@ helix.ReadQuery("stable_key_lookup").
 		helix.G().
 			EWithLabel("REL").
 			Has("namespace", "ns-alpha").
-			Where(helix.PredIsIn("stableKey", helix.Param("keys"))),
+			Where(helix.PredIsIn("stableKey", helix.ExprParam("keys"))),
 	).
 	Returning("one", "many")
 ```
@@ -8968,9 +8968,9 @@ helix.ReadQuery("stable_key_lookup").
           "query": {
             "name": "one",
             "root": {
-              "filter": {
+              "has": {
                 "input": {
-                  "filter": {
+                  "has": {
                     "input": {
                       "edges_where": {
                         "predicate": {
@@ -8981,20 +8981,12 @@ helix.ReadQuery("stable_key_lookup").
                         }
                       }
                     },
-                    "predicate": {
-                      "eq": {
-                        "left": { "property": "namespace" },
-                        "right": { "constant": { "string": "ns-alpha" } }
-                      }
-                    }
+                    "property": "namespace",
+                    "value": { "string": "ns-alpha" }
                   }
                 },
-                "predicate": {
-                  "eq": {
-                    "left": { "property": "stableKey" },
-                    "right": { "constant": { "string": "k-1" } }
-                  }
-                }
+                "property": "stableKey",
+                "value": { "string": "k-1" }
               }
             }
           }
@@ -9003,9 +8995,9 @@ helix.ReadQuery("stable_key_lookup").
           "query": {
             "name": "many",
             "root": {
-              "filter": {
+              "where": {
                 "input": {
-                  "filter": {
+                  "has": {
                     "input": {
                       "edges_where": {
                         "predicate": {
@@ -9016,18 +9008,14 @@ helix.ReadQuery("stable_key_lookup").
                         }
                       }
                     },
-                    "predicate": {
-                      "eq": {
-                        "left": { "property": "namespace" },
-                        "right": { "constant": { "string": "ns-alpha" } }
-                      }
-                    }
+                    "property": "namespace",
+                    "value": { "string": "ns-alpha" }
                   }
                 },
                 "predicate": {
-                  "is_in_param": {
-                    "property": "stableKey",
-                    "param": "keys"
+                  "is_in": {
+                    "value": { "property": "stableKey" },
+                    "values": { "param": "keys" }
                   }
                 }
               }
@@ -14672,7 +14660,7 @@ The response is value-free planner diagnostics:
   and traversal depth).
 
 In the SDKs, call `client.explainQuery(request)` (or `client.query(request).explain()`)
-in TypeScript, `client.explain_query(request)` (or `client.query(request).explain()`)
+in TypeScript, `client.explain_query(request)` (or `client.query::<serde_json::Value>(request).explain()`)
 in Rust, or the `ExplainQuery` gRPC method. See
 [Indexed stable-key lookups](/database/helix-db/query-guides/secondary-indexes#indexed-stable-key-lookups)
 for worked scan vs. indexed plans.
