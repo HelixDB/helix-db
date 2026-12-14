@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -185,6 +185,57 @@ fn extract_count(response: &serde_json::Value) -> u64 {
         .unwrap_or_else(|| panic!("expected integer count in {response}"))
 }
 
+async fn open_coalesced_without_periodic_flush(
+    name: &str,
+    store: &Arc<ControlledWalStore>,
+    disable_gc_boundary: bool,
+) -> Arc<HelixDB> {
+    let bootstrap_db = HelixDB::open_with_object_store_and_config(
+        name,
+        Arc::clone(store) as Arc<dyn ObjectStore>,
+        coalesced_config(disable_gc_boundary, Some(10)),
+    )
+    .await
+    .unwrap();
+    bootstrap_db.close().await.unwrap();
+
+    let mut settings = slatedb::Settings {
+        flush_interval: None,
+        ..Default::default()
+    };
+    if disable_gc_boundary && let Some(gc) = settings.garbage_collector_options.as_mut() {
+        gc.boundary_files_enabled = false;
+    }
+    let config = DbConfig::new()
+        .with_slate_settings(settings)
+        .with_wal_flush_mode(WalFlushMode::Coalesced);
+    let db = Arc::new(
+        HelixDB::open_with_object_store_and_config(
+            name,
+            Arc::clone(store) as Arc<dyn ObjectStore>,
+            config,
+        )
+        .await
+        .unwrap(),
+    );
+
+    let lease_flusher = Arc::clone(&db);
+    let warm_done = Arc::new(AtomicBool::new(false));
+    let warm_done_flag = Arc::clone(&warm_done);
+    let helper = tokio::spawn(async move {
+        while !warm_done_flag.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = lease_flusher.flush_writer().await;
+        }
+    });
+    db.query(write_node(-1)).await.unwrap();
+    warm_done.store(true, Ordering::Release);
+    helper.await.unwrap();
+
+    store.reset_wal_puts();
+    db
+}
+
 #[tokio::test]
 async fn coalesced_flush_coalesces_concurrent_writers_and_persists_across_reopen() {
     let dir = tempfile::tempdir().unwrap();
@@ -194,18 +245,7 @@ async fn coalesced_flush_coalesces_concurrent_writers_and_persists_across_reopen
             .with_fsync(true),
     );
     let store = Arc::new(ControlledWalStore::new(local, Duration::from_millis(10)));
-    let db = Arc::new(
-        HelixDB::open_with_object_store_and_config(
-            "coalesced-concurrency",
-            Arc::clone(&store) as Arc<dyn ObjectStore>,
-            coalesced_config(true, Some(2_000)),
-        )
-        .await
-        .unwrap(),
-    );
-
-    db.query(write_node(-1)).await.unwrap();
-    store.reset_wal_puts();
+    let db = open_coalesced_without_periodic_flush("coalesced-concurrency", &store, true).await;
 
     let clients = 16_usize;
     let per_client = 3_usize;
@@ -226,7 +266,7 @@ async fn coalesced_flush_coalesces_concurrent_writers_and_persists_across_reopen
         }
     })
     .await
-    .expect("coalesced flushes complete well before the 60s background interval");
+    .expect("foreground coalesced flushes complete with periodic flushing disabled");
 
     let wal_puts = store.wal_puts();
     assert!(wal_puts > 0, "at least one WAL upload ran");
@@ -331,15 +371,8 @@ async fn coalesced_flush_handles_durable_noop_after_applied_write_and_timeouts()
         Arc::new(InMemory::new()),
         Duration::ZERO,
     ));
-    let db = Arc::new(
-        HelixDB::open_with_object_store_and_config(
-            "coalesced-noop-after-applied",
-            Arc::clone(&store) as Arc<dyn ObjectStore>,
-            coalesced_config(false, Some(500)),
-        )
-        .await
-        .unwrap(),
-    );
+    let db =
+        open_coalesced_without_periodic_flush("coalesced-noop-after-applied", &store, false).await;
     let service = HelixQueryService::new(Arc::clone(&db));
 
     service
@@ -362,8 +395,12 @@ async fn coalesced_flush_handles_durable_noop_after_applied_write_and_timeouts()
         service.execute_query_with_mode(noop.clone(), QueryMode::Execute),
     )
     .await
-    .expect("coalesced flush makes observed applied write durable well before 60s")
+    .expect("foreground coalesced flush makes observed applied write durable with periodic flushing disabled")
     .unwrap();
+    assert!(
+        store.wal_puts() > 0,
+        "durable no-op must have triggered a foreground WAL flush"
+    );
 
     store.set_gate(WalGate::Held);
     service

@@ -889,7 +889,7 @@ impl HelixWriter {
     /// Writer state over `db`. `dropped` is the registry behind the
     /// compaction filter supplier `db` was built with, or a fresh one when
     /// `db` runs no compactor of this process.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "production-scale"))]
     pub(crate) fn new(
         db: Arc<Db>,
         lease_size: u64,
