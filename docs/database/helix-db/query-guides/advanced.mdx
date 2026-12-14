@@ -521,9 +521,13 @@ parameter, in read and write batches. See
 
 Recursive and fan-out operations must have application-level bounds. Prefer explicit
 depth, candidate, and response limits. A response `limit` does not necessarily bound
-all work performed before that operation: `orderBy` reads its whole input, and each
-`repeat` pass works on the whole previous pass. With an emit mode, rows a pass emits can
-satisfy a later `limit` before the next pass starts.
+all work performed before that operation: `orderBy` reads its whole input. A `repeat`
+whose body is a chain of hops, filters and path steps can stop early: with `times` (or
+only `maxDepth`) and no emit mode, a later `limit` or `exists()` reads only as many
+rows per pass as it needs, and rows an emit mode returns can satisfy it partway through
+a pass. With `until`, every pass but the last runs whole, because `until` checks the
+whole pass; when `dedup()` reads a repeat with no emit mode, every pass but the last
+runs whole too, because each pass keeps one row per node.
 
 ## Next steps
 
