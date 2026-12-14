@@ -37,6 +37,8 @@ mod grep;
 mod matches;
 #[path = "production_contracts/pull_paths.rs"]
 mod pull_paths;
+#[path = "production_contracts/repeat_frontier.rs"]
+mod repeat_frontier;
 
 fn run_high_stack_contract<F, Fut>(name: &'static str, contract: F)
 where

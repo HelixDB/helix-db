@@ -157,3 +157,281 @@ impl RepeatBodyShape {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use helix_ast::expr::Predicate;
+    use helix_ast::traversal::Order;
+
+    use super::*;
+    use crate::exec::{
+        ExecMergeMode, ExecNodeIndexMembershipPlan, ExecNodeMembershipSet, ExecSchedule, ExecStep,
+        ExecStepId,
+    };
+    use crate::{catalog, cost, properties};
+
+    fn name(value: &str) -> ir::NonEmptyString {
+        ir::NonEmptyString::new(value).unwrap()
+    }
+
+    fn id(value: usize) -> ExecStepId {
+        ExecStepId::new(value).unwrap()
+    }
+
+    fn step(value: usize, dependencies: Vec<usize>, op: ExecOp) -> ExecStep {
+        ExecStep {
+            id: id(value),
+            dependencies: dependencies.into_iter().map(id).collect(),
+            output: ir::BatchOutputPlan::Discard,
+            semantic_return_shape: None,
+            condition: ExecCondition::Always,
+            op,
+            schedule: ExecSchedule::Pipeline,
+            delivered: properties::DeliveredProperties::default(),
+            cost: cost::CostVector::ZERO,
+        }
+    }
+
+    /// Shape of a body whose steps are rooted at the last one.
+    fn shape(steps: Vec<ExecStep>) -> RepeatBodyShape {
+        let root = steps.last().expect("a body has a step").id;
+        let body = ExecutableSubplan::new(ir::AtLeast::try_from_vec(steps).unwrap(), root).unwrap();
+        RepeatBodyShape::of(&body)
+    }
+
+    /// Steps `1..=ops.len()`, each reading the one before it.
+    fn chain_steps(ops: Vec<ExecOp>) -> Vec<ExecStep> {
+        ops.into_iter()
+            .enumerate()
+            .map(|(index, op)| {
+                let dependencies = if index == 0 { Vec::new() } else { vec![index] };
+                step(index + 1, dependencies, op)
+            })
+            .collect()
+    }
+
+    fn chain(ops: Vec<ExecOp>) -> RepeatBodyShape {
+        shape(chain_steps(ops))
+    }
+
+    fn inject(variable: &str) -> ExecOp {
+        ExecOp::Variable {
+            op: ExecVariableOp::SourceInject {
+                variable: name(variable),
+            },
+        }
+    }
+
+    fn context() -> ExecOp {
+        inject(ExecRepeatPlan::CONTEXT_VARIABLE)
+    }
+
+    fn expand() -> ExecOp {
+        ExecOp::Expand {
+            plan: ir::ExpandPlan {
+                direction: ir::ExpandDirection::Out,
+                output: ir::ExpandOutput::Nodes,
+                label: ir::ExpandLabelPlan::Any,
+            },
+        }
+    }
+
+    fn filter() -> ExecOp {
+        ExecOp::Filter {
+            predicate: ir::PredicatePlan::new(Predicate::eq("active", true)).unwrap(),
+        }
+    }
+
+    fn grep() -> ExecOp {
+        ExecOp::Grep {
+            plan: Box::new(ir::GrepPlan {
+                element: catalog::ElementKind::Node,
+                label: name("Doc"),
+                property: name("text"),
+                pattern: ir::GrepPatternPlan {
+                    kind: ir::GrepPatternKind::Literal,
+                    text: ir::GrepPatternText::Text("needle".to_string()),
+                    case_insensitive: false,
+                },
+            }),
+        }
+    }
+
+    fn membership() -> ExecOp {
+        ExecOp::IndexMembership {
+            plan: Box::new(ExecNodeIndexMembershipPlan {
+                set: ExecNodeMembershipSet::Labels(ir::AtLeast::from_one(name("User"))),
+                predicate: ir::PredicatePlan::new(Predicate::eq("$label", "User")).unwrap(),
+                residual: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn context_then_expansion_is_per_element() {
+        assert_eq!(
+            chain(vec![context(), expand()]),
+            RepeatBodyShape::PerElement
+        );
+        assert_eq!(
+            chain(vec![context(), expand(), expand()]),
+            RepeatBodyShape::PerElement
+        );
+    }
+
+    #[test]
+    fn expansion_with_element_filters_is_per_element() {
+        assert_eq!(
+            chain(vec![
+                context(),
+                expand(),
+                filter(),
+                grep(),
+                membership(),
+                ExecOp::Noop,
+            ]),
+            RepeatBodyShape::PerElement
+        );
+    }
+
+    #[test]
+    fn bodies_without_an_expansion_read_the_frontier() {
+        assert_eq!(chain(vec![context()]), RepeatBodyShape::Frontier);
+        assert_eq!(chain(vec![context(), filter()]), RepeatBodyShape::Frontier);
+        assert_eq!(
+            chain(vec![
+                context(),
+                filter(),
+                grep(),
+                membership(),
+                ExecOp::Noop
+            ]),
+            RepeatBodyShape::Frontier
+        );
+    }
+
+    #[test]
+    fn bodies_not_rooted_at_the_context_read_the_frontier() {
+        assert_eq!(
+            chain(vec![inject("other"), expand()]),
+            RepeatBodyShape::Frontier
+        );
+        // A context injection must be the leaf of the chain.
+        assert_eq!(
+            chain(vec![context(), context(), expand()]),
+            RepeatBodyShape::Frontier
+        );
+        // The chain must start at a context injection, not at any other leaf.
+        assert_eq!(chain(vec![expand()]), RepeatBodyShape::Frontier);
+    }
+
+    #[test]
+    fn frontier_wide_or_row_state_operators_read_the_frontier() {
+        let order = ir::OrderPlan::ExplicitSort(
+            ir::OrderKeys::new(ir::AtLeast::from_one(ir::OrderKey {
+                property: name("username"),
+                order: Order::Asc,
+            }))
+            .unwrap(),
+        );
+        let ops = [
+            ExecOp::Limit {
+                count: ir::StreamBoundPlan::Literal(2),
+            },
+            ExecOp::Skip {
+                count: ir::StreamBoundPlan::Literal(2),
+            },
+            ExecOp::Distinct,
+            ExecOp::Order { plan: order },
+            ExecOp::Reserved {
+                op: ir::ReservedOp::Path,
+            },
+            ExecOp::Reserved {
+                op: ir::ReservedOp::SimplePath,
+            },
+            ExecOp::Variable {
+                op: ExecVariableOp::Stream(ir::StreamVariableOp::As(name("seen"))),
+            },
+            ExecOp::Variable {
+                op: ExecVariableOp::Stream(ir::StreamVariableOp::Store(name("seen"))),
+            },
+        ];
+        for op in ops {
+            assert_eq!(
+                chain(vec![context(), expand(), op.clone()]),
+                RepeatBodyShape::Frontier,
+                "after the expansion: {op:?}"
+            );
+            assert_eq!(
+                chain(vec![context(), op.clone(), expand()]),
+                RepeatBodyShape::Frontier,
+                "before the expansion: {op:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_steps_read_the_frontier() {
+        let conditions = [
+            ExecCondition::Variable(ir::BatchVariableConditionPlan::VarNotEmpty(name("seen"))),
+            ExecCondition::PreviousStepNotEmpty { dependency: id(1) },
+        ];
+        for condition in conditions {
+            for position in [1, 2] {
+                let mut steps = chain_steps(vec![context(), expand(), filter()]);
+                steps[position].condition = condition.clone();
+                assert_eq!(
+                    shape(steps),
+                    RepeatBodyShape::Frontier,
+                    "step {position}: {condition:?}"
+                );
+            }
+        }
+        // The context leaf itself must run unconditionally too.
+        let mut steps = chain_steps(vec![context(), expand()]);
+        steps[0].condition =
+            ExecCondition::Variable(ir::BatchVariableConditionPlan::VarNotEmpty(name("seen")));
+        assert_eq!(shape(steps), RepeatBodyShape::Frontier);
+    }
+
+    #[test]
+    fn steps_that_bind_outputs_read_the_frontier() {
+        for position in [0, 1, 2] {
+            let mut steps = chain_steps(vec![context(), expand(), filter()]);
+            steps[position].output = ir::BatchOutputPlan::Bind(name("seen"));
+            assert_eq!(shape(steps), RepeatBodyShape::Frontier, "step {position}");
+        }
+    }
+
+    #[test]
+    fn steps_with_two_inputs_read_the_frontier() {
+        // Two context reads merged before the expansion.
+        assert_eq!(
+            shape(vec![
+                step(1, vec![], context()),
+                step(2, vec![], context()),
+                step(
+                    3,
+                    vec![1, 2],
+                    ExecOp::Merge {
+                        mode: ExecMergeMode::Concat,
+                    }
+                ),
+                step(4, vec![3], expand()),
+            ]),
+            RepeatBodyShape::Frontier
+        );
+        // An expansion or filter that reads two steps is not one chain.
+        for op in [expand(), filter()] {
+            assert_eq!(
+                shape(vec![
+                    step(1, vec![], context()),
+                    step(2, vec![1], expand()),
+                    step(3, vec![1, 2], op.clone()),
+                ]),
+                RepeatBodyShape::Frontier,
+                "{op:?}"
+            );
+        }
+    }
+}

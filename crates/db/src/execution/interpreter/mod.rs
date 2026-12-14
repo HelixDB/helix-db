@@ -70,6 +70,8 @@ mod early_termination_tests;
 mod mutation;
 mod pull;
 pub(crate) mod read_view;
+#[cfg(test)]
+mod repeat_frontier_tests;
 mod reserved;
 mod row_mode;
 mod rows;

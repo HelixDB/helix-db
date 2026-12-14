@@ -13,6 +13,7 @@ mod matches;
 mod mutation_ddl;
 mod parameter_specialization;
 mod predicate_limits;
+mod repeat_frontier;
 mod runtime_feedback;
 mod search_limits;
 mod substring;
