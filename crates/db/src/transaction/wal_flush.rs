@@ -88,7 +88,16 @@ async fn run_flusher(
         }
         let target = requested_seq.load(Ordering::Acquire);
         if target > completed_target && target > status.durable_seq {
-            let flush_result = db.flush().await;
+            let flush_result = tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                result = db.flush() => result,
+            };
             completed_target = target;
             if flush_result.is_err() && db.status().close_reason.is_some() {
                 break;
@@ -126,5 +135,74 @@ async fn run_flusher(
             }
             () = notified => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use slatedb::config::WriteOptions;
+    use slatedb::object_store::ObjectStore;
+    use slatedb::Db;
+
+    use super::ForegroundWalFlusher;
+    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+
+    #[tokio::test]
+    async fn dropping_flusher_cancels_stalled_flush_and_releases_db() {
+        let gate = Arc::new(GatedWalStore::new());
+        let settings = slatedb::Settings {
+            flush_interval: None,
+            ..Default::default()
+        };
+        let db = Arc::new(
+            Db::builder(
+                "flusher-drop-releases-db",
+                Arc::clone(&gate) as Arc<dyn ObjectStore>,
+            )
+            .with_settings(settings)
+            .build()
+            .await
+            .unwrap(),
+        );
+
+        gate.uploads.send_replace(WalUploads::Held);
+        let handle = db
+            .put_with_options(
+                b"k",
+                b"v",
+                &Default::default(),
+                &WriteOptions {
+                    await_durable: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let flusher = ForegroundWalFlusher::start(&db);
+        flusher.request_flush_through(handle.seqnum());
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&db) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("flusher upgrades Weak<Db> while stalled inside db.flush()");
+
+        let weak_db = Arc::downgrade(&db);
+        drop(flusher);
+        drop(db);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while weak_db.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("dropping flusher cancels stalled db.flush() and releases Arc<Db>");
     }
 }

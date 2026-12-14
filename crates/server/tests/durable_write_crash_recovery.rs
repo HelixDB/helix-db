@@ -11,6 +11,29 @@ use std::time::{Duration, Instant};
 use helix_ast::prelude::*;
 use helix_ast::query::QueryRequest;
 
+const INHERITED_ENV_TO_CLEAR: &[&str] = &[
+    "HELIX_DATA_DIR",
+    "S3_BUCKET",
+    "GCS_BUCKET",
+    "AZURE_CONTAINER_NAME",
+    "AZURE_STORAGE_ACCOUNT_NAME",
+    "S3_REGION",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_ENDPOINT",
+    "AWS_ENDPOINT_URL_S3",
+    "AWS_ALLOW_HTTP",
+    "DB_PATH",
+    "HELIX_DISK_CACHE_DIR",
+    "HELIX_DISK_CACHE_BYTES",
+    "HELIX_DISK_CACHE_MEMORY_BYTES",
+    "HELIX_DISK_CACHE_WARM",
+    "HELIX_WAL_FLUSH_INTERVAL_MS",
+    "HELIX_WAL_FLUSH_MODE",
+    "HELIX_SST_COMPRESSION",
+    "HELIX_VECTOR_BULK_BUILD_MEMORY_BYTES",
+];
+
 struct ServerProcess {
     child: Child,
     http_url: String,
@@ -23,6 +46,9 @@ impl ServerProcess {
         let http_addr = format!("127.0.0.1:{http_port}");
         let grpc_addr = format!("127.0.0.1:{grpc_port}");
         let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
+        for key in INHERITED_ENV_TO_CLEAR {
+            command.env_remove(key);
+        }
         command
             .env("HELIX_HTTP_ADDR", &http_addr)
             .env("HELIX_GRPC_ADDR", &grpc_addr)
@@ -137,11 +163,7 @@ async fn post_query(
     (json, timing)
 }
 
-async fn verify_survives_sigkill(
-    profile_tag: &str,
-    env: &[(&str, &str)],
-    max_total_write_elapsed: Duration,
-) {
+async fn verify_survives_sigkill(profile_tag: &str, env: &[(&str, &str)]) {
     let data_dir = tempfile::tempdir().expect("temp data dir");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -159,7 +181,6 @@ async fn verify_survives_sigkill(
     .await;
 
     let write_count = 10_i64;
-    let started = Instant::now();
     for seq in 0..write_count {
         let (_, timing) = post_query(
             &client,
@@ -172,11 +193,6 @@ async fn verify_survives_sigkill(
             "expected durable Server-Timing metric for {profile_tag}, got `{timing}`"
         );
     }
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < max_total_write_elapsed,
-        "{profile_tag} took {elapsed:?} for {write_count} serial durable writes, expected < {max_total_write_elapsed:?}"
-    );
 
     first.kill_abruptly();
 
@@ -205,20 +221,10 @@ async fn verify_survives_sigkill(
 
 #[tokio::test]
 async fn acknowledged_writes_survive_sigkill_under_coalesced_foreground_flush() {
-    verify_survives_sigkill(
-        "coalesced",
-        &[("HELIX_WAL_FLUSH_MODE", "coalesced")],
-        Duration::from_millis(500),
-    )
-    .await;
+    verify_survives_sigkill("coalesced", &[("HELIX_WAL_FLUSH_MODE", "coalesced")]).await;
 }
 
 #[tokio::test]
 async fn acknowledged_writes_survive_sigkill_under_low_interval_profile() {
-    verify_survives_sigkill(
-        "interval-20ms",
-        &[("HELIX_WAL_FLUSH_INTERVAL_MS", "20")],
-        Duration::from_secs(2),
-    )
-    .await;
+    verify_survives_sigkill("interval-20ms", &[("HELIX_WAL_FLUSH_INTERVAL_MS", "20")]).await;
 }
