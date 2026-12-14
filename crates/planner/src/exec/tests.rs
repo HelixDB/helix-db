@@ -149,6 +149,7 @@ fn logical_repeat(
             stop: ir::RepeatStopPlan::MaxDepthOnly,
             emit: ir::RepeatEmitPlan::None,
             max_depth: NonZeroUsize::new(max_depth).unwrap(),
+            consumer: ir::RepeatConsumerPlan::Rows,
         },
     ))
 }

@@ -57,6 +57,9 @@ pub(super) fn repeat_from_ast(
                             actual: config.max_depth,
                         },
                     )?,
+                    // A consumer that keeps only the first row of each
+                    // element marks the repeat when it is lowered.
+                    consumer: ir::RepeatConsumerPlan::Rows,
                 },
             )))
         }

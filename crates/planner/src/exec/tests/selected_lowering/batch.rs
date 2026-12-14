@@ -421,6 +421,7 @@ fn selected_executable_batch_lowers_control_payloads_as_selected_subplans() {
                             stop: ir::RepeatStopPlan::MaxDepthOnly,
                             emit: ir::RepeatEmitPlan::None,
                             max_depth: NonZeroUsize::new(3).unwrap(),
+                            consumer: ir::RepeatConsumerPlan::Rows,
                         },
                     ))),
                     output: ir::BatchOutputPlan::Bind(name("repeated")),

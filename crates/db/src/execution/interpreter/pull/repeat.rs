@@ -1,6 +1,7 @@
 //! Repeat preserves whole-frontier iteration and until semantics. Emitted rows
 //! can satisfy downstream demand before the next frontier is started.
 use super::*;
+use crate::execution::interpreter::control::repeat::Frontier;
 
 enum Phase {
     Initialize,
@@ -15,6 +16,8 @@ pub(super) struct Repeat<'a> {
     plan: &'a exec::ExecRepeatPlan,
     input: Option<Box<Cursor<'a>>>,
     frontier: Vec<ExecutionRow>,
+    /// Which body rows the next level keeps.
+    kept: Frontier,
     pending: std::vec::IntoIter<ExecutionRow>,
     phase: Phase,
     depth: usize,
@@ -25,19 +28,12 @@ pub(super) struct Repeat<'a> {
 
 impl<'a> Repeat<'a> {
     pub(super) fn new(plan: &'a exec::ExecRepeatPlan, input: Box<Cursor<'a>>) -> Self {
-        let maximum = match &plan.stop {
-            ir::RepeatStopPlan::MaxDepthOnly | ir::RepeatStopPlan::Until { .. } => {
-                plan.max_depth.get()
-            }
-            ir::RepeatStopPlan::Times { count }
-            | ir::RepeatStopPlan::TimesOrUntil { count, .. } => {
-                plan.max_depth.get().min(count.get())
-            }
-        };
+        let maximum = plan.stop.max_iterations(plan.max_depth).get();
         Self {
             plan,
             input: Some(input),
             frontier: Vec::new(),
+            kept: Frontier::new(plan),
             pending: Vec::new().into_iter(),
             phase: Phase::Initialize,
             depth: 0,
@@ -104,7 +100,7 @@ impl<'a> Repeat<'a> {
                         ExecutionValue::Stream(self.frontier.clone()),
                     )?;
                     let value = body.drain(ctx).await?;
-                    self.frontier = ctx.stream_rows(value, "repeat")?;
+                    self.frontier = self.kept.keep(ctx.stream_rows(value, "repeat")?);
                     self.depth += 1;
                     self.phase = Phase::After;
                 }

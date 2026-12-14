@@ -70,12 +70,25 @@ impl optimizer::OptimizerRule for RootRepeatImplementationRule {
         if contracts::empty_access_for_input(repeat.input()).is_empty_access() {
             return optimizer::RuleResult::NotApplicable;
         }
+        // Each iteration runs the body over a whole level, so price one
+        // unknown-size level per iteration the repeat may run, not one in
+        // total: a deeper repeat is never cheaper than a shallower one.
+        let iterations = repeat
+            .plan()
+            .stop
+            .max_iterations(repeat.plan().max_depth)
+            .get();
+        let rows = input
+            .storage
+            .default_unknown_scan_rows
+            .as_rows()
+            .saturating_mul(u64::try_from(iterations).unwrap_or(u64::MAX));
         physical_result(physical::PhysicalAlternative::new(
             physical::PhysicalExpr::Control(physical::PhysicalControlOp::Repeat),
             contracts::control_flow_delivered(),
             input
                 .storage
-                .stream_operator(input.storage.default_unknown_scan_rows),
+                .stream_operator(crate::cost::EstimatedRows::rows(rows)),
         ))
     }
 }

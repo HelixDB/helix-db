@@ -1,7 +1,10 @@
 //! Executable repeat control-flow interpretation.
 
+use std::collections::BTreeSet;
+
 use helix_planner::{exec, ir};
 
+use super::super::stream::RowDistinctKey;
 use super::super::{ExecutionContext, ExecutionRow, ExecutionValue};
 use super::support::{context_variable, restore_variable};
 use crate::error::Result;
@@ -29,7 +32,8 @@ impl<'db> ExecutionContext<'db> {
     ) -> Result<ExecutionValue> {
         let mut current_rows = self.stream_rows(input, "repeat")?;
         let mut emitted = Vec::new();
-        for _depth in 0..repeat_max_depth(plan) {
+        let mut frontier = Frontier::new(plan);
+        for _depth in 0..plan.stop.max_iterations(plan.max_depth).get() {
             self.check_execution_deadline()?;
             if matches!(
                 plan.emit,
@@ -42,7 +46,7 @@ impl<'db> ExecutionContext<'db> {
                 context.clone(),
                 ExecutionValue::Stream(current_rows.clone()),
             );
-            let next_rows = self.subplan_stream_rows(&plan.body, "repeat").await?;
+            let next_rows = frontier.keep(self.subplan_stream_rows(&plan.body, "repeat").await?);
 
             match &plan.emit {
                 ir::RepeatEmitPlan::After | ir::RepeatEmitPlan::All => {
@@ -89,11 +93,50 @@ impl<'db> ExecutionContext<'db> {
     }
 }
 
-fn repeat_max_depth(plan: &exec::ExecRepeatPlan) -> usize {
-    match &plan.stop {
-        ir::RepeatStopPlan::MaxDepthOnly | ir::RepeatStopPlan::Until { .. } => plan.max_depth.get(),
-        ir::RepeatStopPlan::Times { count } | ir::RepeatStopPlan::TimesOrUntil { count, .. } => {
-            core::cmp::min(plan.max_depth.get(), count.get())
+/// The body rows a repeat keeps, per [`exec::ExecRepeatFrontier`].
+pub(in crate::execution::interpreter) enum Frontier {
+    /// Every row: one per walk.
+    Walks,
+    /// The first row of each element in one level: the result is the last
+    /// level, so an element must survive in every level it reaches.
+    Level,
+    /// The first row of each element over every body output so far: the
+    /// result is the union of levels, so an element needs one row overall.
+    Visited(BTreeSet<RowDistinctKey>),
+}
+
+impl Frontier {
+    pub(in crate::execution::interpreter) fn new(plan: &exec::ExecRepeatPlan) -> Self {
+        match (plan.frontier, &plan.emit) {
+            (exec::ExecRepeatFrontier::Walks, _) => Self::Walks,
+            (exec::ExecRepeatFrontier::FirstPerElement, ir::RepeatEmitPlan::None) => Self::Level,
+            (
+                exec::ExecRepeatFrontier::FirstPerElement,
+                ir::RepeatEmitPlan::Before
+                | ir::RepeatEmitPlan::After
+                | ir::RepeatEmitPlan::AfterIf { .. }
+                | ir::RepeatEmitPlan::All,
+            ) => Self::Visited(BTreeSet::new()),
+        }
+    }
+
+    /// Keep the rows of one body output, in order.
+    pub(in crate::execution::interpreter) fn keep(
+        &mut self,
+        rows: Vec<ExecutionRow>,
+    ) -> Vec<ExecutionRow> {
+        match self {
+            Self::Walks => rows,
+            Self::Level => {
+                let mut seen = BTreeSet::new();
+                rows.into_iter()
+                    .filter(|row| seen.insert(RowDistinctKey::from(row)))
+                    .collect()
+            }
+            Self::Visited(seen) => rows
+                .into_iter()
+                .filter(|row| seen.insert(RowDistinctKey::from(row)))
+                .collect(),
         }
     }
 }

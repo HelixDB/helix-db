@@ -238,6 +238,7 @@ fn root_repeat_expr(input: logical::LogicalExpr) -> logical::LogicalExpr {
             stop: ir::RepeatStopPlan::MaxDepthOnly,
             emit: ir::RepeatEmitPlan::None,
             max_depth: std::num::NonZeroUsize::new(2).unwrap(),
+            consumer: ir::RepeatConsumerPlan::Rows,
         },
     ))
 }

@@ -57,10 +57,56 @@ fn access_stream_parts(
     }
 }
 
+/// Tell a repeat whose rows reach a first-per-element consumer through
+/// element-wise operators alone that its consumer keeps only the first row
+/// of each element.
+///
+/// `dedup()` keeps the first row of each element and `exists()` asks only
+/// whether a row exists. A filter, membership test, grep or expansion
+/// between the repeat and that consumer maps each row by its element alone
+/// and keeps row order, and a `dedup()` keeps first occurrences, so the
+/// first row the consumer keeps for an element comes from the first row of
+/// the repeat on some element: rows past the first on an element never
+/// reach it.
+pub(in crate::planning::selected::native) fn first_per_element_consumer(
+    input: logical::RootStream,
+) -> logical::RootStream {
+    match input {
+        logical::RootStream::Repeat(repeat) => logical::RootStream::Repeat(Box::new(
+            repeat.with_consumer(ir::RepeatConsumerPlan::FirstPerElement),
+        )),
+        logical::RootStream::Pipeline(pipeline)
+            if matches!(pipeline.input(), logical::RootStream::Repeat(_))
+                && pipeline.ops().iter().all(|op| {
+                    matches!(
+                        op,
+                        logical::StreamPipelineOp::Filter { .. }
+                            | logical::StreamPipelineOp::IndexMembership { .. }
+                            | logical::StreamPipelineOp::Expand { .. }
+                            | logical::StreamPipelineOp::Grep { .. }
+                            | logical::StreamPipelineOp::Distinct
+                    )
+                }) =>
+        {
+            let (input, ops) = pipeline.into_parts();
+            logical::RootStream::Pipeline(Box::new(
+                logical::RootPipeline::new(first_per_element_consumer(input), ops)
+                    .expect("the same operators over a repeat stay canonical"),
+            ))
+        }
+        input => input,
+    }
+}
+
 fn root_pipeline(
     input: logical::RootStream,
     op: logical::StreamPipelineOp,
 ) -> Result<logical::LogicalExpr, error::PlannerError> {
+    let input = if matches!(op, logical::StreamPipelineOp::Distinct) {
+        first_per_element_consumer(input)
+    } else {
+        input
+    };
     let (input, ops) = match input {
         logical::RootStream::Pipeline(pipeline) => {
             let (input, ops) = pipeline.into_parts();

@@ -21,6 +21,7 @@ impl SelectedCascadesPlanner<'_> {
                 stop: repeat.plan().stop.clone(),
                 emit: repeat.plan().emit.clone(),
                 max_depth: repeat.plan().max_depth,
+                consumer: repeat.plan().consumer,
             },
         ))
     }

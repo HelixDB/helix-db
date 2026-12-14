@@ -682,6 +682,7 @@ async fn repeat_before_can_stop_without_starting_body() {
                         emit,
                         stop: ir::RepeatStopPlan::MaxDepthOnly,
                         max_depth: std::num::NonZeroUsize::new(3).unwrap(),
+                        frontier: exec::ExecRepeatFrontier::Walks,
                     },
                 },
                 limit(1),
@@ -997,6 +998,7 @@ async fn bounded_control_flow_matches_complete_execution_at_every_emit_position(
                         emit: emit.clone(),
                         stop,
                         max_depth: std::num::NonZeroUsize::new(3).unwrap(),
+                        frontier: exec::ExecRepeatFrontier::Walks,
                     },
                 });
             }
@@ -1375,6 +1377,7 @@ async fn empty_scalar_inputs_cannot_bypass_row_operator_contracts() {
                     emit: ir::RepeatEmitPlan::Before,
                     stop: ir::RepeatStopPlan::MaxDepthOnly,
                     max_depth: std::num::NonZeroUsize::new(1).unwrap(),
+                    frontier: exec::ExecRepeatFrontier::Walks,
                 },
             },
         ] {
@@ -1543,6 +1546,7 @@ async fn large_repeat_frontier_matches_complete_execution_after_entering_body() 
                         count: std::num::NonZeroUsize::new(1).unwrap(),
                     },
                     max_depth: std::num::NonZeroUsize::new(1).unwrap(),
+                    frontier: exec::ExecRepeatFrontier::Walks,
                 },
             },
             limit(1),

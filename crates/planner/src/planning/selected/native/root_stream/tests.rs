@@ -97,6 +97,7 @@ fn root_stream_expr_admits_root_barrier_contracts() {
             stop: ir::RepeatStopPlan::MaxDepthOnly,
             emit: ir::RepeatEmitPlan::None,
             max_depth: NonZeroUsize::new(2).unwrap(),
+            consumer: ir::RepeatConsumerPlan::Rows,
         },
     )))
     .unwrap();

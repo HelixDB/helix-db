@@ -58,6 +58,33 @@ pub struct RepeatPlan<T = PhysicalOp> {
     pub emit: RepeatEmitPlan,
     /// Positive maximum depth.
     pub max_depth: NonZeroUsize,
+    /// What the repeat's consumer reads of its rows.
+    pub consumer: RepeatConsumerPlan,
+}
+
+/// What a repeat's consumer reads of the rows the repeat produces.
+///
+/// A repeat produces one row per walk, so its rows can repeat an element
+/// many times. A consumer that keeps only the first row of each element
+/// lets the executor drop later rows on an element it has already kept,
+/// bounding each level by the distinct elements instead of the walks.
+///
+/// ```
+/// use helix_planner::ir::RepeatConsumerPlan;
+///
+/// // `repeat(..).dedup()` keeps the first row of each element.
+/// assert_ne!(RepeatConsumerPlan::FirstPerElement, RepeatConsumerPlan::Rows);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepeatConsumerPlan {
+    /// Every row, one per walk, in level order: `count()`, `limit(n)`,
+    /// `path()` and any other consumer that can observe multiplicity.
+    Rows,
+    /// Only the first row of each current element, in first-occurrence
+    /// order, or only whether any row exists: `dedup()` (possibly after
+    /// element-wise filters and expansions) or `exists()`.
+    FirstPerElement,
 }
 
 /// Repeat stop behavior before the hard maximum depth is reached.
@@ -83,6 +110,28 @@ pub enum RepeatStopPlan {
         /// Stop predicate.
         predicate: PredicatePlan,
     },
+}
+
+impl RepeatStopPlan {
+    /// Most body iterations a repeat with this stop and `max_depth` runs:
+    /// `times` when it is set and below `max_depth`, else `max_depth`.
+    ///
+    /// ```
+    /// use std::num::NonZeroUsize;
+    /// use helix_planner::ir::RepeatStopPlan;
+    ///
+    /// let depth = NonZeroUsize::new(5).unwrap();
+    /// let times = |count| RepeatStopPlan::Times { count: NonZeroUsize::new(count).unwrap() };
+    /// assert_eq!(times(3).max_iterations(depth).get(), 3);
+    /// assert_eq!(times(9).max_iterations(depth).get(), 5);
+    /// assert_eq!(RepeatStopPlan::MaxDepthOnly.max_iterations(depth).get(), 5);
+    /// ```
+    pub fn max_iterations(&self, max_depth: NonZeroUsize) -> NonZeroUsize {
+        match self {
+            Self::Times { count } | Self::TimesOrUntil { count, .. } => (*count).min(max_depth),
+            Self::MaxDepthOnly | Self::Until { .. } => max_depth,
+        }
+    }
 }
 
 /// Repeat emit behavior.

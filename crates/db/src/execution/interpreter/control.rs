@@ -1,6 +1,6 @@
 mod branch;
 mod foreach;
-mod repeat;
+pub(super) mod repeat;
 mod support;
 
 #[cfg(test)]

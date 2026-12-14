@@ -824,6 +824,7 @@ mod tests {
                     stop: ir::RepeatStopPlan::MaxDepthOnly,
                     emit: ir::RepeatEmitPlan::None,
                     max_depth: std::num::NonZeroUsize::new(2).unwrap(),
+                    frontier: exec::ExecRepeatFrontier::Walks,
                 },
             },
             exec::ExecOp::ForEach {
