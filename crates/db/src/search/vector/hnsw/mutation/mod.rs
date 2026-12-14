@@ -613,76 +613,6 @@ impl<D: Distance> VectorIndex<D> {
         Ok(None)
     }
 
-    /// Stages one validated insert or upsert in a caller-owned measured write set.
-    ///
-    /// This is the mutation module's coarse insertion boundary. It validates the
-    /// logical vector before staging rows, preserves the deployed item/SimHash
-    /// codecs, and keeps graph repair, entry-candidate updates, metadata changes,
-    /// and cache fencing inside the same caller-owned transaction. A supplied
-    /// layer makes planning deterministic; otherwise the façade's configured
-    /// selector chooses it exactly once.
-    #[allow(
-        dead_code,
-        reason = "retained behind direct legacy and measured lifecycle mutation contracts"
-    )]
-    pub(in crate::search::vector) async fn insert_with_measured_transaction(
-        &self,
-        txn: &MeasuredVectorTransaction<'_>,
-        node_id: NodeId,
-        vector: &[f32],
-        contract: VectorInsertContract,
-        selected_layer: Option<u16>,
-    ) -> Result<(), HelixDbError> {
-        let Some(mut metadata) = self.get_metadata(txn).await? else {
-            return Err(HelixDbError::IndexNotFound(self.name().to_string()));
-        };
-        let semantics = ActiveVectorSemantics::for_distance::<D>().ok_or_else(|| {
-            HelixDbError::Config(format!(
-                "vector distance '{}' has no stable durable semantic identity",
-                D::name()
-            ))
-        })?;
-        let dimension = VectorDimension::try_new(metadata.config.dimension)
-            .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
-        let vector = ValidatedMetricVector::try_new(
-            UnalignedVector::from_slice(vector),
-            semantics.distance_metric(),
-            dimension,
-        )
-        .map_err(HelixDbError::from)?;
-        let upper_connections = metadata.config.m;
-        let connections = match Connections::try_new(upper_connections) {
-            Ok(connections) => connections,
-            Err(error) => return Err(HelixDbError::InvalidVectorConfig(error.into())),
-        };
-        let layer0_connections = match Layer0Connections::try_new(metadata.config.m0, connections) {
-            Ok(connections) => connections,
-            Err(error) => return Err(HelixDbError::InvalidVectorConfig(error.into())),
-        };
-        let doubled_connections = match connections.checked_double() {
-            Ok(connections) => connections,
-            Err(error) => return Err(HelixDbError::InvalidVectorConfig(error.into())),
-        };
-        let layer0_connections = layer0_connections.get().max(doubled_connections.get());
-        let mut mutation_cache =
-            MutationOpCache::with_degree_limits(layer0_connections, upper_connections)?;
-        let result = self
-            .insert_with_mutation_cache(
-                txn,
-                node_id,
-                &vector,
-                contract,
-                selected_layer,
-                &mut metadata,
-                &mut mutation_cache,
-                true,
-            )
-            .await;
-        #[cfg(feature = "bench-internals")]
-        crate::search::vector::record_benchmark_cache_stats(mutation_cache.stats);
-        result
-    }
-
     /// Reuses one generation-qualified build cache across successive entities.
     pub(in crate::search::vector) async fn insert_with_build_session(
         &self,
@@ -1829,44 +1759,6 @@ impl<D: Distance> VectorIndex<D> {
                 .await?;
         }
         Ok(())
-    }
-
-    /// Stages one complete HNSW deletion in a caller-owned measured write set.
-    ///
-    /// Lifecycle catch-up uses this boundary to measure deletion, optional
-    /// replacement insertion, additive applied proof, and delta consumption as
-    /// one indivisible transaction. The method preserves the deployed vector
-    /// keys and row codecs; only ownership of measurement moves to the caller.
-    /// A missing canonical item is treated as corrupt residue, not proof that
-    /// deletion is complete: reverse locators, neighbor references, hot rows,
-    /// SimHash, and entry-candidate state are still removed exhaustively.
-    #[allow(
-        dead_code,
-        reason = "retained behind direct legacy and measured lifecycle mutation contracts"
-    )]
-    pub(crate) async fn stage_delete(
-        &self,
-        txn: &MeasuredVectorTransaction<'_>,
-        node_id: NodeId,
-    ) -> Result<(), HelixDbError> {
-        let Some(mut metadata) = self.get_metadata(txn).await? else {
-            return Err(HelixDbError::IndexNotFound(self.name().to_string()));
-        };
-        let degree_limits = MutationDegreeLimits::try_from_metadata(&metadata)?;
-        let mut mutation_cache = MutationOpCache::<D>::with_degree_limits(
-            degree_limits.layer0.get(),
-            degree_limits.upper.get(),
-        )?;
-        let result = match self
-            .stage_delete_with_metadata(txn, node_id, &mut metadata, &mut mutation_cache)
-            .await
-        {
-            Ok(_) => self.flush_mutation_cache(txn, &mut mutation_cache).await,
-            Err(error) => Err(error),
-        };
-        #[cfg(feature = "bench-internals")]
-        crate::search::vector::record_benchmark_cache_stats(mutation_cache.stats);
-        result
     }
 
     /// Reuses generation-qualified cache state for one builder-owned deletion.
@@ -5380,7 +5272,7 @@ mod tests {
     }
 
     /// Replaying every node's exact vector at its layer, through the session
-    /// that built the graph, a cold session, and a one-off cache, attempts no
+    /// that built the graph, a cold session, and a session per upsert, attempts no
     /// write and leaves the building session's entries as they were.
     #[tokio::test]
     async fn replayed_upserts_stage_no_row_and_leave_the_session_untouched() {

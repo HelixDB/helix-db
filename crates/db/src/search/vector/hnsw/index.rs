@@ -143,7 +143,7 @@ pub(crate) struct VectorIndex<D: Distance> {
 impl<D: Distance> VectorIndex<D> {
     /// Create a new vector index handle
     ///
-    /// This does not create the index in the database. Use `create` for that.
+    /// This does not create the index in the database. Use `stage_create` for that.
     #[cfg(test)]
     pub fn new(name: impl Into<String>) -> Self {
         Self::new_scoped(name, DataScope::LegacyUnscoped)
@@ -151,7 +151,7 @@ impl<D: Distance> VectorIndex<D> {
 
     /// Create a new tenant-scoped vector index handle.
     ///
-    /// This does not create the index in the database. Use `create` for that.
+    /// This does not create the index in the database. Use `stage_create` for that.
     #[cfg(test)]
     pub(crate) fn new_scoped(name: impl Into<String>, tenant_scope: DataScope) -> Self {
         let name = name.into();
@@ -651,27 +651,6 @@ impl<D: Distance> VectorIndex<D> {
     // Index Management
     // =========================================================================
 
-    /// Create a new vector index in the database
-    ///
-    /// # Arguments
-    /// * `txn` - Database transaction
-    /// * `config` - Index configuration including dimension, metric, and HNSW parameters
-    ///
-    /// # Errors
-    /// Returns an error if an index with the same name already exists
-    #[allow(
-        dead_code,
-        reason = "retained as the direct legacy and migration mutation contract"
-    )]
-    pub async fn create(
-        &self,
-        txn: &DbTransaction,
-        config: VectorIndexConfig,
-    ) -> Result<(), HelixDbError> {
-        let txn = MeasuredVectorTransaction::new(txn);
-        self.stage_create(&txn, config).await
-    }
-
     /// Stages current-format empty metadata through a shared measured write set.
     ///
     /// A bounded lifecycle planner uses this when it discovers a physical
@@ -775,48 +754,6 @@ impl<D: Distance> VectorIndex<D> {
     // Vector Operations
     // =========================================================================
 
-    /// Insert a vector into the index
-    ///
-    /// # Arguments
-    /// * `txn` - Database transaction
-    /// * `node_id` - The node ID to associate with this vector
-    /// * `vector` - The vector data (must match index dimension)
-    /// # Errors
-    /// Returns error if:
-    /// - Index does not exist
-    /// - Vector dimension doesn't match index dimension
-    /// - HNSW insertion fails
-    #[allow(
-        dead_code,
-        reason = "retained as the direct legacy and migration mutation contract"
-    )]
-    pub async fn insert(
-        &self,
-        txn: &impl crate::transaction::Mutation,
-        node_id: NodeId,
-        vector: &[f32],
-    ) -> Result<(), HelixDbError> {
-        self.insert_with_contract(txn, node_id, vector, VectorInsertContract::Upsert)
-            .await
-    }
-
-    /// Executes the façade-selected insertion contract in one measured write set.
-    #[allow(
-        dead_code,
-        reason = "retained behind the direct legacy insertion contract"
-    )]
-    async fn insert_with_contract(
-        &self,
-        txn: &impl crate::transaction::Mutation,
-        node_id: NodeId,
-        vector: &[f32],
-        contract: VectorInsertContract,
-    ) -> Result<(), HelixDbError> {
-        self.insert_with_contract_at_layer(txn, node_id, vector, contract, None)
-            .await
-            .map(|_| ())
-    }
-
     /// Stages one builder-exclusive insertion through a reusable planning session.
     pub(crate) async fn stage_known_fresh_at_layer_with_session(
         &self,
@@ -859,28 +796,6 @@ impl<D: Distance> VectorIndex<D> {
             session,
         )
         .await
-    }
-
-    /// Executes insertion through the measured vector-write boundary.
-    #[allow(
-        dead_code,
-        reason = "retained behind the direct legacy insertion contract"
-    )]
-    async fn insert_with_contract_at_layer(
-        &self,
-        txn: &impl crate::transaction::Mutation,
-        node_id: NodeId,
-        vector: &[f32],
-        contract: VectorInsertContract,
-        selected_layer: Option<u16>,
-    ) -> Result<VectorWriteMeasurement, HelixDbError> {
-        let txn = MeasuredVectorTransaction::new(txn);
-        self.insert_with_measured_transaction(&txn, node_id, vector, contract, selected_layer)
-            .await?;
-        match txn.measurement() {
-            Ok(measurement) => Ok(measurement),
-            Err(error) => Err(HelixDbError::InvariantViolation(error.to_string())),
-        }
     }
 
     // =========================================================================
@@ -1125,30 +1040,6 @@ impl<D: Distance> VectorIndex<D> {
         self.memory_access
             .read_upper_neighbors(txn, &self.rows, layer, node_id)
             .await
-    }
-
-    /// Delete a vector from the index
-    ///
-    /// # Arguments
-    /// * `txn` - Database transaction
-    /// * `node_id` - The node ID whose vector should be removed
-    /// # Algorithm
-    /// Implements Algorithm 2 from LSM-VEC paper:
-    /// 1. For each layer where node exists in memory (layers 1+):
-    ///    - Get neighbors of node
-    ///    - Remove bidirectional edges
-    ///    - Collect candidates from neighbors' neighbors
-    ///    - Relink each neighbor to new connections
-    /// 2. For disk layer (layer 0):
-    ///    - Same relinking process
-    /// 3. Remove vector data and update metadata
-    #[allow(
-        dead_code,
-        reason = "retained as the direct legacy and migration mutation contract"
-    )]
-    pub async fn delete(&self, txn: &DbTransaction, node_id: NodeId) -> Result<(), HelixDbError> {
-        let txn = MeasuredVectorTransaction::new(txn);
-        self.stage_delete(&txn, node_id).await
     }
 
     #[inline]
