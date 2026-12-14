@@ -174,5 +174,30 @@ mod tests {
                 ..
             }
         ));
+        // Both index directions tie-break by ascending ID, so `[age desc,
+        // $id asc]` rewrites exactly as `[age desc]` does.
+        let desc_age_ascending_id = ir::OrderKeys::with_ascending_id_ties(ir::OrderKey {
+            property: name("age"),
+            order: helix_ast::traversal::Order::Desc,
+        });
+        assert!(matches!(
+            matchable_range_direction_source(
+                node_range_source("age", helix_ast::index::RangeIndexDirection::Asc).as_ref(),
+                &desc_age_ascending_id,
+            ),
+            contracts::RangeDirectionRewriteMatch::Matched {
+                direction: helix_ast::index::RangeIndexDirection::Desc,
+                ..
+            }
+        ));
+        assert_eq!(
+            matchable_range_direction_source(
+                node_range_source("age", helix_ast::index::RangeIndexDirection::Desc).as_ref(),
+                &desc_age_ascending_id,
+            ),
+            contracts::RangeDirectionRewriteMatch::NotApplicable(
+                contracts::RangeDirectionRewriteRejection::AlreadySatisfied
+            )
+        );
     }
 }

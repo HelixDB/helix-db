@@ -2,9 +2,7 @@
 
 use super::super::super::contract::AccessPhysicalContract;
 use super::super::super::{
-    delivered::{
-        access_delivered_close, access_delivered_with, with_key_locality, with_ordering,
-    },
+    delivered::{access_delivered_close, access_delivered_with, with_key_locality, with_ordering},
     estimates::{
         equality_index_rows, search_cardinality, search_estimated_rows, stats_rows,
         unique_equality_rows,

@@ -234,10 +234,7 @@ fn value_then_ascending_id_order_is_served_by_either_range_direction() {
                             if matches!(limited.limit(), crate::exec::ExecAccessLimit::Static(limit) if limit.get() == bound)),
                         "{physical:?}/{order:?}: {plan:#?}"
                     ),
-                    None => assert!(
-                        !matches!(access, ExecAccessPlan::Limited(_)),
-                        "{plan:#?}"
-                    ),
+                    None => assert!(!matches!(access, ExecAccessPlan::Limited(_)), "{plan:#?}"),
                 }
                 let iteration = match unwrapped_first_exec_access(&plan) {
                     ExecAccessPlan::Node(ExecNodeAccessPlan::RangeIndex { iteration, .. })
@@ -268,7 +265,11 @@ fn orders_the_range_index_cannot_deliver_keep_their_sort() {
         vec![("age", Order::Asc), ("$id", Order::Desc)],
         vec![("age", Order::Desc), ("$id", Order::Desc)],
         vec![("age", Order::Asc), ("name", Order::Asc)],
-        vec![("age", Order::Asc), ("$id", Order::Asc), ("name", Order::Asc)],
+        vec![
+            ("age", Order::Asc),
+            ("$id", Order::Asc),
+            ("name", Order::Asc),
+        ],
         vec![("$id", Order::Asc), ("age", Order::Asc)],
         vec![("name", Order::Asc), ("$id", Order::Asc)],
     ] {
