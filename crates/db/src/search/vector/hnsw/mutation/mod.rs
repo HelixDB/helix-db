@@ -645,7 +645,7 @@ impl<D: Distance> VectorIndex<D> {
         let dimension = VectorDimension::try_new(metadata.config.dimension)
             .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
         let vector = ValidatedMetricVector::try_new(
-            UnalignedVector::<D::VectorCodec>::from_slice(vector),
+            UnalignedVector::from_slice(vector),
             semantics.distance_metric(),
             dimension,
         )
@@ -705,7 +705,7 @@ impl<D: Distance> VectorIndex<D> {
         let dimension = VectorDimension::try_new(metadata.config.dimension)
             .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
         let vector = ValidatedMetricVector::try_new(
-            UnalignedVector::<D::VectorCodec>::from_slice(vector),
+            UnalignedVector::from_slice(vector),
             semantics.distance_metric(),
             dimension,
         )
@@ -772,7 +772,7 @@ impl<D: Distance> VectorIndex<D> {
         &self,
         txn: &MeasuredVectorTransaction<'_>,
         node_id: NodeId,
-        vector: &ValidatedMetricVector<'_, D::VectorCodec>,
+        vector: &ValidatedMetricVector<'_>,
         contract: VectorInsertContract,
         selected_layer: Option<u16>,
         metadata: &mut VectorIndexMetadata,
@@ -5505,7 +5505,7 @@ mod tests {
             let stored = index.get_item(upserted.as_ref(), node_id).await.unwrap();
             assert_eq!(
                 stored.unwrap().vector.as_bytes(),
-                UnalignedVector::<f32>::from_slice(&vector).as_bytes()
+                UnalignedVector::from_slice(&vector).as_bytes()
             );
         }
     }

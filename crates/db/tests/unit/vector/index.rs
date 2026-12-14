@@ -36,19 +36,18 @@ enum UnboundDistance {}
 
 impl Distance for UnboundDistance {
     type Header = ();
-    type VectorCodec = f32;
 
     fn name() -> &'static str {
         "production-unbound-index-distance"
     }
 
-    fn new_header(_vector: &UnalignedVector<Self::VectorCodec>) -> Self::Header {}
+    fn new_header(_vector: &UnalignedVector) -> Self::Header {}
 
     fn distance(_p: &Item<Self>, _q: &Item<Self>) -> f32 {
         0.0
     }
 
-    fn norm_no_header(_vector: &UnalignedVector<Self::VectorCodec>) -> f32 {
+    fn norm_no_header(_vector: &UnalignedVector) -> f32 {
         0.0
     }
 }

@@ -463,7 +463,7 @@ async fn bounded_one_off_run<D: Distance>() -> [usize; 2] {
             };
             let semantics = ActiveVectorSemantics::for_distance::<D>().unwrap();
             let vector = ValidatedMetricVector::try_new(
-                UnalignedVector::<D::VectorCodec>::from_slice(&point),
+                UnalignedVector::from_slice(&point),
                 semantics.distance_metric(),
                 VectorDimension::try_new(2).unwrap(),
             )

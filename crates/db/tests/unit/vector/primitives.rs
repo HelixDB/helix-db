@@ -13,94 +13,27 @@ use super::hnsw::{model, randomness};
 use super::*;
 use crate::encoding::v2::values::indexes::vector::{ActiveScoreSemantic, VectorEntityKind};
 
-/// Process-local invalid codec used only to exercise generic decoder defenses.
-///
-/// No durable semantics map to this marker, and it is never encoded or stored.
+/// Distance with no durable semantics, used to reach the decoder branch for
+/// unbound distances. It is never encoded or stored.
 #[derive(Debug, Clone)]
-struct InvalidWordCodec<const WORD_SIZE: usize>;
+enum UnboundDistance {}
 
-impl<const WORD_SIZE: usize> unaligned_vector::UnalignedVectorCodec
-    for InvalidWordCodec<WORD_SIZE>
-{
-    fn from_bytes(
-        bytes: &[u8],
-    ) -> Result<Cow<'_, unaligned_vector::UnalignedVector<Self>>, unaligned_vector::SizeMismatch>
-    {
-        Ok(Cow::Borrowed(
-            unaligned_vector::UnalignedVector::from_bytes_unchecked(bytes),
-        ))
-    }
+impl crate::search::vector::distance::sealed::Sealed for UnboundDistance {}
 
-    fn from_slice(slice: &[f32]) -> Cow<'_, unaligned_vector::UnalignedVector<Self>> {
-        Cow::Borrowed(unaligned_vector::UnalignedVector::from_bytes_unchecked(
-            bytemuck::cast_slice(slice),
-        ))
-    }
-
-    fn from_vec(vec: Vec<f32>) -> Cow<'static, unaligned_vector::UnalignedVector<Self>> {
-        Cow::Owned(bytemuck::cast_slice(&vec).to_vec())
-    }
-
-    fn to_vec(vec: &unaligned_vector::UnalignedVector<Self>) -> Vec<f32> {
-        Self::iter(vec).collect()
-    }
-
-    fn iter(
-        vec: &unaligned_vector::UnalignedVector<Self>,
-    ) -> impl ExactSizeIterator<Item = f32> + '_ {
-        const F32_BYTES: usize = core::mem::size_of::<f32>();
-
-        vec.as_bytes()
-            .as_chunks::<F32_BYTES>()
-            .0
-            .iter()
-            .map(|bytes| f32::from_ne_bytes(*bytes))
-    }
-
-    fn len(vec: &unaligned_vector::UnalignedVector<Self>) -> usize {
-        vec.as_bytes().len() / core::mem::size_of::<f32>()
-    }
-
-    fn is_zero(vec: &unaligned_vector::UnalignedVector<Self>) -> bool {
-        Self::iter(vec).all(|value| value == 0.0)
-    }
-
-    fn word_size() -> usize {
-        WORD_SIZE
-    }
-
-    fn compute_simhash(
-        vec: &unaligned_vector::UnalignedVector<Self>,
-        hasher: &unaligned_vector::SimHasher,
-    ) -> Result<unaligned_vector::SimHash, unaligned_vector::SimHashError> {
-        hasher.hash_from_iter(Self::iter(vec))
-    }
-}
-
-/// Non-bindable distance wrapper for an intentionally invalid codec contract.
-#[derive(Debug, Clone)]
-enum InvalidWordDistance<const WORD_SIZE: usize> {}
-
-impl<const WORD_SIZE: usize> crate::search::vector::distance::sealed::Sealed
-    for InvalidWordDistance<WORD_SIZE>
-{
-}
-
-impl<const WORD_SIZE: usize> Distance for InvalidWordDistance<WORD_SIZE> {
+impl Distance for UnboundDistance {
     type Header = ();
-    type VectorCodec = InvalidWordCodec<WORD_SIZE>;
 
     fn name() -> &'static str {
-        "production-invalid-word-codec"
+        "production-unbound-distance"
     }
 
-    fn new_header(_vector: &unaligned_vector::UnalignedVector<Self::VectorCodec>) -> Self::Header {}
+    fn new_header(_vector: &unaligned_vector::UnalignedVector) -> Self::Header {}
 
     fn distance(_p: &Item<Self>, _q: &Item<Self>) -> f32 {
         0.0
     }
 
-    fn norm_no_header(_vector: &unaligned_vector::UnalignedVector<Self::VectorCodec>) -> f32 {
+    fn norm_no_header(_vector: &unaligned_vector::UnalignedVector) -> f32 {
         0.0
     }
 }
@@ -157,24 +90,12 @@ fn item_decoder_contracts() {
         Err(VectorItemDecodeError::HeaderMismatch)
     ));
 
-    assert!(matches!(
-        decode_item_borrowed::<InvalidWordDistance<0>>(&[], dimension),
-        Err(VectorItemDecodeError::ZeroCodecWordSize)
-    ));
-    assert!(matches!(
-        decode_item_borrowed::<InvalidWordDistance<{ usize::MAX }>>(
-            &[],
-            VectorDimension::try_new(usize::MAX).unwrap(),
-        ),
-        Err(VectorItemDecodeError::DimensionArithmeticOverflow)
-    ));
-
     let unbound_values = [1.0_f32, 2.0, 3.0];
     let unbound_bytes = bytemuck::cast_slice(&unbound_values);
-    assert!(decode_item_borrowed::<InvalidWordDistance<1>>(unbound_bytes, dimension).is_ok());
+    assert!(decode_item_borrowed::<UnboundDistance>(unbound_bytes, dimension).is_ok());
     let unbound_non_finite = [1.0_f32, f32::NAN, 3.0];
     assert!(matches!(
-        decode_item_borrowed::<InvalidWordDistance<1>>(
+        decode_item_borrowed::<UnboundDistance>(
             bytemuck::cast_slice(&unbound_non_finite),
             dimension,
         ),
@@ -216,13 +137,9 @@ fn simhash_byte_view_contracts() {
     let hasher = unaligned_vector::SimHasher::new_with_seed(values.len(), 42);
     let expected = hasher.hash_from_slice(&values).unwrap();
 
-    let aligned = unaligned_vector::UnalignedVector::<f32>::from_slice(&values);
+    let aligned = unaligned_vector::UnalignedVector::from_slice(&values);
     assert!(bytemuck::try_cast_slice::<u8, f32>(aligned.as_bytes()).is_ok());
-    assert_eq!(
-        <f32 as unaligned_vector::UnalignedVectorCodec>::compute_simhash(&aligned, &hasher)
-            .unwrap(),
-        expected
-    );
+    assert_eq!(aligned.compute_simhash(&hasher).unwrap(), expected);
 
     let value_bytes = core::mem::size_of_val(&values);
     let mut storage = Vec::with_capacity(core::mem::align_of::<f32>() + value_bytes);
@@ -234,12 +151,8 @@ fn simhash_byte_view_contracts() {
     storage.extend(values.iter().flat_map(|value| value.to_ne_bytes()));
     let payload = &storage[storage.len() - value_bytes..storage.len()];
     assert!(bytemuck::try_cast_slice::<u8, f32>(payload).is_err());
-    let unaligned = unaligned_vector::UnalignedVector::<f32>::from_bytes(payload).unwrap();
-    assert_eq!(
-        <f32 as unaligned_vector::UnalignedVectorCodec>::compute_simhash(&unaligned, &hasher)
-            .unwrap(),
-        expected
-    );
+    let unaligned = unaligned_vector::UnalignedVector::from_bytes(payload).unwrap();
+    assert_eq!(unaligned.compute_simhash(&hasher).unwrap(), expected);
 
     assert_eq!(
         hasher.hash_from_repeated_iter(|| values[..values.len() - 1].iter().copied()),
@@ -266,7 +179,7 @@ fn simhash_byte_view_contracts() {
     );
 }
 
-/// Exercises every active primitive boundary without creating an alternate codec.
+/// Exercises every active primitive boundary.
 #[test]
 fn active_primitive_contracts() {
     let item = Item::<distance::Cosine>::new(vec![3.0, 4.0]);
@@ -352,51 +265,45 @@ fn active_primitive_contracts() {
     ));
 
     let invalid_bytes = [0_u8; 3];
-    let error = unaligned_vector::UnalignedVector::<f32>::from_bytes(&invalid_bytes).unwrap_err();
+    let error = unaligned_vector::UnalignedVector::from_bytes(&invalid_bytes).unwrap_err();
     assert!(error.to_string().contains("3 too many bytes"));
 
-    let empty = unaligned_vector::UnalignedVector::<f32>::from_slice(&[]);
+    let empty = unaligned_vector::UnalignedVector::from_slice(&[]);
     assert!(matches!(empty, Cow::Borrowed(_)));
     assert!(empty.is_empty());
     assert!(empty.is_zero());
 
-    let borrowed = unaligned_vector::UnalignedVector::<f32>::from_slice(&[1.0, 2.0, 3.0]);
+    let borrowed = unaligned_vector::UnalignedVector::from_slice(&[1.0, 2.0, 3.0]);
     assert!(matches!(borrowed, Cow::Borrowed(_)));
     assert_eq!(borrowed.len(), 3);
     assert_eq!(borrowed.iter().collect::<Vec<_>>(), [1.0, 2.0, 3.0]);
     assert_eq!(borrowed.to_vec(), [1.0, 2.0, 3.0]);
     assert!(!borrowed.is_zero());
-    assert_eq!(
-        <f32 as unaligned_vector::UnalignedVectorCodec>::word_size(),
-        1
-    );
     assert_eq!(format!("{borrowed:?}"), "[1.0000, 2.0000, 3.0000]");
 
-    let owned = unaligned_vector::UnalignedVector::<f32>::from_vec(vec![4.0, 5.0]);
+    let owned = unaligned_vector::UnalignedVector::from_vec(vec![4.0, 5.0]);
     assert!(matches!(owned, Cow::Owned(_)));
     assert_eq!(owned.to_vec(), [4.0, 5.0]);
 
     let bytes = borrowed.as_bytes().to_vec();
-    let rebound: &unaligned_vector::UnalignedVector<f32> = bytes.borrow();
+    let rebound: &unaligned_vector::UnalignedVector = bytes.borrow();
     assert_eq!(rebound.as_ptr(), bytes.as_ptr());
     assert_eq!(rebound.to_owned(), bytes);
 
     let mut zero_tail = vec![1.0; 10];
     zero_tail.extend([0.0, 0.0]);
-    let zero_tail = unaligned_vector::UnalignedVector::<f32>::from_vec(zero_tail);
+    let zero_tail = unaligned_vector::UnalignedVector::from_vec(zero_tail);
     assert!(format!("{:?}", &*zero_tail).contains("0.0, ..."));
-    let other_tail = unaligned_vector::UnalignedVector::<f32>::from_vec(vec![1.0; 12]);
+    let other_tail = unaligned_vector::UnalignedVector::from_vec(vec![1.0; 12]);
     assert!(format!("{:?}", &*other_tail).contains("other ..."));
 
     let hasher = unaligned_vector::SimHasher::new_with_seed(3, 42);
     assert_eq!(hasher.dimension(), 3);
     assert_eq!(hasher.hyperplanes().len(), 64 * 3);
     let from_slice = hasher.hash_from_slice(&[1.0, 2.0, 3.0]).unwrap();
-    let from_iter = hasher.hash_from_iter([1.0, 2.0, 3.0]).unwrap();
-    assert_eq!(from_slice, from_iter);
-    assert_eq!(from_slice.collision_count(&from_iter), 64);
-    assert_eq!(from_slice.hamming_distance(&from_iter), 0);
-    assert!(from_slice.passes_threshold(&from_iter, 64));
+    assert_eq!(from_slice.collision_count(&from_slice), 64);
+    assert_eq!(from_slice.hamming_distance(&from_slice), 0);
+    assert!(from_slice.passes_threshold(&from_slice, 64));
     assert_eq!(
         unaligned_vector::SimHash::from_bytes(&from_slice.to_bytes()).unwrap(),
         from_slice
@@ -409,26 +316,15 @@ fn active_primitive_contracts() {
         })
     ));
     assert!(matches!(
-        hasher.hash_from_iter([1.0, 2.0]),
-        Err(unaligned_vector::SimHashError::DimensionMismatch {
-            expected: 3,
-            actual: 2
-        })
-    ));
-    assert!(matches!(
         hasher.hash_from_slice(&[1.0, 2.0]),
         Err(unaligned_vector::SimHashError::DimensionMismatch {
             expected: 3,
             actual: 2
         })
     ));
-    assert_eq!(
-        <f32 as unaligned_vector::UnalignedVectorCodec>::compute_simhash(&borrowed, &hasher)
-            .unwrap(),
-        from_slice
-    );
+    assert_eq!(borrowed.compute_simhash(&hasher).unwrap(), from_slice);
     assert!(matches!(
-        <f32 as unaligned_vector::UnalignedVectorCodec>::compute_simhash(&owned, &hasher),
+        owned.compute_simhash(&hasher),
         Err(unaligned_vector::SimHashError::DimensionMismatch {
             expected: 3,
             actual: 2

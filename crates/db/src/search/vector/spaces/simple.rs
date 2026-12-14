@@ -109,7 +109,7 @@ pub(crate) fn is_forced_scalar_kernel() -> bool {
 }
 
 #[inline(always)]
-pub fn euclidean_distance(u: &UnalignedVector<f32>, v: &UnalignedVector<f32>) -> f32 {
+pub fn euclidean_distance(u: &UnalignedVector, v: &UnalignedVector) -> f32 {
     let pair = SameDimensionPair::try_new(u, v)
         .unwrap_or_else(|error| panic!("euclidean distance input is invalid: {error}"));
     #[cfg(feature = "force-vector-scalar-kernel")]
@@ -137,14 +137,14 @@ pub fn euclidean_distance(u: &UnalignedVector<f32>, v: &UnalignedVector<f32>) ->
 
 // Don't use dot-product: avoid catastrophic cancellation in
 // https://github.com/spotify/annoy/issues/314.
-pub fn euclidean_distance_non_optimized(u: &UnalignedVector<f32>, v: &UnalignedVector<f32>) -> f32 {
+pub fn euclidean_distance_non_optimized(u: &UnalignedVector, v: &UnalignedVector) -> f32 {
     let pair = SameDimensionPair::try_new(u, v)
         .unwrap_or_else(|error| panic!("euclidean distance input is invalid: {error}"));
     euclidean_distance_scalar(pair)
 }
 
 #[inline(always)]
-pub fn dot_product(u: &UnalignedVector<f32>, v: &UnalignedVector<f32>) -> f32 {
+pub fn dot_product(u: &UnalignedVector, v: &UnalignedVector) -> f32 {
     let pair = SameDimensionPair::try_new(u, v)
         .unwrap_or_else(|error| panic!("dot product input is invalid: {error}"));
     #[cfg(feature = "force-vector-scalar-kernel")]
@@ -168,7 +168,7 @@ pub fn dot_product(u: &UnalignedVector<f32>, v: &UnalignedVector<f32>) -> f32 {
     }
 }
 #[inline(always)]
-pub fn dot_product_non_optimized(u: &UnalignedVector<f32>, v: &UnalignedVector<f32>) -> f32 {
+pub fn dot_product_non_optimized(u: &UnalignedVector, v: &UnalignedVector) -> f32 {
     let pair = SameDimensionPair::try_new(u, v)
         .unwrap_or_else(|error| panic!("dot product input is invalid: {error}"));
     dot_product_scalar(pair)
@@ -194,7 +194,7 @@ pub fn dot_product_non_optimized(u: &UnalignedVector<f32>, v: &UnalignedVector<f
 /// assert_eq!(squared_l2_norm(&UnalignedVector::from_slice(&[])).to_bits(), 0);
 /// ```
 #[inline(always)]
-pub fn squared_l2_norm(vector: &UnalignedVector<f32>) -> f64 {
+pub fn squared_l2_norm(vector: &UnalignedVector) -> f64 {
     #[cfg(feature = "force-vector-scalar-kernel")]
     {
         squared_l2_norm_scalar(vector)
@@ -224,7 +224,7 @@ pub fn squared_l2_norm(vector: &UnalignedVector<f32>) -> f64 {
 ///
 /// Folds from `+0.0` rather than using `Sum`, which starts from `-0.0`, so an
 /// empty vector yields `+0.0` like the SIMD kernels.
-pub(super) fn squared_l2_norm_scalar(vector: &UnalignedVector<f32>) -> f64 {
+pub(super) fn squared_l2_norm_scalar(vector: &UnalignedVector) -> f64 {
     vector.iter().fold(0.0, |sum, component| {
         let component = f64::from(component);
         sum + component * component
@@ -232,7 +232,7 @@ pub(super) fn squared_l2_norm_scalar(vector: &UnalignedVector<f32>) -> f64 {
 }
 
 /// Return the Manhattan distance after proving both inputs have one non-zero dimension.
-pub(crate) fn manhattan_distance(u: &UnalignedVector<f32>, v: &UnalignedVector<f32>) -> f32 {
+pub(crate) fn manhattan_distance(u: &UnalignedVector, v: &UnalignedVector) -> f32 {
     let pair = SameDimensionPair::try_new(u, v)
         .unwrap_or_else(|error| panic!("Manhattan distance input is invalid: {error}"));
     let mut left = pair.left().values().iter();
@@ -320,8 +320,8 @@ mod tests {
                     continue;
                 }
 
-                let left = UnalignedVector::<f32>::from_vec(vec![1.0; left_len]);
-                let right = UnalignedVector::<f32>::from_vec(vec![1.0; right_len]);
+                let left = UnalignedVector::from_vec(vec![1.0; left_len]);
+                let right = UnalignedVector::from_vec(vec![1.0; right_len]);
                 assert!(std::panic::catch_unwind(|| euclidean_distance(&left, &right)).is_err());
                 assert!(std::panic::catch_unwind(|| dot_product(&left, &right)).is_err());
                 assert!(std::panic::catch_unwind(|| {

@@ -7,10 +7,7 @@ use std::fmt;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::search::vector::{
-    item::Item,
-    unaligned_vector::{UnalignedVector, UnalignedVectorCodec},
-};
+use crate::search::vector::{item::Item, unaligned_vector::UnalignedVector};
 
 pub mod cosine;
 pub mod euclidean;
@@ -43,12 +40,11 @@ impl sealed::Sealed for Manhattan {}
 pub trait Distance: sealed::Sealed + Send + Sync + Sized + Clone + fmt::Debug + 'static {
     /// A header structure with informations related to the
     type Header: Pod + Zeroable + fmt::Debug + Send + Sync;
-    type VectorCodec: UnalignedVectorCodec;
 
     /// The name of the distance, used to identify it in errors.
     fn name() -> &'static str;
 
-    fn new_header(vector: &UnalignedVector<Self::VectorCodec>) -> Self::Header;
+    fn new_header(vector: &UnalignedVector) -> Self::Header;
 
     /// Returns a non-normalized distance.
     fn distance(p: &Item<Self>, q: &Item<Self>) -> f32;
@@ -57,7 +53,7 @@ pub trait Distance: sealed::Sealed + Send + Sync + Sized + Clone + fmt::Debug + 
         Self::norm_no_header(&item.vector)
     }
 
-    fn norm_no_header(v: &UnalignedVector<Self::VectorCodec>) -> f32;
+    fn norm_no_header(v: &UnalignedVector) -> f32;
 }
 
 #[cfg(test)]

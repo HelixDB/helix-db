@@ -17,7 +17,7 @@ const NORM_TOLERANCE_PER_COMPONENT: f64 = 8.0 * f64::EPSILON;
 /// This is the reference norm: its rounded value is stored in every cosine row
 /// header and re-derived on decode, so [`Cosine::norm_no_header`] must return
 /// exactly `scaled_l2_norm(v).min(f64::from(f32::MAX)) as f32` for every input.
-fn scaled_l2_norm(vector: &UnalignedVector<f32>) -> f64 {
+fn scaled_l2_norm(vector: &UnalignedVector) -> f64 {
     let mut scale = 0.0f64;
     let mut scaled_sum = 1.0f64;
 
@@ -83,7 +83,7 @@ fn scaled_l2_norm(vector: &UnalignedVector<f32>) -> f64 {
 /// Non-finite input yields a non-finite `fast` and is rejected rather than
 /// reasoned about. A zero vector gives `fast = tolerance = +0.0`, matching the
 /// reference's `+0.0`.
-fn fast_norm(vector: &UnalignedVector<f32>) -> Option<f32> {
+fn fast_norm(vector: &UnalignedVector) -> Option<f32> {
     let clamp_to_f32 = |norm: f64| norm.min(f64::from(f32::MAX)) as f32;
     let fast = simple::squared_l2_norm(vector).sqrt();
     let tolerance = fast * (vector.len() as f64 + 1.0) * NORM_TOLERANCE_PER_COMPONENT;
@@ -93,7 +93,7 @@ fn fast_norm(vector: &UnalignedVector<f32>) -> Option<f32> {
 }
 
 /// Computes the fallback cosine score in f64 when the f32 fast path is unsafe.
-fn stable_half_cosine(p: &UnalignedVector<f32>, q: &UnalignedVector<f32>) -> f32 {
+fn stable_half_cosine(p: &UnalignedVector, q: &UnalignedVector) -> f32 {
     assert_eq!(
         p.len(),
         q.len(),
@@ -137,13 +137,12 @@ impl fmt::Debug for NodeHeaderCosine {
 
 impl Distance for Cosine {
     type Header = NodeHeaderCosine;
-    type VectorCodec = f32;
 
     fn name() -> &'static str {
         "cosine"
     }
 
-    fn new_header(vector: &UnalignedVector<Self::VectorCodec>) -> Self::Header {
+    fn new_header(vector: &UnalignedVector) -> Self::Header {
         NodeHeaderCosine {
             norm: Self::norm_no_header(vector),
         }
@@ -190,7 +189,7 @@ impl Distance for Cosine {
     /// let huge = UnalignedVector::from_slice(&[f32::MAX, f32::MAX]);
     /// assert_eq!(Cosine::norm_no_header(&huge), f32::MAX);
     /// ```
-    fn norm_no_header(v: &UnalignedVector<Self::VectorCodec>) -> f32 {
+    fn norm_no_header(v: &UnalignedVector) -> f32 {
         fast_norm(v).unwrap_or_else(|| scaled_l2_norm(v).min(f64::from(f32::MAX)) as f32)
     }
 }
@@ -202,7 +201,7 @@ mod tests {
     use proptest::prelude::*;
 
     /// The pre-vectorisation norm, whose bits every stored header holds.
-    fn reference_norm(vector: &UnalignedVector<f32>) -> f32 {
+    fn reference_norm(vector: &UnalignedVector) -> f32 {
         scaled_l2_norm(vector).min(f64::from(f32::MAX)) as f32
     }
 
@@ -528,7 +527,7 @@ mod tests {
                 .map(|_| UnalignedVector::from_vec(rng.vector(dimension)))
                 .collect::<Vec<_>>();
             let rounds = 200;
-            let time = |norm: &dyn Fn(&UnalignedVector<f32>) -> f32| {
+            let time = |norm: &dyn Fn(&UnalignedVector) -> f32| {
                 let started = Instant::now();
                 for _ in 0..rounds {
                     for vector in &vectors {

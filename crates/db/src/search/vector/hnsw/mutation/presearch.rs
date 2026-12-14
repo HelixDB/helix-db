@@ -866,7 +866,7 @@ impl<D: Distance> WorkerContext<D> {
         let dimension = VectorDimension::try_new(self.metadata.config.dimension)
             .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
         let vector = ValidatedMetricVector::try_new(
-            UnalignedVector::<D::VectorCodec>::from_slice(&job.vector),
+            UnalignedVector::from_slice(&job.vector),
             self.semantics.distance_metric(),
             dimension,
         )

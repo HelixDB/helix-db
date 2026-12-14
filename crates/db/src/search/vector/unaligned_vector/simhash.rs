@@ -180,37 +180,9 @@ impl SimHasher {
         self.dimension
     }
 
-    /// Computes a SimHash from an exact-size iterator of `f32` values.
-    ///
-    /// This is the core hashing function. For each of the 64 hyperplanes,
-    /// it computes the dot product with the vector and sets the corresponding
-    /// bit to 1 if positive, 0 if negative. Prefer [`Self::hash_from_slice`]
-    /// when the caller already owns a contiguous vector to avoid collecting.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SimHashError::DimensionMismatch`] when the iterator length does
-    /// not match the descriptor-bound dimension of this hasher.
-    pub fn hash_from_iter<I>(&self, vector: I) -> Result<SimHash, SimHashError>
-    where
-        I: IntoIterator<Item = f32>,
-        I::IntoIter: ExactSizeIterator,
-    {
-        let iter = vector.into_iter();
-        if iter.len() != self.dimension {
-            return Err(SimHashError::DimensionMismatch {
-                expected: self.dimension,
-                actual: iter.len(),
-            });
-        }
-
-        let vector_slice: Vec<f32> = iter.collect();
-        self.hash_from_slice(&vector_slice)
-    }
-
     /// Computes a SimHash from a source that can recreate the same iterator.
     ///
-    /// Byte-backed codecs use this path when their stored payload is not
+    /// Byte-backed vectors use this path when their stored payload is not
     /// aligned for a native `f32` slice. Recreating the iterator for each
     /// hyperplane preserves the plane-major accumulation order of
     /// [`Self::hash_from_slice`] without allocating a temporary vector.
@@ -253,8 +225,9 @@ impl SimHasher {
 
     /// Computes a SimHash from a contiguous slice of `f32` values.
     ///
-    /// This is more efficient than [`Self::hash_from_iter`] when the vector is
-    /// already contiguous because it avoids an intermediate allocation.
+    /// This is the core hashing function. For each of the 64 hyperplanes,
+    /// it computes the dot product with the vector and sets the corresponding
+    /// bit to 1 if positive, 0 if negative.
     ///
     /// # Errors
     ///
