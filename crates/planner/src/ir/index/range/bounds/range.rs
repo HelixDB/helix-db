@@ -214,6 +214,37 @@ impl IndexRange {
         }
     }
 
+    /// Whether no value can lie in both ranges: every bound is a literal and
+    /// the bounds cannot be combined, because they are inverted or of types
+    /// no value compares with at once. Dynamic bounds are never proven
+    /// disjoint.
+    ///
+    /// ```
+    /// use helix_ast::value::PropertyValue;
+    /// use helix_planner::ir::{IndexBound, IndexRange, RangeIndexValue};
+    ///
+    /// let literal = |value: PropertyValue| {
+    ///     IndexBound::Exclusive(RangeIndexValue::literal(value).unwrap())
+    /// };
+    /// let above_five = IndexRange::Lower { lower: literal(5.into()) };
+    ///
+    /// assert!(above_five.proven_disjoint(&IndexRange::Upper { upper: literal(3.into()) }));
+    /// assert!(above_five.proven_disjoint(&IndexRange::Upper { upper: literal("x".into()) }));
+    /// assert!(!above_five.proven_disjoint(&IndexRange::Upper { upper: literal(9.into()) }));
+    /// assert!(!above_five.proven_disjoint(&IndexRange::Upper {
+    ///     upper: IndexBound::Exclusive(RangeIndexValue::param("to").unwrap()),
+    /// }));
+    /// ```
+    pub fn proven_disjoint(&self, other: &Self) -> bool {
+        let literal = |range: &Self| {
+            [range.lower_bound(), range.upper_bound()]
+                .into_iter()
+                .flatten()
+                .all(|bound| bound.literal_endpoint().is_some())
+        };
+        literal(self) && literal(other) && self.intersect(other).is_none()
+    }
+
     fn lower_bound(&self) -> Option<&bound::IndexBound> {
         match self {
             Self::Lower { lower } => Some(lower),

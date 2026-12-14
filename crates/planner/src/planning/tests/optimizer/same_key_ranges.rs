@@ -251,6 +251,43 @@ fn chained_where_steps_merge_into_the_source_range() {
         "{:#?}",
         plan.steps()
     );
+    // A descending order reverses the merged scan.
+    let plan = executable_traversal(
+        g().n_with_label_where("Post", Predicate::gte("createdAt", 100))
+            .where_(Predicate::lt("createdAt", 110))
+            .order_by("createdAt", Order::Desc)
+            .limit(10)
+            .values(vec!["createdAt"]),
+        ctx(indexes()),
+    );
+    assert_eq!(
+        ranges(&plan, "createdAt"),
+        vec![between(literal(100, true), literal(110, false))],
+        "{:#?}",
+        plan.steps()
+    );
+    // Chained bounds no value satisfies read nothing.
+    for (lower, upper) in [
+        (Predicate::gt("createdAt", 5), Predicate::lt("createdAt", 3)),
+        (
+            Predicate::gt("createdAt", 5),
+            Predicate::lt("createdAt", "x"),
+        ),
+    ] {
+        let plan = executable_traversal(
+            g().n_with_label_where("Post", lower.clone())
+                .where_(upper.clone())
+                .limit(10)
+                .values(vec!["createdAt"]),
+            ctx(indexes()),
+        );
+        assert_eq!(
+            ranges(&plan, "createdAt"),
+            Vec::new(),
+            "{lower:?} {upper:?}: {:#?}",
+            plan.steps()
+        );
+    }
 }
 
 #[test]

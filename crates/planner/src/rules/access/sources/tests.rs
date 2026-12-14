@@ -459,46 +459,86 @@ fn intersections_keep_ranges_whose_bounds_cannot_be_combined() {
         node_intersection_from_sources(dynamic.clone()),
         ir::NodeAccessPlan::Intersect(ir::AtLeast::<_, 2>::try_from_vec(dynamic).unwrap())
     );
-    // Literals of incomparable types never share a row, but no bound is
-    // provably tighter, so both stay as written.
-    let incomparable = vec![
-        created(lower(5, true)),
-        created(ir::IndexRange::Upper {
-            upper: bound(helix_ast::value::PropertyValue::from("x"), false),
-        }),
-    ];
-    assert_eq!(
-        node_intersection_from_sources(incomparable.clone()),
-        ir::NodeAccessPlan::Intersect(ir::AtLeast::<_, 2>::try_from_vec(incomparable).unwrap())
-    );
-    // A contradictory literal window is no range: predicate pruning plans it
-    // empty, and here both sources stay, reading nothing they share.
-    let contradiction = vec![created(lower(5, false)), created(upper(3, false))];
-    assert_eq!(
-        node_intersection_from_sources(contradiction.clone()),
-        ir::NodeAccessPlan::Intersect(ir::AtLeast::<_, 2>::try_from_vec(contradiction).unwrap())
-    );
-    // Different keys and different iterations never merge.
+    // Literal bounds no value satisfies at once, inverted or of
+    // incomparable types, read nothing, however the steps added them.
+    for contradiction in [
+        vec![created(lower(5, false)), created(upper(3, false))],
+        vec![
+            created(lower(5, true)),
+            created(ir::IndexRange::Upper {
+                upper: bound(helix_ast::value::PropertyValue::from("x"), false),
+            }),
+        ],
+        vec![
+            created(between(int(1, true), int(9, true))),
+            node_range("score", lower(3, true)),
+            created(lower(10, true)),
+        ],
+    ] {
+        assert_eq!(
+            node_intersection_from_sources(contradiction),
+            ir::NodeAccessPlan::Empty
+        );
+    }
+    // Different keys never merge.
     let other_key = vec![created(lower(5, true)), node_range("score", upper(9, true))];
     assert_eq!(
         node_intersection_from_sources(other_key.clone()),
         ir::NodeAccessPlan::Intersect(ir::AtLeast::<_, 2>::try_from_vec(other_key).unwrap())
     );
-    let reverse = node_source(ir::NodeAccessPlan::RangeIndex {
-        iteration: ir::RangeScanIteration::Reverse,
-        index: catalog::NodeRangeIndexMeta::try_new("post_createdAt").unwrap(),
-        key: catalog::ScopedPropertyDirectionKey::try_new(
-            "Post",
-            "createdAt",
-            RangeIndexDirection::Asc,
-        )
-        .unwrap(),
-        range: upper(9, true),
-    });
-    let iterations = vec![created(lower(5, true)), reverse];
+}
+
+#[test]
+fn merged_ranges_keep_the_reverse_scan_an_ordering_chose() {
+    let reverse = |range| {
+        node_source(ir::NodeAccessPlan::RangeIndex {
+            iteration: ir::RangeScanIteration::Reverse,
+            index: catalog::NodeRangeIndexMeta::try_new("post_createdAt").unwrap(),
+            key: catalog::ScopedPropertyDirectionKey::try_new(
+                "Post",
+                "createdAt",
+                RangeIndexDirection::Asc,
+            )
+            .unwrap(),
+            range,
+        })
+    };
+    let created = |range| node_range("createdAt", range);
+    for sources in [
+        vec![reverse(lower(5, true)), created(upper(9, true))],
+        vec![created(upper(9, true)), reverse(lower(5, true))],
+    ] {
+        assert_eq!(
+            node_intersection_from_sources(sources),
+            reverse(between(int(5, true), int(9, true)))
+                .as_ref()
+                .clone()
+        );
+    }
+    let since = |iteration, range| {
+        edge_source(ir::EdgeAccessPlan::RangeIndex {
+            iteration,
+            index: catalog::EdgeRangeIndexMeta::try_new("follows_since").unwrap(),
+            key: catalog::ScopedPropertyDirectionKey::try_new(
+                "FOLLOWS",
+                "since",
+                RangeIndexDirection::Asc,
+            )
+            .unwrap(),
+            range,
+        })
+    };
     assert_eq!(
-        node_intersection_from_sources(iterations.clone()),
-        ir::NodeAccessPlan::Intersect(ir::AtLeast::<_, 2>::try_from_vec(iterations).unwrap())
+        edge_intersection_from_sources(vec![
+            since(ir::RangeScanIteration::Forward, lower(5, true)),
+            since(ir::RangeScanIteration::Reverse, upper(9, true)),
+        ]),
+        since(
+            ir::RangeScanIteration::Reverse,
+            between(int(5, true), int(9, true))
+        )
+        .as_ref()
+        .clone()
     );
 }
 

@@ -2,8 +2,8 @@
 //!
 //! `p >= a AND p < b` must read the one `[a, b)` range, whatever follows the
 //! source. The record reads stay at the window's size as the label grows,
-//! and every bound kind, null, missing and mixed-type value returns exactly
-//! the rows a per-row filter would.
+//! and every bound kind, missing and mixed-type value returns exactly the
+//! rows a per-row filter would.
 use super::*;
 
 use helix_ast::expr::Predicate;
@@ -80,9 +80,11 @@ fn node_ids(value: ExecutionValue) -> Vec<u64> {
     };
     scalars
         .into_iter()
-        .map(|scalar| match scalar {
-            ExecutionScalar::NodeId(id) => id,
-            scalar => panic!("expected a node id, got {scalar:?}"),
+        .map(|scalar| {
+            let ExecutionScalar::NodeId(id) = scalar else {
+                panic!("expected a node id, got {scalar:?}");
+            };
+            id
         })
         .collect()
 }
@@ -131,10 +133,12 @@ async fn time_window_reads_stay_at_the_window_size_as_the_label_grows() {
         reads_by_size.push((count, limited_reads, ordered_reads, counted_reads));
         db.close().await.unwrap();
     }
-    // Each plan verifies only the window's ten records, at either size.
+    // Each row plan reads the range index and verifies only the window's ten
+    // records, at either size. (A plan that scanned the label would make no
+    // range read at all.) The count reads index entries only.
     for (count, limited, ordered, counted) in &reads_by_size {
         assert!(
-            *limited <= 10 && *ordered <= 10 && *counted <= 10,
+            (1..=10).contains(limited) && (1..=10).contains(ordered) && *counted <= 10,
             "{count} posts: {reads_by_size:?}"
         );
     }
@@ -217,6 +221,6 @@ async fn windows_return_exactly_the_rows_a_per_row_filter_keeps() {
     )
     .await;
     assert_eq!(node_ids(rows), at(15..17));
-    assert!(reads <= 2, "{reads} record reads");
+    assert!((1..=2).contains(&reads), "{reads} record reads");
     db.close().await.unwrap();
 }
