@@ -2279,3 +2279,166 @@ async fn batch_past_the_planning_ceiling_answers_429_over_http() {
     assert_eq!(steps["steps"], serde_json::json!(0));
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn query_explain_http_and_grpc_expose_access_choice_and_residuals_without_executing() {
+    let db = Arc::new(
+        HelixDB::open(HelixDbSource::InMemory {
+            database: "query-explain-transport".into(),
+        })
+        .await
+        .unwrap(),
+    );
+    let state = ServerState::new(Arc::clone(&db), None, crate::StorageConfig::Memory);
+    let router = http::router(state.clone());
+    let grpc = grpc::GrpcService::new(state);
+
+    let read = QueryRequest::read(
+        batch::read_batch()
+            .var_as(
+                "edge",
+                traversal::g()
+                    .e_with_label("REL")
+                    .has("namespace", "ns-a")
+                    .has("stableKey", "k-1"),
+            )
+            .returning(["edge"]),
+    );
+    let read_body = serde_json::to_vec(&read).unwrap();
+
+    let unindexed_http = router
+        .clone()
+        .oneshot(
+            HttpRequest::post("/v2/query/explain")
+                .header("content-type", "application/json")
+                .body(Body::from(read_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unindexed_http.status(), StatusCode::OK);
+    let unindexed_bytes = to_bytes(unindexed_http.into_body(), MAX_QUERY_BODY_BYTES)
+        .await
+        .unwrap();
+    let unindexed: serde_json::Value = serde_json::from_slice(&unindexed_bytes).unwrap();
+    assert_eq!(unindexed["accesses"][0]["strategy"], "label_scan");
+    assert_eq!(
+        unindexed["accesses"][0]["residual_predicates"],
+        serde_json::json!(["namespace = ?", "stableKey = ?"])
+    );
+
+    let grpc_reply = crate::grpc::pb::helix_db_server_server::HelixDbServer::explain_query(
+        &grpc,
+        tonic::Request::new(grpc::pb::QueryJsonRequest {
+            body: read_body.clone().into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    let unindexed_grpc: serde_json::Value = serde_json::from_slice(&grpc_reply.body).unwrap();
+    assert_eq!(unindexed_grpc["accesses"], unindexed["accesses"]);
+
+    let receipt = db
+        .query(QueryRequest::write(
+            batch::write_batch()
+                .var_as(
+                    "idx",
+                    traversal::g().create_index_if_not_exists(
+                        helix_ast::index::IndexSpec::edge_equality("REL", "stableKey"),
+                    ),
+                )
+                .returning(["idx"]),
+        ))
+        .await
+        .unwrap();
+    let operation_id = receipt["idx"]["operation_id"].as_str().unwrap().to_owned();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let status = db
+                .query(QueryRequest::read(
+                    batch::read_batch()
+                        .var_as("status", traversal::g().get_index_operation(&operation_id))
+                        .returning(["status"]),
+                ))
+                .await
+                .unwrap();
+            if status["status"]["status"] == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let indexed_http = router
+        .clone()
+        .oneshot(
+            HttpRequest::post("/v2/query/explain")
+                .header("content-type", "application/json")
+                .body(Body::from(read_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(indexed_http.status(), StatusCode::OK);
+    let indexed_bytes = to_bytes(indexed_http.into_body(), MAX_QUERY_BODY_BYTES)
+        .await
+        .unwrap();
+    let indexed: serde_json::Value = serde_json::from_slice(&indexed_bytes).unwrap();
+    assert_eq!(indexed["accesses"][0]["strategy"], "equality_index");
+    assert_eq!(
+        indexed["accesses"][0]["indexes"],
+        serde_json::json!([{"kind": "equality", "property": "stableKey", "unique": false}])
+    );
+    assert_eq!(
+        indexed["accesses"][0]["residual_predicates"],
+        serde_json::json!(["namespace = ?"])
+    );
+
+    let write = QueryRequest::write(
+        batch::write_batch()
+            .var_as(
+                "created",
+                traversal::g().add_n("Explained", vec![("name", "never-written")]),
+            )
+            .returning(["created"]),
+    );
+    let write_body = serde_json::to_vec(&write).unwrap();
+    let write_explain = router
+        .clone()
+        .oneshot(
+            HttpRequest::post("/v2/query/explain")
+                .header("content-type", "application/json")
+                .body(Body::from(write_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(write_explain.status(), StatusCode::OK);
+
+    let durable_reject = router
+        .oneshot(
+            HttpRequest::post("/v2/query/explain")
+                .header("content-type", "application/json")
+                .header("x-helix-await-durable", "true")
+                .body(Body::from(write_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(durable_reject.status(), StatusCode::BAD_REQUEST);
+
+    let count = db
+        .query(QueryRequest::read(
+            batch::read_batch()
+                .var_as("count", traversal::g().n_with_label("Explained").count())
+                .returning(["count"]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(count["count"], serde_json::json!(0));
+    db.close().await.unwrap();
+}

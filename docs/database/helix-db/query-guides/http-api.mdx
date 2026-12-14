@@ -7,10 +7,11 @@ pageType: "Reference"
 
 <div className="flex flex-wrap gap-2"><Badge color="gray" size="sm">Reference</Badge></div>
 
-The HelixDB HTTP API accepts operation-tree queries at `POST /v2/query`, Cypher
-statements at `POST /v2/cypher`, read-only Cypher planning at
-`POST /v2/cypher/explain`, and SQL at `POST /v2/sql` and `POST /v2/sql/explain`.
-Local servers and Helix Cloud gateways serve the same contracts.
+The HelixDB HTTP API accepts operation-tree queries at `POST /v2/query`,
+read-only operation-tree planning at `POST /v2/query/explain`, Cypher statements
+at `POST /v2/cypher`, read-only Cypher planning at `POST /v2/cypher/explain`,
+and SQL at `POST /v2/sql` and `POST /v2/sql/explain`. Local servers and Helix
+Cloud gateways serve the same contracts.
 
 ## Machine-readable specification
 
@@ -37,10 +38,34 @@ shared query endpoint.
 
 The root OpenAPI server and the `/healthz`, `/readyz` and `/v2/diagnostics`
 operations describe a local HelixDB server. The Helix Cloud gateway server is
-advertised on `POST /v2/query` and the Cypher and SQL operations. Instead of
+advertised on `POST /v2/query`, `POST /v2/query/explain`, and the Cypher and SQL
+operations. Instead of
 `/healthz` and `/v2/diagnostics`, a gateway serves unauthenticated `GET /health`
 (liveness) and `GET /readyz` (readiness), whose bodies this specification does
 not describe.
+
+### Explain a traversal DSL query
+
+`POST /v2/query/explain` takes the same `QueryRequest` body as `POST /v2/query`
+and plans it against the active index catalog without executing it (write batches
+write nothing). It applies read request options, so `X-Helix-Await-Durable: true`
+is rejected with `400 invalid_request_option`.
+
+The response is value-free planner diagnostics:
+
+- `accesses`: per-source selected `strategy` (`label_scan`, `equality_index`,
+  `unique_equality_index`, `index_intersection`, `range_index`, and so on),
+  selected `indexes`, and redacted `residual_predicates` (every literal and
+  parameter is replaced by `?`).
+- `insights`: missing-index, unbounded-scan, and deep-traversal findings.
+- `statistics`: aggregate counts (`node_scans`, `edge_scans`, `index_lookups`,
+  and traversal depth).
+
+In the SDKs, call `client.explainQuery(request)` (or `client.query(request).explain()`)
+in TypeScript, `client.explain_query(request)` (or `client.query(request).explain()`)
+in Rust, or the `ExplainQuery` gRPC method. See
+[Indexed stable-key lookups](/database/helix-db/query-guides/secondary-indexes#indexed-stable-key-lookups)
+for worked scan vs. indexed plans.
 
 `GET /v2/diagnostics` returns read-only checks of the server's setup: storage,
 the S3 bucket's region, the disk cache's device and room, memory, index

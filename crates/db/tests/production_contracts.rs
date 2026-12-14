@@ -713,6 +713,7 @@ fn public_query_response_exposes_telemetry_safe_planner_diagnostics() {
                     },
                 ),
             ],
+            ..helix_planner::diagnostics::PlannerDiagnostics::default()
         },
     )
     .expect("diagnostic response converts");
