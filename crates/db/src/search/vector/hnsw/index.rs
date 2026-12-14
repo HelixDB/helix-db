@@ -802,12 +802,11 @@ impl<D: Distance> VectorIndex<D> {
     // HNSW Algorithm Helper Methods
     // =========================================================================
 
-    /// Loads one layer-specific item through the bounded mutation-local cache.
+    /// Loads one layer-specific item through the mutation cache.
     ///
-    /// Cached absence remains authoritative for the operation. Reaching the
-    /// item limit clears only this disposable operation cache; persisted and
-    /// shared memory state are not changed. A miss uses the same batched
-    /// resolver as multi-item loads, so a cached SimHash avoids its row read.
+    /// Cached absence remains authoritative for the operation. A miss uses the
+    /// same batched resolver as multi-item loads, so a cached SimHash avoids
+    /// its row read.
     pub(in crate::search::vector) async fn get_item_for_layer_cached(
         &self,
         txn: &(impl DbReadOps + Send + Sync),
@@ -815,13 +814,6 @@ impl<D: Distance> VectorIndex<D> {
         node_id: NodeId,
         mutation_cache: &mut MutationOpCache<D>,
     ) -> Result<Option<Arc<Item<'static, D>>>, HelixDbError> {
-        while mutation_cache.enforces_local_limits()
-            && mutation_cache.item_count() > super::mutation::VECTOR_BUILD_ITEM_CACHE_LIMIT
-        {
-            if !mutation_cache.evict_oldest_item() {
-                break;
-            }
-        }
         if let Some(cached) = mutation_cache.item(layer, node_id) {
             return Ok(cached);
         }
@@ -855,13 +847,6 @@ impl<D: Distance> VectorIndex<D> {
         batch.clear();
         if node_ids.is_empty() {
             return Ok(());
-        }
-        while mutation_cache.enforces_local_limits()
-            && mutation_cache.item_count() > super::mutation::VECTOR_BUILD_ITEM_CACHE_LIMIT
-        {
-            if !mutation_cache.evict_oldest_item() {
-                break;
-            }
         }
 
         for &node_id in node_ids {
@@ -928,13 +913,6 @@ impl<D: Distance> VectorIndex<D> {
                 let payload_bytes = data.len();
                 let item = decode_item::<D>(&data, expected_dimension)?;
                 let item = Arc::new(item);
-                while mutation_cache.enforces_local_limits()
-                    && mutation_cache.item_count() >= super::mutation::VECTOR_BUILD_ITEM_CACHE_LIMIT
-                {
-                    if !mutation_cache.evict_oldest_item() {
-                        break;
-                    }
-                }
                 mutation_cache.put_item(layer, node_id, Some(item.clone()), payload_bytes);
                 result.insert(node_id, item);
             }
@@ -974,13 +952,6 @@ impl<D: Distance> VectorIndex<D> {
                         self.missing_simhash_error(node_id, "resolving canonical vector key")
                     );
                 }
-                while mutation_cache.enforces_local_limits()
-                    && mutation_cache.item_count() >= super::mutation::VECTOR_BUILD_ITEM_CACHE_LIMIT
-                {
-                    if !mutation_cache.evict_oldest_item() {
-                        break;
-                    }
-                }
                 mutation_cache.put_item(layer, node_id, None, 0);
             }
         }
@@ -1003,26 +974,10 @@ impl<D: Distance> VectorIndex<D> {
                     let payload_bytes = data.len();
                     let item = decode_item::<D>(&data, expected_dimension)?;
                     let item = Arc::new(item);
-                    while mutation_cache.enforces_local_limits()
-                        && mutation_cache.item_count()
-                            >= super::mutation::VECTOR_BUILD_ITEM_CACHE_LIMIT
-                    {
-                        if !mutation_cache.evict_oldest_item() {
-                            break;
-                        }
-                    }
                     mutation_cache.put_item(layer, node_id, Some(item.clone()), payload_bytes);
                     result.insert(node_id, item);
                 }
                 None => {
-                    while mutation_cache.enforces_local_limits()
-                        && mutation_cache.item_count()
-                            >= super::mutation::VECTOR_BUILD_ITEM_CACHE_LIMIT
-                    {
-                        if !mutation_cache.evict_oldest_item() {
-                            break;
-                        }
-                    }
                     mutation_cache.put_item(layer, node_id, None, 0);
                 }
             }
@@ -1159,14 +1114,6 @@ impl<D: Distance> VectorIndex<D> {
             .read_simhash_rows_counted::<true, _>(txn, &self.rows, &missing, context)
             .await?;
         for (node_id, value) in missing.into_iter().zip(loaded) {
-            while mutation_cache.enforces_local_limits()
-                && mutation_cache.simhash_count()
-                    >= super::mutation::VECTOR_BUILD_SIMHASH_CACHE_LIMIT
-            {
-                if !mutation_cache.evict_oldest_simhash() {
-                    break;
-                }
-            }
             mutation_cache.put_simhash(node_id, value);
         }
         let keys = node_ids
@@ -1462,6 +1409,7 @@ mod scale_contracts;
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
     use std::sync::Arc;
 
     use bytemuck::{Pod, Zeroable};
@@ -2523,21 +2471,27 @@ mod tests {
         let db = test_inner_db("unchanged_neighbors_have_no_writes").await;
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
-        let index = VectorIndex::<Cosine>::new("embeddings");
+        let identity = test_support::index::<Cosine>("embeddings", 3)
+            .build_session_identity()
+            .unwrap()
+            .clone();
         let key = (0, 99);
         let neighbors = canonical_neighbor_set(key.1, vec![2, 4, 8]);
-        let mut mutation_cache = MutationOpCache::<Cosine>::default();
+        let mut session = VectorBuildSession::<Cosine>::new(NonZeroU64::new(1 << 20).unwrap());
+        let mut mutation_cache = session
+            .take_cache(&identity, usize::MAX, usize::MAX)
+            .unwrap();
         let row = MutationOpCache::<Cosine>::node_row_id(key.0, key.1);
         mutation_cache.install_loaded_neighbor(row, NeighborRowValue::Present(neighbors.clone()));
         mutation_cache
             .stage_loaded_neighbor(row, NeighborRowValue::Present(neighbors))
             .unwrap();
+        session.restore_cache(identity, mutation_cache);
+        assert!(session.has_dirty_neighbors());
 
-        index
-            .flush_one_cached_neighbor(&measured, &mut mutation_cache, row, false)
-            .await
-            .unwrap();
+        session.flush_all(&measured).unwrap();
 
+        assert!(!session.has_dirty_neighbors());
         assert_eq!(measured.measurement().unwrap().operations(), 0);
         assert_eq!(measured.measurement().unwrap().encoded_bytes(), 0);
     }
@@ -2547,16 +2501,23 @@ mod tests {
         let db = test_inner_db("failed_neighbor_flush_retries_exactly").await;
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
-        let index = VectorIndex::<Cosine>::new("embeddings");
+        let identity = test_support::index::<Cosine>("embeddings", 3)
+            .build_session_identity()
+            .unwrap()
+            .clone();
         let row = MutationOpCache::<Cosine>::node_row_id(0, 99);
-        let mut mutation_cache = MutationOpCache::<Cosine>::default();
+        let mut session = VectorBuildSession::<Cosine>::new(NonZeroU64::new(1 << 20).unwrap());
+        let mut mutation_cache = session
+            .take_cache(&identity, usize::MAX, usize::MAX)
+            .unwrap();
         install_dirty_test_neighbors(&mut mutation_cache, 0, 99, vec![2], vec![3]);
+        session.restore_cache(identity.clone(), mutation_cache);
 
         measured.fail_next_write();
-        assert!(index
-            .flush_one_cached_neighbor(&measured, &mut mutation_cache, row, false)
-            .await
-            .is_err());
+        assert!(session.flush_all(&measured).is_err());
+        let mutation_cache = session
+            .take_cache(&identity, usize::MAX, usize::MAX)
+            .unwrap();
         assert_eq!(
             cached_original_neighbors(&mutation_cache, 0, 99),
             Some(&[2][..])
@@ -2567,38 +2528,28 @@ mod tests {
         );
         assert_eq!(mutation_cache.oldest_dirty_neighbor(), Some(row));
         assert_eq!(measured.measurement().unwrap().operations(), 0);
+        session.restore_cache(identity, mutation_cache);
 
-        index
-            .flush_one_cached_neighbor(&measured, &mut mutation_cache, row, false)
-            .await
-            .unwrap();
-        assert_eq!(mutation_cache.oldest_dirty_neighbor(), None);
+        session.flush_all(&measured).unwrap();
+        assert!(!session.has_dirty_neighbors());
         assert_eq!(measured.measurement().unwrap().operations(), 3);
 
-        index
-            .flush_one_cached_neighbor(&measured, &mut mutation_cache, row, false)
-            .await
-            .unwrap();
+        session.flush_all(&measured).unwrap();
         assert_eq!(measured.measurement().unwrap().operations(), 3);
     }
 
-    #[tokio::test]
-    async fn test_stage_neighbors_preserves_first_original_snapshot() {
-        let db = test_inner_db("stage_neighbors_preserves_original").await;
-        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&txn);
+    #[test]
+    fn test_stage_neighbors_preserves_first_original_snapshot() {
         let index = VectorIndex::<Cosine>::new("embeddings");
         let key = (0, 42);
         let mut mutation_cache = MutationOpCache::<Cosine>::default();
         install_clean_test_neighbors(&mut mutation_cache, key.0, key.1, vec![1, 2]);
 
         index
-            .stage_neighbors_for_mutation(&measured, key.0, key.1, &[1, 2, 3], &mut mutation_cache)
-            .await
+            .stage_neighbors_for_mutation(key.0, key.1, &[1, 2, 3], &mut mutation_cache)
             .unwrap();
         index
-            .stage_neighbors_for_mutation(&measured, key.0, key.1, &[3, 4], &mut mutation_cache)
-            .await
+            .stage_neighbors_for_mutation(key.0, key.1, &[3, 4], &mut mutation_cache)
             .unwrap();
 
         assert_eq!(
@@ -2620,16 +2571,14 @@ mod tests {
         let mut mutation_cache = MutationOpCache::<Cosine>::with_degree_limits(2, 1).unwrap();
 
         let unloaded = index
-            .stage_neighbors_for_mutation(&measured, 0, 42, &[3, 2], &mut mutation_cache)
-            .await
+            .stage_neighbors_for_mutation(0, 42, &[3, 2], &mut mutation_cache)
             .unwrap_err();
         assert!(
             matches!(unloaded, HelixDbError::InvariantViolation(message) if message.contains("unloaded"))
         );
 
         index
-            .stage_new_neighbors_for_mutation(&measured, 0, 42, &[3, 2], &mut mutation_cache)
-            .await
+            .stage_new_neighbors_for_mutation(0, 42, &[3, 2], &mut mutation_cache)
             .unwrap();
         assert_eq!(
             cached_current_neighbors(&mutation_cache, 0, 42),
@@ -2639,33 +2588,13 @@ mod tests {
         for (layer, owner, invalid) in [(0, 42, vec![2, 2]), (0, 42, vec![42]), (1, 42, vec![2, 3])]
         {
             let error = index
-                .stage_neighbors_for_mutation(
-                    &measured,
-                    layer,
-                    owner,
-                    &invalid,
-                    &mut mutation_cache,
-                )
-                .await
+                .stage_neighbors_for_mutation(layer, owner, &invalid, &mut mutation_cache)
                 .unwrap_err();
             assert!(matches!(error, HelixDbError::InvariantViolation(_)));
         }
 
         assert_eq!(measured.measurement().unwrap().operations(), 0);
         assert_eq!(measured.measurement().unwrap().encoded_bytes(), 0);
-    }
-
-    #[test]
-    fn test_clean_neighbor_cache_entry_evicts_without_original_snapshot() {
-        let index = VectorIndex::<Cosine>::new("embeddings");
-        let key = (0, 42);
-        let mut mutation_cache = MutationOpCache::<Cosine>::default();
-        install_clean_test_neighbors(&mut mutation_cache, key.0, key.1, vec![1, 2]);
-
-        assert!(index.evict_oldest_clean_neighbor(&mut mutation_cache));
-        let row = MutationOpCache::<Cosine>::node_row_id(key.0, key.1);
-        assert!(!mutation_cache.contains_neighbor(row));
-        assert_eq!(mutation_cache.oldest_dirty_neighbor(), None);
     }
 
     #[test]
@@ -3105,8 +3034,7 @@ mod tests {
         assert_eq!(cached_original_neighbors(&mutation_cache, 0, 3), None);
 
         index
-            .stage_neighbors_for_mutation(&measured, 0, 3, &[30, 31, 32], &mut mutation_cache)
-            .await
+            .stage_neighbors_for_mutation(0, 3, &[30, 31, 32], &mut mutation_cache)
             .unwrap();
         assert_eq!(
             cached_original_neighbors(&mutation_cache, 0, 3),

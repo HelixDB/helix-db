@@ -2,7 +2,7 @@
 //!
 //! This child module exercises descriptor-bound projection
 //! identity, write-once dimension proof, DDL validation, current typed row
-//! lookup, bounded operation-local caching, fail-closed corruption handling,
+//! lookup, operation-local caching, fail-closed corruption handling,
 //! search diagnostics, and exhaustive drop. Fixtures use only the deployed
 //! `encoding::v2` vector keys and values in isolated in-memory databases.
 
@@ -560,17 +560,6 @@ async fn run_row_contracts(db: &Db) {
         .await
         .unwrap()
         .is_none());
-    for node_id in 10_000_u64
-        ..10_000_u64 + u64::try_from(super::super::mutation::VECTOR_BUILD_ITEM_CACHE_LIMIT).unwrap()
-    {
-        cache.put_item(0, node_id, None, 0);
-    }
-    assert!(index
-        .get_item_for_layer_cached(&txn, 0, 100_000, &mut cache)
-        .await
-        .unwrap()
-        .is_none());
-    assert!(cache.item_count() <= super::super::mutation::VECTOR_BUILD_ITEM_CACHE_LIMIT);
 
     let mut cached_batch = MutationOpCache::<Cosine>::default();
     let cached_item = Arc::new(Item::<Cosine>::new(vec![1.0, 0.0, 0.0]));
@@ -582,18 +571,6 @@ async fn run_row_contracts(db: &Db) {
         .await
         .unwrap();
     assert!(matches!(batch.found.as_slice(), [Some(_), None]));
-
-    for node_id in 20_000_u64
-        ..20_000_u64 + u64::try_from(super::super::mutation::VECTOR_BUILD_ITEM_CACHE_LIMIT).unwrap()
-    {
-        cached_batch.put_item(0, node_id, None, 0);
-    }
-    index
-        .get_items_for_layer_cached_batch(&txn, 0, &[1], &mut cached_batch, &mut batch)
-        .await
-        .unwrap();
-    assert!(matches!(batch.found.as_slice(), [Some(_)]));
-    assert!(cached_batch.item_count() <= super::super::mutation::VECTOR_BUILD_ITEM_CACHE_LIMIT);
 
     let (results, stats) = index
         .search_with_stats(
@@ -953,7 +930,9 @@ where
     rows.put_layer0_neighbors(2, &[3]).unwrap();
     rows.put_layer0_neighbors(1, &[3]).unwrap();
     rows.put_layer0_neighbors(3, &[1]).unwrap();
-    let mut relink_cache = MutationOpCache::<D>::with_degree_limits(4, 2).unwrap();
+    let identity = index.build_session_identity().unwrap().clone();
+    let mut session = VectorBuildSession::<D>::new(NonZeroU64::new(1 << 20).unwrap());
+    let mut relink_cache = session.take_cache(&identity, 4, 2).unwrap();
     let candidates = index
         .load_relink_candidates(
             &measured,
@@ -974,10 +953,8 @@ where
         )
         .await
         .unwrap();
-    index
-        .flush_mutation_cache(&measured, &mut relink_cache)
-        .await
-        .unwrap();
+    session.restore_cache(identity, relink_cache);
+    session.flush_all(&measured).unwrap();
     txn.rollback();
 
     // Growing beyond the current maximum covers metadata promotion, empty

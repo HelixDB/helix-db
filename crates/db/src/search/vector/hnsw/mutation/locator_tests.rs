@@ -5,13 +5,9 @@
 //! naming the node about to change that no row backs: from a source that does
 //! not link it, from a source without an item, and on a layer above every
 //! row. No cached baseline owns them, so the delete must remove them as
-//! residue, through a retained session and through one-off caches.
+//! residue, through a retained session and through a session per operation.
 //! `STRAY_SEEDS` (default 1) scales the run; the nightly workflow runs 2 in
 //! release.
-//!
-//! [`one_off_caches_at_their_bound_keep_one_locator_per_link`] fills each
-//! one-off cache to its bound before the operation, so every further load
-//! flushes and evicts the oldest dirty row mid-operation.
 //!
 //! [`links_released_versions_left_without_locators_outlive_their_target`]
 //! starts from links committed without a locator, as released versions
@@ -397,146 +393,6 @@ async fn stray_locators_never_survive_a_delete_or_upsert() {
             stray_run::<Cosine>(seed, planner).await;
         }
     }
-}
-
-/// Neighbor rows the one-off caches of [`bounded_one_off_run`] hold before
-/// they evict, lowered from [`VECTOR_BUILD_NEIGHBOR_CACHE_LIMIT`] so a small
-/// graph fills them.
-const BOUNDED_NEIGHBOR_LIMIT: usize = 64;
-
-/// Plans each operation in a one-off cache first filled to its bound with
-/// other nodes' rows, so every further load flushes and evicts the oldest
-/// dirty row. Returns how many neighbor rows upserts and deletes staged
-/// before their final flush, which only those evicting flushes write.
-async fn bounded_one_off_run<D: Distance>() -> [usize; 2] {
-    const NODES: NodeId = BOUNDED_NEIGHBOR_LIMIT as NodeId + 64;
-    const OPS: usize = 30;
-    let mut rng = StdRng::seed_from_u64(0);
-    let name = format!("bounded-one-off-{}", D::name());
-    let (db, index) = create::<D>(&name).await;
-    let mut points = build(&db, &index, &mut rng, NODES).await;
-    let mut deleted = BTreeSet::new();
-    let mut evicted = [0, 0];
-    for op in 0..OPS {
-        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&txn);
-        let mut metadata = index.get_metadata(&measured).await.unwrap().unwrap();
-        let degree_limits = MutationDegreeLimits::try_from_metadata(&metadata).unwrap();
-        let mut cache = MutationOpCache::<D>::with_degree_limits(
-            degree_limits.layer0.get(),
-            degree_limits.upper.get(),
-        )
-        .unwrap()
-        .with_neighbor_limit_for_tests(BOUNDED_NEIGHBOR_LIMIT);
-        let live = points.keys().copied().collect::<Vec<_>>();
-        let choice = rng.random_range(0..4_u8);
-        let node = match deleted.first() {
-            Some(&dead) if choice == 3 => dead,
-            _ => live[rng.random_range(0..live.len())],
-        };
-        let start = rng.random_range(0..live.len());
-        for other in live
-            .iter()
-            .cycle()
-            .skip(start)
-            .filter(|other| **other != node)
-            .take(BOUNDED_NEIGHBOR_LIMIT)
-        {
-            index
-                .load_neighbors_for_mutation(&measured, 0, *other, &mut cache)
-                .await
-                .unwrap();
-        }
-        assert_eq!(cache.neighbor_count(), BOUNDED_NEIGHBOR_LIMIT);
-        let checkpoint = measured.checkpoint();
-        let change = if choice == 2 {
-            index
-                .stage_delete_with_metadata(&measured, node, &mut metadata, &mut cache)
-                .await
-                .unwrap();
-            points.remove(&node);
-            deleted.insert(node);
-            format!("delete {node}")
-        } else {
-            // A nudge keeps most of the neighbourhood; a reinsertion or a
-            // random point replaces it.
-            let point = match points.get(&node) {
-                Some([x, y]) if choice == 1 => [x + 0.25, *y],
-                _ => random_point(&mut rng),
-            };
-            let semantics = ActiveVectorSemantics::for_distance::<D>().unwrap();
-            let vector = ValidatedMetricVector::try_new(
-                UnalignedVector::from_slice(&point),
-                semantics.distance_metric(),
-                VectorDimension::try_new(2).unwrap(),
-            )
-            .unwrap();
-            let layer = random_layer(&mut rng);
-            index
-                .insert_with_mutation_cache(
-                    &measured,
-                    node,
-                    &vector,
-                    VectorInsertContract::Upsert,
-                    Some(layer),
-                    &mut metadata,
-                    &mut cache,
-                    false,
-                )
-                .await
-                .unwrap();
-            points.insert(node, point);
-            deleted.remove(&node);
-            format!("upsert {node} to {point:?} at layer {layer}")
-        };
-        evicted[usize::from(choice == 2)] += measured
-            .plan_since(checkpoint)
-            .unwrap()
-            .keys()
-            .filter(|key| {
-                index
-                    .row_keyspace()
-                    .strip_physical_key(key)
-                    .ok()
-                    .and_then(|logical| VectorKey::parse_from_slice(logical).ok())
-                    .is_some_and(|key| {
-                        matches!(
-                            key,
-                            VectorKey::Layer0Neighbors(_) | VectorKey::UpperNeighbors(_)
-                        )
-                    })
-            })
-            .count();
-        index
-            .flush_mutation_cache(&measured, &mut cache)
-            .await
-            .unwrap();
-        txn.commit().await.unwrap();
-        check(
-            &db,
-            &index,
-            &points,
-            &mut rng,
-            &format!("{name}: op {op} ({change})"),
-        )
-        .await;
-    }
-    evicted
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn one_off_caches_at_their_bound_keep_one_locator_per_link() {
-    let mut evicted = [0, 0];
-    for run in [
-        bounded_one_off_run::<Euclidean>().await,
-        bounded_one_off_run::<Cosine>().await,
-    ] {
-        evicted = [evicted[0] + run[0], evicted[1] + run[1]];
-    }
-    assert!(
-        evicted.iter().all(|rows| *rows > 0),
-        "upserts and deletes each flushed and evicted dirty rows mid-operation: {evicted:?}"
-    );
 }
 
 /// Every link from a node to itself.
