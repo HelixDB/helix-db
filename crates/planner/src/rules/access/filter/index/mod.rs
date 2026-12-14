@@ -9,6 +9,7 @@ mod edge;
 mod label_domain;
 mod membership;
 mod node;
+mod point_ids;
 mod shared;
 mod translate;
 
@@ -56,7 +57,13 @@ pub(in crate::rules) fn index_access_filter(
 /// index-served conjuncts and keeps only the rest as its own residual. Only a
 /// disjunction with a branch no index narrows stays a per-row filter.
 ///
-/// A unique key comes first. Over a broad source, a top-level conjunct that
+/// An element-ID test comes first. Over a broad source, a top-level conjunct
+/// `$id == v` or `$id IN [...]` of integer constants becomes a point read of
+/// those IDs, and every other conjunct, with the label the source or
+/// predicate requires, its residual (see `point_ids`): the read is bounded by
+/// the listed IDs, never by the graph or the label.
+///
+/// A unique key comes next. Over a broad source, a top-level conjunct that
 /// equates a unique-indexed property with non-null values (a literal, a
 /// parameter, or a list of them through `IN` or `OR`) becomes the source, a
 /// single value before a list, and every other conjunct its residual, even
@@ -167,7 +174,15 @@ fn derive_required_index_access_filter(
             filter.access(),
         ),
     };
-    keyed().or_else(full).or_else(partial)
+    let ids = || {
+        point_ids::point_id_filter(filter.access(), &predicate, &label).map_or(
+            AccessFilterRewrite::NotApplicable,
+            |application| {
+                partial_index_application_rewrite(application, |path| path, filter.access())
+            },
+        )
+    };
+    ids().or_else(keyed).or_else(full).or_else(partial)
 }
 
 /// `unchanged` is the filtered source, kept as the whole result when the

@@ -353,11 +353,11 @@ fn plan_accesses(
                 && let Some(ids) =
                     total_predicate.and_then(|predicate| conjunct_ids(predicate, node.slot, ctx))
             {
-                // A scan's source cost omits reading each scanned node, so a
-                // few point reads would lose to it on cost alone.
-                if ids.len() <= union_branches {
-                    candidates.clear();
-                }
+                // The listed IDs bound the read, never the graph or the
+                // label, so point reads replace the scan however many IDs the
+                // request names. Cost alone would keep the scan: a scan's
+                // source cost omits reading each scanned node.
+                candidates.clear();
                 candidates.push(match ir::AtLeast::try_from_vec(ids.into_iter().collect()) {
                     Some(ids) => ir::NodeAccessPlan::PointIds {
                         ids: ir::ElementIds::new(ids).expect("a set holds distinct IDs"),
@@ -1528,14 +1528,17 @@ impl Totality<'_> {
     }
 }
 
-/// Node IDs that a conjunct `id(slot) = v` or `id(slot) IN [...]` of
-/// `expression` admits, from integer literals and bound integer parameters.
-/// Null and negative values admit nothing; other values are not handled.
+/// Node IDs that a conjunct `id(slot) = v` or `id(slot) IN list` of
+/// `expression` admits, from integer literals and bound integer parameters:
+/// `list` is a literal list, a list of literals and parameters, or a bound
+/// parameter holding a list. Null and negative values admit nothing; other
+/// values are not handled.
 fn conjunct_ids(
     expression: &Expression,
     slot: Slot,
     ctx: &context::PlannerContext,
 ) -> Option<BTreeSet<u64>> {
+    use helix_ast::value::PropertyValue as P;
     let is_id = |expression: &Expression| {
         matches!(expression, Expression::Function(Function::Id, arguments)
             if matches!(arguments.as_slice(), [Expression::Slot(target)] if *target == slot))
@@ -1546,12 +1549,17 @@ fn conjunct_ids(
         Value::Null => Some(None),
         _ => None,
     };
-    let ids = |values: &[Value]| {
-        values
-            .iter()
-            .map(id)
-            .collect::<Option<Vec<_>>>()
-            .map(|ids| ids.into_iter().flatten().collect::<BTreeSet<_>>())
+    let bound_id = |value: &P| match value {
+        P::I64(id) => Some(u64::try_from(*id).ok()),
+        P::Null => Some(None),
+        _ => None,
+    };
+    let value_id = |expression: &Expression| match expression {
+        Expression::Literal(value) => id(value),
+        expression => bound_id(bound_value(expression, ctx)?.as_ref()),
+    };
+    let ids = |ids: Option<Vec<Option<u64>>>| {
+        ids.map(|ids| ids.into_iter().flatten().collect::<BTreeSet<_>>())
     };
     match expression {
         Expression::Connective(Connective::And, operands) => operands
@@ -1560,27 +1568,19 @@ fn conjunct_ids(
         Expression::Binary(Binary::Equal, a, b) => [(a, b), (b, a)]
             .into_iter()
             .filter(|(target, _)| is_id(target))
-            .find_map(|(_, value)| match value.as_ref() {
-                Expression::Literal(value) => ids(std::slice::from_ref(value)),
-                value => match bound_value(value, ctx)?.as_ref() {
-                    helix_ast::value::PropertyValue::I64(value) => {
-                        ids(std::slice::from_ref(&Value::Integer(*value)))
-                    }
-                    helix_ast::value::PropertyValue::Null => Some(BTreeSet::new()),
-                    _ => None,
-                },
-            }),
+            .find_map(|(_, value)| ids(value_id(value).map(|id| vec![id]))),
         Expression::Binary(Binary::In, value, list) if is_id(value) => match list.as_ref() {
-            Expression::Literal(Value::List(values)) => ids(values),
-            Expression::List(items) => ids(&items
-                .iter()
-                .map(|item| match item {
-                    Expression::Literal(value) => Some(value.clone()),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()?),
+            Expression::Literal(Value::List(values)) => ids(values.iter().map(id).collect()),
             Expression::Literal(Value::Null) => Some(BTreeSet::new()),
-            _ => None,
+            Expression::List(items) => ids(items.iter().map(value_id).collect()),
+            list => match bound_value(list, ctx)?.as_ref() {
+                P::Array(values) => ids(values.iter().map(bound_id).collect()),
+                P::I64Array(values) => ids(Some(
+                    values.iter().map(|id| u64::try_from(*id).ok()).collect(),
+                )),
+                P::Null => Some(BTreeSet::new()),
+                _ => None,
+            },
         },
         _ => None,
     }

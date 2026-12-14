@@ -59,10 +59,12 @@ pub(super) trait AccessFilterIndexFamily {
     fn intersection_source(sources: Vec<Self::Source>) -> Self::Source;
     fn is_broad_source(source: &Self::Source) -> bool;
     /// The unique key `source` is, if any: a unique-index lookup of values
-    /// that are not null (a literal, a parameter, or a list of them), or a
-    /// union of keys, as an `OR` builds. It reads at most one candidate per
-    /// value, which the lookup verifies anyway (a parameter bound to null at
-    /// runtime reads every record missing the property, still exactly).
+    /// that are not null (a literal, a parameter, or a list of them), a
+    /// union of keys, as an `OR` builds, or a point read of element IDs. It
+    /// reads at most one candidate per value, which the lookup verifies
+    /// anyway (a parameter bound to null at runtime reads every record
+    /// missing the property, still exactly), so a filter over it is
+    /// evaluated on those candidates rather than intersected with index sets.
     fn unique_key(source: &Self::Source) -> Option<UniqueKey>;
     /// Union of index-only branch sets, each filtered by its own residual,
     /// or `None` when the branches do not satisfy that contract.
