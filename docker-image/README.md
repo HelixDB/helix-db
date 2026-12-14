@@ -107,12 +107,14 @@ fsync. Startup fails naming it when it is out of range.
 `HELIX_WAL_FLUSH_MODE` selects how durable writes trigger WAL flushes: `interval` (the
 default, waiting for `HELIX_WAL_FLUSH_INTERVAL_MS`) or `coalesced` (coalescing foreground
 WAL flush requests into at most one in-flight flush at a time while preserving the
-existing `durable_seq`, close/error, and timeout checks). For an opt-in low-latency
-local-disk (`HELIX_DATA_DIR`) profile, set `HELIX_WAL_FLUSH_INTERVAL_MS=20` for a bounded
-fsync rate or `HELIX_WAL_FLUSH_MODE=coalesced` (keeping the default 100 ms interval) for
-the lowest serial durable write latency. Keep the defaults (`interval`, 100 ms) for object
-storage (`S3_BUCKET`, `GCS_BUCKET`, `AZURE_CONTAINER_NAME`) unless you measure the
-PUT-rate and concurrency trade-off. Startup fails naming it for any other value.
+existing `durable_seq`, close/error, and timeout checks). `coalesced` is for local disks
+(`HELIX_DATA_DIR`): set `HELIX_WAL_FLUSH_INTERVAL_MS=20` for a bounded fsync rate or
+`HELIX_WAL_FLUSH_MODE=coalesced` (keeping the default 100 ms interval) for the lowest
+serial durable write latency. On simulated S3 (25 ms PUT RTT), `coalesced` is slower than
+`HELIX_WAL_FLUSH_INTERVAL_MS=20` under concurrent and mixed-batch workloads, so keep the
+defaults (`interval`, 100 ms) for object storage (`S3_BUCKET`, `GCS_BUCKET`,
+`AZURE_CONTAINER_NAME`). These WAL flush settings only affect durable write waits and do
+not change index rebuild or backfill work. Startup fails naming it for any other value.
 
 `HELIX_SST_COMPRESSION` sets the block codec of the SSTs the server writes, WAL SSTs
 included: `none` (the default) or `zstd`, in any case, with any storage. Every SST
