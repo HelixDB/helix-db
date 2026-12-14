@@ -15,6 +15,7 @@ use helix_ast::graph::NodeRef;
 use helix_ast::query::{QueryParamType, QueryRequest, QueryValue};
 use helix_ast::traversal::g;
 use helix_ast::value::{DateTime, PropertyInput};
+use helix_db_testkit::gated_wal::GatedWalStore;
 use serde_json::json;
 use slatedb::object_store::{memory::InMemory, ObjectStore};
 use slatedb::DbReadOps;
@@ -36,7 +37,6 @@ use crate::error::HelixDbError;
 use crate::index_lifecycle::IndexStorageVersion;
 use crate::migrations::{datetime_strings, indexes::label_identity, startup};
 use crate::query_service::HelixQueryService;
-use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
 use crate::{HelixDB, HelixStorage};
 
 const DB_PATH: &str = "label-and-datetime-migrations";
@@ -1243,7 +1243,7 @@ async fn the_worker_paces_each_migration_on_its_own_backoff_and_exits_once_all_f
 /// resume and the backlog drains, the steps finish it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_datetime_conversion_waits_while_the_flush_backlog_is_high() {
-    let gate = Arc::new(GatedWalStore::new());
+    let gate = Arc::new(GatedWalStore::default());
     let mut settings = DbConfig::new().slate().to_writer_settings(None);
     settings.max_unflushed_bytes = 4 * 1024 * 1024;
     settings.l0_sst_size_bytes = 1024 * 1024;
@@ -1263,7 +1263,7 @@ async fn the_datetime_conversion_waits_while_the_flush_backlog_is_high() {
     // Writes that do not wait for their WAL upload fill the backlog to half
     // the unflushed budget: past the high mark (a quarter), short of the
     // limit at which SlateDB holds every write back.
-    gate.uploads.send_replace(WalUploads::Held);
+    gate.hold();
     let inner = db.inner_db();
     let backlog = || {
         let unflushed = inner.unflushed_bytes().unwrap();
@@ -1315,7 +1315,7 @@ async fn the_datetime_conversion_waits_while_the_flush_backlog_is_high() {
     }
     assert_unconverted(&db).await;
 
-    gate.uploads.send_replace(WalUploads::Open);
+    gate.release();
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             match step(&db, &mut labels, &mut retries, Instant::now()).await {

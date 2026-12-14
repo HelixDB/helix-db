@@ -265,155 +265,17 @@ mod contract_tests {
     }
 }
 
-/// Object store that holds or fails WAL uploads, shared by fenced-commit tests.
-#[cfg(test)]
-pub(crate) mod gated_wal {
-    use std::sync::Arc;
-
-    use futures::stream::BoxStream;
-    use slatedb::object_store::memory::InMemory;
-    use slatedb::object_store::{
-        path::Path, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-        ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-        Result as ObjectStoreResult,
-    };
-    use tokio::sync::watch;
-
-    /// How the gated object store treats WAL uploads.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum WalUploads {
-        /// Uploads pass through.
-        Open,
-        /// Uploads wait until the policy changes.
-        Held,
-        /// Uploads fail, as an unavailable object store would.
-        Failing,
-    }
-
-    /// In-memory object store that can hold or fail WAL uploads, which lets a
-    /// test observe a batch that reached the memtable but is not yet durable.
-    #[derive(Debug)]
-    pub(crate) struct GatedWalStore {
-        inner: Arc<InMemory>,
-        /// Current WAL upload policy; tests switch it with `send_replace`.
-        pub(crate) uploads: watch::Sender<WalUploads>,
-    }
-
-    impl GatedWalStore {
-        /// Creates an empty store whose WAL uploads are open.
-        pub(crate) fn new() -> Self {
-            Self {
-                inner: Arc::new(InMemory::new()),
-                uploads: watch::Sender::new(WalUploads::Open),
-            }
-        }
-
-        /// A store over `memory`'s objects whose WAL uploads are open.
-        pub(crate) fn from_memory(memory: InMemory) -> Self {
-            Self {
-                inner: Arc::new(memory),
-                uploads: watch::Sender::new(WalUploads::Open),
-            }
-        }
-
-        /// The same objects as a restarted process sees them, with open
-        /// uploads. Uploads this store holds never land, so a database it
-        /// served loses its WAL tail as a crash would.
-        pub(crate) fn restarted(&self) -> Self {
-            Self {
-                inner: Arc::clone(&self.inner),
-                uploads: watch::Sender::new(WalUploads::Open),
-            }
-        }
-    }
-
-    impl std::fmt::Display for GatedWalStore {
-        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("gated-wal-memory")
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ObjectStore for GatedWalStore {
-        async fn put_opts(
-            &self,
-            location: &Path,
-            payload: PutPayload,
-            options: PutOptions,
-        ) -> ObjectStoreResult<PutResult> {
-            if location.as_ref().contains("/wal/") {
-                let uploads = *self
-                    .uploads
-                    .subscribe()
-                    .wait_for(|uploads| *uploads != WalUploads::Held)
-                    .await
-                    .expect("the gate outlives its store");
-                if uploads == WalUploads::Failing {
-                    return Err(slatedb::object_store::Error::NotImplemented {
-                        operation: "put".to_string(),
-                        implementer: self.to_string(),
-                    });
-                }
-            }
-            self.inner.put_opts(location, payload, options).await
-        }
-
-        async fn put_multipart_opts(
-            &self,
-            location: &Path,
-            options: PutMultipartOptions,
-        ) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(location, options).await
-        }
-
-        async fn get_opts(
-            &self,
-            location: &Path,
-            options: GetOptions,
-        ) -> ObjectStoreResult<GetResult> {
-            self.inner.get_opts(location, options).await
-        }
-
-        fn delete_stream(
-            &self,
-            locations: BoxStream<'static, ObjectStoreResult<Path>>,
-        ) -> BoxStream<'static, ObjectStoreResult<Path>> {
-            self.inner.delete_stream(locations)
-        }
-
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
-            self.inner.list(prefix)
-        }
-
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&Path>,
-        ) -> ObjectStoreResult<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn copy_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            options: CopyOptions,
-        ) -> ObjectStoreResult<()> {
-            self.inner.copy_opts(from, to, options).await
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU64;
 
     use bytes::Bytes;
+    use helix_db_testkit::gated_wal::GatedWalStore;
     use slatedb::object_store::ObjectStore;
     use slatedb::{DbTransaction, IsolationLevel};
 
     use super::super::registry::{VectorCacheRegistry, VectorCacheVisibility};
     use super::super::store::VectorMemoryStore;
-    use super::gated_wal::{GatedWalStore, WalUploads};
     use super::*;
     use crate::encoding::keys::scope::DataScope;
     use crate::search::vector::distance::Cosine;
@@ -581,7 +443,7 @@ mod tests {
 
     impl FencedWriter {
         async fn open(name: &str) -> Self {
-            let gate = Arc::new(GatedWalStore::new());
+            let gate = Arc::new(GatedWalStore::default());
             let db = slatedb::Db::builder(name, Arc::clone(&gate) as Arc<dyn ObjectStore>)
                 .build()
                 .await
@@ -653,7 +515,7 @@ mod tests {
     async fn fenced_commit_resolves_once_applied_and_returns_once_durable() {
         let writer = FencedWriter::open("fenced-commit-durable").await;
         let (transaction, fences) = writer.fenced_transaction().await;
-        writer.gate.uploads.send_replace(WalUploads::Held);
+        writer.gate.hold();
         let mut commit = Box::pin(commit_fenced(transaction, fences, |_| {}));
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -686,7 +548,7 @@ mod tests {
             "the caller still waits for the write to become durable"
         );
 
-        writer.gate.uploads.send_replace(WalUploads::Open);
+        writer.gate.release();
         assert!(commit.await.unwrap().is_some());
         writer.db.close().await.unwrap();
     }
@@ -695,7 +557,7 @@ mod tests {
     async fn cancelled_fenced_commit_still_resolves_its_fence_on_the_detached_task() {
         let writer = FencedWriter::open("fenced-commit-cancelled").await;
         let (transaction, fences) = writer.fenced_transaction().await;
-        writer.gate.uploads.send_replace(WalUploads::Held);
+        writer.gate.hold();
         let mut commit = Box::pin(commit_fenced(transaction, fences, |_| {}));
         assert!(futures::poll!(commit.as_mut()).is_pending());
         drop(commit);
@@ -716,7 +578,7 @@ mod tests {
         assert!(guard.store().get_upper_vector(8).is_some());
         drop(guard);
 
-        writer.gate.uploads.send_replace(WalUploads::Open);
+        writer.gate.release();
         writer.db.close().await.unwrap();
     }
 
@@ -724,7 +586,7 @@ mod tests {
     async fn fenced_commit_evicts_when_storage_fails_after_applying_the_batch() {
         let writer = FencedWriter::open("fenced-commit-post-apply-error").await;
         let (transaction, fences) = writer.fenced_transaction().await;
-        writer.gate.uploads.send_replace(WalUploads::Failing);
+        writer.gate.fail();
 
         let error = commit_fenced(transaction, fences, |_| {})
             .await

@@ -7842,10 +7842,10 @@ mod tests {
     /// running ahead of durability for as long as the upload stays held.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_build_runs_at_most_one_slice_ahead_of_its_upload() {
-        use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+        use helix_db_testkit::gated_wal::GatedWalStore;
 
         let scope = DataScope::LegacyUnscoped;
-        let store = Arc::new(GatedWalStore::new());
+        let store = Arc::new(GatedWalStore::default());
         // One entity per step keeps the build running for many slices.
         let config = DbConfig::new().with_secondary_index_lifecycle_tuning(
             config::SecondaryIndexLifecycleTuning::default().with_batch_rows(
@@ -7902,7 +7902,7 @@ mod tests {
         .await
         .expect("the build runs its steps");
 
-        store.uploads.send_replace(WalUploads::Held);
+        store.hold();
         // A slice is one second; by then the task waits for its upload.
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         let stalled = entities().await;
@@ -7916,7 +7916,7 @@ mod tests {
             stalled < 50_000,
             "the build must still be scanning when it stops"
         );
-        store.uploads.send_replace(WalUploads::Open);
+        store.release();
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while entities().await == stalled {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;

@@ -3789,11 +3789,11 @@ async fn a_build_that_can_never_fit_scans_serially_without_waiting() {
 /// the next one finds the serial stage.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_attempt_starts_only_once_its_count_is_durable() {
-    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+    use helix_db_testkit::gated_wal::GatedWalStore;
     const NAME: &str = "vector-bulk-durable-count";
     let limits = entity_limits(16);
     for crash in [false, true] {
-        let store = Arc::new(GatedWalStore::new());
+        let store = Arc::new(GatedWalStore::default());
         let db = Db::builder(
             NAME,
             Arc::clone(&store) as Arc<dyn slatedb::object_store::ObjectStore>,
@@ -3812,7 +3812,7 @@ async fn an_attempt_starts_only_once_its_count_is_durable() {
         let driver = bulk_driver(2, BUDGET, 16);
         let mut claim_sequence = 1;
 
-        store.uploads.send_replace(WalUploads::Held);
+        store.hold();
         drive_steps(&db, &driver, build_id, &mut claim_sequence, limits, COUNT).await;
         assert_eq!(attempts(&db, build_id).await, Some(1));
         {
@@ -3830,7 +3830,7 @@ async fn an_attempt_starts_only_once_its_count_is_durable() {
                 "the attempt read its source before its count was uploaded"
             );
             if !crash {
-                store.uploads.send_replace(WalUploads::Open);
+                store.release();
                 assert_eq!(reading.await, CommittedOperationStep::Progressed);
             }
         }
@@ -7327,11 +7327,11 @@ async fn a_second_build_is_built_in_bulk_after_the_first() {
 async fn the_status_never_leaves_the_bulk_stage_before_the_stored_record_does() {
     use crate::index_lifecycle::outbox::read_durable_operation_record;
     use crate::index_lifecycle::{status_record, IndexOperationStage, IndexOperationStatus};
-    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+    use helix_db_testkit::gated_wal::GatedWalStore;
     let limits = entity_limits(16);
     for (name, off) in [("turned-off", true), ("finished", false)] {
         let path = format!("vector-bulk-durable-status-{name}");
-        let store = Arc::new(GatedWalStore::new());
+        let store = Arc::new(GatedWalStore::default());
         let open = async |store: Arc<dyn slatedb::object_store::ObjectStore>| {
             Db::builder(path.as_str(), store)
                 .with_merge_operator(Arc::new(crate::merge_operator::HelixMergeOperator::new()))
@@ -7377,7 +7377,7 @@ async fn the_status_never_leaves_the_bulk_stage_before_the_stored_record_does() 
         db.flush().await.expect("the bulk stage is durable");
         assert_eq!(reported(&db).await, bulk, "{name}");
 
-        store.uploads.send_replace(WalUploads::Held);
+        store.hold();
         // The steps that leave the stage are applied, and none uploaded.
         while matches!(stored_scan(&db, build_id).await, Some(StoredScan::Bulk(_))) {
             drive_steps(&db, &leaving, build_id, &mut claim_sequence, limits, 1).await;
