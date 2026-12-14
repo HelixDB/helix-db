@@ -361,6 +361,117 @@ async fn first_per_element_matches_walks_from_repeated_inputs() {
 /// next layer, level `k` holds `3^k` walks but at most six nodes: keeping one
 /// row per node and level expands 1 + 3 + 5 + 6 + ... parents, not
 /// 1 + 3 + 9 + 27 + ....
+/// `other_n()` from an edge leaves by the endpoint the row's path did not
+/// arrive from, so two rows on one edge are interchangeable only when they
+/// arrived from the same node. On a triangle `a-b`, `b-c`, `a-c`, the level
+/// `both_e().repeat(other_n().both_e()).times(1)` holds `b-c` twice, once
+/// arrived from `b` and once from `c`: keeping one by edge alone would lose
+/// `b` from `other_n().dedup()`. Every emit and stop over that edge frontier
+/// must give the walks repeat's value, eagerly and pulled. The typed query
+/// builder repeats only over nodes, so such a frontier is built here as a
+/// plan.
+#[tokio::test]
+async fn edge_frontiers_keep_one_row_per_arrival_node() {
+    let graph = Graph {
+        name: "edge-frontier-triangle",
+        names: vec!["other", "match", "other"],
+        edges: vec![(0, 1), (1, 2), (0, 2)],
+        input: vec![0],
+    };
+    let (db, nodes) = open(&graph).await;
+    let input = [nodes[0]];
+    let both = |output| exec::ExecOp::Expand {
+        plan: ir::ExpandPlan {
+            direction: ir::ExpandDirection::Both,
+            label: ir::ExpandLabelPlan::Label(test_support::name("KNOWS")),
+            output,
+        },
+    };
+    let other_n = exec::ExecOp::Expand {
+        plan: ir::ExpandPlan {
+            direction: ir::ExpandDirection::Both,
+            label: ir::ExpandLabelPlan::Any,
+            output: ir::ExpandOutput::Nodes,
+        },
+    };
+    let body = child(vec![
+        context_source(),
+        other_n.clone(),
+        both(ir::ExpandOutput::Edges),
+    ]);
+    assert_eq!(
+        exec::RepeatBodyShape::of(&body),
+        exec::RepeatBodyShape::PerElement
+    );
+    let emits = [
+        ir::RepeatEmitPlan::None,
+        ir::RepeatEmitPlan::Before,
+        ir::RepeatEmitPlan::After,
+        ir::RepeatEmitPlan::All,
+    ];
+    let times = |count| NonZeroUsize::new(count).unwrap();
+    let stops = [
+        (ir::RepeatStopPlan::Times { count: times(1) }, 4),
+        (ir::RepeatStopPlan::Times { count: times(2) }, 4),
+        (ir::RepeatStopPlan::Times { count: times(3) }, 4),
+        (ir::RepeatStopPlan::MaxDepthOnly, 3),
+    ];
+    let consumers = [
+        vec![other_n.clone(), exec::ExecOp::Distinct],
+        vec![exec::ExecOp::Distinct],
+        vec![
+            other_n.clone(),
+            exec::ExecOp::Project {
+                projection: ir::ProjectionPlan::Exists,
+            },
+        ],
+    ];
+    let eager = exec::ExecProgram::default();
+    for emit in &emits {
+        for (stop, max_depth) in &stops {
+            for consumer in &consumers {
+                let plan = |frontier| {
+                    let mut ops = vec![
+                        source(),
+                        both(ir::ExpandOutput::Edges),
+                        repeat(&body, emit, stop, *max_depth, frontier),
+                    ];
+                    ops.extend(consumer.iter().cloned());
+                    linear(ops)
+                };
+                let walks = plan(exec::ExecRepeatFrontier::Walks);
+                let first = plan(exec::ExecRepeatFrontier::FirstPerElement);
+                let (expected, _) = run(&db, &walks, &eager, &input).await;
+                for (program, kind) in [(&eager, "eager"), (first.execution_program(), "pull")] {
+                    let (value, _) = run(&db, &first, program, &input).await;
+                    assert_eq!(value, expected, "{kind}: {emit:?}, {stop:?}, {consumer:?}");
+                }
+            }
+        }
+    }
+    // The case above, spelled out: `b` comes back only through `b-c`
+    // arrived from `c`.
+    let plan = linear(vec![
+        source(),
+        both(ir::ExpandOutput::Edges),
+        repeat(
+            &body,
+            &ir::RepeatEmitPlan::None,
+            &ir::RepeatStopPlan::Times { count: times(1) },
+            4,
+            exec::ExecRepeatFrontier::FirstPerElement,
+        ),
+        other_n,
+        exec::ExecOp::Distinct,
+    ]);
+    let (value, _) = run(&db, &plan, &eager, &input).await;
+    assert_eq!(
+        elements(value),
+        nodes.iter().copied().map(ElementRef::Node).collect()
+    );
+    db.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn first_per_element_expands_each_lattice_node_once_per_level() {
     const WIDTH: usize = 6;

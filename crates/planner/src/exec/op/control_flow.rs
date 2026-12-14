@@ -2,7 +2,7 @@ use std::num::NonZeroUsize;
 
 use serde::{Deserialize, Serialize};
 
-use crate::exec::{ExecCondition, ExecOp, ExecVariableOp, ExecutableSubplan};
+use crate::exec::{self, ExecutableSubplan};
 use crate::ir;
 
 /// Native executable branch plan.
@@ -58,20 +58,24 @@ impl ExecRepeatPlan {
 /// Contract for [`ExecRepeatFrontier::FirstPerElement`]: the consumer keeps
 /// only the first row of each current element (or only asks whether a row
 /// exists), and [`RepeatBodyShape::of`] classifies the body as
-/// [`RepeatBodyShape::PerElement`]. The executor may then drop any body row
-/// whose element it has already kept, and the consumer sees exactly the
-/// rows, in exactly the order, it sees with [`ExecRepeatFrontier::Walks`]:
+/// [`RepeatBodyShape::PerElement`]. A row's key is its element and, for an
+/// edge, the last node on its path: a both-direction expansion from an edge
+/// (`other_n()`) leaves by the endpoint the path did not arrive from, so two
+/// rows on one edge are interchangeable only when they arrived from the same
+/// node. The executor may then drop any body row whose key it has already
+/// kept, and the consumer sees exactly the rows, in exactly the order, it
+/// sees with [`ExecRepeatFrontier::Walks`]:
 ///
 /// - With [`ir::RepeatEmitPlan::None`] the result is the last level, so a
-///   row is dropped only when its element is already in the same level.
+///   row is dropped only when its key is already in the same level.
 /// - With any other emit the result is the union of levels, so a row is
-///   dropped when its element is in any earlier body output (not the input,
+///   dropped when its key is in any earlier body output (not the input,
 ///   whose rows were never checked against `until`). On a graph with cycles
 ///   the levels then run out instead of revisiting elements up to
 ///   `max_depth`.
 ///
-/// Rows on one element are interchangeable for a per-element body: the
-/// first such row of a level has the first parent of the level, so dropping
+/// Rows with one key are interchangeable for a per-element body: the first
+/// such row of a level has the first parent of the level, so dropping
 /// the later ones keeps the first row of every element in every later
 /// level, with its path, bindings and sack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,17 +83,11 @@ impl ExecRepeatPlan {
 pub enum ExecRepeatFrontier {
     /// Keep every row: one per walk.
     Walks,
-    /// Keep only the first row of each element, as described above.
+    /// Keep only the first row of each key, as described above.
     FirstPerElement,
 }
 
 /// How a repeat body maps a frontier to the next level.
-///
-/// ```
-/// use helix_planner::exec::RepeatBodyShape;
-///
-/// assert_ne!(RepeatBodyShape::PerElement, RepeatBodyShape::Frontier);
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepeatBodyShape {
     /// The body may read the frontier as a whole (a limit, order, count or
@@ -107,14 +105,64 @@ impl RepeatBodyShape {
     ///
     /// The body must be a single chain whose leaf injects
     /// [`ExecRepeatPlan::CONTEXT_VARIABLE`] and whose every other step is an
-    /// expansion or a filter that reads only the element: [`ExecOp::Expand`],
-    /// [`ExecOp::Filter`], [`ExecOp::Grep`], [`ExecOp::IndexMembership`] or
-    /// [`ExecOp::Noop`]. Predicates read only element properties, parameters
-    /// and the statement clock, and an expansion resets the row's virtual
-    /// properties, so the chain needs one expansion to make rows on one
+    /// expansion or a filter that reads only the element:
+    /// [`exec::ExecOp::Expand`], [`exec::ExecOp::Filter`],
+    /// [`exec::ExecOp::Grep`], [`exec::ExecOp::IndexMembership`] or
+    /// [`exec::ExecOp::Noop`]. Predicates read only element properties,
+    /// parameters and the statement clock, and an expansion resets the row's
+    /// virtual properties, so the chain needs one expansion to make rows on one
     /// element interchangeable: before it, a filter could read virtual
     /// properties the frontier rows of one element hold differently.
+    ///
+    /// ```
+    /// use helix_planner::exec::{self, RepeatBodyShape};
+    /// use helix_planner::{cost, ir, properties};
+    ///
+    /// let step = |id: usize, dependencies: &[usize], op: exec::ExecOp| exec::ExecStep {
+    ///     id: exec::ExecStepId::new(id).unwrap(),
+    ///     dependencies: dependencies
+    ///         .iter()
+    ///         .map(|id| exec::ExecStepId::new(*id).unwrap())
+    ///         .collect(),
+    ///     output: ir::BatchOutputPlan::Discard,
+    ///     semantic_return_shape: None,
+    ///     condition: exec::ExecCondition::Always,
+    ///     op,
+    ///     schedule: exec::ExecSchedule::Pipeline,
+    ///     delivered: properties::DeliveredProperties::default(),
+    ///     cost: cost::CostVector::ZERO,
+    /// };
+    /// let body = |last: exec::ExecOp| {
+    ///     let context = exec::ExecOp::Variable {
+    ///         op: exec::ExecVariableOp::SourceInject {
+    ///             variable: ir::NonEmptyString::new(exec::ExecRepeatPlan::CONTEXT_VARIABLE)
+    ///                 .unwrap(),
+    ///         },
+    ///     };
+    ///     let steps = vec![step(1, &[], context), step(2, &[1], last)];
+    ///     let root = exec::ExecStepId::new(2).unwrap();
+    ///     exec::ExecutableSubplan::new(ir::AtLeast::try_from_vec(steps).unwrap(), root).unwrap()
+    /// };
+    /// let out = exec::ExecOp::Expand {
+    ///     plan: ir::ExpandPlan {
+    ///         direction: ir::ExpandDirection::Out,
+    ///         output: ir::ExpandOutput::Nodes,
+    ///         label: ir::ExpandLabelPlan::Any,
+    ///     },
+    /// };
+    /// let limit = exec::ExecOp::Limit {
+    ///     count: ir::StreamBoundPlan::Literal(3),
+    /// };
+    ///
+    /// // `repeat(out())`: each row maps alone.
+    /// assert_eq!(RepeatBodyShape::of(&body(out)), RepeatBodyShape::PerElement);
+    /// // `repeat(limit(3))`: the body reads the level as a whole.
+    /// assert_eq!(RepeatBodyShape::of(&body(limit)), RepeatBodyShape::Frontier);
+    /// ```
     pub fn of(body: &ExecutableSubplan) -> Self {
+        // A loop rather than an iterator: each step's input is found by the
+        // step before it, and the walk ends at the first step that is not an
+        // element-wise operator.
         let step = |id| body.steps().iter().find(|step| step.id == id);
         let mut id = body.root();
         let mut chain = 0usize;
@@ -124,27 +172,27 @@ impl RepeatBodyShape {
                 return Self::Frontier;
             };
             chain += 1;
-            if !matches!(step.condition, ExecCondition::Always)
+            if !matches!(step.condition, exec::ExecCondition::Always)
                 || !matches!(step.output, ir::BatchOutputPlan::Discard)
             {
                 return Self::Frontier;
             }
             match (&step.op, step.dependencies.as_slice()) {
                 (
-                    ExecOp::Variable {
-                        op: ExecVariableOp::SourceInject { variable },
+                    exec::ExecOp::Variable {
+                        op: exec::ExecVariableOp::SourceInject { variable },
                     },
                     [],
                 ) if variable.as_ref() == ExecRepeatPlan::CONTEXT_VARIABLE => break,
-                (ExecOp::Expand { .. }, [input]) => {
+                (exec::ExecOp::Expand { .. }, [input]) => {
                     expands = true;
                     id = *input;
                 }
                 (
-                    ExecOp::Filter { .. }
-                    | ExecOp::Grep { .. }
-                    | ExecOp::IndexMembership { .. }
-                    | ExecOp::Noop,
+                    exec::ExecOp::Filter { .. }
+                    | exec::ExecOp::Grep { .. }
+                    | exec::ExecOp::IndexMembership { .. }
+                    | exec::ExecOp::Noop,
                     [input],
                 ) => id = *input,
                 _ => return Self::Frontier,
@@ -165,8 +213,8 @@ mod tests {
 
     use super::*;
     use crate::exec::{
-        ExecMergeMode, ExecNodeIndexMembershipPlan, ExecNodeMembershipSet, ExecSchedule, ExecStep,
-        ExecStepId,
+        ExecCondition, ExecMergeMode, ExecNodeIndexMembershipPlan, ExecNodeMembershipSet, ExecOp,
+        ExecSchedule, ExecStep, ExecStepId, ExecVariableOp,
     };
     use crate::{catalog, cost, properties};
 
