@@ -42,7 +42,7 @@ pub(super) fn matchable_range_direction_source<'a>(
     source: &'a impl RangeDirectionAccessPlan,
     ordering: &ir::OrderKeys,
 ) -> contracts::RangeDirectionRewriteMatch<'a> {
-    let [required] = ordering.as_ref() else {
+    let Some(required) = ordering.lead_with_ascending_id_ties() else {
         return contracts::RangeDirectionRewriteMatch::NotApplicable(
             contracts::RangeDirectionRewriteRejection::MultiKeyOrdering,
         );

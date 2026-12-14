@@ -159,3 +159,128 @@ fn ordered_edge_intersection_pushes_dynamic_limit_for_both_physical_directions()
         );
     }
 }
+
+/// Range rows tie-break by ascending element ID in both scan directions, so a
+/// `[p, $id asc]` page is served by the index alone: no sort, and the window
+/// bound reaches the scan whatever the physical index direction.
+#[test]
+fn value_then_ascending_id_order_is_served_by_either_range_direction() {
+    let id_asc = || ("$id", Order::Asc);
+    for physical in [RangeIndexDirection::Asc, RangeIndexDirection::Desc] {
+        for order in [Order::Asc, Order::Desc] {
+            let expected = if (physical == RangeIndexDirection::Asc) == (order == Order::Asc) {
+                crate::ir::RangeScanIteration::Forward
+            } else {
+                crate::ir::RangeScanIteration::Reverse
+            };
+            let node_indexes = IndexCatalogSnapshot::default().with_node_range(
+                ScopedPropertyDirectionKey::try_new("User", "age", physical).unwrap(),
+            );
+            let edge_indexes = IndexCatalogSnapshot::default().with_edge_range(
+                ScopedPropertyDirectionKey::try_new("LINK", "weight", physical).unwrap(),
+            );
+            for (plan, bound) in [
+                (
+                    executable_traversal(
+                        g().n_with_label_where("User", Predicate::gt("age", 0))
+                            .order_by_multiple(vec![("age", order), id_asc()])
+                            .limit(10),
+                        ctx(node_indexes.clone()),
+                    ),
+                    Some(10),
+                ),
+                (
+                    executable_traversal(
+                        g().n_with_label_where("User", Predicate::gt("age", 0))
+                            .order_by_multiple(vec![("age", order), id_asc()])
+                            .range(20, 30),
+                        ctx(node_indexes.clone()),
+                    ),
+                    Some(30),
+                ),
+                (
+                    executable_traversal(
+                        g().n_with_label_where("User", Predicate::gt("age", 0))
+                            .order_by_multiple(vec![("age", order), id_asc()])
+                            .skip(5)
+                            .limit(7),
+                        ctx(node_indexes.clone()),
+                    ),
+                    Some(12),
+                ),
+                (
+                    executable_traversal(
+                        g().n_with_label_where("User", Predicate::gt("age", 0))
+                            .order_by_multiple(vec![("age", order), id_asc()]),
+                        ctx(node_indexes.clone()),
+                    ),
+                    None,
+                ),
+                (
+                    executable_traversal(
+                        g().e_with_label_where("LINK", Predicate::gt("weight", 0))
+                            .order_by_multiple(vec![("weight", order), id_asc()])
+                            .range(20, 30),
+                        ctx(edge_indexes.clone()),
+                    ),
+                    Some(30),
+                ),
+            ] {
+                assert_no_exec_op_family(&plan, ExecOpFamily::Order);
+                let access = first_exec_access(&plan);
+                match bound {
+                    Some(bound) => assert!(
+                        matches!(access, ExecAccessPlan::Limited(limited)
+                            if matches!(limited.limit(), crate::exec::ExecAccessLimit::Static(limit) if limit.get() == bound)),
+                        "{physical:?}/{order:?}: {plan:#?}"
+                    ),
+                    None => assert!(
+                        !matches!(access, ExecAccessPlan::Limited(_)),
+                        "{plan:#?}"
+                    ),
+                }
+                let iteration = match unwrapped_first_exec_access(&plan) {
+                    ExecAccessPlan::Node(ExecNodeAccessPlan::RangeIndex { iteration, .. })
+                    | ExecAccessPlan::Edge(crate::exec::ExecEdgeAccessPlan::RangeIndex {
+                        iteration,
+                        ..
+                    }) => *iteration,
+                    other => panic!("expected a range scan, got {other:#?}"),
+                };
+                assert_eq!(iteration, expected, "{physical:?}/{order:?}: {plan:#?}");
+            }
+        }
+    }
+}
+
+/// Only ascending ID ties come from the index: descending ID ties, other tie
+/// keys, keys after `$id` and an ID-first order keep their explicit sort.
+#[test]
+fn orders_the_range_index_cannot_deliver_keep_their_sort() {
+    let indexes = IndexCatalogSnapshot::default()
+        .with_node_range(
+            ScopedPropertyDirectionKey::try_new("User", "age", RangeIndexDirection::Asc).unwrap(),
+        )
+        .with_node_range(
+            ScopedPropertyDirectionKey::try_new("User", "age", RangeIndexDirection::Desc).unwrap(),
+        );
+    for orderings in [
+        vec![("age", Order::Asc), ("$id", Order::Desc)],
+        vec![("age", Order::Desc), ("$id", Order::Desc)],
+        vec![("age", Order::Asc), ("name", Order::Asc)],
+        vec![("age", Order::Asc), ("$id", Order::Asc), ("name", Order::Asc)],
+        vec![("$id", Order::Asc), ("age", Order::Asc)],
+        vec![("name", Order::Asc), ("$id", Order::Asc)],
+    ] {
+        let plan = executable_traversal(
+            g().n_with_label_where("User", Predicate::gt("age", 0))
+                .order_by_multiple(orderings.clone())
+                .limit(10),
+            ctx(indexes.clone()),
+        );
+        assert!(
+            has_exec_op_family(&plan, ExecOpFamily::Order),
+            "{orderings:?} must sort: {plan:#?}"
+        );
+    }
+}

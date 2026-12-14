@@ -3,8 +3,7 @@
 use super::super::super::contract::AccessPhysicalContract;
 use super::super::super::{
     delivered::{
-        access_delivered_close, access_delivered_with, range_delivered_ordering, with_key_locality,
-        with_ordering,
+        access_delivered_close, access_delivered_with, with_key_locality, with_ordering,
     },
     estimates::{
         equality_index_rows, search_cardinality, search_estimated_rows, stats_rows,
@@ -13,7 +12,7 @@ use super::super::super::{
     kv::{point_ids_access_contract, unbounded_range_access},
 };
 use super::family::{AccessSourceFamily, EqualityIndexKind};
-use crate::{catalog, cost, ir, physical, properties};
+use crate::{catalog, cost, exec, ir, physical, properties};
 
 pub(super) fn empty_access_contract(element: properties::ElementKind) -> AccessPhysicalContract {
     AccessPhysicalContract::new_secondary(
@@ -218,7 +217,7 @@ pub(super) fn range_index_contract(
         physical::PhysicalAccess::RangeIndex,
         with_ordering(
             access_delivered_close(element),
-            range_delivered_ordering(key),
+            exec::range_ordering(key, iteration),
         ),
         storage
             .ordered_range_scan(rows, iteration)
