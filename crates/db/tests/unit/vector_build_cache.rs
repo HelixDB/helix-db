@@ -215,6 +215,107 @@ async fn only_scan_steps_offer_a_session_and_the_budget_bounds_them() {
     budget_contracts(&first, &first_record).await;
 }
 
+/// A retained session is checked out only as the distance kernel it was
+/// retained as.
+///
+/// A checkout of its owner at its checkpoint as another kernel takes the
+/// session out and plans with a fresh one, under the lease the retained bytes
+/// set. No index changes its metric under one record revision, so only a
+/// contract can ask for it.
+#[tokio::test]
+async fn a_retained_session_is_reused_only_as_its_own_distance_kernel() {
+    type Cosine = vector::distance::Cosine;
+    const BUDGET: usize = 1 << 20;
+    let db = Db::builder(
+        "vector-build-cache-kernel-contracts",
+        Arc::new(InMemory::new()),
+    )
+    .build()
+    .await
+    .expect("contract database opens");
+    bootstrap_writer(&db)
+        .await
+        .expect("contract database bootstraps");
+    let (operation, record) = create_build(&db, DataScope::LegacyUnscoped, "embedding").await;
+    let checkpoint = VectorBuildCheckpoint::new(&operation, &record, operation.progress().clone());
+    let cache = VectorBuildCache::new(
+        NonZeroU64::new(u64::try_from(BUDGET).expect("budget fits u64")).expect("positive"),
+    );
+    let retain_build = || async {
+        cache
+            .after_commit(
+                checkpoint.operation_id,
+                CommittedOperationStep::Progressed,
+                build_offer(&cache, &checkpoint, 8),
+            )
+            .await;
+    };
+
+    // A build step of another kernel gets a fresh session, and the retained
+    // Euclidean one is gone.
+    retain_build().await;
+    let other = cache.checkout::<Cosine>(&checkpoint).await;
+    assert_eq!(
+        (other.simhash_count(), other.max_payload_bytes()),
+        (0, BUDGET)
+    );
+    assert!(retained_sizes(&cache).is_empty());
+    drop(other);
+    retain_build().await;
+    assert_eq!(
+        cache
+            .checkout::<Euclidean>(&checkpoint)
+            .await
+            .simhash_count(),
+        8,
+        "its own kernel resumes it"
+    );
+
+    // A publication attempt's lease demands what it resumes with plus the
+    // larger of that and its allowance. The other kernel's session sets that
+    // demand and is then dropped.
+    let gates = IndexScopeGates::default();
+    let target = publication_target(1);
+    let reuse = VectorPublicationCheckpoint {
+        target,
+        index_record_revision: record.revision(),
+        commit: NonZeroU64::MIN,
+    };
+    let allowance = BUDGET / MAX_RETAINED_PUBLICATIONS;
+    let retain = || {
+        retain_publication(
+            &cache,
+            &gates,
+            target,
+            record.revision(),
+            8,
+            PublicationBacklog::Pending,
+        )
+    };
+    retain().await;
+    let permit = gates.publication_permit(target).await;
+    let other = cache
+        .checkout_publication::<Cosine>(&permit, Some(&reuse), NonZeroU64::MIN)
+        .await;
+    assert_eq!(
+        (other.simhash_count(), other.max_payload_bytes()),
+        (0, session_bytes(8) + allowance)
+    );
+    assert!(retained_sizes(&cache).is_empty());
+    drop((other, permit));
+    retain().await;
+    let permit = gates.publication_permit(target).await;
+    let own = cache
+        .checkout_publication::<Euclidean>(&permit, Some(&reuse), NonZeroU64::MIN)
+        .await;
+    assert_eq!(
+        (own.simhash_count(), own.max_payload_bytes()),
+        (8, session_bytes(8) + allowance)
+    );
+    drop((own, permit));
+    db.close().await.expect("contract database closes");
+}
+
 /// Bytes one retained session of `simhashes` fixture SimHashes charges: its
 /// namespace plus one SimHash entry each.
 const fn session_bytes(simhashes: usize) -> usize {
@@ -232,10 +333,10 @@ fn build_offer(
         OfferedVectorBuild::for_tests(
             cache,
             VectorPlanningCheckpoint::Build(checkpoint.clone()),
-            Box::new(VectorBuildSession::<Euclidean>::with_test_simhashes(
+            VectorBuildSession::<Euclidean>::with_test_simhashes(
                 NonZeroU64::new(1 << 20).expect("session budget is positive"),
                 simhashes,
-            )),
+            ),
         ),
     )))
 }
@@ -257,10 +358,10 @@ async fn retain_publication(
             index_record_revision: revision,
             commit: NonZeroU64::MIN,
         }),
-        Box::new(VectorBuildSession::<Euclidean>::with_test_simhashes(
+        VectorBuildSession::<Euclidean>::with_test_simhashes(
             NonZeroU64::new(1 << 20).expect("session budget is positive"),
             simhashes,
-        )),
+        ),
     );
     cache.retain_publication(&permit, offered, backlog).await;
 }
