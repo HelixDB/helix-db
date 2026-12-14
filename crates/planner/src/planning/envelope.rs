@@ -9,7 +9,7 @@ mod handoff_trace;
 mod root_kind;
 mod write_contract;
 
-use helix_ast::batch::{BatchQuery, ReadBatch, WriteBatch};
+use helix_ast::batch::{BatchEntry, BatchQuery, ReadBatch, WriteBatch};
 
 use crate::{error, ir, trace};
 
@@ -20,28 +20,40 @@ pub(crate) struct PlanEnvelope {
     pub(crate) trace: trace::PlanningTrace,
 }
 
+/// Each constructor validates the submitted batch and traces `planned`, the
+/// entries as they are lowered after the batch-wide variable rewrites, so the
+/// handoff trace numbers entries the way the selected trace does.
 impl PlanEnvelope {
-    pub(crate) fn from_query(query: &BatchQuery) -> Result<Self, error::PlannerError> {
+    pub(crate) fn from_query(
+        query: &BatchQuery,
+        planned: &[BatchEntry],
+    ) -> Result<Self, error::PlannerError> {
         match query {
-            BatchQuery::Read(batch) => Self::read(batch),
-            BatchQuery::Write(batch) => Self::write(batch),
+            BatchQuery::Read(batch) => Self::read(batch, planned),
+            BatchQuery::Write(batch) => Self::write(batch, planned),
         }
     }
 
-    pub(crate) fn read(batch: &ReadBatch) -> Result<Self, error::PlannerError> {
+    pub(crate) fn read(
+        batch: &ReadBatch,
+        planned: &[BatchEntry],
+    ) -> Result<Self, error::PlannerError> {
         Ok(Self {
             kind: ir::PlanKind::Read,
             returns: return_plan(batch.returns())?,
-            trace: handoff_trace::native_handoff_trace(batch.entries()),
+            trace: handoff_trace::native_handoff_trace(planned),
         })
     }
 
-    pub(crate) fn write(batch: &WriteBatch) -> Result<Self, error::PlannerError> {
+    pub(crate) fn write(
+        batch: &WriteBatch,
+        planned: &[BatchEntry],
+    ) -> Result<Self, error::PlannerError> {
         write_contract::validate_write_batch(batch)?;
         Ok(Self {
             kind: ir::PlanKind::Write,
             returns: return_plan(&batch.returns)?,
-            trace: handoff_trace::native_handoff_trace(&batch.entries),
+            trace: handoff_trace::native_handoff_trace(planned),
         })
     }
 }
@@ -70,26 +82,24 @@ fn return_plan(returns: &[String]) -> Result<ir::ReturnPlan, error::PlannerError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helix_ast::batch::{BatchEntry, NamedQuery};
+    use helix_ast::batch::NamedQuery;
     use helix_ast::graph::NodeRef;
     use helix_ast::traversal::AstNode;
 
     #[test]
     fn plan_envelope_validates_returns_and_kind() {
-        let read = PlanEnvelope::read(
-            &ReadBatch::try_from_parts(
-                vec![BatchEntry::Query(Box::new(NamedQuery {
-                    name: Some("users".to_owned()),
-                    root: AstNode::Nodes {
-                        reference: NodeRef::All,
-                    },
-                    condition: None,
-                }))],
-                vec!["users".to_owned()],
-            )
-            .expect("read fixture should be valid"),
+        let batch = ReadBatch::try_from_parts(
+            vec![BatchEntry::Query(Box::new(NamedQuery {
+                name: Some("users".to_owned()),
+                root: AstNode::Nodes {
+                    reference: NodeRef::All,
+                },
+                condition: None,
+            }))],
+            vec!["users".to_owned()],
         )
-        .unwrap();
+        .expect("read fixture should be valid");
+        let read = PlanEnvelope::read(&batch, batch.entries()).unwrap();
         assert_eq!(read.kind, ir::PlanKind::Read);
         assert!(matches!(read.returns, ir::ReturnPlan::Variables(_)));
         assert_eq!(read.trace.events.len(), 1);
@@ -104,10 +114,13 @@ mod tests {
             trace::TraceReason::NativeAstRoot(ir::NonEmptyString::from_static("nodes"))
         );
 
-        let duplicate = PlanEnvelope::write(&WriteBatch {
-            entries: Vec::new(),
-            returns: vec!["users".to_owned(), "users".to_owned()],
-        });
+        let duplicate = PlanEnvelope::write(
+            &WriteBatch {
+                entries: Vec::new(),
+                returns: vec!["users".to_owned(), "users".to_owned()],
+            },
+            &[],
+        );
         assert!(matches!(
             duplicate,
             Err(error::PlannerError::DuplicateReturnVariable { .. })

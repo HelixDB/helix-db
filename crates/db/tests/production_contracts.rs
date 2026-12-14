@@ -41,6 +41,8 @@ mod matches;
 mod order_through_dedup;
 #[path = "production_contracts/pull_paths.rs"]
 mod pull_paths;
+#[path = "production_contracts/unread_variables.rs"]
+mod unread_variables;
 
 fn run_high_stack_contract<F, Fut>(name: &'static str, contract: F)
 where

@@ -150,10 +150,12 @@ fn steps_that_change_rows_before_the_order_keep_the_sort() {
             .dedup()
             .order_by("createdAt", Order::Desc)
             .limit(5),
+        // A capture read later holds the stream in access order.
         messages()
             .as_("all")
             .order_by("createdAt", Order::Desc)
-            .limit(5),
+            .limit(5)
+            .within("all"),
         messages()
             .out(Some("REPLY"))
             .dedup()
@@ -181,7 +183,8 @@ fn a_dedup_over_a_variable_source_stays() {
                 .order_by("createdAt", Order::Desc)
                 .limit(5),
         )
-        .returning(["result"]);
+        // Returned, so `ids` stays a variable instead of being inlined.
+        .returning(["result", "ids"]);
     let plan = crate::planning::plan_read_batch(&batch, &context).unwrap();
     assert!(
         has_exec_op_family(&plan, ExecOpFamily::Distinct),

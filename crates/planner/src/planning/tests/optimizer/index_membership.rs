@@ -1174,7 +1174,8 @@ fn label_less_sources_and_unknown_streams_use_membership() {
         read_batch()
             .var_as("items", g().n_with_label("Attribute"))
             .var_as("result", result.values(vec!["kind"]))
-            .returning(["result"])
+            // Returned, so `items` stays a variable instead of being inlined.
+            .returning(["result", "items"])
     };
     // Without an exploration budget a labeled source's own filter may stay
     // per row, but the filters these sources feed never do.

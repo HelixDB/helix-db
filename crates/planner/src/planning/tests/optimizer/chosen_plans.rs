@@ -409,10 +409,11 @@ fn cascades_stream_wrapper_matrix_preserves_indexed_access_and_wrapper_ops() {
     assert_no_exec_op_family(&variables, ExecOpFamily::Order);
     assert_no_exec_window(&variables);
 
-    let store = executable_traversal(
+    let store = executable_traversal_keeping(
         g().n_with_label_where("User", Predicate::eq("username", "alice"))
             .store("cached_users"),
         ctx(indexes.clone()),
+        &["cached_users"],
     );
     assert_selected_root_family(&store, "alternative");
     assert_selected_rule(&store, KnownRuleId::SeedAccessPipeline);
@@ -1527,9 +1528,10 @@ fn cascades_limit_pushdown_matrix_proves_tight_caps_and_barriers() {
     assert_no_exec_op_family(&duplicate_free_edge_distinct_limit, ExecOpFamily::Distinct);
     assert_no_exec_window(&duplicate_free_edge_distinct_limit);
 
-    let variable_write_barrier = executable_traversal(
+    let variable_write_barrier = executable_traversal_keeping(
         g().n(NodeRef::all()).store("seen").limit(2usize),
         PlannerContext::default(),
+        &["seen"],
     );
     assert_eq!(first_kv_read_limit(&variable_write_barrier), None);
     assert!(has_exec_op_family(
