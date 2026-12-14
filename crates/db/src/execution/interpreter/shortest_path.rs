@@ -347,7 +347,7 @@ mod tests {
     }
 
     /// Runs `plan` on a fresh context and returns the path plus how many
-    /// neighbor lists the search read.
+    /// neighbor rows the search read, as neighbor lists or edge counts.
     async fn run_counted(db: &crate::HelixDB, plan: &ir::ShortestPathPlan) -> (Vec<u64>, usize) {
         let mut context = ExecutionContext::new(db, ParamBindings::default());
         let ExecutionValue::Scalars(path) = context.execute_shortest_path(plan).await.unwrap()
@@ -367,7 +367,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shortest_path_to_a_target_without_entering_edges_reads_one_neighbor_list() {
+    async fn shortest_path_to_a_target_without_entering_edges_reads_one_row() {
         for component_size in [4, 32] {
             let db = test_support::open_db("shortest-path-isolated-target").await;
             let nodes = add_nodes(&db, component_size).await;
