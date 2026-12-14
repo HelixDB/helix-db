@@ -279,6 +279,13 @@ mod tests {
         let layer0 =
             include_bytes!("../fuzz/corpus/current_search_records/vector-layer0-empty.bin");
         assert!(vectors::decode_layer0_neighbors_and_simhash(&layer0[1..layer0.len() - 1]).is_ok());
+        let metadata = include_bytes!("../fuzz/corpus/current_search_records/vector-metadata.bin");
+        assert!(vectors::metadata::decode_metadata(&metadata[1..metadata.len() - 1]).is_ok());
+        let item = include_bytes!("../fuzz/corpus/current_search_records/vector-item-cosine.bin");
+        assert_eq!(item[0].wrapping_sub(b'0') % 11, 10);
+        let parts = vectors::item::split_item_parts(&item[1..item.len() - 1], 4).unwrap();
+        assert_eq!(parts.header(), 5.0_f32.to_le_bytes());
+        assert_eq!(parts.payload().len(), 8);
     }
 
     #[test]
