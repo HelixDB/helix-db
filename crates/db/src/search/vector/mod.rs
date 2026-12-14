@@ -1014,44 +1014,9 @@ pub fn decode_neighbors(data: &[u8]) -> Result<Vec<NodeId>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytemuck::{Pod, Zeroable};
     use rand::SeedableRng;
     use std::borrow::Cow;
     use std::collections::HashMap;
-
-    #[derive(Debug, Clone)]
-    enum BinaryTestDistance {}
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-    struct BinaryTestHeader {
-        marker: u32,
-    }
-
-    impl Distance for BinaryTestDistance {
-        type Header = BinaryTestHeader;
-        type VectorCodec = unaligned_vector::Binary;
-
-        fn name() -> &'static str {
-            "binary-test"
-        }
-
-        fn new_header(
-            _vector: &unaligned_vector::UnalignedVector<Self::VectorCodec>,
-        ) -> Self::Header {
-            BinaryTestHeader { marker: 7 }
-        }
-
-        fn distance(_p: &Item<Self>, _q: &Item<Self>) -> f32 {
-            0.0
-        }
-
-        fn norm_no_header(_v: &unaligned_vector::UnalignedVector<Self::VectorCodec>) -> f32 {
-            0.0
-        }
-    }
-
-    impl distance::sealed::Sealed for BinaryTestDistance {}
 
     #[test]
     fn test_config_builder_with_m_rederives_ml() {
@@ -1205,7 +1170,7 @@ mod tests {
         assert!(decode_entry_candidate_layer(&[0]).is_err());
         assert_eq!(decode_metadata(&[]).unwrap_err(), "Empty metadata data");
         assert!(matches!(
-            decode_item::<BinaryTestDistance>(&[0; 3], VectorDimension::try_new(8).unwrap()),
+            decode_item::<distance::Cosine>(&[0; 3], VectorDimension::try_new(8).unwrap()),
             Err(VectorItemDecodeError::HeaderTooShort { .. })
         ));
         assert_eq!(
@@ -1224,29 +1189,6 @@ mod tests {
 
         assert_eq!(metadata.config.index_name, decoded.config.index_name);
         assert_eq!(metadata.config.dimension, decoded.config.dimension);
-    }
-
-    #[test]
-    fn test_item_encoding_roundtrip_binary_codec() {
-        let vector = unaligned_vector::UnalignedVector::<unaligned_vector::Binary>::from_slice(&[
-            1.0, -1.0, 3.0, 0.0, 2.0, -5.0, 0.0, 1.0,
-        ]);
-        assert_eq!(BinaryTestDistance::name(), "binary-test");
-        assert_eq!(BinaryTestDistance::new_header(&vector).marker, 7);
-        assert_eq!(BinaryTestDistance::norm_no_header(&vector), 0.0);
-        let item = Item::<BinaryTestDistance> {
-            header: BinaryTestDistance::new_header(&vector),
-            vector: std::borrow::Cow::Owned(vector.into_owned()),
-        };
-        assert_eq!(BinaryTestDistance::distance(&item, &item), 0.0);
-
-        let encoded = encode_item(&item);
-        let decoded =
-            decode_item::<BinaryTestDistance>(&encoded, VectorDimension::try_new(8).unwrap())
-                .unwrap();
-
-        assert_eq!(decoded.header.marker, 7);
-        assert_eq!(decoded.vector.as_bytes(), item.vector.as_bytes());
     }
 
     #[test]

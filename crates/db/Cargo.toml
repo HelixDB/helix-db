@@ -84,7 +84,6 @@ reqwest = "0.13.3"
 default = []
 index-lifecycle-testing = []
 test-util = ["tokio/test-util"]
-future-vector-codecs = []
 # Benchmarks only: exposes `db::bench_internals`, the internal fixtures the
 # `db` benches drive. No production build enables it.
 bench-internals = []

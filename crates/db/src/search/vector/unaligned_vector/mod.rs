@@ -3,8 +3,6 @@
 //! Vector rows remain in their deployed physical representation. This module
 //! provides checked views over those bytes so distance kernels can consume
 //! current `f32` payloads without alignment assumptions or format rewrites.
-//! Future binary and binary-quantized codecs stay feature-gated and are not
-//! descriptor-bindable active formats.
 
 use std::{
     borrow::{Borrow, Cow},
@@ -13,25 +11,13 @@ use std::{
     mem::transmute,
 };
 
-#[cfg(any(test, feature = "future-vector-codecs"))]
-pub use binary::Binary;
-#[cfg(any(test, feature = "future-vector-codecs"))]
-pub use binary_quantized::BinaryQuantized;
 pub use simhash::{SimHash, SimHashError, SimHasher};
 
 use bytemuck::pod_collect_to_vec;
 
-#[cfg(any(test, feature = "future-vector-codecs"))]
-mod binary;
-#[cfg(any(test, feature = "future-vector-codecs"))]
-mod binary_quantized;
 mod f32;
 pub mod simhash;
 
-#[cfg(test)]
-mod binary_quantized_test;
-#[cfg(test)]
-mod binary_test;
 #[cfg(test)]
 mod codec_test;
 
@@ -207,7 +193,7 @@ impl<Codec: UnalignedVectorCodec> fmt::Debug for UnalignedVector<Codec> {
             return list.finish();
         }
 
-        // With binary quantization we may be padding with a lot of zeros
+        // Summarize an all-zero tail instead of hiding it behind "other".
         if vec[10..].iter().all(|v| *v == 0.0) {
             list.entry(&"0.0, ...");
         } else {

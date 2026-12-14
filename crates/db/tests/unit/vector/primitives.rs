@@ -2,8 +2,7 @@
 //!
 //! This child module executes the real byte-view, SimHash,
 //! candidate-ordering, typed-result, and query-local randomness boundaries.
-//! It deliberately excludes reserved f16, binary, and binary-quantized codecs
-//! and performs no database I/O, so coverage cannot introduce or migrate a
+//! It performs no database I/O, so coverage cannot introduce or migrate a
 //! persisted representation.
 
 use std::borrow::{Borrow, Cow};
@@ -106,7 +105,7 @@ impl<const WORD_SIZE: usize> Distance for InvalidWordDistance<WORD_SIZE> {
     }
 }
 
-/// Exercises every typed vector-item decoder result without future codecs.
+/// Exercises every typed vector-item decoder result.
 #[test]
 fn item_decoder_contracts() {
     let dimension = VectorDimension::try_new(3).unwrap();
