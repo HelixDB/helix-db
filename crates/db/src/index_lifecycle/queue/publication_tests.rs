@@ -44,6 +44,7 @@ use crate::encoding::v2::keys::{
 use crate::encoding::v2::values::indexes::operation_queue::{
     QueueFamily, QueueOperand, QueuedOperation, QueuedOperationId, QueuedPayload, QueuedTextPayload,
 };
+use crate::encoding::v2::values::indexes::vector::metadata::{decode_metadata, encode_metadata};
 use crate::index_lifecycle::work::{TextPartition, TextStatisticsContribution};
 use crate::index_lifecycle::{
     ActiveIndexHandle, IndexElementKind, IndexEntityId, ValidatedDynamicIndexDefinition,
@@ -1627,13 +1628,10 @@ async fn contradict_metadata(db: &HelixDB, physical_index_id: u64) {
         .await
         .unwrap()
         .expect("the namespace has metadata");
-    let mut metadata = crate::search::vector::decode_metadata(&stored).unwrap();
+    let mut metadata = decode_metadata(&stored).unwrap();
     metadata.config.property_name = "contradicting_embedding".to_string();
     db.inner_db()
-        .put(
-            &key,
-            crate::search::vector::encode_metadata(&metadata).as_slice(),
-        )
+        .put(&key, encode_metadata(&metadata).as_slice())
         .await
         .unwrap();
 }
@@ -3132,7 +3130,7 @@ async fn edge_vector_and_text_indexes_publish_every_edge_mutation() {
                     named.insert(item.source_node_id());
                 }
                 VectorKey::IndexMetadata(item) => {
-                    let metadata = crate::search::vector::decode_metadata(&value).unwrap();
+                    let metadata = decode_metadata(&value).unwrap();
                     counts.insert(item.index_id(), metadata.count);
                     named.extend(metadata.entry_point);
                 }

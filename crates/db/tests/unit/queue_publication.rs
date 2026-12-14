@@ -42,6 +42,7 @@ use crate::config::{
 use crate::encoding::v2::keys::indexes::vector::{VectorIndexMetadataKey, VectorKey};
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::encoding::v2::keys::{DataKey, DataKeyKind};
+use crate::encoding::v2::values::indexes::vector::metadata::{decode_metadata, encode_metadata};
 use crate::index_lifecycle::{
     IndexDdlReceipt, IndexGenerationId, IndexId, IndexOperationId, IndexOperationStatus,
     ValidatedDynamicIndexDefinition, VectorPhysicalLayout,
@@ -1029,11 +1030,9 @@ async fn inconsistent_namespace_metadata_fails_closed() {
         .await
         .expect("metadata reads")
         .expect("namespace has metadata");
-    let mut contradicting =
-        crate::search::vector::decode_metadata(&original).expect("metadata decodes");
+    let mut contradicting = decode_metadata(&original).expect("metadata decodes");
     contradicting.config.property_name = "contradicting_embedding".to_string();
-    let contradicting =
-        Bytes::copy_from_slice(crate::search::vector::encode_metadata(&contradicting).as_slice());
+    let contradicting = Bytes::copy_from_slice(encode_metadata(&contradicting).as_slice());
     let publisher = writer_publisher(&db);
     for (errors, (metadata, change)) in [
         (Some(contradicting.clone()), Change::Remove(removed)),

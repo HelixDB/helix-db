@@ -140,7 +140,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::HelixDbError;
 
-use crate::encoding::v2::keys::indexes::vector::{VectorKey, VectorMetadataScanPrefix};
 use crate::encoding::v2::values::indexes::vector as vector_values;
 use crate::encoding::NodeId;
 
@@ -663,41 +662,6 @@ pub fn index_id_from_name(name: &str) -> u64 {
 }
 
 // =============================================================================
-// Key Space Layout for Vector Indexes
-// =============================================================================
-
-/// Create the current core-vector prefix used to discover metadata rows.
-///
-/// The deployed key layout places the row kind after the hashed index ID, so
-/// this prefix also covers non-metadata core rows. Every result must be parsed
-/// and filtered; bounded callers must count those unrelated rows as scan work.
-pub fn make_vector_index_metadata_scan_prefix() -> Bytes {
-    VectorMetadataScanPrefix::new().to_bytes()
-}
-
-pub fn is_vector_index_metadata_key(key: &[u8]) -> bool {
-    matches!(
-        VectorKey::parse_from_slice(key),
-        Ok(VectorKey::IndexMetadata(_))
-    )
-}
-
-/// Encode entry-candidate node layer as `[layer:2]`.
-pub fn encode_entry_candidate_layer(layer: u16) -> Bytes {
-    vector_values::entry_candidate::encode_entry_candidate_layer(layer)
-}
-
-/// Decode entry-candidate node layer from `[layer:2]`.
-pub fn decode_entry_candidate_layer(data: &[u8]) -> Result<u16, String> {
-    vector_values::entry_candidate::decode_entry_candidate_layer(data).map_err(|_| {
-        format!(
-            "Invalid entry-candidate layer length: expected 2 bytes, got {}",
-            data.len()
-        )
-    })
-}
-
-// =============================================================================
 // Layer Selection
 // =============================================================================
 
@@ -805,16 +769,6 @@ pub(crate) fn select_diverse<'a, D: Distance>(
 // =============================================================================
 // Serialization helpers
 // =============================================================================
-
-/// Serialize a vector index metadata
-pub(crate) fn encode_metadata(metadata: &VectorIndexMetadata) -> rkyv::util::AlignedVec<16> {
-    vector_values::metadata::encode_metadata(metadata)
-}
-
-/// Deserialize vector index metadata
-pub(crate) fn decode_metadata(data: &[u8]) -> Result<VectorIndexMetadata, String> {
-    vector_values::metadata::decode_metadata(data).map_err(|error| error.to_string())
-}
 
 /// Serialize an Item<D> (header + vector)
 pub fn encode_item<D: Distance>(item: &Item<D>) -> Bytes {
@@ -987,17 +941,6 @@ impl From<VectorValidationError> for VectorItemDecodeError {
     }
 }
 
-/// Serialize neighbor list (Vec<NodeId>)
-pub fn encode_neighbors(neighbors: &[NodeId]) -> Bytes {
-    vector_values::neighbors::encode_flat_neighbors(neighbors)
-}
-
-/// Deserialize neighbor list
-pub fn decode_neighbors(data: &[u8]) -> Result<Vec<NodeId>, String> {
-    vector_values::neighbors::decode_flat_neighbors(data)
-        .map_err(|_| "Invalid neighbor data length".to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1153,29 +1096,11 @@ mod tests {
     }
 
     #[test]
-    fn test_decoders_reject_invalid_inputs() {
-        assert!(decode_entry_candidate_layer(&[0]).is_err());
-        assert_eq!(decode_metadata(&[]).unwrap_err(), "Empty metadata data");
+    fn item_decoder_rejects_a_short_header() {
         assert!(matches!(
             decode_item::<distance::Cosine>(&[0; 3], VectorDimension::try_new(8).unwrap()),
             Err(VectorItemDecodeError::HeaderTooShort { .. })
         ));
-        assert_eq!(
-            decode_neighbors(&[0]).unwrap_err(),
-            "Invalid neighbor data length"
-        );
-    }
-
-    #[test]
-    fn test_metadata_encoding() {
-        let config = VectorIndexConfig::new("test", "emb", 64);
-        let metadata = VectorIndexMetadata::new(config);
-
-        let encoded = encode_metadata(&metadata);
-        let decoded = decode_metadata(&encoded).unwrap();
-
-        assert_eq!(metadata.config.index_name, decoded.config.index_name);
-        assert_eq!(metadata.config.dimension, decoded.config.dimension);
     }
 
     #[test]

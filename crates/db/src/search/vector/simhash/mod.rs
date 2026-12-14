@@ -238,15 +238,12 @@ impl SimHashCache {
         node_id: NodeId,
         vector: &[f32],
     ) -> Result<SimHash, HelixDbError> {
-        let simhash = self.simhasher.hash_from_slice(vector).map_err(|error| {
-            let SimHashError::DimensionMismatch { expected, actual } = error else {
-                return HelixDbError::InvariantViolation(error.to_string());
-            };
-            HelixDbError::InvalidDimension {
+        let simhash = self.simhasher.hash_from_slice(vector).map_err(
+            |SimHashError::DimensionMismatch { expected, actual }| HelixDbError::InvalidDimension {
                 expected,
                 got: actual,
-            }
-        })?;
+            },
+        )?;
         self.set(txn, node_id, simhash)?;
         Ok(simhash)
     }
@@ -261,18 +258,12 @@ impl SimHashCache {
         node_id: NodeId,
         vector: &ValidatedMetricVector<'_>,
     ) -> Result<SimHash, HelixDbError> {
-        let simhash = vector
-            .values()
-            .compute_simhash(&self.simhasher)
-            .map_err(|error| {
-                let SimHashError::DimensionMismatch { expected, actual } = error else {
-                    return HelixDbError::InvariantViolation(error.to_string());
-                };
-                HelixDbError::InvalidDimension {
-                    expected,
-                    got: actual,
-                }
-            })?;
+        let simhash = vector.values().compute_simhash(&self.simhasher).map_err(
+            |SimHashError::DimensionMismatch { expected, actual }| HelixDbError::InvalidDimension {
+                expected,
+                got: actual,
+            },
+        )?;
         let key = self.make_simhash_key(node_id);
         txn.put(key, encode_simhash(simhash.bits()))?;
         Ok(simhash)

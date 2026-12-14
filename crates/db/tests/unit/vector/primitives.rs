@@ -226,12 +226,6 @@ fn active_primitive_contracts() {
         count: 0,
     };
     assert!(invalid_metadata.validated_state().is_err());
-    let encoded_layer = encode_entry_candidate_layer(7);
-    assert_eq!(decode_entry_candidate_layer(&encoded_layer).unwrap(), 7);
-    assert!(decode_entry_candidate_layer(&[0]).is_err());
-    let encoded_neighbors = encode_neighbors(&[1, 2, 3]);
-    assert_eq!(decode_neighbors(&encoded_neighbors).unwrap(), [1, 2, 3]);
-    assert!(decode_neighbors(&[0]).is_err());
     assert_eq!(
         VectorDimension::try_new_with_max(3, NonZeroUsize::new(4).unwrap())
             .unwrap()
@@ -255,14 +249,6 @@ fn active_primitive_contracts() {
         .with_m(usize::MAX);
     assert_eq!(extreme_connections.m0, 0);
     assert!(extreme_connections.validate().is_err());
-    let metadata_key = crate::encoding::v2::keys::indexes::vector::VectorKey::IndexMetadata(
-        crate::encoding::v2::keys::indexes::vector::VectorIndexMetadataKey::new(7),
-    )
-    .to_bytes();
-    assert!(is_vector_index_metadata_key(&metadata_key));
-    assert!(!is_vector_index_metadata_key(
-        &make_vector_index_metadata_scan_prefix()
-    ));
 
     let invalid_bytes = [0_u8; 3];
     let error = unaligned_vector::UnalignedVector::from_bytes(&invalid_bytes).unwrap_err();
@@ -304,17 +290,6 @@ fn active_primitive_contracts() {
     assert_eq!(from_slice.collision_count(&from_slice), 64);
     assert_eq!(from_slice.hamming_distance(&from_slice), 0);
     assert!(from_slice.passes_threshold(&from_slice, 64));
-    assert_eq!(
-        unaligned_vector::SimHash::from_bytes(&from_slice.to_bytes()).unwrap(),
-        from_slice
-    );
-    assert!(matches!(
-        unaligned_vector::SimHash::from_bytes(&[0; 7]),
-        Err(unaligned_vector::SimHashError::InvalidLength {
-            expected: 8,
-            actual: 7
-        })
-    ));
     assert!(matches!(
         hasher.hash_from_slice(&[1.0, 2.0]),
         Err(unaligned_vector::SimHashError::DimensionMismatch {

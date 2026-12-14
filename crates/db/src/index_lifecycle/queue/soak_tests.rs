@@ -57,6 +57,8 @@ use crate::encoding::v2::keys::scope::DataScope;
 use crate::encoding::v2::keys::{DataKey, DataKeyKind, ManagedIndexKey, RecordKind, ScopedKey};
 use crate::encoding::v2::values::indexes::operation_queue::QueueFamily;
 use crate::encoding::v2::values::indexes::vector::decode_layer0_neighbors;
+use crate::encoding::v2::values::indexes::vector::entry_candidate::decode_entry_candidate_layer;
+use crate::encoding::v2::values::indexes::vector::metadata::decode_metadata;
 use crate::encoding::v2::values::indexes::vector::neighbors::decode_upper_neighbors;
 use crate::encoding::v2::values::property::encode_index_partition_value;
 use crate::encoding::v2::values::property::property_value::PropertyValue as StoredValue;
@@ -1329,7 +1331,7 @@ impl Namespace {
         };
         match vector_key {
             VectorKey::IndexMetadata(_) => {
-                let metadata = crate::search::vector::decode_metadata(value).unwrap();
+                let metadata = decode_metadata(value).unwrap();
                 self.count = Some(metadata.count);
                 self.entry_point = metadata.entry_point;
                 self.max_layer = Some(metadata.max_layer);
@@ -1378,10 +1380,8 @@ impl Namespace {
             }
             VectorKey::EntryCandidateNode(key) => {
                 self.candidates.insert(key.node_id());
-                self.layers.insert(
-                    key.node_id(),
-                    crate::search::vector::decode_entry_candidate_layer(value).unwrap(),
-                );
+                self.layers
+                    .insert(key.node_id(), decode_entry_candidate_layer(value).unwrap());
             }
             VectorKey::TxnGuard(_) => {}
             key @ (VectorKey::IndexPrefix(_)
