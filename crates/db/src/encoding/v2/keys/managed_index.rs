@@ -1327,4 +1327,97 @@ substring_compaction_pointer=fefefefefefefefefefefefefefefefefe0b010000000000000
 dropped_generation=fefefefefefefefefefefefefefefefefe0d00000000000000010000000000000002
 ");
     }
+
+    /// Literal index-record keys for every identity family and element kind.
+    ///
+    /// Layout: `0x06` data prefix, `0x01` index-record kind, family byte
+    /// (`0x01` equality, `0x02` range, `0x03` vector, `0x04` text), element
+    /// byte (`0x01` node, `0x02` edge), then the big-endian `u32`-length
+    /// prefixed UTF-8 label and property.
+    #[test]
+    pub(crate) fn index_record_keys_are_frozen_for_every_identity_family() {
+        let identity = |family, element_kind, label: &str| {
+            IndexIdentity::new(
+                family,
+                element_kind,
+                IndexComponent::try_new("label", label).unwrap(),
+                IndexComponent::try_new("property", "p").unwrap(),
+            )
+        };
+        let goldens = [
+            (
+                identity(
+                    IndexIdentityFamily::SecondaryEquality,
+                    IndexElementKind::Edge,
+                    "L",
+                ),
+                "06010102000000014c0000000170",
+            ),
+            (
+                identity(
+                    IndexIdentityFamily::SecondaryRange,
+                    IndexElementKind::Node,
+                    "L",
+                ),
+                "06010201000000014c0000000170",
+            ),
+            (
+                identity(
+                    IndexIdentityFamily::SecondaryRange,
+                    IndexElementKind::Edge,
+                    "L",
+                ),
+                "06010202000000014c0000000170",
+            ),
+            (
+                identity(IndexIdentityFamily::Vector, IndexElementKind::Node, "L"),
+                "06010301000000014c0000000170",
+            ),
+            (
+                identity(IndexIdentityFamily::Vector, IndexElementKind::Edge, "L"),
+                "06010302000000014c0000000170",
+            ),
+            (
+                identity(IndexIdentityFamily::Text, IndexElementKind::Edge, "L"),
+                "06010402000000014c0000000170",
+            ),
+            (
+                identity(
+                    IndexIdentityFamily::SecondaryRange,
+                    IndexElementKind::Node,
+                    "Lé",
+                ),
+                concat!("0601020100000003", "4cc3a9", "0000000170"),
+            ),
+            (
+                identity(IndexIdentityFamily::Substring, IndexElementKind::Node, "L"),
+                "06010501000000014c0000000170",
+            ),
+        ];
+        for (identity, expected) in goldens {
+            let key = ScopedKey::index_record(identity);
+            let mut encoded = Vec::with_capacity(key.encoded_len());
+            key.encode_into(&mut encoded);
+            assert_eq!(hex(&encoded), expected);
+            assert_eq!(ScopedKey::parse_from_slice(&encoded).unwrap(), key);
+        }
+
+        let unhex = |hex: &str| {
+            (0..hex.len())
+                .step_by(2)
+                .map(|offset| u8::from_str_radix(&hex[offset..offset + 2], 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        for rejected in [
+            "06010001000000014c0000000170",
+            "06010601000000014c0000000170",
+            "06010300000000014c0000000170",
+            "06010303000000014c0000000170",
+        ] {
+            assert!(
+                ScopedKey::parse_from_slice(&unhex(rejected)).is_err(),
+                "{rejected}"
+            );
+        }
+    }
 }
