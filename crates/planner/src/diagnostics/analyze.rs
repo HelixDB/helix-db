@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::access;
 use super::{
-    DeepTraversalInsight, MissingIndexInsight, PlannerDiagnostics, PlannerInsight,
-    PlannerStatistics, PredicatePropertySet, SecondaryIndexKind, UnboundedScanInsight,
-    MAX_PLANNER_INSIGHTS,
+    AccessDiagnostic, DeepTraversalInsight, MissingIndexInsight, PlannerDiagnostics,
+    PlannerInsight, PlannerStatistics, PredicatePropertySet, SecondaryIndexKind,
+    UnboundedScanInsight, MAX_PLANNER_INSIGHTS,
 };
 use crate::{analysis, catalog, context, exec, ir, rules};
 
@@ -14,6 +15,7 @@ pub(super) struct Analyzer<'a> {
     statistics: PlannerStatistics,
     missing_indexes: BTreeMap<MissingIndexKey, usize>,
     unbounded_scans: BTreeMap<UnboundedScanKey, usize>,
+    accesses: Vec<AccessDiagnostic>,
     maximum_traversal_depth: usize,
 }
 
@@ -24,6 +26,7 @@ impl<'a> Analyzer<'a> {
             statistics: PlannerStatistics::default(),
             missing_indexes: BTreeMap::new(),
             unbounded_scans: BTreeMap::new(),
+            accesses: Vec::new(),
             maximum_traversal_depth: 0,
         }
     }
@@ -35,6 +38,7 @@ impl<'a> Analyzer<'a> {
         PlannerDiagnostics {
             statistics: self.statistics,
             insights,
+            accesses: self.accesses,
         }
     }
 
@@ -121,6 +125,18 @@ impl<'a> Analyzer<'a> {
                     .and_modify(|occurrences| *occurrences = occurrences.saturating_add(1))
                     .or_insert(1);
             });
+        let mut access_sites = lineages.access_sites;
+        for step in steps {
+            let position = lineages
+                .positions
+                .position(step.id)
+                .expect("every step has a position");
+            self.accesses.extend(
+                std::mem::take(&mut access_sites[position])
+                    .into_iter()
+                    .map(access::AccessSite::finish),
+            );
+        }
     }
 
     fn analyze_op(
@@ -179,8 +195,12 @@ impl<'a> Analyzer<'a> {
                 self.statistics.for_each = self.statistics.for_each.saturating_add(1);
                 self.analyze_steps(body.steps(), body.execution_program(), operator_depth, 0);
             }
+            exec::ExecOp::IndexMembership { plan } => {
+                if let Some(residual) = &plan.residual {
+                    self.attach_residual_to_accesses(step, residual, lineages);
+                }
+            }
             exec::ExecOp::Distinct
-            | exec::ExecOp::IndexMembership { .. }
             | exec::ExecOp::Grep { .. }
             | exec::ExecOp::VectorSearch { .. }
             | exec::ExecOp::TextSearch { .. }
@@ -654,6 +674,28 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    fn attach_residual_to_accesses(
+        &self,
+        step: &exec::ExecStep,
+        predicate: &ir::PredicatePlan,
+        lineages: &mut StepLineages<'_>,
+    ) {
+        let [dependency] = step.dependencies.as_slice() else {
+            return;
+        };
+        let Some(lineage) = lineages.resolve(*dependency) else {
+            return;
+        };
+        lineage.access_sources.iter().for_each(|source| {
+            let Some(position) = lineages.positions.position(*source) else {
+                return;
+            };
+            lineages.access_sites[position]
+                .iter_mut()
+                .for_each(|site| site.push_residual(predicate.predicate()));
+        });
+    }
+
     fn analyze_filter(
         &mut self,
         step: &exec::ExecStep,
@@ -676,6 +718,14 @@ impl<'a> Analyzer<'a> {
                 .expect("resolved unbounded source is pre-registered")
                 .predicate_properties
                 .extend(predicate_properties.iter().cloned());
+        });
+        lineage.access_sources.iter().for_each(|source| {
+            let Some(position) = lineages.positions.position(*source) else {
+                return;
+            };
+            lineages.access_sites[position]
+                .iter_mut()
+                .for_each(|site| site.push_residual(predicate.predicate()));
         });
 
         let AccessLineageScope::Uniform(scope) = &lineage.scope else {
@@ -921,6 +971,7 @@ struct AccessScope {
 enum AccessLineageScope {
     Uniform(AccessScope),
     Mixed,
+    Unscoped,
 }
 
 /// Access facts that survive operators which preserve the current stream.
@@ -928,6 +979,7 @@ enum AccessLineageScope {
 struct AccessLineage {
     scope: AccessLineageScope,
     unbounded_sources: BTreeSet<exec::ExecStepId>,
+    access_sources: BTreeSet<exec::ExecStepId>,
 }
 
 /// One selected unbounded source and the value-free predicate facts attached
@@ -950,6 +1002,8 @@ struct StepLineages<'s> {
     visiting: Vec<bool>,
     /// The unbounded scan, if any, each step selects.
     unbounded_sites: Vec<Option<UnboundedScanSite>>,
+    /// The selected accesses, if any, each step produces.
+    access_sites: Vec<Vec<access::AccessSite>>,
 }
 
 impl<'s> StepLineages<'s> {
@@ -967,12 +1021,17 @@ impl<'s> StepLineages<'s> {
                 })
             })
             .collect();
+        let access_sites = by_position
+            .iter()
+            .map(|step| access::from_exec_op(&step.op))
+            .collect();
         Self {
             positions,
             memo: vec![None; steps.len()],
             visiting: vec![false; steps.len()],
             steps: by_position,
             unbounded_sites,
+            access_sites,
         }
     }
 
@@ -995,13 +1054,15 @@ impl<'s> StepLineages<'s> {
     fn lineage_for_step(&mut self, position: usize) -> Option<AccessLineage> {
         let step = self.steps[position];
         match &step.op {
-            exec::ExecOp::Access { plan } => scope_for_access(plan).map(|scope| AccessLineage {
-                scope: AccessLineageScope::Uniform(scope),
+            exec::ExecOp::Access { plan } => Some(AccessLineage {
+                scope: scope_for_access(plan)
+                    .map_or(AccessLineageScope::Unscoped, AccessLineageScope::Uniform),
                 unbounded_sources: self.unbounded_sites[position]
                     .is_some()
                     .then_some(step.id)
                     .into_iter()
                     .collect(),
+                access_sources: BTreeSet::from([step.id]),
             }),
             exec::ExecOp::KvRead(exec::KvReadPlan::RangeScan { keyspace, .. }) => {
                 Some(AccessLineage {
@@ -1014,8 +1075,18 @@ impl<'s> StepLineages<'s> {
                         .then_some(step.id)
                         .into_iter()
                         .collect(),
+                    access_sources: BTreeSet::from([step.id]),
                 })
             }
+            exec::ExecOp::KvRead(
+                exec::KvReadPlan::Get { .. }
+                | exec::KvReadPlan::MultiGet(_)
+                | exec::KvReadPlan::PrefixScan { .. },
+            ) => Some(AccessLineage {
+                scope: AccessLineageScope::Unscoped,
+                unbounded_sources: BTreeSet::new(),
+                access_sources: BTreeSet::from([step.id]),
+            }),
             exec::ExecOp::Merge {
                 mode:
                     exec::ExecMergeMode::Union
@@ -1046,12 +1117,7 @@ impl<'s> StepLineages<'s> {
                 };
                 self.resolve(*dependency)
             }
-            exec::ExecOp::KvRead(
-                exec::KvReadPlan::Get { .. }
-                | exec::KvReadPlan::MultiGet(_)
-                | exec::KvReadPlan::PrefixScan { .. },
-            )
-            | exec::ExecOp::Expand { .. }
+            exec::ExecOp::Expand { .. }
             | exec::ExecOp::Count { .. }
             | exec::ExecOp::Project { .. }
             | exec::ExecOp::Aggregate { .. }
@@ -1298,7 +1364,9 @@ fn edge_access_label(access: &exec::ExecAccessPlan) -> Option<&ir::NonEmptyStrin
     }
 }
 
-fn node_secondary_set_label(set: &exec::ExecNodeSecondarySetPlan) -> Option<&ir::NonEmptyString> {
+pub(super) fn node_secondary_set_label(
+    set: &exec::ExecNodeSecondarySetPlan,
+) -> Option<&ir::NonEmptyString> {
     match set {
         exec::ExecNodeSecondarySetPlan::Empty => None,
         exec::ExecNodeSecondarySetPlan::Bitmap(bitmap) => node_bitmap_label(bitmap),
@@ -1325,7 +1393,9 @@ fn node_secondary_set_label(set: &exec::ExecNodeSecondarySetPlan) -> Option<&ir:
     }
 }
 
-fn edge_secondary_set_label(set: &exec::ExecEdgeSecondarySetPlan) -> Option<&ir::NonEmptyString> {
+pub(super) fn edge_secondary_set_label(
+    set: &exec::ExecEdgeSecondarySetPlan,
+) -> Option<&ir::NonEmptyString> {
     match set {
         exec::ExecEdgeSecondarySetPlan::Empty => None,
         exec::ExecEdgeSecondarySetPlan::Bitmap(bitmap) => edge_bitmap_label(bitmap),
@@ -1378,7 +1448,7 @@ fn edge_bitmap_lookup_count(bitmap: &exec::ExecEdgeBitmapExpr) -> usize {
     }
 }
 
-fn node_bitmap_label(bitmap: &exec::ExecNodeBitmapExpr) -> Option<&ir::NonEmptyString> {
+pub(super) fn node_bitmap_label(bitmap: &exec::ExecNodeBitmapExpr) -> Option<&ir::NonEmptyString> {
     match bitmap {
         exec::ExecNodeBitmapExpr::PointRead { key, .. }
         | exec::ExecNodeBitmapExpr::BatchedUnionRead { key, .. } => Some(&key.label),
@@ -1392,7 +1462,7 @@ fn node_bitmap_label(bitmap: &exec::ExecNodeBitmapExpr) -> Option<&ir::NonEmptyS
     }
 }
 
-fn edge_bitmap_label(bitmap: &exec::ExecEdgeBitmapExpr) -> Option<&ir::NonEmptyString> {
+pub(super) fn edge_bitmap_label(bitmap: &exec::ExecEdgeBitmapExpr) -> Option<&ir::NonEmptyString> {
     match bitmap {
         exec::ExecEdgeBitmapExpr::PointRead { key, .. }
         | exec::ExecEdgeBitmapExpr::BatchedUnionRead { key, .. } => Some(&key.label),
@@ -1421,6 +1491,7 @@ fn combine_lineages(lineages: Vec<Option<AccessLineage>>) -> Option<AccessLineag
                         combined.scope = AccessLineageScope::Mixed;
                     }
                     combined.unbounded_sources.extend(next.unbounded_sources);
+                    combined.access_sources.extend(next.access_sources);
                     combined
                 }
                 None => next,
@@ -1432,7 +1503,7 @@ fn combine_lineages(lineages: Vec<Option<AccessLineage>>) -> Option<AccessLineag
     Some(combined)
 }
 
-fn collect_predicate_properties(
+pub(super) fn collect_predicate_properties(
     predicate: &helix_ast::expr::Predicate,
     properties: &mut BTreeSet<ir::NonEmptyString>,
 ) {
@@ -1558,7 +1629,7 @@ fn effective_filter_label(
     }
 }
 
-const fn element_for_keyspace(keyspace: exec::ElementKeyspace) -> catalog::ElementKind {
+pub(super) const fn element_for_keyspace(keyspace: exec::ElementKeyspace) -> catalog::ElementKind {
     match keyspace {
         exec::ElementKeyspace::NodeProperty => catalog::ElementKind::Node,
         exec::ElementKeyspace::EdgeEndpoints => catalog::ElementKind::Edge,

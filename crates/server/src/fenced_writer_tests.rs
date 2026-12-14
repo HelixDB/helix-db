@@ -75,7 +75,7 @@ fn native_write() -> Vec<u8> {
 }
 
 /// One request of every kind each transport takes: (HTTP path, body).
-fn every_request() -> [(&'static str, Vec<u8>); 8] {
+fn every_request() -> [(&'static str, Vec<u8>); 9] {
     let sql = |query: &str| {
         json!({"query": query, "mappings": {"tables": {"docs": "Doc"}}})
             .to_string()
@@ -85,6 +85,7 @@ fn every_request() -> [(&'static str, Vec<u8>); 8] {
     [
         ("/v2/query", native_read()),
         ("/v2/query", native_write()),
+        ("/v2/query/explain", native_read()),
         ("/v2/cypher", cypher("MATCH (d:Doc) RETURN count(d)")),
         ("/v2/cypher", cypher("CREATE (:Doc)")),
         ("/v2/cypher/explain", cypher("MATCH (d:Doc) RETURN d")),
@@ -102,6 +103,7 @@ async fn grpc_call(service: &grpc::GrpcService, path: &str, body: Vec<u8>) -> Op
     });
     let result = match path {
         "/v2/query" => service.execute_query(request).await,
+        "/v2/query/explain" => service.explain_query(request).await,
         "/v2/cypher" => service.execute_cypher(request).await,
         "/v2/cypher/explain" => service.explain_cypher(request).await,
         "/v2/sql" => service.execute_sql(request).await,

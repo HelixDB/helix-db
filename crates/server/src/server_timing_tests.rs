@@ -57,6 +57,7 @@ async fn send(
     });
     let result = match path {
         "/v2/query" => grpc.execute_query(request).await,
+        "/v2/query/explain" => grpc.explain_query(request).await,
         "/v2/cypher" => grpc.execute_cypher(request).await,
         "/v2/sql" => grpc.execute_sql(request).await,
         "/v2/cypher/explain" => grpc.explain_cypher(request).await,
@@ -328,6 +329,7 @@ async fn a_failed_request_reports_only_execution() {
 async fn explain_reports_only_execution_and_health_reports_nothing() {
     let server = Server::open("server-timing-other-routes").await;
     for (path, body) in [
+        ("/v2/query/explain", native_write()),
         (
             "/v2/cypher/explain",
             json!({"query": "MATCH (n:Timed) RETURN n"})
