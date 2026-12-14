@@ -740,7 +740,36 @@ pub(crate) struct TextStatisticsEntityValue {
 
 #[cfg(test)]
 mod tests {
-    use super::{SplitPruning, SPLIT_PRUNING_BLOOM_WORDS};
+    use bytes::Bytes;
+
+    use super::{SplitPruning, TextPartition, SPLIT_PRUNING_BLOOM_WORDS};
+
+    /// The fingerprint is the `partition` component of partition-mapping
+    /// keys, and the canonical bytes also seed the stored HNSW layer.
+    #[test]
+    fn partition_canonical_bytes_and_fingerprints_are_frozen() {
+        for (partition, canonical, fingerprint) in [
+            (
+                TextPartition::Unpartitioned,
+                [0x01].as_slice(),
+                "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
+            ),
+            (
+                TextPartition::try_tenant_value(Bytes::from_static(b"acme")).unwrap(),
+                [0x02, 0, 0, 0, 4, b'a', b'c', b'm', b'e'].as_slice(),
+                "471528df1d0afd18a73b1a51f91ed66638720b31aa3307cf5126a7ebcef79299",
+            ),
+        ] {
+            assert_eq!(partition.canonical_bytes().as_ref(), canonical);
+            let hex = partition
+                .fingerprint()
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            assert_eq!(hex, fingerprint);
+        }
+    }
 
     #[test]
     fn split_pruning_is_conservative_and_composable() {

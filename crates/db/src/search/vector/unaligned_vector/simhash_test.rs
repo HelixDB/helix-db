@@ -16,6 +16,65 @@ mod tests {
         bytes
     }
 
+    /// SimHash bits are stored in SimHash rows and as the order code of every
+    /// item key, so the seeded projections and the bits they give a vector
+    /// are part of the stored format. Each row pins the SHA-256 of a
+    /// dimension's 64 hyperplanes (little-endian `f32`) and the bits of one
+    /// fixed vector.
+    #[test]
+    fn seeded_projections_and_hash_bits_are_frozen() {
+        use sha2::{Digest, Sha256};
+
+        use crate::search::vector::generation::CURRENT_SIMHASH_SEED;
+
+        let frozen = [3, 128, 768, 1536].map(|dimension| {
+            let hasher = SimHasher::new_with_seed(dimension, CURRENT_SIMHASH_SEED);
+            let mut digest = Sha256::new();
+            for component in hasher.hyperplanes() {
+                digest.update(component.to_le_bytes());
+            }
+            let digest = digest
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let vector = (0..dimension)
+                .map(|index| ((index * 37 % 101) as f32 - 50.0) / 50.0)
+                .collect::<Vec<_>>();
+            let bits = hasher.hash_from_slice(&vector).unwrap().bits();
+            (dimension, digest, format!("{bits:#018x}"))
+        });
+        assert_eq!(
+            frozen.each_ref().map(|(dimension, digest, bits)| (
+                *dimension,
+                digest.as_str(),
+                bits.as_str()
+            )),
+            [
+                (
+                    3,
+                    "4f7b5e659c8975fb8215ea91ab44b9eb30d13f575cebc6825d1c55ef9ab33645",
+                    "0x14924e01e54f7a49"
+                ),
+                (
+                    128,
+                    "4b8f60fee7ad4447390ade3f3112b131d602f43c4e2c701cf107565aa035cc23",
+                    "0xcb7da194a7f71049"
+                ),
+                (
+                    768,
+                    "bc54027c38759d922adaa7b467ddeb6d57cc4e020e5fa0f9f541983db99580ca",
+                    "0x174e664ab1242597"
+                ),
+                (
+                    1536,
+                    "cadc0b32864874fa2a21fd3499f0729def841d89180bbec4bf2510c2d1235443",
+                    "0xf160d8326acd5273"
+                ),
+            ]
+        );
+    }
+
     #[test]
     fn f32_aligned_and_unaligned_paths_preserve_exact_simhash_bits() {
         for dimension in [1, 15, 16, 17, 31, 32, 33, 1536] {

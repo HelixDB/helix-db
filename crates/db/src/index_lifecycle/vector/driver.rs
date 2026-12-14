@@ -5396,6 +5396,60 @@ mod tests {
         DistanceScore, SearchParams, SimHashMode, ValidatedVectorGenerationHandle,
     };
 
+    /// An entity's layer is stored in its entry-candidate row and in the
+    /// keys of its upper-layer rows, and queue publication derives it again
+    /// for every later write of the entity. Pins which of the first 256
+    /// entities are placed on layers 1 and 2, without and with a partition;
+    /// the rest are on layer 0.
+    #[test]
+    fn deterministic_layers_are_frozen() {
+        let ValidatedDynamicIndexDefinition::Vector(definition) = definition(None) else {
+            unreachable!("the fixture defines a vector index");
+        };
+        let entities_by_layer = |partition: TextPartition| {
+            let document = VectorIndexedDocument {
+                partition,
+                vector: Vec::new(),
+            };
+            let mut by_layer = [Vec::new(), Vec::new(), Vec::new()];
+            for entity_id in 0..256_u64 {
+                let layer = deterministic_layer(
+                    IndexId::new(1).unwrap(),
+                    IndexGenerationId::new(1).unwrap(),
+                    &definition,
+                    IndexEntityId::new(entity_id),
+                    &document,
+                );
+                by_layer[usize::from(layer)].push(entity_id);
+            }
+            let [ground, first, second] = by_layer;
+            assert_eq!(ground.len() + first.len() + second.len(), 256);
+            (first, second)
+        };
+        assert_eq!(
+            entities_by_layer(TextPartition::Unpartitioned),
+            (
+                vec![
+                    11, 12, 25, 31, 56, 65, 69, 109, 145, 175, 191, 192, 204, 213, 218, 241, 242,
+                    246
+                ],
+                vec![21, 75, 88]
+            )
+        );
+        assert_eq!(
+            entities_by_layer(
+                TextPartition::try_tenant_value(bytes::Bytes::from_static(b"acme")).unwrap()
+            ),
+            (
+                vec![
+                    7, 21, 31, 40, 68, 72, 78, 90, 99, 101, 145, 152, 171, 181, 184, 188, 211, 213,
+                    218, 224, 240, 246
+                ],
+                vec![51]
+            )
+        );
+    }
+
     #[tokio::test]
     async fn diagnostic_and_error_adapters_preserve_their_error_categories() {
         super::driver_contracts::diagnostic_and_error_adapters_preserve_their_error_categories()
