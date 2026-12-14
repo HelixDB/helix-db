@@ -175,24 +175,52 @@ fn repeats_read_by_row_consumers_keep_every_walk() {
 #[test]
 fn repeats_with_frontier_bodies_keep_every_walk_under_dedup() {
     let cases = [
-        ("limit", sub().out(Some("FOLLOWS")).limit(2usize)),
-        ("dedup", sub().out(Some("FOLLOWS")).dedup()),
-        ("simple_path", sub().out(Some("FOLLOWS")).simple_path()),
+        (
+            "limit",
+            sub().out(Some("FOLLOWS")).limit(2usize),
+            RepeatBodyShape::Frontier,
+        ),
+        (
+            "dedup",
+            sub().out(Some("FOLLOWS")).dedup(),
+            RepeatBodyShape::Frontier,
+        ),
+        // Row-wise, but a row's output depends on its path.
+        (
+            "simple_path",
+            sub().out(Some("FOLLOWS")).simple_path(),
+            RepeatBodyShape::RowWise,
+        ),
         (
             "order",
             sub().out(Some("FOLLOWS")).order_by("username", Order::Asc),
+            RepeatBodyShape::Frontier,
         ),
-        ("as", sub().out(Some("FOLLOWS")).as_("seen")),
-        ("store", sub().out(Some("FOLLOWS")).store("seen")),
-        ("no_expansion", sub().has("active", true)),
+        (
+            "as",
+            sub().out(Some("FOLLOWS")).as_("seen"),
+            RepeatBodyShape::Frontier,
+        ),
+        (
+            "store",
+            sub().out(Some("FOLLOWS")).store("seen"),
+            RepeatBodyShape::Frontier,
+        ),
+        // Row-wise, but a filter alone may read the input rows' virtual
+        // properties.
+        (
+            "no_expansion",
+            sub().has("active", true),
+            RepeatBodyShape::RowWise,
+        ),
     ];
 
-    for (name, body) in cases {
+    for (name, body, shape) in cases {
         let plan = planned(users().repeat(RepeatConfig::new(body).times(3)).dedup());
         let repeat = repeat(&plan);
         assert_eq!(
             RepeatBodyShape::of(&repeat.body),
-            RepeatBodyShape::Frontier,
+            shape,
             "{name}: {:?}",
             repeat.body.steps()
         );

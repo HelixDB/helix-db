@@ -88,30 +88,54 @@ pub enum ExecRepeatFrontier {
 }
 
 /// How a repeat body maps a frontier to the next level.
+///
+/// ```
+/// use helix_planner::exec::RepeatBodyShape;
+///
+/// // Every per-element body is also row-wise.
+/// assert!(RepeatBodyShape::PerElement.row_wise());
+/// assert!(RepeatBodyShape::RowWise.row_wise());
+/// assert!(!RepeatBodyShape::Frontier.row_wise());
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepeatBodyShape {
     /// The body may read the frontier as a whole (a limit, order, count or
-    /// aggregate), read row state, or have effects.
+    /// aggregate), read other variables, or have effects.
     Frontier,
-    /// The body is one chain from the frontier through at least one
-    /// expansion and only element filters, so a row's output depends only on
-    /// its current element and the level's output is the concatenation of its
-    /// rows' outputs, in frontier order.
+    /// The body is one chain from the frontier through operators that each
+    /// map one row at a time, so the level's output is the concatenation of
+    /// its rows' outputs, in frontier order: the body can run over any split
+    /// of a level into consecutive batches. A row's output may depend on its
+    /// path, bindings or sack.
+    RowWise,
+    /// A row-wise chain through at least one expansion and only element
+    /// filters, so a row's output also depends only on its current element.
     PerElement,
 }
 
 impl RepeatBodyShape {
+    /// Whether the body maps rows one at a time.
+    pub const fn row_wise(self) -> bool {
+        match self {
+            Self::RowWise | Self::PerElement => true,
+            Self::Frontier => false,
+        }
+    }
+
     /// Classify a repeat body.
     ///
     /// The body must be a single chain whose leaf injects
-    /// [`ExecRepeatPlan::CONTEXT_VARIABLE`] and whose every other step is an
-    /// expansion or a filter that reads only the element:
-    /// [`exec::ExecOp::Expand`], [`exec::ExecOp::Filter`],
-    /// [`exec::ExecOp::Grep`], [`exec::ExecOp::IndexMembership`] or
-    /// [`exec::ExecOp::Noop`]. Predicates read only element properties,
-    /// parameters and the statement clock, and an expansion resets the row's
-    /// virtual properties, so the chain needs one expansion to make rows on one
-    /// element interchangeable: before it, a filter could read virtual
+    /// [`ExecRepeatPlan::CONTEXT_VARIABLE`] and whose every other step maps
+    /// one row at a time: an expansion, an element filter
+    /// ([`exec::ExecOp::Filter`], [`exec::ExecOp::Grep`],
+    /// [`exec::ExecOp::IndexMembership`]), [`exec::ExecOp::Noop`], a
+    /// path or sack operator, or a binding written to the row.
+    ///
+    /// The chain is per-element when it holds no path, sack or binding
+    /// operator and at least one expansion. Predicates read only element
+    /// properties, parameters and the statement clock, and an expansion
+    /// resets the row's virtual properties, so the expansion makes rows on
+    /// one element interchangeable: before it, a filter could read virtual
     /// properties the frontier rows of one element hold differently.
     ///
     /// ```
@@ -167,6 +191,7 @@ impl RepeatBodyShape {
         let mut id = body.root();
         let mut chain = 0usize;
         let mut expands = false;
+        let mut row_state = false;
         loop {
             let Some(step) = step(id) else {
                 return Self::Frontier;
@@ -195,13 +220,31 @@ impl RepeatBodyShape {
                     | exec::ExecOp::Noop,
                     [input],
                 ) => id = *input,
+                (
+                    exec::ExecOp::Reserved {
+                        op:
+                            ir::ReservedOp::Path
+                            | ir::ReservedOp::SimplePath
+                            | ir::ReservedOp::WithSack(_)
+                            | ir::ReservedOp::SackSet(_)
+                            | ir::ReservedOp::SackAdd(_)
+                            | ir::ReservedOp::SackGet,
+                    }
+                    | exec::ExecOp::Variable {
+                        op: exec::ExecVariableOp::Stream(ir::StreamVariableOp::Bind(_)),
+                    },
+                    [input],
+                ) => {
+                    row_state = true;
+                    id = *input;
+                }
                 _ => return Self::Frontier,
             }
         }
-        if expands && chain == body.steps().len() {
-            Self::PerElement
-        } else {
-            Self::Frontier
+        match (chain == body.steps().len(), expands && !row_state) {
+            (false, _) => Self::Frontier,
+            (true, true) => Self::PerElement,
+            (true, false) => Self::RowWise,
         }
     }
 }
@@ -210,6 +253,7 @@ impl RepeatBodyShape {
 mod tests {
     use helix_ast::expr::Predicate;
     use helix_ast::traversal::Order;
+    use helix_ast::value::PropertyValue;
 
     use super::*;
     use crate::exec::{
@@ -343,9 +387,9 @@ mod tests {
     }
 
     #[test]
-    fn bodies_without_an_expansion_read_the_frontier() {
-        assert_eq!(chain(vec![context()]), RepeatBodyShape::Frontier);
-        assert_eq!(chain(vec![context(), filter()]), RepeatBodyShape::Frontier);
+    fn bodies_without_an_expansion_are_row_wise() {
+        assert_eq!(chain(vec![context()]), RepeatBodyShape::RowWise);
+        assert_eq!(chain(vec![context(), filter()]), RepeatBodyShape::RowWise);
         assert_eq!(
             chain(vec![
                 context(),
@@ -354,8 +398,47 @@ mod tests {
                 membership(),
                 ExecOp::Noop
             ]),
-            RepeatBodyShape::Frontier
+            RepeatBodyShape::RowWise
         );
+    }
+
+    #[test]
+    fn path_sack_and_binding_operators_are_row_wise() {
+        let ops = [
+            ExecOp::Reserved {
+                op: ir::ReservedOp::Path,
+            },
+            ExecOp::Reserved {
+                op: ir::ReservedOp::SimplePath,
+            },
+            ExecOp::Reserved {
+                op: ir::ReservedOp::WithSack(PropertyValue::I64(0)),
+            },
+            ExecOp::Reserved {
+                op: ir::ReservedOp::SackSet(name("weight")),
+            },
+            ExecOp::Reserved {
+                op: ir::ReservedOp::SackAdd(name("weight")),
+            },
+            ExecOp::Reserved {
+                op: ir::ReservedOp::SackGet,
+            },
+            ExecOp::Variable {
+                op: ExecVariableOp::Stream(ir::StreamVariableOp::Bind(name("seen"))),
+            },
+        ];
+        for op in ops {
+            assert_eq!(
+                chain(vec![context(), expand(), op.clone()]),
+                RepeatBodyShape::RowWise,
+                "after the expansion: {op:?}"
+            );
+            assert_eq!(
+                chain(vec![context(), op.clone(), expand()]),
+                RepeatBodyShape::RowWise,
+                "before the expansion: {op:?}"
+            );
+        }
     }
 
     #[test]
@@ -374,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn frontier_wide_or_row_state_operators_read_the_frontier() {
+    fn frontier_wide_or_variable_operators_read_the_frontier() {
         let order = ir::OrderPlan::ExplicitSort(
             ir::OrderKeys::new(ir::AtLeast::from_one(ir::OrderKey {
                 property: name("username"),
@@ -392,10 +475,13 @@ mod tests {
             ExecOp::Distinct,
             ExecOp::Order { plan: order },
             ExecOp::Reserved {
-                op: ir::ReservedOp::Path,
+                op: ir::ReservedOp::Fold,
             },
-            ExecOp::Reserved {
-                op: ir::ReservedOp::SimplePath,
+            ExecOp::Variable {
+                op: ExecVariableOp::Stream(ir::StreamVariableOp::Select(name("seen"))),
+            },
+            ExecOp::Variable {
+                op: ExecVariableOp::Stream(ir::StreamVariableOp::Within(name("seen"))),
             },
             ExecOp::Variable {
                 op: ExecVariableOp::Stream(ir::StreamVariableOp::As(name("seen"))),

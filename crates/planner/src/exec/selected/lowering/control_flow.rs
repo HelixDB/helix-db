@@ -51,7 +51,8 @@ impl ExecutableDagBuilder<'_> {
             (ir::RepeatConsumerPlan::FirstPerElement, RepeatBodyShape::PerElement) => {
                 ExecRepeatFrontier::FirstPerElement
             }
-            (ir::RepeatConsumerPlan::Rows, _) | (_, RepeatBodyShape::Frontier) => {
+            (ir::RepeatConsumerPlan::Rows, _)
+            | (_, RepeatBodyShape::Frontier | RepeatBodyShape::RowWise) => {
                 ExecRepeatFrontier::Walks
             }
         };
