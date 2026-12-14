@@ -13,31 +13,6 @@ use super::hnsw::{model, randomness};
 use super::*;
 use crate::encoding::v2::values::indexes::vector::{ActiveScoreSemantic, VectorEntityKind};
 
-/// Distance with no durable semantics, used to reach the decoder branch for
-/// unbound distances. It is never encoded or stored.
-#[derive(Debug, Clone)]
-enum UnboundDistance {}
-
-impl crate::search::vector::distance::sealed::Sealed for UnboundDistance {}
-
-impl Distance for UnboundDistance {
-    type Header = ();
-
-    fn name() -> &'static str {
-        "production-unbound-distance"
-    }
-
-    fn new_header(_vector: &unaligned_vector::UnalignedVector) -> Self::Header {}
-
-    fn distance(_p: &Item<Self>, _q: &Item<Self>) -> f32 {
-        0.0
-    }
-
-    fn norm_no_header(_vector: &unaligned_vector::UnalignedVector) -> f32 {
-        0.0
-    }
-}
-
 /// Exercises every typed vector-item decoder result.
 #[test]
 fn item_decoder_contracts() {
@@ -90,17 +65,6 @@ fn item_decoder_contracts() {
         Err(VectorItemDecodeError::HeaderMismatch)
     ));
 
-    let unbound_values = [1.0_f32, 2.0, 3.0];
-    let unbound_bytes = bytemuck::cast_slice(&unbound_values);
-    assert!(decode_item_borrowed::<UnboundDistance>(unbound_bytes, dimension).is_ok());
-    let unbound_non_finite = [1.0_f32, f32::NAN, 3.0];
-    assert!(matches!(
-        decode_item_borrowed::<UnboundDistance>(
-            bytemuck::cast_slice(&unbound_non_finite),
-            dimension,
-        ),
-        Err(VectorItemDecodeError::NonFiniteComponent { index: 1 })
-    ));
     assert_eq!(
         VectorItemDecodeError::from(VectorValidationError::DimensionMismatch {
             expected: 3,

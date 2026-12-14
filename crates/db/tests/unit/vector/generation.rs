@@ -7,47 +7,10 @@
 
 use std::num::NonZeroU64;
 
-use bytemuck::{Pod, Zeroable};
-
 use super::*;
 use crate::config::{SecondaryIndexDefinition, VectorIndexDefinition};
 use crate::index_lifecycle::{IndexStateTransition, VectorGenerationDescriptor};
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
-use crate::search::vector::unaligned_vector::UnalignedVector;
-
-/// Unsupported process-local kernel used to prove durable binding fails closed.
-#[derive(Debug, Clone)]
-enum UnsupportedDistance {}
-
-/// Trivial header required by the unsupported process-local kernel.
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct UnsupportedHeader(f32);
-
-impl Distance for UnsupportedDistance {
-    type Header = UnsupportedHeader;
-
-    fn name() -> &'static str {
-        "unsupported"
-    }
-
-    fn new_header(_vector: &UnalignedVector) -> Self::Header {
-        UnsupportedHeader(0.0)
-    }
-
-    fn distance(
-        _left: &crate::search::vector::Item<Self>,
-        _right: &crate::search::vector::Item<Self>,
-    ) -> f32 {
-        0.0
-    }
-
-    fn norm_no_header(_vector: &UnalignedVector) -> f32 {
-        0.0
-    }
-}
-
-impl crate::search::vector::distance::sealed::Sealed for UnsupportedDistance {}
 
 /// Constructs one canonical vector building record and its physical authority.
 fn building_vector(
@@ -203,12 +166,6 @@ fn generation_handles_retain_descriptor_bound_authority() {
         cosine.validate_distance::<Euclidean>(),
         Err(VectorGenerationValidationError::MetricMismatch)
     ));
-    assert!(matches!(
-        cosine.validate_distance::<UnsupportedDistance>(),
-        Err(VectorGenerationValidationError::UnboundDistance(
-            "unsupported"
-        ))
-    ));
 
     let euclidean = ValidatedVectorGenerationHandle::create_current::<Euclidean>(identity(
         IndexElementKind::Node,
@@ -230,15 +187,6 @@ fn generation_handles_retain_descriptor_bound_authority() {
     manhattan
         .validate_distance::<Manhattan>()
         .expect("Manhattan capability retains Manhattan semantics");
-    assert!(matches!(
-        ValidatedVectorGenerationHandle::create_current::<UnsupportedDistance>(identity(
-            IndexElementKind::Node,
-            "unsupported",
-        )),
-        Err(VectorGenerationValidationError::UnboundDistance(
-            "unsupported"
-        ))
-    ));
 
     for metric in [
         VectorDistanceMetric::Cosine,
@@ -312,15 +260,6 @@ fn generation_handles_retain_descriptor_bound_authority() {
     assert!(matches!(
         ValidatedVectorGenerationHandle::try_from_active::<Euclidean>(&active, physical_index_id,),
         Err(VectorGenerationValidationError::MetricMismatch)
-    ));
-    assert!(matches!(
-        ValidatedVectorGenerationHandle::try_from_active::<UnsupportedDistance>(
-            &active,
-            physical_index_id,
-        ),
-        Err(VectorGenerationValidationError::UnboundDistance(
-            "unsupported"
-        ))
     ));
     assert!(matches!(
         ValidatedVectorBuildGenerationHandle::try_from_building::<Cosine>(

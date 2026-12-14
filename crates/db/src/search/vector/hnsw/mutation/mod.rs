@@ -32,7 +32,7 @@ use super::model::Candidate;
 use super::neighbor_set::{
     NeighborDegreeLimit, NeighborDegreeLimits, NeighborDifference, NeighborSet,
 };
-use crate::search::vector::distance::{ActiveVectorSemantics, Distance};
+use crate::search::vector::distance::Distance;
 use crate::search::vector::item::Item;
 use crate::search::vector::result::VectorEntityId;
 #[cfg(test)]
@@ -623,17 +623,11 @@ impl<D: Distance> VectorIndex<D> {
         let Some(mut metadata) = self.get_metadata(txn).await? else {
             return Err(HelixDbError::IndexNotFound(self.name().to_string()));
         };
-        let semantics = ActiveVectorSemantics::for_distance::<D>().ok_or_else(|| {
-            HelixDbError::Config(format!(
-                "vector distance '{}' has no stable durable semantic identity",
-                D::name()
-            ))
-        })?;
         let dimension = VectorDimension::try_new(metadata.config.dimension)
             .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
         let vector = ValidatedMetricVector::try_new(
             UnalignedVector::from_slice(vector),
-            semantics.distance_metric(),
+            D::SEMANTICS.distance_metric(),
             dimension,
         )
         .map_err(HelixDbError::from)?;

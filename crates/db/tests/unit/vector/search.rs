@@ -17,37 +17,13 @@ use crate::encoding::v2::keys::indexes::vector::{
     VectorEntryCandidateNodeKey, VectorKey, VectorLayer0NeighborsKey, VectorSimHashKey,
 };
 use crate::encoding::v2::values::indexes::vector::entry_candidate::encode_entry_candidate_layer;
-use crate::search::vector::distance::{Cosine, Distance};
+use crate::search::vector::distance::Cosine;
 use crate::search::vector::read_fault::{FaultingRead, ReadFault};
 use crate::search::vector::storage::{VectorRows, VectorWriteRows};
 use crate::search::vector::test_support;
 use crate::search::vector::{
     encode_item, Item, MeasuredVectorTransaction, SimHashMode, VectorIndexConfig,
 };
-
-/// Distance type without an active persisted semantic binding.
-#[derive(Debug, Clone)]
-enum UnboundSearchDistance {}
-
-impl Distance for UnboundSearchDistance {
-    type Header = ();
-
-    fn name() -> &'static str {
-        "production-unbound-search-distance"
-    }
-
-    fn new_header(_vector: &UnalignedVector) -> Self::Header {}
-
-    fn distance(_left: &Item<Self>, _right: &Item<Self>) -> f32 {
-        0.0
-    }
-
-    fn norm_no_header(_vector: &UnalignedVector) -> f32 {
-        0.0
-    }
-}
-
-impl crate::search::vector::distance::sealed::Sealed for UnboundSearchDistance {}
 
 /// Verifies deterministic prefetch ranking and deferred visited-state ownership.
 #[test]
@@ -111,17 +87,6 @@ fn helper_contracts() {
     SearchObserver::disabled().publish(completed.clone());
     SearchObserver::collecting(&mut destination).publish(completed);
     assert_eq!(destination.expansion_steps, 7);
-
-    let unbound = score_exact_in_memory::<UnboundSearchDistance>(
-        &[1.0, 0.0, 0.0],
-        VectorDimension::try_new(3).unwrap(),
-        [(1, &[1.0, 0.0, 0.0][..])],
-    )
-    .expect_err("a metric without a durable semantic identity cannot score overlays");
-    assert!(
-        matches!(&unbound, HelixDbError::Config(message) if message.contains("production-unbound-search-distance")),
-        "{unbound}"
-    );
 }
 
 /// Verifies validation, empty state, typed layer reads, and populated search.
@@ -184,14 +149,6 @@ async fn session_contracts() {
         .await
         .unwrap()
         .is_empty());
-    let unbound = VectorIndex::<UnboundSearchDistance>::new(index.name());
-    let mut unbound_session = SearchSession::new(&unbound, &txn, SearchObserver::disabled());
-    assert!(matches!(
-        unbound_session
-            .run(&[1.0, 0.0, 0.0], &SearchParams::new(1).unwrap())
-            .await,
-        Err(HelixDbError::Config(_))
-    ));
     txn.rollback();
 
     for (node_id, vector, layer) in [
@@ -293,24 +250,6 @@ async fn session_contracts() {
         .hash_from_slice(&[1.0, 0.0, 0.0])
         .unwrap();
     let expected_dimension = VectorDimension::try_new(3).unwrap();
-    let unbound = VectorIndex::<UnboundSearchDistance>::new(index.name());
-    assert!(matches!(
-        unbound
-            .search_layer0_with_simhash::<true>(
-                &txn,
-                &Item::<UnboundSearchDistance>::new(vec![1.0, 0.0, 0.0]),
-                || Ok(query_simhash),
-                expected_dimension,
-                entry,
-                &SearchParams::new(1).unwrap(),
-                metadata.config.simhash_threshold,
-                metadata.config.sampling_ratio,
-                metadata.config.adaptive_enabled,
-                metadata.config.adaptive_failure_prob,
-            )
-            .await,
-        Err(HelixDbError::Config(_))
-    ));
     assert!(matches!(
         index
             .search_layer0_with_simhash::<true>(

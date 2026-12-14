@@ -2,8 +2,9 @@ use std::fmt;
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::encoding::v2::values::indexes::vector as vector_values;
 use crate::search::vector::{
-    distance::Distance,
+    distance::{ActiveVectorSemantics, Distance},
     item::Item,
     spaces::simple::{dot_product, manhattan_distance},
     unaligned_vector::UnalignedVector,
@@ -32,6 +33,13 @@ impl fmt::Debug for NodeHeaderManhattan {
 
 impl Distance for Manhattan {
     type Header = NodeHeaderManhattan;
+
+    const SEMANTICS: ActiveVectorSemantics = ActiveVectorSemantics {
+        metric: vector_values::ActiveMetricKind::Manhattan,
+        codec: vector_values::ActiveVectorCodec::F32V1,
+        score: vector_values::ActiveScoreSemantic::ManhattanF32V1,
+        cosine_norm: None,
+    };
 
     fn name() -> &'static str {
         "manhattan"
