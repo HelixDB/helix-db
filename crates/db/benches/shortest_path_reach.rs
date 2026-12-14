@@ -9,8 +9,10 @@
 //! - `hub_source`: the source links to every component node and the target
 //!   hangs off the last of them, two hops away.
 //!
-//! None of these needs to visit the component, so per-query time should not
-//! grow with `BENCH_NODES`. `cargo bench` measures and prints the median of
+//! None of these needs to visit the component: a search that explores only
+//! what the answer needs keeps all three flat as `BENCH_NODES` grows, while a
+//! one-sided search from the source walks the whole component for the last
+//! two. `cargo bench` measures and prints the median of
 //! `BENCH_ITERS` runs per probe. Under `cargo test`, which passes no `--bench`
 //! flag, it runs a small smoke fixture and checks every answer.
 
@@ -108,14 +110,15 @@ async fn shortest_path(db: &HelixDB, source: u64, target: u64) -> Vec<u64> {
         ))
         .await
         .expect("shortest path runs");
-    response["path"]
-        .as_array()
-        .map(|ids| {
-            ids.iter()
-                .map(|id| id.as_u64().expect("path holds node ids"))
-                .collect()
-        })
-        .unwrap_or_default()
+    let path = &response["path"];
+    if path.is_null() {
+        return Vec::new();
+    }
+    path.as_array()
+        .unwrap_or_else(|| panic!("path is an array or null, got {path:?}"))
+        .iter()
+        .map(|id| id.as_u64().expect("path holds node ids"))
+        .collect()
 }
 
 fn main() {
@@ -128,6 +131,10 @@ fn main() {
     } else {
         (64, 2)
     };
+    assert!(
+        nodes > 0 && iters > 0,
+        "BENCH_NODES and BENCH_ITERS must be positive"
+    );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

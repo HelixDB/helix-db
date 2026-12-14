@@ -46,10 +46,11 @@ impl<'db> ExecutionContext<'db> {
             ShortestPathDirection::In => ShortestPathDirection::Out,
             ShortestPathDirection::Both => ShortestPathDirection::Both,
         };
+        self.check_execution_deadline()?;
         if self
-            .shortest_path_neighbors(target, plan.label.as_ref(), reverse)
+            .shortest_path_edge_count(target, plan.label.as_ref(), reverse)
             .await?
-            .is_empty()
+            == 0
         {
             return Ok(ExecutionValue::Scalars(Vec::new()));
         }
@@ -183,6 +184,69 @@ impl<'db> ExecutionContext<'db> {
         }
     }
 
+    /// Number of edges leaving `node_id` along `direction`, restricted to
+    /// `label` when present, counted on the stored bitmaps without listing
+    /// them, so a hub costs one row decode rather than a sorted copy of every
+    /// neighbor. `Both` adds the two directions, so a neighbor linked both
+    /// ways counts twice: zero still means no neighbor at all.
+    async fn shortest_path_edge_count(
+        &self,
+        node_id: u64,
+        label: Option<&ir::NonEmptyString>,
+        direction: ShortestPathDirection,
+    ) -> Result<u64> {
+        #[cfg(test)]
+        self.pull_work
+            .expansion_parents
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let outgoing = matches!(
+            direction,
+            ShortestPathDirection::Out | ShortestPathDirection::Both
+        );
+        let incoming = matches!(
+            direction,
+            ShortestPathDirection::In | ShortestPathDirection::Both
+        );
+        let Some(label) = label else {
+            let key = keys::DataKey::Data {
+                scope: self.tenant_scope,
+                kind: keys::DataKeyKind::Adjacency(keys::AdjacencyKey::new(node_id)),
+            }
+            .to_bytes();
+            let Some(value) = self.get_raw(&key).await? else {
+                return Ok(0);
+            };
+            let edges = match direction {
+                ShortestPathDirection::Out => values::adjacency::decode_out_edges(&value)?,
+                ShortestPathDirection::In => values::adjacency::decode_in_edges(&value)?,
+                ShortestPathDirection::Both => values::adjacency::decode_edges(&value)?,
+            };
+            return Ok((edges.num_edges_out() + edges.num_edges_in()) as u64);
+        };
+        let mut count = 0;
+        if outgoing {
+            count += self
+                .lookup_neighbors_by_label(
+                    crate::encoding::indexes::EdgeDirection::Out,
+                    node_id,
+                    label.as_ref(),
+                )
+                .await?
+                .len();
+        }
+        if incoming {
+            count += self
+                .lookup_neighbors_by_label(
+                    crate::encoding::indexes::EdgeDirection::In,
+                    node_id,
+                    label.as_ref(),
+                )
+                .await?
+                .len();
+        }
+        Ok(count)
+    }
+
     async fn shortest_path_any_neighbors(
         &self,
         node_id: u64,
@@ -258,17 +322,7 @@ mod tests {
     use super::*;
     use crate::encoding::{indexes, keys};
 
-    fn plan(source: NodeRef, target: NodeRef) -> ir::ShortestPathPlan {
-        ir::ShortestPathPlan {
-            source,
-            target,
-            label: None,
-            direction: ShortestPathDirection::Out,
-            max_depth: NonZeroUsize::new(2).unwrap(),
-        }
-    }
-
-    fn labeled_plan(
+    fn search_plan(
         source: u64,
         target: u64,
         label: Option<&str>,
@@ -327,7 +381,7 @@ mod tests {
             test_support::add_edge(&db, isolated, nodes[0], "LINK").await;
 
             for label in [None, Some("LINK")] {
-                let plan = labeled_plan(
+                let plan = search_plan(
                     nodes[0],
                     isolated,
                     label,
@@ -337,7 +391,7 @@ mod tests {
                 assert_eq!(run_counted(&db, &plan).await, (Vec::new(), 1));
             }
             // Reversed, the same edge is the only way in.
-            let plan = labeled_plan(
+            let plan = search_plan(
                 nodes[0],
                 isolated,
                 None,
@@ -359,21 +413,24 @@ mod tests {
         test_support::add_edge(&db, b, c, "OTHER").await;
 
         // `a` has no incoming edge: unreachable along `Out`, one read.
-        let out = labeled_plan(c, a, None, ShortestPathDirection::Out, 4);
+        let out = search_plan(c, a, None, ShortestPathDirection::Out, 4);
         assert_eq!(run_counted(&db, &out).await, (Vec::new(), 1));
         // Along `In` and `Both`, `a` is entered through its outgoing edge.
-        let inward = labeled_plan(c, a, None, ShortestPathDirection::In, 4);
+        let inward = search_plan(c, a, None, ShortestPathDirection::In, 4);
         assert_eq!(run_counted(&db, &inward).await.0, vec![c, b, a]);
-        let both = labeled_plan(c, a, None, ShortestPathDirection::Both, 4);
+        let both = search_plan(c, a, None, ShortestPathDirection::Both, 4);
         assert_eq!(run_counted(&db, &both).await.0, vec![c, b, a]);
 
         // `c` is entered only by an `OTHER` edge: a `LINK` search stops at once.
-        let wrong_label = labeled_plan(a, c, Some("LINK"), ShortestPathDirection::Out, 4);
+        let wrong_label = search_plan(a, c, Some("LINK"), ShortestPathDirection::Out, 4);
         assert_eq!(run_counted(&db, &wrong_label).await, (Vec::new(), 1));
-        let wrong_label = labeled_plan(a, c, Some("LINK"), ShortestPathDirection::Both, 4);
+        let wrong_label = search_plan(a, c, Some("LINK"), ShortestPathDirection::Both, 4);
         assert_eq!(run_counted(&db, &wrong_label).await, (Vec::new(), 1));
-        let right_label = labeled_plan(b, c, Some("OTHER"), ShortestPathDirection::Out, 4);
+        let right_label = search_plan(b, c, Some("OTHER"), ShortestPathDirection::Out, 4);
         assert_eq!(run_counted(&db, &right_label).await.0, vec![b, c]);
+        // Along `In`, `a` is entered through its outgoing `LINK` edge.
+        let inward_label = search_plan(b, a, Some("LINK"), ShortestPathDirection::In, 4);
+        assert_eq!(run_counted(&db, &inward_label).await.0, vec![b, a]);
         db.close().await.expect("test database closes");
     }
 
@@ -387,13 +444,16 @@ mod tests {
         test_support::add_edge(&db, a, b, "LINK").await;
 
         // A source without edges ends after the target check and one expansion.
-        let plan = labeled_plan(lonely, b, None, ShortestPathDirection::Out, 4);
+        let plan = search_plan(lonely, b, None, ShortestPathDirection::Out, 4);
         assert_eq!(run_counted(&db, &plan).await, (Vec::new(), 2));
+        // A target that never had an edge has no adjacency row at all.
+        let plan_to_lonely = search_plan(a, lonely, None, ShortestPathDirection::Out, 4);
+        assert_eq!(run_counted(&db, &plan_to_lonely).await, (Vec::new(), 1));
         // A self-loop is an entering edge, but it never leads anywhere else.
-        let plan = labeled_plan(a, looped, None, ShortestPathDirection::Both, 4);
+        let plan = search_plan(a, looped, None, ShortestPathDirection::Both, 4);
         assert_eq!(run_counted(&db, &plan).await.0, Vec::<u64>::new());
         // Same endpoint returns before any read, even without edges.
-        let plan = labeled_plan(lonely, lonely, None, ShortestPathDirection::Out, 1);
+        let plan = search_plan(lonely, lonely, None, ShortestPathDirection::Out, 1);
         assert_eq!(run_counted(&db, &plan).await, (vec![lonely], 0));
         db.close().await.expect("test database closes");
     }
@@ -405,7 +465,7 @@ mod tests {
 
         assert_eq!(
             context
-                .execute_shortest_path(&plan(NodeRef::id(99), NodeRef::id(100)))
+                .execute_shortest_path(&search_plan(99, 100, None, ShortestPathDirection::Out, 2))
                 .await
                 .unwrap(),
             ExecutionValue::Scalars(Vec::new())
@@ -415,7 +475,13 @@ mod tests {
         let mut context = ExecutionContext::new(&db, ParamBindings::default());
         assert_eq!(
             context
-                .execute_shortest_path(&plan(NodeRef::id(source), NodeRef::id(100)))
+                .execute_shortest_path(&search_plan(
+                    source,
+                    100,
+                    None,
+                    ShortestPathDirection::Out,
+                    2
+                ))
                 .await
                 .unwrap(),
             ExecutionValue::Scalars(Vec::new())
