@@ -77,6 +77,33 @@ mod tests {
         assert_eq!(parts.payload(), &[3, 4, 5]);
     }
 
+    /// A stored item row is a 4-byte metric header followed by the `f32`
+    /// components, all little-endian: cosine stores the vector's L2 norm in
+    /// the header, the other metrics store a zero bias.
+    #[test]
+    fn item_rows_have_frozen_bytes_for_every_metric() {
+        use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
+        use crate::search::vector::{decode_item, encode_item, Distance, Item, VectorDimension};
+
+        const THREE: [u8; 4] = [0x00, 0x00, 0x40, 0x40];
+        const FOUR: [u8; 4] = [0x00, 0x00, 0x80, 0x40];
+        const FIVE: [u8; 4] = [0x00, 0x00, 0xA0, 0x40];
+        const ZERO: [u8; 4] = [0x00; 4];
+        const MINUS_FOUR: [u8; 4] = [0x00, 0x00, 0x80, 0xC0];
+
+        fn assert_frozen<D: Distance>(vector: [f32; 2], frozen: [[u8; 4]; 3]) {
+            let encoded = encode_item(&Item::<D>::new(vector.to_vec()));
+            assert_eq!(encoded.as_ref(), frozen.concat(), "{}", D::name());
+            let decoded =
+                decode_item::<D>(&frozen.concat(), VectorDimension::try_new(2).unwrap()).unwrap();
+            assert_eq!(decoded.vector.to_vec(), vector, "{}", D::name());
+        }
+
+        assert_frozen::<Cosine>([3.0, 4.0], [FIVE, THREE, FOUR]);
+        assert_frozen::<Euclidean>([3.0, -4.0], [ZERO, THREE, MINUS_FOUR]);
+        assert_frozen::<Manhattan>([3.0, -4.0], [ZERO, THREE, MINUS_FOUR]);
+    }
+
     #[test]
     fn item_parts_reject_a_truncated_header() {
         assert!(matches!(
