@@ -1,13 +1,12 @@
 //! Pure logical rewrite contracts.
 //!
-//! These ADTs represent rule candidates that cannot carry observable effects,
-//! such as pure operator pipelines, adjacent filter chains, and safe filter
-//! pushdown pairs.
+//! These ADTs represent rule candidates that cannot carry observable effects:
+//! pure operator pipelines and adjacent filter chains.
 
 use serde::{Deserialize, Serialize};
 
 use super::{PureLogicalOp, PureLogicalOpKind};
-use crate::{ir, properties};
+use crate::ir;
 
 /// Non-empty side-effect-free operator pipeline.
 ///
@@ -230,75 +229,5 @@ impl FilterChain {
     /// Merge the adjacent filters into one validated conjunctive predicate.
     pub fn merged_predicate(&self) -> ir::PredicatePlan {
         ir::PredicatePlan::conjunction(&self.predicates)
-    }
-}
-
-/// Pure operators that preserve filter semantics when transposed.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FilterPushdownOp {
-    /// Explicit or logical ordering.
-    Order {
-        /// Required order to preserve after filtering.
-        ordering: properties::RequiredOrdering,
-    },
-    /// Stream deduplication.
-    Distinct,
-}
-
-impl FilterPushdownOp {
-    fn into_pure_op(self) -> PureLogicalOp {
-        match self {
-            Self::Order { ordering } => PureLogicalOp::Order { ordering },
-            Self::Distinct => PureLogicalOp::Distinct,
-        }
-    }
-}
-
-/// A filter immediately above a safe pure operator.
-///
-/// Only [`FilterPushdownOp`] targets can be represented, so unsafe cases such
-/// as `limit -> filter`, `project -> filter`, and barriers are excluded before
-/// the optimizer rule can run.
-///
-/// ```
-/// use helix_ast::expr::Predicate;
-/// use helix_planner::ir::PredicatePlan;
-/// use helix_planner::logical::{FilterPushdown, FilterPushdownOp};
-///
-/// let predicate = PredicatePlan::new(Predicate::eq("active", true)).unwrap();
-/// let candidate = FilterPushdown::new(FilterPushdownOp::Distinct, predicate);
-///
-/// assert!(matches!(candidate.op(), FilterPushdownOp::Distinct));
-/// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FilterPushdown {
-    op: FilterPushdownOp,
-    predicate: ir::PredicatePlan,
-}
-
-impl FilterPushdown {
-    /// Build a safe filter-pushdown candidate.
-    pub fn new(op: FilterPushdownOp, predicate: ir::PredicatePlan) -> Self {
-        Self { op, predicate }
-    }
-
-    /// Operator that the filter may commute through.
-    pub const fn op(&self) -> &FilterPushdownOp {
-        &self.op
-    }
-
-    /// Predicate to push below the operator.
-    pub const fn predicate(&self) -> &ir::PredicatePlan {
-        &self.predicate
-    }
-
-    pub(crate) fn into_pipeline_ops(self) -> ir::AtLeast<PureLogicalOp, 1> {
-        ir::AtLeast::<_, 1>::from_one_and_rest(
-            PureLogicalOp::Filter {
-                predicate: self.predicate,
-            },
-            vec![self.op.into_pure_op()],
-        )
     }
 }

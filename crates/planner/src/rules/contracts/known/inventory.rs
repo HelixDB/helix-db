@@ -5,7 +5,6 @@ use super::KnownRuleId;
 impl KnownRuleId {
     /// Core pure/logical rule IDs.
     pub const CORE: &'static [Self] = &[
-        Self::FilterPushdown,
         Self::PurePipelineSimplification,
         Self::StaticPredicateSimplification,
         Self::FilterMerge,
@@ -71,7 +70,6 @@ impl KnownRuleId {
 
     /// Stable ordered inventory of production rule IDs.
     pub const ALL: &'static [Self] = &[
-        Self::FilterPushdown,
         Self::PurePipelineSimplification,
         Self::StaticPredicateSimplification,
         Self::FilterMerge,

@@ -43,7 +43,6 @@ impl LogicalExpr {
             | Self::VariableSource(_)
             | Self::PurePipeline(_)
             | Self::FilterChain(_)
-            | Self::FilterPushdown(_)
             | Self::AccessPath(_)
             | Self::RootIndexDdl(_)
             | Self::RootShortestPath(_)

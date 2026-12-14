@@ -234,7 +234,9 @@ mod tests {
         match OptimizerRuleRegistry::try_from_known_rules(refs) {
             Err(error) => assert_eq!(
                 error,
-                OptimizerRuleRegistryError::MissingKnownRuleId(rules::KnownRuleId::FilterPushdown)
+                OptimizerRuleRegistryError::MissingKnownRuleId(
+                    rules::KnownRuleId::PurePipelineSimplification
+                )
             ),
             Ok(_) => panic!("known rule registry must reject missing production rules"),
         }
