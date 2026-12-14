@@ -23,6 +23,7 @@ use crate::index_lifecycle::ValidatedVectorIndexDefinition;
 use crate::search::vector::distance::{self, Cosine};
 use crate::search::vector::generation::{CURRENT_SIMHASH_ALGORITHM_VERSION, CURRENT_SIMHASH_SEED};
 use crate::search::vector::read_fault::{FaultingRead, ReadFault};
+use crate::search::vector::test_support;
 use crate::search::vector::unaligned_vector::UnalignedVector;
 use crate::search::vector::VectorReadView;
 use crate::search::vector::{
@@ -142,7 +143,10 @@ async fn run_ddl_contracts(db: &Db) {
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
         invalid
-            .create(&txn, VectorIndexConfig::new(invalid.name(), "embedding", 0),)
+            .stage_create(
+                &MeasuredVectorTransaction::new(&txn),
+                VectorIndexConfig::new(invalid.name(), "embedding", 0)
+            )
             .await,
         Err(HelixDbError::InvalidVectorConfig(_))
     ));
@@ -151,11 +155,7 @@ async fn run_ddl_contracts(db: &Db) {
     let unsupported = VectorIndex::<UnboundDistance>::new("production-vector-index-unbound");
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
-        unsupported
-            .create(
-                &txn,
-                VectorIndexConfig::new(unsupported.name(), "embedding", 3),
-            )
+        unsupported.stage_create(&MeasuredVectorTransaction::new(&txn), VectorIndexConfig::new(unsupported.name(), "embedding", 3))
             .await,
         Err(HelixDbError::Config(message))
             if message.contains("no stable durable semantic identity")
@@ -165,26 +165,30 @@ async fn run_ddl_contracts(db: &Db) {
     let mismatch = VectorIndex::<Cosine>::new("production-vector-index-name");
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
-        mismatch
-            .create(
-                &txn,
-                VectorIndexConfig::new("different-vector-index-name", "embedding", 3),
-            )
+        mismatch.stage_create(&MeasuredVectorTransaction::new(&txn), VectorIndexConfig::new("different-vector-index-name", "embedding", 3))
             .await,
         Err(HelixDbError::Config(message)) if message.contains("name mismatch")
     ));
     txn.rollback();
 
-    let overflow = VectorIndex::<Cosine>::new("production-vector-index-count-overflow");
+    let overflow = test_support::index::<Cosine>("production-vector-index-count-overflow", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     overflow
-        .create(
-            &txn,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
             VectorIndexConfig::new(overflow.name(), "embedding", 3),
         )
         .await
         .unwrap();
-    overflow.insert(&txn, 1, &[1.0, 0.0, 0.0]).await.unwrap();
+    test_support::upsert(
+        &overflow,
+        &MeasuredVectorTransaction::new(&txn),
+        1,
+        &[1.0, 0.0, 0.0],
+        None,
+    )
+    .await
+    .unwrap();
     txn.commit().await.unwrap();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -196,14 +200,7 @@ async fn run_ddl_contracts(db: &Db) {
         .await
         .unwrap();
     assert!(matches!(
-        overflow
-            .insert_with_measured_transaction(
-                &measured,
-                2,
-                &[0.0, 1.0, 0.0],
-                VectorInsertContract::Upsert,
-                Some(0),
-            )
+        test_support::upsert(&overflow, &measured, 2, &[0.0, 1.0, 0.0], Some(0))
             .await,
         Err(HelixDbError::InvariantViolation(message))
             if message.contains("count overflowed during insert")
@@ -396,11 +393,11 @@ async fn run_ddl_contracts(db: &Db) {
 
 /// Verifies typed item reads, cache behavior, corruption rejection, and cleanup.
 async fn run_row_contracts(db: &Db) {
-    let index = VectorIndex::<Cosine>::new("production-vector-index-rows");
+    let index = test_support::index::<Cosine>("production-vector-index-rows", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
-        .create(
-            &txn,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
             VectorIndexConfig::new(index.name(), "embedding", 3)
                 .with_m(4)
                 .with_m0(8)
@@ -410,7 +407,10 @@ async fn run_row_contracts(db: &Db) {
         .unwrap();
     assert!(matches!(
         index
-            .create(&txn, VectorIndexConfig::new(index.name(), "embedding", 3),)
+            .stage_create(
+                &MeasuredVectorTransaction::new(&txn),
+                VectorIndexConfig::new(index.name(), "embedding", 3)
+            )
             .await,
         Err(HelixDbError::IndexAlreadyExists(_))
     ));
@@ -444,7 +444,15 @@ async fn run_row_contracts(db: &Db) {
         (3, [0.0, 1.0, 0.0]),
     ] {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        index.insert(&txn, node_id, &vector).await.unwrap();
+        test_support::upsert(
+            &index,
+            &MeasuredVectorTransaction::new(&txn),
+            node_id,
+            &vector,
+            None,
+        )
+        .await
+        .unwrap();
         txn.commit().await.unwrap();
     }
 
@@ -665,7 +673,7 @@ async fn run_row_contracts(db: &Db) {
         1,
     ));
     managed_store.insert_upper_vector(88, Bytes::from_static(b"stale"));
-    let managed = VectorIndex::<Cosine>::new(index.name())
+    let managed = test_support::index::<Cosine>(index.name(), 3)
         .with_managed_read_cache(
             Arc::clone(&managed_store),
             Arc::new(VectorMemoryPendingDirtyRows::default()),
@@ -673,14 +681,7 @@ async fn run_row_contracts(db: &Db) {
         .unwrap();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
-    managed
-        .stage_known_fresh_at_layer(
-            &measured,
-            88,
-            &[1.0, 0.0, 0.0],
-            0,
-            crate::search::vector::hnsw::mutation::FreshVectorBuildProof::for_test(),
-        )
+    test_support::insert_fresh(&managed, &measured, 88, &[1.0, 0.0, 0.0], Some(0))
         .await
         .unwrap();
     assert!(managed_store.get_upper_vector(88).is_some());
@@ -814,7 +815,9 @@ async fn run_row_contracts(db: &Db) {
     txn.rollback();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    index.delete(&txn, 3).await.unwrap();
+    test_support::delete(&index, &MeasuredVectorTransaction::new(&txn), 3)
+        .await
+        .unwrap();
     index.drop(&txn).await.unwrap();
     txn.commit().await.unwrap();
     assert!(index.get_metadata(db).await.unwrap().is_none());
@@ -825,7 +828,7 @@ async fn run_additional_metric_contract<D>(db: &Db, physical_name: &str)
 where
     D: Distance + 'static,
 {
-    let index = VectorIndex::<D>::new(physical_name);
+    let index = test_support::index::<D>(physical_name, 3);
     let config = VectorIndexConfig::new(index.name(), "embedding", 3)
         .with_m(2)
         .with_m0(2)
@@ -851,7 +854,10 @@ where
     txn.rollback();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    index.create(&txn, config).await.unwrap();
+    index
+        .stage_create(&MeasuredVectorTransaction::new(&txn), config)
+        .await
+        .unwrap();
     txn.commit().await.unwrap();
 
     for (node_id, vector, layer) in [
@@ -861,14 +867,7 @@ where
     ] {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                node_id,
-                &vector,
-                VectorInsertContract::Upsert,
-                Some(layer),
-            )
+        test_support::upsert(&index, &measured, node_id, &vector, Some(layer))
             .await
             .unwrap();
         txn.commit().await.unwrap();
@@ -985,43 +984,28 @@ where
     // upper-row staging, and upper-neighbor flush for every active metric.
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
-    index
-        .insert_with_measured_transaction(
-            &measured,
-            4,
-            &[0.0, 0.0, 1.0],
-            VectorInsertContract::Upsert,
-            Some(2),
-        )
+    test_support::upsert(&index, &measured, 4, &[0.0, 0.0, 1.0], Some(2))
         .await
         .unwrap();
     txn.commit().await.unwrap();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
-    index
-        .stage_known_fresh_at_layer(
-            &measured,
-            5,
-            &[0.1, 0.1, 0.8],
-            1,
-            crate::search::vector::hnsw::mutation::FreshVectorBuildProof::for_test(),
-        )
+    test_support::insert_fresh(&index, &measured, 5, &[0.1, 0.1, 0.8], Some(1))
         .await
         .unwrap();
     txn.commit().await.unwrap();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
-    index
-        .stage_upsert_at_layer(&measured, 2, &[0.8, 0.2, 0.0], 0)
+    test_support::upsert(&index, &measured, 2, &[0.8, 0.2, 0.0], Some(0))
         .await
         .unwrap();
     txn.commit().await.unwrap();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
-    index.stage_delete(&measured, 1).await.unwrap();
+    test_support::delete(&index, &measured, 1).await.unwrap();
     txn.commit().await.unwrap();
     assert!(index.get_item(db, 1).await.unwrap().is_none());
 

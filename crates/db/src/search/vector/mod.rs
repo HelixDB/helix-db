@@ -128,6 +128,8 @@ mod result;
 pub mod simhash;
 pub mod spaces;
 mod storage;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod unaligned_vector;
 
 use std::num::NonZeroUsize;

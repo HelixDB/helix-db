@@ -18,6 +18,7 @@ use slatedb::{DbReadOps, IsolationLevel};
 
 use super::*;
 use crate::search::vector::distance::{Cosine, Euclidean};
+use crate::search::vector::test_support;
 use crate::search::vector::VectorIndexConfig;
 
 /// First ID of nodes that appear in rows but have no vector.
@@ -281,11 +282,11 @@ async fn assert_relink_parity<D: Distance>(seed: u64) {
     let limit = |layer: u16| if layer == 0 { layer0_limit } else { m };
 
     let db = open_db(&format!("relink-parity-{seed}")).await;
-    let index = VectorIndex::<D>::new("relink-parity");
+    let index = test_support::index::<D>("relink-parity", dimension);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
-        .create(
-            &txn,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
             VectorIndexConfig::new(index.name(), "embedding", dimension)
                 .with_m(m)
                 .with_m0(layer0_limit)
@@ -306,14 +307,7 @@ async fn assert_relink_parity<D: Distance>(seed: u64) {
             1..=2 => 1,
             _ => 0,
         };
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                node_id,
-                &vector,
-                VectorInsertContract::Upsert,
-                Some(layer),
-            )
+        test_support::upsert(&index, &measured, node_id, &vector, Some(layer))
             .await
             .unwrap();
     }
@@ -429,11 +423,11 @@ async fn upper_layer_fixture(
     rows: &[(NodeId, &[NodeId])],
 ) -> (slatedb::Db, VectorIndex<Cosine>) {
     let db = open_db(name).await;
-    let index = VectorIndex::<Cosine>::new(name);
+    let index = test_support::index::<Cosine>(name, 2);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
-        .create(
-            &txn,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
             VectorIndexConfig::new(index.name(), "embedding", 2)
                 .with_m(2)
                 .with_m0(4)
@@ -443,14 +437,7 @@ async fn upper_layer_fixture(
         .unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     for (node_id, vector) in nodes {
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                *node_id,
-                vector,
-                VectorInsertContract::Upsert,
-                Some(1),
-            )
+        test_support::upsert(&index, &measured, *node_id, vector, Some(1))
             .await
             .unwrap();
     }

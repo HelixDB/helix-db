@@ -471,8 +471,8 @@ enum Planner {
     /// The retained session, discarding the attempt's last entity as a full
     /// batch does.
     Discarding,
-    /// A cache per operation, as direct index writes plan. It is another
-    /// writer to the session, which is forgotten afterwards.
+    /// A session of its own per operation. It is another writer to the
+    /// retained session, which is forgotten afterwards.
     OneOff,
 }
 
@@ -526,9 +526,14 @@ impl<D: Distance> Direct<D> {
         let index = &self.indexes[slot];
         match planner {
             Planner::OneOff => {
-                index
-                    .stage_upsert_at_layer(write, node, &vector, layer)
-                    .await
+                crate::search::vector::test_support::upsert(
+                    index,
+                    write,
+                    node,
+                    &vector,
+                    Some(layer),
+                )
+                .await
             }
             Planner::Session | Planner::Discarding => {
                 index
@@ -556,7 +561,9 @@ impl<D: Distance> Direct<D> {
     ) {
         let index = &self.indexes[slot];
         match planner {
-            Planner::OneOff => index.stage_delete(write, node).await,
+            Planner::OneOff => {
+                crate::search::vector::test_support::delete(index, write, node).await
+            }
             Planner::Session | Planner::Discarding => {
                 index
                     .stage_delete_with_build_session(write, node, &mut self.session)

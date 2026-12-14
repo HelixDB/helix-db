@@ -1,0 +1,112 @@
+//! Test fixtures that write vectors the way the lifecycle driver does.
+//!
+//! The driver plans every entity through a [`VectorBuildSession`]: it stages
+//! the change, flushes the session's dirty neighbor rows, bounds the session,
+//! and admits the entity. Each write here is that sequence for one entity in
+//! a session of its own.
+
+use std::num::NonZeroU64;
+
+use crate::encoding::keys::scope::DataScope;
+use crate::encoding::NodeId;
+use crate::error::HelixDbError;
+use crate::index_lifecycle::IndexElementKind;
+use crate::search::vector::distance::Distance;
+use crate::search::vector::hnsw::mutation::{FreshVectorBuildProof, VectorInsertContract};
+use crate::search::vector::{
+    generation, index_id_from_name, MeasuredVectorTransaction, VectorBuildSession, VectorDimension,
+    VectorGenerationIdentity, VectorIndex,
+};
+
+/// Retained bytes no test graph reaches, so a session never evicts.
+const SESSION_BYTES: NonZeroU64 = NonZeroU64::new(1 << 34).unwrap();
+
+/// Opens the namespace `name` hashes to as an adopted generation of
+/// `dimension` components, which keeps no SimHash directory.
+///
+/// A build session plans only in a generation's namespace. The handle
+/// addresses the rows `VectorIndex::new(name)` addresses, so handles made
+/// there read what this one writes.
+pub(crate) fn index<D: Distance>(name: impl Into<String>, dimension: usize) -> VectorIndex<D> {
+    let name = name.into();
+    let identity = VectorGenerationIdentity::try_new(
+        DataScope::LegacyUnscoped,
+        1,
+        name.clone(),
+        index_id_from_name(&name),
+        NonZeroU64::MIN,
+        1,
+        IndexElementKind::Node,
+        VectorDimension::try_new(dimension).expect("test index dimension is valid"),
+    )
+    .expect("test generation identity is valid");
+    VectorIndex::from_generation(&generation::test_support::adopted::<D>(identity))
+}
+
+/// Plans one upsert of `node_id` as one entity. Without a `layer` the index
+/// handle selects one, and an exact replay is replaced rather than kept.
+pub(crate) async fn upsert<D: Distance>(
+    index: &VectorIndex<D>,
+    txn: &MeasuredVectorTransaction<'_>,
+    node_id: NodeId,
+    vector: &[f32],
+    layer: Option<u16>,
+) -> Result<(), HelixDbError> {
+    let mut session = VectorBuildSession::new(SESSION_BYTES);
+    index
+        .insert_with_build_session(
+            txn,
+            node_id,
+            vector,
+            VectorInsertContract::Upsert,
+            layer,
+            &mut session,
+        )
+        .await?;
+    session.flush_all(txn)?;
+    session.enforce_limits(txn)?;
+    session.admit_entity();
+    Ok(())
+}
+
+/// Plans one insert of a `node_id` the index does not hold as one entity,
+/// the way a build inserts each scanned entity.
+pub(in crate::search::vector) async fn insert_fresh<D: Distance>(
+    index: &VectorIndex<D>,
+    txn: &MeasuredVectorTransaction<'_>,
+    node_id: NodeId,
+    vector: &[f32],
+    layer: Option<u16>,
+) -> Result<(), HelixDbError> {
+    let mut session = VectorBuildSession::new(SESSION_BYTES);
+    index
+        .insert_with_build_session(
+            txn,
+            node_id,
+            vector,
+            VectorInsertContract::ProvenFresh(FreshVectorBuildProof::for_test()),
+            layer,
+            &mut session,
+        )
+        .await?;
+    session.flush_all(txn)?;
+    session.enforce_limits(txn)?;
+    session.admit_entity();
+    Ok(())
+}
+
+/// Plans one delete of `node_id` as one entity.
+pub(crate) async fn delete<D: Distance>(
+    index: &VectorIndex<D>,
+    txn: &MeasuredVectorTransaction<'_>,
+    node_id: NodeId,
+) -> Result<(), HelixDbError> {
+    let mut session = VectorBuildSession::new(SESSION_BYTES);
+    index
+        .stage_delete_with_build_session(txn, node_id, &mut session)
+        .await?;
+    session.flush_all(txn)?;
+    session.enforce_limits(txn)?;
+    session.admit_entity();
+    Ok(())
+}

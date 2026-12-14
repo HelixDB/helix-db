@@ -42,6 +42,7 @@ use crate::encoding::v2::values::indexes::vector::decode_layer0_neighbors;
 use crate::encoding::v2::values::indexes::vector::neighbors::decode_upper_neighbors;
 use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::distance::{Cosine, Euclidean};
+use crate::search::vector::test_support;
 use crate::search::vector::{SearchParams, ValidatedVectorGenerationHandle, VectorIndexConfig};
 
 /// A node ID no vector takes.
@@ -285,7 +286,8 @@ enum Planner {
     /// One build session retained across every operation, as publication
     /// retains one between commits.
     Session,
-    /// A cache per operation, as direct index writes plan.
+    /// A session of its own per operation, so nothing is retained between
+    /// entities.
     OneOff,
 }
 
@@ -351,11 +353,12 @@ async fn stray_run<D: Distance>(seed: u64, planner: Planner) {
                 .stage_upsert_at_layer_with_session(&measured, node, &point, layer, &mut session)
                 .await
                 .unwrap(),
-            (Planner::OneOff, true) => index.stage_delete(&measured, node).await.unwrap(),
-            (Planner::OneOff, false) => index
-                .stage_upsert_at_layer(&measured, node, &point, layer)
-                .await
-                .unwrap(),
+            (Planner::OneOff, true) => test_support::delete(&index, &measured, node).await.unwrap(),
+            (Planner::OneOff, false) => {
+                test_support::upsert(&index, &measured, node, &point, Some(layer))
+                    .await
+                    .unwrap()
+            }
         }
         if matches!(planner, Planner::Session) {
             session.flush_all(&measured).unwrap();
@@ -818,8 +821,7 @@ async fn self_linked_node_run<D: Distance>() {
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let layer = damaged.iter().map(|(layer, _, _)| *layer).max().unwrap();
-    index
-        .stage_upsert_at_layer(&measured, 61, &points[&node], layer)
+    test_support::upsert(&index, &measured, 61, &points[&node], Some(layer))
         .await
         .unwrap_or_else(|error| panic!("{name}: inserting beside {node}: {error}"));
     txn.commit().await.unwrap();
@@ -842,8 +844,7 @@ async fn self_linked_node_run<D: Distance>() {
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
-    index
-        .stage_delete(&measured, node)
+    test_support::delete(&index, &measured, node)
         .await
         .unwrap_or_else(|error| panic!("{name}: deleting {node}: {error}"));
     txn.commit().await.unwrap();
@@ -940,11 +941,9 @@ async fn damaged_run<D: Distance>(seed: u64, planner: Planner) {
                     )
                     .await
             }
-            (Planner::OneOff, true) => index.stage_delete(&measured, node).await,
+            (Planner::OneOff, true) => test_support::delete(&index, &measured, node).await,
             (Planner::OneOff, false) => {
-                index
-                    .stage_upsert_at_layer(&measured, node, &point, layer)
-                    .await
+                test_support::upsert(&index, &measured, node, &point, Some(layer)).await
             }
         }
         .unwrap_or_else(|error| panic!("{context}: {error}"));
@@ -1007,8 +1006,7 @@ async fn stale_entry_point_run<D: Distance>() {
     let point = random_point(&mut rng);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
-    index
-        .stage_upsert_at_layer(&measured, GHOST, &point, 0)
+    test_support::upsert(&index, &measured, GHOST, &point, Some(0))
         .await
         .unwrap_or_else(|error| panic!("{name}: inserting {GHOST}: {error}"));
     txn.commit().await.unwrap();

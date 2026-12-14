@@ -18,7 +18,7 @@ use crate::encoding::v2::keys::indexes::vector::{
 };
 use crate::encoding::v2::values::indexes::vector::entry_candidate::encode_entry_candidate_layer;
 use crate::search::vector::distance::{Cosine, Distance, Euclidean, Manhattan};
-use crate::search::vector::{self, VectorIndexConfig, VectorWriteMeasurement};
+use crate::search::vector::{self, test_support, VectorIndexConfig, VectorWriteMeasurement};
 
 /// Distance type without an active persisted semantic binding.
 #[derive(Debug, Clone)]
@@ -216,11 +216,11 @@ fn run_cache_contracts<D: Distance>() {
 
 /// Verifies entry-candidate cleanup and stale-root repair in one write view.
 async fn run_entry_repair_contracts(db: &Db) {
-    let index = VectorIndex::<Cosine>::new("production-vector-mutation-entry-repair");
+    let index = test_support::index::<Cosine>("production-vector-mutation-entry-repair", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
-        .create(
-            &txn,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
             VectorIndexConfig::new(index.name(), "embedding", 3)
                 .with_m(4)
                 .with_m0(8)
@@ -233,14 +233,7 @@ async fn run_entry_repair_contracts(db: &Db) {
     for (node_id, vector, layer) in [(1, [1.0, 0.0, 0.0], 2), (2, [0.0, 1.0, 0.0], 0)] {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                node_id,
-                &vector,
-                VectorInsertContract::Upsert,
-                Some(layer),
-            )
+        test_support::upsert(&index, &measured, node_id, &vector, Some(layer))
             .await
             .unwrap();
         txn.commit().await.unwrap();
@@ -403,24 +396,16 @@ async fn run_neighbor_write_contracts(db: &Db) {
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     assert!(matches!(
-        missing
-            .insert_with_measured_transaction(
-                &measured,
-                1,
-                &[1.0, 0.0, 0.0],
-                VectorInsertContract::Upsert,
-                Some(0),
-            )
-            .await,
+        test_support::upsert(&missing, &measured, 1, &[1.0, 0.0, 0.0], Some(0)).await,
         Err(HelixDbError::IndexNotFound(_))
     ));
     txn.rollback();
 
-    let index = VectorIndex::<Cosine>::new("production-vector-mutation-neighbors");
+    let index = test_support::index::<Cosine>("production-vector-mutation-neighbors", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
-        .create(
-            &txn,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
             VectorIndexConfig::new(index.name(), "embedding", 3)
                 .with_m(4)
                 .with_m0(8)
@@ -432,39 +417,15 @@ async fn run_neighbor_write_contracts(db: &Db) {
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     assert!(matches!(
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                90,
-                &[1.0, 0.0],
-                VectorInsertContract::Upsert,
-                Some(0),
-            )
-            .await,
+        test_support::upsert(&index, &measured, 90, &[1.0, 0.0], Some(0)).await,
         Err(HelixDbError::InvalidDimension { .. })
     ));
     assert!(matches!(
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                91,
-                &[1.0, f32::NAN, 0.0],
-                VectorInsertContract::Upsert,
-                Some(0),
-            )
-            .await,
+        test_support::upsert(&index, &measured, 91, &[1.0, f32::NAN, 0.0], Some(0)).await,
         Err(HelixDbError::InvalidVectorComponent { index: 1 })
     ));
     assert!(matches!(
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                92,
-                &[0.0, 0.0, 0.0],
-                VectorInsertContract::Upsert,
-                Some(0),
-            )
-            .await,
+        test_support::upsert(&index, &measured, 92, &[0.0, 0.0, 0.0], Some(0)).await,
         Err(HelixDbError::ZeroNormCosineVector)
     ));
     txn.rollback();
@@ -476,14 +437,7 @@ async fn run_neighbor_write_contracts(db: &Db) {
     ] {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                node_id,
-                &vector,
-                VectorInsertContract::Upsert,
-                Some(0),
-            )
+        test_support::upsert(&index, &measured, node_id, &vector, Some(0))
             .await
             .unwrap();
         txn.commit().await.unwrap();
@@ -491,14 +445,7 @@ async fn run_neighbor_write_contracts(db: &Db) {
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
-    index
-        .insert_with_measured_transaction(
-            &measured,
-            2,
-            &[0.85, 0.15, 0.0],
-            VectorInsertContract::Upsert,
-            Some(1),
-        )
+    test_support::upsert(&index, &measured, 2, &[0.85, 0.15, 0.0], Some(1))
         .await
         .unwrap();
     txn.commit().await.unwrap();
@@ -834,16 +781,16 @@ async fn run_graph_delete_contracts(db: &Db) {
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     assert!(matches!(
-        missing.stage_delete(&measured, 1).await,
+        test_support::delete(&missing, &measured, 1).await,
         Err(HelixDbError::IndexNotFound(_))
     ));
     txn.rollback();
 
-    let index = VectorIndex::<Cosine>::new("production-vector-mutation-delete");
+    let index = test_support::index::<Cosine>("production-vector-mutation-delete", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
-        .create(
-            &txn,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
             VectorIndexConfig::new(index.name(), "embedding", 3)
                 .with_m(2)
                 .with_m0(4)
@@ -863,14 +810,7 @@ async fn run_graph_delete_contracts(db: &Db) {
     ] {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                node_id,
-                &vector,
-                VectorInsertContract::Upsert,
-                Some(layer),
-            )
+        test_support::upsert(&index, &measured, node_id, &vector, Some(layer))
             .await
             .unwrap();
         txn.commit().await.unwrap();
@@ -881,15 +821,8 @@ async fn run_graph_delete_contracts(db: &Db) {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         measured.fail_write_after(successful_writes);
-        let result = index
-            .insert_with_measured_transaction(
-                &measured,
-                777,
-                &[0.5, 0.25, 0.25],
-                VectorInsertContract::Upsert,
-                Some(2),
-            )
-            .await;
+        let result =
+            test_support::upsert(&index, &measured, 777, &[0.5, 0.25, 0.25], Some(2)).await;
         txn.rollback();
         if result.is_ok() {
             insert_reached_success = true;
@@ -903,15 +836,7 @@ async fn run_graph_delete_contracts(db: &Db) {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         measured.fail_read_after(successful_reads);
-        let result = index
-            .insert_with_measured_transaction(
-                &measured,
-                778,
-                &[0.5, 0.2, 0.3],
-                VectorInsertContract::Upsert,
-                Some(2),
-            )
-            .await;
+        let result = test_support::upsert(&index, &measured, 778, &[0.5, 0.2, 0.3], Some(2)).await;
         txn.rollback();
         if result.is_ok() {
             insert_read_reached_success = true;
@@ -928,15 +853,7 @@ async fn run_graph_delete_contracts(db: &Db) {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         measured.fail_read_after(successful_reads);
-        let result = index
-            .insert_with_measured_transaction(
-                &measured,
-                779,
-                &[0.5, 0.3, 0.2],
-                VectorInsertContract::Upsert,
-                Some(0),
-            )
-            .await;
+        let result = test_support::upsert(&index, &measured, 779, &[0.5, 0.3, 0.2], Some(0)).await;
         txn.rollback();
         if result.is_ok() {
             descent_read_reached_success = true;
@@ -950,7 +867,7 @@ async fn run_graph_delete_contracts(db: &Db) {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         measured.fail_write_after(successful_writes);
-        let result = index.stage_delete(&measured, 3).await;
+        let result = test_support::delete(&index, &measured, 3).await;
         txn.rollback();
         if result.is_ok() {
             delete_reached_success = true;
@@ -964,7 +881,7 @@ async fn run_graph_delete_contracts(db: &Db) {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         measured.fail_read_after(successful_reads);
-        let result = index.stage_delete(&measured, 3).await;
+        let result = test_support::delete(&index, &measured, 3).await;
         txn.rollback();
         if result.is_ok() {
             delete_read_reached_success = true;
@@ -1095,8 +1012,8 @@ async fn run_graph_delete_contracts(db: &Db) {
 
     let empty = VectorIndex::<Cosine>::new("production-vector-mutation-empty-beam");
     empty
-        .create(
-            &txn,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
             VectorIndexConfig::new(empty.name(), "embedding", 3)
                 .with_m(2)
                 .with_m0(4)
@@ -1275,7 +1192,7 @@ async fn run_graph_delete_contracts(db: &Db) {
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
-    index.stage_delete(&measured, 3).await.unwrap();
+    test_support::delete(&index, &measured, 3).await.unwrap();
     txn.commit().await.unwrap();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(index.get_item(&txn, 3).await.unwrap().is_none());
@@ -1310,7 +1227,7 @@ async fn run_graph_delete_contracts(db: &Db) {
         .await
         .unwrap();
     rows.delete_canonical_vector(&canonical).unwrap();
-    index.stage_delete(&measured, 4).await.unwrap();
+    test_support::delete(&index, &measured, 4).await.unwrap();
     txn.commit().await.unwrap();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -1335,7 +1252,9 @@ async fn run_graph_delete_contracts(db: &Db) {
         .unwrap()
         .entry_point
         .unwrap();
-    index.stage_delete(&measured, entry).await.unwrap();
+    test_support::delete(&index, &measured, entry)
+        .await
+        .unwrap();
     txn.commit().await.unwrap();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let metadata = index.get_metadata(&txn).await.unwrap().unwrap();
@@ -1351,7 +1270,9 @@ async fn run_graph_delete_contracts(db: &Db) {
             txn.rollback();
             break;
         };
-        index.stage_delete(&measured, entry).await.unwrap();
+        test_support::delete(&index, &measured, entry)
+            .await
+            .unwrap();
         txn.commit().await.unwrap();
     }
     let metadata = index.get_metadata(db).await.unwrap().unwrap();
@@ -1803,8 +1724,8 @@ async fn unbound_metric_rejection_contract() {
     let bound = VectorIndex::<Cosine>::new(index_name);
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     bound
-        .create(
-            &transaction,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&transaction),
             VectorIndexConfig::new(index_name, "embedding", 2),
         )
         .await
@@ -1815,15 +1736,7 @@ async fn unbound_metric_rejection_contract() {
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     assert!(matches!(
-        unbound
-            .insert_with_measured_transaction(
-                &measured,
-                1,
-                &[1.0, 0.0],
-                VectorInsertContract::Upsert,
-                Some(0),
-            )
-            .await,
+        test_support::upsert(&unbound, &measured, 1, &[1.0, 0.0], Some(0)).await,
         Err(HelixDbError::Config(_))
     ));
     let mut session = VectorBuildSession::new(NonZeroU64::new(1024).unwrap());

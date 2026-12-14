@@ -4795,6 +4795,7 @@ mod tests {
     use super::*;
     use crate::encoding::v2::keys::indexes::vector::{VectorEntryCandidateNodeKey, VectorKey};
     use crate::search::vector::distance::Euclidean;
+    use crate::search::vector::test_support;
 
     fn session_identity(
         scope: crate::encoding::v2::keys::scope::DataScope,
@@ -5416,8 +5417,7 @@ mod tests {
                 .stage_upsert_at_layer_with_session(&measured, node_id, &vector, layer, &mut cold)
                 .await
                 .unwrap();
-            index
-                .stage_upsert_at_layer(&measured, node_id, &vector, layer)
+            test_support::upsert(&index, &measured, node_id, &vector, Some(layer))
                 .await
                 .unwrap();
         }
@@ -5518,14 +5518,7 @@ mod tests {
         let (db, index) = replay_graph("vector-replay-random-layer", &mut session).await;
         let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                9,
-                &replay_vector(9),
-                VectorInsertContract::Upsert,
-                None,
-            )
+        test_support::upsert(&index, &measured, 9, &replay_vector(9), None)
             .await
             .unwrap();
         assert!(measured.measurement().unwrap().operations() > 0);

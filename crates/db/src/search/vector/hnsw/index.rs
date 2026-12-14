@@ -55,7 +55,7 @@ use super::mutation::NeighborRowValue;
 use super::mutation::{ItemBatch, MutationOpCache, VectorBuildSession, VectorInsertContract};
 #[cfg(test)]
 use super::neighbor_set::{NeighborDegreeLimit, NeighborSet};
-#[cfg(any(test, feature = "bench-internals"))]
+#[cfg(test)]
 use super::randomness::ScriptedLayerSelectorError;
 use super::randomness::{LayerSelector, SearchRandomness};
 #[cfg(test)]
@@ -144,7 +144,7 @@ impl<D: Distance> VectorIndex<D> {
     /// Create a new vector index handle
     ///
     /// This does not create the index in the database. Use `create` for that.
-    #[cfg(any(test, feature = "bench-internals"))]
+    #[cfg(test)]
     pub fn new(name: impl Into<String>) -> Self {
         Self::new_scoped(name, DataScope::LegacyUnscoped)
     }
@@ -152,7 +152,7 @@ impl<D: Distance> VectorIndex<D> {
     /// Create a new tenant-scoped vector index handle.
     ///
     /// This does not create the index in the database. Use `create` for that.
-    #[cfg(any(test, feature = "bench-internals"))]
+    #[cfg(test)]
     pub(crate) fn new_scoped(name: impl Into<String>, tenant_scope: DataScope) -> Self {
         let name = name.into();
         Self {
@@ -415,7 +415,7 @@ impl<D: Distance> VectorIndex<D> {
     }
 
     /// Enables directory maintenance for generation-capability tests.
-    #[cfg(any(test, feature = "bench-internals"))]
+    #[cfg(test)]
     pub(crate) fn with_simhash_directory(mut self) -> Self {
         self.simhash_directory_enabled = true;
         self
@@ -489,7 +489,7 @@ impl<D: Distance> VectorIndex<D> {
         self.search_randomness.start(query_simhash, entry_point, ef)
     }
 
-    #[cfg(any(test, feature = "bench-internals"))]
+    #[cfg(test)]
     /// Installs deterministic non-empty layer choices for cross-module tests.
     pub(crate) fn with_scripted_layers(
         mut self,
@@ -497,16 +497,6 @@ impl<D: Distance> VectorIndex<D> {
     ) -> Result<Self, ScriptedLayerSelectorError> {
         self.layer_selector = LayerSelector::scripted(layers)?;
         Ok(self)
-    }
-
-    /// Installs the deterministic Active-row shape used by the batch benchmark.
-    #[cfg(feature = "bench-internals")]
-    pub(crate) fn with_batch_benchmark_contract(
-        self,
-        layers: Vec<u16>,
-    ) -> Result<Self, ScriptedLayerSelectorError> {
-        self.with_scripted_layers(layers)
-            .map(Self::with_simhash_directory)
     }
 
     #[cfg(test)]
@@ -827,65 +817,6 @@ impl<D: Distance> VectorIndex<D> {
             .map(|_| ())
     }
 
-    /// Stages one known-fresh insertion at an already selected HNSW layer and
-    /// returns its exact final transaction write set.
-    ///
-    /// A bounded lifecycle builder first calls this in an uncommitted planning
-    /// transaction, admits the returned complete measurement, and then applies
-    /// its captured final writes in the commit transaction. The physical
-    /// generation must remain exclusively builder-owned between those
-    /// transactions. Supplying the layer explicitly prevents random layer
-    /// selection from changing the measured graph invariant. Planning must use
-    /// a write cache-disabled index handle so an aborted planning transaction
-    /// cannot affect a resident runtime snapshot.
-    #[cfg(test)]
-    async fn insert_known_fresh_at_layer_measured(
-        &self,
-        txn: &DbTransaction,
-        node_id: NodeId,
-        vector: &[f32],
-        node_layer: u16,
-    ) -> Result<VectorWriteMeasurement, HelixDbError> {
-        let measured = MeasuredVectorTransaction::new(txn);
-        self.stage_known_fresh_at_layer(
-            &measured,
-            node_id,
-            vector,
-            node_layer,
-            super::mutation::FreshVectorBuildProof::for_test(),
-        )
-        .await?;
-        measured
-            .measurement()
-            .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))
-    }
-
-    /// Stages one known-fresh insertion into a shared measured batch transaction.
-    ///
-    /// Text/vector backfill owns the wrapper across successive source entities,
-    /// captures a write checkpoint before this call, and then reads both the
-    /// atomic `plan_since(checkpoint)` measurement and cumulative `measurement()`. The
-    /// closed memory-access ADT has no resident-store mutation mode, so
-    /// abandoned planning work cannot change shared runtime snapshot state.
-    #[cfg(test)]
-    pub(crate) async fn stage_known_fresh_at_layer(
-        &self,
-        txn: &MeasuredVectorTransaction<'_>,
-        node_id: NodeId,
-        vector: &[f32],
-        node_layer: u16,
-        proof: super::mutation::FreshVectorBuildProof,
-    ) -> Result<(), HelixDbError> {
-        self.insert_with_measured_transaction(
-            txn,
-            node_id,
-            vector,
-            VectorInsertContract::ProvenFresh(proof),
-            Some(node_layer),
-        )
-        .await
-    }
-
     /// Stages one builder-exclusive insertion through a reusable planning session.
     pub(crate) async fn stage_known_fresh_at_layer_with_session(
         &self,
@@ -903,30 +834,6 @@ impl<D: Distance> VectorIndex<D> {
             VectorInsertContract::ProvenFresh(proof),
             Some(node_layer),
             session,
-        )
-        .await
-    }
-
-    /// Stages a deterministic upsert in a caller-owned measured write set.
-    ///
-    /// An upsert that changes the node's vector bytes or layer deletes the
-    /// node, then inserts `vector` at `node_layer`. A node that already holds
-    /// `vector` at `node_layer` stages nothing. Queued publication plans the
-    /// same upsert through [`Self::stage_upsert_at_layer_with_session`].
-    #[cfg(test)]
-    pub(crate) async fn stage_upsert_at_layer(
-        &self,
-        txn: &MeasuredVectorTransaction<'_>,
-        node_id: NodeId,
-        vector: &[f32],
-        node_layer: u16,
-    ) -> Result<(), HelixDbError> {
-        self.insert_with_measured_transaction(
-            txn,
-            node_id,
-            vector,
-            VectorInsertContract::Upsert,
-            Some(node_layer),
         )
         .await
     }
@@ -1673,6 +1580,7 @@ mod tests {
     use crate::encoding::v2::values::indexes::vector::encode_layer0_neighbors;
     use crate::search::vector::cache::store::VectorMemoryDirtyRows;
     use crate::search::vector::distance::{Cosine, Euclidean};
+    use crate::search::vector::test_support;
     use crate::search::vector::{SimHash, VectorConfigError, VectorDimensionError};
 
     #[derive(Debug, Clone)]
@@ -1713,10 +1621,13 @@ mod tests {
         db: &Arc<slatedb::Db>,
         index_name: &str,
     ) -> VectorIndex<Cosine> {
-        let index = VectorIndex::<Cosine>::new(index_name);
+        let index = test_support::index::<Cosine>(index_name, 2);
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index
-            .create(&txn, VectorIndexConfig::new(index_name, "embedding", 2))
+            .stage_create(
+                &MeasuredVectorTransaction::new(&txn),
+                VectorIndexConfig::new(index_name, "embedding", 2),
+            )
             .await
             .unwrap();
         txn.commit().await.unwrap();
@@ -1817,7 +1728,10 @@ mod tests {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let index = VectorIndex::<CustomDistance>::new("custom");
         let error = index
-            .create(&txn, VectorIndexConfig::new("custom", "embedding", 2))
+            .stage_create(
+                &MeasuredVectorTransaction::new(&txn),
+                VectorIndexConfig::new("custom", "embedding", 2),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -1832,8 +1746,8 @@ mod tests {
 
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let error = index
-            .create(
-                &txn,
+            .stage_create(
+                &MeasuredVectorTransaction::new(&txn),
                 VectorIndexConfig::new("invalid-config", "embedding", 0),
             )
             .await
@@ -1896,7 +1810,15 @@ mod tests {
         vector: &[f32],
     ) {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        index.insert(&txn, node_id, vector).await.unwrap();
+        test_support::upsert(
+            index,
+            &MeasuredVectorTransaction::new(&txn),
+            node_id,
+            vector,
+            None,
+        )
+        .await
+        .unwrap();
         txn.commit().await.unwrap();
     }
 
@@ -1953,13 +1875,17 @@ mod tests {
     #[tokio::test]
     async fn test_scripted_layers_drive_exact_inserted_graph_levels() {
         let db = test_inner_db("scripted_layers_drive_exact_inserted_graph_levels").await;
-        let index = VectorIndex::<Cosine>::new("scripted_layers_drive_exact_inserted_graph_levels")
-            .with_scripted_layers(vec![0, 1, 3])
-            .unwrap();
+        let index =
+            test_support::index::<Cosine>("scripted_layers_drive_exact_inserted_graph_levels", 2)
+                .with_scripted_layers(vec![0, 1, 3])
+                .unwrap();
 
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index
-            .create(&txn, VectorIndexConfig::new(index.name(), "embedding", 2))
+            .stage_create(
+                &MeasuredVectorTransaction::new(&txn),
+                VectorIndexConfig::new(index.name(), "embedding", 2),
+            )
             .await
             .unwrap();
         txn.commit().await.unwrap();
@@ -2015,27 +1941,30 @@ mod tests {
                 .await;
 
         let seed_txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let seed = index
-            .insert_known_fresh_at_layer_measured(&seed_txn, 1, &[1.0, 0.0], 0)
+        let seed_write = MeasuredVectorTransaction::new(&seed_txn);
+        test_support::insert_fresh(&index, &seed_write, 1, &[1.0, 0.0], Some(0))
             .await
             .unwrap();
+        let seed = seed_write.measurement().unwrap();
         assert!(seed.operations() > 0);
         assert!(seed.encoded_bytes() > 0);
         seed_txn.commit().await.unwrap();
         let planning_txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let planned = index
-            .insert_known_fresh_at_layer_measured(&planning_txn, 2, &[0.0, 1.0], 2)
+        let planned_write = MeasuredVectorTransaction::new(&planning_txn);
+        test_support::insert_fresh(&index, &planned_write, 2, &[0.0, 1.0], Some(2))
             .await
             .unwrap();
+        let planned = planned_write.measurement().unwrap();
         assert!(planned.operations() > seed.operations());
         assert!(planned.encoded_bytes() > seed.encoded_bytes());
         planning_txn.rollback();
 
         let replay_txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let replayed = index
-            .insert_known_fresh_at_layer_measured(&replay_txn, 2, &[0.0, 1.0], 2)
+        let replayed_write = MeasuredVectorTransaction::new(&replay_txn);
+        test_support::insert_fresh(&index, &replayed_write, 2, &[0.0, 1.0], Some(2))
             .await
             .unwrap();
+        let replayed = replayed_write.measurement().unwrap();
         assert_eq!(replayed, planned);
         replay_txn.commit().await.unwrap();
 
@@ -2060,35 +1989,26 @@ mod tests {
             let db = test_inner_db(&format!("measured_upsert_composition_{compose}")).await;
             let index = create_test_vector_index(&db, "measured_upsert_composition_idx").await;
             let seed_txn = db.begin(IsolationLevel::Snapshot).unwrap();
-            index
-                .stage_known_fresh_at_layer(
-                    &MeasuredVectorTransaction::new(&seed_txn),
-                    1,
-                    &[1.0, 0.0],
-                    2,
-                    crate::search::vector::hnsw::mutation::FreshVectorBuildProof::for_test(),
-                )
-                .await
-                .unwrap();
+            test_support::insert_fresh(
+                &index,
+                &MeasuredVectorTransaction::new(&seed_txn),
+                1,
+                &[1.0, 0.0],
+                Some(2),
+            )
+            .await
+            .unwrap();
             seed_txn.commit().await.unwrap();
 
             let txn = db.begin(IsolationLevel::Snapshot).unwrap();
             let measured = MeasuredVectorTransaction::new(&txn);
             if compose {
-                index.stage_delete(&measured, 1).await.unwrap();
-                index
-                    .stage_known_fresh_at_layer(
-                        &measured,
-                        1,
-                        &[0.0, 1.0],
-                        0,
-                        crate::search::vector::hnsw::mutation::FreshVectorBuildProof::for_test(),
-                    )
+                test_support::delete(&index, &measured, 1).await.unwrap();
+                test_support::insert_fresh(&index, &measured, 1, &[0.0, 1.0], Some(0))
                     .await
                     .unwrap();
             } else {
-                index
-                    .stage_upsert_at_layer(&measured, 1, &[0.0, 1.0], 0)
+                test_support::upsert(&index, &measured, 1, &[0.0, 1.0], Some(0))
                     .await
                     .unwrap();
             }
@@ -2179,7 +2099,9 @@ mod tests {
         insert_test_vector(&db, &index, 1, &[1.0, 0.0]).await;
         assert!(db.get(&guard_key).await.unwrap().is_none());
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        index.delete(&txn, 1).await.unwrap();
+        test_support::delete(&index, &MeasuredVectorTransaction::new(&txn), 1)
+            .await
+            .unwrap();
         txn.commit().await.unwrap();
         assert!(db.get(&guard_key).await.unwrap().is_none());
 
@@ -2202,7 +2124,7 @@ mod tests {
     #[tokio::test]
     async fn test_public_index_lifecycle_covers_errors_search_stats_and_drop() {
         let db = test_inner_db("public_vector_index_lifecycle").await;
-        let index = VectorIndex::<Cosine>::new("public_vector_index_lifecycle_idx");
+        let index = test_support::index::<Cosine>("public_vector_index_lifecycle_idx", 2);
         let params = SearchParams::new(3).unwrap().with_ef(8).unwrap();
 
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -2216,27 +2138,40 @@ mod tests {
             Err(HelixDbError::IndexNotFound(_))
         ));
         assert!(matches!(
-            index.insert(&txn, 1, &[1.0, 0.0]).await,
+            test_support::upsert(
+                &index,
+                &MeasuredVectorTransaction::new(&txn),
+                1,
+                &[1.0, 0.0],
+                None
+            )
+            .await,
             Err(HelixDbError::IndexNotFound(_))
         ));
         assert!(matches!(
-            index.delete(&txn, 1).await,
+            test_support::delete(&index, &MeasuredVectorTransaction::new(&txn), 1).await,
             Err(HelixDbError::IndexNotFound(_))
         ));
         assert!(index
-            .create(
-                &txn,
-                VectorIndexConfig::new("different-name", "embedding", 2),
+            .stage_create(
+                &MeasuredVectorTransaction::new(&txn),
+                VectorIndexConfig::new("different-name", "embedding", 2)
             )
             .await
             .is_err());
         index
-            .create(&txn, VectorIndexConfig::new(index.name(), "embedding", 2))
+            .stage_create(
+                &MeasuredVectorTransaction::new(&txn),
+                VectorIndexConfig::new(index.name(), "embedding", 2),
+            )
             .await
             .unwrap();
         assert!(matches!(
             index
-                .create(&txn, VectorIndexConfig::new(index.name(), "embedding", 2),)
+                .stage_create(
+                    &MeasuredVectorTransaction::new(&txn),
+                    VectorIndexConfig::new(index.name(), "embedding", 2)
+                )
                 .await,
             Err(HelixDbError::IndexAlreadyExists(_))
         ));
@@ -2267,14 +2202,28 @@ mod tests {
             })
         ));
         assert!(matches!(
-            index.insert(&txn, 1, &[1.0]).await,
+            test_support::upsert(
+                &index,
+                &MeasuredVectorTransaction::new(&txn),
+                1,
+                &[1.0],
+                None
+            )
+            .await,
             Err(HelixDbError::InvalidDimension {
                 expected: 2,
                 got: 1,
             })
         ));
         assert!(matches!(
-            index.insert(&txn, 1, &[f32::NAN, 0.0]).await,
+            test_support::upsert(
+                &index,
+                &MeasuredVectorTransaction::new(&txn),
+                1,
+                &[f32::NAN, 0.0],
+                None
+            )
+            .await,
             Err(HelixDbError::InvalidVectorComponent { index: 0 })
         ));
         assert!(matches!(
@@ -2288,14 +2237,23 @@ mod tests {
             Err(HelixDbError::InvalidVectorComponent { index: 0 })
         ));
         assert!(matches!(
-            index.insert(&txn, 1, &[0.0, 0.0]).await,
+            test_support::upsert(
+                &index,
+                &MeasuredVectorTransaction::new(&txn),
+                1,
+                &[0.0, 0.0],
+                None
+            )
+            .await,
             Err(HelixDbError::ZeroNormCosineVector)
         ));
         assert!(matches!(
             index.search(&txn, &[0.0, 0.0], &params).await,
             Err(HelixDbError::ZeroNormCosineVector)
         ));
-        index.delete(&txn, 999).await.unwrap();
+        test_support::delete(&index, &MeasuredVectorTransaction::new(&txn), 999)
+            .await
+            .unwrap();
         txn.commit().await.unwrap();
 
         insert_test_vector(&db, &index, 1, &[1.0, 0.0]).await;
@@ -2326,8 +2284,12 @@ mod tests {
         drop(txn);
 
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        index.delete(&txn, 2).await.unwrap();
-        index.delete(&txn, 2).await.unwrap();
+        test_support::delete(&index, &MeasuredVectorTransaction::new(&txn), 2)
+            .await
+            .unwrap();
+        test_support::delete(&index, &MeasuredVectorTransaction::new(&txn), 2)
+            .await
+            .unwrap();
         txn.put(
             index.vector_key(VectorKey::MemoryPrefix(VectorMemoryPrefixKey::new(
                 index.id(),
@@ -2352,14 +2314,14 @@ mod tests {
     #[tokio::test]
     async fn test_phase0_public_result_and_io_baseline() {
         let db = test_inner_db("phase0_public_result_and_io_baseline").await;
-        let index = VectorIndex::<Cosine>::new("phase0_public_result_and_io_baseline_idx")
+        let index = test_support::index::<Cosine>("phase0_public_result_and_io_baseline_idx", 2)
             .with_scripted_layers(vec![0, 1, 2, 0])
             .unwrap()
             .with_search_seed(0x5EED);
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index
-            .create(
-                &txn,
+            .stage_create(
+                &MeasuredVectorTransaction::new(&txn),
                 VectorIndexConfig::new(index.name(), "embedding", 2)
                     .with_m(4)
                     .with_m0(8)
@@ -2448,11 +2410,11 @@ mod tests {
     #[tokio::test]
     async fn test_layer0_search_modes_cover_sampling_filtering_and_adaptive_bypass() {
         let db = test_inner_db("layer0_search_modes").await;
-        let index = VectorIndex::<Cosine>::new("layer0_search_modes_idx");
+        let index = test_support::index::<Cosine>("layer0_search_modes_idx", 2);
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index
-            .create(
-                &txn,
+            .stage_create(
+                &MeasuredVectorTransaction::new(&txn),
                 VectorIndexConfig::new(index.name(), "embedding", 2)
                     .with_m(8)
                     .with_m0(16)
@@ -2464,17 +2426,15 @@ mod tests {
             .unwrap();
         for offset in 0..32u64 {
             let angle = (offset as f32) * std::f32::consts::TAU / 32.0;
-            index
-                .insert_with_contract(
-                    &txn,
-                    offset + 1,
-                    &[angle.cos(), angle.sin()],
-                    VectorInsertContract::ProvenFresh(
-                        crate::search::vector::hnsw::mutation::FreshVectorBuildProof::for_test(),
-                    ),
-                )
-                .await
-                .unwrap();
+            test_support::insert_fresh(
+                &index,
+                &MeasuredVectorTransaction::new(&txn),
+                offset + 1,
+                &[angle.cos(), angle.sin()],
+                None,
+            )
+            .await
+            .unwrap();
         }
         txn.commit().await.unwrap();
 
@@ -2603,11 +2563,11 @@ mod tests {
     #[tokio::test]
     async fn non_angular_metric_disables_filter_and_sampling_phases() {
         let db = test_inner_db("euclidean_filter_policy_disabled").await;
-        let index = VectorIndex::<Euclidean>::new("euclidean_filter_policy_disabled_idx");
+        let index = test_support::index::<Euclidean>("euclidean_filter_policy_disabled_idx", 2);
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index
-            .create(
-                &txn,
+            .stage_create(
+                &MeasuredVectorTransaction::new(&txn),
                 VectorIndexConfig::new(index.name(), "embedding", 2)
                     .with_simhash_threshold(64)
                     .with_sampling_ratio(0.5),
@@ -2615,10 +2575,15 @@ mod tests {
             .await
             .unwrap();
         for node_id in 1..=24 {
-            index
-                .insert(&txn, node_id, &[node_id as f32, 1.0])
-                .await
-                .unwrap();
+            test_support::upsert(
+                &index,
+                &MeasuredVectorTransaction::new(&txn),
+                node_id,
+                &[node_id as f32, 1.0],
+                None,
+            )
+            .await
+            .unwrap();
         }
         txn.commit().await.unwrap();
 
@@ -2982,10 +2947,15 @@ mod tests {
         )
         .unwrap();
         for (idx, vector) in vectors.iter().enumerate() {
-            index
-                .insert(&txn, (idx + 1) as NodeId, vector)
-                .await
-                .unwrap();
+            test_support::upsert(
+                &index,
+                &MeasuredVectorTransaction::new(&txn),
+                (idx + 1) as NodeId,
+                vector,
+                None,
+            )
+            .await
+            .unwrap();
         }
         txn.commit().await.unwrap();
 
@@ -3014,17 +2984,15 @@ mod tests {
             .expect("known-fresh contract uses one deterministic layer");
 
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        index
-            .insert_with_contract(
-                &txn,
-                1,
-                &[1.0, 0.0],
-                VectorInsertContract::ProvenFresh(
-                    crate::search::vector::hnsw::mutation::FreshVectorBuildProof::for_test(),
-                ),
-            )
-            .await
-            .unwrap();
+        test_support::insert_fresh(
+            &index,
+            &MeasuredVectorTransaction::new(&txn),
+            1,
+            &[1.0, 0.0],
+            None,
+        )
+        .await
+        .unwrap();
         txn.commit().await.unwrap();
 
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -3075,21 +3043,50 @@ mod tests {
                     let name = format!(
                         "upsert-entry-reconnect-{first_layer}-{fallback_layer}-{replacement_layer}"
                     );
-                    let index = VectorIndex::<Cosine>::new(&name)
+                    let index = test_support::index::<Cosine>(&name, 2)
                         .with_scripted_layers(vec![first_layer, fallback_layer, replacement_layer])
                         .unwrap();
                     let create = db.begin(IsolationLevel::Snapshot).unwrap();
                     index
-                        .create(&create, VectorIndexConfig::new(&name, "embedding", 2))
+                        .stage_create(
+                            &MeasuredVectorTransaction::new(&create),
+                            VectorIndexConfig::new(&name, "embedding", 2),
+                        )
                         .await
                         .unwrap();
-                    index.insert(&create, 0, &[1.0, 0.0]).await.unwrap();
-                    index.insert(&create, 1, &[0.0, 1.0]).await.unwrap();
+                    test_support::upsert(
+                        &index,
+                        &MeasuredVectorTransaction::new(&create),
+                        0,
+                        &[1.0, 0.0],
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    test_support::upsert(
+                        &index,
+                        &MeasuredVectorTransaction::new(&create),
+                        1,
+                        &[0.0, 1.0],
+                        None,
+                    )
+                    .await
+                    .unwrap();
                     create.commit().await.unwrap();
 
                     let replace = db.begin(IsolationLevel::Snapshot).unwrap();
-                    index.delete(&replace, 0).await.unwrap();
-                    index.insert(&replace, 0, &[-1.0, 0.0]).await.unwrap();
+                    test_support::delete(&index, &MeasuredVectorTransaction::new(&replace), 0)
+                        .await
+                        .unwrap();
+                    test_support::upsert(
+                        &index,
+                        &MeasuredVectorTransaction::new(&replace),
+                        0,
+                        &[-1.0, 0.0],
+                        None,
+                    )
+                    .await
+                    .unwrap();
                     replace.commit().await.unwrap();
 
                     let read = db.snapshot().unwrap();
@@ -3463,7 +3460,9 @@ mod tests {
         txn.commit().await.unwrap();
 
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        index.delete(&txn, 2).await.unwrap();
+        test_support::delete(&index, &MeasuredVectorTransaction::new(&txn), 2)
+            .await
+            .unwrap();
         txn.commit().await.unwrap();
 
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -3489,7 +3488,9 @@ mod tests {
         txn.commit().await.unwrap();
 
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        index.delete(&txn, 2).await.unwrap();
+        test_support::delete(&index, &MeasuredVectorTransaction::new(&txn), 2)
+            .await
+            .unwrap();
         txn.commit().await.unwrap();
 
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -3533,13 +3534,14 @@ mod tests {
                     "neighbor-invariants-m{connections}-beam{construction_beam}"
                 ))
                 .await;
-                let index = VectorIndex::<Cosine>::new(format!(
-                    "neighbor-invariants-m{connections}-beam{construction_beam}"
-                ));
+                let index = test_support::index::<Cosine>(
+                    format!("neighbor-invariants-m{connections}-beam{construction_beam}"),
+                    DIMENSION,
+                );
                 let txn = db.begin(IsolationLevel::Snapshot).unwrap();
                 index
-                    .create(
-                        &txn,
+                    .stage_create(
+                        &MeasuredVectorTransaction::new(&txn),
                         VectorIndexConfig::new(index.name(), "embedding", DIMENSION)
                             .with_m(connections)
                             .with_m0(layer0_connections)
@@ -3549,10 +3551,15 @@ mod tests {
                     .await
                     .unwrap();
                 for node_id in 1..=ENTITY_COUNT {
-                    index
-                        .insert(&txn, node_id, &invariant_matrix_vector(node_id, DIMENSION))
-                        .await
-                        .unwrap();
+                    test_support::upsert(
+                        &index,
+                        &MeasuredVectorTransaction::new(&txn),
+                        node_id,
+                        &invariant_matrix_vector(node_id, DIMENSION),
+                        None,
+                    )
+                    .await
+                    .unwrap();
                 }
                 txn.commit().await.unwrap();
 
@@ -3670,7 +3677,9 @@ mod tests {
         txn.commit().await.unwrap();
 
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        index.delete(&txn, 2).await.unwrap();
+        test_support::delete(&index, &MeasuredVectorTransaction::new(&txn), 2)
+            .await
+            .unwrap();
         txn.commit().await.unwrap();
 
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();

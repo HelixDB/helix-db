@@ -214,9 +214,9 @@ async fn populate_legacy_vector<D: crate::search::vector::Distance>(
         ))),
     }
     .to_bytes();
-    let index = crate::search::vector::VectorIndex::<D>::for_legacy_migration(
+    let index = crate::search::vector::test_support::index::<D>(
         physical_name,
-        DataScope::LegacyUnscoped,
+        definition.dimension() as usize,
     );
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
@@ -244,10 +244,15 @@ async fn populate_legacy_vector<D: crate::search::vector::Distance>(
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
         .expect("legacy vector population transaction opens");
-    index
-        .insert(&transaction, entity_id, vector)
-        .await
-        .expect("legacy vector inserts");
+    crate::search::vector::test_support::upsert(
+        &index,
+        &crate::search::vector::MeasuredVectorTransaction::new(&transaction),
+        entity_id,
+        vector,
+        None,
+    )
+    .await
+    .expect("legacy vector inserts");
     transaction
         .commit()
         .await
