@@ -84,6 +84,36 @@ async fn id_predicates_read_nodes_directly_with_scan_semantics() {
         "{:?}",
         direct.resources.reads
     );
+    // A window counts the nodes found, not the IDs listed: the deleted and
+    // missing IDs come first and are skipped.
+    for (text, parameters, expected) in [
+        (
+            "MATCH (n:Item) WHERE id(n) IN $ids RETURN n.k AS k LIMIT 1",
+            json!({"ids": [deleted, missing, item]}),
+            vec![vec![json!(7)]],
+        ),
+        (
+            "MATCH (n) WHERE id(n) IN $ids RETURN n.k AS k LIMIT 1",
+            json!({"ids": [deleted, missing, other]}),
+            vec![vec![json!(7)]],
+        ),
+        (
+            "MATCH (n) WHERE id(n) IN $ids WITH n LIMIT 2 RETURN count(n) AS c",
+            json!({"ids": [deleted, missing, item, other]}),
+            vec![vec![json!(2)]],
+        ),
+        (
+            "MATCH (n:Item) WHERE id(n) IN $ids RETURN n.k AS k SKIP 1",
+            json!({"ids": [deleted, missing, item]}),
+            Vec::new(),
+        ),
+    ] {
+        let response = db
+            .cypher(request(text, parameters.clone()))
+            .await
+            .unwrap_or_else(|error| panic!("{text}: {error}"));
+        assert_eq!(response.rows, expected, "{text} {parameters}");
+    }
     db.close().await.unwrap();
 }
 
@@ -105,7 +135,9 @@ async fn id_membership_reads_do_not_grow_with_the_graph() {
         let db = database().await;
         run(
             &db,
-            &format!("UNWIND range(0, {size}) AS i CREATE (:Item {{k: i}})-[:R]->(:Other {{k: i}})"),
+            &format!(
+                "UNWIND range(0, {size}) AS i CREATE (:Item {{k: i}})-[:R]->(:Other {{k: i}})"
+            ),
         )
         .await;
         let ids = |label: &str| {
@@ -122,28 +154,50 @@ async fn id_membership_reads_do_not_grow_with_the_graph() {
         };
         let items = ids("Item").await;
         let others = ids("Other").await;
-        let listed = json!([
-            items[0], items[1], items[1], others[0], -5, 9_000_000, items[2]
-        ]);
+        let listed = json!([items[0], items[1], items[1], others[0], -5, 9_000_000, items[2]]);
         let literal = format!(
             "MATCH (n:Item) WHERE id(n) IN [{}, {}, {}] RETURN n.k AS k ORDER BY k",
             items[0], others[0], items[2]
         );
         let mut size_reads = Vec::new();
         for (text, parameters) in [
-            ("MATCH (n) WHERE id(n) IN $ids RETURN n.k AS k ORDER BY k", json!({"ids": listed})),
-            ("MATCH (n:Item) WHERE id(n) IN $ids RETURN n.k AS k ORDER BY k", json!({"ids": listed})),
-            ("MATCH (n:Other) WHERE id(n) IN $ids RETURN n.k AS k ORDER BY k", json!({"ids": listed})),
-            ("MATCH (n) WHERE id(n) IN $ids RETURN count(n) AS c", json!({"ids": listed})),
-            ("MATCH (n) WHERE id(n) IN $ids RETURN n.k AS k", json!({"ids": []})),
-            ("MATCH (n) WHERE id(n) IN $ids RETURN n.k AS k", json!({"ids": null})),
-            ("MATCH (n:Item) WHERE id(n) IN $ids RETURN n.k AS k", json!({"ids": [-1, null]})),
+            (
+                "MATCH (n) WHERE id(n) IN $ids RETURN n.k AS k ORDER BY k",
+                json!({"ids": listed}),
+            ),
+            (
+                "MATCH (n:Item) WHERE id(n) IN $ids RETURN n.k AS k ORDER BY k",
+                json!({"ids": listed}),
+            ),
+            (
+                "MATCH (n:Other) WHERE id(n) IN $ids RETURN n.k AS k ORDER BY k",
+                json!({"ids": listed}),
+            ),
+            (
+                "MATCH (n) WHERE id(n) IN $ids RETURN count(n) AS c",
+                json!({"ids": listed}),
+            ),
+            (
+                "MATCH (n) WHERE id(n) IN $ids RETURN n.k AS k",
+                json!({"ids": []}),
+            ),
+            (
+                "MATCH (n) WHERE id(n) IN $ids RETURN n.k AS k",
+                json!({"ids": null}),
+            ),
+            (
+                "MATCH (n:Item) WHERE id(n) IN $ids RETURN n.k AS k",
+                json!({"ids": [-1, null]}),
+            ),
             (
                 "MATCH (n) WHERE id(n) IN [$a, $b, 9000000] RETURN n.k AS k ORDER BY k",
                 json!({"a": items[0], "b": others[1]}),
             ),
             (literal.as_str(), json!({})),
-            ("MATCH (n) WHERE id(n) = $id RETURN n.k AS k", json!({"id": others[2]})),
+            (
+                "MATCH (n) WHERE id(n) = $id RETURN n.k AS k",
+                json!({"id": others[2]}),
+            ),
             (
                 "MATCH (n:Item)-[:R]->(m) WHERE id(n) IN $ids RETURN m.k AS k ORDER BY k",
                 json!({"ids": listed}),
@@ -154,7 +208,10 @@ async fn id_membership_reads_do_not_grow_with_the_graph() {
                 .await
                 .unwrap_or_else(|error| panic!("{text}: {error}"));
             let scanned = db
-                .cypher(request(&text.replace("id(n)", "(id(n) + 0)"), parameters.clone()))
+                .cypher(request(
+                    &text.replace("id(n)", "(id(n) + 0)"),
+                    parameters.clone(),
+                ))
                 .await
                 .unwrap();
             assert_eq!(direct.rows, scanned.rows, "{text} {parameters}");
@@ -176,7 +233,11 @@ async fn id_membership_reads_do_not_grow_with_the_graph() {
 #[tokio::test]
 async fn long_id_lists_read_each_listed_node_once() {
     let db = database().await;
-    run(&db, "UNWIND range(0, 2999) AS i CREATE (:Item {k: i}), (:Other {k: i})").await;
+    run(
+        &db,
+        "UNWIND range(0, 2999) AS i CREATE (:Item {k: i}), (:Other {k: i})",
+    )
+    .await;
     let listed = run(&db, "MATCH (n:Item) WHERE n.k % 2 = 0 RETURN id(n) AS id")
         .await
         .rows

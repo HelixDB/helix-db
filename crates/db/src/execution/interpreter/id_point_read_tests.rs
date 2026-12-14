@@ -104,10 +104,17 @@ fn shapes(element: &str, label: Option<&str>, predicate: &Predicate) -> Vec<Read
                 g().n(helix_ast::graph::NodeRef::All)
                     .where_(labeled(predicate.clone())),
             ),
+            // A window counts the elements that exist, not the IDs listed.
+            batch(g().n_where(labeled(predicate.clone())).range(0, 1)),
+            batch(g().n_where(labeled(predicate.clone())).range(1, 3)),
+            batch(g().n_where(labeled(predicate.clone())).skip(1)),
+            batch(g().n_where(labeled(predicate.clone())).limit(2).count()),
         ],
         _ => vec![
             batch(g().e_where(labeled(predicate.clone()))),
             batch(g().e_where(labeled(predicate.clone())).count()),
+            batch(g().e_where(labeled(predicate.clone())).range(0, 1)),
+            batch(g().e_where(labeled(predicate.clone())).skip(1)),
         ],
     }
 }
@@ -121,7 +128,10 @@ fn scanned(predicate: &Predicate) -> Predicate {
 #[tokio::test]
 async fn id_filters_read_only_named_elements_whatever_the_graph_size() {
     let mut per_size = Vec::new();
-    for (name, size) in [("id-point-reads-small", 10), ("id-point-reads-large", 1_500)] {
+    for (name, size) in [
+        ("id-point-reads-small", 10),
+        ("id-point-reads-large", 1_500),
+    ] {
         let db = test_support::open_db(name).await;
         db.cypher(crate::cypher::Request::new(format!(
             "UNWIND range(0, {size}) AS i \
@@ -133,16 +143,22 @@ async fn id_filters_read_only_named_elements_whatever_the_graph_size() {
         let others = first_ids(&db, "(n:Other)", "n").await;
         let rs = first_ids(&db, "()-[r:R]->()", "r").await;
         let ss = first_ids(&db, "()-[r:S]->()", "r").await;
-        // A deleted node and its edge are not returned.
+        // A deleted node and its edge are not returned, nor counted by a
+        // window: they are the lowest listed IDs.
         db.cypher(crate::cypher::Request::new(format!(
             "MATCH (n) WHERE id(n) = {} DETACH DELETE n",
-            items[2]
+            items[0]
         )))
         .await
         .unwrap();
         let missing = 9_000_000;
         let lists = [
-            ("node", vec![items[0], items[1], items[1], others[0], items[2], -3, missing]),
+            (
+                "node",
+                vec![
+                    items[0], items[1], items[1], others[0], items[2], -3, missing,
+                ],
+            ),
             ("edge", vec![rs[0], rs[1], rs[1], ss[0], -3, missing]),
         ];
         let mut outcomes = Vec::new();
@@ -184,7 +200,7 @@ async fn id_filters_read_only_named_elements_whatever_the_graph_size() {
                         assert_eq!(outcome.reads.2, 0, "{case}: label bitmap {outcome:?}");
                         // Each listed element and its record, never more.
                         assert!(outcome.reads.0 <= 2 * listed.len(), "{case}: {outcome:?}");
-                        outcomes.push(outcome);
+                        outcomes.push(outcome.reads);
                     }
                 }
             }
@@ -192,5 +208,6 @@ async fn id_filters_read_only_named_elements_whatever_the_graph_size() {
         per_size.push(outcomes);
         db.close().await.unwrap();
     }
+    // The same requests read the same keys whatever the size of the graph.
     assert_eq!(per_size[0], per_size[1]);
 }

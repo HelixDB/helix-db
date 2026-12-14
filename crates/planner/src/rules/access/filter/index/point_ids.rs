@@ -51,8 +51,7 @@ pub(super) fn point_id_filter(
     if source_label.is_some() && label.is_none() {
         return None;
     }
-    let mut terms = Vec::new();
-    conjuncts(predicate, &mut terms);
+    let terms = shared::conjuncts(predicate);
     let (driver, ids) = terms
         .iter()
         .filter_map(|term| admitted_ids(term).map(|ids| (*term, ids)))
@@ -71,11 +70,21 @@ pub(super) fn point_id_filter(
     }
     let ids = ir::AtLeast::try_from_vec(ids.into_iter().collect())
         .map(|ids| ir::ElementIds::new(ids).expect("a set holds distinct IDs"));
-    let source = match (access, ids) {
-        (logical::AccessPath::Node(_), Some(ids)) => node(ir::NodeAccessPlan::PointIds { ids }),
-        (logical::AccessPath::Node(_), None) => node(ir::NodeAccessPlan::Empty),
-        (logical::AccessPath::Edge(_), Some(ids)) => edge(ir::EdgeAccessPlan::PointIds { ids }),
-        (logical::AccessPath::Edge(_), None) => edge(ir::EdgeAccessPlan::Empty),
+    let source = match access {
+        logical::AccessPath::Node(_) => logical::AccessPath::Node(logical::NodeAccessPath::new(
+            ir::NodeAccessSourcePlan::from_unfiltered(
+                ids.map_or(ir::NodeAccessPlan::Empty, |ids| {
+                    ir::NodeAccessPlan::PointIds { ids }
+                }),
+            ),
+        )),
+        logical::AccessPath::Edge(_) => logical::AccessPath::Edge(logical::EdgeAccessPath::new(
+            ir::EdgeAccessSourcePlan::from_unfiltered(
+                ids.map_or(ir::EdgeAccessPlan::Empty, |ids| {
+                    ir::EdgeAccessPlan::PointIds { ids }
+                }),
+            ),
+        )),
     };
     // No element passes an empty source, so nothing is left to evaluate.
     let residual = if source.is_direct_empty() {
@@ -84,27 +93,6 @@ pub(super) fn point_id_filter(
         shared::conjunction_plan(residual)
     };
     Some(PartialIndexFilterApplication::Rewritten { source, residual })
-}
-
-fn node(plan: ir::NodeAccessPlan) -> logical::AccessPath {
-    logical::AccessPath::Node(logical::NodeAccessPath::new(
-        ir::NodeAccessSourcePlan::from_unfiltered(plan),
-    ))
-}
-
-fn edge(plan: ir::EdgeAccessPlan) -> logical::AccessPath {
-    logical::AccessPath::Edge(logical::EdgeAccessPath::new(
-        ir::EdgeAccessSourcePlan::from_unfiltered(plan),
-    ))
-}
-
-fn conjuncts<'a>(predicate: &'a Predicate, terms: &mut Vec<&'a Predicate>) {
-    match predicate {
-        Predicate::And { predicates } => predicates
-            .iter()
-            .for_each(|predicate| conjuncts(predicate, terms)),
-        predicate => terms.push(predicate),
-    }
 }
 
 /// The IDs a conjunct `$id == v` or `$id IN [...]` (or `id() == v`) admits,
@@ -219,7 +207,10 @@ mod tests {
             (Predicate::eq("id", 5_i64), None),
             (Predicate::not(Predicate::eq("$id", 5_i64)), None),
             (
-                Predicate::or(vec![Predicate::eq("$id", 1_i64), Predicate::eq("$id", 2_i64)]),
+                Predicate::or(vec![
+                    Predicate::eq("$id", 1_i64),
+                    Predicate::eq("$id", 2_i64),
+                ]),
                 None,
             ),
         ] {

@@ -95,7 +95,10 @@ fn unlabeled_id_filters_read_only_the_listed_ids() {
         for plan in [
             executable_traversal(g().n_where(predicate.clone()), context.clone()),
             executable_traversal(g().e_where(predicate.clone()), context.clone()),
-            executable_traversal(g().n(NodeRef::All).where_(predicate.clone()), context.clone()),
+            executable_traversal(
+                g().n(NodeRef::All).where_(predicate.clone()),
+                context.clone(),
+            ),
         ] {
             assert_eq!(point_read_ids(&plan), expected, "{predicate:?}");
             assert_reads_no_set(&plan, &context);
@@ -186,10 +189,8 @@ fn missing_duplicate_negative_and_empty_ids_read_what_can_match() {
     assert_reads_no_set(&repeated, &context);
 
     // An ID no element has is still read once: the read finds nothing.
-    let missing = executable_traversal(
-        g().n_where(Predicate::eq("$id", i64::MAX)),
-        context.clone(),
-    );
+    let missing =
+        executable_traversal(g().n_where(Predicate::eq("$id", i64::MAX)), context.clone());
     assert_eq!(point_read_ids(&missing), [u64::try_from(i64::MAX).unwrap()]);
 
     // Filters no ID satisfies read nothing at all.
@@ -309,7 +310,10 @@ fn the_narrowest_id_test_drives_and_the_others_stay_residual() {
     let context = ctx(IndexCatalogSnapshot::default());
     let wide = Predicate::is_in("$id", id_list(&[1, 2, 3]));
     let plan = executable_traversal(
-        g().n_where(Predicate::and(vec![wide.clone(), Predicate::eq("$id", 2_i64)])),
+        g().n_where(Predicate::and(vec![
+            wide.clone(),
+            Predicate::eq("$id", 2_i64),
+        ])),
         context.clone(),
     );
     assert_eq!(point_read_ids(&plan), [2]);
@@ -371,7 +375,10 @@ fn id_tests_point_reads_cannot_decide_keep_their_filter() {
         (Predicate::eq("$id", "5"), &context),
         (Predicate::eq_param("$id", "id"), &late),
         (
-            Predicate::or(vec![Predicate::eq("$id", 1_i64), Predicate::eq("$id", 2_i64)]),
+            Predicate::or(vec![
+                Predicate::eq("$id", 1_i64),
+                Predicate::eq("$id", 2_i64),
+            ]),
             &context,
         ),
         (Predicate::not(Predicate::eq("$id", 1_i64)), &context),
@@ -381,6 +388,41 @@ fn id_tests_point_reads_cannot_decide_keep_their_filter() {
         assert!(
             has_exec_op_family(&plan, ExecOpFamily::Filter),
             "{predicate:?}: {:#?}",
+            plan.steps()
+        );
+    }
+}
+
+#[test]
+fn windows_over_id_filters_read_every_listed_id_and_count_rows_found() {
+    let context = ctx(IndexCatalogSnapshot::default());
+    // ID 0 may name no element, so ID 2 can still be the first row: the
+    // window cannot shorten the list of IDs read.
+    for plan in [
+        executable_traversal(
+            g().n_where(Predicate::is_in("$id", id_list(&[0, 1, 2])))
+                .limit(1usize),
+            context.clone(),
+        ),
+        executable_traversal(
+            g().n_where(Predicate::is_in("$id", id_list(&[0, 1, 2])))
+                .range(1, 2),
+            context.clone(),
+        ),
+        executable_traversal(
+            g().e_where(Predicate::is_in("$id", id_list(&[0, 1, 2])))
+                .skip(1usize),
+            context.clone(),
+        ),
+        executable_traversal(g().n([0u64, 1, 2]).limit(1usize), context.clone()),
+    ] {
+        assert_eq!(point_read_ids(&plan), [0, 1, 2], "{:#?}", plan.steps());
+        assert_reads_no_set(&plan, &context);
+        assert!(
+            [ExecOpFamily::Limit, ExecOpFamily::Skip, ExecOpFamily::Range]
+                .into_iter()
+                .any(|family| has_exec_op_family(&plan, family)),
+            "{:#?}",
             plan.steps()
         );
     }

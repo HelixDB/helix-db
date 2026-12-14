@@ -109,12 +109,20 @@ fn access_window_rewrite_candidate_covers_supported_rewrite_families() {
         "empty windows fold to empty access"
     );
     assert!(
-        node_window(
+        !node_window(
             point_ids(vec![1, 2, 3]),
             logical::AccessWindowRange::new(1, Some(2)).unwrap()
         )
         .has_rewrite_candidate(),
-        "point-id windows may slice the source"
+        "a listed ID may name no element, so point-id windows cannot slice the list"
+    );
+    assert!(
+        node_window(
+            point_ids(vec![1, 2, 3]),
+            logical::AccessWindowRange::new(3, Some(5)).unwrap()
+        )
+        .has_rewrite_candidate(),
+        "windows past every listed ID fold to empty access"
     );
     assert!(
         node_window(

@@ -1,23 +1,7 @@
 use std::num::NonZeroUsize;
 
-use super::contracts::{ElementIdsWindowRewrite, SearchLimitRewrite, SearchLimitRewriteRejection};
+use super::contracts::{SearchLimitRewrite, SearchLimitRewriteRejection};
 use crate::{ir, logical};
-
-pub(super) fn access_window_ids(
-    ids: &ir::ElementIds,
-    window: logical::AccessWindowRange,
-) -> ElementIdsWindowRewrite {
-    let len = ids.as_ref().len();
-    let start = window.start().min(len);
-    let end = window.end().map_or(len, |end| end.min(len).max(start));
-    if start == 0 && end == len {
-        return ElementIdsWindowRewrite::Unchanged;
-    }
-    match ids.slice(start..end) {
-        Some(ids) => ElementIdsWindowRewrite::Sliced(ids),
-        None => ElementIdsWindowRewrite::Unchanged,
-    }
-}
 
 pub(super) fn tighten_search_window_limit(
     k: &ir::SearchLimitPlan,
@@ -56,26 +40,8 @@ pub(super) fn tighten_search_limit(
 mod tests {
     use super::*;
 
-    fn ids(values: Vec<u64>) -> ir::ElementIds {
-        ir::ElementIds::new(ir::AtLeast::<_, 1>::try_from_vec(values).unwrap()).unwrap()
-    }
-
     fn limit(value: usize) -> ir::SearchLimitPlan {
         ir::SearchLimitPlan::Literal(NonZeroUsize::new(value).unwrap())
-    }
-
-    #[test]
-    fn access_window_ids_distinguishes_slices_from_unchanged_windows() {
-        let ids = ids(vec![10, 20, 30]);
-
-        assert_eq!(
-            access_window_ids(&ids, logical::AccessWindowRange::new(0, Some(3)).unwrap()),
-            ElementIdsWindowRewrite::Unchanged
-        );
-        assert!(matches!(
-            access_window_ids(&ids, logical::AccessWindowRange::new(1, None).unwrap()),
-            ElementIdsWindowRewrite::Sliced(ids) if ids.as_ref() == [20, 30]
-        ));
     }
 
     #[test]

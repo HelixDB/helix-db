@@ -144,42 +144,6 @@ fn multi_get_plan_accessors_preserve_locality_bounds_and_position_pairs() {
 }
 
 #[test]
-fn multi_get_prefix_by_original_position_keeps_logical_prefix() {
-    let plan = KvMultiGetPlan::new(
-        vec![
-            key(ElementKeyspace::NodeProperty, 30),
-            key(ElementKeyspace::NodeProperty, 10),
-            key(ElementKeyspace::NodeProperty, 20),
-        ],
-        properties::KeyLocality::Close,
-        properties::PositiveUsize::new(4).unwrap(),
-    )
-    .unwrap();
-
-    let prefix = plan
-        .prefix_by_original_position(properties::PositiveUsize::new(2).unwrap())
-        .unwrap();
-
-    assert_eq!(
-        prefix.keys().iter().map(KvKey::id).collect::<Vec<_>>(),
-        vec![10, 30]
-    );
-    assert_eq!(prefix.original_positions(), &[1, 0]);
-    assert_eq!(
-        prefix
-            .keyed_original_positions()
-            .map(|(key, position)| (key.id(), position))
-            .collect::<Vec<_>>(),
-        vec![(10, 1), (30, 0)]
-    );
-    assert_eq!(
-        plan.prefix_by_original_position(properties::PositiveUsize::new(4).unwrap())
-            .unwrap(),
-        plan
-    );
-}
-
-#[test]
 fn multi_get_rejects_mixed_keyspaces_and_oversized_batches() {
     assert!(matches!(
         KvMultiGetPlan::new(

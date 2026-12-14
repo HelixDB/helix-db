@@ -449,7 +449,7 @@ fn rule_metadata_encodes_scheduler_applicability() {
         ir::NodeAccessPlan::PointIds {
             ids: ir::ElementIds::new(ir::AtLeast::<_, 1>::from_one_and_rest(7, vec![9])).unwrap(),
         },
-        logical::AccessWindowRange::new(1, Some(2)).unwrap(),
+        logical::AccessWindowRange::new(2, Some(3)).unwrap(),
     );
     assert!(access_window_rule.applicability.matches(&rewrite_window));
     assert!(!access_window_rule.applicability.matches(&ordinary_window));

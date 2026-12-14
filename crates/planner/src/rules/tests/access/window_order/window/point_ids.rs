@@ -1,44 +1,47 @@
 use super::*;
 
 #[test]
-fn access_window_rule_slices_node_point_ids_preserving_order() {
+fn access_window_rule_keeps_windows_that_could_skip_missing_ids() {
     let rule = AccessWindowRule::default();
     let storage = cost::StorageCostProfile::default();
-    let expr = node_access_window_expr(
+    // ID 10 may name no element, so ID 40 can still be the third row.
+    let node_window = node_access_window_expr(
         ir::NodeAccessPlan::PointIds {
             ids: element_ids(vec![10, 20, 30, 40]),
         },
         logical::AccessWindowRange::new(1, Some(3)).unwrap(),
     );
-
-    let rewritten = logical_access_path(rule.apply(optimizer::RuleInput {
-        expr: &expr,
-        storage: &storage,
-        indexes: empty_indexes(),
-        planner_limits: default_planner_limits(),
-        stats: default_stats(),
-    }));
-
-    assert_eq!(rule.metadata().id.as_ref(), "access_window");
-    assert!(matches!(
-        rewritten,
-        logical::AccessPath::Node(path)
-            if matches!(
-                path.source().as_ref(),
-                ir::NodeAccessPlan::PointIds { ids } if ids.as_ref() == [20, 30]
-            )
-    ));
-}
-
-#[test]
-fn access_window_rule_slices_edge_point_ids_and_collapses_out_of_range_points() {
-    let rule = AccessWindowRule::default();
-    let storage = cost::StorageCostProfile::default();
-    let edge_slice = edge_access_window_expr(
+    let edge_window = edge_access_window_expr(
         ir::EdgeAccessPlan::PointIds {
             ids: element_ids(vec![10, 20, 30]),
         },
         logical::AccessWindowRange::new(1, None).unwrap(),
+    );
+
+    assert_eq!(rule.metadata().id.as_ref(), "access_window");
+    [node_window, edge_window].iter().for_each(|expr| {
+        assert_eq!(
+            rule.apply(optimizer::RuleInput {
+                expr,
+                storage: &storage,
+                indexes: empty_indexes(),
+                planner_limits: default_planner_limits(),
+                stats: default_stats(),
+            }),
+            optimizer::RuleResult::NotApplicable
+        );
+    });
+}
+
+#[test]
+fn access_window_rule_drops_windows_covering_or_past_every_listed_id() {
+    let rule = AccessWindowRule::default();
+    let storage = cost::StorageCostProfile::default();
+    let edge_cover = edge_access_window_expr(
+        ir::EdgeAccessPlan::PointIds {
+            ids: element_ids(vec![10, 20, 30]),
+        },
+        logical::AccessWindowRange::new(0, Some(5)).unwrap(),
     );
     let node_empty = node_access_window_expr(
         ir::NodeAccessPlan::PointIds {
@@ -53,8 +56,8 @@ fn access_window_rule_slices_edge_point_ids_and_collapses_out_of_range_points() 
         logical::AccessWindowRange::new(2, Some(4)).unwrap(),
     );
 
-    let edge_slice = logical_access_path(rule.apply(optimizer::RuleInput {
-        expr: &edge_slice,
+    let edge_cover = logical_access_path(rule.apply(optimizer::RuleInput {
+        expr: &edge_cover,
         storage: &storage,
         indexes: empty_indexes(),
         planner_limits: default_planner_limits(),
@@ -76,11 +79,11 @@ fn access_window_rule_slices_edge_point_ids_and_collapses_out_of_range_points() 
     }));
 
     assert!(matches!(
-        edge_slice,
+        edge_cover,
         logical::AccessPath::Edge(path)
             if matches!(
                 path.source().as_ref(),
-                ir::EdgeAccessPlan::PointIds { ids } if ids.as_ref() == [20, 30]
+                ir::EdgeAccessPlan::PointIds { ids } if ids.as_ref() == [10, 20, 30]
             )
     ));
     assert!(matches!(

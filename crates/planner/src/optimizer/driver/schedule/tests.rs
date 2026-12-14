@@ -711,7 +711,7 @@ fn rule_schedule_routes_access_window_rewrite_candidates() {
     assert_eq!(
         rule_ids(schedule.rules_for_expr(&access_window_expr(
             ir::NodeAccessPlan::PointIds { ids: point_ids },
-            logical::AccessWindowRange::new(1, Some(2)).unwrap(),
+            logical::AccessWindowRange::new(2, Some(3)).unwrap(),
         ))),
         ["any", "rewrite", "window_broad"]
     );
