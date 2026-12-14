@@ -69,7 +69,6 @@ pub(super) trait AccessFilterIndexFamily {
     fn branch_residual_union(
         branches: Vec<(Self::Source, Option<ir::PredicatePlan>)>,
     ) -> Option<Self::Source>;
-    fn intersect_pair(left: Self::Source, right: Self::Source) -> Self::Source;
 }
 
 pub(super) fn index_filter<F>(
@@ -452,6 +451,6 @@ where
     if F::is_broad_source(source) {
         IndexedSourceCombination::Rewritten(indexed)
     } else {
-        IndexedSourceCombination::Rewritten(F::intersect_pair(source.clone(), indexed))
+        IndexedSourceCombination::Rewritten(F::intersection_source(vec![source.clone(), indexed]))
     }
 }
