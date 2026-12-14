@@ -60,8 +60,8 @@ use crate::search::vector::{
     self, Distance, MeasuredVectorTransaction, PlannedVectorMutation,
     ValidatedVectorBuildGenerationHandle, ValidatedVectorCleanupAuthority,
     ValidatedVectorGenerationHandle, VectorBuildSession, VectorBuildSessionStats,
-    VectorCleanupFrom, VectorCleanupRow, VectorDistanceMetric, VectorIndex, VectorIndexConfig,
-    VectorWriteMeasurement, VectorWriteRecorder,
+    VectorCleanupFrom, VectorCleanupRow, VectorIndex, VectorIndexConfig, VectorWriteMeasurement,
+    VectorWriteRecorder,
 };
 
 #[cfg(test)]
@@ -1368,65 +1368,26 @@ impl IndexOperationDriver for VectorIndexDriver {
         }
         let step = match operation.progress() {
             IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(stage)) => {
-                match definition.metric() {
-                    VectorDistanceMetric::Cosine => {
-                        step_build::<vector::distance::Cosine>(
-                            db,
-                            transaction,
-                            scope,
-                            operation,
-                            &record,
-                            definition,
-                            stage,
-                            applied_state,
-                            limits,
-                            self.scan_tuning,
-                            Arc::clone(&self.simhasher_registry),
-                            self.batch_reads,
-                            &self.build_cache,
-                            &self.bulk,
-                        )
-                        .await?
-                    }
-                    VectorDistanceMetric::Euclidean => {
-                        step_build::<vector::distance::Euclidean>(
-                            db,
-                            transaction,
-                            scope,
-                            operation,
-                            &record,
-                            definition,
-                            stage,
-                            applied_state,
-                            limits,
-                            self.scan_tuning,
-                            Arc::clone(&self.simhasher_registry),
-                            self.batch_reads,
-                            &self.build_cache,
-                            &self.bulk,
-                        )
-                        .await?
-                    }
-                    VectorDistanceMetric::Manhattan => {
-                        step_build::<vector::distance::Manhattan>(
-                            db,
-                            transaction,
-                            scope,
-                            operation,
-                            &record,
-                            definition,
-                            stage,
-                            applied_state,
-                            limits,
-                            self.scan_tuning,
-                            Arc::clone(&self.simhasher_registry),
-                            self.batch_reads,
-                            &self.build_cache,
-                            &self.bulk,
-                        )
-                        .await?
-                    }
-                }
+                vector::distance::with_distance!(
+                    definition.metric(),
+                    D => step_build::<D>(
+                        db,
+                        transaction,
+                        scope,
+                        operation,
+                        &record,
+                        definition,
+                        stage,
+                        applied_state,
+                        limits,
+                        self.scan_tuning,
+                        Arc::clone(&self.simhasher_registry),
+                        self.batch_reads,
+                        &self.build_cache,
+                        &self.bulk,
+                    )
+                    .await?
+                )
             }
             IndexOperationProgress::VectorBuild(VectorBuildProgress::Aborting(_))
             | IndexOperationProgress::VectorCleanup(_) => {
@@ -1450,53 +1411,22 @@ impl IndexOperationDriver for VectorIndexDriver {
                     .lock()
                     .get(&operation.operation_id())
                     .cloned();
-                match definition.metric() {
-                    VectorDistanceMetric::Cosine => {
-                        step_cleanup::<vector::distance::Cosine>(
-                            transaction,
-                            scope,
-                            operation,
-                            &record,
-                            definition,
-                            progress,
-                            resume.as_ref(),
-                            aborting,
-                            limits,
-                            &self.cache_registry,
-                        )
-                        .await?
-                    }
-                    VectorDistanceMetric::Euclidean => {
-                        step_cleanup::<vector::distance::Euclidean>(
-                            transaction,
-                            scope,
-                            operation,
-                            &record,
-                            definition,
-                            progress,
-                            resume.as_ref(),
-                            aborting,
-                            limits,
-                            &self.cache_registry,
-                        )
-                        .await?
-                    }
-                    VectorDistanceMetric::Manhattan => {
-                        step_cleanup::<vector::distance::Manhattan>(
-                            transaction,
-                            scope,
-                            operation,
-                            &record,
-                            definition,
-                            progress,
-                            resume.as_ref(),
-                            aborting,
-                            limits,
-                            &self.cache_registry,
-                        )
-                        .await?
-                    }
-                }
+                vector::distance::with_distance!(
+                    definition.metric(),
+                    D => step_cleanup::<D>(
+                        transaction,
+                        scope,
+                        operation,
+                        &record,
+                        definition,
+                        progress,
+                        resume.as_ref(),
+                        aborting,
+                        limits,
+                        &self.cache_registry,
+                    )
+                    .await?
+                )
             }
             IndexOperationProgress::SecondaryBuild(_)
             | IndexOperationProgress::TextBuild(_)
@@ -1593,25 +1523,14 @@ impl IndexOperationDriver for VectorIndexDriver {
         let ValidatedDynamicIndexDefinition::Vector(definition) = index.definition() else {
             return;
         };
-        let authority = match definition.metric() {
-            VectorDistanceMetric::Cosine => ValidatedVectorCleanupAuthority::try_from_cleaning::<
-                vector::distance::Cosine,
-            >(scope, index, operation.operation_id()),
-            VectorDistanceMetric::Euclidean => {
-                ValidatedVectorCleanupAuthority::try_from_cleaning::<vector::distance::Euclidean>(
-                    scope,
-                    index,
-                    operation.operation_id(),
-                )
-            }
-            VectorDistanceMetric::Manhattan => {
-                ValidatedVectorCleanupAuthority::try_from_cleaning::<vector::distance::Manhattan>(
-                    scope,
-                    index,
-                    operation.operation_id(),
-                )
-            }
-        };
+        let authority = vector::distance::with_distance!(
+            definition.metric(),
+            D => ValidatedVectorCleanupAuthority::try_from_cleaning::<D>(
+                scope,
+                index,
+                operation.operation_id(),
+            )
+        );
         let Ok(authority) = authority else {
             tracing::error!(
                 operation_id = %operation.operation_id().as_uuid(),
@@ -2147,26 +2066,11 @@ async fn cleanup_scan_start(
             let ValidatedDynamicIndexDefinition::Vector(definition) = record.definition() else {
                 return Err(corruption("vector operation loaded another family"));
             };
-            match definition.metric() {
-                VectorDistanceMetric::Cosine => {
-                    physical_scan_start::<vector::distance::Cosine>(
-                        db, scope, operation, &record, progress, committed,
-                    )
+            vector::distance::with_distance!(
+                definition.metric(),
+                D => physical_scan_start::<D>(db, scope, operation, &record, progress, committed)
                     .await
-                }
-                VectorDistanceMetric::Euclidean => {
-                    physical_scan_start::<vector::distance::Euclidean>(
-                        db, scope, operation, &record, progress, committed,
-                    )
-                    .await
-                }
-                VectorDistanceMetric::Manhattan => {
-                    physical_scan_start::<vector::distance::Manhattan>(
-                        db, scope, operation, &record, progress, committed,
-                    )
-                    .await
-                }
-            }
+            )
         }
         VectorCleanupProgress::DeleteDeltas(_) => {
             let prefixes = [RecordKind::BuildDelta, RecordKind::AppliedState].map(|kind| {
@@ -5394,6 +5298,7 @@ mod tests {
     use crate::migrations::startup::bootstrap_writer;
     use crate::search::vector::{
         DistanceScore, SearchParams, SimHashMode, ValidatedVectorGenerationHandle,
+        VectorDistanceMetric,
     };
 
     /// An entity's layer is stored in its entry-candidate row and in the

@@ -60,10 +60,63 @@ pub trait Distance: sealed::Sealed + Send + Sync + Sized + Clone + fmt::Debug + 
     fn norm_no_header(v: &UnalignedVector) -> f32;
 }
 
+/// Evaluates `$body` with `$kernel` naming the [`Distance`] type of a
+/// runtime [`VectorDistanceMetric`](crate::search::vector::VectorDistanceMetric).
+///
+/// This is the only place a metric value selects a kernel type. `$body` is
+/// compiled once per kernel, each time with `$kernel` as an alias of that
+/// kernel, so a generic call in it is monomorphised and statically dispatched
+/// exactly as in a hand-written three-arm `match`. `$body` is expanded inline:
+/// `.await`, `?`, and `return` act on the enclosing function.
+///
+/// ```text
+/// let name = with_distance!(definition.metric(), D => D::name());
+/// ```
+///
+/// `with_distance_names_the_kernel_of_each_metric` compiles and runs that
+/// example for every metric.
+macro_rules! with_distance {
+    ($metric:expr, $kernel:ident => $body:expr) => {
+        match $metric {
+            $crate::search::vector::VectorDistanceMetric::Cosine => {
+                type $kernel = $crate::search::vector::distance::Cosine;
+                $body
+            }
+            $crate::search::vector::VectorDistanceMetric::Euclidean => {
+                type $kernel = $crate::search::vector::distance::Euclidean;
+                $body
+            }
+            $crate::search::vector::VectorDistanceMetric::Manhattan => {
+                type $kernel = $crate::search::vector::distance::Manhattan;
+                $body
+            }
+        }
+    };
+}
+pub(crate) use with_distance;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::search::vector::item::Item;
+
+    #[test]
+    fn with_distance_names_the_kernel_of_each_metric() {
+        use crate::search::vector::VectorDistanceMetric;
+
+        for metric in [
+            VectorDistanceMetric::Cosine,
+            VectorDistanceMetric::Euclidean,
+            VectorDistanceMetric::Manhattan,
+        ] {
+            let name = with_distance!(metric, D => D::name());
+            assert_eq!(name, metric.as_str());
+            assert_eq!(
+                with_distance!(metric, D => D::SEMANTICS.distance_metric()),
+                metric
+            );
+        }
+    }
 
     fn assert_f32_eq(actual: f32, expected: f32) {
         assert!(

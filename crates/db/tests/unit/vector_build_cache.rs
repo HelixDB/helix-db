@@ -18,6 +18,7 @@ use crate::encoding::v2::keys::NodePropertyKey;
 use crate::index_lifecycle::lifecycle::{create_index_operation, InitialBuildProgress};
 use crate::index_lifecycle::{IndexDdlReceipt, IndexScopeGates};
 use crate::migrations::startup::bootstrap_writer;
+use crate::search::vector::VectorDistanceMetric;
 
 type Euclidean = vector::distance::Euclidean;
 

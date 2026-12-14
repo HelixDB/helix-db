@@ -11,6 +11,7 @@
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::search::vector::VectorDistanceMetric;
 
 /// Source entities in [`euclidean_golden_fixture`].
 const GOLDEN_ENTITIES: u64 = 320;

@@ -22,12 +22,13 @@ use crate::encoding::v2::keys::DataKey;
 use crate::error::{HelixDbError, Result};
 use crate::index_lifecycle::IndexElementKind;
 
-use crate::search::vector::distance::{Cosine, Distance, Euclidean, Manhattan};
+use crate::search::vector::distance::{with_distance, Distance};
 use crate::search::vector::{
     benchmark_telemetry_snapshot, index_id_from_name, record_benchmark_cache_stats,
     reset_benchmark_telemetry, Item, MeasuredVectorTransaction, SearchParams, SearchResult,
-    ValidatedVectorGenerationHandle, VectorBuildSession, VectorDimension, VectorGenerationIdentity,
-    VectorIndex, VectorIndexConfig, VectorMutationBenchmarkTelemetry, VectorWriteRecorder,
+    ValidatedVectorGenerationHandle, VectorBuildSession, VectorDimension, VectorDistanceMetric,
+    VectorGenerationIdentity, VectorIndex, VectorIndexConfig, VectorMutationBenchmarkTelemetry,
+    VectorWriteRecorder,
 };
 
 const PHYSICAL_NAME: &str = "vector-batch-insert-benchmark";
@@ -45,6 +46,16 @@ pub enum VectorBatchBenchmarkMetric {
     Cosine,
     Euclidean,
     Manhattan,
+}
+
+impl From<VectorBatchBenchmarkMetric> for VectorDistanceMetric {
+    fn from(metric: VectorBatchBenchmarkMetric) -> Self {
+        match metric {
+            VectorBatchBenchmarkMetric::Cosine => Self::Cosine,
+            VectorBatchBenchmarkMetric::Euclidean => Self::Euclidean,
+            VectorBatchBenchmarkMetric::Manhattan => Self::Manhattan,
+        }
+    }
 }
 
 /// Mutation shape staged by one benchmark transaction.
@@ -175,90 +186,11 @@ impl VectorBatchBenchmarkSample {
     }
 }
 
-enum BenchmarkIndex {
-    Cosine(VectorIndex<Cosine>),
-    Euclidean(VectorIndex<Euclidean>),
-    Manhattan(VectorIndex<Manhattan>),
-}
-
-impl BenchmarkIndex {
-    fn new(
-        metric: VectorBatchBenchmarkMetric,
-        generation: &ValidatedVectorGenerationHandle,
-    ) -> Self {
-        match metric {
-            VectorBatchBenchmarkMetric::Cosine => {
-                Self::Cosine(VectorIndex::from_generation(generation))
-            }
-            VectorBatchBenchmarkMetric::Euclidean => {
-                Self::Euclidean(VectorIndex::from_generation(generation))
-            }
-            VectorBatchBenchmarkMetric::Manhattan => {
-                Self::Manhattan(VectorIndex::from_generation(generation))
-            }
-        }
-    }
-
-    fn index_id(&self) -> u64 {
-        match self {
-            Self::Cosine(index) => index.id(),
-            Self::Euclidean(index) => index.id(),
-            Self::Manhattan(index) => index.id(),
-        }
-    }
-
-    async fn create(&self, transaction: &DbTransaction, dimension: usize) -> Result<()> {
-        let config = VectorIndexConfig::new(PHYSICAL_NAME, PROPERTY_NAME, dimension)
-            .with_m(16)
-            .with_m0(32)
-            .with_ef_construction(200);
-        let write = MeasuredVectorTransaction::new(transaction);
-        match self {
-            Self::Cosine(index) => index.stage_create(&write, config).await,
-            Self::Euclidean(index) => index.stage_create(&write, config).await,
-            Self::Manhattan(index) => index.stage_create(&write, config).await,
-        }
-    }
-
-    /// Stores the vectors of `ordinals` before measurement, each planned as
-    /// queue publication plans one entity.
-    async fn seed(
-        &self,
-        transaction: &DbTransaction,
-        ordinals: std::ops::Range<usize>,
-        dimension: usize,
-    ) -> Result<()> {
-        match self {
-            Self::Cosine(index) => seed(index, transaction, ordinals, dimension).await,
-            Self::Euclidean(index) => seed(index, transaction, ordinals, dimension).await,
-            Self::Manhattan(index) => seed(index, transaction, ordinals, dimension).await,
-        }
-    }
-
-    async fn search(
-        &self,
-        transaction: &DbTransaction,
-        query: &[f32],
-        k: usize,
-        ef: usize,
-    ) -> Result<Vec<SearchResult>> {
-        let parameters = SearchParams::new(k)
-            .and_then(|parameters| parameters.with_ef(ef))
-            .map_err(|error| HelixDbError::Config(error.to_string()))?;
-        match self {
-            Self::Cosine(index) => index.search(transaction, query, &parameters).await,
-            Self::Euclidean(index) => index.search(transaction, query, &parameters).await,
-            Self::Manhattan(index) => index.search(transaction, query, &parameters).await,
-        }
-    }
-}
-
 /// Prepared state for one sample. Setup is intentionally outside measurement.
 pub struct VectorBatchBenchmarkFixture {
     case: VectorBatchBenchmarkCase,
     cache_limits: VectorBatchBenchmarkCacheLimits,
     db: Arc<Db>,
-    index: BenchmarkIndex,
     generation: ValidatedVectorGenerationHandle,
     /// Scripted layer of each staged vector, continuing the setup script.
     layers: Vec<u16>,
@@ -299,19 +231,12 @@ impl VectorBatchBenchmarkFixture {
                 .map_err(|error| HelixDbError::Config(error.to_string()))?,
         )
         .map_err(|error| HelixDbError::IndexCatalogCorruption(error.to_string()))?;
-        let generation = match case.metric {
-            VectorBatchBenchmarkMetric::Cosine => {
-                ValidatedVectorGenerationHandle::create_current::<Cosine>(generation_identity)
-            }
-            VectorBatchBenchmarkMetric::Euclidean => {
-                ValidatedVectorGenerationHandle::create_current::<Euclidean>(generation_identity)
-            }
-            VectorBatchBenchmarkMetric::Manhattan => {
-                ValidatedVectorGenerationHandle::create_current::<Manhattan>(generation_identity)
-            }
-        }
+        let metric = VectorDistanceMetric::from(case.metric);
+        let generation = with_distance!(
+            metric,
+            D => ValidatedVectorGenerationHandle::create_current::<D>(generation_identity)
+        )
         .map_err(|error| HelixDbError::IndexCatalogCorruption(error.to_string()))?;
-        let index = BenchmarkIndex::new(case.metric, &generation);
         let db = Arc::new(
             Db::open(PHYSICAL_NAME, Arc::new(InMemory::new()))
                 .await
@@ -320,16 +245,27 @@ impl VectorBatchBenchmarkFixture {
         let create = db
             .begin(IsolationLevel::SerializableSnapshot)
             .map_err(HelixDbError::from)?;
-        index.create(&create, case.dimension).await?;
+        let config = VectorIndexConfig::new(PHYSICAL_NAME, PROPERTY_NAME, case.dimension)
+            .with_m(16)
+            .with_m0(32)
+            .with_ef_construction(200);
+        with_distance!(
+            metric,
+            D => VectorIndex::<D>::from_generation(&generation)
+                .stage_create(&MeasuredVectorTransaction::new(&create), config)
+                .await?
+        );
         create.commit().await.map_err(HelixDbError::from)?;
 
         if setup_insertions > 0 {
             let transaction = db
                 .begin(IsolationLevel::SerializableSnapshot)
                 .map_err(HelixDbError::from)?;
-            index
-                .seed(&transaction, 0..case.batch_size, case.dimension)
-                .await?;
+            with_distance!(
+                metric,
+                D => seed::<D>(&generation, &transaction, 0..case.batch_size, case.dimension)
+                    .await?
+            );
             transaction.commit().await.map_err(HelixDbError::from)?;
         }
 
@@ -362,7 +298,6 @@ impl VectorBatchBenchmarkFixture {
             case,
             cache_limits,
             db,
-            index,
             generation,
             layers,
             vectors,
@@ -379,11 +314,10 @@ impl VectorBatchBenchmarkFixture {
             .begin(IsolationLevel::SerializableSnapshot)
             .map_err(HelixDbError::from)?;
         let staging_started = Instant::now();
-        match self.case.metric {
-            VectorBatchBenchmarkMetric::Cosine => self.stage::<Cosine>(&transaction).await?,
-            VectorBatchBenchmarkMetric::Euclidean => self.stage::<Euclidean>(&transaction).await?,
-            VectorBatchBenchmarkMetric::Manhattan => self.stage::<Manhattan>(&transaction).await?,
-        }
+        with_distance!(
+            VectorDistanceMetric::from(self.case.metric),
+            D => self.stage::<D>(&transaction).await?
+        );
         let staging = staging_started.elapsed();
         let commit_started = Instant::now();
         transaction.commit().await.map_err(HelixDbError::from)?;
@@ -451,7 +385,8 @@ impl VectorBatchBenchmarkFixture {
         for lane in VectorStorageLane::ALL {
             let prefix = DataKey::data_prefix(
                 DataScope::LegacyUnscoped,
-                lane.prefix_key(self.index.index_id()).to_bytes(),
+                lane.prefix_key(self.generation.physical_index_id())
+                    .to_bytes(),
             );
             let mut iterator = self
                 .db
@@ -506,26 +441,23 @@ impl VectorBatchBenchmarkFixture {
             .db
             .begin(IsolationLevel::Snapshot)
             .map_err(HelixDbError::from)?;
-        let approximate = self
-            .index
-            .search(&transaction, query, k, final_count.max(k))
-            .await?;
+        let parameters = SearchParams::new(k)
+            .and_then(|parameters| parameters.with_ef(final_count.max(k)))
+            .map_err(|error| HelixDbError::Config(error.to_string()))?;
+        let (approximate, exact) = with_distance!(
+            VectorDistanceMetric::from(self.case.metric),
+            D => (
+                VectorIndex::<D>::from_generation(&self.generation)
+                    .search(&transaction, query, &parameters)
+                    .await?,
+                exact_ids::<D>(&self.final_vectors, query, k),
+            )
+        );
         transaction.rollback();
         let approximate = approximate
             .into_iter()
             .map(SearchResult::entity_id)
             .collect::<HashSet<_>>();
-        let exact = match self.case.metric {
-            VectorBatchBenchmarkMetric::Cosine => {
-                exact_ids::<Cosine>(&self.final_vectors, query, k)
-            }
-            VectorBatchBenchmarkMetric::Euclidean => {
-                exact_ids::<Euclidean>(&self.final_vectors, query, k)
-            }
-            VectorBatchBenchmarkMetric::Manhattan => {
-                exact_ids::<Manhattan>(&self.final_vectors, query, k)
-            }
-        };
         let hits = exact
             .into_iter()
             .filter(|entity_id| approximate.contains(entity_id))
@@ -538,12 +470,15 @@ impl VectorBatchBenchmarkFixture {
     }
 }
 
+/// Stores the vectors of `ordinals` before measurement, each planned as
+/// queue publication plans one entity.
 async fn seed<D: Distance>(
-    index: &VectorIndex<D>,
+    generation: &ValidatedVectorGenerationHandle,
     transaction: &DbTransaction,
     ordinals: std::ops::Range<usize>,
     dimension: usize,
 ) -> Result<()> {
+    let index = VectorIndex::<D>::from_generation(generation);
     let write = MeasuredVectorTransaction::new(transaction);
     let mut session = VectorBuildSession::<D>::new(
         NonZeroU64::new(DEFAULT_MAX_PAYLOAD_BYTES).expect("default payload limit is non-zero"),

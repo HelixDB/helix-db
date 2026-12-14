@@ -32,7 +32,7 @@ use crate::index_lifecycle::{
 };
 use crate::migrations::startup::bootstrap_writer;
 use crate::search::vector::{
-    SimHasherRegistry, ValidatedVectorGenerationHandle, VectorCacheRegistry,
+    SimHasherRegistry, ValidatedVectorGenerationHandle, VectorCacheRegistry, VectorDistanceMetric,
 };
 
 pub(super) const NOW_MILLIS: u64 = 1;
