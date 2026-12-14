@@ -62,7 +62,7 @@ The response is value-free planner diagnostics:
   and traversal depth).
 
 In the SDKs, call `client.explainQuery(request)` (or `client.query(request).explain()`)
-in TypeScript, `client.explain_query(request)` (or `client.query(request).explain()`)
+in TypeScript, `client.explain_query(request)` (or `client.query::<serde_json::Value>(request).explain()`)
 in Rust, or the `ExplainQuery` gRPC method. See
 [Indexed stable-key lookups](/database/helix-db/query-guides/secondary-indexes#indexed-stable-key-lookups)
 for worked scan vs. indexed plans.

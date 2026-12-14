@@ -309,3 +309,63 @@ fn access_diagnostics_redact_literals_and_parameter_names() {
         vec!["namespace = ?", "stableKey = ?"]
     );
 }
+
+#[test]
+fn count_after_expand_does_not_attach_post_expand_filter_to_source_access() {
+    let indexes = catalog::IndexCatalogSnapshot::default()
+        .with_node_eq(catalog::ScopedPropertyKey::try_new("Group", "slug").unwrap());
+    let output = plan(
+        g().n_with_label("Group")
+            .has("slug", "g1")
+            .out(Some("HAS_ATTR"))
+            .where_(Predicate::gte("rank", 3_i64))
+            .count(),
+        &ctx_with_indexes(indexes),
+    );
+    assert_eq!(
+        output.diagnostics().accesses,
+        vec![diagnostics::AccessDiagnostic {
+            element: catalog::ElementKind::Node,
+            label: Some(name("Group")),
+            strategy: diagnostics::AccessStrategy::EqualityIndex,
+            bounded: false,
+            indexes: vec![diagnostics::SelectedIndex::Equality {
+                property: name("slug"),
+                unique: false,
+            }],
+            residual_predicates: Vec::new(),
+            residual_properties: diagnostics::PredicatePropertySet::default(),
+        }]
+    );
+}
+
+#[test]
+fn count_union_with_branch_local_filter_keeps_branch_sites_separate() {
+    let indexes = catalog::IndexCatalogSnapshot::default()
+        .with_node_eq(catalog::ScopedPropertyKey::try_new("Item", "p0").unwrap())
+        .with_node_eq(catalog::ScopedPropertyKey::try_new("Item", "p1").unwrap());
+    let output = plan(
+        g().n_with_label("Item")
+            .where_(Predicate::or(vec![
+                Predicate::and(vec![
+                    Predicate::eq("p0", 0_i64),
+                    Predicate::eq("keep", 1_i64),
+                ]),
+                Predicate::eq("p1", 0_i64),
+            ]))
+            .count(),
+        &ctx_with_indexes(indexes),
+    );
+    assert_eq!(output.diagnostics().accesses.len(), 2);
+    let mut by_property = std::collections::BTreeMap::new();
+    for access in &output.diagnostics().accesses {
+        assert_eq!(access.strategy, diagnostics::AccessStrategy::EqualityIndex);
+        assert_eq!(access.indexes.len(), 1);
+        let diagnostics::SelectedIndex::Equality { property, .. } = &access.indexes[0] else {
+            panic!("expected equality index, got {:?}", access.indexes);
+        };
+        by_property.insert(property.as_ref(), access.residual_predicates.clone());
+    }
+    assert_eq!(by_property.get("p0"), Some(&vec!["keep = ?".to_owned()]));
+    assert_eq!(by_property.get("p1"), Some(&Vec::new()));
+}

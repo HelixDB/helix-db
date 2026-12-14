@@ -1335,18 +1335,53 @@ fn from_count_plan(plan: &exec::ExecCountPlan) -> Vec<AccessSite> {
             count_window_bounded(&plan.window),
         )],
         exec::ExecCountPlan::Stream(stream) => {
-            from_count_cursor(&stream.cursor, count_window_bounded(&stream.window))
+            from_count_cursor(&stream.cursor, count_window_bounded(&stream.window)).into_vec()
         }
     }
 }
 
-fn from_count_cursor(cursor: &exec::ExecCountCursorPlan, bounded: bool) -> Vec<AccessSite> {
+#[derive(Default)]
+struct CountCursorSites {
+    settled: Vec<AccessSite>,
+    active: Vec<AccessSite>,
+}
+
+impl CountCursorSites {
+    fn single(site: AccessSite) -> Self {
+        Self {
+            settled: Vec::new(),
+            active: vec![site],
+        }
+    }
+
+    fn push_residual(&mut self, predicate: &helix_ast::expr::Predicate) {
+        self.active
+            .iter_mut()
+            .for_each(|site| site.push_residual(predicate));
+    }
+
+    fn settle(mut self) -> Self {
+        self.settled.append(&mut self.active);
+        self
+    }
+
+    fn into_vec(mut self) -> Vec<AccessSite> {
+        self.settled.append(&mut self.active);
+        self.settled
+    }
+}
+
+fn from_count_cursor(cursor: &exec::ExecCountCursorPlan, bounded: bool) -> CountCursorSites {
     match cursor {
         exec::ExecCountCursorPlan::EmptyRows
         | exec::ExecCountCursorPlan::InputRows
-        | exec::ExecCountCursorPlan::RuntimeInput(_) => Vec::new(),
-        exec::ExecCountCursorPlan::NodeBitmap(bitmap) => vec![from_node_bitmap(bitmap, bounded)],
-        exec::ExecCountCursorPlan::EdgeBitmap(bitmap) => vec![from_edge_bitmap(bitmap, bounded)],
+        | exec::ExecCountCursorPlan::RuntimeInput(_) => CountCursorSites::default(),
+        exec::ExecCountCursorPlan::NodeBitmap(bitmap) => {
+            CountCursorSites::single(from_node_bitmap(bitmap, bounded))
+        }
+        exec::ExecCountCursorPlan::EdgeBitmap(bitmap) => {
+            CountCursorSites::single(from_edge_bitmap(bitmap, bounded))
+        }
         exec::ExecCountCursorPlan::NodeUnique { lookup, .. } => {
             let mut site = AccessSite::new(
                 catalog::ElementKind::Node,
@@ -1358,7 +1393,7 @@ fn from_count_cursor(cursor: &exec::ExecCountCursorPlan, bounded: bool) -> Vec<A
                 property: lookup.key.property.clone(),
                 unique: true,
             });
-            vec![site]
+            CountCursorSites::single(site)
         }
         exec::ExecCountCursorPlan::NodeUniqueBatch { key, .. } => {
             let mut site = AccessSite::new(
@@ -1371,7 +1406,7 @@ fn from_count_cursor(cursor: &exec::ExecCountCursorPlan, bounded: bool) -> Vec<A
                 property: key.property.clone(),
                 unique: true,
             });
-            vec![site]
+            CountCursorSites::single(site)
         }
         exec::ExecCountCursorPlan::EdgeUnique { lookup, .. } => {
             let mut site = AccessSite::new(
@@ -1384,7 +1419,7 @@ fn from_count_cursor(cursor: &exec::ExecCountCursorPlan, bounded: bool) -> Vec<A
                 property: lookup.key.property.clone(),
                 unique: true,
             });
-            vec![site]
+            CountCursorSites::single(site)
         }
         exec::ExecCountCursorPlan::EdgeUniqueBatch { key, .. } => {
             let mut site = AccessSite::new(
@@ -1397,7 +1432,7 @@ fn from_count_cursor(cursor: &exec::ExecCountCursorPlan, bounded: bool) -> Vec<A
                 property: key.property.clone(),
                 unique: true,
             });
-            vec![site]
+            CountCursorSites::single(site)
         }
         exec::ExecCountCursorPlan::NodeRange(driver) => {
             let mut site = AccessSite::new(
@@ -1409,7 +1444,7 @@ fn from_count_cursor(cursor: &exec::ExecCountCursorPlan, bounded: bool) -> Vec<A
             site.indexes.insert(SelectedIndex::Range {
                 property: driver.key.property.clone(),
             });
-            vec![site]
+            CountCursorSites::single(site)
         }
         exec::ExecCountCursorPlan::EdgeRange(driver) => {
             let mut site = AccessSite::new(
@@ -1421,52 +1456,60 @@ fn from_count_cursor(cursor: &exec::ExecCountCursorPlan, bounded: bool) -> Vec<A
             site.indexes.insert(SelectedIndex::Range {
                 property: driver.key.property.clone(),
             });
-            vec![site]
+            CountCursorSites::single(site)
         }
         exec::ExecCountCursorPlan::NodeAuthoritativeScan(predicate) => {
-            vec![from_node_authoritative_scan(predicate, bounded)]
+            CountCursorSites::single(from_node_authoritative_scan(predicate, bounded))
         }
         exec::ExecCountCursorPlan::EdgeAuthoritativeScan(predicate) => {
-            vec![from_edge_authoritative_scan(predicate, bounded)]
+            CountCursorSites::single(from_edge_authoritative_scan(predicate, bounded))
         }
         exec::ExecCountCursorPlan::NodePointReads(_)
-        | exec::ExecCountCursorPlan::NodeRuntimeInput(_) => vec![AccessSite::new(
-            catalog::ElementKind::Node,
-            None,
-            AccessStrategy::PointLookup,
-            bounded,
-        )],
+        | exec::ExecCountCursorPlan::NodeRuntimeInput(_) => {
+            CountCursorSites::single(AccessSite::new(
+                catalog::ElementKind::Node,
+                None,
+                AccessStrategy::PointLookup,
+                bounded,
+            ))
+        }
         exec::ExecCountCursorPlan::EdgePointReads(_)
-        | exec::ExecCountCursorPlan::EdgeRuntimeInput(_) => vec![AccessSite::new(
-            catalog::ElementKind::Edge,
-            None,
-            AccessStrategy::PointLookup,
-            bounded,
-        )],
-        exec::ExecCountCursorPlan::NodeFullScan => vec![AccessSite::new(
+        | exec::ExecCountCursorPlan::EdgeRuntimeInput(_) => {
+            CountCursorSites::single(AccessSite::new(
+                catalog::ElementKind::Edge,
+                None,
+                AccessStrategy::PointLookup,
+                bounded,
+            ))
+        }
+        exec::ExecCountCursorPlan::NodeFullScan => CountCursorSites::single(AccessSite::new(
             catalog::ElementKind::Node,
             None,
             AccessStrategy::AllScan,
             bounded,
-        )],
-        exec::ExecCountCursorPlan::EdgeFullScan => vec![AccessSite::new(
+        )),
+        exec::ExecCountCursorPlan::EdgeFullScan => CountCursorSites::single(AccessSite::new(
             catalog::ElementKind::Edge,
             None,
             AccessStrategy::AllScan,
             bounded,
-        )],
-        exec::ExecCountCursorPlan::NodeLabelBitmap(label) => vec![AccessSite::new(
-            catalog::ElementKind::Node,
-            Some(label.clone()),
-            AccessStrategy::LabelScan,
-            bounded,
-        )],
-        exec::ExecCountCursorPlan::EdgeLabelBitmap(label) => vec![AccessSite::new(
-            catalog::ElementKind::Edge,
-            Some(label.clone()),
-            AccessStrategy::LabelScan,
-            bounded,
-        )],
+        )),
+        exec::ExecCountCursorPlan::NodeLabelBitmap(label) => {
+            CountCursorSites::single(AccessSite::new(
+                catalog::ElementKind::Node,
+                Some(label.clone()),
+                AccessStrategy::LabelScan,
+                bounded,
+            ))
+        }
+        exec::ExecCountCursorPlan::EdgeLabelBitmap(label) => {
+            CountCursorSites::single(AccessSite::new(
+                catalog::ElementKind::Edge,
+                Some(label.clone()),
+                AccessStrategy::LabelScan,
+                bounded,
+            ))
+        }
         exec::ExecCountCursorPlan::NodeVectorSearch { key, .. } => {
             let mut site = AccessSite::new(
                 catalog::ElementKind::Node,
@@ -1477,7 +1520,7 @@ fn from_count_cursor(cursor: &exec::ExecCountCursorPlan, bounded: bool) -> Vec<A
             site.indexes.insert(SelectedIndex::Vector {
                 property: key.property.clone(),
             });
-            vec![site]
+            CountCursorSites::single(site)
         }
         exec::ExecCountCursorPlan::EdgeVectorSearch { key, .. } => {
             let mut site = AccessSite::new(
@@ -1489,7 +1532,7 @@ fn from_count_cursor(cursor: &exec::ExecCountCursorPlan, bounded: bool) -> Vec<A
             site.indexes.insert(SelectedIndex::Vector {
                 property: key.property.clone(),
             });
-            vec![site]
+            CountCursorSites::single(site)
         }
         exec::ExecCountCursorPlan::NodeTextSearch { key, .. } => {
             let mut site = AccessSite::new(
@@ -1501,7 +1544,7 @@ fn from_count_cursor(cursor: &exec::ExecCountCursorPlan, bounded: bool) -> Vec<A
             site.indexes.insert(SelectedIndex::Text {
                 property: key.property.clone(),
             });
-            vec![site]
+            CountCursorSites::single(site)
         }
         exec::ExecCountCursorPlan::EdgeTextSearch { key, .. } => {
             let mut site = AccessSite::new(
@@ -1513,25 +1556,25 @@ fn from_count_cursor(cursor: &exec::ExecCountCursorPlan, bounded: bool) -> Vec<A
             site.indexes.insert(SelectedIndex::Text {
                 property: key.property.clone(),
             });
-            vec![site]
+            CountCursorSites::single(site)
         }
         exec::ExecCountCursorPlan::NodeDynamicEquality { index, key, .. }
         | exec::ExecCountCursorPlan::NodeDynamicMembership { index, key, .. } => {
-            vec![from_equality_meta(
+            CountCursorSites::single(from_equality_meta(
                 catalog::ElementKind::Node,
                 key,
                 index.uniqueness,
                 bounded,
-            )]
+            ))
         }
         exec::ExecCountCursorPlan::EdgeDynamicEquality { index, key, .. }
         | exec::ExecCountCursorPlan::EdgeDynamicMembership { index, key, .. } => {
-            vec![from_equality_meta(
+            CountCursorSites::single(from_equality_meta(
                 catalog::ElementKind::Edge,
                 key,
                 index.uniqueness,
                 bounded,
-            )]
+            ))
         }
         exec::ExecCountCursorPlan::NodeSubstring {
             scope,
@@ -1553,7 +1596,7 @@ fn from_count_cursor(cursor: &exec::ExecCountCursorPlan, bounded: bool) -> Vec<A
             };
             collect_substring_indexes(query, &mut site.indexes);
             site.push_residual(residual.predicate());
-            vec![site]
+            CountCursorSites::single(site)
         }
         exec::ExecCountCursorPlan::EdgeSubstring {
             scope,
@@ -1575,7 +1618,7 @@ fn from_count_cursor(cursor: &exec::ExecCountCursorPlan, bounded: bool) -> Vec<A
             };
             collect_substring_indexes(query, &mut site.indexes);
             site.push_residual(residual.predicate());
-            vec![site]
+            CountCursorSites::single(site)
         }
         exec::ExecCountCursorPlan::Intersect { driver, rest } => {
             merge_count_cursor_sites(driver, rest, bounded, true)
@@ -1585,17 +1628,13 @@ fn from_count_cursor(cursor: &exec::ExecCountCursorPlan, bounded: bool) -> Vec<A
         }
         exec::ExecCountCursorPlan::Filter { input, predicate } => {
             let mut sites = from_count_cursor(input, bounded);
-            sites
-                .iter_mut()
-                .for_each(|site| site.push_residual(predicate.predicate()));
+            sites.push_residual(predicate.predicate());
             sites
         }
         exec::ExecCountCursorPlan::IndexMembership { input, plan } => {
             let mut sites = from_count_cursor(input, bounded);
             if let Some(residual) = &plan.residual {
-                sites
-                    .iter_mut()
-                    .for_each(|site| site.push_residual(residual.predicate()));
+                sites.push_residual(residual.predicate());
             }
             sites
         }
@@ -1608,7 +1647,7 @@ fn from_count_cursor(cursor: &exec::ExecCountCursorPlan, bounded: bool) -> Vec<A
         | exec::ExecCountCursorPlan::Distinct { input, .. }
         | exec::ExecCountCursorPlan::VectorSearch { input, .. }
         | exec::ExecCountCursorPlan::TextSearch { input, .. } => from_count_cursor(input, bounded),
-        exec::ExecCountCursorPlan::Expand { input, .. } => from_count_cursor(input, false),
+        exec::ExecCountCursorPlan::Expand { input, .. } => from_count_cursor(input, false).settle(),
     }
 }
 
@@ -1617,21 +1656,38 @@ fn merge_count_cursor_sites(
     rest: &[exec::ExecCountCursorPlan],
     bounded: bool,
     intersect: bool,
-) -> Vec<AccessSite> {
-    let children: Vec<AccessSite> = core::iter::once(driver)
-        .chain(rest.iter())
-        .flat_map(|child| from_count_cursor(child, bounded))
-        .collect();
-    let Some(first) = children.first() else {
-        return Vec::new();
+) -> CountCursorSites {
+    let mut settled = Vec::new();
+    let mut active = Vec::new();
+    for child in core::iter::once(driver).chain(rest.iter()) {
+        let mut child_sites = from_count_cursor(child, bounded);
+        settled.append(&mut child_sites.settled);
+        active.append(&mut child_sites.active);
+    }
+    let Some(first) = active.first() else {
+        return CountCursorSites { settled, active };
     };
     let element = first.element;
-    let label = children.iter().find_map(|site| site.label.clone());
+    let same_element = active.iter().all(|site| site.element == element);
+    let label = active.iter().find_map(|site| site.label.clone());
+    let compatible_label = active
+        .iter()
+        .all(|site| site.label.is_none() || site.label == label);
+    let has_branch_residuals = active
+        .iter()
+        .any(|site| !site.residual_predicates.is_empty());
+
+    if !same_element
+        || (!intersect && (!settled.is_empty() || !compatible_label || has_branch_residuals))
+    {
+        return CountCursorSites { settled, active };
+    }
+
     let mut indexes = BTreeSet::new();
     let mut residuals = Vec::new();
     let mut properties = BTreeSet::new();
     let mut has_scan = false;
-    for child in children {
+    for child in active {
         has_scan |= !child.strategy.uses_index();
         indexes.extend(child.indexes);
         residuals.extend(child.residual_predicates);
@@ -1660,5 +1716,8 @@ fn merge_count_cursor_sites(
     site.indexes = indexes;
     site.residual_predicates = residuals;
     site.residual_properties = properties;
-    vec![site]
+    CountCursorSites {
+        settled,
+        active: vec![site],
+    }
 }
