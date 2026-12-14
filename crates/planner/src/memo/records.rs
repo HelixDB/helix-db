@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::children::MemoChildGroups;
 use super::ids::{MemoExprId, MemoGroupId};
-use crate::{cost, digest, exec, logical, properties};
+use crate::{digest, logical};
 
 /// One memo expression.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,17 +63,4 @@ impl std::fmt::Display for MemoError {
             Self::ExprIdSpaceExhausted => f.write_str("memo expression ID space exhausted"),
         }
     }
-}
-
-/// Best physical implementation selected for one group and requirement.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BestPlan {
-    /// Group.
-    pub group: MemoGroupId,
-    /// Required properties.
-    pub required: properties::RequiredProperties,
-    /// Root executable step.
-    pub root_step: exec::ExecStepId,
-    /// Selected cost.
-    pub cost: cost::CostVector,
 }

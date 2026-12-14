@@ -9,14 +9,7 @@ pub(in crate::rules) fn stream_physical_contract(
     op: &logical::PureLogicalOp,
     storage: &cost::StorageCostProfile,
 ) -> StreamPhysicalContract {
-    stream_physical_contract_for_rows(op, storage, storage.default_unknown_scan_rows)
-}
-
-pub(in crate::rules) fn stream_physical_contract_for_rows(
-    op: &logical::PureLogicalOp,
-    storage: &cost::StorageCostProfile,
-    rows: cost::EstimatedRows,
-) -> StreamPhysicalContract {
+    let rows = storage.default_unknown_scan_rows;
     let implementation = match op {
         logical::PureLogicalOp::Limit { count } => StreamPhysicalImplementation::new(
             physical::PhysicalStreamOp::Limit,

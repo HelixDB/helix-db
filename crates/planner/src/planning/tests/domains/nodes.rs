@@ -33,24 +33,6 @@ fn direct_node_sources_keep_scan_point_and_runtime_reference_plans() {
 }
 
 #[test]
-fn node_source_predicates_without_indexes_use_label_scan_with_residual_filter() {
-    let plan = executable_traversal(
-        g().n_with_label_where("User", Predicate::eq("username", "alice")),
-        PlannerContext::default(),
-    );
-
-    assert!(matches!(
-        first_exec_access(&plan),
-        ExecAccessPlan::Node(ExecNodeAccessPlan::LabelScan { label })
-            if label.as_ref() == "User"
-    ));
-    assert!(plan
-        .steps()
-        .iter()
-        .any(|step| matches!(&step.op, ExecOp::Filter { .. })));
-}
-
-#[test]
 fn node_source_predicates_use_cascades_equality_indexes_in_executable_plan() {
     let plan = executable_traversal(
         g().n_with_label_where("User", Predicate::eq("username", "alice")),

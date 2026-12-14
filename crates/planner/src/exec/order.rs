@@ -83,19 +83,6 @@ pub enum ExecExecutionStage {
 }
 
 impl ExecExecutionStage {
-    /// Number of steps in this stage.
-    pub fn len(&self) -> usize {
-        match self {
-            Self::Single(_) => 1,
-            Self::Parallel(stage) => stage.len(),
-        }
-    }
-
-    /// Whether this stage has no steps.
-    pub const fn is_empty(&self) -> bool {
-        false
-    }
-
     /// Step IDs in stable order within this stage.
     pub fn iter(&self) -> impl Iterator<Item = ExecStepId> + '_ {
         let (single, parallel) = match self {
@@ -172,29 +159,6 @@ impl ExecParallelStage {
     /// Stage runtime policy.
     pub const fn policy(&self) -> ExecParallelStagePolicy {
         self.policy
-    }
-
-    /// Maximum number of stage tasks the runtime should poll concurrently.
-    pub const fn max_concurrency(&self) -> properties::PositiveUsize {
-        self.policy.max_concurrency()
-    }
-
-    /// Whether logical stage order must be preserved.
-    pub const fn preserve_order(&self) -> bool {
-        self.policy.preserve_order()
-    }
-
-    /// Number of steps in this stage.
-    pub fn len(&self) -> usize {
-        self.ids.len()
-    }
-
-    /// Whether this stage has no steps.
-    ///
-    /// Always false because the `AtLeast<_, 2>` payload makes an empty
-    /// parallel stage unrepresentable.
-    pub const fn is_empty(&self) -> bool {
-        false
     }
 
     /// Step IDs in stable order within this stage.

@@ -1348,23 +1348,3 @@ impl<'a> SearchObserver<'a> {
 #[cfg(test)]
 #[path = "../../../../tests/unit/vector/search.rs"]
 mod contract_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn collecting_observer_publishes_while_disabled_observer_discards() {
-        let mut destination = SearchStats::default();
-        let completed = SearchStats {
-            expansion_steps: 7,
-            ..SearchStats::default()
-        };
-
-        SearchObserver::disabled().publish(completed.clone());
-        assert_eq!(destination.expansion_steps, 0);
-
-        SearchObserver::collecting(&mut destination).publish(completed);
-        assert_eq!(destination.expansion_steps, 7);
-    }
-}

@@ -328,25 +328,6 @@ fn prepare_request(request: Input, limits: Limits) -> Result<PreparedRequest> {
     })
 }
 
-fn parameter_value(value: &helix_ast::query::QueryValue) -> r::Value {
-    use helix_ast::query::QueryValue as Q;
-    match value {
-        Q::Null => r::Value::Null,
-        Q::Bool(b) => r::Value::Boolean(*b),
-        Q::I64(i) => r::Value::Integer(*i),
-        Q::F64(f) => r::Value::Float(*f),
-        Q::F32(f) => r::Value::Float(f64::from(*f)),
-        Q::DateTime(millis) => r::Value::DateTime(*millis),
-        Q::String(s) => r::Value::String(s.clone()),
-        Q::Array(xs) => r::Value::List(xs.iter().map(parameter_value).collect()),
-        Q::Object(xs) => r::Value::Map(
-            xs.iter()
-                .map(|(k, v)| (k.clone(), parameter_value(v)))
-                .collect(),
-        ),
-    }
-}
-
 #[cfg(test)]
 #[path = "cypher/tests/parameters.rs"]
 mod parameter_tests;

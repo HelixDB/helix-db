@@ -50,7 +50,7 @@ pub(super) fn prepare(
         bindings
             .values
             .insert(key.clone(), value::PropertyValue::from(&value));
-        values.insert(name, super::parameter_value(&value));
+        values.insert(name, parameter_value(&value));
         bindings.query_values.insert(key, value);
     }
     Ok(Prepared {
@@ -58,6 +58,25 @@ pub(super) fn prepare(
         values,
         footprint,
     })
+}
+
+fn parameter_value(value: &query::QueryValue) -> r::Value {
+    use query::QueryValue as Q;
+    match value {
+        Q::Null => r::Value::Null,
+        Q::Bool(b) => r::Value::Boolean(*b),
+        Q::I64(i) => r::Value::Integer(*i),
+        Q::F64(f) => r::Value::Float(*f),
+        Q::F32(f) => r::Value::Float(f64::from(*f)),
+        Q::DateTime(millis) => r::Value::DateTime(*millis),
+        Q::String(s) => r::Value::String(s.clone()),
+        Q::Array(xs) => r::Value::List(xs.iter().map(parameter_value).collect()),
+        Q::Object(xs) => r::Value::Map(
+            xs.iter()
+                .map(|(k, v)| (k.clone(), parameter_value(v)))
+                .collect(),
+        ),
+    }
 }
 
 fn preflight(input: &BTreeMap<String, query::QueryValue>) -> r::Result<Footprint> {

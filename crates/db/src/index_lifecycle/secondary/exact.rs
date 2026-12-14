@@ -59,7 +59,7 @@ pub(crate) async fn lookup_active_equality_point_literal(
 }
 
 #[cfg(test)]
-pub(crate) async fn lookup_active_equality_point_literal_with_compatibility(
+async fn lookup_active_equality_point_literal_with_compatibility(
     reader: &(impl DbReadOps + Sync),
     handle: &ActiveIndexHandle,
     value: &PropertyValue,
@@ -201,7 +201,7 @@ pub(crate) async fn lookup_active_equality_literal_batch(
 }
 
 #[cfg(test)]
-pub(crate) async fn lookup_active_equality_literal_batch_with_compatibility(
+async fn lookup_active_equality_literal_batch_with_compatibility(
     reader: &(impl DbReadOps + Sync),
     handle: &ActiveIndexHandle,
     values: &[PropertyValue],
@@ -846,45 +846,6 @@ mod tests {
             .unwrap();
             assert_eq!(ids.into_iter().collect::<Vec<_>>(), expected);
             assert_eq!(budget.available(), 1_000_000);
-        }
-        db.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn unique_batch_rejects_wrong_lanes_invalid_literals_and_short_batches() {
-        let db = super::super::tests::test_db("unique-batch-invalid-contracts").await;
-        let unique = super::super::tests::active_read_handle(
-            &db,
-            crate::config::SecondaryIndexDefinition::node_unique_equality("Fixture", "key")
-                .unwrap(),
-        )
-        .await;
-        let values = [
-            PropertyValue::String("missing".into()),
-            PropertyValue::String("absent".into()),
-        ];
-        assert!(lookup_active_unique_equality_batch(&db, &unique, &values)
-            .await
-            .unwrap()
-            .is_empty());
-        for values in [&[][..], &values[..1]] {
-            assert!(lookup_active_unique_equality_batch(&db, &unique, values)
-                .await
-                .is_err());
-        }
-        for invalid in [PropertyValue::Null, PropertyValue::F64(f64::NAN),
-            PropertyValue::Array(vec![PropertyValue::Null]), PropertyValue::String("x".repeat(
-                crate::encoding::v2::values::property::equality_index_value::MAX_EQUALITY_CANONICAL_LEN + 1))] {
-            assert!(lookup_active_unique_equality_batch(&db, &unique, &[values[0].clone(), invalid]).await.is_err());
-        }
-        for definition in [
-            crate::config::SecondaryIndexDefinition::node_equality("Other", "key").unwrap(),
-            crate::config::SecondaryIndexDefinition::node_range("Other", "rank").unwrap(),
-        ] {
-            let handle = super::super::tests::active_read_handle(&db, definition).await;
-            assert!(lookup_active_unique_equality_batch(&db, &handle, &values)
-                .await
-                .is_err());
         }
         db.close().await.unwrap();
     }

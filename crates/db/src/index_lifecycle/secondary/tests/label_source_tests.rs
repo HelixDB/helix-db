@@ -914,9 +914,8 @@ async fn scan_progress_resumes_across_binaries_in_both_directions() {
     );
     let label_rows = sources
         .iter()
-        .filter(|(id, properties)| {
-            canonical_value(secondary, properties, IndexEntityId::new(**id))
-                .is_ok_and(|value| value.is_some())
+        .filter(|(_, properties)| {
+            canonical_value(secondary, properties).is_ok_and(|value| value.is_some())
         })
         .filter(|(id, _)| **id <= 148 || (300..=448).contains(*id))
         .count();

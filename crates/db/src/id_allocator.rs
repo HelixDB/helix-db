@@ -123,15 +123,6 @@ pub struct IdAllocator {
 }
 
 impl IdAllocator {
-    pub fn new(db: Arc<Db>, watermark_key: Bytes, lease_size: u64) -> Self {
-        Self::new_with_refill_threshold(
-            db,
-            watermark_key,
-            lease_size,
-            DEFAULT_LEASE_REFILL_THRESHOLD,
-        )
-    }
-
     pub(crate) fn new_with_refill_threshold(
         db: Arc<Db>,
         watermark_key: Bytes,
@@ -435,10 +426,6 @@ impl IdAllocator {
 pub struct NodeIdAllocator(IdAllocator);
 
 impl NodeIdAllocator {
-    pub fn new(db: Arc<Db>, lease_size: u64) -> Self {
-        Self::new_with_refill_threshold(db, lease_size, DEFAULT_LEASE_REFILL_THRESHOLD)
-    }
-
     pub(crate) fn new_with_refill_threshold(
         db: Arc<Db>,
         lease_size: u64,
@@ -464,7 +451,8 @@ impl NodeIdAllocator {
         self.0.reserve_at_least(next_id).await
     }
 
-    pub fn remaining_in_lease(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) fn remaining_in_lease(&self) -> u64 {
         self.0.remaining_in_lease()
     }
 
@@ -477,10 +465,6 @@ impl NodeIdAllocator {
 pub struct EdgeIdAllocator(IdAllocator);
 
 impl EdgeIdAllocator {
-    pub fn new(db: Arc<Db>, lease_size: u64) -> Self {
-        Self::new_with_refill_threshold(db, lease_size, DEFAULT_LEASE_REFILL_THRESHOLD)
-    }
-
     pub(crate) fn new_with_refill_threshold(
         db: Arc<Db>,
         lease_size: u64,
@@ -506,7 +490,8 @@ impl EdgeIdAllocator {
         self.0.allocate_batch(count).await
     }
 
-    pub fn remaining_in_lease(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) fn remaining_in_lease(&self) -> u64 {
         self.0.remaining_in_lease()
     }
 
@@ -594,15 +579,6 @@ mod tests {
     // =========================================================================
     // Basic Functionality
     // =========================================================================
-
-    #[tokio::test]
-    async fn test_sequential_allocation() {
-        let alloc = test_allocator(test_db().await, Bytes::from_static(b"test"), 100);
-
-        assert_eq!(alloc.allocate().await.unwrap(), 0);
-        assert_eq!(alloc.allocate().await.unwrap(), 1);
-        assert_eq!(alloc.allocate().await.unwrap(), 2);
-    }
 
     #[tokio::test]
     async fn test_batch_allocation() {

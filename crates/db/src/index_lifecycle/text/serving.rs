@@ -940,13 +940,11 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(load_active_manifest_root(
-            &db,
-            &unpartitioned,
-            &work::TextPartition::Unpartitioned,
-        )
-        .await
-        .is_err());
+        assert!(matches!(
+            load_active_manifest_root(&db, &unpartitioned, &work::TextPartition::Unpartitioned)
+                .await,
+            Err(HelixDbError::IndexCatalogCorruption(_))
+        ));
         assert!(load_active_manifest_roots(&db, &unpartitioned)
             .await
             .is_err());

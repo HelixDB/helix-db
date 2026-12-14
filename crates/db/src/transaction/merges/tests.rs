@@ -1062,100 +1062,61 @@ async fn missing_cardinality_and_key_admission_failure_never_invoke_the_encoder(
     db.close().await.unwrap();
 }
 
-/// Both paths end in the backend's `merge_disjoint_with_discriminators` with
-/// the same keys, operands and tokens, so conflicts and stored rows match.
+/// A bitmap-plus-adjacency batch conflicts with a concurrent batch exactly
+/// when they share a member, for adds and removes.
 #[tokio::test]
-async fn staging_matches_the_previous_checked_backend_staging() {
-    let mut runs = Vec::new();
-    for checked in [false, true] {
-        let db = crate::HelixDB::open(crate::HelixDbSource::InMemory {
-            database: format!("merge-equivalence-{checked}"),
-        })
+async fn two_entry_batches_conflict_only_on_a_shared_member() {
+    let db = crate::HelixDB::open(crate::HelixDbSource::InMemory {
+        database: "merge-member-conflicts".to_string(),
+    })
+    .await
+    .unwrap();
+    let mut outcomes = Vec::new();
+    for (row, left_member, right_member, right_removes) in [
+        (0, 1, 1, false),
+        (1, 1, 2, false),
+        (2, 1, 1, true),
+        (3, 1, 2, true),
+    ] {
+        let left = Owned::begin(
+            &db.inner_db(),
+            None,
+            Some(crate::index_lifecycle::repository::LabelRowWrites::Exact),
+        )
         .await
         .unwrap();
-        let mut outcomes = Vec::new();
-        for (row, left_member, right_member, right_removes) in [
-            (0, 1, 1, false),
-            (1, 1, 2, false),
-            (2, 1, 1, true),
-            (3, 1, 2, true),
+        let right = Owned::begin(
+            &db.inner_db(),
+            None,
+            Some(crate::index_lifecycle::repository::LabelRowWrites::Exact),
+        )
+        .await
+        .unwrap();
+        for (transaction, member, removes) in [
+            (&left, left_member, false),
+            (&right, right_member, right_removes),
         ] {
-            let left = Owned::begin(
-                &db.inner_db(),
-                None,
-                Some(crate::index_lifecycle::repository::LabelRowWrites::Exact),
-            )
-            .await
-            .unwrap();
-            let right = Owned::begin(
-                &db.inner_db(),
-                None,
-                Some(crate::index_lifecycle::repository::LabelRowWrites::Exact),
-            )
-            .await
-            .unwrap();
-            for (transaction, member, removes) in [
-                (&left, left_member, false),
-                (&right, right_member, right_removes),
-            ] {
-                let mut delta = equality::BitmapMembershipDelta::default();
-                let mut edges = adjacency::AdjacencyMembershipDelta::default();
-                if removes {
-                    delta.remove(member);
-                    edges.remove_in(member);
-                } else {
-                    delta.add(member);
-                    edges.add_in(member);
-                }
-                if checked {
-                    let incoming = edges
-                        .incoming_members()
-                        .map(|id| (1_u128 << u64::BITS) | u128::from(id));
-                    transaction
-                        .raw
-                        .merge_disjoint_checked_batch([
-                            slatedb::DisjointMergeBatchEntry::from_tokens(
-                                bitmap_key(row).to_bytes(),
-                                delta.members().map(u128::from),
-                                delta.encode(),
-                            ),
-                            slatedb::DisjointMergeBatchEntry::from_tokens(
-                                adjacency_key(row).to_bytes(),
-                                incoming,
-                                edges.encode(),
-                            ),
-                        ])
-                        .await
-                        .unwrap();
-                } else {
-                    let mut batch = transaction.merge_batch(2).unwrap();
-                    drop(batch.bitmap(Key::Typed(bitmap_key(row)), &delta).unwrap());
-                    drop(
-                        batch
-                            .adjacency(Key::Typed(adjacency_key(row)), &edges)
-                            .unwrap(),
-                    );
-                    batch.stage().unwrap();
-                }
+            let mut delta = equality::BitmapMembershipDelta::default();
+            let mut edges = adjacency::AdjacencyMembershipDelta::default();
+            if removes {
+                delta.remove(member);
+                edges.remove_in(member);
+            } else {
+                delta.add(member);
+                edges.add_in(member);
             }
-            left.commit(CommitDurability::Durable).await.unwrap();
-            outcomes.push(right.commit(CommitDurability::Durable).await.is_ok());
+            let mut batch = transaction.merge_batch(2).unwrap();
+            drop(batch.bitmap(Key::Typed(bitmap_key(row)), &delta).unwrap());
+            drop(
+                batch
+                    .adjacency(Key::Typed(adjacency_key(row)), &edges)
+                    .unwrap(),
+            );
+            batch.stage().unwrap();
         }
-        db.inner_db()
-            .flush_with_options(slatedb::config::FlushOptions {
-                flush_type: slatedb::config::FlushType::MemTable,
-            })
-            .await
-            .unwrap();
-        let mut rows = Vec::new();
-        for row in 0..4 {
-            for key in [bitmap_key(row).to_bytes(), adjacency_key(row).to_bytes()] {
-                rows.push(db.inner_db().get(&key).await.unwrap());
-            }
-        }
-        runs.push((outcomes, rows));
-        db.close().await.unwrap();
+        left.commit(CommitDurability::Durable).await.unwrap();
+        outcomes.push(right.commit(CommitDurability::Durable).await.is_ok());
     }
-    assert_eq!(runs[0].0, vec![false, true, false, true]);
-    assert_eq!(runs[0], runs[1]);
+    assert_eq!(outcomes, vec![false, true, false, true]);
+    db.close().await.unwrap();
 }

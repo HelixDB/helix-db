@@ -40,10 +40,6 @@ impl Table {
         self.rows.push(cells);
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
-
     pub fn render(&self) -> String {
         let widths: Vec<usize> = (0..self.headers.len())
             .map(|column| {
@@ -147,7 +143,6 @@ mod tests {
     #[test]
     fn empty_tables_render_only_the_header() {
         let table = Table::new(["NAME"]);
-        assert!(table.is_empty());
         assert_eq!(console::strip_ansi_codes(&table.render()), "NAME\n");
     }
 

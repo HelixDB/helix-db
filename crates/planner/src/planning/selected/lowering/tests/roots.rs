@@ -73,12 +73,10 @@ fn selected_count_root_enforces_validated_direct_row_and_scalar_dependencies() {
         )
     );
 
-    let cardinality = logical::StreamCardinality::new(support::variable_stream());
     let count = physical::PhysicalCountPlan::new(exec::ExecCountPlan::Constant(1));
     assert_eq!(
         planner
             .selected_count_run_root(
-                &cardinality,
                 &count,
                 noop_alternative(),
                 support::optimizer_provenance(),
@@ -242,7 +240,7 @@ fn selected_run_root_from_plan_wraps_supported_selected_root_families() {
         ordinary,
         exec::SelectedExecutableRunRoot::Alternative(root)
             if root.provenance().optimizer_rule_id().as_ref() == "test_impl"
-                && root.family() == exec::SelectedExecutableAlternativeFamily::NODE_ACCESS_PATH
+                && root.family() == exec::SelectedExecutableAlternativeFamily::NodeAccessPath
     ));
 }
 

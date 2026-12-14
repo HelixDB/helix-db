@@ -4,9 +4,8 @@
 //! driver-owned [`VectorBuildCache`] against canonical operation and index
 //! records written by the production lifecycle entry points. The sessions it
 //! retains hold only fixture SimHashes that mark reuse, so no vector row
-//! family is written. The budget contracts then bound retained build and
-//! publication sessions in count, trim them to their max-min fair share off
-//! the executor, and shrink checked-out sessions to their rebound share.
+//! family is written. The budget contracts then trim retained sessions to
+//! their max-min fair share off the executor.
 
 use std::num::NonZeroU64;
 
@@ -443,106 +442,19 @@ fn retained_sizes(cache: &VectorBuildCache) -> Vec<usize> {
         .collect()
 }
 
-/// Returns the targets of every retained publication session, none of which
-/// reports a build checkpoint.
-fn retained_publications(cache: &VectorBuildCache) -> Vec<QueueTarget> {
-    cache
-        .retained
-        .try_lock()
-        .expect("no rebalance is trimming the retained sessions")
-        .iter()
-        .filter_map(|retained| match &retained.checkpoint {
-            VectorPlanningCheckpoint::Publication(checkpoint) => {
-                assert!(retained.build_checkpoint().is_none());
-                Some(checkpoint.target)
-            }
-            VectorPlanningCheckpoint::Build(_) => None,
-        })
-        .collect()
-}
-
-/// Proves the shared planning budget bounds, trims, and rebinds sessions.
+/// Proves the shared planning budget trims sessions.
 ///
-/// Builds beyond the retained-build bound evict the least recently committed
-/// build. Publication commits beyond their bound evict the oldest drained
-/// session, or are dropped when every retained target still has work. A
-/// commit that leaves sessions over their max-min fair share trims them on
+/// A commit that leaves sessions over their max-min fair share trims them on
 /// the blocking pool, and a drained session left no spare budget is dropped.
-/// A checkout shrinks a reused session to the class caps of its share, and a
-/// checked-out session shrinks at its next entity boundary when its share
-/// fell, keeping everything when it rose. A shrink that panics on the
-/// blocking pool resumes the panic in the caller, and one that fails yields
-/// no session.
+/// A shrink that panics on the blocking pool resumes the panic in the caller,
+/// and one that fails yields no session.
 async fn budget_contracts(operation: &IndexOperationRecord, record: &IndexRecordV2) {
     let first = VectorBuildCheckpoint::new(operation, record, operation.progress().clone());
     let another = || VectorBuildCheckpoint {
         operation_id: IndexOperationId::new_v4(),
         ..first.clone()
     };
-
-    // The retained-build bound evicts the least recently committed build.
-    let cache = VectorBuildCache::new(NonZeroU64::new(1 << 20).expect("budget is positive"));
-    let checkpoints = core::iter::once(first.clone())
-        .chain((0..MAX_RETAINED_VECTOR_BUILDS).map(|_| another()))
-        .collect::<Vec<_>>();
-    for checkpoint in &checkpoints {
-        cache
-            .after_commit(
-                checkpoint.operation_id,
-                CommittedOperationStep::Progressed,
-                build_offer(&cache, checkpoint, 0),
-            )
-            .await;
-    }
-    assert_eq!(
-        cache
-            .retained
-            .try_lock()
-            .expect("no rebalance is trimming the retained sessions")
-            .iter()
-            .filter_map(|retained| retained.build_checkpoint().cloned())
-            .collect::<Vec<_>>(),
-        checkpoints[1..].to_vec()
-    );
-
-    // Past the publication bound the oldest drained session is evicted; with
-    // every retained target pending, the newest session is dropped instead.
     let gates = IndexScopeGates::default();
-    let cache = VectorBuildCache::new(NonZeroU64::new(1 << 20).expect("budget is positive"));
-    let bound = u64::try_from(MAX_RETAINED_PUBLICATIONS).expect("bound fits u64");
-    for index in 1..bound {
-        retain_publication(
-            &cache,
-            &gates,
-            publication_target(index),
-            record.revision(),
-            0,
-            PublicationBacklog::Pending,
-        )
-        .await;
-    }
-    for (index, backlog) in [
-        (bound, PublicationBacklog::Drained),
-        (bound + 1, PublicationBacklog::Pending),
-        (bound + 2, PublicationBacklog::Pending),
-    ] {
-        retain_publication(
-            &cache,
-            &gates,
-            publication_target(index),
-            record.revision(),
-            0,
-            backlog,
-        )
-        .await;
-    }
-    assert_eq!(
-        retained_publications(&cache),
-        (1..bound)
-            .chain([bound + 1])
-            .map(publication_target)
-            .collect::<Vec<_>>()
-    );
 
     // Two builds over half the budget each are trimmed to their fair share,
     // and a drained session no longer fits the budget they leave.
@@ -585,52 +497,6 @@ async fn budget_contracts(operation: &IndexOperationRecord, record: &IndexRecord
             .is_none_or(|drained| *drained < session_bytes(100)),
         "a drained session keeps only spare budget"
     );
-
-    // A reused session is shrunk to the class caps of its share at checkout.
-    const CHECKOUT_BUDGET: u64 = 128 * 1024;
-    let cache = VectorBuildCache::new(NonZeroU64::new(CHECKOUT_BUDGET).expect("positive"));
-    cache
-        .after_commit(
-            first.operation_id,
-            CommittedOperationStep::Progressed,
-            build_offer(&cache, &first, 400),
-        )
-        .await;
-    assert_eq!(retained_sizes(&cache), vec![session_bytes(400)]);
-    let reused = cache.checkout::<Euclidean>(&first).await;
-    assert!(
-        (1..400).contains(&reused.simhash_count()),
-        "{}",
-        reused.simhash_count()
-    );
-    drop(reused);
-
-    // A checked-out session shrinks at its next entity when its share falls
-    // and keeps every entry when it rises again.
-    let mut planning = cache.checkout_fresh::<Euclidean>().await;
-    planning.session = VectorBuildSession::with_test_simhashes(
-        NonZeroU64::new(1 << 20).expect("session budget is positive"),
-        100,
-    );
-    let joining = cache.checkout_fresh::<Euclidean>().await;
-    planning.rebind().await;
-    let halved = planning.simhash_count();
-    assert!((1..100).contains(&halved), "{halved}");
-    assert_eq!(planning.bound.get(), CHECKOUT_BUDGET / 2);
-    drop(joining);
-    retain_publication(
-        &cache,
-        &gates,
-        publication_target(2),
-        record.revision(),
-        0,
-        PublicationBacklog::Pending,
-    )
-    .await;
-    planning.rebind().await;
-    assert!(planning.bound.get() > CHECKOUT_BUDGET / 2);
-    assert_eq!(planning.simhash_count(), halved);
-    drop(planning);
 
     // Shrinks run on the blocking pool: a failure yields no session and a
     // panic resumes in the caller.

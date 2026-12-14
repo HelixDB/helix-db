@@ -14,8 +14,9 @@ use helix_ast::{
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
 
+use super::overlay_tests::{ordinals, write};
 use super::publication::{NextTarget, PublicationOutcome, QueuePublisher};
-use super::publication_tests::batch_limits;
+use super::publication_tests::{batch_limits, publisher};
 use super::tests::{
     add_text, all_keys, conflict_next_commit, node_count, open, publisher_with_limits, queue,
     queued, release_within_operand_bound, target, text_of,
@@ -33,11 +34,6 @@ use crate::error::{ActiveTextMutationResource, HelixDbError};
 use crate::index_lifecycle::ValidatedDynamicIndexDefinition;
 use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
 use crate::HelixDB;
-
-fn publisher(db: &HelixDB) -> &Arc<QueuePublisher> {
-    db.index_queue_publisher()
-        .expect("writer runs an automatic publisher")
-}
 
 async fn install(db: &HelixDB, tenant: Option<&str>) {
     let definition = TextIndexDefinition::new_node("Doc", "body").unwrap();
@@ -105,18 +101,6 @@ async fn search(db: &HelixDB, text: &str, k: usize, tenant: Option<&str>) -> Vec
         .collect()
 }
 
-/// Executes a write, retrying retryable transaction conflicts like a client.
-async fn write(db: &HelixDB, request: impl Fn() -> QueryRequest) -> serde_json::Value {
-    for _ in 0..100 {
-        match db.query(request()).await {
-            Ok(result) => return result,
-            Err(error) if error.is_transaction_conflict() => {}
-            Err(error) => panic!("write failed: {error}"),
-        }
-    }
-    panic!("write kept conflicting")
-}
-
 async fn add(db: &HelixDB, body: &str, tenant: Option<&str>) -> u64 {
     let result = write(db, || {
         let mut properties = vec![("body", PropertyInput::from(body.to_string()))];
@@ -154,21 +138,6 @@ async fn drop_node(db: &HelixDB, id: u64) {
         )
     })
     .await;
-}
-
-/// Maps node IDs to workload insertion ordinals so databases compare by
-/// document rather than by raw ID.
-fn ordinals(hits: Vec<(u64, u64)>, ids: &[u64]) -> Vec<(usize, u64)> {
-    hits.into_iter()
-        .map(|(id, score)| {
-            (
-                ids.iter()
-                    .position(|candidate| *candidate == id)
-                    .expect("every hit is a workload document"),
-                score,
-            )
-        })
-        .collect()
 }
 
 /// Applies one deterministic workload covering inserts, replacements that stop

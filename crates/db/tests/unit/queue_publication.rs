@@ -1123,14 +1123,14 @@ async fn concurrent_catalog_change_conflicts_publication() {
     let target = target(&db, QueueFamily::Vector).await;
     let publisher = Arc::clone(writer_publisher(&db));
     let planning = Arc::clone(&publisher.vector.planning_cache);
-    let held = crate::index_lifecycle::vector::hold_planning_sessions(&planning).await;
+    let held = planning.hold_planning_sessions().await;
     let attempt = tokio::spawn({
         let publisher = Arc::clone(&publisher);
         async move { publisher.publish_once(target).await }
     });
     // The attempt has read its generation's record and waits to plan.
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while crate::index_lifecycle::vector::planning_session_lock_holders(&planning) < 2 {
+        while planning.planning_session_lock_holders() < 2 {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
@@ -1295,13 +1295,16 @@ async fn lease_node_ids(db: &HelixDB) {
 
 /// Writes `properties` as a request that returns before its WAL upload.
 async fn add_applied(db: &HelixDB, properties: Vec<(&'static str, PropertyInput)>) {
-    crate::query_service::execute_query_on_scoped(
+    crate::query_service::execute_query_on_scoped_observed::<Vec<u8>>(
         db,
         QueryRequest::write(
             batch::write_batch().var_as("created", traversal::g().add_n("Doc", properties)),
         ),
         crate::query_service::QueryMode::ExecuteWithoutDurableWait,
         SCOPE,
+        Default::default(),
+        None,
+        crate::execution_control::ExecutionControl::unlimited(),
     )
     .await
     .expect("document write applies");

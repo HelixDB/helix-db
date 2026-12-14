@@ -10,12 +10,6 @@ pub(in crate::rules::access) enum AccessPathFromPlan {
     Access(logical::AccessPath),
 }
 
-pub(in crate::rules::access) fn empty_access_path_like(
-    access: &logical::AccessPath,
-) -> logical::AccessPath {
-    access.empty_like()
-}
-
 pub(in crate::rules::access) fn node_access_path_from_plan(
     plan: ir::NodeAccessPlan,
 ) -> AccessPathFromPlan {
@@ -34,8 +28,4 @@ pub(in crate::rules::access) fn edge_access_path_from_plan(
             source,
         )))
     })
-}
-
-pub(in crate::rules::access) fn access_path_is_direct_empty(access: &logical::AccessPath) -> bool {
-    access.is_direct_empty()
 }

@@ -120,7 +120,7 @@ fn truncate_search_results(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use helix_ast::expr::Predicate;
     use helix_ast::value::PropertyValue;
     use helix_planner::{catalog, context, ir};
@@ -128,7 +128,6 @@ pub(super) mod tests {
     use super::super::super::{test_support, ElementRef, ExecutionRow};
     use super::*;
 
-    #[cfg(test)]
     #[tokio::test]
     async fn dynamic_access_limits_validate_inner_first_and_zero_skips_catalog() {
         use crate::error::HelixDbError;
@@ -226,7 +225,7 @@ pub(super) mod tests {
         properties::PositiveUsize::new(value).expect("positive test limit")
     }
 
-    #[cfg_attr(test, test)]
+    #[test]
     fn truncate_search_results_applies_optional_positive_limit() {
         let mut results = vec![
             crate::search::vector::TypedVectorSearchResult::from_physical(
@@ -254,7 +253,7 @@ pub(super) mod tests {
         );
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn access_dispatch_covers_node_equality_and_edge_source_variants() {
         let config = test_support::in_memory_config("access-dispatch-variants")
             .with_equality_index("User", "email");
@@ -317,7 +316,7 @@ pub(super) mod tests {
         execution.close_request_read_view().unwrap();
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn exact_access_dispatch_covers_bitmap_unique_scan_and_dynamic_families() {
         let db = test_support::open_db_with_config(
             test_support::in_memory_config("access-exact-family-matrix")
@@ -678,7 +677,7 @@ pub(super) mod tests {
         execution.close_request_read_view().unwrap();
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn exact_access_dispatch_rejects_each_invalid_dynamic_and_set_driver_contract() {
         let db = test_support::open_db("access-dispatch-contract-errors").await;
         let mut execution = ExecutionContext::new(&db, context::ParamBindings::default());
@@ -840,7 +839,7 @@ pub(super) mod tests {
         }
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn exact_access_dispatch_propagates_scan_predicate_index_and_search_failures() {
         let corrupt_db = test_support::open_db("access-dispatch-corrupt-authority").await;
         let node = test_support::add_node_with_properties(

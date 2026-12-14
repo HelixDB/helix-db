@@ -1,8 +1,7 @@
 //! Datetime properties end to end through Cypher and SQL: typed parameters,
 //! stored values, comparisons, ordering, aggregation, functions, index access,
 //! the native response encoding and the bad paths.
-use super::database;
-use super::membership::create_index;
+use super::{create_index, database};
 use db::{cypher, HelixDB};
 use helix_ast::query::QueryValue as Q;
 use helix_ast::{batch, index, query, traversal};

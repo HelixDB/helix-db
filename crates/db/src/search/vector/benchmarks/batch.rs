@@ -107,15 +107,6 @@ impl VectorBatchBenchmarkCacheLimits {
 }
 
 impl VectorBatchBenchmarkCase {
-    pub fn try_new(
-        batch_size: usize,
-        dimension: usize,
-        metric: VectorBatchBenchmarkMetric,
-        workload: VectorBatchBenchmarkWorkload,
-    ) -> Result<Self> {
-        Self::try_new_with_initial_count(batch_size, 0, dimension, metric, workload)
-    }
-
     pub fn try_new_with_initial_count(
         batch_size: usize,
         initial_count: usize,

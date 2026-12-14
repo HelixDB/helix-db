@@ -9,7 +9,7 @@ fn selected_executable_batch_lowers_reserved_root_pipeline_input() {
         selected_kv_node_scan_root(),
         SelectedBranchPlan::Optional(Box::new(selected_kv_node_scan_root())),
     )));
-    let reserved_delivered = selected::lowering::selected_stream_reserved_delivered_properties(
+    let reserved_delivered = selected_stream_reserved_delivered_properties(
         branch_alternative.delivered.clone(),
         &ir::ReservedOp::Fold,
     );
@@ -98,7 +98,7 @@ fn selected_executable_batch_lowers_reserved_root_variable_pipeline_input() {
         selected_kv_node_scan_root(),
         SelectedBranchPlan::Optional(Box::new(selected_kv_node_scan_root())),
     )));
-    let reserved_delivered = selected::lowering::selected_stream_reserved_delivered_properties(
+    let reserved_delivered = selected_stream_reserved_delivered_properties(
         branch_alternative.delivered.clone(),
         &ir::ReservedOp::Fold,
     );

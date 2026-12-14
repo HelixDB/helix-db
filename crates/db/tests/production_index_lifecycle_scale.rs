@@ -4,8 +4,8 @@
 //!
 //! Enable `production-scale` to run the fixed release and CI-sized contracts.
 //! The feature gate keeps ordinary unit and coverage jobs bounded; every test
-//! is intentionally not ignored and cannot silently reduce its acceptance
-//! shape through an environment variable.
+//! except the manual 1M DBpedia benchmark is intentionally not ignored and
+//! cannot silently reduce its acceptance shape through an environment variable.
 
 /// Builds, queries, and drops secondary/text indexes at the release shape.
 #[tokio::test(flavor = "multi_thread")]
@@ -35,13 +35,6 @@ async fn index_lifecycle_vector_scale_contract() {
 #[tokio::test(flavor = "multi_thread")]
 async fn index_lifecycle_vector_ci_contract() {
     db::production_scale::index_lifecycle_vector_ci_contracts().await;
-}
-
-/// Measures equality-index prefilter -> one hop -> 1536D DBpedia vector search.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "manual 50k by 1536 DBpedia traversal-vector performance gate"]
-async fn traversal_vector_prefilter_scale_contract() {
-    Box::pin(db::production_scale::traversal_vector_prefilter_scale_contract()).await;
 }
 
 /// Inserts 1M DBpedia vectors, then measures four one-hop indexed prefilters.

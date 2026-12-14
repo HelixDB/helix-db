@@ -25,10 +25,3 @@ pub(super) fn try_native_root_from_ast(
         Err(error) => Err(error),
     }
 }
-
-pub(super) fn native_only_root_from_ast(
-    ctx: &context::PlannerContext,
-    root: &AstNode,
-) -> Result<ScopedSelectableRoot, error::PlannerError> {
-    try_native_root_from_ast(ctx, root)
-}

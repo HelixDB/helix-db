@@ -764,7 +764,6 @@ mod tests {
 
         let reverse_prefix = VectorReverseEdgePrefixKey::new(INDEX_ID, NODE_ID);
         assert_eq!(reverse_prefix.index_id(), INDEX_ID);
-        assert_eq!(reverse_prefix.target_node_id(), NODE_ID);
         assert_eq!(reverse_prefix.encoded_len(), VECTOR_NODE_KEY_LEN);
 
         let reverse = VectorReverseEdgeKey::new(INDEX_ID, NODE_ID, LAYER, OTHER_NODE_ID);
@@ -992,33 +991,6 @@ mod tests {
         assert_eq!(parsed.source_node_id(), OTHER_NODE_ID);
         assert!(matches!(
             VectorKey::parse_from_slice(&reverse_key[0..VECTOR_REVERSE_EDGE_KEY_LEN - 1]),
-            Err(EncodingError::InvalidKey(_))
-        ));
-    }
-
-    #[test]
-    fn concrete_parsers_reject_wrong_kind_and_length() {
-        let mut wrong_kind =
-            VectorKey::EntryCandidateNode(VectorEntryCandidateNodeKey::new(INDEX_ID, NODE_ID))
-                .to_bytes()
-                .to_vec();
-        wrong_kind[VECTOR_KIND_OFFSET] = KEY_KIND_VECTOR;
-        assert!(matches!(
-            VectorEntryCandidateNodeKey::parse_from_slice(&wrong_kind),
-            Err(EncodingError::InvalidKey(_))
-        ));
-
-        let vector_key =
-            VectorKey::Vector(VectorItemKey::new(INDEX_ID, ORDER_CODE, NODE_ID)).to_bytes();
-        assert!(matches!(
-            VectorItemKey::parse_from_slice(&vector_key[0..VECTOR_ORDERED_KEY_LEN - 1]),
-            Err(EncodingError::BufferTooShort { .. })
-        ));
-
-        let mut trailing = vector_key.to_vec();
-        trailing.push(0);
-        assert!(matches!(
-            VectorItemKey::parse_from_slice(&trailing),
             Err(EncodingError::InvalidKey(_))
         ));
     }

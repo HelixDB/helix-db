@@ -487,7 +487,7 @@ async fn seed_legacy_text_fixture(
         legacy_live_state_key,
         legacy_txn_guard_key,
         legacy_version_counter_key,
-        legacy_blob_hash: legacy_manifest.primary_split_ref().blob.sha256,
+        legacy_blob_hash: legacy_manifest.split.blob.sha256,
     })
 }
 

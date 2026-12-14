@@ -1,6 +1,5 @@
 use super::super::super::physical_contracts::access_filter_pipeline_contract;
 use super::super::super::{physical_result, KnownRuleId, RuleId, RuleKind, RuleMetadata};
-use super::super::sources::access_path_is_direct_empty;
 use super::{access_filter_alternatives, simplify_access_filter};
 use crate::{ir, logical, optimizer, physical};
 
@@ -114,7 +113,7 @@ impl optimizer::OptimizerRule for AccessFilterImplementationRule {
         ) {
             return optimizer::RuleResult::NotApplicable;
         }
-        if access_path_is_direct_empty(filter.access()) {
+        if filter.access().is_direct_empty() {
             return optimizer::RuleResult::NotApplicable;
         }
         let (pipeline, delivered, cost) =

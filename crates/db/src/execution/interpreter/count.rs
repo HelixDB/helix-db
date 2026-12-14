@@ -2547,18 +2547,14 @@ fn validate_index_id(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(test)]
     mod dynamic_membership;
     use helix_ast::expr::Predicate;
     use helix_ast::index::RangeIndexDirection;
     use helix_ast::query::QueryValue;
     use helix_ast::value::PropertyValue;
     use helix_planner::{catalog, context};
-    #[cfg(test)]
     use proptest::prelude::*;
-    #[cfg(test)]
     use proptest::strategy::ValueTree;
-    #[cfg(test)]
     use proptest::test_runner::TestRunner;
 
     use super::super::access::tests::support as access_support;
@@ -2636,7 +2632,7 @@ mod tests {
             .then_limit(exec::ExecUsizeExpr::literal(take))
     }
 
-    #[cfg_attr(test, test)]
+    #[test]
     fn evaluated_windows_and_index_identity_validation_cover_boundaries() {
         let all = EvaluatedCountWindow {
             skip: 2,
@@ -2672,7 +2668,6 @@ mod tests {
         );
     }
 
-    #[cfg(test)]
     #[test]
     fn direct_non_search_count_families_match_materialized_sources() {
         std::thread::Builder::new()
@@ -3142,7 +3137,7 @@ mod tests {
             .is_err());
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn dynamic_equality_runtime_classification_covers_every_named_case() {
         let db = test_support::open_db_with_config(
             test_support::in_memory_config("count-dynamic-equality-classification")
@@ -3306,7 +3301,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn every_direct_storage_count_propagates_its_own_read_failure() {
         let db = test_support::open_db_with_config(
             test_support::in_memory_config("count-direct-storage-errors")
@@ -3545,7 +3540,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn direct_and_cursor_authoritative_counts_propagate_each_predicate_failure() {
         let db = test_support::open_db("count-corrupt-authority-errors").await;
         let node = test_support::add_node_with_properties(
@@ -3649,7 +3644,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn count_window_parameters_shapes_and_runtime_variables_fail_closed() {
         let db = test_support::open_db("count-window-shape-errors").await;
         let property = test_support::name("property");
@@ -3854,7 +3849,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn recursive_count_cursor_matrix_preserves_identity_and_child_order() {
         let db = test_support::open_db_with_config(
             test_support::in_memory_config("count-recursive-cursor-matrix")
@@ -4295,7 +4290,7 @@ mod tests {
         execution.close_request_read_view().unwrap();
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn every_recursive_cursor_wrapper_propagates_child_failure_in_encoded_order() {
         let db = test_support::open_db("count-recursive-child-errors").await;
         let mut execution = ExecutionContext::new(&db, context::ParamBindings::default());
@@ -4395,7 +4390,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn every_recursive_cursor_operation_propagates_its_primitive_failure() {
         let db = test_support::open_db("count-recursive-operation-errors").await;
         let node = test_support::add_node_with_properties(
@@ -4507,7 +4502,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn direct_and_restricted_search_count_families_use_selected_search_primitives() {
         let db = test_support::open_db_with_config(
             test_support::in_memory_config("count-search-family-matrix")
@@ -4757,7 +4752,7 @@ mod tests {
         execution.close_request_read_view().unwrap();
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn every_direct_and_cursor_search_propagates_its_selected_read_failure() {
         let db = test_support::open_db("count-search-storage-errors").await;
         db.inner_db().close().await.unwrap();
@@ -4848,7 +4843,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn input_shapes_and_parameterized_windows_are_literal_contracts() {
         let db = test_support::open_db("count-input-shapes-and-windows").await;
         let skip = test_support::name("skip");
@@ -4884,7 +4879,7 @@ mod tests {
         assert!(error.to_string().contains("count plan expected rows"));
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn count_window_runtime_dynamic_range_and_deadline_errors_are_exhaustive() {
         let db = test_support::open_db("count-contract-error-matrix").await;
         let missing = test_support::name("missing");
@@ -5140,7 +5135,7 @@ mod tests {
             .is_err());
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn point_and_batch_bitmap_counts_issue_only_the_encoded_primitive() {
         crate::index_lifecycle::secondary::EqualityReadObserver::default()
             .scope(async {
@@ -5206,7 +5201,7 @@ mod tests {
             .await
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn bitmap_child_order_is_observed_and_never_reordered() {
         let db = test_support::open_db("count-bitmap-child-order").await;
         let mut context = ExecutionContext::new(&db, context::ParamBindings::default());
@@ -5235,7 +5230,6 @@ mod tests {
         );
     }
 
-    #[cfg(test)]
     #[tokio::test]
     async fn range_count_bitmap_filters_are_read_concurrently() {
         let db = test_support::open_db_with_config(
@@ -5313,7 +5307,7 @@ mod tests {
         assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn bitmap_validation_and_recursive_error_paths_cover_every_exact_variant() {
         let db = test_support::open_db_with_config(
             test_support::in_memory_config("count-bitmap-error-matrix")
@@ -5428,7 +5422,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn unique_edge_count_verifies_its_owner_against_the_authoritative_edge() {
         crate::index_lifecycle::secondary::EqualityReadObserver::default()
             .scope(async {
@@ -5612,7 +5606,7 @@ mod tests {
             .await
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn unique_count_performs_one_owner_read_and_one_authoritative_verification() {
         crate::index_lifecycle::secondary::EqualityReadObserver::default()
             .scope(async {
@@ -5757,7 +5751,7 @@ mod tests {
             .await
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn authoritative_null_count_applies_its_normalized_window_after_matches() {
         let db = test_support::open_db("count-authoritative-null-window").await;
         for properties in [
@@ -5790,7 +5784,7 @@ mod tests {
         );
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn terminal_cursor_counts_avoid_row_output_and_stop_at_the_encoded_threshold() {
         let db = test_support::open_db_with_config(
             test_support::in_memory_config("count-terminal-cursor-threshold")
@@ -5823,7 +5817,6 @@ mod tests {
                 .unwrap(),
             ExecutionValue::Count(1)
         );
-        #[cfg(test)]
         assert_eq!(execution.projection_read_snapshot().property_gets, 0);
 
         let filter = exec::ExecCountPlan::Stream(exec::ExecCountStreamPlan {
@@ -5842,7 +5835,6 @@ mod tests {
                 .unwrap(),
             ExecutionValue::Count(1)
         );
-        #[cfg(test)]
         {
             assert_eq!(execution.projection_read_snapshot().property_gets, 1);
             assert_eq!(execution.projection_read_snapshot().property_decodes, 1);
@@ -5864,7 +5856,6 @@ mod tests {
                 .unwrap(),
             ExecutionValue::Count(1)
         );
-        #[cfg(test)]
         {
             assert_eq!(execution.projection_read_snapshot().property_gets, 3);
             assert_eq!(execution.projection_read_snapshot().property_decodes, 3);
@@ -5937,7 +5928,6 @@ mod tests {
             .await
             .is_err());
 
-        #[cfg(test)]
         {
             let mut deadline = ExecutionContext::new(&db, context::ParamBindings::default());
             deadline.fail_deadline_after(2);
@@ -5977,8 +5967,7 @@ mod tests {
         execution.close_request_read_view().unwrap();
     }
 
-    #[cfg(test)]
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn count_intersection_of_point_ids_and_index_uses_bitmaps() {
         let db = test_support::open_db_with_config(
             test_support::in_memory_config("count-id-set-bitmaps")
@@ -6184,7 +6173,6 @@ mod tests {
     /// Direct and single-cursor stream authoritative counts select exactly
     /// the stored matches, read a corrupt row only when the predicate needs
     /// it, and report it like the full-row decoder.
-    #[cfg(test)]
     #[tokio::test]
     async fn authoritative_scan_counts_match_stored_rows_and_fail_on_read_corruption() {
         use crate::encoding::property::{
@@ -6299,7 +6287,6 @@ mod tests {
 
     /// Direct and single-cursor stream scan counts evaluate predicates on the
     /// records the scan returned instead of reading each one again.
-    #[cfg(test)]
     #[tokio::test]
     async fn authoritative_scan_counts_do_not_read_scanned_records_again() {
         let db = test_support::open_db("count-scan-predicate-record-reuse").await;
@@ -6352,7 +6339,6 @@ mod tests {
     /// reads they once made did: a row larger than the budget fails the count
     /// only when read, every charge is released after it, and each read row is
     /// reported as the point read it replaces.
-    #[cfg(test)]
     #[tokio::test]
     async fn authoritative_scan_counts_charge_evaluated_rows_to_the_row_memory_budget() {
         use crate::encoding::property::{encode_properties, Property};
@@ -6449,7 +6435,6 @@ mod tests {
     /// consume, selects exactly the stored matches, reads a corrupt row only
     /// when its predicate needs it, and charges the rows it collects to the
     /// row-memory budget.
-    #[cfg(test)]
     #[tokio::test]
     async fn authoritative_scan_row_cursor_selects_stored_matches_within_its_budget() {
         use crate::encoding::property::{encode_properties, Property};

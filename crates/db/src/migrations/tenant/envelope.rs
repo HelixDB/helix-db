@@ -212,7 +212,7 @@ async fn publish_completion(db: &Db) -> Result<()> {
 }
 
 fn migration_row(key: Bytes, value: Bytes) -> Result<Option<TenantKeyMigrationRow>> {
-    if current_key_is_typed(&key, &value)? {
+    if current_key_is_typed(&key) {
         return Ok(None);
     }
     let Some(envelope) = LegacyTenantEnvelope::parse_candidate(&key) else {
@@ -248,16 +248,16 @@ pub(crate) fn legacy_key_requires_migration(key: Bytes, value: Bytes) -> Result<
     Ok(migration_row(key, value)?.is_some())
 }
 
-fn current_key_is_typed(key: &[u8], _value: &[u8]) -> Result<bool> {
+fn current_key_is_typed(key: &[u8]) -> bool {
     if GlobalKey::parse_from_slice(key).is_ok() {
-        return Ok(true);
+        return true;
     }
     if let Some((_, logical)) = DataScope::strip_tenant_envelope(key)
         && parse_logical_key_without_value(logical)
     {
-        return Ok(true);
+        return true;
     }
-    Ok(parse_logical_key_without_value(key))
+    parse_logical_key_without_value(key)
 }
 
 fn parse_logical_key(logical: &[u8], value: &[u8]) -> Result<Option<TenantLogicalKey>> {

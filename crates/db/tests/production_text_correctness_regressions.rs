@@ -3,6 +3,9 @@
 #[path = "support/text_correctness.rs"]
 mod text_correctness_support;
 
+#[path = "support/exec_plans.rs"]
+mod exec_plans;
+
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -13,7 +16,7 @@ use db::config::{
     TextIndexDefinition,
 };
 use db::encoding::v2::keys::scope::DataScope;
-use db::execution::interpreter::{ElementRef, ExecutionResult, ExecutionRow, ExecutionValue};
+use db::execution::interpreter::{ElementRef, ExecutionResult, ExecutionValue};
 use db::index_lifecycle::{
     IndexDdlReceipt, IndexOperationId, IndexOperationStage, IndexOperationStatus,
     ValidatedDynamicIndexDefinition,
@@ -23,13 +26,16 @@ use db::index_lifecycle_testing::{
     LifecycleTestScheduling, LifecycleWorkTarget, TextManifestValidationLane,
 };
 use db::{HelixDB, HelixDbSource, ProcessLocalDatabaseToken};
+use exec_plans::{
+    add_edge_plan, add_node_plan, created_edge_id, created_node_id, executable, name, step,
+};
 use helix_ast::batch;
 use helix_ast::graph::NodeRef;
 use helix_ast::projection::BindingProjection;
 use helix_ast::query::QueryRequest;
 use helix_ast::traversal;
 use helix_ast::value::{PropertyInput, PropertyValue};
-use helix_planner::{catalog, context, cost, exec, ir, properties, trace};
+use helix_planner::{catalog, context, exec, ir};
 use slatedb::object_store::path::Path;
 use slatedb::object_store::ObjectStore;
 use text_correctness_support::{
@@ -43,101 +49,6 @@ const TENANT_PROPERTY: &str = "tenant_id";
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const TRANSACTION_RETRY_TIMEOUT: Duration = Duration::from_secs(30);
 static PAGE_BARRIER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-fn name(value: &str) -> ir::NonEmptyString {
-    ir::NonEmptyString::new(value).expect("fixture identifier is non-empty")
-}
-
-fn step(id: usize, dependencies: Vec<exec::ExecStepId>, op: exec::ExecOp) -> exec::ExecStep {
-    exec::ExecStep {
-        id: exec::ExecStepId::new(id).expect("fixture step ID is positive"),
-        dependencies,
-        output: ir::BatchOutputPlan::Discard,
-        semantic_return_shape: None,
-        condition: exec::ExecCondition::Always,
-        op,
-        schedule: exec::ExecSchedule::Pipeline,
-        delivered: properties::DeliveredProperties::default(),
-        cost: cost::CostVector::ZERO,
-    }
-}
-
-fn executable(kind: ir::PlanKind, steps: Vec<exec::ExecStep>, root: usize) -> exec::ExecutablePlan {
-    exec::ExecutablePlan::new(
-        kind,
-        ir::ReturnPlan::None,
-        ir::AtLeast::<_, 1>::try_from_vec(steps).expect("fixture plan is non-empty"),
-        exec::ExecStepId::new(root).expect("fixture root ID is positive"),
-        trace::PlanningTrace::default(),
-        exec::PlannerMetrics::default(),
-    )
-    .expect("fixture dependencies form a valid executable plan")
-}
-
-fn assignments(items: Vec<(&str, PropertyValue)>) -> ir::PropertyAssignments {
-    ir::PropertyAssignments::try_from_vec(
-        items
-            .into_iter()
-            .map(|(property, value)| (name(property), ir::PropertyInputPlan::Value(value)))
-            .collect(),
-    )
-    .expect("fixture property names are unique")
-}
-
-fn add_node_plan(label: &str, properties: Vec<(&str, PropertyValue)>) -> exec::ExecutablePlan {
-    executable(
-        ir::PlanKind::Write,
-        vec![step(
-            1,
-            Vec::new(),
-            exec::ExecOp::Mutation {
-                plan: exec::ExecMutationPlan::AddNodeSource {
-                    label: name(label),
-                    properties: assignments(properties),
-                },
-            },
-        )],
-        1,
-    )
-}
-
-fn add_edge_plan(
-    from_param: ir::NonEmptyString,
-    to: u64,
-    label: &str,
-    properties: Vec<(&str, PropertyValue)>,
-) -> exec::ExecutablePlan {
-    let access_id = exec::ExecStepId::new(1).expect("fixture access ID is positive");
-    executable(
-        ir::PlanKind::Write,
-        vec![
-            step(
-                1,
-                Vec::new(),
-                exec::ExecOp::Access {
-                    plan: Box::new(exec::ExecAccessPlan::Node(
-                        exec::ExecNodeAccessPlan::FromParam { param: from_param },
-                    )),
-                },
-            ),
-            step(
-                2,
-                vec![access_id],
-                exec::ExecOp::Mutation {
-                    plan: exec::ExecMutationPlan::AddEdge {
-                        label: name(label),
-                        to: ir::NodeTargetPlan::PointIds {
-                            ids: ir::ElementIds::new(ir::AtLeast::<_, 1>::from_one(to))
-                                .expect("fixture edge target is non-empty"),
-                        },
-                        properties: assignments(properties),
-                    },
-                },
-            ),
-        ],
-        2,
-    )
-}
 
 fn node_mutation_plan(
     parameter: ir::NonEmptyString,
@@ -222,34 +133,6 @@ fn text_search_plan(label: &str, property: &str, query: &str) -> exec::Executabl
         )],
         1,
     )
-}
-
-fn created_node_id(result: ExecutionResult) -> u64 {
-    let Some(ExecutionValue::Stream(rows)) = result.last else {
-        panic!("node insertion returns a stream");
-    };
-    let Some(ExecutionRow {
-        current: Some(ElementRef::Node(id)),
-        ..
-    }) = rows.first()
-    else {
-        panic!("node insertion returns one current node");
-    };
-    *id
-}
-
-fn created_edge_id(result: ExecutionResult) -> u64 {
-    let Some(ExecutionValue::Stream(rows)) = result.last else {
-        panic!("edge insertion returns a stream");
-    };
-    let Some(ExecutionRow {
-        current: Some(ElementRef::Edge(id)),
-        ..
-    }) = rows.first()
-    else {
-        panic!("edge insertion returns one current edge");
-    };
-    *id
 }
 
 fn receipt_operation_id(receipt: IndexDdlReceipt) -> IndexOperationId {
@@ -731,42 +614,6 @@ fn fragmented_bm25_config() -> DbConfig {
         )
         .expect("fragmented text limits preserve cross-budget invariants"),
     )
-}
-
-#[tokio::test]
-async fn monolithic_bm25_matches_independent_live_corpus_control() {
-    let db = HelixDB::open_for_index_lifecycle_testing(
-        HelixDbSource::InMemory {
-            database: "fts-monolithic-bm25-control".to_string(),
-        },
-        DbConfig::new(),
-        LifecycleTestScheduling::Automatic,
-    )
-    .await
-    .expect("monolithic BM25 control opens");
-    let controller = LifecycleTestController::new();
-    let mut documents = BTreeMap::new();
-    for text in [
-        "alpha",
-        "alpha filler filler filler filler filler filler filler",
-        "beta",
-        "",
-    ] {
-        let entity_id = insert_node(&db, text).await;
-        documents.insert(entity_id, text.to_string());
-    }
-    let definition: ValidatedDynamicIndexDefinition =
-        TextIndexDefinition::new_node(LABEL, PROPERTY)
-            .expect("control definition validates")
-            .try_into()
-            .expect("control definition converts");
-    activate_text_definition(&db, &controller, definition).await;
-
-    assert_eq!(
-        bm25_mismatch(&db, TextAnalyzerKind::Standard, &documents, "alpha", 32).await,
-        None
-    );
-    db.close().await.expect("monolithic control closes");
 }
 
 #[tokio::test]
@@ -1952,104 +1799,10 @@ async fn public_text_rows_expose_raw_score_for_nodes_edges_and_bindings() {
 }
 
 #[tokio::test]
-async fn valid_tenant_text_mutations_remain_searchable_control() {
-    let (db, from, to) = open_active_tenant_fixture("fts-valid-tenant-control").await;
-    let node = created_node_id(
-        db.execute(
-            &add_node_plan(
-                LABEL,
-                vec![
-                    (PROPERTY, PropertyValue::from("tenantcontrol")),
-                    (TENANT_PROPERTY, PropertyValue::from("tenant-a")),
-                ],
-            ),
-            context::ParamBindings::default(),
-        )
-        .await
-        .expect("valid tenant node commits"),
-    );
-    let from_parameter = name("from");
-    let edge = created_edge_id(
-        db.execute(
-            &add_edge_plan(
-                from_parameter.clone(),
-                to,
-                EDGE_LABEL,
-                vec![
-                    (PROPERTY, PropertyValue::from("tenantcontrol")),
-                    (TENANT_PROPERTY, PropertyValue::from("tenant-a")),
-                ],
-            ),
-            context::ParamBindings::default().with_value(
-                from_parameter,
-                PropertyValue::I64(i64::try_from(from).expect("endpoint ID fits i64")),
-            ),
-        )
-        .await
-        .expect("valid tenant edge commits"),
-    );
-    assert_eq!(
-        scoped_node_ids(&db, "tenant-a", "tenantcontrol").await,
-        [node]
-    );
-    assert_eq!(
-        scoped_edge_ids(&db, "tenant-a", "tenantcontrol").await,
-        [edge]
-    );
-
-    let node_parameter = name("valid_node_move");
-    db.execute(
-        &node_mutation_plan(
-            node_parameter.clone(),
-            exec::ExecMutationPlan::SetProperty {
-                name: name(TENANT_PROPERTY),
-                value: ir::PropertyInputPlan::Value(PropertyValue::from("tenant-b")),
-            },
-        ),
-        context::ParamBindings::default().with_value(
-            node_parameter,
-            PropertyValue::I64(i64::try_from(node).expect("node ID fits i64")),
-        ),
-    )
-    .await
-    .expect("valid node tenant move commits");
-    let edge_parameter = name("valid_edge_move");
-    db.execute(
-        &edge_mutation_plan(
-            edge_parameter.clone(),
-            exec::ExecMutationPlan::SetProperty {
-                name: name(TENANT_PROPERTY),
-                value: ir::PropertyInputPlan::Value(PropertyValue::from("tenant-b")),
-            },
-        ),
-        context::ParamBindings::default().with_value(
-            edge_parameter,
-            PropertyValue::I64(i64::try_from(edge).expect("edge ID fits i64")),
-        ),
-    )
-    .await
-    .expect("valid edge tenant move commits");
-    assert!(scoped_node_ids(&db, "tenant-a", "tenantcontrol")
-        .await
-        .is_empty());
-    assert!(scoped_edge_ids(&db, "tenant-a", "tenantcontrol")
-        .await
-        .is_empty());
-    assert_eq!(
-        scoped_node_ids(&db, "tenant-b", "tenantcontrol").await,
-        [node]
-    );
-    assert_eq!(
-        scoped_edge_ids(&db, "tenant-b", "tenantcontrol").await,
-        [edge]
-    );
-    db.close().await.expect("valid tenant control closes");
-}
-
-#[tokio::test]
 async fn every_non_null_tenant_value_remains_searchable_control() {
     let (db, from, to) = open_active_tenant_fixture("fts-polymorphic-tenant-control").await;
     let tenants = [
+        ("string", PropertyValue::from("tenant-a")),
         ("i64", PropertyValue::I64(7)),
         ("bool", PropertyValue::Bool(true)),
         ("empty", PropertyValue::from("")),
@@ -2691,16 +2444,6 @@ async fn run_late_write_case(ordinal: usize, pause: LateWritePause) -> Result<()
 }
 
 #[tokio::test]
-async fn late_write_during_partition_scan_converges_control() {
-    run_late_write_case(
-        0,
-        LateWritePause::Stage(IndexOperationStage::ScanPartitions),
-    )
-    .await
-    .expect("a late write before manifest preparation converges");
-}
-
-#[tokio::test]
 async fn deletes_queued_during_a_build_publish_to_zero_corpus_and_accept_appends() {
     let token = ProcessLocalDatabaseToken::new("fts-empty-build-root-active-append")
         .expect("empty BUILD root token validates");
@@ -2813,6 +2556,10 @@ async fn deletes_queued_during_a_build_publish_to_zero_corpus_and_accept_appends
 async fn late_write_at_every_build_stage_converges_to_active() {
     let mut failures = Vec::new();
     for (ordinal, (name, pause)) in [
+        (
+            "during-partition-scan",
+            LateWritePause::Stage(IndexOperationStage::ScanPartitions),
+        ),
         (
             "after-partition-scan",
             LateWritePause::Stage(IndexOperationStage::Compact),

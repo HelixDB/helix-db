@@ -1,4 +1,4 @@
-use super::allocations;
+use crate::test_support::allocations;
 use crate::{analysis::labels, error, ir};
 use helix_ast::{expr, value};
 

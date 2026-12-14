@@ -1,24 +1,11 @@
-use super::{database, run};
+use super::{create_index, database, on_large_stack, run};
 use db::cypher;
 use helix_ast::{batch, expr, index, query, traversal};
 use serde_json::json;
 
 #[test]
 fn decimal_keys_remain_distinct_in_unique_indexes_and_lossless_results() {
-    // Match the native index lifecycle suite's stack allowance.
-    std::thread::Builder::new()
-        .name("cypher-decimal-index-contract".into())
-        .stack_size(16 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(verify_decimal_keys());
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+    on_large_stack("cypher-decimal-index-contract", verify_decimal_keys);
 }
 
 async fn verify_decimal_keys() {
@@ -28,39 +15,11 @@ async fn verify_decimal_keys() {
         vec![vec![json!({"$type":"integer", "value":"9007199254740993"})]]
     );
     run(&db, "CREATE (:ExactInteger {key:0})").await;
-    let receipt = db
-        .query(query::QueryRequest::write(
-            batch::write_batch()
-                .var_as(
-                    "operation",
-                    traversal::g().create_index_if_not_exists(
-                        index::IndexSpec::node_unique_equality("ExactInteger", "key"),
-                    ),
-                )
-                .returning(["operation"]),
-        ))
-        .await
-        .unwrap();
-    let operation = receipt["operation"]["operation_id"].as_str().unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            let status = db
-                .query(query::QueryRequest::read(
-                    batch::read_batch()
-                        .var_as("status", traversal::g().get_index_operation(operation))
-                        .returning(["status"]),
-                ))
-                .await
-                .unwrap();
-            match status["status"]["status"].as_str() {
-                Some("succeeded") => break,
-                Some("queued" | "running") => tokio::task::yield_now().await,
-                state => panic!("unexpected index state: {state:?}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
+    create_index(
+        &db,
+        index::IndexSpec::node_unique_equality("ExactInteger", "key"),
+    )
+    .await;
     let result = run(&db, "UNWIND ['9007199254740992.0','9007199254740993.0','9223372036854775807.0','-9223372036854775808.0'] AS text CREATE (n:ExactInteger {key:toInteger(text)}) RETURN n.key AS value ORDER BY value").await;
     let keys = [
         i64::MIN,

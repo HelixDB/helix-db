@@ -740,8 +740,6 @@ async fn repository_and_upload_preparations_obey_exact_observations_and_variants
     assert_eq!(transaction.get(b"upload-delete").await.unwrap(), None);
     drop(transaction);
 
-    partition.discard().await.unwrap();
-    compaction.after_commit().await;
     db.close().await.expect("prepared-step database closes");
 }
 
@@ -1394,7 +1392,12 @@ async fn source_scan_step_commits_through_writes_to_its_source_range() {
     else {
         panic!("a new text definition enqueues a build");
     };
-    let inner = TextIndexDriver::new();
+    let inner = TextIndexDriver::with_storage(
+        Arc::new(crate::index_lifecycle::IndexScopeGates::default()),
+        Arc::new(InMemory::new()),
+        "text-driver-source-concurrent-writes",
+        crate::config::SearchIndexBackfillLimits::default(),
+    );
     let racing = WriteDuringStepDriver {
         inner: &inner,
         writes: vec![(key(1), row("omega")), (key(6), row("omega"))],
@@ -1551,7 +1554,12 @@ async fn source_scan_step_does_not_commit_a_blocker_repaired_in_its_window() {
     else {
         panic!("a new text definition enqueues a build");
     };
-    let inner = TextIndexDriver::new();
+    let inner = TextIndexDriver::with_storage(
+        Arc::new(crate::index_lifecycle::IndexScopeGates::default()),
+        Arc::new(InMemory::new()),
+        "text-driver-source-repaired-blocker",
+        crate::config::SearchIndexBackfillLimits::default(),
+    );
     let racing = WriteDuringStepDriver {
         inner: &inner,
         writes: vec![(key(0), row("repaired"))],

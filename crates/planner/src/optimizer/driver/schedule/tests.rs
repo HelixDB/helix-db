@@ -8,11 +8,13 @@ struct TestRule {
 impl TestRule {
     fn new(id: &'static str, applicability: rules::RuleApplicability) -> Self {
         Self {
-            metadata: rules::RuleMetadata::new(
-                rules::RuleId::new(id).unwrap(),
-                rules::RuleKind::Exploration,
-            )
-            .with_applicability(applicability),
+            metadata: rules::RuleMetadata {
+                applicability,
+                ..rules::RuleMetadata::new(
+                    rules::RuleId::new(id).unwrap(),
+                    rules::RuleKind::Exploration,
+                )
+            },
         }
     }
 }

@@ -13,7 +13,7 @@ mod joins;
 mod lookup;
 mod lookup_cursor;
 mod matches;
-pub(in crate::execution::interpreter) mod memory;
+mod memory;
 mod mutations;
 mod native_counts;
 mod projection;
@@ -22,15 +22,17 @@ mod property_conversion;
 mod relationship_scan;
 mod requirements;
 mod scan;
-mod streaming;
 mod top_k;
+mod unwind;
 
 use super::{ExecutionContext, ExecutionValue, Interpreter};
 use crate::cypher::{output, Error, Limits, Response, Result};
 use graph::GraphBatch;
 use helix_planner::relational as r;
 use helix_planner::relational::{category, detail};
-use memory::Rows;
+use memory::{check_memory, push_row, row_bytes, RowBuffer};
+#[cfg(test)]
+use memory::{rows_bytes, Rows};
 use std::collections::BTreeMap;
 
 enum ConsumedProjection {
@@ -545,163 +547,6 @@ impl ExecutionContext<'_> {
 }
 fn resource(detail: &str, message: &str) -> Error {
     r::QueryError::runtime(category::RESOURCE_LIMIT, detail, message).into()
-}
-fn row_bytes(row: &r::Row) -> usize {
-    row.iter().fold(
-        size_of::<r::Row>().saturating_add(
-            row.capacity()
-                .saturating_sub(row.len())
-                .saturating_mul(size_of::<r::Value>()),
-        ),
-        |bytes, value| bytes.saturating_add(value.allocated_bytes()),
-    )
-}
-fn rows_bytes(rows: &[r::Row]) -> usize {
-    rows.iter()
-        .fold(0_usize, |bytes, row| bytes.saturating_add(row_bytes(row)))
-}
-fn check_memory(rows: &[r::Row], limits: Limits) -> Result<()> {
-    if rows_bytes(rows) > limits.memory_bytes {
-        Err(resource(
-            detail::MEMORY_LIMIT,
-            "query exceeds its memory budget",
-        ))
-    } else {
-        Ok(())
-    }
-}
-
-/// Account owned row payloads at insertion, including nested containers. The
-/// admission check precedes Vec growth; counters never wrap on hostile sizes.
-struct RowBuffer {
-    rows: Rows,
-    bytes: usize,
-}
-impl RowBuffer {
-    fn new(budget: &memory::Budget) -> Result<Self> {
-        Ok(Self {
-            rows: Rows::new(Vec::new(), budget)?,
-            bytes: 0,
-        })
-    }
-    fn len(&self) -> usize {
-        self.rows.len()
-    }
-    fn finish(self) -> Rows {
-        self.rows
-    }
-    /// Admit the destination and owned payload before a caller copies input.
-    /// The builder must not exceed its conservative allocation bound.
-    fn push_with(&mut self, row_bound: usize, build: impl FnOnce() -> r::Row) -> Result<()> {
-        let bytes = self.bytes.saturating_add(row_bound);
-        // Reserve a known geometric capacity before allocation; growing by one
-        // would make wide scans quadratic in copied row headers.
-        let capacity = if self.rows.len() == self.rows.capacity() {
-            self.rows.capacity().saturating_mul(2).max(4)
-        } else {
-            self.rows.capacity()
-        };
-        let spare = capacity
-            .saturating_sub(self.rows.len() + 1)
-            .saturating_mul(size_of::<r::Row>());
-        self.rows.reservation.resize(bytes.saturating_add(spare))?;
-        if capacity > self.rows.capacity() {
-            let additional = capacity - self.rows.len();
-            self.rows
-                .data
-                .try_reserve_exact(additional)
-                .map_err(|_| resource(detail::MEMORY_LIMIT, "row allocation failed"))?;
-        }
-        let row = build();
-        assert!(
-            row_bytes(&row) <= row_bound,
-            "row builder exceeded its admitted bound"
-        );
-        self.rows.data.push(row);
-        self.bytes = bytes;
-        Ok(())
-    }
-    /// Move a row whose payload and final row slot already have an ownership
-    /// reservation. Vector growth is still admitted by the common insertion
-    /// path; moved values are never briefly charged by both owners.
-    fn push_admitted(&mut self, row: r::Row, mut memory: memory::Reservation) -> Result<()> {
-        let bytes = row_bytes(&row);
-        memory.shrink_to(bytes);
-        self.rows.reservation.absorb(memory);
-        self.push_with(bytes, || row)
-    }
-
-    /// Install simultaneous projection values after admitting both vector slot
-    /// allocations. Only incoming values needed by later ordering/predicates
-    /// are copied; overwritten and out-of-scope payloads remain in the source.
-    fn push_projection(
-        &mut self,
-        input: &[r::Value],
-        items: &r::ProjectionProgram,
-        values: Vec<r::Value>,
-        inputs: &projection::ProjectionInputs,
-        budget: &memory::Budget,
-    ) -> Result<()> {
-        assert_eq!(items.len(), values.len(), "complete projection evaluation");
-        let _values_slots =
-            budget.reserve(values.capacity().saturating_mul(size_of::<r::Value>()))?;
-        let kept = |index| inputs.keeps(index) && !items.outputs().contains(&r::Slot(index as u32));
-        let bytes = input
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| kept(*index))
-            .map(|(_, value)| value)
-            .chain(values.iter())
-            .fold(
-                size_of::<r::Row>()
-                    .saturating_add(input.len().saturating_mul(size_of::<r::Value>())),
-                |bytes, value| {
-                    bytes.saturating_add(
-                        value
-                            .allocated_bytes()
-                            .saturating_sub(size_of::<r::Value>()),
-                    )
-                },
-            );
-        self.push_with(bytes, || {
-            let mut row = vec![r::Value::Null; input.len()];
-            for (index, value) in input.iter().enumerate().filter(|(index, _)| kept(*index)) {
-                row[index] = value.clone();
-            }
-            for (item, value) in items.iter().zip(values) {
-                row[item.slot.0 as usize] = value;
-            }
-            row
-        })
-    }
-
-    /// Copy a row while replacing one binding, without cloning the old value
-    /// that is being overwritten. Shared by UNWIND, scans, and joins.
-    fn push_replacing(&mut self, input: &r::Row, slot: r::Slot, value: r::Value) -> Result<()> {
-        let slot = slot.0 as usize;
-        assert!(slot < input.len(), "validated row destination");
-        let bytes =
-            input
-                .iter()
-                .enumerate()
-                .fold(size_of::<r::Row>(), |bytes, (index, original)| {
-                    bytes.saturating_add(if index == slot {
-                        value.allocated_bytes()
-                    } else {
-                        original.allocated_bytes()
-                    })
-                });
-        self.push_with(bytes, || {
-            let mut row = Vec::with_capacity(input.len());
-            row.extend(input[..slot].iter().cloned());
-            row.push(value);
-            row.extend(input[slot + 1..].iter().cloned());
-            row
-        })
-    }
-}
-fn push_row(rows: &mut RowBuffer, row: r::Row, _limits: Limits) -> Result<()> {
-    rows.push_with(row_bytes(&row), || row)
 }
 
 fn json_bytes(value: &serde_json::Value) -> usize {

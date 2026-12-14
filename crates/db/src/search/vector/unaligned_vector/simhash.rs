@@ -53,25 +53,6 @@ impl SimHash {
     pub fn passes_threshold(&self, query: &SimHash, threshold: usize) -> bool {
         self.collision_count(query) >= threshold as u32
     }
-
-    /// Serialize to bytes (little-endian u64)
-    #[inline]
-    pub fn to_bytes(&self) -> [u8; 8] {
-        self.bits.to_le_bytes()
-    }
-
-    /// Deserialize from bytes (little-endian u64)
-    #[inline]
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SimHashError> {
-        if bytes.len() != 8 {
-            return Err(SimHashError::InvalidLength {
-                expected: 8,
-                actual: bytes.len(),
-            });
-        }
-        let bits = u64::from_le_bytes(bytes.try_into().unwrap());
-        Ok(Self { bits })
-    }
 }
 
 /// SimHasher maintains random hyperplanes for consistent hashing
@@ -309,10 +290,6 @@ pub(crate) enum SimHasherConstructionError {
 /// Errors that can occur during SimHash operations
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SimHashError {
-    /// A persisted SimHash row did not contain one little-endian `u64`.
-    #[error("Invalid SimHash byte length: expected {expected}, got {actual}")]
-    InvalidLength { expected: usize, actual: usize },
-
     /// The caller supplied a vector incompatible with this hasher's identity.
     #[error("Vector dimension mismatch: expected {expected}, got {actual}")]
     DimensionMismatch { expected: usize, actual: usize },
@@ -372,14 +349,6 @@ mod tests {
 
         // Test with lower threshold
         assert!(hash1.passes_threshold(&hash2, 50));
-    }
-
-    #[test]
-    fn test_simhash_serialization() {
-        let hash = SimHash::from_bits(0x0123456789ABCDEFu64);
-        let bytes = hash.to_bytes();
-        let decoded = SimHash::from_bytes(&bytes).unwrap();
-        assert_eq!(hash, decoded);
     }
 
     #[test]

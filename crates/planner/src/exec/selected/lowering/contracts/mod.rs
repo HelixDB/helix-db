@@ -22,8 +22,6 @@ mod draft;
 mod estimate;
 mod matching;
 
-#[cfg(test)]
-pub(in crate::exec) use delivered::selected_stream_reserved_delivered_properties;
 pub(in crate::exec::selected::lowering) use delivered::{
     selected_access_path_delivered_properties, selected_root_stream_input_delivered_properties,
     selected_stream_pipeline_delivered_properties,

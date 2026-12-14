@@ -140,14 +140,14 @@ impl VectorTenantPartition {
 
 /// Content-addressed object reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BlobRef {
+pub(crate) struct BlobRef {
     pub(crate) hash: BlobHash,
     pub(crate) size: u64,
 }
 
 impl BlobRef {
     /// Constructs a content-addressed reference from a full SHA-256 and object size.
-    pub const fn new(hash: [u8; 32], size: u64) -> Self {
+    pub(crate) const fn new(hash: [u8; 32], size: u64) -> Self {
         Self {
             hash: BlobHash::new(hash),
             size,
@@ -155,12 +155,12 @@ impl BlobRef {
     }
 
     /// Returns the full SHA-256 used as both object identity and checksum.
-    pub const fn hash(&self) -> &[u8; 32] {
+    pub(crate) const fn hash(&self) -> &[u8; 32] {
         self.hash.as_bytes()
     }
 
     /// Returns the exact object byte size cross-checked during publication.
-    pub const fn size(self) -> u64 {
+    pub(crate) const fn size(self) -> u64 {
         self.size
     }
 }

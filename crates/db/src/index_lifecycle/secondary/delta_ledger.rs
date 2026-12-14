@@ -68,11 +68,11 @@ use crate::index_lifecycle::{IndexGenerationId, IndexId};
 /// verified keys leave the ledger once a drain deletes them, so a ledger
 /// grows past this only while writes add deltas much faster than the build
 /// drains them, or while its build waits for a worker.
-pub(super) const LEDGER_CAPACITY: usize = 1 << 16;
+const LEDGER_CAPACITY: usize = 1 << 16;
 
 /// Keys every ledger of one database handle may hold together before the
 /// largest are dropped, about 50 MB.
-pub(super) const LEDGERS_CAPACITY: usize = 4 * LEDGER_CAPACITY;
+const LEDGERS_CAPACITY: usize = 4 * LEDGER_CAPACITY;
 
 /// Most deltas any reach counts to, whatever the batch limits.
 ///

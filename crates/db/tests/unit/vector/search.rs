@@ -17,38 +17,14 @@ use crate::encoding::v2::keys::indexes::vector::{
     VectorEntryCandidateNodeKey, VectorKey, VectorLayer0NeighborsKey, VectorSimHashKey,
 };
 use crate::encoding::v2::values::indexes::vector::entry_candidate::encode_entry_candidate_layer;
-use crate::search::vector::distance::{Cosine, Distance};
+use crate::search::vector::distance::Cosine;
 use crate::search::vector::hnsw::mutation::VectorInsertContract;
 use crate::search::vector::read_fault::{FaultingRead, ReadFault};
 use crate::search::vector::storage::{VectorRows, VectorWriteRows};
+use crate::search::vector::unbound_distance::UnboundDistance;
 use crate::search::vector::{
     encode_item, Item, MeasuredVectorTransaction, SimHashMode, VectorIndexConfig,
 };
-
-/// Distance type without an active persisted semantic binding.
-#[derive(Debug, Clone)]
-enum UnboundSearchDistance {}
-
-impl Distance for UnboundSearchDistance {
-    type Header = ();
-    type VectorCodec = f32;
-
-    fn name() -> &'static str {
-        "production-unbound-search-distance"
-    }
-
-    fn new_header(_vector: &UnalignedVector<Self::VectorCodec>) -> Self::Header {}
-
-    fn distance(_left: &Item<Self>, _right: &Item<Self>) -> f32 {
-        0.0
-    }
-
-    fn norm_no_header(_vector: &UnalignedVector<Self::VectorCodec>) -> f32 {
-        0.0
-    }
-}
-
-impl crate::search::vector::distance::sealed::Sealed for UnboundSearchDistance {}
 
 /// Verifies deterministic prefetch ranking and deferred visited-state ownership.
 #[test]
@@ -78,8 +54,6 @@ fn helper_contracts() {
         .unwrap()
         .with_simhash_bypass_tuning(1, 1, f32::NAN, 1)
         .is_err());
-    assert!(SearchParams::throughput_profile_floor_92(0).is_err());
-    assert!(SearchParams::throughput_profile_floor_92(1).is_ok());
 
     assert!(select_layer0_neighbor_prefetch_targets(
         &[(1, 1.0)],
@@ -122,14 +96,14 @@ fn helper_contracts() {
     SearchObserver::collecting(&mut destination).publish(completed);
     assert_eq!(destination.expansion_steps, 7);
 
-    let unbound = score_exact_in_memory::<UnboundSearchDistance>(
+    let unbound = score_exact_in_memory::<UnboundDistance>(
         &[1.0, 0.0, 0.0],
         VectorDimension::try_new(3).unwrap(),
         [(1, &[1.0, 0.0, 0.0][..])],
     )
     .expect_err("a metric without a durable semantic identity cannot score overlays");
     assert!(
-        matches!(&unbound, HelixDbError::Config(message) if message.contains("production-unbound-search-distance")),
+        matches!(&unbound, HelixDbError::Config(message) if message.contains("unbound-test-distance")),
         "{unbound}"
     );
 }
@@ -194,7 +168,7 @@ async fn session_contracts() {
         .await
         .unwrap()
         .is_empty());
-    let unbound = VectorIndex::<UnboundSearchDistance>::new(index.name());
+    let unbound = VectorIndex::<UnboundDistance>::new(index.name());
     let mut unbound_session = SearchSession::new(&unbound, &txn, SearchObserver::disabled());
     assert!(matches!(
         unbound_session
@@ -312,12 +286,12 @@ async fn session_contracts() {
             .unwrap(),
     );
     let expected_dimension = VectorDimension::try_new(3).unwrap();
-    let unbound = VectorIndex::<UnboundSearchDistance>::new(index.name());
+    let unbound = VectorIndex::<UnboundDistance>::new(index.name());
     assert!(matches!(
         unbound
             .search_layer0_with_simhash::<true, false>(
                 &txn,
-                &Item::<UnboundSearchDistance>::new(vec![1.0, 0.0, 0.0]),
+                &Item::<UnboundDistance>::new(vec![1.0, 0.0, 0.0]),
                 &query_simhash,
                 expected_dimension,
                 entry,

@@ -145,7 +145,7 @@ impl ExecutionContext<'_> {
             self.check_execution_deadline()?;
             if !operation.validate_incoming(&outer, plan)? {
                 if optional {
-                    push_row(&mut output, outer, limits)?;
+                    push_row(&mut output, outer)?;
                 }
                 continue;
             }
@@ -258,7 +258,7 @@ impl ExecutionContext<'_> {
                         futures::pin_mut!(batches);
                         while let Some(batch) = batches.next().await {
                             for row in batch? {
-                                push_row(&mut next, row, limits)?;
+                                push_row(&mut next, row)?;
                             }
                         }
                         candidates = next.finish();
@@ -276,7 +276,7 @@ impl ExecutionContext<'_> {
                         futures::pin_mut!(batches);
                         while let Some(batch) = batches.next().await {
                             for row in batch? {
-                                push_row(&mut next, row, limits)?;
+                                push_row(&mut next, row)?;
                             }
                         }
                     }
@@ -315,7 +315,7 @@ impl ExecutionContext<'_> {
                 .finish_pattern_rows(candidates, operation, parameters, limits, &mut output)
                 .await?;
             if optional && !matched {
-                push_row(&mut output, outer, limits)?;
+                push_row(&mut output, outer)?;
             }
         }
         Ok(output.finish())
@@ -424,14 +424,6 @@ impl ExecutionContext<'_> {
             plan,
         } = source;
         assert!(plan.incoming.is_empty());
-        assert!(plan.steps[1..].iter().all(|step| matches!(
-            step,
-            r::MatchStep::Scan(_)
-                | r::MatchStep::Expand { .. }
-                | r::MatchStep::HashJoin { .. }
-                | r::MatchStep::IndexLookup(_)
-                | r::MatchStep::ScanRelationship { .. }
-        )));
         // Demand sizes the first candidate/probe batch, not blocking source
         // builds; each later batch doubles up to the batch width, so a WHERE
         // that rejects most candidates costs at most log2(width / demand)

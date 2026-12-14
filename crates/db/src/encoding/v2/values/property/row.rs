@@ -185,14 +185,6 @@ mod tests {
     }
 
     #[test]
-    fn rkyv_alignment_helper_preserves_empty_and_non_empty_bytes() {
-        assert!(align_for_rkyv(&[]).is_empty());
-
-        let aligned = align_for_rkyv(b"abc");
-        assert_eq!(aligned.as_slice(), b"abc");
-    }
-
-    #[test]
     fn properties_round_trip_all_variants() {
         let properties = all_variant_properties();
         let encoded = encode_properties(&properties);

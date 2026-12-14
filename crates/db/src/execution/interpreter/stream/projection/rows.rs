@@ -140,9 +140,12 @@ impl<'db> ExecutionContext<'db> {
                 self.check_execution_deadline()?;
                 let object = match selection {
                     ir::PropertySelection::All => {
-                        let mut object = helpers::properties_to_object(
-                            resolver.row_properties(row, last_use).await?,
-                        );
+                        let mut object = resolver
+                            .row_properties(row, last_use)
+                            .await?
+                            .into_iter()
+                            .map(|property| (property.name, property.value))
+                            .collect::<BTreeMap<_, _>>();
                         if let Some(element) = row.current.as_ref() {
                             object.insert(
                                 "$id".to_string(),
@@ -272,7 +275,8 @@ impl<'db> ExecutionContext<'db> {
     }
 
     async fn project_labels(&self, rows: &[ExecutionRow]) -> Result<ExecutionValue> {
-        let label = helpers::label_property_name();
+        let label =
+            ir::NonEmptyString::new("$label").expect("label virtual property name is non-empty");
         let mut scalars = Vec::new();
         for batch in rows.chunks(RECORD_BATCH_ROWS) {
             let mut resolver = eval::RowValueResolver::new(self);
@@ -317,8 +321,12 @@ impl<'db> ExecutionContext<'db> {
                 let Some((from, to)) = resolver.edge_endpoints(*edge_id).await? else {
                     continue;
                 };
-                let mut object =
-                    helpers::properties_to_object(resolver.row_properties(row, last_use).await?);
+                let mut object = resolver
+                    .row_properties(row, last_use)
+                    .await?
+                    .into_iter()
+                    .map(|property| (property.name, property.value))
+                    .collect::<BTreeMap<_, _>>();
                 object.insert(
                     "$id".to_string(),
                     DbPropertyValue::I64((*edge_id).try_into().unwrap_or(i64::MAX)),

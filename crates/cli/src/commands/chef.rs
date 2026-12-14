@@ -7,8 +7,6 @@ use crate::InitTarget;
 use eyre::{eyre, Result};
 use helix_metrics::cli::{ChefEvent, ChefPhase, ChefSetupMode, EventOutcome};
 use serde_json::{json, Value};
-#[cfg(test)]
-use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,12 +15,6 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_PROJECT_DIR: &str = "my-first-helix-project";
 const INSTANCE_NAME: &str = "dev";
-#[cfg(test)]
-const CHEF_SNAPSHOT_MAX_FILES: usize = 2_000;
-#[cfg(test)]
-const CHEF_SNAPSHOT_MAX_FILE_BYTES: u64 = 1024 * 1024;
-#[cfg(test)]
-const CHEF_SNAPSHOT_MAX_TOTAL_BYTES: u64 = 25 * 1024 * 1024;
 
 const DEFAULT_PROJECT_SPEC: &str = r#"You are building a **Personal CRM** as your default MVP because the user did not specify their own intent. Build exactly this — no extra features.
 
@@ -2127,206 +2119,6 @@ fn try_open_frontend(project_dir: &Path) {
 }
 
 #[cfg(test)]
-#[derive(Debug, serde::Serialize)]
-struct ChefSnapshotFile {
-    path: String,
-    size_bytes: u64,
-    sha256: String,
-}
-
-#[cfg(test)]
-#[derive(Debug, serde::Serialize)]
-struct ChefSkippedFile {
-    path: String,
-    reason: String,
-}
-
-#[cfg(test)]
-fn collect_project_snapshot_text(
-    root: &Path,
-) -> Result<(String, Vec<ChefSnapshotFile>, Vec<ChefSkippedFile>)> {
-    fn walk(
-        root: &Path,
-        dir: &Path,
-        out: &mut String,
-        files: &mut Vec<ChefSnapshotFile>,
-        skipped: &mut Vec<ChefSkippedFile>,
-        total_bytes: &mut u64,
-    ) -> Result<()> {
-        let mut entries = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by_key(|entry| entry.path());
-
-        for entry in entries {
-            let path = entry.path();
-            let relative = path
-                .strip_prefix(root)
-                .map_err(|_| eyre!("Failed to compute relative path for {}", path.display()))?;
-            let normalized = relative.to_string_lossy().replace('\\', "/");
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("");
-
-            if path.is_dir() {
-                if should_skip_snapshot_dir(name) {
-                    skipped.push(ChefSkippedFile {
-                        path: normalized,
-                        reason: "excluded directory".to_string(),
-                    });
-                    continue;
-                }
-                walk(root, &path, out, files, skipped, total_bytes)?;
-                continue;
-            }
-
-            if normalized.is_empty() || normalized.contains("../") || normalized.starts_with('/') {
-                skipped.push(ChefSkippedFile {
-                    path: normalized,
-                    reason: "unsafe path".to_string(),
-                });
-                continue;
-            }
-            if should_skip_snapshot_file(&normalized, name) {
-                skipped.push(ChefSkippedFile {
-                    path: normalized,
-                    reason: "excluded file".to_string(),
-                });
-                continue;
-            }
-            if files.len() >= CHEF_SNAPSHOT_MAX_FILES {
-                skipped.push(ChefSkippedFile {
-                    path: normalized,
-                    reason: "file limit reached".to_string(),
-                });
-                continue;
-            }
-
-            let metadata = fs::metadata(&path)?;
-            if metadata.len() > CHEF_SNAPSHOT_MAX_FILE_BYTES {
-                skipped.push(ChefSkippedFile {
-                    path: normalized,
-                    reason: "file too large".to_string(),
-                });
-                continue;
-            }
-            if *total_bytes + metadata.len() > CHEF_SNAPSHOT_MAX_TOTAL_BYTES {
-                skipped.push(ChefSkippedFile {
-                    path: normalized,
-                    reason: "snapshot size limit reached".to_string(),
-                });
-                continue;
-            }
-
-            let bytes = fs::read(&path)?;
-            let Ok(content) = String::from_utf8(bytes.clone()) else {
-                skipped.push(ChefSkippedFile {
-                    path: normalized,
-                    reason: "non-utf8 file".to_string(),
-                });
-                continue;
-            };
-            if content_looks_sensitive(&content) {
-                skipped.push(ChefSkippedFile {
-                    path: normalized,
-                    reason: "possible secret content".to_string(),
-                });
-                continue;
-            }
-
-            let sha256 = format!("{:x}", Sha256::digest(&bytes));
-            out.push_str("\n===== BEGIN FILE ");
-            out.push_str(&normalized);
-            out.push_str(" =====\n");
-            out.push_str("sha256: ");
-            out.push_str(&sha256);
-            out.push('\n');
-            out.push_str("bytes: ");
-            out.push_str(&bytes.len().to_string());
-            out.push_str("\n\n");
-            out.push_str(&content);
-            if !content.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push_str("===== END FILE ");
-            out.push_str(&normalized);
-            out.push_str(" =====\n");
-
-            *total_bytes += metadata.len();
-            files.push(ChefSnapshotFile {
-                path: normalized,
-                size_bytes: metadata.len(),
-                sha256,
-            });
-        }
-
-        Ok(())
-    }
-
-    let mut text = String::from(
-        "# Helix Chef Project Snapshot\n\nThis is an inert text rendering of selected project files.\n",
-    );
-    let mut files = Vec::new();
-    let mut skipped = Vec::new();
-    let mut total_bytes = 0;
-    walk(
-        root,
-        root,
-        &mut text,
-        &mut files,
-        &mut skipped,
-        &mut total_bytes,
-    )?;
-    Ok((text, files, skipped))
-}
-
-#[cfg(test)]
-fn should_skip_snapshot_dir(name: &str) -> bool {
-    matches!(
-        name,
-        ".git"
-            | ".helix"
-            | "node_modules"
-            | ".next"
-            | "target"
-            | "dist"
-            | "build"
-            | "coverage"
-            | ".turbo"
-            | ".cache"
-    )
-}
-
-#[cfg(test)]
-fn should_skip_snapshot_file(normalized_path: &str, name: &str) -> bool {
-    let path = normalized_path.to_ascii_lowercase();
-    let name = name.to_ascii_lowercase();
-    name == ".env"
-        || name.starts_with(".env.")
-        || name.ends_with(".log")
-        || name.ends_with(".pem")
-        || name.ends_with(".key")
-        || name.ends_with(".p12")
-        || name.ends_with(".sqlite")
-        || name.ends_with(".sqlite3")
-        || name.ends_with(".db")
-        || path.contains("credentials")
-        || path.contains("secret")
-}
-
-#[cfg(test)]
-fn content_looks_sensitive(content: &str) -> bool {
-    let lower = content.to_ascii_lowercase();
-    lower.contains("-----begin ") && lower.contains(" private key-----")
-        || lower.contains("aws_secret_access_key")
-        || lower.contains("github_token=")
-        || lower.contains("api_key=")
-        || lower.contains("secret_key=")
-        || lower.contains("access_token=")
-        || lower.contains("sk-ant-")
-        || lower.contains("sk-proj-")
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::future::Future;
@@ -2497,40 +2289,6 @@ mod tests {
     }
 
     #[test]
-    fn project_snapshot_excludes_dependencies_and_secrets() {
-        let dir = env::temp_dir().join(format!(
-            "helix-chef-test-snapshot-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(dir.join("src")).unwrap();
-        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
-
-        fs::write(dir.join("src/app.ts"), "export const ok = true;\n").unwrap();
-        fs::write(dir.join(".env"), "API_KEY=secret\n").unwrap();
-        fs::write(
-            dir.join("node_modules/pkg/index.js"),
-            "module.exports = {}\n",
-        )
-        .unwrap();
-        fs::write(dir.join("src/token.ts"), "const value = 'sk-ant-test';\n").unwrap();
-
-        let (snapshot, files, skipped) = collect_project_snapshot_text(&dir).unwrap();
-
-        assert!(snapshot.contains("src/app.ts"));
-        assert!(!snapshot.contains("node_modules/pkg/index.js"));
-        assert!(!snapshot.contains("sk-ant-test"));
-        assert_eq!(files.len(), 1);
-        assert!(skipped.iter().any(|file| file.path == ".env"));
-        assert!(skipped.iter().any(|file| file.path == "node_modules"));
-        assert!(skipped.iter().any(|file| file.path == "src/token.ts"));
-
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn file_writers_report_filesystem_failures_without_partial_outputs() {
         let root = tempdir().unwrap();
         let not_a_directory = root.path().join("file");
@@ -2552,31 +2310,6 @@ mod tests {
             fs::read_to_string(root.path().join("examples")).unwrap(),
             "occupied"
         );
-    }
-
-    #[test]
-    fn project_snapshot_covers_binary_large_missing_and_normal_files() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("ok.txt"), "hello").unwrap();
-        fs::write(root.path().join("binary.bin"), [0xff, 0xfe]).unwrap();
-        fs::write(
-            root.path().join("large.txt"),
-            vec![b'x'; CHEF_SNAPSHOT_MAX_FILE_BYTES as usize + 1],
-        )
-        .unwrap();
-
-        let (snapshot, files, skipped) = collect_project_snapshot_text(root.path()).unwrap();
-        assert!(snapshot.contains("ok.txt"));
-        assert_eq!(files.len(), 1);
-        assert!(skipped
-            .iter()
-            .any(|file| { file.path == "binary.bin" && file.reason == "non-utf8 file" }));
-        assert!(skipped
-            .iter()
-            .any(|file| file.path == "large.txt" && file.reason == "file too large"));
-
-        let missing = root.path().join("missing");
-        assert!(collect_project_snapshot_text(&missing).is_err());
     }
 
     #[test]
@@ -2905,44 +2638,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_claude_event_assistant_with_tool_use() {
-        let line = r#"{
-            "type": "assistant",
-            "message": {
-                "content": [
-                    {"type": "tool_use", "name": "Edit", "input": {"file_path": "examples/seed.json"}}
-                ]
-            }
-        }"#;
-        let event: ClaudeEvent = serde_json::from_str(line).unwrap();
-        let rendered = format_claude_event(&event);
-        assert_eq!(rendered, vec!["✎ Editing examples/seed.json"]);
-    }
-
-    #[test]
-    fn parse_claude_event_user_with_tool_error() {
-        let line = r#"{
-            "type": "user",
-            "message": {
-                "content": [
-                    {"type": "tool_result", "is_error": true}
-                ]
-            }
-        }"#;
-        let event: ClaudeEvent = serde_json::from_str(line).unwrap();
-        let rendered = format_claude_event(&event);
-        assert_eq!(rendered, vec!["✗ tool error"]);
-    }
-
-    #[test]
-    fn parse_claude_event_system_api_retry() {
-        let line = r#"{"type": "system", "subtype": "api_retry"}"#;
-        let event: ClaudeEvent = serde_json::from_str(line).unwrap();
-        let rendered = format_claude_event(&event);
-        assert_eq!(rendered, vec!["⟳ Retrying API call..."]);
-    }
-
-    #[test]
     fn parse_claude_event_unknown_type_falls_through() {
         let line = r#"{"type": "stream_event", "event": {"type": "message_start"}}"#;
         let event: ClaudeEvent = serde_json::from_str(line).unwrap();
@@ -3006,16 +2701,6 @@ mod tests {
             result: None,
         };
         assert_eq!(format_result_stats(&result), "(1.5s)");
-    }
-
-    #[test]
-    fn parse_result_event_captures_result_text() {
-        let line = r####"{"type": "result", "is_error": false, "duration_ms": 1000, "result": "### What you built\nA recipe library MVP."}"####;
-        let result: ResultEvent = serde_json::from_str(line).unwrap();
-        assert_eq!(
-            result.result.as_deref(),
-            Some("### What you built\nA recipe library MVP.")
-        );
     }
 
     #[test]

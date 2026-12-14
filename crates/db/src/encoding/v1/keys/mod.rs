@@ -2,17 +2,6 @@
 
 #![allow(deprecated, unused_imports)]
 
-#[deprecated(note = "use encoding::v2::keys::metadata")]
-pub(crate) mod metadata {
-    #[deprecated(note = "use encoding::v2::keys::metadata")]
-    pub(crate) use crate::encoding::v2::keys::metadata::*;
-    #[deprecated(note = "use encoding::v2::legacy::index_catalog::catalog_scan_prefix")]
-    pub(crate) use crate::encoding::v2::legacy::index_catalog::catalog_scan_prefix as dynamic_index_prefix_scoped;
-    #[cfg(test)]
-    #[deprecated(note = "use encoding::v2::legacy::index_catalog::catalog_storage_key")]
-    pub(crate) use crate::encoding::v2::legacy::index_catalog::catalog_storage_key as dynamic_index_storage_key_scoped;
-}
-
 #[deprecated(note = "use encoding::v2::keys::scope")]
 pub mod tenant {
     #[deprecated(note = "use encoding::v2::keys::scope")]
@@ -31,11 +20,8 @@ pub(crate) mod vectors {
 
 #[deprecated(note = "use encoding::v2::keys")]
 pub(crate) use crate::encoding::v2::keys::{
-    AdjacencyKey, DataKey, DataKey as Key, DataKeyKind, EdgeEndpointsKey, EdgePairIndexKey,
-    EdgePropertyByIdKey, GlobalKeyKind, KeyPrefix, MetadataKey, NodePropertyKey, ID_LEN,
-    PREFIX_LEN,
+    AdjacencyKey, DataKey as Key, DataKeyKind, EdgeEndpointsKey, EdgePairIndexKey,
+    EdgePropertyByIdKey, KeyPrefix, MetadataKey, NodePropertyKey,
 };
-#[deprecated(note = "use encoding::v2::keys")]
-pub use crate::encoding::v2::keys::{EdgeId, NodeId};
 #[deprecated(note = "use encoding::v2::legacy::edge_property_pair::LegacyEdgePropertyPairKey")]
 pub(crate) use crate::encoding::v2::legacy::edge_property_pair::LegacyEdgePropertyPairKey as EdgePropertyPairKey;

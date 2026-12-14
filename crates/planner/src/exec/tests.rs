@@ -115,6 +115,24 @@ pub(super) fn executable(
     )
 }
 
+/// Lower one selected standalone alternative with no upstream dependencies.
+fn lower_alternative(
+    source: &logical::LogicalExpr,
+    alternative: &physical::PhysicalAlternative,
+    profile: &cost::StorageCostProfile,
+    output: ir::BatchOutputPlan,
+    condition: ExecCondition,
+) -> Result<ExecutableSubplan, ExecPlanError> {
+    selected::lowering::lower_selected_executable_alternative(
+        source,
+        alternative,
+        profile,
+        Vec::new(),
+        output,
+        condition,
+    )
+}
+
 fn node_access_expr(plan: ir::NodeAccessPlan) -> logical::LogicalExpr {
     logical::LogicalExpr::AccessPath(logical::AccessPath::Node(logical::NodeAccessPath::new(
         ir::NodeAccessSourcePlan::new(plan).unwrap(),
@@ -381,6 +399,62 @@ fn selected_mutation_alternative(
         selected_barrier_delivered_properties(),
         profile.barrier(),
     )
+}
+
+fn project_delivered_properties(
+    input: properties::DeliveredProperties,
+    projection: &ir::ProjectionPlan,
+) -> properties::DeliveredProperties {
+    match projection {
+        ir::ProjectionPlan::Exists => properties::DeliveredProperties {
+            cardinality: properties::CardinalityBounds::exact(1),
+            materialization: properties::Materialization::Materialized,
+            effect: input.effect,
+            ..properties::DeliveredProperties::default()
+        },
+        ir::ProjectionPlan::Id
+        | ir::ProjectionPlan::Label
+        | ir::ProjectionPlan::Values(_)
+        | ir::ProjectionPlan::ValueMap(_)
+        | ir::ProjectionPlan::Project(_)
+        | ir::ProjectionPlan::ProjectBindings { .. }
+        | ir::ProjectionPlan::EdgeProperties => properties::DeliveredProperties {
+            element: None,
+            ..input
+        },
+    }
+}
+
+fn aggregate_delivered_properties(
+    input: properties::DeliveredProperties,
+    _aggregate: &ir::AggregatePlan,
+) -> properties::DeliveredProperties {
+    properties::DeliveredProperties {
+        element: None,
+        materialization: properties::Materialization::Materialized,
+        effect: input.effect,
+        ..properties::DeliveredProperties::default()
+    }
+}
+
+fn selected_stream_reserved_delivered_properties(
+    delivered: properties::DeliveredProperties,
+    op: &ir::ReservedOp,
+) -> properties::DeliveredProperties {
+    match op {
+        ir::ReservedOp::Fold => properties::DeliveredProperties {
+            cardinality: properties::CardinalityBounds::zero_to(Some(1)),
+            materialization: properties::Materialization::Materialized,
+            ..delivered
+        },
+        ir::ReservedOp::Unfold
+        | ir::ReservedOp::Path
+        | ir::ReservedOp::SimplePath
+        | ir::ReservedOp::WithSack(_)
+        | ir::ReservedOp::SackSet(_)
+        | ir::ReservedOp::SackAdd(_)
+        | ir::ReservedOp::SackGet => delivered,
+    }
 }
 
 mod costs;

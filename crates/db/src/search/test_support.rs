@@ -77,6 +77,18 @@ pub(crate) fn make_text_index_version_counter_key(index_name: &str) -> Bytes {
     super::key_metadata::version_counter_key(DataScope::LegacyUnscoped, index_name)
 }
 
+/// Stages one node's retired hash-keyed label row, the `$label` equality row
+/// of a store before label identity, for fixtures of such stores.
+pub(crate) fn add_to_legacy_node_label_index_scoped(
+    txn: &DbTransaction,
+    label: &str,
+    node_id: NodeId,
+    tenant_scope: DataScope,
+) -> Result<(), HelixDbError> {
+    let key = super::hash_label_key(tenant_scope, super::HashLabelRow::Node(label));
+    super::stage_shared_bitmap_membership(txn, &key, node_id, true)
+}
+
 /// Encode a RoaringTreemap to bytes
 pub(crate) fn encode_roaring_treemap(bitmap: &RoaringTreemap) -> Bytes {
     SecondaryEqualityValue::encode_ids(bitmap)

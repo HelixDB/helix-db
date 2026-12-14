@@ -60,11 +60,6 @@ impl ExecNodeNonUniqueEqualityIndex {
     pub const fn metadata(&self) -> &catalog::NodeEqualityIndexMeta {
         &self.0
     }
-
-    /// Consume the wrapper.
-    pub fn into_metadata(self) -> catalog::NodeEqualityIndexMeta {
-        self.0
-    }
 }
 
 impl TryFrom<catalog::NodeEqualityIndexMeta> for ExecNodeNonUniqueEqualityIndex {
@@ -100,11 +95,6 @@ impl ExecNodeUniqueEqualityIndex {
     /// Borrow the validated catalog metadata.
     pub const fn metadata(&self) -> &catalog::NodeEqualityIndexMeta {
         &self.0
-    }
-
-    /// Consume the wrapper.
-    pub fn into_metadata(self) -> catalog::NodeEqualityIndexMeta {
-        self.0
     }
 }
 
@@ -155,11 +145,6 @@ impl ExecEdgeNonUniqueEqualityIndex {
     /// Borrow the validated catalog metadata.
     pub const fn metadata(&self) -> &catalog::EdgeEqualityIndexMeta {
         &self.0
-    }
-
-    /// Consume the wrapper.
-    pub fn into_metadata(self) -> catalog::EdgeEqualityIndexMeta {
-        self.0
     }
 }
 
@@ -212,11 +197,6 @@ impl ExecEdgeUniqueEqualityIndex {
     pub const fn metadata(&self) -> &catalog::EdgeEqualityIndexMeta {
         &self.0
     }
-
-    /// Consume the wrapper.
-    pub fn into_metadata(self) -> catalog::EdgeEqualityIndexMeta {
-        self.0
-    }
 }
 
 impl TryFrom<catalog::EdgeEqualityIndexMeta> for ExecEdgeUniqueEqualityIndex {
@@ -252,11 +232,6 @@ impl ExecIndexedEqualityValue {
     /// Borrow the validated literal.
     pub const fn literal(&self) -> &ir::SecondaryIndexLiteral {
         &self.0
-    }
-
-    /// Consume the wrapper.
-    pub fn into_literal(self) -> ir::SecondaryIndexLiteral {
-        self.0
     }
 }
 
@@ -496,19 +471,6 @@ impl ExecCountWindowPlan {
     pub fn then_range(self, start: ExecUsizeExpr, end: ExecUsizeExpr) -> Self {
         self.then_skip(start.clone())
             .then_limit(ExecUsizeExpr::saturating_sub(end, start))
-    }
-
-    /// Evaluate the final cardinality for an already-computed source count.
-    pub fn apply<E>(
-        &self,
-        cardinality: usize,
-        resolve: &mut impl FnMut(&ir::NonEmptyString) -> Result<usize, E>,
-    ) -> Result<usize, E> {
-        let after_skip = cardinality.saturating_sub(self.skip.evaluate(resolve)?);
-        match &self.take {
-            ExecCountTake::All => Ok(after_skip),
-            ExecCountTake::AtMost(take) => Ok(after_skip.min(take.evaluate(resolve)?)),
-        }
     }
 }
 
@@ -1568,6 +1530,19 @@ mod tests {
         ExecUsizeExpr::Literal(value)
     }
 
+    /// The final cardinality a window leaves of an already-computed source count.
+    fn apply<E>(
+        window: &ExecCountWindowPlan,
+        cardinality: usize,
+        resolve: &mut impl FnMut(&ir::NonEmptyString) -> Result<usize, E>,
+    ) -> Result<usize, E> {
+        let after_skip = cardinality.saturating_sub(window.skip.evaluate(resolve)?);
+        match &window.take {
+            ExecCountTake::All => Ok(after_skip),
+            ExecCountTake::AtMost(take) => Ok(after_skip.min(take.evaluate(resolve)?)),
+        }
+    }
+
     fn indexed(value: &str) -> ExecIndexedEqualityValue {
         ExecIndexedEqualityValue::try_from(
             ir::SecondaryIndexLiteral::new(PropertyValue::from(value)).unwrap(),
@@ -2021,8 +1996,8 @@ mod tests {
 
         assert_eq!(window.skip, literal(105));
         assert_eq!(window.take, ExecCountTake::AtMost(literal(3)));
-        assert_eq!(window.apply(200, &mut resolve), Ok(3));
-        assert_eq!(window.apply(104, &mut resolve), Ok(0));
+        assert_eq!(apply(&window, 200, &mut resolve), Ok(3));
+        assert_eq!(apply(&window, 104, &mut resolve), Ok(0));
     }
 
     #[test]
@@ -2034,7 +2009,7 @@ mod tests {
 
         assert_eq!(limited.skip, literal(4));
         assert_eq!(limited.take, ExecCountTake::AtMost(literal(0)));
-        assert_eq!(limited.apply(usize::MAX, &mut resolve), Ok(0));
+        assert_eq!(apply(&limited, usize::MAX, &mut resolve), Ok(0));
     }
 
     #[derive(Debug, Clone)]
@@ -2086,7 +2061,7 @@ mod tests {
 
             let mut resolve = |_name: &ir::NonEmptyString| -> Result<usize, ()> { Ok(0) };
             prop_assert_eq!(resolve(&name("unused")), Ok(0));
-            prop_assert_eq!(plan.apply(input_len, &mut resolve), Ok(oracle_len));
+            prop_assert_eq!(apply(&plan, input_len, &mut resolve), Ok(oracle_len));
         }
     }
 
@@ -2265,44 +2240,24 @@ mod tests {
             non_unique.metadata().index_id.as_ref(),
             "node_eq:User:status"
         );
-        assert_eq!(
-            non_unique.into_metadata().uniqueness,
-            catalog::IndexUniqueness::NonUnique
-        );
 
         let (lookup, _) = unique_parts();
         assert_eq!(
             lookup.index.metadata().uniqueness,
             catalog::IndexUniqueness::Unique
         );
-        assert_eq!(
-            lookup.index.into_metadata().uniqueness,
-            catalog::IndexUniqueness::Unique
-        );
 
         let edge = edge_index();
         assert_eq!(edge.metadata().index_id.as_ref(), "edge_eq:LIKES:status");
-        assert_eq!(
-            edge.into_metadata().index_id.as_ref(),
-            "edge_eq:LIKES:status"
-        );
         let (edge_lookup, _) = edge_unique_parts();
         assert_eq!(
             edge_lookup.index.metadata().uniqueness,
             catalog::IndexUniqueness::Unique
         );
-        assert_eq!(
-            edge_lookup.index.into_metadata().index_id.as_ref(),
-            "edge_eq:PAID:event_id"
-        );
 
         let value = indexed("active");
         assert_eq!(
             value.literal().as_property_value(),
-            &PropertyValue::from("active")
-        );
-        assert_eq!(
-            value.into_literal().as_property_value(),
             &PropertyValue::from("active")
         );
 
@@ -2632,19 +2587,6 @@ mod tests {
         ] {
             let mut resolve = |_name: &ir::NonEmptyString| -> Result<usize, ()> { Err(()) };
             assert_eq!(expression.evaluate(&mut resolve), Err(()));
-        }
-        for window in [
-            ExecCountWindowPlan {
-                skip: ExecUsizeExpr::Param(name("missing")),
-                take: ExecCountTake::All,
-            },
-            ExecCountWindowPlan {
-                skip: literal(0),
-                take: ExecCountTake::AtMost(ExecUsizeExpr::Param(name("missing"))),
-            },
-        ] {
-            let mut resolve = |_name: &ir::NonEmptyString| -> Result<usize, ()> { Err(()) };
-            assert_eq!(window.apply(10, &mut resolve), Err(()));
         }
 
         let invalid_pair = || ExecCountCursorPlan::Union {

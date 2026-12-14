@@ -71,12 +71,6 @@ impl LegacyEdgePropertyPairKey {
     }
 }
 
-impl From<&LegacyEdgePropertyPairKey> for KeyPrefix {
-    fn from(_: &LegacyEdgePropertyPairKey) -> Self {
-        LegacyEdgePropertyPairKey::key_prefix()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

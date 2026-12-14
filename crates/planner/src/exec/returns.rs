@@ -400,20 +400,6 @@ mod tests {
         );
     }
 
-    /// The resolution this module used before indexing bindings: scan the
-    /// steps backwards per name. An oracle for the precedence rules only.
-    fn reverse_scan_shape(steps: &[ExecStep], name: &ir::NonEmptyString) -> Option<ReturnShape> {
-        steps.iter().rev().find_map(|step| {
-            if matches!(&step.output, ir::BatchOutputPlan::Bind(output) if output == name) {
-                return Some(step.inferred_return_shape());
-            }
-            match &step.op {
-                ExecOp::ForEach { body, .. } => reverse_scan_shape(body.steps(), name),
-                _ => None,
-            }
-        })
-    }
-
     #[test]
     fn indexed_bindings_resolve_as_the_reverse_scan_did() {
         let scalar = || {
@@ -445,36 +431,38 @@ mod tests {
         let bound = ir::BatchOutputPlan::Bind(name("result"));
         let cases = [
             // The last binding wins.
-            vec![scalar(), list()],
-            vec![list(), scalar()],
+            (vec![scalar(), list()], ReturnShape::List),
+            (vec![list(), scalar()], ReturnShape::Scalar),
             // A body's binding sits at its loop's position.
-            vec![foreach(scalar(), ir::BatchOutputPlan::Discard), list()],
-            vec![list(), foreach(scalar(), ir::BatchOutputPlan::Discard)],
+            (
+                vec![foreach(scalar(), ir::BatchOutputPlan::Discard), list()],
+                ReturnShape::List,
+            ),
+            (
+                vec![list(), foreach(scalar(), ir::BatchOutputPlan::Discard)],
+                ReturnShape::Scalar,
+            ),
             // A loop's own binding wins over its body's.
-            vec![foreach(scalar(), bound.clone())],
-            vec![
-                scalar(),
-                foreach(list(), ir::BatchOutputPlan::Discard),
-                scalar(),
-            ],
+            (vec![foreach(scalar(), bound.clone())], ReturnShape::List),
+            (
+                vec![
+                    scalar(),
+                    foreach(list(), ir::BatchOutputPlan::Discard),
+                    scalar(),
+                ],
+                ReturnShape::Scalar,
+            ),
         ];
         let requested = ir::ReturnPlan::Variables(
             ir::ReturnVariables::new(ir::AtLeast::from_one(name("result"))).unwrap(),
         );
-        for (index, steps) in cases.iter().enumerate() {
-            let expected = reverse_scan_shape(steps, &name("result")).expect("result is bound");
+        for (index, (steps, expected)) in cases.iter().enumerate() {
             let Ok(ExecutableReturns::Variables(resolved)) =
                 ExecutableReturns::resolve(&requested, steps)
             else {
                 panic!("case {index} resolves");
             };
-            assert_eq!(resolved.as_ref()[0].shape(), expected, "case {index}");
+            assert_eq!(resolved.as_ref()[0].shape(), *expected, "case {index}");
         }
-        // The cases above must exercise both shapes.
-        let shapes = cases
-            .iter()
-            .filter_map(|steps| reverse_scan_shape(steps, &name("result")))
-            .collect::<Vec<_>>();
-        assert!(shapes.contains(&ReturnShape::Scalar) && shapes.contains(&ReturnShape::List));
     }
 }

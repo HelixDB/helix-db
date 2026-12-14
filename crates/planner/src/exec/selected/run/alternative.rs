@@ -21,18 +21,6 @@ pub struct SelectedExecutableAlternativeRoot {
 }
 
 impl SelectedExecutableAlternativeRoot {
-    /// Build a selected ordinary alternative root after classifying its
-    /// logical/physical pair.
-    pub fn new(
-        source_expr: logical::LogicalExpr,
-        alternative: physical::PhysicalAlternative,
-        provenance: SelectedRootProvenance,
-    ) -> Result<Self, SelectedAlternativeConstructionError> {
-        let family =
-            SelectedExecutableAlternativeFamily::try_classify(&source_expr, &alternative.expr)?;
-        Self::new_classified(source_expr, alternative, provenance, family)
-    }
-
     pub(in crate::exec::selected) fn new_classified(
         source_expr: logical::LogicalExpr,
         alternative: physical::PhysicalAlternative,
@@ -51,11 +39,6 @@ impl SelectedExecutableAlternativeRoot {
         }
     }
 
-    /// Logical expression that produced the selected physical alternative.
-    pub const fn source_expr(&self) -> &logical::LogicalExpr {
-        &self.source_expr
-    }
-
     /// Classified ordinary executable family.
     #[cfg(test)]
     pub(crate) const fn family(&self) -> SelectedExecutableAlternativeFamily {
@@ -65,11 +48,6 @@ impl SelectedExecutableAlternativeRoot {
     /// How this selected root was produced.
     pub const fn provenance(&self) -> &SelectedRootProvenance {
         &self.provenance
-    }
-
-    /// Selected physical implementation.
-    pub const fn alternative(&self) -> &SelectedPhysicalPlan {
-        &self.alternative
     }
 
     pub(in crate::exec::selected) fn into_parts(

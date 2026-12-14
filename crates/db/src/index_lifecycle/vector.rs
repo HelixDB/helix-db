@@ -29,10 +29,6 @@ use super::{
 };
 
 mod driver;
-#[cfg(all(test, feature = "index-lifecycle-testing"))]
-pub(crate) use driver::publication_contract_tests::{
-    hold_planning_sessions, planning_session_lock_holders,
-};
 pub(crate) mod publication;
 #[cfg(test)]
 pub(crate) use driver::StatusGate;
@@ -73,16 +69,7 @@ struct VectorMutationTarget {
 #[derive(Debug, Clone)]
 enum VectorMutationMode {
     /// Planner-visible generation the queue worker publishes into.
-    Active(
-        #[cfg_attr(
-            not(test),
-            expect(
-                dead_code,
-                reason = "writes only queue work; tests publish through the handle directly"
-            )
-        )]
-        ActiveIndexHandle,
-    ),
+    Active,
     /// Hidden build, owned by this operation, that scans source rows; queued
     /// work waits for activation.
     Building(IndexOperationId),
@@ -115,7 +102,7 @@ impl VectorMutationSet {
             generation: target.generation,
             definition: &target.definition,
             build_operation: match &target.mode {
-                VectorMutationMode::Active(_) => None,
+                VectorMutationMode::Active => None,
                 VectorMutationMode::Building(operation_id) => Some(*operation_id),
             },
         })
@@ -157,7 +144,7 @@ impl VectorMutationSet {
             ));
         };
         let mode = match handle {
-            Some(handle) => VectorMutationMode::Active(handle.clone()),
+            Some(_) => VectorMutationMode::Active,
             None => {
                 let IndexStateV2::Building {
                     build_operation_id, ..
@@ -410,12 +397,7 @@ mod tests {
     }
 
     impl<'a> VectorEntityMutation<'a> {
-        const fn new(
-            _kind: IndexElementKind,
-            entity_id: u64,
-            before: &'a [Property],
-            after: &'a [Property],
-        ) -> Self {
+        const fn new(entity_id: u64, before: &'a [Property], after: &'a [Property]) -> Self {
             Self {
                 entity_id,
                 before,
@@ -431,6 +413,7 @@ mod tests {
         db: &Db,
         transaction: &DbTransaction,
         mutations: &VectorMutationSet,
+        handle: &ActiveIndexHandle,
         cache_writes: &VectorCacheWriteSet,
         entities: &[VectorEntityMutation<'_>],
     ) -> Result<()> {
@@ -444,7 +427,7 @@ mod tests {
             presearch_workers: None,
         };
         for target in &mutations.targets {
-            let VectorMutationMode::Active(handle) = &target.mode else {
+            let VectorMutationMode::Active = &target.mode else {
                 continue;
             };
             let mut effects = Vec::new();
@@ -547,7 +530,7 @@ mod tests {
                 index_id: record.index_id(),
                 generation: record.state().generation(),
                 definition,
-                mode: VectorMutationMode::Active(handle.clone()),
+                mode: VectorMutationMode::Active,
             },
             handle,
         )
@@ -652,13 +635,9 @@ mod tests {
             &db,
             &insert,
             &mutations,
+            &active,
             &cache_writes,
-            &[VectorEntityMutation::new(
-                IndexElementKind::Node,
-                9,
-                &[],
-                &properties,
-            )],
+            &[VectorEntityMutation::new(9, &[], &properties)],
         )
         .await
         .unwrap();
@@ -670,13 +649,9 @@ mod tests {
             &db,
             &delete,
             &mutations,
+            &active,
             &cache_writes,
-            &[VectorEntityMutation::new(
-                IndexElementKind::Node,
-                9,
-                &properties,
-                &[],
-            )],
+            &[VectorEntityMutation::new(9, &properties, &[])],
         )
         .await
         .unwrap();
@@ -924,11 +899,12 @@ mod tests {
             &db,
             &insert,
             &mutations,
+            &active,
             &cache_writes,
             &[
-                VectorEntityMutation::new(IndexElementKind::Node, 1, &[], &first),
-                VectorEntityMutation::new(IndexElementKind::Node, 2, &[], &second),
-                VectorEntityMutation::new(IndexElementKind::Node, 3, &[], &third),
+                VectorEntityMutation::new(1, &[], &first),
+                VectorEntityMutation::new(2, &[], &second),
+                VectorEntityMutation::new(3, &[], &third),
             ],
         )
         .await
@@ -941,10 +917,11 @@ mod tests {
             &db,
             &change,
             &mutations,
+            &active,
             &cache_writes,
             &[
-                VectorEntityMutation::new(IndexElementKind::Node, 1, &first, &replacement),
-                VectorEntityMutation::new(IndexElementKind::Node, 2, &second, &[]),
+                VectorEntityMutation::new(1, &first, &replacement),
+                VectorEntityMutation::new(2, &second, &[]),
             ],
         )
         .await
@@ -973,7 +950,7 @@ mod tests {
     async fn active_missing_property_delete_stages_no_partition_work() {
         let db = test_db("vector-active-missing-property-delete").await;
         let definition = validated_definition(Some("account_id"), VectorDistanceMetric::Euclidean);
-        let (target, _) = active_target(definition, VectorPhysicalLayout::Partitioned);
+        let (target, active) = active_target(definition, VectorPhysicalLayout::Partitioned);
         let properties = vec![
             property("$label", PropertyValue::String("Document".to_string())),
             property("account_id", PropertyValue::I64(7)),
@@ -993,13 +970,9 @@ mod tests {
             &db,
             &transaction,
             &mutations,
+            &active,
             &VectorCacheWriteSet::default(),
-            &[VectorEntityMutation::new(
-                IndexElementKind::Node,
-                9,
-                &properties,
-                &[],
-            )],
+            &[VectorEntityMutation::new(9, &properties, &[])],
         )
         .await
         .unwrap();
@@ -1024,7 +997,7 @@ mod tests {
     async fn active_tenant_removal_tolerates_a_missing_partition_mapping() {
         let db = test_db("vector-active-missing-tenant-mapping").await;
         let definition = validated_definition(Some("account_id"), VectorDistanceMetric::Euclidean);
-        let (target, _) = active_target(definition, VectorPhysicalLayout::Partitioned);
+        let (target, active) = active_target(definition, VectorPhysicalLayout::Partitioned);
         let index_id = target.index_id;
         let generation = target.generation;
         let mutations = VectorMutationSet {
@@ -1048,13 +1021,9 @@ mod tests {
             &db,
             &transaction,
             &mutations,
+            &active,
             &cache_writes,
-            &[VectorEntityMutation::new(
-                IndexElementKind::Node,
-                9,
-                &properties,
-                &[],
-            )],
+            &[VectorEntityMutation::new(9, &properties, &[])],
         )
         .await
         .expect("removal from an unmaterialized partition stages nothing");
@@ -1092,7 +1061,7 @@ mod tests {
         .await
         .unwrap();
         let definition = validated_definition(Some("account_id"), VectorDistanceMetric::Euclidean);
-        let (target, _) = active_target(definition, VectorPhysicalLayout::Partitioned);
+        let (target, active) = active_target(definition, VectorPhysicalLayout::Partitioned);
         let mutations = VectorMutationSet {
             targets: vec![target],
         };
@@ -1108,13 +1077,9 @@ mod tests {
                 &db,
                 &transaction,
                 &mutations,
+                &active,
                 &VectorCacheWriteSet::default(),
-                &[VectorEntityMutation::new(
-                    IndexElementKind::Node,
-                    9,
-                    &[],
-                    &properties
-                )],
+                &[VectorEntityMutation::new(9, &[], &properties)],
             )
             .await,
             Err(HelixDbError::IdentifierExhausted(
@@ -1130,7 +1095,7 @@ mod tests {
     async fn active_tenant_upsert_rejects_mistyped_partition_mapping() {
         let db = test_db("vector-active-mistyped-tenant-mapping").await;
         let definition = validated_definition(Some("account_id"), VectorDistanceMetric::Euclidean);
-        let (target, _) = active_target(definition, VectorPhysicalLayout::Partitioned);
+        let (target, active) = active_target(definition, VectorPhysicalLayout::Partitioned);
         let properties = vec![
             property("$label", PropertyValue::String("Document".to_string())),
             property("account_id", PropertyValue::I64(7)),
@@ -1170,13 +1135,9 @@ mod tests {
                 &db,
                 &transaction,
                 &mutations,
+                &active,
                 &VectorCacheWriteSet::default(),
-                &[VectorEntityMutation::new(
-                    IndexElementKind::Node,
-                    9,
-                    &[],
-                    &properties
-                )],
+                &[VectorEntityMutation::new(9, &[], &properties)],
             )
             .await,
             Err(HelixDbError::IndexCatalogCorruption(_))
@@ -1225,13 +1186,9 @@ mod tests {
                 &db,
                 &transaction,
                 &mutations,
+                &active,
                 &VectorCacheWriteSet::default(),
-                &[VectorEntityMutation::new(
-                    IndexElementKind::Node,
-                    9,
-                    &[],
-                    &properties
-                )],
+                &[VectorEntityMutation::new(9, &[], &properties)],
             )
             .await,
             Err(HelixDbError::IndexCatalogCorruption(reason)) if reason.contains("watermark")
@@ -1245,7 +1202,7 @@ mod tests {
     async fn active_tenant_move_rejects_mapping_without_physical_index() {
         let db = test_db("vector-active-tenant-missing-physical-index").await;
         let definition = validated_definition(Some("account_id"), VectorDistanceMetric::Euclidean);
-        let (target, _) = active_target(definition, VectorPhysicalLayout::Partitioned);
+        let (target, active) = active_target(definition, VectorPhysicalLayout::Partitioned);
         let properties = |tenant: i64| {
             vec![
                 property("$label", PropertyValue::String("Document".to_string())),
@@ -1281,13 +1238,9 @@ mod tests {
             &db,
             &transaction,
             &mutations,
+            &active,
             &VectorCacheWriteSet::default(),
-            &[VectorEntityMutation::new(
-                IndexElementKind::Node,
-                9,
-                &before,
-                &after
-            )],
+            &[VectorEntityMutation::new(9, &before, &after)],
         )
         .await
         .is_err());
@@ -1319,13 +1272,9 @@ mod tests {
             &db,
             &insert,
             &mutations,
+            &active,
             &cache_writes,
-            &[VectorEntityMutation::new(
-                IndexElementKind::Node,
-                19,
-                &[],
-                &first,
-            )],
+            &[VectorEntityMutation::new(19, &[], &first)],
         )
         .await
         .unwrap();
@@ -1361,13 +1310,9 @@ mod tests {
             &db,
             &update,
             &mutations,
+            &active,
             &cache_writes,
-            &[VectorEntityMutation::new(
-                IndexElementKind::Node,
-                19,
-                &first,
-                &second,
-            )],
+            &[VectorEntityMutation::new(19, &first, &second)],
         )
         .await
         .unwrap();
@@ -1521,12 +1466,11 @@ mod tests {
                 &db,
                 &insert,
                 &mutations,
+                &active,
                 &cache_writes,
                 &entities
                     .iter()
-                    .map(|(entity_id, after)| {
-                        VectorEntityMutation::new(IndexElementKind::Node, *entity_id, &[], after)
-                    })
+                    .map(|(entity_id, after)| VectorEntityMutation::new(*entity_id, &[], after))
                     .collect::<Vec<_>>(),
             )
             .await
@@ -1543,13 +1487,9 @@ mod tests {
             &db,
             &update,
             &mutations,
+            &active,
             &cache_writes,
-            &[VectorEntityMutation::new(
-                IndexElementKind::Node,
-                19,
-                &stale,
-                &moved,
-            )],
+            &[VectorEntityMutation::new(19, &stale, &moved)],
         )
         .await
         .unwrap();
@@ -1588,10 +1528,9 @@ mod tests {
             &db,
             &insert,
             &mutations,
+            &active,
             &insert_cache_writes,
-            &[41, 42].map(|entity_id| {
-                VectorEntityMutation::new(IndexElementKind::Node, entity_id, &[], &properties)
-            }),
+            &[41, 42].map(|entity_id| VectorEntityMutation::new(entity_id, &[], &properties)),
         )
         .await
         .unwrap();
@@ -1619,13 +1558,9 @@ mod tests {
             &db,
             &delete_non_last,
             &mutations,
+            &active,
             &VectorCacheWriteSet::default(),
-            &[VectorEntityMutation::new(
-                IndexElementKind::Node,
-                41,
-                &properties,
-                &[],
-            )],
+            &[VectorEntityMutation::new(41, &properties, &[])],
         )
         .await
         .unwrap();
@@ -1654,13 +1589,9 @@ mod tests {
             &db,
             &delete_last,
             &mutations,
+            &active,
             &VectorCacheWriteSet::default(),
-            &[VectorEntityMutation::new(
-                IndexElementKind::Node,
-                42,
-                &properties,
-                &[],
-            )],
+            &[VectorEntityMutation::new(42, &properties, &[])],
         )
         .await
         .unwrap();
@@ -1696,13 +1627,9 @@ mod tests {
             &db,
             &reinsert,
             &mutations,
+            &active,
             &VectorCacheWriteSet::default(),
-            &[VectorEntityMutation::new(
-                IndexElementKind::Node,
-                43,
-                &[],
-                &properties,
-            )],
+            &[VectorEntityMutation::new(43, &[], &properties)],
         )
         .await
         .unwrap();
@@ -1752,13 +1679,9 @@ mod tests {
             &db,
             &insert,
             &mutations,
+            &active,
             &VectorCacheWriteSet::default(),
-            &[VectorEntityMutation::new(
-                IndexElementKind::Node,
-                51,
-                &[],
-                &properties,
-            )],
+            &[VectorEntityMutation::new(51, &[], &properties)],
         )
         .await
         .unwrap();
@@ -1801,13 +1724,9 @@ mod tests {
             &db,
             &delete,
             &mutations,
+            &active,
             &VectorCacheWriteSet::default(),
-            &[VectorEntityMutation::new(
-                IndexElementKind::Node,
-                51,
-                &properties,
-                &[],
-            )],
+            &[VectorEntityMutation::new(51, &properties, &[])],
         )
         .await
         .unwrap_err();
@@ -1853,13 +1772,9 @@ mod tests {
             &db,
             &seed,
             &mutations,
+            &active,
             &VectorCacheWriteSet::default(),
-            &[VectorEntityMutation::new(
-                IndexElementKind::Node,
-                61,
-                &[],
-                &properties,
-            )],
+            &[VectorEntityMutation::new(61, &[], &properties)],
         )
         .await
         .unwrap();
@@ -1881,13 +1796,9 @@ mod tests {
             &db,
             &delete,
             &mutations,
+            &active,
             &VectorCacheWriteSet::default(),
-            &[VectorEntityMutation::new(
-                IndexElementKind::Node,
-                61,
-                &properties,
-                &[],
-            )],
+            &[VectorEntityMutation::new(61, &properties, &[])],
         )
         .await
         .unwrap();
@@ -1896,13 +1807,9 @@ mod tests {
             &db,
             &racing_insert,
             &mutations,
+            &active,
             &VectorCacheWriteSet::default(),
-            &[VectorEntityMutation::new(
-                IndexElementKind::Node,
-                62,
-                &[],
-                &properties,
-            )],
+            &[VectorEntityMutation::new(62, &[], &properties)],
         )
         .await
         .unwrap();
@@ -1916,13 +1823,9 @@ mod tests {
             &db,
             &retry,
             &mutations,
+            &active,
             &VectorCacheWriteSet::default(),
-            &[VectorEntityMutation::new(
-                IndexElementKind::Node,
-                62,
-                &[],
-                &properties,
-            )],
+            &[VectorEntityMutation::new(62, &[], &properties)],
         )
         .await
         .unwrap();

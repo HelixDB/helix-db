@@ -55,7 +55,7 @@
 mod collect;
 mod lifecycle;
 #[cfg(test)]
-pub(in crate::execution::interpreter) mod memory;
+mod memory;
 #[cfg(test)]
 mod tests;
 
@@ -968,7 +968,7 @@ async fn read_terms(
                 let searcher = split.searcher();
                 let fields = SubstringSplitFields::of(searcher.schema(), scheme)?;
                 split.warm(&tree.grams().into_iter().collect()).await?;
-                let terms = super::run_blocking(&control, move |probe| {
+                let terms = crate::execution_control::run_blocking(&control, move |probe| {
                     probe.check()?;
                     collect::term_pass(&searcher, fields, &tree)
                 })
@@ -1022,7 +1022,7 @@ async fn read_postings(
             let budget = ctx.row_memory.clone();
             Some(
                 async move {
-                    super::run_blocking(&control, move |probe| {
+                    crate::execution_control::run_blocking(&control, move |probe| {
                         probe.check()?;
                         collect::postings_pass(
                             &split.searcher(),

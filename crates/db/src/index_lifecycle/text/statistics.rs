@@ -1109,7 +1109,7 @@ fn scoped_key(scope: DataScope, key: index_keys::ScopedKey) -> Bytes {
 }
 
 /// Decodes one corpus-statistics value without accepting another work kind.
-pub(super) fn decode_corpus(value: &[u8]) -> Result<work::TextCorpusStatisticsValue> {
+fn decode_corpus(value: &[u8]) -> Result<work::TextCorpusStatisticsValue> {
     let statistics = index_values::decode_corpus_statistics(value)?;
     Ok(statistics)
 }
@@ -1120,7 +1120,7 @@ fn decode_term(value: &[u8]) -> Result<work::TextTermStatisticsValue> {
 }
 
 /// Cross-checks corpus-statistics value ownership against its typed key.
-pub(super) fn validate_corpus_owner(
+fn validate_corpus_owner(
     statistics: &work::TextCorpusStatisticsValue,
     index_id: index_lifecycle::IndexId,
     generation: index_lifecycle::IndexGenerationId,

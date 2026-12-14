@@ -134,7 +134,7 @@ fn scoped_input_mutations_reject_source_only_and_invalid_payloads() {
             NativeAstScope::QueryRoot,
         )
         .unwrap(),
-        InputMutationRoot::SourceOnly
+        InputMutationRoot::NotMutation
     ));
     assert!(matches!(
         input_mutation_from_ast(
@@ -146,7 +146,7 @@ fn scoped_input_mutations_reject_source_only_and_invalid_payloads() {
             NativeAstScope::QueryRoot,
         )
         .unwrap(),
-        InputMutationRoot::SourceOnly
+        InputMutationRoot::NotMutation
     ));
     assert!(matches!(
         input_mutation_from_ast(

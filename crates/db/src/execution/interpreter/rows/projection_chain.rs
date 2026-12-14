@@ -7,7 +7,7 @@ use super::{
     memory::Rows,
     projection::Projection,
     push_row,
-    streaming::UnwindCursor,
+    unwind::UnwindCursor,
     ConsumedProjection, ExecutionContext, GraphBatch, Limits, Result, RowBuffer,
 };
 use futures::StreamExt;
@@ -416,7 +416,7 @@ impl ExecutionContext<'_> {
                                         if *skip > 0 {
                                             *skip -= 1;
                                         } else if *remaining > 0 {
-                                            push_row(&mut output, row, limits)?;
+                                            push_row(&mut output, row)?;
                                             *remaining -= 1;
                                         }
                                     }
@@ -471,7 +471,7 @@ impl ExecutionContext<'_> {
             let mut output = RowBuffer::new(self.row_budget())?;
             while let Some(batch) = batches.next().await {
                 for row in batch? {
-                    push_row(&mut output, row, limits)?;
+                    push_row(&mut output, row)?;
                 }
             }
             return Ok((output.finish(), ConsumedProjection::Complete(end)));
@@ -548,6 +548,6 @@ impl r::SelectionEvaluator<r::Expression> for RowSelection<'_, '_> {
             .into())
     }
     fn retain(&mut self, row: r::Row) -> Result<()> {
-        push_row(self.output, row, self.limits)
+        push_row(self.output, row)
     }
 }

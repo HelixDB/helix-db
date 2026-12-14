@@ -51,17 +51,6 @@ impl SelectedPhysicalPlan {
     pub fn clone_contract(&self) -> (properties::DeliveredProperties, cost::CostVector) {
         (self.delivered.clone(), self.cost)
     }
-
-    /// Decompose selected physical implementation data.
-    pub fn into_parts(
-        self,
-    ) -> (
-        physical::PhysicalExpr,
-        properties::DeliveredProperties,
-        cost::CostVector,
-    ) {
-        (self.expr, self.delivered, self.cost)
-    }
 }
 
 impl From<physical::PhysicalAlternative> for SelectedPhysicalPlan {
@@ -104,10 +93,6 @@ mod tests {
         assert_eq!(
             selected.clone_contract(),
             (alternative.delivered.clone(), alternative.cost)
-        );
-        assert_eq!(
-            selected.into_parts(),
-            (alternative.expr, alternative.delivered, alternative.cost)
         );
     }
 }

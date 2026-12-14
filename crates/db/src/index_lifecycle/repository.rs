@@ -98,8 +98,8 @@ impl ReaderStorageCompatibility {
 ///
 /// Only views that know their format implement it: a request's stable read
 /// view and a serving writer's request transaction, which each record their
-/// snapshot's. Tests that read a live handle outside any request view use
-/// [`LiveView`].
+/// snapshot's. Tests that read a live handle outside any request view use a
+/// test-only view that records the handle's observed format.
 pub(crate) trait LayoutView: Sync {
     type Reads: DbReadOps + Send + Sync;
 
@@ -108,49 +108,6 @@ pub(crate) trait LayoutView: Sync {
 
     /// The storage format of the snapshot [`Self::reads`] reads.
     fn compatibility(&self) -> ReaderStorageCompatibility;
-}
-
-/// A live storage handle a test reads outside any request view, in the
-/// format its owner has observed.
-#[cfg(test)]
-pub(crate) struct LiveView<'a, R> {
-    reads: &'a R,
-    compatibility: ReaderStorageCompatibility,
-}
-
-#[cfg(test)]
-impl<'a, R> LiveView<'a, R> {
-    /// A live reader, which reads the format its database last observed.
-    pub(crate) const fn reader(reads: &'a R, compatibility: ReaderStorageCompatibility) -> Self {
-        Self {
-            reads,
-            compatibility,
-        }
-    }
-}
-
-#[cfg(test)]
-impl<'a> LiveView<'a, Db> {
-    /// A live writer, which only serves a current store.
-    pub(crate) const fn writer(reads: &'a Db) -> Self {
-        Self {
-            reads,
-            compatibility: ReaderStorageCompatibility::Current,
-        }
-    }
-}
-
-#[cfg(test)]
-impl<R: DbReadOps + Send + Sync> LayoutView for LiveView<'_, R> {
-    type Reads = R;
-
-    fn reads(&self) -> &R {
-        self.reads
-    }
-
-    fn compatibility(&self) -> ReaderStorageCompatibility {
-        self.compatibility
-    }
 }
 
 /// Where a store files its label index rows: node label, edge label, and

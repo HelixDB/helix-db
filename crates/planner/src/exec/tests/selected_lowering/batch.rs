@@ -6,7 +6,7 @@ fn selected_executable_alternative_lowers_to_native_executable_subplan() {
     let alternative = selected_kv_node_scan();
     let output = ir::BatchOutputPlan::Bind(name("users"));
 
-    let subplan = ExecutableSubplan::from_selected_executable_alternative_with_io(
+    let subplan = lower_alternative(
         &source,
         &alternative,
         &cost::StorageCostProfile::default(),
@@ -25,18 +25,14 @@ fn selected_executable_alternative_lowers_to_native_executable_subplan() {
             if *keyspace == ElementKeyspace::NodeProperty
     ));
 
-    let executable = ExecutablePlan::from_selected_executable_alternative_with_io(
-        SelectedExecutablePlanRequest {
-            kind: ir::PlanKind::Read,
-            returns: ir::ReturnPlan::None,
-            trace: trace::PlanningTrace::default(),
-            metrics: PlannerMetrics::default(),
-            source_expr: &source,
-            alternative: &alternative,
-            profile: &cost::StorageCostProfile::default(),
-            output: ir::BatchOutputPlan::Discard,
-            condition: ExecCondition::Always,
-        },
+    let executable = ExecutablePlan::from_selected_executable_alternative(
+        ir::PlanKind::Read,
+        ir::ReturnPlan::None,
+        trace::PlanningTrace::default(),
+        PlannerMetrics::default(),
+        &source,
+        &alternative,
+        &cost::StorageCostProfile::default(),
     )
     .unwrap();
     assert_eq!(executable.steps().len(), 1);

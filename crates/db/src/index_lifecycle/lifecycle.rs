@@ -729,11 +729,7 @@ async fn physical_generation(
             PhysicalGeneration::Vector {
                 generation,
                 layout,
-                descriptor: match vector_physical {
-                    VectorPhysicalSelection::Allocate | VectorPhysicalSelection::AdoptLegacy(_) => {
-                        VectorGenerationDescriptor::for_definition(definition)
-                    }
-                },
+                descriptor: VectorGenerationDescriptor::for_definition(definition),
             }
         }
         ValidatedDynamicIndexDefinition::Text(_)
@@ -782,16 +778,6 @@ mod tests {
     use slatedb::object_store::memory::InMemory;
 
     use super::*;
-
-    /// Keeps the typed corruption adapter covered independently from any one
-    /// durable-row corruption fixture.
-    #[test]
-    fn corruption_adapter_preserves_the_catalog_error_category() {
-        assert!(matches!(
-            corruption("fixture"),
-            HelixDbError::IndexCatalogCorruption(reason) if reason == "fixture"
-        ));
-    }
     use crate::config::{
         SearchIndexBackfillLimits, SecondaryIndexDefinition, TextIndexDefinition,
         VectorIndexDefinition,

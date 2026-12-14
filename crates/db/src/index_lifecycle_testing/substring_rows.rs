@@ -28,11 +28,11 @@ use crate::HelixDB;
 
 /// The grams one indexed document holds, as sorted distinct codes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SubstringDocumentGrams {
+pub(crate) struct SubstringDocumentGrams {
     /// Codes of the `gram_exact` field.
-    pub exact: Vec<u64>,
+    pub(crate) exact: Vec<u64>,
     /// Codes of the `gram_folded` field.
-    pub folded: Vec<u64>,
+    pub(crate) folded: Vec<u64>,
 }
 
 impl SubstringDocumentGrams {
@@ -52,7 +52,7 @@ impl SubstringDocumentGrams {
 /// Panics when a live version is in no split or in two, when a split
 /// document has no state, or when serving refuses the generation (a
 /// statistics row, a missing root or page).
-pub async fn substring_index_documents(
+pub(crate) async fn substring_index_documents(
     db: &HelixDB,
     scope: DataScope,
     identity: &IndexIdentity,
@@ -129,7 +129,7 @@ pub async fn substring_index_documents(
 
 /// What the substring generation of `definition` must hold for the current
 /// rows of `entity_ids`: every one whose source projects to text.
-pub async fn expected_substring_documents(
+pub(crate) async fn expected_substring_documents(
     db: &HelixDB,
     scope: DataScope,
     definition: &ValidatedSubstringIndexDefinition,

@@ -44,7 +44,7 @@ use slatedb::DbReadOps;
 use tokio::sync::RwLock;
 use tokio::task::JoinSet;
 
-use super::lifecycle_tests::vector_spec;
+use super::lifecycle_tests::{operation_id, status, vector_spec};
 use super::overlay_tests::{add, delete, drain, hits, update, vector_search};
 use super::publication_tests::install_vector;
 use super::tests::{open, queued, rows, target};
@@ -57,6 +57,7 @@ use crate::encoding::v2::keys::scope::DataScope;
 use crate::encoding::v2::keys::{DataKey, DataKeyKind, ManagedIndexKey, RecordKind, ScopedKey};
 use crate::encoding::v2::values::indexes::operation_queue::QueueFamily;
 use crate::encoding::v2::values::indexes::vector::decode_layer0_neighbors;
+use crate::encoding::v2::values::indexes::vector::entry_candidate::decode_entry_candidate_layer;
 use crate::encoding::v2::values::indexes::vector::neighbors::decode_upper_neighbors;
 use crate::encoding::v2::values::property::encode_index_partition_value;
 use crate::encoding::v2::values::property::property_value::PropertyValue as StoredValue;
@@ -337,22 +338,6 @@ async fn execute(
     panic!("request kept retrying")
 }
 
-/// Returns the operation ID named anywhere in a DDL receipt.
-fn operation_id(value: &serde_json::Value) -> Option<String> {
-    match value {
-        serde_json::Value::Object(object) => object
-            .get("operation_id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .or_else(|| object.values().find_map(operation_id)),
-        serde_json::Value::Array(values) => values.iter().find_map(operation_id),
-        serde_json::Value::Null
-        | serde_json::Value::Bool(_)
-        | serde_json::Value::Number(_)
-        | serde_json::Value::String(_) => None,
-    }
-}
-
 /// Starts a build (`create`) or a drop's cleanup and returns its operation.
 async fn ddl(db: &HelixDB, counters: &Counters, family: Family, create: bool) -> String {
     let receipt = execute(db, counters, || {
@@ -371,19 +356,6 @@ async fn ddl(db: &HelixDB, counters: &Counters, family: Family, create: bool) ->
         .unwrap_or_else(|| panic!("{family:?} create={create} started no operation: {receipt}"))
 }
 
-async fn operation_status(db: &HelixDB, operation: &str) -> serde_json::Value {
-    let result = Box::pin(
-        db.query(QueryRequest::read(
-            batch::read_batch()
-                .var_as("status", traversal::g().get_index_operation(operation))
-                .returning(["status"]),
-        )),
-    )
-    .await
-    .unwrap();
-    result["status"].clone()
-}
-
 /// Moves `index` on once its build or cleanup operation finishes.
 async fn advance(db: &HelixDB, counters: &Counters, index: &mut Index, serving: &RwLock<Serving>) {
     let (operation, building) = match &index.state {
@@ -391,7 +363,7 @@ async fn advance(db: &HelixDB, counters: &Counters, index: &mut Index, serving: 
         Lifecycle::Dropping(operation) => (operation.clone(), false),
         Lifecycle::Absent | Lifecycle::Active => return,
     };
-    let status = operation_status(db, &operation).await;
+    let status = status(db, &operation).await;
     match status["status"].as_str() {
         Some("queued" | "running") => {}
         Some("succeeded") if building => {
@@ -1378,10 +1350,8 @@ impl Namespace {
             }
             VectorKey::EntryCandidateNode(key) => {
                 self.candidates.insert(key.node_id());
-                self.layers.insert(
-                    key.node_id(),
-                    crate::search::vector::decode_entry_candidate_layer(value).unwrap(),
-                );
+                self.layers
+                    .insert(key.node_id(), decode_entry_candidate_layer(value).unwrap());
             }
             VectorKey::TxnGuard(_) => {}
             key @ (VectorKey::IndexPrefix(_)
@@ -1954,7 +1924,7 @@ async fn soak(seed: u64, phase: Duration) {
         for index in &indexes {
             let progress = match &index.state {
                 Lifecycle::Building(operation) | Lifecycle::Dropping(operation) => {
-                    operation_status(&db, operation).await["progress"].clone()
+                    status(&db, operation).await["progress"].clone()
                 }
                 Lifecycle::Absent | Lifecycle::Active => serde_json::Value::Null,
             };

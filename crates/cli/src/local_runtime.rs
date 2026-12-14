@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncBufReadExt as _;
@@ -95,7 +95,6 @@ pub struct LocalRuntime {
 
 #[derive(Debug, Clone)]
 pub struct LocalStatus {
-    pub instance_name: String,
     pub container_name: String,
     pub status: String,
     pub ports: String,
@@ -612,7 +611,6 @@ impl LocalRuntime {
         }
 
         Ok(Some(LocalStatus {
-            instance_name: instance_name.to_string(),
             container_name: parts[0].to_string(),
             status: parts[1].to_string(),
             ports: parts[2].to_string(),
@@ -861,16 +859,6 @@ impl LocalRuntime {
             .ok()
             .filter(|output| output.status.success())?;
         parse_published_port(&String::from_utf8_lossy(&output.stdout))
-    }
-
-    pub fn run_command(&self, args: &[&str]) -> Result<Output> {
-        self.runtime_command().args(args).output().map_err(|e| {
-            eyre!(
-                "Failed to run {} {}: {e}",
-                self.runtime.binary(),
-                args.join(" ")
-            )
-        })
     }
 
     /// Volume holding the server's disk cache for S3-backed storage. Stop

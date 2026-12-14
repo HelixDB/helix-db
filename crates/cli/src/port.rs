@@ -2,7 +2,6 @@ use crate::errors::PortError;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::time::Duration;
 
-pub const DEFAULT_PORT: u16 = 6969;
 const MAX_PORT_ATTEMPTS: u16 = 100;
 /// A listener on loopback answers well within this; a free port is refused
 /// at once everywhere but Windows, which retries the connection until it.
@@ -27,10 +26,6 @@ pub fn is_port_available(port: u16) -> bool {
 ///
 /// The search includes `starting_port`, checks at most 100 ports, and never
 /// wraps past [`u16::MAX`].
-pub fn find_available_port(starting_port: u16) -> Result<u16, PortError> {
-    find_available_port_with(starting_port, &mut is_port_available)
-}
-
 fn find_available_port_with(
     starting_port: u16,
     is_available: &mut impl FnMut(u16) -> bool,

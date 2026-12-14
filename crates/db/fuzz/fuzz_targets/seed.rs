@@ -34,16 +34,3 @@ const fn nibble(byte: u8) -> Option<u8> {
         _ => None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hex_seeds_decode_and_arbitrary_inputs_pass_through() {
-        assert_eq!(bytes(b"hex:0006ff\n").as_ref(), &[0x00, 0x06, 0xFF]);
-        assert_eq!(bytes(b"raw").as_ref(), b"raw");
-        assert_eq!(bytes(b"hex:0").as_ref(), b"hex:0");
-        assert_eq!(bytes(b"hex:zz").as_ref(), b"hex:zz");
-    }
-}

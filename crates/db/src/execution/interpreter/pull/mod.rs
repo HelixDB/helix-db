@@ -1,7 +1,6 @@
 //! Request-scoped, demand-driven execution of planner-validated pure regions.
 mod branch;
 mod build;
-#[path = "count.rs"]
 pub(super) mod cardinality;
 mod expand;
 #[cfg(test)]

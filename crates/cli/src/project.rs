@@ -1,6 +1,6 @@
 use crate::config::{HelixConfig, InstanceInfo};
 use crate::errors::{Candidate, CliError, ProjectError};
-use crate::{paths, prompts};
+use crate::prompts;
 use eyre::Result;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -149,12 +149,6 @@ fn find_project_root(start: &Path) -> Result<PathBuf, ProjectError> {
     Err(ProjectError::ConfigNotFound {
         start: start.to_path_buf(),
     })
-}
-
-pub fn get_helix_cache_dir() -> Result<PathBuf> {
-    let helix_dir = paths::helix_cache_dir()?;
-    std::fs::create_dir_all(&helix_dir)?;
-    Ok(helix_dir)
 }
 
 #[cfg(test)]

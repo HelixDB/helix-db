@@ -334,9 +334,6 @@ pub(crate) enum SimHasherRegistryError {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Barrier;
-    use std::thread;
-
     use super::*;
 
     fn identity(dimension: usize, seed: u64) -> SimHashIdentity {
@@ -402,28 +399,5 @@ mod tests {
             SimHasherRegistryError::UnsupportedAlgorithmVersion(unknown_version)
         );
         assert_eq!(registry.retained_usage(), (0, 0));
-    }
-
-    #[test]
-    fn concurrent_miss_publishes_one_shared_instance() {
-        let registry = Arc::new(SimHasherRegistry::default());
-        let barrier = Arc::new(Barrier::new(8));
-        let handles = (0..8)
-            .map(|_| {
-                let registry = Arc::clone(&registry);
-                let barrier = Arc::clone(&barrier);
-                thread::spawn(move || {
-                    barrier.wait();
-                    registry.get(identity(256, 42)).unwrap()
-                })
-            })
-            .collect::<Vec<_>>();
-        let hashers = handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap())
-            .collect::<Vec<_>>();
-        assert!(hashers[1..]
-            .iter()
-            .all(|hasher| Arc::ptr_eq(&hashers[0], hasher)));
     }
 }

@@ -317,7 +317,7 @@ class CargoTargetReferenceTests(unittest.TestCase):
         )
         self.assertEqual(
             MODULE.forbidden_codec_source(
-                "crates/db/src/index_lifecycle/tenant_envelope_migration.rs",
+                "crates/db/src/index_lifecycle/work.rs",
                 "use bytes::BufMut; bytes.put_u64(entity_id);",
             ),
             [],

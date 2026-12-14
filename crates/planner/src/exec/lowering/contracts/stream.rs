@@ -7,8 +7,6 @@ mod delivered;
 mod literals;
 mod schedule;
 
-#[cfg(test)]
-pub(in crate::exec) use delivered::{aggregate_delivered_properties, project_delivered_properties};
 pub(in crate::exec) use delivered::{
     expand_delivered_properties, filtered_delivered_properties, limit_delivered_properties,
     materialized_delivered_properties, ordered_delivered_properties, preserve_barrier_effect,

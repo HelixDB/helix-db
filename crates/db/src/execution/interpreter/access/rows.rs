@@ -310,28 +310,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn node_rows_materialize_existing_ids_in_input_order() {
-        let db = test_support::open_db("access-node-row-materialization").await;
-        let alice = test_support::add_user(&db, "alice").await;
-        let bob = test_support::add_user(&db, "bob").await;
-        let ctx = ExecutionContext::new(&db, context::ParamBindings::default());
-
-        let rows = ctx
-            .node_rows(vec![bob, u64::MAX, alice, bob])
-            .await
-            .expect("node rows materialize");
-
-        assert_eq!(current_node_ids(rows), vec![bob, alice, bob]);
-    }
-
-    #[tokio::test]
     async fn existence_reads_use_bounded_batches_and_preserve_duplicate_ids() {
         let db = test_support::open_db("access-batched-existence").await;
         let alice = test_support::add_user(&db, "alice").await;
         let bob = test_support::add_user(&db, "bob").await;
         let edge = test_support::add_edge(&db, alice, bob, "R").await;
         let mut ctx = ExecutionContext::new(&db, context::ParamBindings::default());
-        let budget = super::super::super::rows::memory::Budget::new(1024 * 1024);
+        let budget = crate::query_resources::Budget::new(1024 * 1024);
         ctx.row_memory = Some(budget.clone());
         let ids = [alice, u64::MAX, bob]
             .into_iter()

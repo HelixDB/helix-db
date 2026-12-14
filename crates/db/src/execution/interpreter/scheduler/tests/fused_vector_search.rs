@@ -143,7 +143,7 @@ async fn step_by_step(ctx: &mut ExecutionContext<'_>, plan: &exec::ExecutablePla
     for id in plan.execution_order().step_ids() {
         let step = steps[&id];
         let value = ctx.execute_step(step, None).await?;
-        ctx.record_step_output(step, value);
+        ctx.record_step_value(step, value);
     }
     Ok(())
 }

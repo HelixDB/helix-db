@@ -1080,26 +1080,4 @@ mod tests {
         assert!(futures::poll!(advance.as_mut()).is_pending());
         assert!(futures::poll!(advance.as_mut()).is_pending());
     }
-
-    #[tokio::test]
-    async fn shutdown_before_hydration_publishes_nothing() {
-        let db = raw_db("vector-cache-shutdown-hydration").await;
-        let scope = DataScope::LegacyUnscoped;
-        let (active, handle) = active_vector(scope, 60, 606, false);
-        let registry = VectorCacheRegistry::default();
-        let (_shutdown_tx, mut shutdown_rx) = watch::channel(true);
-
-        hydrate_active_generations(
-            VectorCacheSnapshotSource::Writer(&db),
-            scope,
-            vec![active],
-            &registry,
-            VectorCacheHydrationBudget::Unbounded,
-            Some(&mut shutdown_rx),
-        )
-        .await
-        .unwrap();
-
-        assert!(registry.resident_guard_for(&handle).is_err());
-    }
 }

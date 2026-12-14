@@ -77,7 +77,7 @@ fn checked_pruned_predicate(predicate: Predicate) -> Result<PrunedPredicate, Pla
     if scalar::predicate_is_statically_tautological(&predicate) {
         return Ok(PrunedPredicate::Tautology);
     }
-    if scalar::predicate_is_statically_impossible(&predicate)
+    if scalar::scalar_property_conjunction_is_impossible(&predicate)
         || matches!(labels::label_scope(&predicate)?, LabelScope::Impossible)
     {
         return Ok(PrunedPredicate::Impossible);
@@ -92,7 +92,7 @@ pub(super) fn feasible_pruned_predicate(
         LabelScope::Impossible => Ok(PrunedPredicate::Impossible),
         LabelScope::Feasible(label) => {
             debug_assert!(
-                !scalar::predicate_is_statically_impossible(&predicate),
+                !scalar::scalar_property_conjunction_is_impossible(&predicate),
                 "pruning must not rebuild scalar-impossible predicates"
             );
             debug_assert!(

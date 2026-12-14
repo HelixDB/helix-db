@@ -172,4 +172,16 @@ fn terminal_payload_contract_rejects_non_terminals_and_invalid_payloads() {
             field: ir::NameField::Property
         })
     ));
+
+    let empty_sack_add_ast = AstNode::SackAdd {
+        input: Box::new(AstNode::Context),
+        property: String::new(),
+    };
+    let empty_sack_add = support::payload(&empty_sack_add_ast);
+    assert!(matches!(
+        empty_sack_add,
+        Err(error::PlannerError::InvalidEmptyName {
+            field: ir::NameField::Property
+        })
+    ));
 }

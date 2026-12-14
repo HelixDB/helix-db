@@ -2,7 +2,7 @@
 //!
 //! [`SecondaryIndexLifecycleTuning`] is the single user-facing source for bounded
 //! secondary outbox discovery, source backfill, catch-up, validation, and
-//! cleanup execution. Every count, byte cap, and interval is positive by construction;
+//! cleanup execution. Every count and byte cap is positive by construction;
 //! [`SecondaryIndexLifecycleWorkerMode`] represents manual versus background driving
 //! without a parallel boolean. The database converts this policy into internal
 //! transaction contracts when it runs one worker step.
@@ -17,9 +17,6 @@ const DEFAULT_BATCH_ROWS: usize = 1_024;
 const DEFAULT_MAX_INPUT_BYTES: u64 = 8 * 1024 * 1024;
 const DEFAULT_MAX_OUTPUT_OPERATIONS: u64 = 4_096;
 const DEFAULT_MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
-const DEFAULT_RECONCILE_INPUT_BYTES: u64 = 1024 * 1024;
-const DEFAULT_ACTIVE_INTERVAL_MILLIS: u64 = 10;
-const DEFAULT_IDLE_INTERVAL_MILLIS: u64 = 1_000;
 
 /// Whether secondary lifecycle work is scheduled automatically.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -50,45 +47,7 @@ impl SecondaryIndexLifecycleBatchRows {
     }
 }
 
-/// Positive delay between passes while a runnable job was observed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SecondaryIndexLifecycleActiveIntervalMillis(NonZeroU64);
-
-impl SecondaryIndexLifecycleActiveIntervalMillis {
-    /// Creates a positive active delay, returning `None` for zero.
-    pub const fn new(milliseconds: u64) -> Option<Self> {
-        match NonZeroU64::new(milliseconds) {
-            Some(milliseconds) => Some(Self(milliseconds)),
-            None => None,
-        }
-    }
-
-    /// Returns the active delay in milliseconds.
-    pub const fn get(self) -> u64 {
-        self.0.get()
-    }
-}
-
-/// Positive polling delay after a complete job scan found no runnable work.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SecondaryIndexLifecycleIdleIntervalMillis(NonZeroU64);
-
-impl SecondaryIndexLifecycleIdleIntervalMillis {
-    /// Creates a positive idle delay, returning `None` for zero.
-    pub const fn new(milliseconds: u64) -> Option<Self> {
-        match NonZeroU64::new(milliseconds) {
-            Some(milliseconds) => Some(Self(milliseconds)),
-            None => None,
-        }
-    }
-
-    /// Returns the idle delay in milliseconds.
-    pub const fn get(self) -> u64 {
-        self.0.get()
-    }
-}
-
-/// Complete positive budgets and timing for secondary lifecycle execution.
+/// Complete positive budgets and scheduling mode for secondary lifecycle execution.
 ///
 /// Every lifecycle transaction stays within the batch budgets below. A step
 /// that holds the scope's exclusive gate first drains the deltas the writes
@@ -101,9 +60,6 @@ pub struct SecondaryIndexLifecycleTuning {
     max_input_bytes: NonZeroU64,
     max_output_operations: NonZeroU64,
     max_output_bytes: NonZeroU64,
-    reconcile_input_bytes: NonZeroU64,
-    active_interval_millis: SecondaryIndexLifecycleActiveIntervalMillis,
-    idle_interval_millis: SecondaryIndexLifecycleIdleIntervalMillis,
 }
 
 impl SecondaryIndexLifecycleTuning {
@@ -132,21 +88,6 @@ impl SecondaryIndexLifecycleTuning {
     /// entity.
     pub const fn max_output_bytes(self) -> NonZeroU64 {
         self.max_output_bytes
-    }
-
-    /// Returns the operation and checkpoint bytes decoded by one reconciliation call.
-    pub const fn reconcile_input_bytes(self) -> NonZeroU64 {
-        self.reconcile_input_bytes
-    }
-
-    /// Returns the delay between passes while a runnable job exists.
-    pub const fn active_interval_millis(self) -> SecondaryIndexLifecycleActiveIntervalMillis {
-        self.active_interval_millis
-    }
-
-    /// Returns the polling delay after a complete scan finds no runnable job.
-    pub const fn idle_interval_millis(self) -> SecondaryIndexLifecycleIdleIntervalMillis {
-        self.idle_interval_millis
     }
 
     /// Replaces automatic/manual scheduling mode without changing budgets.
@@ -178,30 +119,6 @@ impl SecondaryIndexLifecycleTuning {
         self.max_output_bytes = bytes;
         self
     }
-
-    /// Replaces the positive reconciliation decoded-input cap.
-    pub const fn with_reconcile_input_bytes(mut self, bytes: NonZeroU64) -> Self {
-        self.reconcile_input_bytes = bytes;
-        self
-    }
-
-    /// Replaces the positive delay between active passes.
-    pub const fn with_active_interval_millis(
-        mut self,
-        interval: SecondaryIndexLifecycleActiveIntervalMillis,
-    ) -> Self {
-        self.active_interval_millis = interval;
-        self
-    }
-
-    /// Replaces the positive delay after an exhausted scan.
-    pub const fn with_idle_interval_millis(
-        mut self,
-        interval: SecondaryIndexLifecycleIdleIntervalMillis,
-    ) -> Self {
-        self.idle_interval_millis = interval;
-        self
-    }
 }
 
 impl Default for SecondaryIndexLifecycleTuning {
@@ -216,16 +133,6 @@ impl Default for SecondaryIndexLifecycleTuning {
                 .expect("default output operations are positive"),
             max_output_bytes: NonZeroU64::new(DEFAULT_MAX_OUTPUT_BYTES)
                 .expect("default output bytes are positive"),
-            reconcile_input_bytes: NonZeroU64::new(DEFAULT_RECONCILE_INPUT_BYTES)
-                .expect("default reconcile bytes are positive"),
-            active_interval_millis: SecondaryIndexLifecycleActiveIntervalMillis::new(
-                DEFAULT_ACTIVE_INTERVAL_MILLIS,
-            )
-            .expect("default active interval is positive"),
-            idle_interval_millis: SecondaryIndexLifecycleIdleIntervalMillis::new(
-                DEFAULT_IDLE_INTERVAL_MILLIS,
-            )
-            .expect("default idle interval is positive"),
         }
     }
 }
@@ -237,8 +144,6 @@ mod tests {
     #[test]
     fn zero_limits_and_intervals_are_unrepresentable() {
         assert_eq!(SecondaryIndexLifecycleBatchRows::new(0), None);
-        assert_eq!(SecondaryIndexLifecycleActiveIntervalMillis::new(0), None);
-        assert_eq!(SecondaryIndexLifecycleIdleIntervalMillis::new(0), None);
     }
 
     #[test]
@@ -247,19 +152,13 @@ mod tests {
         let updated = defaults
             .with_worker_mode(SecondaryIndexLifecycleWorkerMode::Disabled)
             .with_batch_rows(SecondaryIndexLifecycleBatchRows::new(3).unwrap())
-            .with_max_output_operations(NonZeroU64::new(11).unwrap())
-            .with_active_interval_millis(
-                SecondaryIndexLifecycleActiveIntervalMillis::new(5).unwrap(),
-            )
-            .with_idle_interval_millis(SecondaryIndexLifecycleIdleIntervalMillis::new(7).unwrap());
+            .with_max_output_operations(NonZeroU64::new(11).unwrap());
         assert_eq!(
             updated.worker_mode(),
             SecondaryIndexLifecycleWorkerMode::Disabled
         );
         assert_eq!(updated.batch_rows().get(), 3);
         assert_eq!(updated.max_output_operations().get(), 11);
-        assert_eq!(updated.active_interval_millis().get(), 5);
-        assert_eq!(updated.idle_interval_millis().get(), 7);
         assert_eq!(updated.max_input_bytes(), defaults.max_input_bytes());
         assert_eq!(updated.max_output_bytes(), defaults.max_output_bytes());
     }

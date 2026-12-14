@@ -61,29 +61,6 @@ fn empty_access_path(element: properties::ElementKind) -> logical::AccessPath {
 mod tests {
     use super::*;
 
-    fn node_access(plan: ir::NodeAccessPlan) -> logical::LogicalExpr {
-        logical::LogicalExpr::AccessPath(logical::AccessPath::Node(logical::NodeAccessPath::new(
-            ir::NodeAccessSourcePlan::from_unfiltered(plan),
-        )))
-    }
-
-    #[test]
-    fn empty_input_rewrite_distinguishes_empty_access_from_non_empty_input() {
-        let empty = empty_access_for_input(&node_access(ir::NodeAccessPlan::Empty));
-        let non_empty = empty_access_for_input(&node_access(ir::NodeAccessPlan::AllScan));
-
-        assert!(empty.is_empty_access());
-        assert_eq!(non_empty, ControlFlowInputRewrite::NonEmptyInput);
-    }
-
-    #[test]
-    fn empty_input_rewrite_converts_non_empty_to_not_applicable() {
-        assert_eq!(
-            ControlFlowInputRewrite::NonEmptyInput.into_rule_result(),
-            optimizer::RuleResult::NotApplicable
-        );
-    }
-
     #[test]
     fn control_flow_delivered_is_materialized_barrier() {
         let delivered = control_flow_delivered();

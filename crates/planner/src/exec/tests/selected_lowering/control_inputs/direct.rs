@@ -118,7 +118,7 @@ fn selected_executable_batch_lowers_control_root_terminals_with_selected_input()
                 op: ir::ReservedOp::Fold,
             },
             physical::PhysicalStreamOp::Reserved,
-            selected::lowering::selected_stream_reserved_delivered_properties(
+            selected_stream_reserved_delivered_properties(
                 branch_alternative.delivered.clone(),
                 &ir::ReservedOp::Fold,
             ),

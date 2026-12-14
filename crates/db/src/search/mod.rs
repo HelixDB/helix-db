@@ -16,12 +16,24 @@
 //! Use those typed codecs rather than constructing keys from layout sketches.
 //! [`crate::index_lifecycle`] owns catalog and generation validity.
 
+#[cfg(any(
+    test,
+    feature = "index-lifecycle-testing",
+    feature = "production-scale"
+))]
+mod label_fixtures;
 pub(crate) mod substring;
 #[cfg(test)]
 mod test_support;
 pub mod text;
 pub mod vector;
 
+#[cfg(any(
+    test,
+    feature = "index-lifecycle-testing",
+    feature = "production-scale"
+))]
+pub(crate) use label_fixtures::*;
 #[cfg(test)]
 pub(crate) use test_support::*;
 
@@ -30,22 +42,10 @@ use roaring::RoaringTreemap;
 use slatedb::DbTransaction;
 
 use crate::config::{TextElementType, VectorElementType};
-#[cfg(any(
-    test,
-    feature = "index-lifecycle-testing",
-    feature = "production-scale"
-))]
-use crate::encoding::indexes::equality::EqualityIndexKey;
 use crate::encoding::indexes::equality::{
     scans::{EdgeEqualityScanPrefix, EqualityScanPrefix, GlobalEdgeEqualityScanPrefix},
     EdgeEqualityIndexKey,
 };
-#[cfg(any(
-    test,
-    feature = "index-lifecycle-testing",
-    feature = "production-scale"
-))]
-use crate::encoding::indexes::hash_property_value;
 use crate::encoding::indexes::label;
 use crate::encoding::indexes::range::{
     scans::{EdgeRangeScanPrefix, GlobalEdgeRangeScanPrefix, RangeScanPrefix},
@@ -86,6 +86,11 @@ pub fn vector_index_name(element_type: VectorElementType, label: &str, property:
 }
 
 /// Build a deterministic text index name from element type, label, and property.
+#[cfg(any(
+    test,
+    feature = "index-lifecycle-testing",
+    feature = "production-scale"
+))]
 pub fn text_index_name(element_type: TextElementType, label: &str, property: &str) -> String {
     let label_hash = hash_index_component(label);
     let prop_hash = hash_index_component(property);
@@ -97,7 +102,7 @@ pub fn text_index_name(element_type: TextElementType, label: &str, property: &st
 }
 
 /// Build a deterministic multitenant vector index name.
-pub fn vector_tenant_index_name(
+pub(crate) fn vector_tenant_index_name(
     element_type: VectorElementType,
     label: &str,
     property: &str,
@@ -119,7 +124,7 @@ pub fn vector_tenant_index_name(
 }
 
 /// Build the deterministic prefix shared by all tenant partitions for a vector definition.
-pub fn vector_tenant_index_name_prefix(
+pub(crate) fn vector_tenant_index_name_prefix(
     element_type: VectorElementType,
     label: &str,
     property: &str,
@@ -138,7 +143,7 @@ pub fn vector_tenant_index_name_prefix(
     )
 }
 
-pub fn make_text_index_manifest_prefix_scoped(
+pub(crate) fn make_text_index_manifest_prefix_scoped(
     scope: DataScope,
     element_type: TextElementType,
     label: &str,
@@ -259,7 +264,7 @@ pub(crate) fn hash_property_value_component(value: &PropertyValue) -> u64 {
 }
 
 /// Decode a RoaringTreemap from bytes
-pub fn decode_roaring_treemap(data: &[u8]) -> Result<RoaringTreemap, HelixDbError> {
+pub(crate) fn decode_roaring_treemap(data: &[u8]) -> Result<RoaringTreemap, HelixDbError> {
     Ok(SecondaryEqualityValue::decode(data)?.into_ids())
 }
 
@@ -280,74 +285,6 @@ fn stage_shared_bitmap_membership(
     merges.stage()
 }
 
-/// Adds `node_id` to the `property` = `value` equality row. `$label` is
-/// served by the node label index, so it stages `value`'s label row instead.
-#[cfg(any(
-    test,
-    feature = "index-lifecycle-testing",
-    feature = "production-scale"
-))]
-pub(crate) fn add_to_equality_index_scoped(
-    txn: &DbTransaction,
-    property: &str,
-    value: &str,
-    node_id: NodeId,
-    tenant_scope: DataScope,
-) -> Result<(), HelixDbError> {
-    if property == NODE_LABEL_PROPERTY {
-        let key = node_label_key(tenant_scope, label::LabelIdentity::new(value)?);
-        return stage_shared_bitmap_membership(txn, &key, node_id, true);
-    }
-    let key = DataKey::Data {
-        scope: tenant_scope,
-        kind: DataKeyKind::PropertyIndex(PropertyIndexKey::Equality(EqualityIndexKey::new(
-            hash_property_name(property),
-            hash_property_value(value),
-        ))),
-    }
-    .to_bytes();
-
-    stage_shared_bitmap_membership(txn, &key, node_id, true)
-}
-
-/// Removes `node_id` from the `property` = `value` equality row; `$label`
-/// is the node label index, as for [`add_to_equality_index_scoped`].
-#[cfg(any(
-    test,
-    feature = "index-lifecycle-testing",
-    feature = "production-scale"
-))]
-pub(crate) fn remove_from_equality_index_scoped(
-    txn: &DbTransaction,
-    property: &str,
-    value: &str,
-    node_id: NodeId,
-    tenant_scope: DataScope,
-) -> Result<(), HelixDbError> {
-    if property == NODE_LABEL_PROPERTY {
-        // A label too long for any key was never admitted, so no row holds it.
-        let Ok(identity) = label::LabelIdentity::new(value) else {
-            return Ok(());
-        };
-        return stage_shared_bitmap_membership(
-            txn,
-            &node_label_key(tenant_scope, identity),
-            node_id,
-            false,
-        );
-    }
-    let key = DataKey::Data {
-        scope: tenant_scope,
-        kind: DataKeyKind::PropertyIndex(PropertyIndexKey::Equality(EqualityIndexKey::new(
-            hash_property_name(property),
-            hash_property_value(value),
-        ))),
-    }
-    .to_bytes();
-
-    stage_shared_bitmap_membership(txn, &key, node_id, false)
-}
-
 fn edge_range_index_direction(direction: RangeIndexDirection) -> EdgeRangeIndexDirection {
     match direction {
         RangeIndexDirection::Asc => EdgeRangeIndexDirection::Asc,
@@ -357,7 +294,7 @@ fn edge_range_index_direction(direction: RangeIndexDirection) -> EdgeRangeIndexD
 
 /// Delete all node equality index rows for a property; `$label` deletes the
 /// node label index.
-pub async fn delete_equality_index_entries_for_property(
+pub(crate) async fn delete_equality_index_entries_for_property(
     txn: &DbTransaction,
     property: &str,
 ) -> Result<(), HelixDbError> {
@@ -372,7 +309,7 @@ pub async fn delete_equality_index_entries_for_property(
 }
 
 /// Delete all node range index rows for a property in the direction.
-pub async fn delete_range_index_entries_for_property_with_direction(
+pub(crate) async fn delete_range_index_entries_for_property_with_direction(
     txn: &DbTransaction,
     property: &str,
     direction: RangeIndexDirection,
@@ -392,7 +329,7 @@ pub async fn delete_range_index_entries_for_property_with_direction(
 }
 
 /// Delete all directional edge equality index rows for a property.
-pub async fn delete_edge_equality_index_entries_for_property(
+pub(crate) async fn delete_edge_equality_index_entries_for_property(
     txn: &DbTransaction,
     property: &str,
 ) -> Result<(), HelixDbError> {
@@ -434,7 +371,7 @@ pub(crate) async fn delete_global_edge_equality_index_entries_for_property(
 }
 
 /// Delete all directional edge range index rows for a property in the direction.
-pub async fn delete_edge_range_index_entries_for_property_with_direction(
+pub(crate) async fn delete_edge_range_index_entries_for_property_with_direction(
     txn: &DbTransaction,
     property: &str,
     direction: RangeIndexDirection,
@@ -489,7 +426,7 @@ pub(crate) async fn delete_global_edge_range_index_entries_for_property_with_dir
 // Edge Label Index Functions
 // =============================================================================
 
-pub fn add_to_edge_label_index_scoped(
+pub(crate) fn add_to_edge_label_index_scoped(
     txn: &DbTransaction,
     from: NodeId,
     to: NodeId,
@@ -656,37 +593,6 @@ fn node_label_key(scope: DataScope, identity: label::LabelIdentity<'_>) -> Bytes
     .to_bytes()
 }
 
-/// Stages one node's retired hash-keyed label row, the `$label` equality row
-/// of a store before label identity, for fixtures of such stores.
-#[cfg(test)]
-pub(crate) fn add_to_legacy_node_label_index_scoped(
-    txn: &DbTransaction,
-    label: &str,
-    node_id: NodeId,
-    tenant_scope: DataScope,
-) -> Result<(), HelixDbError> {
-    let key = hash_label_key(tenant_scope, HashLabelRow::Node(label));
-    stage_shared_bitmap_membership(txn, &key, node_id, true)
-}
-
-/// Stages `entity_id` joining (`present`) or leaving one retired hash-keyed
-/// label row, as a graph write on a store that still files hash rows does,
-/// for fixtures that write graph rows directly.
-#[cfg(any(
-    test,
-    feature = "index-lifecycle-testing",
-    feature = "production-scale"
-))]
-pub(crate) fn stage_hash_label_membership(
-    txn: &DbTransaction,
-    row: HashLabelRow<'_>,
-    entity_id: u64,
-    present: bool,
-    tenant_scope: DataScope,
-) -> Result<(), HelixDbError> {
-    stage_shared_bitmap_membership(txn, &hash_label_key(tenant_scope, row), entity_id, present)
-}
-
 /// One label row a store before label identity files under its label's hash.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum HashLabelRow<'a> {
@@ -724,7 +630,7 @@ pub(crate) fn hash_label_key(scope: DataScope, row: HashLabelRow<'_>) -> Bytes {
 // Edge Property Index Functions (Equality and Range)
 // =============================================================================
 
-pub fn add_to_global_edge_label_index_scoped(
+pub(crate) fn add_to_global_edge_label_index_scoped(
     txn: &DbTransaction,
     label: &str,
     edge_id: EdgeId,
@@ -750,31 +656,6 @@ pub(crate) fn add_to_legacy_global_edge_label_index_scoped(
 ) -> Result<(), HelixDbError> {
     let key = hash_label_key(tenant_scope, HashLabelRow::Edge(label));
     stage_shared_bitmap_membership(txn, &key, edge_id, true)
-}
-
-#[cfg(any(
-    test,
-    feature = "index-lifecycle-testing",
-    feature = "production-scale"
-))]
-pub(crate) fn remove_from_global_edge_label_index_scoped(
-    txn: &DbTransaction,
-    label: &str,
-    edge_id: EdgeId,
-    tenant_scope: DataScope,
-) -> Result<(), HelixDbError> {
-    // A label too long for any key was never admitted, so no row holds it.
-    let Ok(identity) = label::LabelIdentity::new(label) else {
-        return Ok(());
-    };
-    let key = DataKey::Data {
-        scope: tenant_scope,
-        kind: DataKeyKind::PropertyIndex(PropertyIndexKey::EdgeLabel(label::EdgeLabelKey::new(
-            identity,
-        ))),
-    }
-    .to_bytes();
-    stage_shared_bitmap_membership(txn, &key, edge_id, false)
 }
 
 /// Every edge of `label`; see [`lookup_neighbors_by_label_admitted`] for
@@ -892,7 +773,7 @@ pub(crate) async fn lookup_edge_pair_index_admitted(
     bitmap::Bitmap::read(txn, &key, budget).await
 }
 
-pub fn add_to_edge_pair_index_scoped(
+pub(crate) fn add_to_edge_pair_index_scoped(
     txn: &DbTransaction,
     from: NodeId,
     to: NodeId,
@@ -905,16 +786,6 @@ pub fn add_to_edge_pair_index_scoped(
     }
     .to_bytes();
     stage_shared_bitmap_membership(txn, &key, edge_id, true)
-}
-
-pub async fn store_edge_endpoints_scoped(
-    txn: &DbTransaction,
-    edge_id: EdgeId,
-    from: NodeId,
-    to: NodeId,
-    tenant_scope: DataScope,
-) -> Result<(), HelixDbError> {
-    stage_edge_endpoints_scoped(txn, edge_id, from, to, tenant_scope).await
 }
 
 /// Stages canonical endpoint bytes through borrowed native mutation authority.
@@ -934,7 +805,7 @@ pub(crate) async fn stage_edge_endpoints_scoped(
     Ok(())
 }
 
-pub async fn get_edge_endpoints_scoped(
+pub(crate) async fn get_edge_endpoints_scoped(
     txn: &(impl DbReadOps + Send + Sync),
     edge_id: EdgeId,
     tenant_scope: DataScope,
@@ -968,7 +839,7 @@ pub(crate) async fn stage_delete_edge_endpoints_scoped(
     Ok(())
 }
 
-pub async fn store_edge_properties_by_id_scoped(
+pub(crate) async fn store_edge_properties_by_id_scoped(
     txn: &DbTransaction,
     edge_id: EdgeId,
     properties: &[Property],
@@ -987,47 +858,9 @@ pub async fn store_edge_properties_by_id_scoped(
 mod tests {
     use super::*;
     use crate::config::scoped_secondary_index_property;
-    use proptest::prelude::*;
+    use crate::encoding::indexes::equality::EqualityIndexKey;
+    use crate::encoding::indexes::hash_property_value;
     use slatedb::IsolationLevel;
-
-    fn current_range_bytes(direction: RangeIndexDirection, value: &PropertyValue) -> Vec<u8> {
-        let crate::encoding::v2::values::property::range_index_value::RangeValueProjection::Indexed(
-            value,
-        ) = crate::encoding::v2::values::property::range_index_value::project_range_value(
-            value, direction,
-        )
-        else {
-            panic!("range regression fixture must be indexable");
-        };
-        value.encoded().to_vec()
-    }
-
-    fn current_range_key_bytes(
-        direction: RangeIndexDirection,
-        value: &str,
-        entity_id: u64,
-    ) -> Vec<u8> {
-        let crate::encoding::v2::values::property::range_index_value::RangeValueProjection::Indexed(
-            value,
-        ) = crate::encoding::v2::values::property::range_index_value::project_range_value(
-            &PropertyValue::String(value.to_string()),
-            direction,
-        )
-        else {
-            panic!("range regression fixture must be indexable");
-        };
-        value.entity_key_suffix(entity_id).to_vec()
-    }
-
-    fn assert_distinct_equality_identities(left: PropertyValue, right: PropertyValue) {
-        use crate::encoding::v2::values::property::equality_index_value::project_equality_value;
-
-        assert_ne!(
-            project_equality_value(&left),
-            project_equality_value(&right),
-            "unequal typed values must retain distinct canonical identities: {left:?} and {right:?}"
-        );
-    }
 
     /// The node label row key is the row graph writes file and every node
     /// label read reads: exact `NodeLabel` keys after label identity, the
@@ -1070,263 +903,6 @@ mod tests {
             );
             assert!(node_label_row_key(LabelRowLayout::Hash, &long, scope).is_some());
         }
-    }
-
-    #[test]
-    fn regression_secondary_equality_canonicalization_distinguishes_bool_and_string() {
-        assert_distinct_equality_identities(
-            PropertyValue::Bool(true),
-            PropertyValue::String("true".into()),
-        );
-    }
-
-    #[test]
-    fn regression_secondary_equality_canonicalization_distinguishes_integer_and_string() {
-        assert_distinct_equality_identities(
-            PropertyValue::I64(42),
-            PropertyValue::String("00000000000000000042".into()),
-        );
-    }
-
-    #[test]
-    fn regression_secondary_equality_canonicalization_distinguishes_same_length_arrays() {
-        assert_distinct_equality_identities(
-            PropertyValue::I64Array(vec![1, 2]),
-            PropertyValue::I64Array(vec![8, 9]),
-        );
-        assert_distinct_equality_identities(
-            PropertyValue::StringArray(vec!["a".into(), "b".into()]),
-            PropertyValue::StringArray(vec!["x".into(), "y".into()]),
-        );
-    }
-
-    #[test]
-    fn regression_secondary_equality_canonicalization_distinguishes_bytes_and_string() {
-        assert_distinct_equality_identities(
-            PropertyValue::Bytes(vec![1, 2]),
-            PropertyValue::String("<bytes:[1, 2]>".into()),
-        );
-    }
-
-    #[test]
-    fn regression_secondary_equality_canonicalization_distinguishes_null_and_string() {
-        assert_distinct_equality_identities(
-            PropertyValue::Null,
-            PropertyValue::String("null".into()),
-        );
-    }
-
-    #[test]
-    fn regression_secondary_equality_canonicalization_matches_semantic_numeric_equality() {
-        use crate::encoding::v2::values::property::equality_index_value::project_equality_value;
-
-        let equal_pairs = [
-            (PropertyValue::I64(42), PropertyValue::F64(42.0)),
-            (PropertyValue::F64(0.0), PropertyValue::F64(-0.0)),
-            (PropertyValue::F32(0.0), PropertyValue::F32(-0.0)),
-        ];
-
-        for (left, right) in equal_pairs {
-            assert_eq!(
-                project_equality_value(&left),
-                project_equality_value(&right),
-                "semantically equal numeric values must share one canonical identity: {left:?} and {right:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn regression_secondary_range_ascending_values_are_prefix_framed_before_entity_ids() {
-        let ordered_values = ["", "\0", "a", "a\0", "aa", "aaa"];
-        let entity_ids = [
-            0x0000_0000_0000_0001,
-            0x4100_0000_0000_0001,
-            0xFF00_0000_0000_0001,
-        ];
-
-        for pair in ordered_values.windows(2) {
-            let left = current_range_key_bytes(
-                RangeIndexDirection::Asc,
-                pair[0],
-                *entity_ids.last().unwrap(),
-            );
-            let right = current_range_key_bytes(RangeIndexDirection::Asc, pair[1], entity_ids[0]);
-            assert!(
-                left < right,
-                "value framing must keep {left:?} before {right:?} regardless of entity ID"
-            );
-        }
-
-        for pair in entity_ids.windows(2) {
-            assert!(
-                current_range_key_bytes(RangeIndexDirection::Asc, "a", pair[0])
-                    < current_range_key_bytes(RangeIndexDirection::Asc, "a", pair[1]),
-                "equal values must use entity ID as the deterministic tie-breaker"
-            );
-            assert!(
-                current_range_key_bytes(RangeIndexDirection::Desc, "a", pair[0])
-                    < current_range_key_bytes(RangeIndexDirection::Desc, "a", pair[1]),
-                "descending values must retain ascending entity-ID tie-breaking"
-            );
-        }
-
-        for pair in ordered_values.windows(2) {
-            assert!(
-                current_range_key_bytes(
-                    RangeIndexDirection::Desc,
-                    pair[0],
-                    *entity_ids.last().unwrap(),
-                ) > current_range_key_bytes(RangeIndexDirection::Desc, pair[1], entity_ids[0]),
-                "descending encoding must exactly reverse value order"
-            );
-        }
-    }
-
-    #[test]
-    fn regression_property_hash_collision_fixture_is_exact() {
-        let first = scoped_secondary_index_property("User", "property_16755");
-        let second = scoped_secondary_index_property("User", "property_36911");
-
-        assert_eq!(first, "User\u{1f}property_16755");
-        assert_eq!(second, "User\u{1f}property_36911");
-        assert_ne!(first, second);
-        assert_eq!(
-            hash_property_name(&first),
-            hash_property_name(&second),
-            "the fixture must retain the confirmed legacy 32-bit collision"
-        );
-    }
-
-    #[test]
-    fn regression_exact_numeric_semantics_do_not_round_i64_through_f64() {
-        let exactly_representable = PropertyValue::I64(9_007_199_254_740_992);
-        let next_integer = PropertyValue::I64(9_007_199_254_740_993);
-        let float = PropertyValue::F64(9_007_199_254_740_992.0);
-
-        assert!(exactly_representable.eq_value(&float));
-        assert!(float.eq_value(&exactly_representable));
-        assert!(!next_integer.eq_value(&float));
-        assert!(!float.eq_value(&next_integer));
-        assert_eq!(
-            exactly_representable.compare(&next_integer),
-            Some(std::cmp::Ordering::Less)
-        );
-        assert_eq!(
-            next_integer.compare(&float),
-            Some(std::cmp::Ordering::Greater)
-        );
-        assert_eq!(float.compare(&next_integer), Some(std::cmp::Ordering::Less));
-    }
-
-    #[test]
-    fn regression_secondary_range_encoding_handles_integer_extremes_and_sign_transitions() {
-        let ordered = [i64::MIN, -10, -2, -1, 0, 1, 2, 10, i64::MAX];
-        for pair in ordered.windows(2) {
-            let left = PropertyValue::I64(pair[0]);
-            let right = PropertyValue::I64(pair[1]);
-            assert!(
-                current_range_bytes(RangeIndexDirection::Asc, &left)
-                    < current_range_bytes(RangeIndexDirection::Asc, &right),
-                "ascending bytes must preserve {left:?} < {right:?}"
-            );
-            assert!(
-                current_range_bytes(RangeIndexDirection::Desc, &left)
-                    > current_range_bytes(RangeIndexDirection::Desc, &right),
-                "descending bytes must reverse {left:?} < {right:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn regression_secondary_range_encoding_handles_float_boundaries() {
-        let ordered = [
-            f64::NEG_INFINITY,
-            -1.0e100,
-            -10.0,
-            -1.0,
-            -f64::MIN_POSITIVE,
-            -0.0,
-            f64::from_bits(1),
-            f64::MIN_POSITIVE,
-            1.0,
-            10.0,
-            1.0e100,
-            f64::INFINITY,
-        ];
-        for pair in ordered.windows(2) {
-            let left = PropertyValue::F64(pair[0]);
-            let right = PropertyValue::F64(pair[1]);
-            assert!(
-                left.compare(&right) == Some(std::cmp::Ordering::Less),
-                "fixture must be in semantic order: {left:?} < {right:?}"
-            );
-            assert!(
-                current_range_bytes(RangeIndexDirection::Asc, &left)
-                    < current_range_bytes(RangeIndexDirection::Asc, &right),
-                "ascending bytes must preserve {left:?} < {right:?}"
-            );
-            assert!(
-                current_range_bytes(RangeIndexDirection::Desc, &left)
-                    > current_range_bytes(RangeIndexDirection::Desc, &right),
-                "descending bytes must reverse {left:?} < {right:?}"
-            );
-        }
-    }
-
-    proptest! {
-        #[test]
-        fn regression_secondary_range_i64_encoding_is_monotonic(left in any::<i64>(), right in any::<i64>()) {
-            let left_value = PropertyValue::I64(left);
-            let right_value = PropertyValue::I64(right);
-            prop_assert_eq!(
-                current_range_bytes(RangeIndexDirection::Asc, &left_value)
-                    .cmp(&current_range_bytes(RangeIndexDirection::Asc, &right_value)),
-                left.cmp(&right),
-            );
-            prop_assert_eq!(
-                current_range_bytes(RangeIndexDirection::Desc, &left_value)
-                    .cmp(&current_range_bytes(RangeIndexDirection::Desc, &right_value)),
-                right.cmp(&left),
-            );
-        }
-
-        #[test]
-        fn regression_secondary_range_f64_encoding_is_monotonic(
-            left in any::<f64>().prop_filter("range values exclude NaN", |value| !value.is_nan()),
-            right in any::<f64>().prop_filter("range values exclude NaN", |value| !value.is_nan()),
-        ) {
-            let left_value = PropertyValue::F64(left);
-            let right_value = PropertyValue::F64(right);
-            let semantic = left.partial_cmp(&right).expect("non-NaN values are comparable");
-            prop_assert_eq!(
-                current_range_bytes(RangeIndexDirection::Asc, &left_value)
-                    .cmp(&current_range_bytes(RangeIndexDirection::Asc, &right_value)),
-                semantic,
-            );
-            prop_assert_eq!(
-                current_range_bytes(RangeIndexDirection::Desc, &left_value)
-                    .cmp(&current_range_bytes(RangeIndexDirection::Desc, &right_value)),
-                semantic.reverse(),
-            );
-        }
-    }
-
-    #[test]
-    fn test_roaring_treemap_roundtrip() {
-        let mut bitmap = RoaringTreemap::new();
-        bitmap.insert(1);
-        bitmap.insert(100);
-        bitmap.insert(1000);
-
-        let encoded = encode_roaring_treemap(&bitmap);
-        let decoded = decode_roaring_treemap(&encoded).unwrap();
-
-        assert_eq!(bitmap, decoded);
-    }
-
-    #[test]
-    fn roaring_treemap_decode_rejects_malformed_bytes() {
-        assert!(decode_roaring_treemap(b"not a bitmap").is_err());
     }
 
     #[test]

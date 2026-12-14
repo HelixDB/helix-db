@@ -515,42 +515,6 @@ mod tests {
         }
     }
 
-    /// Release measurement: `cargo test --release -p db cosine_norm_throughput
-    /// -- --ignored --nocapture`.
-    #[test]
-    #[ignore = "throughput measurement, run explicitly in release"]
-    fn cosine_norm_throughput() {
-        use std::{hint::black_box, time::Instant};
-
-        let mut rng = TestRng(0x2026_1007);
-        for dimension in [768, 1536] {
-            let vectors = (0..1_000)
-                .map(|_| UnalignedVector::from_vec(rng.vector(dimension)))
-                .collect::<Vec<_>>();
-            let rounds = 200;
-            let time = |norm: &dyn Fn(&UnalignedVector<f32>) -> f32| {
-                let started = Instant::now();
-                for _ in 0..rounds {
-                    for vector in &vectors {
-                        black_box(norm(black_box(vector)));
-                    }
-                }
-                started.elapsed().as_nanos() as f64 / (rounds * vectors.len()) as f64
-            };
-            let reference = time(&reference_norm);
-            let production = time(&Cosine::norm_no_header);
-            let sampled = 200_000;
-            let fallbacks = (0..sampled)
-                .filter(|_| fast_norm(&UnalignedVector::from_vec(rng.vector(dimension))).is_none())
-                .count();
-            println!(
-                "dimension={dimension} reference_ns={reference:.1} production_ns={production:.1} \
-                 speedup={:.1}x fallbacks={fallbacks} sampled={sampled}",
-                reference / production
-            );
-        }
-    }
-
     #[test]
     fn scaled_norm_and_distance_remain_finite_at_f32_extremes() {
         let huge = Item::<Cosine>::new(vec![f32::MAX, f32::MAX]);

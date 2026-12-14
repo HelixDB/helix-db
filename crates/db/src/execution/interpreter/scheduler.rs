@@ -120,7 +120,7 @@ impl<'db> ExecutionContext<'db> {
                     }
                     None => self.execute_step(step, fused.get(&id).copied()).await?,
                 };
-                self.record_step_output(step, value);
+                self.record_step_value(step, value);
             }
             Ok(())
         })
@@ -138,7 +138,7 @@ impl<'db> ExecutionContext<'db> {
                 let step = step_by_id(by_id, id)?;
                 let value = self.execute_step(step, fused.get(&id).copied()).await?;
                 self.check_execution_deadline()?;
-                self.record_step_output(step, value);
+                self.record_step_value(step, value);
             }
             Ok(())
         })
@@ -169,7 +169,7 @@ impl<'db> ExecutionContext<'db> {
                 .collect::<Result<Vec<_>>>()?;
 
             for completed in future::try_join_all(futures).await? {
-                self.record_step_output(completed.step, completed.value);
+                self.record_step_value(completed.step, completed.value);
             }
         }
         Ok(())
@@ -214,7 +214,7 @@ impl<'db> ExecutionContext<'db> {
                 });
             }
             for completed in future::try_join_all(futures).await? {
-                self.record_step_output(completed.step, completed.value);
+                self.record_step_value(completed.step, completed.value);
             }
         }
         Ok(())
@@ -303,10 +303,6 @@ impl<'db> ExecutionContext<'db> {
             #[cfg(test)]
             deadline_checks_remaining: std::sync::atomic::AtomicUsize::new(usize::MAX),
         })
-    }
-
-    fn record_step_output(&mut self, step: &exec::ExecStep, value: ExecutionValue) {
-        self.record_step_value(step, value);
     }
 
     fn initialize_step_output_uses(
@@ -626,7 +622,7 @@ mod tests {
         let exec::ExecExecutionStage::Parallel(stage) = &order.stages()[0] else {
             panic!("first stage should be parallel");
         };
-        assert_eq!(stage.max_concurrency().get(), 2);
+        assert_eq!(stage.policy().max_concurrency().get(), 2);
 
         let result = db
             .execute(&plan, context::ParamBindings::default())

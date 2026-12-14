@@ -1,6 +1,3 @@
-use super::super::sources::{
-    edge_source_hard_cardinality_upper_bound, node_source_hard_cardinality_upper_bound,
-};
 use crate::{catalog, ir, logical};
 
 pub(in crate::rules::access) fn access_distinct_is_noop(
@@ -13,7 +10,9 @@ pub(in crate::rules::access) fn access_distinct_is_noop(
 }
 
 fn node_access_distinct_is_noop(source: &ir::NodeAccessSourcePlan) -> bool {
-    node_source_hard_cardinality_upper_bound(source).is_some_and(|upper| upper <= 1)
+    source
+        .hard_cardinality_upper_bound()
+        .is_some_and(|upper| upper <= 1)
         || node_source_is_duplicate_free(source.as_ref())
 }
 
@@ -47,7 +46,9 @@ fn node_source_is_duplicate_free(source: &ir::NodeAccessPlan) -> bool {
 }
 
 fn edge_access_distinct_is_noop(source: &ir::EdgeAccessSourcePlan) -> bool {
-    edge_source_hard_cardinality_upper_bound(source).is_some_and(|upper| upper <= 1)
+    source
+        .hard_cardinality_upper_bound()
+        .is_some_and(|upper| upper <= 1)
         || edge_source_is_duplicate_free(source.as_ref())
 }
 

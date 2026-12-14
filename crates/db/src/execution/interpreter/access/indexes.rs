@@ -13,7 +13,54 @@ use crate::encoding::property::property_value::PropertyValue as DbPropertyValue;
 use crate::error::{HelixDbError, Result};
 use crate::index_lifecycle::repository::LayoutView;
 #[cfg(test)]
+use crate::index_lifecycle::repository::ReaderStorageCompatibility;
+#[cfg(test)]
 use crate::HelixStorage;
+#[cfg(test)]
+use slatedb::{Db, DbReadOps};
+
+/// A live storage handle a test reads outside any request view, in the
+/// format its owner has observed.
+#[cfg(test)]
+struct LiveView<'a, R> {
+    reads: &'a R,
+    compatibility: ReaderStorageCompatibility,
+}
+
+#[cfg(test)]
+impl<'a, R> LiveView<'a, R> {
+    /// A live reader, which reads the format its database last observed.
+    const fn reader(reads: &'a R, compatibility: ReaderStorageCompatibility) -> Self {
+        Self {
+            reads,
+            compatibility,
+        }
+    }
+}
+
+#[cfg(test)]
+impl<'a> LiveView<'a, Db> {
+    /// A live writer, which only serves a current store.
+    const fn writer(reads: &'a Db) -> Self {
+        Self {
+            reads,
+            compatibility: ReaderStorageCompatibility::Current,
+        }
+    }
+}
+
+#[cfg(test)]
+impl<R: DbReadOps + Send + Sync> LayoutView for LiveView<'_, R> {
+    type Reads = R;
+
+    fn reads(&self) -> &R {
+        self.reads
+    }
+
+    fn compatibility(&self) -> ReaderStorageCompatibility {
+        self.compatibility
+    }
+}
 
 impl<'db> ExecutionContext<'db> {
     pub(in crate::execution::interpreter) fn index_value(
@@ -65,7 +112,7 @@ impl<'db> ExecutionContext<'db> {
                     HelixStorage::Reader(reader) => {
                         lookup_equality_in_view(
                             self,
-                            &crate::index_lifecycle::repository::LiveView::reader(
+                            &LiveView::reader(
                                 reader.as_ref(),
                                 self.db.reader_storage_compatibility_for_tests(),
                             ),
@@ -78,7 +125,7 @@ impl<'db> ExecutionContext<'db> {
                     HelixStorage::Writer(writer) => {
                         lookup_equality_in_view(
                             self,
-                            &crate::index_lifecycle::repository::LiveView::writer(writer.db()),
+                            &LiveView::writer(writer.db()),
                             identity.as_ref(),
                             property,
                             value,
@@ -159,7 +206,7 @@ impl<'db> ExecutionContext<'db> {
                         HelixStorage::Reader(reader) => {
                             lookup_managed_equalities_in_view(
                                 self,
-                                &crate::index_lifecycle::repository::LiveView::reader(
+                                &LiveView::reader(
                                     reader.as_ref(),
                                     self.db.reader_storage_compatibility_for_tests(),
                                 ),
@@ -171,7 +218,7 @@ impl<'db> ExecutionContext<'db> {
                         HelixStorage::Writer(writer) => {
                             lookup_managed_equalities_in_view(
                                 self,
-                                &crate::index_lifecycle::repository::LiveView::writer(writer.db()),
+                                &LiveView::writer(writer.db()),
                                 &identity,
                                 values,
                             )
@@ -247,7 +294,7 @@ impl<'db> ExecutionContext<'db> {
                     HelixStorage::Reader(reader) => {
                         unindexed_label_rows_in_view(
                             self,
-                            &crate::index_lifecycle::repository::LiveView::reader(
+                            &LiveView::reader(
                                 reader.as_ref(),
                                 self.db.reader_storage_compatibility_for_tests(),
                             ),
@@ -261,7 +308,7 @@ impl<'db> ExecutionContext<'db> {
                     HelixStorage::Writer(writer) => {
                         unindexed_label_rows_in_view(
                             self,
-                            &crate::index_lifecycle::repository::LiveView::writer(writer.db()),
+                            &LiveView::writer(writer.db()),
                             &identity,
                             label,
                             accept,
@@ -479,7 +526,7 @@ impl<'db> ExecutionContext<'db> {
                 match self.db.storage() {
                     HelixStorage::Reader(reader) => {
                         crate::search::lookup_global_edge_label_index_admitted(
-                            &crate::index_lifecycle::repository::LiveView::reader(
+                            &LiveView::reader(
                                 reader.as_ref(),
                                 self.db.reader_storage_compatibility_for_tests(),
                             ),
@@ -491,7 +538,7 @@ impl<'db> ExecutionContext<'db> {
                     }
                     HelixStorage::Writer(writer) => {
                         crate::search::lookup_global_edge_label_index_admitted(
-                            &crate::index_lifecycle::repository::LiveView::writer(writer.db()),
+                            &LiveView::writer(writer.db()),
                             label,
                             self.tenant_scope,
                             self.row_memory.as_ref(),
@@ -502,63 +549,6 @@ impl<'db> ExecutionContext<'db> {
             },
             closed: Err(HelixDbError::InvariantViolation(
                 "global edge label lookup escaped its request read view".to_string(),
-            )),
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) async fn lookup_global_edge_equality_index(
-        &self,
-        property: &str,
-        value: &DbPropertyValue,
-    ) -> Result<bitmap::Bitmap> {
-        let identity = crate::config::split_scoped_secondary_index_property(property)
-            .map(|(label, property)| {
-                secondary_identity(
-                    crate::index_lifecycle::IndexIdentityFamily::SecondaryEquality,
-                    crate::index_lifecycle::IndexElementKind::Edge,
-                    label,
-                    property,
-                )
-            })
-            .transpose()?;
-        if let Some(active) = self.active_write_tx() {
-            return lookup_equality_in_view(self, &active.txn, identity.as_ref(), property, value)
-                .await;
-        }
-        if let Some(view) = self.request_read_view() {
-            return lookup_equality_in_view(self, view, identity.as_ref(), property, value).await;
-        }
-        outside_request_view!(
-            relaxed: {
-                match self.db.storage() {
-                    HelixStorage::Reader(reader) => {
-                        lookup_equality_in_view(
-                            self,
-                            &crate::index_lifecycle::repository::LiveView::reader(
-                                reader.as_ref(),
-                                self.db.reader_storage_compatibility_for_tests(),
-                            ),
-                            identity.as_ref(),
-                            property,
-                            value,
-                        )
-                        .await
-                    }
-                    HelixStorage::Writer(writer) => {
-                        lookup_equality_in_view(
-                            self,
-                            &crate::index_lifecycle::repository::LiveView::writer(writer.db()),
-                            identity.as_ref(),
-                            property,
-                            value,
-                        )
-                        .await
-                    }
-                }
-            },
-            closed: Err(HelixDbError::InvariantViolation(
-                "edge secondary equality lookup escaped its request read view".to_string(),
             )),
         )
     }
@@ -578,7 +568,7 @@ impl<'db> ExecutionContext<'db> {
                             self.db.reader_storage_compatibility_for_tests().label_rows()
                         }
                         HelixStorage::Writer(writer) => {
-                            crate::index_lifecycle::repository::LiveView::writer(writer.db())
+                            LiveView::writer(writer.db())
                                 .compatibility()
                                 .label_rows()
                         }
@@ -625,7 +615,7 @@ impl<'db> ExecutionContext<'db> {
                 match self.db.storage() {
                     HelixStorage::Reader(reader) => {
                         crate::search::lookup_neighbors_by_label_admitted(
-                            &crate::index_lifecycle::repository::LiveView::reader(
+                            &LiveView::reader(
                                 reader.as_ref(),
                                 self.db.reader_storage_compatibility_for_tests(),
                             ),
@@ -639,7 +629,7 @@ impl<'db> ExecutionContext<'db> {
                     }
                     HelixStorage::Writer(writer) => {
                         crate::search::lookup_neighbors_by_label_admitted(
-                            &crate::index_lifecycle::repository::LiveView::writer(writer.db()),
+                            &LiveView::writer(writer.db()),
                             direction,
                             node_id,
                             label,
@@ -661,10 +651,6 @@ impl<'db> ExecutionContext<'db> {
         from: u64,
         to: u64,
     ) -> Result<bitmap::Bitmap> {
-        #[cfg(test)]
-        self.pull_work
-            .pair_reads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(active) = self.active_write_tx() {
             return crate::search::lookup_edge_pair_index_admitted(
                 &active.txn,
@@ -1025,12 +1011,7 @@ fn secondary_catalog_unavailable() -> HelixDbError {
 }
 
 #[cfg(test)]
-pub(super) fn scoped_property_key(key: &catalog::ScopedPropertyKey) -> String {
-    crate::config::scoped_secondary_index_property(key.label.as_ref(), key.property.as_ref())
-}
-
-#[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::super::super::test_support;
     use super::*;
     use helix_ast::query::QueryValue;
@@ -1075,7 +1056,7 @@ pub(super) mod tests {
         )
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn index_value_converts_literals_and_runtime_parameters() {
         let db = test_support::open_db("access-index-value-conversion").await;
         let static_param = name("static_age");
@@ -1110,7 +1091,7 @@ pub(super) mod tests {
         );
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn index_value_rejects_missing_parameters() {
         let db = test_support::open_db("access-index-value-missing-param").await;
         let ctx = ExecutionContext::new(&db, context::ParamBindings::default());
@@ -1121,18 +1102,6 @@ pub(super) mod tests {
         assert!(err.to_string().contains("parameter `missing` is not bound"));
     }
 
-    #[cfg_attr(test, test)]
-    fn scoped_property_key_uses_internal_secondary_index_scope() {
-        let key = catalog::ScopedPropertyKey::try_new("User", "email")
-            .expect("valid scoped property key");
-
-        assert_eq!(
-            scoped_property_key(&key),
-            crate::config::scoped_secondary_index_property("User", "email")
-        );
-    }
-
-    #[cfg(test)]
     #[tokio::test]
     async fn direct_storage_dispatches_all_index_lookup_contracts() {
         let config = test_support::in_memory_config("access-reader-index-lookups")
@@ -1155,18 +1124,6 @@ pub(super) mod tests {
         )
         .await;
         let mut writer_context = ExecutionContext::new(&writer, context::ParamBindings::default());
-        assert_eq!(
-            writer_context
-                .lookup_global_edge_equality_index(
-                    &crate::config::scoped_secondary_index_property("FOLLOWS", "status"),
-                    &DbPropertyValue::String("active".to_string()),
-                )
-                .await
-                .expect("writer edge equality lookup succeeds")
-                .into_iter()
-                .collect::<Vec<_>>(),
-            vec![edge]
-        );
         // Direct writer reads obey the same ownership contract as snapshot
         // reads: reject before decoding, then retain the charge through iteration.
         for limit in [1, 1_000_000] {
@@ -1224,18 +1181,6 @@ pub(super) mod tests {
         );
         assert_eq!(
             context
-                .lookup_global_edge_equality_index(
-                    &crate::config::scoped_secondary_index_property("FOLLOWS", "status"),
-                    &DbPropertyValue::String("active".to_string()),
-                )
-                .await
-                .expect("reader global edge equality lookup succeeds")
-                .into_iter()
-                .collect::<Vec<_>>(),
-            vec![edge]
-        );
-        assert_eq!(
-            context
                 .lookup_neighbors_by_label(
                     crate::encoding::indexes::EdgeDirection::Out,
                     alice,
@@ -1278,7 +1223,7 @@ pub(super) mod tests {
         );
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn exact_equality_dispatch_rejects_every_wrong_catalog_lane() {
         use crate::encoding::v2::keys::scope::DataScope;
 
@@ -1318,7 +1263,7 @@ pub(super) mod tests {
         );
         assert!(lookup_managed_active_point_exact(
             None,
-            &crate::index_lifecycle::repository::LiveView::writer(db.inner_db().as_ref()),
+            &LiveView::writer(db.inner_db().as_ref()),
             &node_unique,
             &value,
             true,
@@ -1328,7 +1273,7 @@ pub(super) mod tests {
         .is_empty());
         assert!(lookup_managed_active_point_exact(
             None,
-            &crate::index_lifecycle::repository::LiveView::writer(db.inner_db().as_ref()),
+            &LiveView::writer(db.inner_db().as_ref()),
             &node_unique,
             &value,
             false,
@@ -1342,7 +1287,7 @@ pub(super) mod tests {
         );
         assert!(lookup_managed_active_point_exact(
             None,
-            &crate::index_lifecycle::repository::LiveView::writer(db.inner_db().as_ref()),
+            &LiveView::writer(db.inner_db().as_ref()),
             &edge_equality,
             &value,
             false,
@@ -1352,7 +1297,7 @@ pub(super) mod tests {
         .is_empty());
         assert!(lookup_managed_active_point_exact(
             None,
-            &crate::index_lifecycle::repository::LiveView::writer(db.inner_db().as_ref()),
+            &LiveView::writer(db.inner_db().as_ref()),
             &edge_equality,
             &value,
             true,
@@ -1366,7 +1311,7 @@ pub(super) mod tests {
         );
         assert!(lookup_managed_active_point_exact(
             None,
-            &crate::index_lifecycle::repository::LiveView::writer(db.inner_db().as_ref()),
+            &LiveView::writer(db.inner_db().as_ref()),
             &edge_unique,
             &value,
             true,
@@ -1376,7 +1321,7 @@ pub(super) mod tests {
         .is_empty());
         assert!(lookup_managed_active_point_exact(
             None,
-            &crate::index_lifecycle::repository::LiveView::writer(db.inner_db().as_ref()),
+            &LiveView::writer(db.inner_db().as_ref()),
             &edge_unique,
             &value,
             false,
@@ -1392,7 +1337,7 @@ pub(super) mod tests {
         ] {
             assert!(lookup_managed_active_point_exact(
                 None,
-                &crate::index_lifecycle::repository::LiveView::writer(db.inner_db().as_ref()),
+                &LiveView::writer(db.inner_db().as_ref()),
                 &secondary_handle(range),
                 &value,
                 false,
@@ -1426,7 +1371,7 @@ pub(super) mod tests {
         );
         assert!(lookup_managed_active_point_exact(
             None,
-            &crate::index_lifecycle::repository::LiveView::writer(db.inner_db().as_ref()),
+            &LiveView::writer(db.inner_db().as_ref()),
             &vector_handle,
             &value,
             false,
@@ -1596,7 +1541,7 @@ pub(super) mod tests {
         fallback_context.close_request_read_view().unwrap();
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn active_transaction_dispatches_index_lookup_contracts() {
         let config = test_support::in_memory_config("access-active-index-lookups")
             .with_equality_index("User", "status")
@@ -1696,18 +1641,6 @@ pub(super) mod tests {
                 .into_iter()
                 .collect::<Vec<_>>(),
             vec![alice]
-        );
-        assert_eq!(
-            context
-                .lookup_global_edge_equality_index(
-                    &crate::config::scoped_secondary_index_property("FOLLOWS", "status"),
-                    &DbPropertyValue::String("active".to_string()),
-                )
-                .await
-                .expect("transaction edge equality lookup succeeds")
-                .into_iter()
-                .collect::<Vec<_>>(),
-            vec![edge]
         );
         assert_eq!(
             context
@@ -1823,7 +1756,7 @@ pub(super) mod tests {
             .expect("exact fallback request snapshot closes");
     }
 
-    #[cfg_attr(test, tokio::test)]
+    #[tokio::test]
     async fn request_snapshot_excludes_concurrent_edge_index_and_endpoint_phantoms() {
         let db = test_support::open_db("access-edge-index-request-snapshot").await;
         let alice = test_support::add_user(&db, "alice").await;

@@ -6,14 +6,16 @@ use bytes::Bytes;
 
 use crate::encoding::error::EncodingError;
 use crate::index_lifecycle::{
-    BuildOperationOutcome, BulkBuildAttempts, BulkBuildProgress, IndexOperationExecutionState,
-    IndexOperationFamily, IndexOperationKind, IndexOperationOutcome, IndexOperationProgress,
-    IndexOperationQueueSchedule, IndexOperationRecord, LegacyVectorDirectoryValidationProgress,
-    LegacyVectorValidationLane, LegacyVectorValidationProgress, NoCursorProgress,
+    BuildOperationOutcome, BulkBuildAttempts, BulkBuildProgress, ClaimSequence, IndexCursor,
+    IndexEntityId, IndexOperationBlocker, IndexOperationExecutionState, IndexOperationFamily,
+    IndexOperationKind, IndexOperationOutcome, IndexOperationProgress, IndexOperationQueueSchedule,
+    IndexOperationRecord, LegacyVectorDirectoryValidationProgress, LegacyVectorValidationLane,
+    LegacyVectorValidationProgress, NoCursorProgress, OperationClaim, OperationCounters,
     PrefixScanProgress, SecondaryBuildProgress, SecondaryBuildStage, SecondaryCleanupProgress,
     SourceScanProgress, TextBuildProgress, TextBuildStage, TextCleanupProgress,
     TextManifestPageValidationProgress, TextManifestPartitionValidation,
     TextManifestValidationProgress, VectorBuildProgress, VectorBuildStage, VectorCleanupProgress,
+    WriterEpoch,
 };
 
 #[cfg(test)]
@@ -715,6 +717,143 @@ fn take_execution_state(
     }
 }
 
+fn put_cursor(encoder: &mut ValueEncoder, cursor: Option<&IndexCursor>) {
+    put_option(encoder, cursor, |encoder, cursor| {
+        encoder.put_bytes(cursor.as_bytes())
+    });
+}
+
+fn take_cursor(decoder: &mut ValueDecoder<'_>) -> Result<Option<IndexCursor>, EncodingError> {
+    decoder.take_option(|decoder| {
+        IndexCursor::try_new(decoder.take_bytes(crate::index_lifecycle::INDEX_CURSOR_MAX_LEN)?)
+            .map_err(operation_model_error)
+    })
+}
+
+fn put_counters(encoder: &mut ValueEncoder, counters: OperationCounters) {
+    encoder.put_u64(counters.entities);
+    encoder.put_u64(counters.input_bytes);
+    encoder.put_u64(counters.output_operations);
+    encoder.put_u64(counters.output_bytes);
+}
+
+fn take_counters(decoder: &mut ValueDecoder<'_>) -> Result<OperationCounters, EncodingError> {
+    Ok(OperationCounters {
+        entities: decoder.take_u64()?,
+        input_bytes: decoder.take_u64()?,
+        output_operations: decoder.take_u64()?,
+        output_bytes: decoder.take_u64()?,
+    })
+}
+
+fn put_claim(encoder: &mut ValueEncoder, claim: OperationClaim) {
+    put_writer_epoch(encoder, claim.writer_epoch);
+    encoder.put_u64(claim.sequence.get());
+}
+
+fn take_claim(decoder: &mut ValueDecoder<'_>) -> Result<OperationClaim, EncodingError> {
+    Ok(OperationClaim {
+        writer_epoch: take_writer_epoch(decoder)?,
+        sequence: ClaimSequence::new(decoder.take_u64()?).map_err(operation_model_error)?,
+    })
+}
+
+fn put_blocker(encoder: &mut ValueEncoder, blocker: &IndexOperationBlocker) {
+    match blocker {
+        IndexOperationBlocker::InvalidSourceData {
+            entity_kind,
+            entity_id,
+        } => {
+            encoder.put_u8(0x01);
+            put_element_kind(encoder, *entity_kind);
+            encoder.put_u64(entity_id.get());
+        }
+        IndexOperationBlocker::UniquenessViolation {
+            first_entity_id,
+            second_entity_id,
+        } => {
+            encoder.put_u8(0x02);
+            encoder.put_u64(first_entity_id.get());
+            encoder.put_u64(second_entity_id.get());
+        }
+        IndexOperationBlocker::OversizedEntity {
+            entity_kind,
+            entity_id,
+            observed,
+            limit,
+        } => {
+            encoder.put_u8(0x03);
+            put_element_kind(encoder, *entity_kind);
+            encoder.put_u64(entity_id.get());
+            encoder.put_u64(*observed);
+            encoder.put_u64(*limit);
+        }
+        IndexOperationBlocker::ManifestLimit {
+            partition,
+            observed,
+            limit,
+        } => {
+            encoder.put_u8(0x04);
+            put_partition(encoder, partition);
+            encoder.put_u64(*observed);
+            encoder.put_u64(*limit);
+        }
+        IndexOperationBlocker::ObjectStoreConfigurationUnavailable => encoder.put_u8(0x06),
+        IndexOperationBlocker::InvariantViolation => encoder.put_u8(0x07),
+        IndexOperationBlocker::InvalidLegacyPhysical => encoder.put_u8(0x0A),
+    }
+}
+
+enum DecodedIndexOperationBlocker {
+    Current(IndexOperationBlocker),
+    LegacyReaderCoordinationUnavailable,
+}
+
+fn take_blocker(
+    decoder: &mut ValueDecoder<'_>,
+) -> Result<DecodedIndexOperationBlocker, EncodingError> {
+    let blocker = match decoder.take_u8()? {
+        0x01 => DecodedIndexOperationBlocker::Current(IndexOperationBlocker::InvalidSourceData {
+            entity_kind: take_element_kind(decoder)?,
+            entity_id: IndexEntityId::new(decoder.take_u64()?),
+        }),
+        0x02 => DecodedIndexOperationBlocker::Current(IndexOperationBlocker::UniquenessViolation {
+            first_entity_id: IndexEntityId::new(decoder.take_u64()?),
+            second_entity_id: IndexEntityId::new(decoder.take_u64()?),
+        }),
+        0x03 => DecodedIndexOperationBlocker::Current(IndexOperationBlocker::OversizedEntity {
+            entity_kind: take_element_kind(decoder)?,
+            entity_id: IndexEntityId::new(decoder.take_u64()?),
+            observed: decoder.take_u64()?,
+            limit: decoder.take_u64()?,
+        }),
+        0x04 => DecodedIndexOperationBlocker::Current(IndexOperationBlocker::ManifestLimit {
+            partition: take_partition(decoder)?,
+            observed: decoder.take_u64()?,
+            limit: decoder.take_u64()?,
+        }),
+        0x05 => DecodedIndexOperationBlocker::LegacyReaderCoordinationUnavailable,
+        0x06 => DecodedIndexOperationBlocker::Current(
+            IndexOperationBlocker::ObjectStoreConfigurationUnavailable,
+        ),
+        0x07 => DecodedIndexOperationBlocker::Current(IndexOperationBlocker::InvariantViolation),
+        0x0A => DecodedIndexOperationBlocker::Current(IndexOperationBlocker::InvalidLegacyPhysical),
+        unknown => return Err(unknown_discriminant("operation blocker", unknown)),
+    };
+    if let DecodedIndexOperationBlocker::Current(blocker) = &blocker {
+        blocker.validate().map_err(operation_model_error)?;
+    }
+    Ok(blocker)
+}
+
+fn put_writer_epoch(encoder: &mut ValueEncoder, value: WriterEpoch) {
+    encoder.put_uuid(value.as_bytes());
+}
+
+fn take_writer_epoch(decoder: &mut ValueDecoder<'_>) -> Result<WriterEpoch, EncodingError> {
+    WriterEpoch::from_bytes(decoder.take_array::<UUID_LEN>()?).map_err(model_error)
+}
+
 #[cfg(test)]
 mod wire_fixtures {
     use std::fmt::Write;
@@ -1090,6 +1229,13 @@ bulk_build_stage=070000000575707065720100000006637572736f72000000000000000500000
             .unwrap_err()
             .to_string()
             .contains("unknown V2 vector build stage discriminant 0x08"));
+    }
+
+    #[test]
+    fn unknown_blocker_discriminant_is_rejected() {
+        let mut decoder =
+            ValueDecoder::new(&[INDEX_V2_VALUE_VERSION, OPERATION_RECORD_KIND, 0xFF]).unwrap();
+        assert!(take_blocker(&mut decoder).is_err());
     }
 
     #[test]

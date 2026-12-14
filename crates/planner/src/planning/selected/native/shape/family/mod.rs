@@ -5,7 +5,6 @@
 //! small ADT instead of re-matching raw AST variants.
 
 mod classify;
-mod source;
 mod wrapper;
 
 pub(super) use classify::access_stream_shape_from_ast;

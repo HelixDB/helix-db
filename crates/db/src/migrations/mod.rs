@@ -9,6 +9,8 @@
 
 pub(crate) mod background;
 pub(crate) mod datetime_strings;
+#[cfg(test)]
+mod failpoints;
 mod indexes;
 pub(crate) use indexes::label_identity::start_label_identity_copy;
 #[cfg(any(test, feature = "index-lifecycle-testing"))]
@@ -22,6 +24,8 @@ mod vector_scale;
 mod vector_simhash_directory;
 
 #[cfg(test)]
+pub(crate) use failpoints::*;
+#[cfg(test)]
 pub(crate) use indexes::equality_bitmap::make_legacy_equality_fixture;
 #[cfg(test)]
 pub(crate) use indexes::label_identity::{make_legacy_label_fixture, LabelStage, LabelTimeline};
@@ -30,9 +34,7 @@ pub(crate) use tenant::envelope::legacy_key_requires_migration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-#[cfg(test)]
-use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -298,7 +300,7 @@ impl LegacyDynamicIndexKey {
 }
 
 #[cfg(any(test, feature = "production-scale"))]
-pub fn migration_parity_legacy_catalog_row(
+pub(crate) fn migration_parity_legacy_catalog_row(
     definition: &crate::index_lifecycle::ValidatedDynamicIndexDefinition,
     tombstone: bool,
 ) -> Result<(Bytes, Bytes)> {
@@ -423,434 +425,6 @@ pub fn migration_parity_legacy_catalog_row(
     };
     legacy_index_catalog::encode_row_for_contract(DataScope::LegacyUnscoped, &identity, &entry)
         .map_err(|error| HelixDbError::Config(error.to_string()))
-}
-
-/// Stable crash-injection boundaries used by the release recovery harness.
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MigrationFailpoint {
-    JobCreationBeforeCommit,
-    JobCreationAfterCommit,
-    AllocatorReservationBefore,
-    AllocatorReservationAfter,
-    BatchReadBefore,
-    BatchReadAfter,
-    BatchWriteBefore,
-    BatchWriteAfter,
-    BatchCommitBefore,
-    BatchCommitAfter,
-    StageTransitionBefore,
-    StageTransitionAfter,
-    RewriteCompletionBefore,
-    RewriteCompletionAfter,
-    CleanupEnqueueBefore,
-    CleanupEnqueueAfter,
-    CleanupDeleteBefore,
-    CleanupDeleteAfter,
-    LegacyVectorReservationBefore,
-    LegacyVectorReservationAfter,
-    LegacyDefinitionEnqueueBefore,
-    LegacyDefinitionEnqueueAfter,
-    LegacyVectorValidationCheckpointBefore,
-    LegacyVectorValidationCheckpointAfter,
-    LegacyVectorMetadataPublicationBefore,
-    LegacyVectorMetadataPublicationAfter,
-    LegacyVectorReservationTransitionBefore,
-    LegacyVectorReservationTransitionAfter,
-    LegacyDefinitionRetirementBefore,
-    LegacyDefinitionRetirementAfter,
-    MigrationReadyPublicationBefore,
-    MigrationReadyPublicationAfter,
-    StorageSchemaCompletionBefore,
-    StorageSchemaCompletionAfter,
-    VectorDirectoryPreflightCommitBefore,
-    VectorDirectoryPreflightCommitAfter,
-    VectorDirectoryBackfillCommitBefore,
-    VectorDirectoryBackfillCommitAfter,
-    VectorDirectoryVerificationCommitBefore,
-    VectorDirectoryVerificationCommitAfter,
-    VectorDirectoryPublicationCommitBefore,
-    VectorDirectoryPublicationCommitAfter,
-}
-
-/// Durable legacy-text rebuild boundary selected by migration acceptance tests.
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LegacyTextMigrationCheckpoint {
-    BeforeEnqueue,
-    SourceScan,
-    ValidatePages,
-    ValidateRoots,
-    ValidateEntityStates,
-    AfterActivationBeforeRetirement,
-}
-
-#[cfg(test)]
-#[derive(Debug, Default)]
-struct LegacyTextMigrationCheckpointState {
-    target: Option<LegacyTextMigrationCheckpoint>,
-    triggered: bool,
-}
-
-#[cfg(test)]
-static LEGACY_TEXT_MIGRATION_CHECKPOINT: Mutex<LegacyTextMigrationCheckpointState> =
-    Mutex::new(LegacyTextMigrationCheckpointState {
-        target: None,
-        triggered: false,
-    });
-
-/// Arms one non-persisted, process-local migration interruption.
-#[cfg(test)]
-pub fn inject_legacy_text_migration_checkpoint_once(
-    checkpoint: LegacyTextMigrationCheckpoint,
-) -> Result<()> {
-    let mut state = LEGACY_TEXT_MIGRATION_CHECKPOINT
-        .lock()
-        .expect("legacy text migration checkpoint mutex is healthy");
-    if state.target.is_some() {
-        return Err(HelixDbError::Config(
-            "a legacy text migration checkpoint is already armed".to_string(),
-        ));
-    }
-    state.target = Some(checkpoint);
-    state.triggered = false;
-    Ok(())
-}
-
-/// Clears the test-only migration interruption before recovery reopen.
-#[cfg(test)]
-pub fn clear_legacy_text_migration_checkpoint() {
-    *LEGACY_TEXT_MIGRATION_CHECKPOINT
-        .lock()
-        .expect("legacy text migration checkpoint mutex is healthy") =
-        LegacyTextMigrationCheckpointState::default();
-}
-
-/// Reports whether the selected durable migration boundary was observed.
-#[cfg(test)]
-pub fn legacy_text_migration_checkpoint_was_triggered() -> bool {
-    LEGACY_TEXT_MIGRATION_CHECKPOINT
-        .lock()
-        .expect("legacy text migration checkpoint mutex is healthy")
-        .triggered
-}
-
-#[cfg(test)]
-fn trip_legacy_text_migration_checkpoint(checkpoint: LegacyTextMigrationCheckpoint) -> Result<()> {
-    let mut state = LEGACY_TEXT_MIGRATION_CHECKPOINT
-        .lock()
-        .expect("legacy text migration checkpoint mutex is healthy");
-    if state.target == Some(checkpoint) {
-        state.triggered = true;
-    }
-    if state.triggered {
-        return Err(HelixDbError::MigrationRequired {
-            reason: format!(
-                "injected legacy text migration interruption at {:?}",
-                state
-                    .target
-                    .expect("triggered checkpoint retains its target")
-            ),
-        });
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-fn check_legacy_text_migration_interruption() -> Result<()> {
-    let state = LEGACY_TEXT_MIGRATION_CHECKPOINT
-        .lock()
-        .expect("legacy text migration checkpoint mutex is healthy");
-    if state.triggered {
-        return Err(HelixDbError::MigrationRequired {
-            reason: format!(
-                "injected legacy text migration interruption at {:?}",
-                state
-                    .target
-                    .expect("triggered checkpoint retains its target")
-            ),
-        });
-    }
-    Ok(())
-}
-
-/// Observes an exact text-build stage before a worker runs a step from it:
-/// once when the dispatcher observes the queued operation, and before every
-/// step a worker runs under a retained claim.
-#[cfg(test)]
-pub(crate) fn observe_legacy_text_migration_operation(
-    operation: &crate::index_lifecycle::IndexOperationRecord,
-) -> Result<()> {
-    use crate::index_lifecycle::{
-        IndexOperationProgress, TextBuildProgress, TextBuildStage, TextManifestValidationProgress,
-    };
-
-    let IndexOperationProgress::TextBuild(TextBuildProgress::Constructing(stage)) =
-        operation.progress()
-    else {
-        return check_legacy_text_migration_interruption();
-    };
-    let checkpoint = match stage {
-        TextBuildStage::ScanSource(_) => Some(LegacyTextMigrationCheckpoint::SourceScan),
-        TextBuildStage::ValidateManifests(validation) => Some(match validation {
-            TextManifestValidationProgress::Pages(_) => {
-                LegacyTextMigrationCheckpoint::ValidatePages
-            }
-            TextManifestValidationProgress::Roots(_) => {
-                LegacyTextMigrationCheckpoint::ValidateRoots
-            }
-            TextManifestValidationProgress::EntityStates(_) => {
-                LegacyTextMigrationCheckpoint::ValidateEntityStates
-            }
-        }),
-        // Queued builds never persist CatchUp; pre-queue records holding it
-        // block before any migration boundary.
-        TextBuildStage::ScanPartitions(_)
-        | TextBuildStage::CatchUp(_)
-        | TextBuildStage::Compact(_)
-        | TextBuildStage::PrepareManifests(_)
-        | TextBuildStage::Activate(_) => None,
-    };
-    match checkpoint {
-        Some(checkpoint) => trip_legacy_text_migration_checkpoint(checkpoint),
-        None => check_legacy_text_migration_interruption(),
-    }
-}
-
-#[cfg(test)]
-impl MigrationFailpoint {
-    pub const ALL: [Self; 42] = [
-        Self::JobCreationBeforeCommit,
-        Self::JobCreationAfterCommit,
-        Self::AllocatorReservationBefore,
-        Self::AllocatorReservationAfter,
-        Self::BatchReadBefore,
-        Self::BatchReadAfter,
-        Self::BatchWriteBefore,
-        Self::BatchWriteAfter,
-        Self::BatchCommitBefore,
-        Self::BatchCommitAfter,
-        Self::StageTransitionBefore,
-        Self::StageTransitionAfter,
-        Self::RewriteCompletionBefore,
-        Self::RewriteCompletionAfter,
-        Self::CleanupEnqueueBefore,
-        Self::CleanupEnqueueAfter,
-        Self::CleanupDeleteBefore,
-        Self::CleanupDeleteAfter,
-        Self::LegacyVectorReservationBefore,
-        Self::LegacyVectorReservationAfter,
-        Self::LegacyDefinitionEnqueueBefore,
-        Self::LegacyDefinitionEnqueueAfter,
-        Self::LegacyVectorValidationCheckpointBefore,
-        Self::LegacyVectorValidationCheckpointAfter,
-        Self::LegacyVectorMetadataPublicationBefore,
-        Self::LegacyVectorMetadataPublicationAfter,
-        Self::LegacyVectorReservationTransitionBefore,
-        Self::LegacyVectorReservationTransitionAfter,
-        Self::LegacyDefinitionRetirementBefore,
-        Self::LegacyDefinitionRetirementAfter,
-        Self::MigrationReadyPublicationBefore,
-        Self::MigrationReadyPublicationAfter,
-        Self::StorageSchemaCompletionBefore,
-        Self::StorageSchemaCompletionAfter,
-        Self::VectorDirectoryPreflightCommitBefore,
-        Self::VectorDirectoryPreflightCommitAfter,
-        Self::VectorDirectoryBackfillCommitBefore,
-        Self::VectorDirectoryBackfillCommitAfter,
-        Self::VectorDirectoryVerificationCommitBefore,
-        Self::VectorDirectoryVerificationCommitAfter,
-        Self::VectorDirectoryPublicationCommitBefore,
-        Self::VectorDirectoryPublicationCommitAfter,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::JobCreationBeforeCommit => "job_creation_before_commit",
-            Self::JobCreationAfterCommit => "job_creation_after_commit",
-            Self::AllocatorReservationBefore => "allocator_reservation_before",
-            Self::AllocatorReservationAfter => "allocator_reservation_after",
-            Self::BatchReadBefore => "batch_read_before",
-            Self::BatchReadAfter => "batch_read_after",
-            Self::BatchWriteBefore => "batch_write_before",
-            Self::BatchWriteAfter => "batch_write_after",
-            Self::BatchCommitBefore => "batch_commit_before",
-            Self::BatchCommitAfter => "batch_commit_after",
-            Self::StageTransitionBefore => "stage_transition_before",
-            Self::StageTransitionAfter => "stage_transition_after",
-            Self::RewriteCompletionBefore => "rewrite_completion_before",
-            Self::RewriteCompletionAfter => "rewrite_completion_after",
-            Self::CleanupEnqueueBefore => "cleanup_enqueue_before",
-            Self::CleanupEnqueueAfter => "cleanup_enqueue_after",
-            Self::CleanupDeleteBefore => "cleanup_delete_before",
-            Self::CleanupDeleteAfter => "cleanup_delete_after",
-            Self::LegacyVectorReservationBefore => "legacy_vector_reservation_before",
-            Self::LegacyVectorReservationAfter => "legacy_vector_reservation_after",
-            Self::LegacyDefinitionEnqueueBefore => "legacy_definition_enqueue_before",
-            Self::LegacyDefinitionEnqueueAfter => "legacy_definition_enqueue_after",
-            Self::LegacyVectorValidationCheckpointBefore => {
-                "legacy_vector_validation_checkpoint_before"
-            }
-            Self::LegacyVectorValidationCheckpointAfter => {
-                "legacy_vector_validation_checkpoint_after"
-            }
-            Self::LegacyVectorMetadataPublicationBefore => {
-                "legacy_vector_metadata_publication_before"
-            }
-            Self::LegacyVectorMetadataPublicationAfter => {
-                "legacy_vector_metadata_publication_after"
-            }
-            Self::LegacyVectorReservationTransitionBefore => {
-                "legacy_vector_reservation_transition_before"
-            }
-            Self::LegacyVectorReservationTransitionAfter => {
-                "legacy_vector_reservation_transition_after"
-            }
-            Self::LegacyDefinitionRetirementBefore => "legacy_definition_retirement_before",
-            Self::LegacyDefinitionRetirementAfter => "legacy_definition_retirement_after",
-            Self::MigrationReadyPublicationBefore => "migration_ready_publication_before",
-            Self::MigrationReadyPublicationAfter => "migration_ready_publication_after",
-            Self::StorageSchemaCompletionBefore => "storage_schema_completion_before",
-            Self::StorageSchemaCompletionAfter => "storage_schema_completion_after",
-            Self::VectorDirectoryPreflightCommitBefore => {
-                "vector_directory_preflight_commit_before"
-            }
-            Self::VectorDirectoryPreflightCommitAfter => "vector_directory_preflight_commit_after",
-            Self::VectorDirectoryBackfillCommitBefore => "vector_directory_backfill_commit_before",
-            Self::VectorDirectoryBackfillCommitAfter => "vector_directory_backfill_commit_after",
-            Self::VectorDirectoryVerificationCommitBefore => {
-                "vector_directory_verification_commit_before"
-            }
-            Self::VectorDirectoryVerificationCommitAfter => {
-                "vector_directory_verification_commit_after"
-            }
-            Self::VectorDirectoryPublicationCommitBefore => {
-                "vector_directory_publication_commit_before"
-            }
-            Self::VectorDirectoryPublicationCommitAfter => {
-                "vector_directory_publication_commit_after"
-            }
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|failpoint| failpoint.as_str() == value)
-    }
-}
-
-#[cfg(test)]
-static INJECTED_MIGRATION_FAILPOINT: Mutex<Option<MigrationFailpoint>> = Mutex::new(None);
-#[cfg(test)]
-static MIGRATION_FAILPOINT_TRIGGERED: AtomicBool = AtomicBool::new(false);
-/// One-based number of the legacy vector preflight to hold open; 0 holds none.
-#[cfg(test)]
-static LEGACY_VECTOR_PREFLIGHT_HOLD: AtomicUsize = AtomicUsize::new(0);
-#[cfg(test)]
-static LEGACY_VECTOR_PREFLIGHTS_BEGUN: AtomicUsize = AtomicUsize::new(0);
-#[cfg(test)]
-const LEGACY_VECTOR_PREFLIGHT_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Overlaps legacy vector adoption activations with one preflight.
-///
-/// Counting from this call, the `preflight`-th legacy vector preflight stays
-/// open after its reads until another commit changes a reservation, or for
-/// at most two seconds. Every adoption activation waits, before it stages its
-/// writes, until that preflight has begun. So when the index worker can
-/// activate while that preflight runs, the activation commits inside the
-/// preflight's read window and the preflight's commit conflicts.
-#[cfg(test)]
-pub(crate) fn hold_legacy_vector_preflight(preflight: std::num::NonZeroUsize) {
-    LEGACY_VECTOR_PREFLIGHTS_BEGUN.store(0, Ordering::SeqCst);
-    LEGACY_VECTOR_PREFLIGHT_HOLD.store(preflight.get(), Ordering::SeqCst);
-}
-
-/// Waits until the preflight [`hold_legacy_vector_preflight`] holds has begun.
-#[cfg(test)]
-pub(crate) async fn await_held_legacy_vector_preflight() {
-    loop {
-        let held = LEGACY_VECTOR_PREFLIGHT_HOLD.load(Ordering::SeqCst);
-        if held == 0 || LEGACY_VECTOR_PREFLIGHTS_BEGUN.load(Ordering::SeqCst) >= held {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-    }
-}
-
-#[cfg(test)]
-async fn reservation_rows_for_test(
-    read: &(impl DbReadOps + Send + Sync),
-    prefix: &Bytes,
-) -> Result<Vec<(Bytes, Bytes)>> {
-    let mut rows = read.scan_prefix(prefix.clone(), ..).await?;
-    let mut collected = Vec::new();
-    while let Some(row) = rows.next().await? {
-        collected.push((row.key, row.value));
-    }
-    Ok(collected)
-}
-
-#[cfg(test)]
-impl MigrationFailpoint {
-    /// Driver checkpoints simulate a temporary interruption so cold reopen can
-    /// retry the exact adoption claim. Real configuration errors stay permanent.
-    fn injected_error(self) -> HelixDbError {
-        let message = format!("injected migration failpoint {}", self.as_str());
-        if matches!(
-            self,
-            Self::LegacyVectorValidationCheckpointBefore
-                | Self::LegacyVectorValidationCheckpointAfter
-                | Self::LegacyVectorMetadataPublicationBefore
-                | Self::LegacyVectorMetadataPublicationAfter
-                | Self::LegacyVectorReservationTransitionBefore
-                | Self::LegacyVectorReservationTransitionAfter
-                | Self::LegacyDefinitionRetirementBefore
-                | Self::LegacyDefinitionRetirementAfter
-        ) {
-            HelixDbError::Storage(slatedb::Error::unavailable(message))
-        } else {
-            HelixDbError::Config(message)
-        }
-    }
-}
-
-/// Inject one typed migration error in this process for recovery verification.
-#[cfg(test)]
-pub fn inject_migration_failpoint_once(failpoint: MigrationFailpoint) -> Result<()> {
-    let mut injected = INJECTED_MIGRATION_FAILPOINT.lock().map_err(|_| {
-        HelixDbError::InvariantViolation("migration failpoint mutex was poisoned".to_string())
-    })?;
-    *injected = Some(failpoint);
-    MIGRATION_FAILPOINT_TRIGGERED.store(false, Ordering::SeqCst);
-    Ok(())
-}
-
-/// Return whether the currently requested one-shot failpoint fired.
-#[cfg(test)]
-pub fn migration_failpoint_was_triggered() -> bool {
-    MIGRATION_FAILPOINT_TRIGGERED.load(Ordering::SeqCst)
-}
-
-#[cfg(test)]
-pub(crate) fn trip_migration_failpoint(failpoint: MigrationFailpoint) -> Result<()> {
-    let mut injected = INJECTED_MIGRATION_FAILPOINT.lock().map_err(|_| {
-        HelixDbError::InvariantViolation("migration failpoint mutex was poisoned".to_string())
-    })?;
-    if *injected == Some(failpoint) {
-        *injected = None;
-        MIGRATION_FAILPOINT_TRIGGERED.store(true, Ordering::SeqCst);
-        return Err(failpoint.injected_error());
-    }
-    drop(injected);
-    if std::env::var("HELIX_MIGRATION_FAILPOINT").as_deref() != Ok(failpoint.as_str()) {
-        return Ok(());
-    }
-    if std::env::var("HELIX_MIGRATION_FAIL_ACTION").as_deref() == Ok("abort") {
-        std::process::abort();
-    }
-    Err(failpoint.injected_error())
 }
 
 /// Durable migration identifier.
@@ -1401,13 +975,6 @@ pub(crate) fn stage_current_storage_schema_ready(transaction: &DbTransaction) ->
         )?;
     }
     stage_tenant_key_envelope_ready(transaction)
-}
-
-#[cfg(test)]
-pub(crate) fn stage_reader_compatible_storage_schema_for_tests(
-    transaction: &DbTransaction,
-) -> Result<()> {
-    stage_current_storage_schema_ready(transaction)
 }
 
 /// Stages V4 cleanup completion in the caller's existing transaction.
@@ -2467,13 +2034,6 @@ async fn enqueue_legacy_definition(
     let crate::HelixStorage::Writer(writer) = db.storage() else {
         unreachable!("legacy definition migration requires writer storage")
     };
-    let family = match definition.family() {
-        crate::index_lifecycle::IndexDefinitionFamily::Secondary => {
-            crate::error::IndexFamily::Secondary
-        }
-        crate::index_lifecycle::IndexDefinitionFamily::Vector => crate::error::IndexFamily::Vector,
-        crate::index_lifecycle::IndexDefinitionFamily::Text => crate::error::IndexFamily::Text,
-    };
     let is_secondary = matches!(
         &definition,
         crate::index_lifecycle::ValidatedDynamicIndexDefinition::Secondary(_)
@@ -2484,9 +2044,6 @@ async fn enqueue_legacy_definition(
         crate::index_lifecycle::ValidatedDynamicIndexDefinition::Text(_)
     ) {
         trip_legacy_text_migration_checkpoint(LegacyTextMigrationCheckpoint::BeforeEnqueue)?;
-    }
-    if let Some(reason) = db.index_lifecycle_unavailable_reason(family) {
-        return Err(HelixDbError::IndexLifecycleUnavailable { family, reason });
     }
     #[cfg(test)]
     trip_migration_failpoint(MigrationFailpoint::LegacyDefinitionEnqueueBefore)?;
@@ -3006,21 +2563,6 @@ pub enum MigrationParityState {
         has_resume_key: bool,
         error: String,
     },
-}
-
-#[cfg(any(test, feature = "index-lifecycle-testing"))]
-impl MigrationParityState {
-    pub const fn is_completed(&self) -> bool {
-        matches!(self, Self::Completed { .. })
-    }
-
-    pub const fn processed_rows(&self) -> u64 {
-        match self {
-            Self::Running { processed_rows, .. }
-            | Self::Completed { processed_rows }
-            | Self::Failed { processed_rows, .. } => *processed_rows,
-        }
-    }
 }
 
 #[cfg(any(test, feature = "index-lifecycle-testing"))]
@@ -3712,7 +3254,7 @@ async fn rewrite_legacy_edge_pair_batch(
                 edge_id,
                 row.from,
                 row.to,
-                Some(&row.properties),
+                &row.properties,
             )
             .await?;
         }
@@ -3795,8 +3337,7 @@ async fn rebuild_edge_endpoint_batch(
             Some(property_row) => decode_properties(&property_row)?,
             None => Vec::new(),
         };
-        maintain_current_edge_rows(txn, scope, labels, edge_id, from, to, Some(&properties))
-            .await?;
+        maintain_current_edge_rows(txn, scope, labels, edge_id, from, to, &properties).await?;
     }
     #[cfg(test)]
     trip_migration_failpoint(MigrationFailpoint::BatchReadAfter)?;
@@ -4065,17 +3606,15 @@ async fn maintain_current_edge_rows(
     edge_id: EdgeId,
     from: NodeId,
     to: NodeId,
-    properties: Option<&[Property]>,
+    properties: &[Property],
 ) -> Result<()> {
-    if let Some(properties) = properties {
-        search::store_edge_endpoints_scoped(txn, edge_id, from, to, scope).await?;
-        search::store_edge_properties_by_id_scoped(txn, edge_id, properties, scope).await?;
-    }
+    search::stage_edge_endpoints_scoped(txn, edge_id, from, to, scope).await?;
+    search::store_edge_properties_by_id_scoped(txn, edge_id, properties, scope).await?;
     search::add_to_edge_pair_index_scoped(txn, from, to, edge_id, scope)?;
     add_adjacency(txn, scope, from, to, EdgeAdjacencyDirection::Out)?;
     add_adjacency(txn, scope, to, from, EdgeAdjacencyDirection::In)?;
 
-    let Some(label) = label_of(properties.unwrap_or(&[])) else {
+    let Some(label) = label_of(properties) else {
         return Ok(());
     };
     if labels.hash() {
@@ -4116,10 +3655,7 @@ fn add_adjacency(
 }
 
 /// Reserve both allocators above every durable current-format entity id.
-pub(crate) async fn reserve_allocators_above_existing(
-    writer: &HelixWriter,
-    scope: DataScope,
-) -> Result<()> {
+async fn reserve_allocators_above_existing(writer: &HelixWriter, scope: DataScope) -> Result<()> {
     let started = Instant::now();
     #[cfg(test)]
     trip_migration_failpoint(MigrationFailpoint::AllocatorReservationBefore)?;

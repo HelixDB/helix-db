@@ -8,14 +8,6 @@
 use super::super::super::access;
 use crate::{analysis, ir, logical};
 
-pub(crate) fn access_path_has_set_canonicalization_candidate(access: &logical::AccessPath) -> bool {
-    access.has_set_canonicalization_candidate()
-}
-
-pub(crate) fn access_path_has_set_subsumption_candidate(access: &logical::AccessPath) -> bool {
-    access.has_set_subsumption_candidate()
-}
-
 pub(crate) fn access_path_has_range_intersection_candidate(
     access_path: &logical::AccessPath,
 ) -> bool {

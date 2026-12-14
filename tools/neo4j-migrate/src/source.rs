@@ -426,12 +426,6 @@ impl Source {
             .await
     }
 
-    /// The oldest CDC cursor still retained.
-    pub async fn cdc_earliest(&self) -> anyhow::Result<String> {
-        self.one("CALL db.cdc.earliest() YIELD id RETURN id", "id")
-            .await
-    }
-
     /// Stream raw CDC rows after `from` (exclusive), up to the current position.
     pub async fn cdc_query(
         &self,

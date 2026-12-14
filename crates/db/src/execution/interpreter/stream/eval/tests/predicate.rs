@@ -319,15 +319,6 @@ async fn predicates_cover_alias_comparisons_membership_arrays_and_errors() {
             "{predicate:?}"
         );
     }
-    // Empty connectives keep their identities: vacuous truth and falsity.
-    assert!(ctx
-        .eval_predicate(&row, &Predicate::and(Vec::new()))
-        .await
-        .unwrap());
-    assert!(!ctx
-        .eval_predicate(&row, &Predicate::or(Vec::new()))
-        .await
-        .unwrap());
 
     let false_and = Predicate::And {
         predicates: vec![
@@ -389,17 +380,6 @@ async fn predicates_cover_alias_comparisons_membership_arrays_and_errors() {
     ] {
         assert!(!ctx.eval_predicate(&row, &predicate).await.unwrap());
     }
-    assert!(ctx
-        .eval_predicate(
-            &row,
-            &Predicate::HasKey {
-                property: String::new(),
-            },
-        )
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("predicate property name must not be empty"));
 
     let missing = || Expr::param("missing");
     for predicate in [

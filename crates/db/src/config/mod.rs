@@ -21,9 +21,7 @@ pub use cache::{
     SstCompression, VectorMemoryBudget, VectorMemoryHydrationMode, VectorMemorySettings,
     VectorPartWarm, DEFAULT_VECTOR_MEMORY_BUDGET_BYTES,
 };
-pub use db::{
-    DbConfig, EdgeEncoding, EdgeUpdatePolicy, HelixConfig, OpenAttribution, QueryTelemetry,
-};
+pub use db::{DbConfig, HelixConfig, QueryTelemetry};
 pub use definition_differences::{DefinitionDifference, NonEmptyDefinitionDifferences};
 pub use host_memory::{memory_ceiling_bytes, resident_anonymous_bytes};
 pub use index_lifecycle_throughput::{
@@ -35,10 +33,9 @@ pub use index_operation_queue::{
 };
 pub(crate) use indexes::RuntimeIndexCatalog;
 pub use indexes::{
-    is_scoped_secondary_index_property, scoped_secondary_index_property,
-    split_scoped_secondary_index_property, RangeIndexDirection, SecondaryIndexDefinition,
-    SecondaryIndexElementType, SecondaryIndexKind, TextAnalyzerKind, TextElementType,
-    TextIndexDefinition, VectorElementType, VectorIndexDefinition,
+    scoped_secondary_index_property, split_scoped_secondary_index_property, RangeIndexDirection,
+    SecondaryIndexDefinition, SecondaryIndexElementType, SecondaryIndexKind, TextAnalyzerKind,
+    TextElementType, TextIndexDefinition, VectorElementType, VectorIndexDefinition,
 };
 pub use migrations::{
     MigrationActiveIntervalMillis, MigrationBatchBytes, MigrationBatchRows,
@@ -49,8 +46,7 @@ pub use search_index_backfill::{
     SearchIndexBatchLimits, TextBackfillCompactionLimits, TextBuildArtifactLimits,
 };
 pub use secondary_index_lifecycle::{
-    SecondaryIndexLifecycleActiveIntervalMillis, SecondaryIndexLifecycleBatchRows,
-    SecondaryIndexLifecycleIdleIntervalMillis, SecondaryIndexLifecycleTuning,
+    SecondaryIndexLifecycleBatchRows, SecondaryIndexLifecycleTuning,
     SecondaryIndexLifecycleWorkerMode,
 };
 pub use utils::{ConfigError, ConfigResult, DiskCacheConfig, NonEmptyPathBuf};

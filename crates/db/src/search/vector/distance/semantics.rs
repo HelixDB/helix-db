@@ -90,9 +90,7 @@ mod tests {
     use bytemuck::{Pod, Zeroable};
 
     use super::*;
-    use crate::encoding::v2::values::indexes::vector::{
-        ActiveScoreSemantic, MetricKind, VectorCodecKind,
-    };
+    use crate::encoding::v2::values::indexes::vector::ActiveScoreSemantic;
     use crate::search::vector::{item::Item, unaligned_vector::UnalignedVector};
 
     #[derive(Debug, Clone)]
@@ -128,8 +126,8 @@ mod tests {
     #[test]
     fn current_f32_distances_have_closed_exact_semantics() {
         let cosine = ActiveVectorSemantics::for_distance::<Cosine>().unwrap();
-        assert_eq!(cosine.metric().kind(), MetricKind::Cosine);
-        assert_eq!(cosine.codec().kind(), VectorCodecKind::F32V1);
+        assert_eq!(cosine.metric(), ActiveMetricKind::Cosine);
+        assert_eq!(cosine.codec(), ActiveVectorCodec::F32V1);
         assert_eq!(cosine.score(), ActiveScoreSemantic::CosineHalfF32V1);
         assert_eq!(
             cosine.cosine_norm(),
@@ -138,7 +136,7 @@ mod tests {
         assert_eq!(cosine.distance_metric(), VectorDistanceMetric::Cosine);
 
         let euclidean = ActiveVectorSemantics::for_distance::<Euclidean>().unwrap();
-        assert_eq!(euclidean.metric().kind(), MetricKind::Euclidean);
+        assert_eq!(euclidean.metric(), ActiveMetricKind::Euclidean);
         assert_eq!(
             euclidean.score(),
             ActiveScoreSemantic::SquaredEuclideanF32V1
@@ -147,7 +145,7 @@ mod tests {
         assert_eq!(euclidean.distance_metric(), VectorDistanceMetric::Euclidean);
 
         let manhattan = ActiveVectorSemantics::for_distance::<Manhattan>().unwrap();
-        assert_eq!(manhattan.metric().kind(), MetricKind::Manhattan);
+        assert_eq!(manhattan.metric(), ActiveMetricKind::Manhattan);
         assert_eq!(manhattan.score(), ActiveScoreSemantic::ManhattanF32V1);
         assert_eq!(manhattan.cosine_norm(), None);
         assert_eq!(manhattan.distance_metric(), VectorDistanceMetric::Manhattan);

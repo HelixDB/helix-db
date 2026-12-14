@@ -327,7 +327,7 @@ fn static_predicate_values_cover_constant_boolean_contracts() {
 
 #[test]
 fn constant_membership_proofs_do_not_allocate_collection_payloads() {
-    use super::super::allocations;
+    use crate::test_support::allocations;
     for size in [0, 1, 16, 17, 4096] {
         let text = "κλειδί🙂".repeat(128);
         let object = PropertyValue::object([("payload", PropertyValue::String(text.clone()))]);

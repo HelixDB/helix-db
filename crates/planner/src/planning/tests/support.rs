@@ -110,6 +110,16 @@ pub(crate) fn first_exec_op(plan: &ExecutablePlan, predicate: impl Fn(&ExecOp) -
         .unwrap_or_else(|| panic!("expected executable op in plan: {:?}", plan.steps()))
 }
 
+pub(crate) fn filter_predicates(plan: &ExecutablePlan) -> Vec<&Predicate> {
+    plan.steps()
+        .iter()
+        .filter_map(|step| match &step.op {
+            ExecOp::Filter { predicate } => Some(predicate.predicate()),
+            _ => None,
+        })
+        .collect()
+}
+
 pub(crate) fn builtin_label_indexes() -> IndexCatalogSnapshot {
     IndexCatalogSnapshot::default()
         .with_node_eq(ScopedPropertyKey::try_new("User", "$label").unwrap())

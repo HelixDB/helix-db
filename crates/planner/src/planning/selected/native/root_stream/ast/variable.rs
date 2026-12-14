@@ -15,8 +15,7 @@ pub(super) fn variable_source_root_stream_from_ast(
                 logical::RootStream::VariableSource(source),
             )));
         }
-        variable_source::NativeVariableSourceRoot::InputConsuming
-        | variable_source::NativeVariableSourceRoot::NotVariableSource => {}
+        variable_source::NativeVariableSourceRoot::NotVariableSource => {}
     }
     Ok(NativeRootStream::NotRootStream)
 }

@@ -108,15 +108,6 @@ impl<'db> ExecutionContext<'db> {
         query_vector: &ir::VectorQueryInputPlan,
         scope: VectorSearchScope<'_>,
     ) -> Result<Vec<TypedVectorSearchResult>> {
-        if let Some(reason) = self
-            .db
-            .index_lifecycle_unavailable_reason(crate::error::IndexFamily::Vector)
-        {
-            return Err(HelixDbError::IndexLifecycleUnavailable {
-                family: crate::error::IndexFamily::Vector,
-                reason,
-            });
-        }
         let definition = self.vector_definition(element_type, label, property)?;
         let tenant_value = self.search_tenant_value(&index.tenant).await?;
         validate_vector_search_tenant(&definition, &index.tenant, tenant_value.as_ref())?;

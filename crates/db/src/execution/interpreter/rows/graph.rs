@@ -4,7 +4,7 @@ use crate::encoding::v2::{
     keys,
     values::{
         edge_endpoints::EdgeEndpointsValue,
-        property::{self, property_value::PropertyValue as P, Property},
+        property::{self, property_value::PropertyValue as P},
     },
 };
 use helix_planner::relational as r;
@@ -588,138 +588,6 @@ impl GraphBatch {
             }
         })
     }
-}
-
-pub(super) fn to_property(value: r::Value) -> Result<P> {
-    const {
-        assert!(size_of::<P>() <= size_of::<r::Value>());
-    }
-    Ok(match value {
-        r::Value::Null => P::Null,
-        r::Value::Boolean(b) => P::Bool(b),
-        r::Value::Integer(i) => P::I64(i),
-        r::Value::Float(f) => P::F64(f),
-        r::Value::String(s) => P::String(s),
-        r::Value::DateTime(millis) => P::DateTime(millis),
-        r::Value::List(xs) => {
-            if xs.iter().any(|v| {
-                matches!(
-                    v,
-                    r::Value::Null
-                        | r::Value::List(_)
-                        | r::Value::Map(_)
-                        | r::Value::Entity(_)
-                        | r::Value::Path(_)
-                )
-            }) {
-                return Err(property_type());
-            }
-            if xs
-                .windows(2)
-                .any(|p| std::mem::discriminant(&p[0]) != std::mem::discriminant(&p[1]))
-            {
-                return Err(property_type());
-            }
-            // Use the typed storage forms so equality-index maintenance accepts
-            // homogeneous numeric, string and datetime lists. Generic arrays
-            // remain readable, and boolean lists retain their existing storage
-            // form.
-            match xs.first() {
-                None => P::I64Array(Vec::new()),
-                Some(r::Value::Integer(_)) => P::I64Array(
-                    xs.into_iter()
-                        .map(|value| {
-                            let r::Value::Integer(value) = value else {
-                                unreachable!("validated homogeneous list")
-                            };
-                            value
-                        })
-                        .collect(),
-                ),
-                Some(r::Value::Float(_)) => P::F64Array(
-                    xs.into_iter()
-                        .map(|value| {
-                            let r::Value::Float(value) = value else {
-                                unreachable!("validated homogeneous list")
-                            };
-                            value
-                        })
-                        .collect(),
-                ),
-                Some(r::Value::String(_)) => P::StringArray(
-                    xs.into_iter()
-                        .map(|value| {
-                            let r::Value::String(value) = value else {
-                                unreachable!("validated homogeneous list")
-                            };
-                            value
-                        })
-                        .collect(),
-                ),
-                Some(r::Value::DateTime(_)) => P::DateTimeArray(
-                    xs.into_iter()
-                        .map(|value| {
-                            let r::Value::DateTime(millis) = value else {
-                                unreachable!("validated homogeneous list")
-                            };
-                            millis
-                        })
-                        .collect(),
-                ),
-                Some(r::Value::Boolean(_)) => {
-                    // Exact capacity makes simultaneous source/destination
-                    // admission independent of fallible-collect growth or
-                    // compiler-specific in-place collection optimizations.
-                    let mut values = Vec::with_capacity(xs.len());
-                    for value in xs {
-                        let r::Value::Boolean(value) = value else {
-                            unreachable!("validated homogeneous list");
-                        };
-                        values.push(P::Bool(value));
-                    }
-                    P::Array(values)
-                }
-                Some(
-                    r::Value::Null
-                    | r::Value::List(_)
-                    | r::Value::Map(_)
-                    | r::Value::Entity(_)
-                    | r::Value::Path(_),
-                ) => unreachable!("validated scalar list"),
-            }
-        }
-        r::Value::Map(_) | r::Value::Entity(_) | r::Value::Path(_) => return Err(property_type()),
-    })
-}
-fn property_type() -> Error {
-    r::QueryError::runtime(
-        category::TYPE_ERROR,
-        detail::INVALID_PROPERTY_TYPE,
-        "stored properties must be scalars or homogeneous scalar lists",
-    )
-    .into()
-}
-
-pub(super) fn properties(values: BTreeMap<String, r::Value>) -> Result<Vec<Property>> {
-    values
-        .into_iter()
-        .filter_map(|(name, value)| {
-            if name.starts_with('$') || name.is_empty() {
-                return Some(Err(r::QueryError::runtime(
-                    category::UNSUPPORTED_FEATURE,
-                    if name.is_empty() {
-                        detail::EMPTY_PROPERTY_NAME
-                    } else {
-                        detail::RESERVED_PROPERTY_NAME
-                    },
-                    "property names must be nonempty and outside the reserved metadata namespace",
-                )
-                .into()));
-            }
-            (value != r::Value::Null)
-                .then(|| to_property(value).map(|value| Property::new(name, value)))
-        })
-        .collect()
 }
 
 impl EntityData {

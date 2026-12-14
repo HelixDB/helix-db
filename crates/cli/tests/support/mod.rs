@@ -170,11 +170,6 @@ impl CliFixture {
     }
 
     #[allow(dead_code)]
-    pub fn skills_lockfile(&self) -> PathBuf {
-        self.skills_state.join("skills").join(".skill-lock.json")
-    }
-
-    #[allow(dead_code)]
     pub fn cache(&self) -> &Path {
         &self.cache
     }

@@ -128,7 +128,7 @@ impl Batch {
                     if kept.peek().is_some_and(|(kept, _)| *kept == position) {
                         let (_, row) = kept.next().expect("checked retained candidate");
                         parents.states[parent] = ParentState::Matched;
-                        super::push_row(&mut output, row, limits)?;
+                        super::push_row(&mut output, row)?;
                     }
                     position += 1;
                 }

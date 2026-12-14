@@ -40,30 +40,22 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
-use slatedb::{Db, DbReadOps, DbTransaction, IsolationLevel};
+use slatedb::{Db, DbTransaction, IsolationLevel};
 
 use crate::config::SearchIndexBatchLimits;
-use crate::encoding::v2::keys::indexes::vector::{
-    VectorIndexMetadataKey, VectorKey, VectorStorageLane,
-};
-use crate::encoding::v2::keys::{DataKey, DataKeyKind};
-use crate::encoding::v2::legacy::vector::transaction_guard::{
-    decode_active_txn_guard, LegacyVectorTxnGuardKey,
-};
 use crate::encoding::v2::values::indexes::operation_queue::QueuedVectorReplacement;
 use crate::error::{HelixDbError, Result};
 use crate::search::vector::{
-    self, Distance, MeasuredVectorTransaction, ValidatedVectorGenerationHandle,
-    VectorCacheWriteSet, VectorDistanceMetric, VectorIndexConfig, VectorWriteRecorder,
+    self, Distance, VectorCacheWriteSet, VectorDistanceMetric, VectorIndex, VectorWriteRecorder,
 };
 
 use super::super::queue::publication::VectorPublicationResources;
 use super::super::queue::storage::AcknowledgementOutput;
 use super::super::queue::QueueTarget;
-use super::super::IndexGenerationPublicationPermit;
+use super::super::{IndexGenerationPublicationPermit, VectorPhysicalLayout};
 use super::driver::{
-    plan_and_apply, EntityPlanOutcome, OfferedVectorBuild, VectorBatchAccounting, VectorPlanTarget,
-    VectorPublicationCheckpoint,
+    deterministic_layer, plan_and_apply, CheckedOutSession, EntityPlanOutcome, OfferedVectorBuild,
+    VectorBatchAccounting, VectorPlanTarget, VectorPublicationCheckpoint,
 };
 use super::{
     corruption, ActiveIndexHandle, IndexEntityId, TextPartition, ValidatedVectorIndexDefinition,
@@ -236,15 +228,8 @@ async fn stage_with_distance<D: Distance + 'static>(
         .planning_cache
         .checkout_publication::<D>(permit, reuse.as_ref(), limits.max_input_bytes())
         .await;
-    let presearch = super::driver::start_presearch::<D>(
-        db,
-        target,
-        definition,
-        effects,
-        resources,
-        &mut session,
-    )
-    .await;
+    let presearch =
+        start_presearch::<D>(db, target, definition, effects, resources, &mut session).await;
     let mut staged = 0_usize;
     for (position, effect) in effects.iter().enumerate() {
         if let Some(presearch) = &presearch {
@@ -317,75 +302,86 @@ async fn stage_with_distance<D: Distance + 'static>(
     })
 }
 
-/// Stages the reclamation of a tenant partition `write` emptied, returning
-/// whether it did.
+/// Starts workers scoring `effects`' upcoming inserts beside the planner.
 ///
-/// A partition that still holds entities stages nothing. Otherwise every
-/// physical lane is proven empty except the metadata and the optional legacy
-/// transaction guard, and both are deleted through `write`. The V2 count is an
-/// exact fast-path signal for newly allocated generations; every lane is still
-/// probed. The planner deletes the mapping and retires the partition's cache
-/// only once the entity is admitted.
-pub(super) async fn stage_empty_tenant_reclamation<D: Distance>(
-    write: &MeasuredVectorTransaction<'_>,
-    generation: &ValidatedVectorGenerationHandle,
-) -> Result<bool> {
-    let metadata = vector::VectorIndex::<D>::from_generation(generation)
-        .get_metadata(write)
-        .await?
-        .ok_or_else(|| corruption("tenant vector partition lost metadata during deletion"))?;
-    if metadata.count != 0 {
-        return Ok(false);
-    }
-    if metadata.validated_state()? != vector::VectorIndexState::Empty {
-        return Err(HelixDbError::InvariantViolation(
-            "zero-count tenant vector partition retains populated metadata state".to_string(),
+/// Workers read a snapshot of their own, because planning writes through its
+/// transaction. Nothing has committed to the generation since the session's
+/// checkpoint, since publication is its sole writer. Tenant-partitioned
+/// generations plan alone: each entity would need its own partition's graph.
+///
+/// Workers only save the planner work, so a failure here leaves it to plan
+/// alone and report whatever is wrong, per entity.
+async fn start_presearch<D: Distance + 'static>(
+    db: &Db,
+    target: &VectorPlanTarget<'_>,
+    definition: &ValidatedVectorIndexDefinition,
+    effects: &[QueuedVectorEffect],
+    resources: &VectorPublicationResources,
+    session: &mut CheckedOutSession<D>,
+) -> Option<vector::PresearchRun<D>> {
+    try_start_presearch(db, target, definition, effects, resources, session)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::debug!(%error, "vector publication plans without workers");
+            None
+        })
+}
+
+async fn try_start_presearch<D: Distance + 'static>(
+    db: &Db,
+    target: &VectorPlanTarget<'_>,
+    definition: &ValidatedVectorIndexDefinition,
+    effects: &[QueuedVectorEffect],
+    resources: &VectorPublicationResources,
+    session: &mut CheckedOutSession<D>,
+) -> Result<Option<vector::PresearchRun<D>>> {
+    let (Some(workers), VectorPhysicalLayout::Unpartitioned { physical_index_id }) =
+        (resources.presearch_workers, target.layout)
+    else {
+        return Ok(None);
+    };
+    #[cfg(test)]
+    if vector::PRESEARCH_START_FAILS
+        .try_with(|fails| fails.replace(!fails.get()))
+        .unwrap_or(false)
+    {
+        return Err(crate::error::HelixDbError::InvariantViolation(
+            "injected pre-search start failure".to_string(),
         ));
     }
-    let expected =
-        VectorIndexConfig::from_v2_definition(generation.definition(), generation.physical_name());
-    if !metadata.config.has_same_physical_contract(&expected) {
-        return Err(corruption(
-            "empty tenant vector metadata conflicts with its active generation",
-        ));
-    }
-    let scope = generation.scope();
-    let physical_index_id = generation.physical_index_id();
-    let metadata_key = DataKey::Data {
-        scope,
-        kind: DataKeyKind::Vector(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
-            physical_index_id,
-        ))),
-    }
-    .to_bytes();
-    let guard_key = DataKey::Data {
-        scope,
-        kind: DataKeyKind::Vector(VectorKey::TxnGuard(LegacyVectorTxnGuardKey::new(
-            physical_index_id,
-        ))),
-    }
-    .to_bytes();
-    for lane in VectorStorageLane::ALL {
-        let prefix = DataKey::data_prefix(scope, lane.prefix_key(physical_index_id).to_bytes());
-        let mut rows = write.scan_prefix(prefix, ..).await?;
-        while let Some(row) = rows.next().await? {
-            if lane == VectorStorageLane::Core && row.key == metadata_key {
-                continue;
-            }
-            if lane == VectorStorageLane::Core && row.key == guard_key {
-                decode_active_txn_guard(&row.value).map_err(|error| {
-                    HelixDbError::InvariantViolation(format!(
-                        "empty tenant vector partition has a malformed transaction guard: {error}"
-                    ))
-                })?;
-                continue;
-            }
-            return Err(HelixDbError::InvariantViolation(format!(
-                "zero-count tenant vector partition {physical_index_id} retains a {lane:?} row"
-            )));
-        }
-    }
-    write.delete(metadata_key)?;
-    write.delete(guard_key)?;
-    Ok(true)
+    let handle = target.physical::<D>(physical_index_id)?;
+    let index = VectorIndex::<D>::from_generation(&handle)
+        .with_simhasher_registry(Arc::clone(&resources.simhasher_registry))
+        .with_batch_reads(resources.batch_reads);
+    let jobs = effects
+        .iter()
+        .map(|effect| {
+            effect.replacement.as_ref().map(|replacement| {
+                let document = VectorIndexedDocument {
+                    partition: replacement.partition().clone(),
+                    vector: replacement.vector().to_vec(),
+                };
+                let layer = deterministic_layer(
+                    target.index_id,
+                    target.generation,
+                    definition,
+                    effect.entity_id,
+                    &document,
+                );
+                vector::PresearchJob {
+                    node_id: effect.entity_id.get(),
+                    vector: document.vector,
+                    layer,
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    let changed = effects
+        .iter()
+        .map(|effect| effect.entity_id.get())
+        .collect::<foldhash::HashSet<_>>();
+    let snapshot = db.begin(slatedb::IsolationLevel::Snapshot)?;
+    index
+        .start_presearch(snapshot, jobs, changed, workers, session)
+        .await
 }

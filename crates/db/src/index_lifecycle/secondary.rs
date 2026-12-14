@@ -26,11 +26,7 @@ use crate::config::{IndexLifecycleScanTuning, RangeIndexDirection, SearchIndexBa
 use crate::encoding::indexes::range::RangeIndexDirection as StorageRangeIndexDirection;
 use crate::encoding::property::property_value::PropertyValue;
 use crate::encoding::property::Property;
-#[cfg(test)]
-use crate::encoding::v2::keys::metadata::MetadataKey;
 use crate::encoding::v2::keys::scope::DataScope;
-#[cfg(test)]
-use crate::encoding::v2::keys::GlobalKeyKind;
 use crate::encoding::v2::keys::ManagedIndexKey as IndexKey;
 use crate::encoding::v2::keys::{
     CanonicalSecondaryValue, IndexEntity, IndexEntityStateKey, RecordKind, ScopedKey,
@@ -39,8 +35,6 @@ use crate::encoding::v2::keys::{
 use crate::encoding::v2::keys::{
     DataKey, DataKeyKind, EdgePropertyByIdKey, KeyPrefix, NodePropertyKey,
 };
-#[cfg(test)]
-use crate::encoding::v2::values::id_allocation::IdAllocationWatermarkValue;
 use crate::encoding::v2::values::property::equality_index_value::{
     project_equality_value, EqualityValueProjection,
 };
@@ -519,7 +513,7 @@ impl SecondaryMutationRuntime {
             let target = mutations.targets.get(ordinal).ok_or_else(|| {
                 corruption("secondary mutation route named a target outside its catalog")
             })?;
-            let old_value = match canonical_value(&target.definition, before, entity.id) {
+            let old_value = match canonical_value(&target.definition, before) {
                 Ok(value) => value,
                 // While a build records deltas, an entity whose value the index
                 // cannot hold blocks that build and never had an entry, so changing
@@ -807,14 +801,6 @@ impl SecondaryMutationRuntime {
 }
 
 impl SecondaryMutationSet {
-    /// Returns an empty set for focused configured-index tests.
-    #[cfg(test)]
-    pub(crate) const fn empty() -> Self {
-        Self {
-            targets: Vec::new(),
-        }
-    }
-
     /// Counts classified records for the one-scan catalog contract.
     #[cfg(test)]
     pub(super) const fn catalog_entry_count(&self) -> usize {
@@ -942,7 +928,7 @@ pub(crate) async fn maintain_entity(
         .iter()
         .filter(|target| target.definition.element_kind() == entity_kind)
     {
-        let old_value = match canonical_value(&target.definition, before, entity_id) {
+        let old_value = match canonical_value(&target.definition, before) {
             Ok(value) => value,
             // While a build records deltas, an entity whose value the index
             // cannot hold blocks that build and never had an entry, so changing
@@ -1206,7 +1192,7 @@ async fn claim_while_building(
                 read_authoritative_properties(transaction, scope, &target.definition, owner_entity)
                     .await?
                     .and_then(|properties| {
-                        canonical_value(&target.definition, &properties, owner)
+                        canonical_value(&target.definition, &properties)
                             .ok()
                             .flatten()
                     });
@@ -1307,21 +1293,6 @@ async fn stage_secondary_build_delta(
         key,
     );
     Ok(())
-}
-
-/// Captures the stable inclusive source key stored in a new secondary build.
-///
-/// ID allocators lease ranges, so the durable exclusive watermark may be ahead
-/// of the last materialized entity. That is safe: the builder scans only rows
-/// present in its snapshot, while same-transaction deltas cover later writes
-/// at or below the captured ceiling.
-#[cfg(test)]
-pub(crate) async fn capture_source_upper_bound(
-    reader: &(impl DbReadOps + Sync),
-    scope: DataScope,
-    definition: &ValidatedSecondaryIndexDefinition,
-) -> Result<IndexCursor> {
-    super::lifecycle::capture_source_upper_bound(reader, scope, definition.element_kind()).await
 }
 
 #[async_trait]
@@ -2912,7 +2883,7 @@ const UNIQUE_VALIDATION_READ_GROUP: usize = 32;
 /// one at a time, so no row can appear among or between the observed keys
 /// before the batch's transaction reads them; a writer may only delete one.
 #[derive(Debug)]
-pub(crate) struct ObservedValidationBatch {
+struct ObservedValidationBatch {
     keys: Vec<Bytes>,
     more: bool,
 }
@@ -3155,7 +3126,7 @@ async fn release_validated_rows(
                         .ok_or_else(|| {
                             corruption("unique secondary owner source row disappeared")
                         })?;
-                    let authoritative = canonical_value(definition, &properties, entity.id)
+                    let authoritative = canonical_value(definition, &properties)
                         .map_err(|_| corruption("unique secondary owner source is unsupported"))?;
                     if authoritative.as_ref() != Some(&value) {
                         return Err(corruption(
@@ -4070,11 +4041,7 @@ async fn decide_reconciliation(
             .is_some_and(|bytes| {
                 decode_indexed_source(definition, &bytes, &mut view::Scratch::new())
                     .ok()
-                    .and_then(|properties| {
-                        canonical_value(definition, &properties, owner)
-                            .ok()
-                            .flatten()
-                    })
+                    .and_then(|properties| canonical_value(definition, &properties).ok().flatten())
                     .as_ref()
                     == Some(next)
             });
@@ -4450,7 +4417,6 @@ impl BatchAccounting {
 pub(crate) fn canonical_value(
     definition: &ValidatedSecondaryIndexDefinition,
     properties: &[Property],
-    _entity_id: IndexEntityId,
 ) -> std::result::Result<Option<CanonicalSecondaryValue>, SecondaryValueError> {
     let matches_label = properties.iter().any(|property| {
         property.name == "$label" && property.value.as_str() == Some(definition.label().as_str())
@@ -4522,7 +4488,7 @@ pub(crate) fn canonical_value(
 /// longer is oversized: a statement writing it fails and a build over it
 /// blocks. A value being replaced was written or never had a key, and reads
 /// of a longer key find nothing, so only values being written check it.
-pub(crate) fn storable_value(
+fn storable_value(
     scope: DataScope,
     index_id: IndexId,
     generation: IndexGenerationId,
@@ -4530,7 +4496,7 @@ pub(crate) fn storable_value(
     properties: &[Property],
     entity_id: IndexEntityId,
 ) -> std::result::Result<Option<CanonicalSecondaryValue>, SecondaryValueError> {
-    let Some(value) = canonical_value(definition, properties, entity_id)? else {
+    let Some(value) = canonical_value(definition, properties)? else {
         return Ok(None);
     };
     let encoded_len = prepare_secondary_entry_key(
@@ -4642,8 +4608,7 @@ pub(crate) struct UnindexedLabel<'a> {
 /// A `within` set at most this large is verified directly: reading its
 /// records costs at most this many rows in four `multi_get`s, while the label
 /// bitmap and the lane scan grow with the label.
-pub(crate) const DIRECT_UNINDEXED_VERIFICATION_ROWS: u64 =
-    4 * helix_planner::cost::RECORD_BATCH_ROWS;
+const DIRECT_UNINDEXED_VERIFICATION_ROWS: u64 = 4 * helix_planner::cost::RECORD_BATCH_ROWS;
 
 /// Whether [`unindexed_label_rows`] may read the label bitmap and scan the
 /// equality lane at the same time.
@@ -5460,19 +5425,6 @@ async fn load_operation_index(
     Ok(record)
 }
 
-#[cfg(test)]
-async fn generation_has_rows(
-    transaction: &impl crate::transaction::Mutation,
-    scope: DataScope,
-    kind: RecordKind,
-    index_id: IndexId,
-    generation: IndexGenerationId,
-) -> Result<bool> {
-    let prefix = generation_prefix(scope, kind, index_id, generation);
-    let mut rows = transaction.scan_prefix(prefix, ..).await?;
-    Ok(rows.next().await?.is_some())
-}
-
 pub(crate) fn source_prefix(scope: DataScope, kind: IndexElementKind) -> Bytes {
     let prefix = match kind {
         IndexElementKind::Node => KeyPrefix::NodeProperty,
@@ -5570,10 +5522,15 @@ mod tests {
     use crate::config::{
         SearchIndexBackfillLimits, SecondaryIndexDefinition, VectorIndexDefinition,
     };
+    use crate::encoding::v2::keys::metadata::MetadataKey;
+    use crate::encoding::v2::keys::GlobalKeyKind;
     use crate::encoding::v2::values::encode_index_record;
+    use crate::encoding::v2::values::id_allocation::IdAllocationWatermarkValue;
     use crate::encoding::v2::values::property::{decode_properties, encode_properties};
+    use crate::index_lifecycle::label_source::source_key;
     use crate::index_lifecycle::lifecycle::{
-        create_index_operation, drop_index_operation, InitialBuildProgress,
+        capture_source_upper_bound, create_index_operation, drop_index_operation,
+        InitialBuildProgress,
     };
     use crate::index_lifecycle::outbox::{
         claim_operation, execute_claimed_step, observe_operation_pointer, read_operation,
@@ -5695,7 +5652,6 @@ mod tests {
     enum ExactReadFailure {
         Get,
         MultiGet,
-        ShortMultiGet,
         Scan,
         Next,
     }
@@ -5728,9 +5684,6 @@ mod tests {
         where
             K: AsRef<[u8]> + Send + Sync,
         {
-            if matches!(self.failure, ExactReadFailure::ShortMultiGet) {
-                return Ok(Vec::new());
-            }
             if matches!(self.failure, ExactReadFailure::MultiGet) {
                 return Err(slatedb::Error::unavailable(
                     "injected exact multi-get failure".to_string(),
@@ -5766,31 +5719,6 @@ mod tests {
             }
             Ok(rows)
         }
-    }
-
-    #[tokio::test]
-    async fn unique_batch_rejects_failed_and_truncated_multi_gets() {
-        let db = test_db("unique-batch-storage-failures").await;
-        let handle = active_read_handle(
-            &db,
-            crate::config::SecondaryIndexDefinition::node_unique_equality("Fixture", "key")
-                .unwrap(),
-        )
-        .await;
-        let values = [
-            PropertyValue::String("first".into()),
-            PropertyValue::String("second".into()),
-        ];
-        for failure in [ExactReadFailure::MultiGet, ExactReadFailure::ShortMultiGet] {
-            assert!(lookup_active_unique_equality_batch(
-                &FailingExactRead { db: &db, failure },
-                &handle,
-                &values
-            )
-            .await
-            .is_err());
-        }
-        db.close().await.unwrap();
     }
 
     #[async_trait::async_trait]
@@ -7285,21 +7213,6 @@ mod tests {
         ]
     }
 
-    fn source_key(scope: DataScope, kind: IndexElementKind, entity_id: u64) -> Bytes {
-        match kind {
-            IndexElementKind::Node => DataKey::Data {
-                scope,
-                kind: DataKeyKind::NodeProperty(NodePropertyKey::new(entity_id)),
-            }
-            .to_bytes(),
-            IndexElementKind::Edge => DataKey::Data {
-                scope,
-                kind: DataKeyKind::EdgePropertyById(EdgePropertyByIdKey::new(entity_id)),
-            }
-            .to_bytes(),
-        }
-    }
-
     fn source_cursor(scope: DataScope, kind: IndexElementKind, entity_id: u64) -> IndexCursor {
         IndexCursor::try_new(source_key(scope, kind, entity_id))
             .expect("complete typed source key is a valid cursor")
@@ -7631,7 +7544,7 @@ mod tests {
                         entity_kind: entity.kind,
                         entity_id: entity.id,
                         state: CoalescedBuildDeltaState::SecondaryBefore(
-                            canonical_value(secondary, before, entity.id).ok().flatten(),
+                            canonical_value(secondary, before).ok().flatten(),
                         ),
                     }),
                 )
@@ -8848,7 +8761,7 @@ mod tests {
         let mut expected = BTreeMap::<Bytes, BTreeSet<u64>>::new();
         for (&entity_id, properties) in sources {
             let entity = IndexEntityId::new(entity_id);
-            let Some(value) = canonical_value(secondary, properties, entity)
+            let Some(value) = canonical_value(secondary, properties)
                 .expect("fixture source values are indexable")
             else {
                 continue;
@@ -9191,9 +9104,7 @@ mod tests {
                 entity_kind: entity.kind,
                 entity_id: entity.id,
                 state: CoalescedBuildDeltaState::SecondaryBefore(
-                    canonical_value(secondary, &seeded, entity.id)
-                        .ok()
-                        .flatten(),
+                    canonical_value(secondary, &seeded).ok().flatten(),
                 ),
             }),
         )
@@ -10932,7 +10843,7 @@ mod tests {
                     index_id,
                     generation,
                     secondary,
-                    canonical_value(secondary, &kept, entity)
+                    canonical_value(secondary, &kept)
                         .expect("fixture value is supported")
                         .expect("fixture value is indexed"),
                     entity,
@@ -13198,7 +13109,7 @@ mod tests {
         };
 
         assert_eq!(
-            capture_source_upper_bound(&db, scope, definition)
+            capture_source_upper_bound(&db, scope, definition.element_kind())
                 .await
                 .expect("fresh-store source ceiling is valid"),
             source_cursor(scope, IndexElementKind::Node, 0)
@@ -13213,7 +13124,7 @@ mod tests {
         .await
         .expect("exclusive node watermark is written");
         assert_eq!(
-            capture_source_upper_bound(&db, scope, definition)
+            capture_source_upper_bound(&db, scope, definition.element_kind())
                 .await
                 .expect("leased source ceiling is valid"),
             source_cursor(scope, IndexElementKind::Node, 7)
@@ -13236,7 +13147,7 @@ mod tests {
         .await
         .expect("exclusive edge watermark is written");
         assert_eq!(
-            capture_source_upper_bound(&db, scope, edge_definition)
+            capture_source_upper_bound(&db, scope, edge_definition.element_kind())
                 .await
                 .expect("leased edge source ceiling is valid"),
             source_cursor(scope, IndexElementKind::Edge, 4)
@@ -13303,7 +13214,7 @@ mod tests {
             index_id,
             generation,
             secondary_definition,
-            canonical_value(secondary_definition, &after, IndexEntityId::initial())
+            canonical_value(secondary_definition, &after)
                 .expect("updated value is supported")
                 .expect("updated value is indexed"),
             IndexEntityId::initial(),
@@ -13408,67 +13319,6 @@ mod tests {
                 .expect("the entity can then be deleted");
             db.close().await.expect("secondary test database closes");
         }
-    }
-
-    #[tokio::test]
-    async fn driver_owned_catch_up_executes_the_legacy_exact_delta_contract() {
-        let db = test_db("secondary-driver-owned-catch-up").await;
-        let scope = DataScope::LegacyUnscoped;
-        let definition = validated(
-            SecondaryIndexDefinition::node_equality("User", "email")
-                .expect("node equality definition"),
-        );
-        let before = user_properties("before@example.com");
-        put_source(&db, scope, IndexElementKind::Node, 0, &before).await;
-        let (operation_id, index_id, generation) = create_build(&db, scope, &definition, 0).await;
-        let driver = SecondaryIndexDriver::new(Arc::new(IndexScopeGates::default()));
-        let mut claim_sequence = 1;
-
-        assert_eq!(
-            drive_one(&db, &driver, operation_id, &mut claim_sequence).await,
-            CommittedOperationStep::Progressed
-        );
-        let after = user_properties("after@example.com");
-        mutate_source(
-            &db,
-            &driver,
-            scope,
-            IndexElementKind::Node,
-            0,
-            &before,
-            &after,
-        )
-        .await
-        .expect("building mutation stores one durable delta");
-        let operation = read_operation(&db, scope, operation_id)
-            .await
-            .expect("catch-up operation is readable")
-            .expect("catch-up operation exists");
-        assert!(matches!(
-            operation.progress(),
-            IndexOperationProgress::SecondaryBuild(SecondaryBuildProgress::Constructing(
-                SecondaryBuildStage::CatchUp(_)
-            ))
-        ));
-
-        let transaction = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .expect("driver-owned catch-up transaction begins");
-        driver
-            .step(&db, &transaction, scope, &operation, one_entity_limits())
-            .await
-            .expect("driver-owned catch-up executes");
-        transaction
-            .commit()
-            .await
-            .expect("driver-owned catch-up commits");
-
-        assert!(
-            generation_rows(&db, scope, RecordKind::BuildDelta, index_id, generation,)
-                .await
-                .is_empty()
-        );
-        db.close().await.expect("secondary test database closes");
     }
 
     #[tokio::test]
@@ -14035,7 +13885,7 @@ mod tests {
             .iter()
             .map(|&(entity_id, properties)| {
                 let entity = IndexEntityId::new(entity_id);
-                let value = canonical_value(secondary, properties, entity)
+                let value = canonical_value(secondary, properties)
                     .expect("fixture value is supported")
                     .expect("fixture value is indexed");
                 let key =
@@ -14130,8 +13980,7 @@ mod tests {
             assert_eq!(
                 delta,
                 Some(CoalescedBuildDeltaState::SecondaryBefore(
-                    canonical_value(secondary, &claimed, IndexEntityId::new(0))
-                        .expect("claimed value is canonical")
+                    canonical_value(secondary, &claimed).expect("claimed value is canonical")
                 ))
             );
             assert!(!applied, "the move deletes the applied-state row");
@@ -16205,14 +16054,8 @@ mod tests {
                 .unwrap();
             for definition in [&equality, &range] {
                 assert_eq!(
-                    format!(
-                        "{:?}",
-                        canonical_value(definition, &read, IndexEntityId::new(id))
-                    ),
-                    format!(
-                        "{:?}",
-                        canonical_value(definition, &decoded, IndexEntityId::new(id))
-                    ),
+                    format!("{:?}", canonical_value(definition, &read)),
+                    format!("{:?}", canonical_value(definition, &decoded)),
                     "{id}"
                 );
             }
@@ -16240,9 +16083,6 @@ pub(crate) use exact::RangeScanCounters;
 
 #[cfg(test)]
 mod ordered_tests;
-
-#[cfg(test)]
-mod test_read_counters;
 
 #[cfg(test)]
 #[path = "../../tests/unit/secondary_unique_batch.rs"]

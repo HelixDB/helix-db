@@ -97,19 +97,6 @@ impl SearchLimitExprPlan {
         }
     }
 
-    /// Borrow the validated runtime expression.
-    ///
-    /// ```
-    /// use helix_ast::expr::Expr;
-    /// use helix_planner::ir::SearchLimitExprPlan;
-    ///
-    /// let plan = SearchLimitExprPlan::new(Expr::param("k")).unwrap();
-    /// assert_eq!(plan.expr(), &Expr::param("k"));
-    /// ```
-    pub fn expr(&self) -> &Expr {
-        self.expr.expr()
-    }
-
     /// Borrow the resolved expression contract for execution.
     pub fn expression_plan(&self) -> &ExprPlan {
         &self.expr

@@ -354,7 +354,6 @@ async fn reverse_range_large_tie_has_bounded_retention_and_authoritative_reads()
     assert_eq!(baseline_counters.reads.load(Ordering::Relaxed), 100_000);
     assert_eq!(baseline_counters.decodes.load(Ordering::Relaxed), 100_000);
     assert_eq!(sorting_input, 100_000);
-    eprintln!("equal_timestamp_reference: entries=100000 verification_reads=100000 decodes=100000 sorting_input=100000; optimized: entries=100000 verification_reads=10 decodes=10 sorting_input=0 peak_ring_ids=10");
     db.close().await.unwrap();
 }
 

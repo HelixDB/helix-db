@@ -82,7 +82,7 @@ impl<'db> ExecutionContext<'db> {
                 .map(|budget| budget.reserve(key.len().saturating_add(size_of::<Bytes>())))
                 .transpose()?;
             if let Some(budget) = &self.row_memory {
-                budget.record_reads(crate::cypher::StorageReadUsage {
+                budget.record_reads(crate::query_resources::StorageReadUsage {
                     point_gets: 1,
                     ..Default::default()
                 });
@@ -185,7 +185,7 @@ impl<'db> ExecutionContext<'db> {
             .map(|budget| budget.reserve(keys.len().saturating_mul(2 * size_of::<Option<Bytes>>())))
             .transpose()?;
         if let Some(budget) = &self.row_memory {
-            budget.record_reads(crate::cypher::StorageReadUsage {
+            budget.record_reads(crate::query_resources::StorageReadUsage {
                 multi_get_batches: usize::from(!keys.is_empty()),
                 multi_get_keys: keys.len(),
                 ..Default::default()
@@ -222,15 +222,6 @@ impl<'db> ExecutionContext<'db> {
             .collect()
     }
 
-    #[cfg(test)]
-    pub(in crate::execution::interpreter) async fn scan_raw_range(
-        &self,
-        start: Bytes,
-        end: Bytes,
-    ) -> Result<Vec<(Bytes, Bytes)>> {
-        self.scan_raw_range_limited(start, end, None).await
-    }
-
     pub(in crate::execution::interpreter) async fn scan_raw_range_limited(
         &self,
         start: Bytes,
@@ -242,7 +233,7 @@ impl<'db> ExecutionContext<'db> {
         }
         self.check_execution_deadline()?;
         if let Some(budget) = &self.row_memory {
-            budget.record_reads(crate::cypher::StorageReadUsage {
+            budget.record_reads(crate::query_resources::StorageReadUsage {
                 scans: 1,
                 ..Default::default()
             });
@@ -291,14 +282,6 @@ impl<'db> ExecutionContext<'db> {
         )
     }
 
-    #[cfg(test)]
-    pub(in crate::execution::interpreter) async fn scan_raw_prefix(
-        &self,
-        prefix: Bytes,
-    ) -> Result<Vec<(Bytes, Bytes)>> {
-        self.scan_raw_prefix_limited(prefix, None).await
-    }
-
     pub(in crate::execution::interpreter) async fn scan_raw_prefix_limited(
         &self,
         prefix: Bytes,
@@ -309,7 +292,7 @@ impl<'db> ExecutionContext<'db> {
         }
         self.check_execution_deadline()?;
         if let Some(budget) = &self.row_memory {
-            budget.record_reads(crate::cypher::StorageReadUsage {
+            budget.record_reads(crate::query_resources::StorageReadUsage {
                 scans: 1,
                 ..Default::default()
             });
@@ -366,7 +349,7 @@ impl<'db> ExecutionContext<'db> {
     ) -> Result<slatedb::DbIterator> {
         self.check_execution_deadline()?;
         if let Some(budget) = &self.row_memory {
-            budget.record_reads(crate::cypher::StorageReadUsage {
+            budget.record_reads(crate::query_resources::StorageReadUsage {
                 scans: 1,
                 ..Default::default()
             });
@@ -398,7 +381,7 @@ impl<'db> ExecutionContext<'db> {
     ) -> Result<slatedb::DbIterator> {
         self.check_execution_deadline()?;
         if let Some(budget) = &self.row_memory {
-            budget.record_reads(crate::cypher::StorageReadUsage {
+            budget.record_reads(crate::query_resources::StorageReadUsage {
                 scans: 1,
                 ..Default::default()
             });
@@ -474,7 +457,7 @@ impl<'db> ExecutionContext<'db> {
         }
         self.check_execution_deadline()?;
         self.row_memory.iter().for_each(|budget| {
-            budget.record_reads(crate::cypher::StorageReadUsage {
+            budget.record_reads(crate::query_resources::StorageReadUsage {
                 scans: 1,
                 ..Default::default()
             })
@@ -508,7 +491,7 @@ impl<'db> ExecutionContext<'db> {
                 .iter()
                 .filter(|_| entry.is_some())
                 .for_each(|budget| {
-                    budget.record_reads(crate::cypher::StorageReadUsage {
+                    budget.record_reads(crate::query_resources::StorageReadUsage {
                         scan_rows: 1,
                         ..Default::default()
                     })
@@ -582,13 +565,13 @@ async fn collect_limited(
     limit: Option<usize>,
     tenant_scope: crate::encoding::keys::scope::DataScope,
     execution_control: crate::execution_control::ExecutionControl,
-    budget: Option<&super::rows::memory::Budget>,
+    budget: Option<&crate::query_resources::Budget>,
 ) -> Result<Vec<(Bytes, Bytes)>> {
     let mut rows = Vec::new();
     while let Some(kv) = iter.next().await? {
         execution_control.check()?;
         if let Some(budget) = budget {
-            budget.record_reads(crate::cypher::StorageReadUsage {
+            budget.record_reads(crate::query_resources::StorageReadUsage {
                 scan_rows: 1,
                 ..Default::default()
             });
@@ -610,7 +593,7 @@ async fn collect_limited(
 
 /// Admits a storage-returned value to `budget`, when the request has one,
 /// for as long as the value is held.
-fn retain_read(bytes: Bytes, budget: Option<&super::rows::memory::Budget>) -> Result<Bytes> {
+fn retain_read(bytes: Bytes, budget: Option<&crate::query_resources::Budget>) -> Result<Bytes> {
     let Some(budget) = budget else {
         return Ok(bytes);
     };
@@ -643,7 +626,7 @@ impl<'db> ExecutionContext<'db> {
                 .map(|budget| budget.reserve(record.key.len().saturating_add(size_of::<Bytes>())))
                 .transpose()?;
             if let Some(budget) = &self.row_memory {
-                budget.record_reads(crate::cypher::StorageReadUsage {
+                budget.record_reads(crate::query_resources::StorageReadUsage {
                     point_gets: 1,
                     ..Default::default()
                 });
@@ -1034,8 +1017,9 @@ mod tests {
         );
 
         let scoped_keys = ctx_a
-            .scan_raw_prefix(
+            .scan_raw_prefix_limited(
                 keys::DataKeyKind::NodeProperty(keys::NodePropertyKey::new(1)).to_bytes(),
+                None,
             )
             .await
             .unwrap();
@@ -1178,9 +1162,10 @@ mod tests {
         }
 
         let rows = ctx
-            .scan_raw_range(
+            .scan_raw_range_limited(
                 Bytes::from_static(b"storage/range/1"),
                 Bytes::from_static(b"storage/range/4"),
+                None,
             )
             .await
             .unwrap();
@@ -1283,7 +1268,7 @@ mod tests {
         }
 
         let rows = ctx
-            .scan_raw_prefix(Bytes::from_static(b"storage/prefix/"))
+            .scan_raw_prefix_limited(Bytes::from_static(b"storage/prefix/"), None)
             .await
             .unwrap();
         assert_eq!(

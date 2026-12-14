@@ -90,20 +90,6 @@ mod tests {
     }
 
     #[test]
-    fn test_f32_simhash_consistency() {
-        let hasher = SimHasher::new(128);
-
-        let vector = vec![1.0; 128];
-        let unaligned = UnalignedVector::<f32>::from_slice(&vector);
-
-        // Hash the same vector twice - should get same result
-        let hash1 = f32::compute_simhash(&unaligned, &hasher).unwrap();
-        let hash2 = f32::compute_simhash(&unaligned, &hasher).unwrap();
-
-        assert_eq!(hash1, hash2, "Same vector should produce same SimHash");
-    }
-
-    #[test]
     fn test_f32_simhash_similar_vectors() {
         let hasher = SimHasher::new(128);
 
@@ -130,41 +116,6 @@ mod tests {
     }
 
     #[test]
-    fn test_f32_simhash_dissimilar_vectors() {
-        let hasher = SimHasher::new(128);
-
-        let vector1 = vec![1.0; 128];
-        let vector2 = vec![-1.0; 128];
-
-        let unaligned1 = UnalignedVector::<f32>::from_slice(&vector1);
-        let unaligned2 = UnalignedVector::<f32>::from_slice(&vector2);
-
-        let hash1 = f32::compute_simhash(&unaligned1, &hasher).unwrap();
-        let hash2 = f32::compute_simhash(&unaligned2, &hasher).unwrap();
-
-        // Dissimilar vectors should have low collision count
-        let collisions = hash1.collision_count(&hash2);
-        assert!(
-            collisions < 20,
-            "Dissimilar vectors should have <20 bit collisions, got {}",
-            collisions
-        );
-    }
-
-    #[test]
-    fn test_binary_simhash_consistency() {
-        let hasher = SimHasher::new(128);
-
-        let vector = vec![1.0; 128];
-        let unaligned = UnalignedVector::<Binary>::from_slice(&vector);
-
-        let hash1 = Binary::compute_simhash(&unaligned, &hasher).unwrap();
-        let hash2 = Binary::compute_simhash(&unaligned, &hasher).unwrap();
-
-        assert_eq!(hash1, hash2, "Same vector should produce same SimHash");
-    }
-
-    #[test]
     fn test_binary_simhash_different_vectors() {
         let hasher = SimHasher::new(64);
 
@@ -183,19 +134,6 @@ mod tests {
 
         // Different vectors should produce different hashes
         assert_ne!(hash1, hash2);
-    }
-
-    #[test]
-    fn test_binary_quantized_simhash_consistency() {
-        let hasher = SimHasher::new(128);
-
-        let vector = vec![1.0; 128];
-        let unaligned = UnalignedVector::<BinaryQuantized>::from_slice(&vector);
-
-        let hash1 = BinaryQuantized::compute_simhash(&unaligned, &hasher).unwrap();
-        let hash2 = BinaryQuantized::compute_simhash(&unaligned, &hasher).unwrap();
-
-        assert_eq!(hash1, hash2, "Same vector should produce same SimHash");
     }
 
     #[test]

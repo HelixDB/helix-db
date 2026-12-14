@@ -99,16 +99,6 @@ fn claim_batch(predicate: Predicate) -> helix_ast::batch::WriteBatch {
         .returning(["claimed"])
 }
 
-fn filter_predicates(plan: &ExecutablePlan) -> Vec<&Predicate> {
-    plan.steps()
-        .iter()
-        .filter_map(|step| match &step.op {
-            ExecOp::Filter { predicate } => Some(predicate.predicate()),
-            _ => None,
-        })
-        .collect()
-}
-
 /// `lookups` unique lookups, no other index read, and `residual` as the
 /// only per-row filter.
 fn assert_key_driven(

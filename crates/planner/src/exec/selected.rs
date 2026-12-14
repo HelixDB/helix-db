@@ -27,13 +27,6 @@ pub(crate) use self::family::{
     SelectedExecutableAlternativeClassification, SelectedExecutableAlternativeFamily,
 };
 
-pub(crate) fn selected_executable_alternative_family(
-    source_expr: &crate::logical::LogicalExpr,
-    physical_expr: &crate::physical::PhysicalExpr,
-) -> Result<SelectedExecutableAlternativeFamily, SelectedAlternativeConstructionError> {
-    SelectedExecutableAlternativeFamily::try_classify(source_expr, physical_expr)
-}
-
 pub use self::batch::{
     SelectedExecutableBatchEntries, SelectedExecutableRunEntry,
     SelectedFollowupExecutableBatchEntry, SelectedForEachBatch,
@@ -48,7 +41,7 @@ pub use self::index_ddl::SelectedRootIndexDdl;
 pub use self::mutation::{SelectedMutationInput, SelectedMutationPlan, SelectedRootMutation};
 pub use self::physical::SelectedPhysicalPlan;
 pub use self::provenance::{SelectedOptimizerProvenance, SelectedRootProvenance};
-pub use self::request::{SelectedExecutableBatchPlanRequest, SelectedExecutablePlanRequest};
+pub use self::request::SelectedExecutableBatchPlanRequest;
 pub use self::root_stream::{
     SelectedRootPipeline, SelectedRootStreamInput, SelectedRootTerminal, SelectedRootTerminalPlan,
 };

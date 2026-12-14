@@ -1,5 +1,17 @@
 use super::*;
 
+impl ExecutionContext<'_> {
+    async fn binding_projection(
+        &self,
+        row: &ExecutionRow,
+        projection: &ir::BindingProjectionPlan,
+    ) -> Result<Option<(String, DbPropertyValue)>> {
+        let mut resolver = eval::RowValueResolver::new(self);
+        self.binding_projection_with_resolver(row, projection, &mut resolver)
+            .await
+    }
+}
+
 #[tokio::test]
 async fn binding_projection_reads_current_binding_and_coalesced_values() {
     let db = test_support::open_db("projection-binding-contracts").await;

@@ -25,5 +25,5 @@ pub use children::MemoChildGroups;
 pub use expression::{MemoExpression, MemoExpressionArityError};
 pub use identity::expression_digest;
 pub use ids::{MemoExprId, MemoGroupId, PhysicalAlternativeId};
-pub use records::{BestPlan, InsertedMemoExpr, MemoError, MemoExpr, MemoGroup};
+pub use records::{InsertedMemoExpr, MemoError, MemoExpr, MemoGroup};
 pub use store::Memo;

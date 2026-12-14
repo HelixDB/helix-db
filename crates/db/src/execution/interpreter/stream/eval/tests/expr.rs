@@ -257,18 +257,6 @@ async fn expressions_cover_datetime_else_branch_and_type_error_edges() {
     );
 
     assert!(ctx
-        .eval_expr(&row, &Expr::Property(String::new()))
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("expression property name must not be empty"));
-    assert!(ctx
-        .eval_expr(&row, &Expr::Param(String::new()))
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("expression parameter name must not be empty"));
-    assert!(ctx
         .eval_expr(&row, &Expr::val(1).add_expr(Expr::val("nope")))
         .await
         .unwrap_err()

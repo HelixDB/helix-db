@@ -100,11 +100,14 @@ async fn a_batch_past_the_planning_ceiling_fails_with_the_split_error() {
         .request_memo_groups
         .get();
 
-    let Err(error) = execute_query_on_scoped(
+    let Err(error) = execute_query_on_scoped_observed::<Vec<u8>>(
         &db,
         QueryRequest::write(distinct_writes(ceiling + 1)),
         QueryMode::Execute,
         DataScope::LegacyUnscoped,
+        Default::default(),
+        None,
+        ExecutionControl::unlimited(),
     )
     .await
     else {

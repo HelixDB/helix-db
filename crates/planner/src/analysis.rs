@@ -16,7 +16,7 @@ mod prune;
 mod scalar;
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 
 pub(crate) use self::index_atoms::{
     distinct_equality_literals, equality_atom, literal_equality_domain, range_atom,

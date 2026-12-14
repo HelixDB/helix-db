@@ -3,7 +3,7 @@
 //! This module owns dispatch from [`exec::ExecMutationPlan`] into row
 //! collection, transaction creation, storage mutation helpers, and result
 //! stream construction. Storage-specific contracts remain in the node, edge,
-//! adjacency, search-index, and property helper modules.
+//! topology, and property helper modules.
 
 use std::collections::BTreeSet;
 
@@ -59,7 +59,7 @@ impl<'db> ExecutionContext<'db> {
         let row = ExecutionRow::empty();
         let id = self.writer()?.node_ids().allocate().await?;
         let properties = self
-            .node_create_properties(&row, label, assignments)
+            .labeled_create_properties(&row, label, assignments)
             .await?;
         let mut scope = self.take_or_begin_write_scope().await?;
         self.store_node(&scope.txn, id, properties, &mut scope.index_context)
@@ -86,7 +86,7 @@ impl<'db> ExecutionContext<'db> {
         for row in rows {
             self.check_execution_deadline()?;
             let properties = self
-                .node_create_properties(&row, label, assignments)
+                .labeled_create_properties(&row, label, assignments)
                 .await?;
             rows_and_properties.push((row, properties));
         }
@@ -107,7 +107,7 @@ impl<'db> ExecutionContext<'db> {
         Ok(ExecutionValue::Stream(output))
     }
 
-    pub(super) async fn add_edges(
+    async fn add_edges(
         &mut self,
         input: ExecutionValue,
         label: &ir::NonEmptyString,
@@ -147,7 +147,7 @@ impl<'db> ExecutionContext<'db> {
         for (row, from) in source_rows {
             self.check_execution_deadline()?;
             let properties = self
-                .edge_create_properties(&row, label, assignments)
+                .labeled_create_properties(&row, label, assignments)
                 .await?;
             source_rows_and_properties.push((
                 row,

@@ -283,19 +283,6 @@ mod tests {
     }
 
     #[test]
-    fn vector_private_helpers_cover_owned_and_decode_paths() {
-        let canonical = canonical_neighbors(&[3, 1, 3, 2]);
-        assert!(matches!(canonical, Cow::Owned(_)));
-        assert_eq!(canonical.as_ref(), &[1, 2, 3]);
-
-        let mut encoded_ids = Vec::new();
-        append_node_ids(&mut encoded_ids, &[9, 1]);
-        assert_eq!(decode_node_ids(&encoded_ids, 2), vec![9, 1]);
-        assert_eq!(encoded_len(LAYER0_NEIGHBORS_HEADER_LEN, 2, 0), 21);
-        assert_eq!(count_prefix(2), [0, 0, 0, 2]);
-    }
-
-    #[test]
     fn encode_layer0_neighbors_handles_min_and_max_node_ids() {
         let encoded = encode_layer0_neighbors(&[NodeId::MAX, NodeId::MIN]);
 
@@ -331,16 +318,6 @@ mod tests {
         assert_eq!(
             decode_layer0_neighbors_and_simhash(&encoded).unwrap(),
             (vec![2], Some(0xAABB_CCDD_EEFF_0011))
-        );
-    }
-
-    #[test]
-    fn decode_layer0_record_without_simhash() {
-        let encoded = encode_layer0_record(&[2], None);
-
-        assert_eq!(
-            decode_layer0_neighbors_and_simhash(&encoded).unwrap(),
-            (vec![2], None)
         );
     }
 

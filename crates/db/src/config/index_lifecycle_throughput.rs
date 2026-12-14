@@ -126,11 +126,6 @@ impl IndexLifecycleScanTuning {
         self.max_fetch_tasks
     }
 
-    /// Tuned lifecycle scans never admit fetched data blocks to the shared cache.
-    pub const fn cache_admission_enabled(self) -> bool {
-        false
-    }
-
     pub(crate) fn scan_options(self) -> slatedb::config::ScanOptions {
         slatedb::config::ScanOptions::default()
             .with_read_ahead_bytes(self.read_ahead_bytes.get())
@@ -430,7 +425,6 @@ mod tests {
         let tuning = IndexLifecycleThroughputTuning::default();
         assert_eq!(tuning.scan().read_ahead_bytes().get(), 256 * 1024);
         assert_eq!(tuning.scan().max_fetch_tasks().get(), 4);
-        assert!(!tuning.scan().cache_admission_enabled());
         assert_eq!(tuning.concurrency().total_operation_tasks().get(), 14);
         assert_eq!(tuning.concurrency().secondary_tasks().get(), 8);
         assert_eq!(tuning.concurrency().vector_tasks().get(), 1);

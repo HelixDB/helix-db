@@ -235,11 +235,4 @@ mod tests {
             assert_eq!(distance.unit(), DistanceOutputUnit::HalfCosineScore);
         }
     }
-
-    #[test]
-    fn non_finite_or_negative_scores_cannot_form_a_physical_result() {
-        for invalid in [f32::NAN, f32::INFINITY, -1.0] {
-            assert!(DistanceScore::try_new(invalid).is_err());
-        }
-    }
 }

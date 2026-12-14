@@ -23,7 +23,7 @@ fn selected_alternative_family_classifies_executable_pairs() {
     assert_eq!(
         SelectedExecutableAlternativeFamily::classify(&node_source(), &kv),
         SelectedExecutableAlternativeClassification::Classified(
-            SelectedExecutableAlternativeFamily::KV_SOURCE
+            SelectedExecutableAlternativeFamily::KvSource
         )
     );
     assert_eq!(

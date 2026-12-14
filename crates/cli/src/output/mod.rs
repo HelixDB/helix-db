@@ -340,9 +340,6 @@ pub fn format_duration(duration: Duration) -> String {
 /// use helix_cli::output::Operation;
 ///
 /// let op = Operation::new("Building", "dev");
-/// let mut step = op.step("Compiling");
-/// step.start();
-/// step.done();
 /// op.success();
 /// ```
 pub struct Operation {
@@ -361,10 +358,6 @@ impl Operation {
         }
     }
 
-    pub fn step(&self, description: &str) -> Step {
-        Step::with_messages(description, description)
-    }
-
     /// Close the session with the past-tense verb, plus timing when verbose.
     pub fn success(self) {
         let mut message = format!("{} {}", past_tense(&self.verb), self.target);
@@ -377,11 +370,6 @@ impl Operation {
             ));
         }
         outro(&message);
-    }
-
-    /// Close the session as failed. The error itself is reported separately.
-    pub fn failure(self) {
-        outro_cancel(&format!("{} {} failed", self.verb, self.target));
     }
 }
 

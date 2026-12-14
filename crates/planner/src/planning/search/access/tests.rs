@@ -47,11 +47,10 @@ fn search_access_builders_validate_all_element_and_search_families() {
         &StreamBound::Literal(10),
     )
     .unwrap();
-    assert!(matches!(
-        node_vector.plan,
-        ir::NodeAccessPlan::VectorSearch { .. }
-    ));
-    assert_eq!(node_vector.index_id.as_ref(), "vector:node:Doc:embedding");
+    let ir::NodeAccessPlan::VectorSearch { index, .. } = node_vector else {
+        panic!("expected node vector search");
+    };
+    assert_eq!(index.index_id.as_ref(), "vector:node:Doc:embedding");
 
     let node_text = node_text_search(
         &indexes(),
@@ -62,11 +61,10 @@ fn search_access_builders_validate_all_element_and_search_families() {
         &StreamBound::Literal(4),
     )
     .unwrap();
-    assert!(matches!(
-        node_text.plan,
-        ir::NodeAccessPlan::TextSearch { .. }
-    ));
-    assert_eq!(node_text.index_id.as_ref(), "text:node:Doc:body");
+    let ir::NodeAccessPlan::TextSearch { index, .. } = node_text else {
+        panic!("expected node text search");
+    };
+    assert_eq!(index.index_id.as_ref(), "text:node:Doc:body");
 
     let edge_vector = edge_vector_search(
         &indexes(),
@@ -77,14 +75,10 @@ fn search_access_builders_validate_all_element_and_search_families() {
         &StreamBound::Literal(2),
     )
     .unwrap();
-    assert!(matches!(
-        edge_vector.plan,
-        ir::EdgeAccessPlan::VectorSearch { .. }
-    ));
-    assert_eq!(
-        edge_vector.index_id.as_ref(),
-        "vector:edge:MENTIONS:embedding"
-    );
+    let ir::EdgeAccessPlan::VectorSearch { index, .. } = edge_vector else {
+        panic!("expected edge vector search");
+    };
+    assert_eq!(index.index_id.as_ref(), "vector:edge:MENTIONS:embedding");
 
     let edge_text = edge_text_search(
         &indexes(),
@@ -95,9 +89,9 @@ fn search_access_builders_validate_all_element_and_search_families() {
         &StreamBound::Literal(3),
     )
     .unwrap();
-    match edge_text.plan {
+    match edge_text {
         ir::EdgeAccessPlan::TextSearch { index, .. } => {
-            assert_eq!(edge_text.index_id.as_ref(), "text:edge:MENTIONS:body");
+            assert_eq!(index.index_id.as_ref(), "text:edge:MENTIONS:body");
             assert!(matches!(
                 index.tenant,
                 ir::SearchTenantPlan::ScopedValue { .. }

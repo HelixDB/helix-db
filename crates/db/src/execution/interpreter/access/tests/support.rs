@@ -12,12 +12,9 @@ use slatedb::IsolationLevel;
 
 pub(super) use super::super::super::test_support;
 pub(super) use super::super::super::{ExecutionScalar, ExecutionValue};
-pub(super) use super::super::search::{
-    db_value_to_query_vector, limited_search_k, validate_query_vector,
-    validate_vector_search_tenant,
-};
-pub(super) use crate::encoding::property::property_value::PropertyValue as DbPropertyValue;
 pub(super) use crate::{config, search, HelixDB};
+
+use crate::query_resources::bitmap;
 
 pub(super) fn expand_edge_ids_plan(
     from_param: ir::NonEmptyString,
@@ -620,4 +617,47 @@ pub(in crate::execution::interpreter) async fn seed_managed_text_index(
         .await
         .expect("managed text fixture commits");
     root
+}
+
+impl super::super::EdgeCursor {
+    /// Drains the cursor into one bitmap, keeping only IDs in `filter`.
+    pub(in crate::execution::interpreter) async fn collect(
+        mut self,
+        context: &super::super::super::ExecutionContext<'_>,
+        filter: Option<&roaring::RoaringTreemap>,
+    ) -> crate::error::Result<bitmap::Bitmap> {
+        let mut output = bitmap::Builder::new(context.row_memory.as_ref())?;
+        loop {
+            let Some((batch, next)) = Box::pin(self.next_batch(context)).await? else {
+                break;
+            };
+            self = next;
+            for id in batch.ids() {
+                if filter.is_none_or(|filter| filter.contains(*id)) {
+                    output.insert(*id)?;
+                }
+            }
+        }
+        Ok(output.finish())
+    }
+}
+
+impl super::super::super::ExecutionContext<'_> {
+    /// Every edge candidate the edge cursor yields for one source node,
+    /// collected into one bitmap.
+    pub(in crate::execution::interpreter) async fn expand_edge_candidate_ids(
+        &self,
+        node_id: u64,
+        direction: ir::ExpandDirection,
+        label: &ir::ExpandLabelPlan,
+        target: Option<u64>,
+        batch_size: usize,
+    ) -> crate::error::Result<bitmap::Bitmap> {
+        Box::pin(super::super::EdgeCursor::new(
+            self, node_id, direction, label, target, batch_size,
+        ))
+        .await?
+        .collect(self, None)
+        .await
+    }
 }

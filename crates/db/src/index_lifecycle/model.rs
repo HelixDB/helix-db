@@ -1231,29 +1231,12 @@ impl VectorGenerationDescriptor {
     }
 
     /// Derives the descriptor for a byte-compatible pre-directory generation.
+    #[cfg(any(test, feature = "production-scale"))]
     pub fn legacy_for_definition(definition: &ValidatedVectorIndexDefinition) -> Self {
         Self {
             routing_layout: VectorRoutingLayoutV2::LegacyHnsw,
             ..Self::for_definition(definition)
         }
-    }
-
-    /// Validates a decoded descriptor tuple without accepting future codecs.
-    pub fn try_new(
-        dimension: u32,
-        metric: VectorDistanceMetric,
-        codec: ActiveVectorCodecV2,
-        score_semantic: VectorScoreSemanticV2,
-        cosine_norm_policy: CosineNormPolicyV2,
-    ) -> Result<Self, IndexV2ModelError> {
-        Self::try_new_with_routing(
-            dimension,
-            metric,
-            codec,
-            score_semantic,
-            cosine_norm_policy,
-            VectorRoutingLayoutV2::SimHashDirectoryV1,
-        )
     }
 
     /// Validates a decoded descriptor tuple and its routing capability.
@@ -1904,21 +1887,23 @@ mod tests {
 
     #[test]
     fn vector_descriptor_only_accepts_metric_specific_score_and_norm_tuple() {
-        assert!(VectorGenerationDescriptor::try_new(
+        assert!(VectorGenerationDescriptor::try_new_with_routing(
             3,
             VectorDistanceMetric::Cosine,
             ActiveVectorCodecV2::F32V1,
             VectorScoreSemanticV2::CosineHalfF32V1,
             CosineNormPolicyV2::RejectZeroScaledL2V1,
+            VectorRoutingLayoutV2::SimHashDirectoryV1,
         )
         .is_ok());
         assert!(matches!(
-            VectorGenerationDescriptor::try_new(
+            VectorGenerationDescriptor::try_new_with_routing(
                 3,
                 VectorDistanceMetric::Cosine,
                 ActiveVectorCodecV2::F32V1,
                 VectorScoreSemanticV2::CosineHalfF32V1,
                 CosineNormPolicyV2::NotApplicable,
+                VectorRoutingLayoutV2::SimHashDirectoryV1,
             ),
             Err(IndexV2ModelError::VectorDescriptorMismatch)
         ));
@@ -2300,12 +2285,13 @@ mod tests {
             ));
         }
         assert!(matches!(
-            VectorGenerationDescriptor::try_new(
+            VectorGenerationDescriptor::try_new_with_routing(
                 0,
                 VectorDistanceMetric::Cosine,
                 ActiveVectorCodecV2::F32V1,
                 VectorScoreSemanticV2::CosineHalfF32V1,
                 CosineNormPolicyV2::RejectZeroScaledL2V1,
+                VectorRoutingLayoutV2::SimHashDirectoryV1,
             ),
             Err(IndexV2ModelError::InvalidVectorSetting { .. })
         ));
@@ -2401,12 +2387,13 @@ mod tests {
                     layout: VectorPhysicalLayout::Unpartitioned {
                         physical_index_id: VectorPhysicalIndexId::initial(),
                     },
-                    descriptor: VectorGenerationDescriptor::try_new(
+                    descriptor: VectorGenerationDescriptor::try_new_with_routing(
                         3,
                         VectorDistanceMetric::Euclidean,
                         ActiveVectorCodecV2::F32V1,
                         VectorScoreSemanticV2::SquaredEuclideanF32V1,
                         CosineNormPolicyV2::NotApplicable,
+                        VectorRoutingLayoutV2::SimHashDirectoryV1,
                     )
                     .unwrap(),
                 },

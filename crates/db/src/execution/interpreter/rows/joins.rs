@@ -125,27 +125,4 @@ impl HashJoinTable {
             _memory: memory,
         })
     }
-
-    pub async fn probe(
-        &self,
-        context: &ExecutionContext<'_>,
-        rows: memory::Rows,
-        slot: r::Slot,
-        probe: r::Slot,
-        property: &str,
-        limits: Limits,
-    ) -> Result<memory::Rows> {
-        let mut cursor = super::hash_probe::ProbeCursor::new(rows);
-        let mut output = RowBuffer::new(context.row_budget())?;
-        while let Some(rows) = context
-            .row_budget()
-            .admitted_future(cursor.next_batch(self, context, slot, probe, property, limits))?
-            .await?
-        {
-            for row in rows {
-                output.push_with(super::row_bytes(&row), || row)?;
-            }
-        }
-        Ok(output.finish())
-    }
 }

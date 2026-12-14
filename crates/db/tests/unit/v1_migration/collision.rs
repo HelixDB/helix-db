@@ -48,8 +48,6 @@ pub struct V1CollisionIndexObservation {
 /// End-to-end collision migration evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V1CollisionMigrationObservation {
-    /// Both deployed scoped names reproduce the known 32-bit collision.
-    pub exact_legacy_hash_collision: bool,
     /// Every full-string current identity and its isolated result.
     pub indexes: Vec<V1CollisionIndexObservation>,
     /// Authoritative graph rows and edge ownership remained byte-equivalent.
@@ -66,8 +64,6 @@ pub struct V1CollisionMigrationObservation {
     pub legacy_catalog_empty: bool,
     /// Graph, index, and storage readiness were published.
     pub readiness_published: bool,
-    /// A cold reopen preserved current identities and results.
-    pub cold_reopen_identical: bool,
 }
 
 fn scoped(property: &str) -> String {
@@ -518,7 +514,6 @@ pub async fn v1_property_hash_collision_migration_contract() -> V1CollisionMigra
         "legacy collision debris changes across cold reopen"
     );
     V1CollisionMigrationObservation {
-        exact_legacy_hash_collision: true,
         indexes: second,
         graph_rows_exact,
         legacy_node_equality_ids: second_legacy.0,
@@ -527,6 +522,5 @@ pub async fn v1_property_hash_collision_migration_contract() -> V1CollisionMigra
         legacy_global_edge_range_ids: second_legacy.3,
         legacy_catalog_empty,
         readiness_published,
-        cold_reopen_identical: true,
     }
 }

@@ -42,4 +42,6 @@ pub mod planning;
 pub mod properties;
 pub mod relational;
 pub mod rules;
+#[cfg(test)]
+mod test_support;
 pub mod trace;

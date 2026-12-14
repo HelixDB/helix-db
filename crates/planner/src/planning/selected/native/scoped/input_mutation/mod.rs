@@ -8,7 +8,6 @@ mod edge;
 mod element;
 mod node;
 mod property;
-mod source;
 #[cfg(test)]
 mod tests;
 
@@ -21,9 +20,7 @@ use crate::{context, error, ir, logical};
 pub(super) enum InputMutationRoot {
     /// The AST root is an input-consuming mutation with recursively lowered input.
     Mutation(logical::RootMutation),
-    /// The AST root is a source-only mutation handled by unscoped root lowering.
-    SourceOnly,
-    /// The AST root is not a mutation family root.
+    /// The AST root is not an input-consuming mutation.
     NotMutation,
 }
 
@@ -37,10 +34,6 @@ pub(super) fn input_mutation_from_ast(
     root: &AstNode,
     scope: NativeAstScope,
 ) -> Result<InputMutationRoot, error::PlannerError> {
-    if source::is_source_only_mutation(root) {
-        return Ok(InputMutationRoot::SourceOnly);
-    }
-
     let family = match root {
         AstNode::AddN { input: Some(_), .. } => node::node_mutation_from_ast(ctx, root, scope)?,
         AstNode::AddE { .. }

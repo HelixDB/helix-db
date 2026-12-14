@@ -22,10 +22,6 @@ pub use self::count::*;
 pub use self::error::ExecPlanError;
 pub use self::ids::*;
 pub use self::kv::*;
-#[cfg(test)]
-pub(in crate::exec) use self::lowering::{
-    aggregate_delivered_properties, project_delivered_properties,
-};
 pub(in crate::exec) use self::lowering::{
     edge_access_cost, edge_access_delivered_properties, edge_access_hard_upper_bound,
     edge_exec_access, element_point_delivered_properties, expand_delivered_properties,

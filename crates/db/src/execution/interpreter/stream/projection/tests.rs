@@ -1,5 +1,4 @@
 mod bindings;
-mod helpers;
 mod rows;
 mod scalar;
 

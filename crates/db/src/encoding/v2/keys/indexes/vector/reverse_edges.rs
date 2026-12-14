@@ -62,11 +62,6 @@ impl VectorReverseEdgePrefixKey {
         self.index_id
     }
 
-    #[cfg(test)]
-    pub(crate) const fn target_node_id(&self) -> NodeId {
-        self.target_node_id
-    }
-
     pub(crate) const fn encoded_len(&self) -> usize {
         VECTOR_NODE_KEY_LEN
     }

@@ -388,7 +388,7 @@ async fn lookup_cursor_transfers_release_admission_on_failure_and_drop() {
                 } else {
                     r::Value::Integer(1)
                 };
-                push_row(&mut input, row, limits).unwrap();
+                push_row(&mut input, row).unwrap();
             }
             let mut cursor = LookupCursor::new(input.finish(), ctx.row_budget()).unwrap();
             let mut cache =
@@ -491,7 +491,7 @@ async fn lookup_cursor_admission_failures_release_every_reservation() {
                 r::Value::Integer(1)
             };
             let mut input = RowBuffer::new(ctx.row_budget()).unwrap();
-            push_row(&mut input, row, limits).unwrap();
+            push_row(&mut input, row).unwrap();
             let mut cursor = LookupCursor::new(input.finish(), ctx.row_budget()).unwrap();
             let mut cache =
                 SourceCache::new(physical, 0, limits.batch_rows, ctx.row_budget()).unwrap();

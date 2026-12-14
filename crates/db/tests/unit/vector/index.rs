@@ -23,37 +23,12 @@ use crate::index_lifecycle::ValidatedVectorIndexDefinition;
 use crate::search::vector::distance::{self, Cosine};
 use crate::search::vector::generation::{CURRENT_SIMHASH_ALGORITHM_VERSION, CURRENT_SIMHASH_SEED};
 use crate::search::vector::read_fault::{FaultingRead, ReadFault};
-use crate::search::vector::unaligned_vector::UnalignedVector;
+use crate::search::vector::unbound_distance::UnboundDistance;
 use crate::search::vector::VectorReadView;
 use crate::search::vector::{
     encode_item, Item, LegacyVectorValidationMode, SimHashIdentity, SimHashMode, SimHasherRegistry,
     SimHasherRegistryLimits, VectorConfigError, VectorDimensionError, VectorDistanceMetric,
 };
-
-/// Distance type without reviewed durable semantics, used to prove DDL rejection.
-#[derive(Debug, Clone)]
-enum UnboundDistance {}
-
-impl Distance for UnboundDistance {
-    type Header = ();
-    type VectorCodec = f32;
-
-    fn name() -> &'static str {
-        "production-unbound-index-distance"
-    }
-
-    fn new_header(_vector: &UnalignedVector<Self::VectorCodec>) -> Self::Header {}
-
-    fn distance(_p: &Item<Self>, _q: &Item<Self>) -> f32 {
-        0.0
-    }
-
-    fn norm_no_header(_vector: &UnalignedVector<Self::VectorCodec>) -> f32 {
-        0.0
-    }
-}
-
-impl crate::search::vector::distance::sealed::Sealed for UnboundDistance {}
 
 /// Verifies handle identity, managed projection binding, and dimension proof.
 #[test]

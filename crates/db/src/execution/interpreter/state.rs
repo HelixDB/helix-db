@@ -78,20 +78,6 @@ impl<'db> ExecutionContext<'db> {
         }
     }
 
-    #[cfg(test)]
-    pub(in crate::execution::interpreter) fn bind_output(
-        &mut self,
-        output: &ir::BatchOutputPlan,
-        value: ExecutionValue,
-    ) {
-        match output {
-            ir::BatchOutputPlan::Discard => {}
-            ir::BatchOutputPlan::Bind(name) => {
-                self.variables.insert(name.clone(), value);
-            }
-        }
-    }
-
     /// Retains a completed step only where the validated plan can observe it.
     pub(in crate::execution::interpreter) fn record_step_value(
         &mut self,
@@ -626,20 +612,6 @@ mod tests {
                 row(3),
             ])))
         );
-    }
-
-    #[tokio::test]
-    async fn bind_output_discards_or_moves_values_into_variables() {
-        let db = test_support::open_db("state-bind-output").await;
-        let mut ctx = ExecutionContext::new(&db, context::ParamBindings::default());
-        let bound = name("result");
-        let value = ExecutionValue::Stream(vec![row(9)]);
-
-        ctx.bind_output(&ir::BatchOutputPlan::Discard, value.clone());
-        assert!(ctx.variables.is_empty());
-
-        ctx.bind_output(&ir::BatchOutputPlan::Bind(bound.clone()), value.clone());
-        assert_eq!(ctx.variables.get(&bound), Some(&value));
     }
 
     #[tokio::test]

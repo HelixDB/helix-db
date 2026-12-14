@@ -115,27 +115,6 @@ impl Cursor {
         }
     }
 
-    #[cfg(test)]
-    pub(in crate::execution::interpreter) async fn collect(
-        mut self,
-        context: &ExecutionContext<'_>,
-        filter: Option<&roaring::RoaringTreemap>,
-    ) -> Result<bitmap::Bitmap> {
-        let mut output = bitmap::Builder::new(context.row_memory.as_ref())?;
-        loop {
-            let Some((batch, next)) = Box::pin(self.next_batch(context)).await? else {
-                break;
-            };
-            self = next;
-            for id in batch.ids() {
-                if filter.is_none_or(|filter| filter.contains(*id)) {
-                    output.insert(*id)?;
-                }
-            }
-        }
-        Ok(output.finish())
-    }
-
     pub(in crate::execution::interpreter) fn empty(batch_size: usize) -> Self {
         Self {
             pairs: Pairs::Empty,
@@ -302,11 +281,6 @@ impl Cursor {
                     keys::EdgePairIndexKey::new(from, to),
                 )));
             }
-            #[cfg(test)]
-            context
-                .pull_work
-                .pair_reads
-                .fetch_add(keys.len(), std::sync::atomic::Ordering::Relaxed);
             // Pair keys are merge-backed until a last-run compaction resolves
             // them, and a multi-get restarts every merge it meets as a point
             // get. Concurrent point gets resolve each merge chain in one pass,

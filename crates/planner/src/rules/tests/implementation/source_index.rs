@@ -17,21 +17,6 @@ fn expand() -> logical::StreamPipelineOp {
     }
 }
 
-/// The implementation rules of every expression kind the source-index
-/// rewrite matches.
-fn implementation_rules() -> [Box<dyn optimizer::OptimizerRule>; 8] {
-    [
-        Box::new(AccessFilterImplementationRule::default()),
-        Box::new(AccessPipelineImplementationRule::default()),
-        Box::new(RootPipelineImplementationRule::default()),
-        Box::new(StreamReservedImplementationRule::default()),
-        Box::new(StreamCardinalityImplementationRule::default()),
-        Box::new(StreamProjectImplementationRule::default()),
-        Box::new(StreamAggregateImplementationRule::default()),
-        Box::new(StreamVariableWriteImplementationRule::default()),
-    ]
-}
-
 /// Apply the one implementation rule for `expr`'s kind, including the
 /// access-path rule that implements a filter the index answers completely.
 fn implement(expr: &logical::LogicalExpr) -> optimizer::RuleResult {
@@ -113,13 +98,6 @@ fn exprs(predicate: helix_ast::expr::Predicate) -> [logical::LogicalExpr; 8] {
             logical::StreamVariableWriteOp::Store(name("rows")),
         )),
     ]
-}
-
-fn is_physical(result: &optimizer::RuleResult) -> bool {
-    matches!(
-        result,
-        optimizer::RuleResult::Applied(optimizer::RuleEffect::Physical(_))
-    )
 }
 
 /// Every predicate of every stream filter or access filter inlined in `expr`.

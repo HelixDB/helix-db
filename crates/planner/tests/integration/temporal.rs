@@ -934,7 +934,6 @@ fn property_access_reads_datetime_fields() {
 #[test]
 fn datetimes_have_no_owned_payload_and_keep_memo_identity() {
     assert_eq!(V::DateTime(1).allocated_bytes(), size_of::<V>());
-    V::List(vec![V::DateTime(1)]).validate_depth().unwrap();
     // Planner serialization is memo identity: a datetime literal never
     // collides with the integer of its millis.
     let datetime = serde_json::to_string(&V::DateTime(1)).unwrap();

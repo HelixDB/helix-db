@@ -2,10 +2,12 @@
 //!
 //! `VectorIndex` binds one physical row namespace, validated dimension,
 //! projection identity, randomness policy, and closed memory-access capability.
-//! Public create/drop/metadata/search/insert/delete calls begin or receive the
+//! Metadata, search, and staged mutation calls begin or receive the
 //! transaction boundary and delegate graph algorithms to `search` and
 //! `mutation`, persisted row work to `storage`, and shared-cache hydration to
-//! `memory_store`.
+//! `memory_store`. The direct create/insert/delete calls exist only for tests
+//! and benchmark fixtures; production mutates through the staged
+//! `*_with_session` entry points.
 //!
 //! Two coordination contracts intentionally remain here. Canonical deployed
 //! vector rows are addressed by a SimHash-derived token, so resolving that token
@@ -521,12 +523,6 @@ impl<D: Distance> VectorIndex<D> {
         self.rows.index_id()
     }
 
-    /// Returns the current compact namespace to the opt-in scale fixture.
-    #[cfg(test)]
-    const fn scale_index_id(&self) -> u64 {
-        self.id()
-    }
-
     /// Returns the descriptor-bound typed row namespace used by session owners.
     pub(in crate::search::vector) const fn row_keyspace(&self) -> &VectorRowKeyspace {
         &self.rows
@@ -669,10 +665,7 @@ impl<D: Distance> VectorIndex<D> {
     ///
     /// # Errors
     /// Returns an error if an index with the same name already exists
-    #[allow(
-        dead_code,
-        reason = "retained as the direct legacy and migration mutation contract"
-    )]
+    #[cfg(any(test, feature = "bench-internals"))]
     pub async fn create(
         &self,
         txn: &DbTransaction,
@@ -796,10 +789,7 @@ impl<D: Distance> VectorIndex<D> {
     /// - Index does not exist
     /// - Vector dimension doesn't match index dimension
     /// - HNSW insertion fails
-    #[allow(
-        dead_code,
-        reason = "retained as the direct legacy and migration mutation contract"
-    )]
+    #[cfg(any(test, feature = "bench-internals"))]
     pub async fn insert(
         &self,
         txn: &impl crate::transaction::Mutation,
@@ -811,10 +801,7 @@ impl<D: Distance> VectorIndex<D> {
     }
 
     /// Executes the façade-selected insertion contract in one measured write set.
-    #[allow(
-        dead_code,
-        reason = "retained behind the direct legacy insertion contract"
-    )]
+    #[cfg(any(test, feature = "bench-internals"))]
     async fn insert_with_contract(
         &self,
         txn: &impl crate::transaction::Mutation,
@@ -955,10 +942,7 @@ impl<D: Distance> VectorIndex<D> {
     }
 
     /// Executes insertion through the measured vector-write boundary.
-    #[allow(
-        dead_code,
-        reason = "retained behind the direct legacy insertion contract"
-    )]
+    #[cfg(any(test, feature = "bench-internals"))]
     async fn insert_with_contract_at_layer(
         &self,
         txn: &impl crate::transaction::Mutation,
@@ -1235,10 +1219,7 @@ impl<D: Distance> VectorIndex<D> {
     /// 2. For disk layer (layer 0):
     ///    - Same relinking process
     /// 3. Remove vector data and update metadata
-    #[allow(
-        dead_code,
-        reason = "retained as the direct legacy and migration mutation contract"
-    )]
+    #[cfg(test)]
     pub async fn delete(&self, txn: &DbTransaction, node_id: NodeId) -> Result<(), HelixDbError> {
         let txn = MeasuredVectorTransaction::new(txn);
         self.stage_delete(&txn, node_id).await
@@ -1648,12 +1629,6 @@ impl<D: Distance> VectorIndex<D> {
     }
 }
 
-/// Projects the current raw result identity for the cross-revision scale fixture.
-#[cfg(test)]
-const fn scale_result_id(result: &SearchResult) -> NodeId {
-    result.entity_id()
-}
-
 #[cfg(test)]
 #[path = "../../../../tests/unit/vector/index.rs"]
 mod contract_tests;
@@ -1666,44 +1641,13 @@ mod scale_contracts;
 mod tests {
     use std::sync::Arc;
 
-    use bytemuck::{Pod, Zeroable};
     use slatedb::object_store::memory::InMemory;
 
     use super::*;
     use crate::encoding::v2::values::indexes::vector::encode_layer0_neighbors;
     use crate::search::vector::cache::store::VectorMemoryDirtyRows;
     use crate::search::vector::distance::{Cosine, Euclidean};
-    use crate::search::vector::{SimHash, VectorConfigError, VectorDimensionError};
-
-    #[derive(Debug, Clone)]
-    enum CustomDistance {}
-
-    #[repr(transparent)]
-    #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-    struct CustomHeader(f32);
-
-    impl Distance for CustomDistance {
-        type Header = CustomHeader;
-        type VectorCodec = f32;
-
-        fn name() -> &'static str {
-            "custom"
-        }
-
-        fn new_header(_vector: &UnalignedVector<Self::VectorCodec>) -> Self::Header {
-            CustomHeader(0.0)
-        }
-
-        fn distance(_p: &Item<Self>, _q: &Item<Self>) -> f32 {
-            0.0
-        }
-
-        fn norm_no_header(_v: &UnalignedVector<Self::VectorCodec>) -> f32 {
-            0.0
-        }
-    }
-
-    impl crate::search::vector::distance::sealed::Sealed for CustomDistance {}
+    use crate::search::vector::{VectorConfigError, VectorDimensionError};
 
     async fn test_inner_db(name: &str) -> Arc<slatedb::Db> {
         let object_store = Arc::new(InMemory::new());
@@ -1810,20 +1754,6 @@ mod tests {
             Err(HelixDbError::InvariantViolation(message))
                 if message.contains("dimension changed within one handle")
         ));
-    }
-
-    #[tokio::test]
-    async fn create_rejects_distance_without_stable_durable_semantics() {
-        let db = test_inner_db("create_rejects_unbound_vector_distance").await;
-        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let index = VectorIndex::<CustomDistance>::new("custom");
-        let error = index
-            .create(&txn, VectorIndexConfig::new("custom", "embedding", 2))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, HelixDbError::Config(message) if message.contains("no stable durable semantic identity"))
-        );
     }
 
     #[tokio::test]
@@ -2167,37 +2097,6 @@ mod tests {
             .total_reads(),
             5
         );
-    }
-
-    #[tokio::test]
-    async fn current_mutations_never_write_legacy_guard_and_drop_scrubs_it() {
-        let db = test_inner_db("current_mutations_without_legacy_guard").await;
-        let index =
-            create_test_vector_index(&db, "current_mutations_without_legacy_guard_idx").await;
-        let guard_key = index.vector_key(VectorKey::TxnGuard(VectorTxnGuardKey::new(index.id())));
-
-        assert!(db.get(&guard_key).await.unwrap().is_none());
-        insert_test_vector(&db, &index, 1, &[1.0, 0.0]).await;
-        assert!(db.get(&guard_key).await.unwrap().is_none());
-        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        index.delete(&txn, 1).await.unwrap();
-        txn.commit().await.unwrap();
-        assert!(db.get(&guard_key).await.unwrap().is_none());
-
-        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        txn.put(
-            &guard_key,
-            crate::encoding::v2::legacy::vector::transaction_guard::encode_active_txn_guard(),
-        )
-        .unwrap();
-        txn.commit().await.unwrap();
-        assert!(db.get(&guard_key).await.unwrap().is_some());
-
-        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        index.drop(&txn).await.unwrap();
-        txn.commit().await.unwrap();
-        assert!(db.get(&guard_key).await.unwrap().is_none());
-        assert!(index.get_metadata(db.as_ref()).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -2645,23 +2544,6 @@ mod tests {
         assert_eq!(stats.avg_active_sampling_ratio, 0.5);
     }
 
-    #[test]
-    fn test_layer0_neighbor_deltas_detects_adds_and_removals() {
-        let degree_limit = NeighborDegreeLimit::try_new(3).unwrap();
-        let old_neighbors =
-            NeighborSet::try_from_canonical(99, degree_limit, vec![2, 4, 8]).unwrap();
-        let new_neighbors =
-            NeighborSet::try_from_canonical(99, degree_limit, vec![4, 8, 16]).unwrap();
-
-        let (removed, added) =
-            VectorIndex::<Cosine>::neighbor_deltas(&old_neighbors, &new_neighbors)
-                .unwrap()
-                .into_parts();
-
-        assert_eq!(removed, vec![2]);
-        assert_eq!(added, vec![16]);
-    }
-
     #[tokio::test]
     async fn unchanged_canonical_neighbors_flush_without_row_or_reverse_writes() {
         let db = test_inner_db("unchanged_neighbors_have_no_writes").await;
@@ -2810,67 +2692,6 @@ mod tests {
         let row = MutationOpCache::<Cosine>::node_row_id(key.0, key.1);
         assert!(!mutation_cache.contains_neighbor(row));
         assert_eq!(mutation_cache.oldest_dirty_neighbor(), None);
-    }
-
-    #[test]
-    fn test_fixed_search_seed_replays_independently_of_query_inputs() {
-        let index = VectorIndex::<Cosine>::new("fixed_search_seed").with_search_seed(7);
-        let mut first = index.search_randomness.start(&SimHash::from_bits(1), 2, 3);
-        let mut second =
-            index
-                .search_randomness
-                .start(&SimHash::from_bits(u64::MAX), u64::MAX, usize::MAX);
-
-        for _ in 0..100 {
-            assert_eq!(first.should_sample(0.37), second.should_sample(0.37));
-            assert_eq!(first.choose_index(11), second.choose_index(11));
-        }
-    }
-
-    #[test]
-    fn test_mark_sampled_neighbors_visited_allows_deferred_reconsideration() {
-        let mut visited = HashSet::new();
-        visited.insert(1);
-
-        // First encounter: neighbor 2 is deferred (not sampled), so it must remain unvisited.
-        let first_pass = search::mark_sampled_neighbors_visited(&mut visited, vec![]);
-        assert!(first_pass.is_empty());
-        assert!(!visited.contains(&2));
-
-        // Later encounter: neighbor 2 is sampled and should now be accepted.
-        let second_pass = search::mark_sampled_neighbors_visited(&mut visited, vec![(2, 60)]);
-        assert_eq!(second_pass, vec![(2, 60)]);
-        assert!(visited.contains(&2));
-    }
-
-    #[test]
-    fn test_mark_sampled_neighbors_visited_deduplicates_with_existing_visited() {
-        let mut visited = HashSet::new();
-        visited.insert(3);
-
-        let accepted =
-            search::mark_sampled_neighbors_visited(&mut visited, vec![(3, 58), (4, 59), (4, 59)]);
-        assert_eq!(accepted, vec![(4, 59)]);
-    }
-
-    #[test]
-    fn test_select_layer0_neighbor_prefetch_targets_prefers_closest_uncached_nodes() {
-        let admitted = vec![(14u64, 0.05), (12u64, 0.10), (13u64, 0.22), (11u64, 0.31)];
-
-        let mut neighbor_cache = HashMap::new();
-        neighbor_cache.insert(14u64, vec![1, 2]);
-
-        let mut prefetched_neighbor_cache = HashMap::new();
-        prefetched_neighbor_cache.insert(13u64, vec![3, 4]);
-
-        let targets = search::select_layer0_neighbor_prefetch_targets(
-            &admitted,
-            &neighbor_cache,
-            &prefetched_neighbor_cache,
-            8,
-        );
-
-        assert_eq!(targets, vec![12u64, 11u64]);
     }
 
     #[test]
@@ -3358,21 +3179,6 @@ mod tests {
         // Requested as `[11, 12, 13, 12, 11]`.
         assert_cosine_items_match(&cached_item, batch_items.found[0].as_deref().unwrap());
         assert_cosine_items_match(&pending_item, batch_items.found[1].as_deref().unwrap());
-    }
-
-    #[test]
-    fn managed_read_attachment_validates_identity() {
-        let base_index = VectorIndex::<Cosine>::new("snapshot_lookup_only_idx");
-        let store = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            base_index.id(),
-            u64::MAX,
-        ));
-
-        let read_index = base_index
-            .with_managed_read_cache(store, Arc::new(VectorMemoryPendingDirtyRows::default()))
-            .unwrap();
-        assert!(!read_index.is_memory_node_dirty(1));
     }
 
     #[tokio::test]

@@ -445,14 +445,6 @@ fn text_definition(
     key: &catalog::ScopedPropertyKey,
     scope: &catalog::SearchIndexScope,
 ) -> Result<config::TextIndexDefinition> {
-    text_definition_from_key(element_type, key, scope)
-}
-
-fn text_definition_from_key(
-    element_type: config::TextElementType,
-    key: &catalog::ScopedPropertyKey,
-    scope: &catalog::SearchIndexScope,
-) -> Result<config::TextIndexDefinition> {
     let definition = match element_type {
         config::TextElementType::Node => {
             config::TextIndexDefinition::new_node(key.label.as_ref(), key.property.as_ref())

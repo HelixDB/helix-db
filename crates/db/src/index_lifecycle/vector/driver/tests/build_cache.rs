@@ -1,4 +1,4 @@
-//! Persisted-graph equivalence and throughput contracts for vector source backfill.
+//! Persisted-graph equivalence contracts for vector source backfill.
 //!
 //! The golden digest pins every physical vector row produced by a deterministic
 //! Euclidean build. Its components are small integers, so every squared
@@ -8,7 +8,7 @@
 //! retained-cache contracts prove that failed, stale, blocked, and aborted
 //! steps never let planning state outlive the rows it mirrors.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::*;
 
@@ -44,16 +44,6 @@ fn component_seed(entity_id: u64, component: usize) -> u64 {
 fn integral_vector(entity_id: u64, dimension: usize) -> Vec<f32> {
     (0..dimension)
         .map(|component| (component_seed(entity_id, component) % 16) as f32)
-        .collect()
-}
-
-/// Returns non-zero components in `[-1, 1)` for cosine fixtures.
-fn unit_range_vector(entity_id: u64, dimension: usize) -> Vec<f32> {
-    (0..dimension)
-        .map(|component| {
-            let bits = component_seed(entity_id, component) >> 40;
-            bits as f32 / (1_u64 << 23) as f32 - 1.0
-        })
         .collect()
 }
 
@@ -101,15 +91,10 @@ async fn seed_sources(db: &Db, scope: DataScope, count: u64, vector: impl Fn(u64
     }
 }
 
-/// Wall-clock evidence for one complete build.
+/// Physical namespace and step count of one complete build.
 struct BuildReport {
     physical_index_id: VectorPhysicalIndexId,
     steps: u64,
-    elapsed: Duration,
-    /// Elapsed time when source scanning finished.
-    scan_elapsed: Duration,
-    /// Elapsed time when each quarter of the source entities was admitted.
-    quarter_elapsed: [Duration; 4],
 }
 
 /// Returns cumulative admitted source entities, or `u64::MAX` after the scan.
@@ -124,7 +109,7 @@ async fn admitted_entities(db: &Db, scope: DataScope, operation_id: IndexOperati
     progress.counters.entities
 }
 
-/// Drives one build to activation with `driver`, returning timing evidence.
+/// Drives one build to activation with `driver`, returning its namespace and step count.
 async fn build_to_active(
     db: &Db,
     scope: DataScope,
@@ -136,23 +121,9 @@ async fn build_to_active(
     let (build_id, _, _) = create_build(db, scope, definition, count - 1).await;
     let mut claim_sequence = 1;
     let mut steps = 0_u64;
-    let mut quarter_elapsed = [Duration::ZERO; 4];
-    let mut next_quarter = 0_usize;
-    let mut scan_elapsed = None;
-    let started = Instant::now();
     loop {
         steps += 1;
         let step = drive_one(db, driver, build_id, &mut claim_sequence, limits).await;
-        let admitted = admitted_entities(db, scope, build_id).await;
-        while next_quarter < quarter_elapsed.len()
-            && admitted >= count * (next_quarter as u64 + 1) / 4
-        {
-            quarter_elapsed[next_quarter] = started.elapsed();
-            next_quarter += 1;
-        }
-        if admitted == u64::MAX && scan_elapsed.is_none() {
-            scan_elapsed = Some(started.elapsed());
-        }
         match step {
             CommittedOperationStep::Progressed => {}
             CommittedOperationStep::Completed => break,
@@ -161,7 +132,6 @@ async fn build_to_active(
             }
         }
     }
-    let elapsed = started.elapsed();
     let active = read_index(db, scope, definition).await;
     let IndexStateV2::Active {
         physical:
@@ -177,9 +147,6 @@ async fn build_to_active(
     BuildReport {
         physical_index_id: *physical_index_id,
         steps,
-        elapsed,
-        scan_elapsed: scan_elapsed.expect("completed build left its source scan"),
-        quarter_elapsed,
     }
 }
 
@@ -925,187 +892,6 @@ async fn blocked_and_aborted_builds_release_their_retained_session() {
         .close()
         .await
         .expect("aborted build database closes");
-}
-
-#[tokio::test]
-async fn build_cache_reuses_only_the_exact_committed_checkpoint() {
-    type Euclidean = vector::distance::Euclidean;
-    let db = test_db("vector-build-cache-checkpoints").await;
-    let scope = DataScope::LegacyUnscoped;
-    seed_sources(&db, scope, 2, |entity_id| integral_vector(entity_id, 3)).await;
-    let first_definition = vector_definition(3, VectorDistanceMetric::Euclidean);
-    let second_runtime = VectorIndexDefinition::new_node(
-        "Document",
-        "other_embedding",
-        3,
-        VectorDistanceMetric::Euclidean,
-    )
-    .expect("second vector definition validates");
-    let second_definition = ValidatedDynamicIndexDefinition::Vector(
-        ValidatedVectorIndexDefinition::try_from_runtime(&second_runtime)
-            .expect("second V2 vector definition validates"),
-    );
-    let (first_id, _, _) = create_build(&db, scope, &first_definition, 1).await;
-    let (second_id, _, _) = create_build(&db, scope, &second_definition, 1).await;
-    let first = read_operation(&db, scope, first_id).await;
-    let second = read_operation(&db, scope, second_id).await;
-    let first_record = read_index(&db, scope, &first_definition).await;
-    let second_record = read_index(&db, scope, &second_definition).await;
-    let checkpoint = VectorBuildCheckpoint::new(&first, &first_record, first.progress().clone());
-    let other_operation =
-        VectorBuildCheckpoint::new(&second, &second_record, second.progress().clone());
-    let mut advanced = checkpoint.clone();
-    advanced.progress = IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(
-        VectorBuildStage::Scan(SourceScanProgress {
-            inclusive_upper_bound: source_cursor(scope, 1),
-            cursor: Some(source_cursor(scope, 1)),
-            counters: OperationCounters::default(),
-        }),
-    ));
-    assert_ne!(advanced.progress, checkpoint.progress);
-
-    const BUDGET: u64 = 1 << 20;
-    const MARKED: usize = 3;
-    let cache = VectorBuildCache::new(NonZeroU64::new(BUDGET).expect("budget is positive"));
-    let marked = |checkpoint: &VectorBuildCheckpoint| {
-        committed_session(
-            &cache,
-            checkpoint,
-            VectorBuildSession::<Euclidean>::with_test_simhashes(
-                NonZeroU64::new(BUDGET).expect("marker budget is positive"),
-                u64::try_from(MARKED).expect("marker count fits u64"),
-            ),
-        )
-    };
-
-    assert_eq!(
-        checked_out_simhashes::<Euclidean>(&cache, &checkpoint).await,
-        0,
-        "an empty cache yields a fresh session"
-    );
-    for committed in [
-        CommittedOperationStep::Blocked,
-        CommittedOperationStep::Completed,
-        CommittedOperationStep::TransientFailure,
-    ] {
-        cache
-            .after_commit(first_id, committed, marked(&checkpoint))
-            .await;
-        assert!(
-            retained_checkpoints(&cache).is_empty(),
-            "{committed:?} retains nothing"
-        );
-    }
-
-    cache
-        .after_commit(
-            first_id,
-            CommittedOperationStep::Progressed,
-            marked(&checkpoint),
-        )
-        .await;
-    assert_eq!(
-        checked_out_simhashes::<Euclidean>(&cache, &checkpoint).await,
-        MARKED,
-        "the exact checkpoint is reused"
-    );
-    assert!(
-        retained_checkpoints(&cache).is_empty(),
-        "checkout moves the session out"
-    );
-
-    cache
-        .after_commit(
-            first_id,
-            CommittedOperationStep::Progressed,
-            marked(&checkpoint),
-        )
-        .await;
-    assert_eq!(
-        checked_out_simhashes::<vector::distance::Cosine>(&cache, &checkpoint).await,
-        0,
-        "a session of another metric is never reused"
-    );
-
-    cache
-        .after_commit(
-            first_id,
-            CommittedOperationStep::Progressed,
-            marked(&checkpoint),
-        )
-        .await;
-    assert_eq!(
-        checked_out_simhashes::<Euclidean>(&cache, &other_operation).await,
-        0
-    );
-    assert_eq!(
-        retained_checkpoints(&cache),
-        vec![checkpoint.clone()],
-        "another operation's step leaves the session in place"
-    );
-    cache
-        .after_commit(second_id, CommittedOperationStep::Progressed, None)
-        .await;
-    assert_eq!(retained_checkpoints(&cache), vec![checkpoint.clone()]);
-
-    assert_eq!(
-        checked_out_simhashes::<Euclidean>(&cache, &advanced).await,
-        0,
-        "a stale checkpoint is dropped"
-    );
-    assert!(retained_checkpoints(&cache).is_empty());
-
-    cache
-        .after_commit(
-            first_id,
-            CommittedOperationStep::Progressed,
-            marked(&checkpoint),
-        )
-        .await;
-    cache
-        .after_commit(first_id, CommittedOperationStep::Progressed, None)
-        .await;
-    assert!(
-        retained_checkpoints(&cache).is_empty(),
-        "a committed step of the same operation without state forgets it"
-    );
-
-    cache
-        .after_commit(
-            first_id,
-            CommittedOperationStep::Progressed,
-            marked(&checkpoint),
-        )
-        .await;
-    cache
-        .after_commit(
-            second_id,
-            CommittedOperationStep::Progressed,
-            marked(&other_operation),
-        )
-        .await;
-    assert_eq!(
-        retained_checkpoints(&cache),
-        vec![checkpoint.clone(), other_operation.clone()],
-        "another operation's commit keeps this operation's session"
-    );
-    assert_eq!(
-        checked_out_simhashes::<Euclidean>(&cache, &checkpoint).await,
-        MARKED
-    );
-    assert_eq!(
-        checked_out_simhashes::<Euclidean>(&cache, &other_operation).await,
-        MARKED
-    );
-    db.close().await.expect("checkpoint database closes");
-}
-
-/// Checks out `checkpoint`'s session and returns the SimHashes it retains.
-async fn checked_out_simhashes<D: Distance>(
-    cache: &VectorBuildCache,
-    checkpoint: &VectorBuildCheckpoint,
-) -> usize {
-    cache.checkout::<D>(checkpoint).await.simhash_count()
 }
 
 /// Returns the build checkpoints a cache retains, least recently committed first.
@@ -3155,66 +2941,4 @@ async fn mid_build_source_changes_plan_identically_on_retained_and_per_step_sess
             assert_eq!(digests, reference, "{label} partitioned={partitioned}");
         }
     }
-}
-
-/// Returns user plus system CPU seconds consumed by this process.
-fn process_cpu_seconds() -> f64 {
-    let mut usage = core::mem::MaybeUninit::<libc::rusage>::zeroed();
-    // SAFETY: `getrusage` fully initializes the provided `rusage` on success.
-    let status = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
-    assert_eq!(status, 0, "getrusage succeeds for the current process");
-    // SAFETY: the successful call above initialized every field.
-    let usage = unsafe { usage.assume_init() };
-    let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1_000_000.0;
-    seconds(usage.ru_utime) + seconds(usage.ru_stime)
-}
-
-/// Reports source-backfill throughput for 20k 128-dimensional cosine vectors.
-///
-/// Run with `cargo test -p db --lib --release -- --ignored --nocapture
-/// vector_source_backfill_throughput_report`. Process CPU seconds are
-/// reported beside wall time because shared build hosts distort wall time.
-#[tokio::test]
-#[ignore = "manual throughput report; run in release mode"]
-async fn vector_source_backfill_throughput_report() {
-    const ENTITIES: u64 = 20_000;
-    const DIMENSION: usize = 128;
-    let db = test_db("vector-build-throughput-report").await;
-    let scope = DataScope::LegacyUnscoped;
-    let definition = vector_definition(DIMENSION, VectorDistanceMetric::Cosine);
-    seed_sources(&db, scope, ENTITIES, |entity_id| {
-        unit_range_vector(entity_id, DIMENSION)
-    })
-    .await;
-    let cpu_before = process_cpu_seconds();
-    let report = build_to_active(
-        &db,
-        scope,
-        &definition,
-        ENTITIES,
-        &driver(),
-        SearchIndexBackfillLimits::default().batch(),
-    )
-    .await;
-    let cpu_seconds = process_cpu_seconds() - cpu_before;
-    let quarter = ENTITIES as f64 / 4.0;
-    let mut previous = Duration::ZERO;
-    for (index, elapsed) in report.quarter_elapsed.iter().enumerate() {
-        println!(
-            "quarter {} vectors/s={:.1}",
-            index + 1,
-            quarter / (*elapsed - previous).as_secs_f64()
-        );
-        previous = *elapsed;
-    }
-    println!(
-        "vectors={ENTITIES} dimension={DIMENSION} steps={} scan={:.2}s scan vectors/s={:.1} total={:.2}s cpu={:.2}s vectors/cpu-s={:.1}",
-        report.steps,
-        report.scan_elapsed.as_secs_f64(),
-        ENTITIES as f64 / report.scan_elapsed.as_secs_f64(),
-        report.elapsed.as_secs_f64(),
-        cpu_seconds,
-        ENTITIES as f64 / cpu_seconds,
-    );
-    db.close().await.expect("throughput database closes");
 }

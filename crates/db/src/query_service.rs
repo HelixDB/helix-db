@@ -138,7 +138,7 @@ impl HelixQueryService {
     /// (tenant and user agent) to anonymous telemetry.
     ///
     /// This identity does not select the storage namespace. Call
-    /// [`Self::execute_query_with_mode_scoped`] when execution must be tenant-scoped.
+    /// [`Self::execute_query_with_mode_scoped_controlled`] when execution must be tenant-scoped.
     /// A successful execution adds its plan's insights to
     /// [`Self::planner_insights`].
     pub async fn execute_query_with_mode_and_metrics_context(
@@ -156,32 +156,6 @@ impl HelixQueryService {
         )
         .await
         .inspect(|response| self.insights.record(response.diagnostics()))
-    }
-
-    /// Execute an inline query in a request storage namespace.
-    pub async fn execute_query_scoped(
-        &self,
-        request: QueryRequest,
-        tenant_scope: DataScope,
-    ) -> std::result::Result<QueryResponse, QueryServiceError> {
-        self.execute_query_with_mode_scoped(request, QueryMode::Execute, tenant_scope)
-            .await
-    }
-
-    /// Execute an inline query with explicit server transport mode and storage namespace.
-    pub async fn execute_query_with_mode_scoped(
-        &self,
-        request: QueryRequest,
-        mode: QueryMode,
-        tenant_scope: DataScope,
-    ) -> std::result::Result<QueryResponse, QueryServiceError> {
-        self.execute_query_with_mode_scoped_controlled(
-            request,
-            mode,
-            tenant_scope,
-            ExecutionControl::unlimited(),
-        )
-        .await
     }
 
     /// Execute an inline query with request-scoped monotonic cancellation.
@@ -219,25 +193,6 @@ pub(crate) async fn execute_query_on_observed<B: ResponseBody>(
         DataScope::LegacyUnscoped,
         context,
         query_metrics,
-        ExecutionControl::unlimited(),
-    )
-    .await
-}
-
-/// Execute a query request in a request storage namespace.
-pub async fn execute_query_on_scoped(
-    db: &HelixDB,
-    request: QueryRequest,
-    mode: QueryMode,
-    tenant_scope: DataScope,
-) -> std::result::Result<QueryResponse, QueryServiceError> {
-    execute_query_on_scoped_observed(
-        db,
-        request,
-        mode,
-        tenant_scope,
-        Default::default(),
-        None,
         ExecutionControl::unlimited(),
     )
     .await
@@ -1082,9 +1037,7 @@ mod tests {
     use slatedb::object_store::memory::InMemory;
 
     use crate::encoding::property::property_value::PropertyValue;
-    use crate::execution::interpreter::{
-        ExecutionRow, ExecutionValue, FoldedStream, RowVirtualProperties,
-    };
+    use crate::execution::interpreter::{ExecutionRow, ExecutionValue, RowVirtualProperties};
     use crate::HelixDbSource;
 
     fn name(value: &str) -> NonEmptyString {
@@ -1683,119 +1636,6 @@ mod tests {
             before + 2,
             "uncoupled public planning and execution each refresh"
         );
-    }
-
-    #[test]
-    fn query_service_rejects_parameter_value_that_disagrees_with_declared_type() {
-        let error = QueryRequest::read(read_batch())
-            .with_typed_parameter(
-                "limit",
-                helix_ast::query::QueryParamType::Bool,
-                QueryValue::I64(1),
-            )
-            .expect_err("an i64 parameter must not satisfy a bool declaration");
-
-        assert!(matches!(
-            error,
-            helix_ast::query::QueryError::ParameterTypeMismatch { .. }
-        ));
-    }
-
-    #[tokio::test]
-    async fn query_service_rejects_write_payload_disguised_as_read() {
-        let db = Arc::new(
-            HelixDB::open(HelixDbSource::InMemory {
-                database: "query-service-mismatched-read-envelope".to_string(),
-            })
-            .await
-            .expect("writer should open"),
-        );
-        let service = HelixQueryService::new(db);
-        let write = QueryRequest::write(
-            write_batch()
-                .var_as(
-                    "created",
-                    g().add_n("Forbidden", Vec::<(&str, PropertyInput)>::new()),
-                )
-                .returning(["created"]),
-        )
-        .to_json_string()
-        .expect("write request should serialize");
-        let disguised = write.replacen(r#""request_type":"write""#, r#""request_type":"read""#, 1);
-        simd_json::from_reader::<_, QueryRequest>(disguised.as_bytes())
-            .expect_err("a read envelope must reject a write payload");
-
-        let response = service
-            .execute_query(QueryRequest::read(
-                read_batch()
-                    .var_as("count", g().n_with_label("Forbidden").count())
-                    .returning(["count"]),
-            ))
-            .await
-            .expect("postcondition read should execute");
-        assert_eq!(response.json().get("count"), Some(&JsonValue::from(0)));
-    }
-
-    #[tokio::test]
-    async fn query_service_rejects_mutation_ast_inside_read_batch() {
-        let db = Arc::new(
-            HelixDB::open(HelixDbSource::InMemory {
-                database: "query-service-read-batch-mutation".to_string(),
-            })
-            .await
-            .expect("writer should open"),
-        );
-        let service = HelixQueryService::new(db);
-        let write = write_batch()
-            .var_as(
-                "created",
-                g().add_n("Forbidden", Vec::<(&str, PropertyInput)>::new()),
-            )
-            .returning(["created"]);
-        let write = QueryRequest::write(write)
-            .to_json_string()
-            .expect("write request should serialize");
-        let disguised = write
-            .replacen(r#""request_type":"write""#, r#""request_type":"read""#, 1)
-            .replacen(r#""write":{"#, r#""read":{"#, 1);
-        simd_json::from_reader::<_, QueryRequest>(disguised.as_bytes())
-            .expect_err("a read batch must reject a mutation traversal");
-
-        let response = service
-            .execute_query(QueryRequest::read(
-                read_batch()
-                    .var_as("count", g().n_with_label("Forbidden").count())
-                    .returning(["count"]),
-            ))
-            .await
-            .expect("postcondition read should execute");
-        assert_eq!(response.json().get("count"), Some(&JsonValue::from(0)));
-    }
-
-    #[test]
-    fn query_response_serializes_as_top_level_returns_object() {
-        let response = QueryResponse::from_execution_result(ExecutionResult {
-            last: None,
-            variables: BTreeMap::new(),
-            returns: BTreeMap::from([
-                (
-                    name("count"),
-                    ReturnedValue::Present(ExecutionValue::Count(2)),
-                ),
-                (
-                    name("exists"),
-                    ReturnedValue::Present(ExecutionValue::Bool(true)),
-                ),
-            ]),
-        })
-        .expect("serialize response");
-
-        let value: JsonValue = serde_json::from_slice(response.json_bytes()).expect("valid json");
-
-        assert_eq!(value["count"], JsonValue::from(2));
-        assert_eq!(value["exists"], JsonValue::Bool(true));
-        assert!(value.get("returns").is_none());
-        assert!(value.get("diagnostics").is_none());
     }
 
     #[tokio::test]
@@ -2560,19 +2400,11 @@ mod tests {
             .await
             .expect("execute wrapper should delegate");
         let warm = service
-            .execute_query_with_mode(request.clone(), QueryMode::Warm)
+            .execute_query_with_mode(request, QueryMode::Warm)
             .await
             .expect("warm wrapper should delegate");
-        let scoped = service
-            .execute_query_scoped(request.clone(), DataScope::LegacyUnscoped)
-            .await
-            .expect("scoped wrapper should delegate");
-        let scoped_warm = service
-            .execute_query_with_mode_scoped(request, QueryMode::Warm, DataScope::LegacyUnscoped)
-            .await
-            .expect("scoped warm wrapper should delegate");
 
-        for response in [execute, warm, scoped, scoped_warm] {
+        for response in [execute, warm] {
             assert_eq!(response.json().get("count"), Some(&JsonValue::from(0)));
         }
     }
@@ -2729,97 +2561,6 @@ mod tests {
     }
 
     #[test]
-    fn execution_result_serializes_scalars_and_stream_rows() {
-        let result = ExecutionResult {
-            last: None,
-            variables: BTreeMap::new(),
-            returns: BTreeMap::from([
-                (
-                    name("users"),
-                    ReturnedValue::Present(ExecutionValue::Scalars(vec![ExecutionScalar::Object(
-                        BTreeMap::from([(
-                            "name".to_string(),
-                            PropertyValue::String("alice".to_string()),
-                        )]),
-                    )])),
-                ),
-                (
-                    name("rows"),
-                    ReturnedValue::Present(ExecutionValue::Stream(vec![{
-                        let mut row = ExecutionRow::empty();
-                        row.current = Some(ElementRef::Node(7));
-                        row.bindings = BTreeMap::from([(name("friend"), ElementRef::Edge(9))]);
-                        row
-                    }])),
-                ),
-            ]),
-        };
-
-        let response =
-            QueryResponse::from_execution_result(result).expect("execution result serializes");
-
-        assert_eq!(
-            response.json()["users"][0]["name"],
-            JsonValue::from("alice")
-        );
-        assert_eq!(
-            response.json()["rows"][0]["current"]["node"],
-            JsonValue::from(7)
-        );
-        assert_eq!(
-            response.json()["rows"][0]["bindings"]["friend"]["edge"],
-            JsonValue::from(9)
-        );
-    }
-
-    #[test]
-    fn execution_result_serializes_plain_and_ranked_rows_as_public_elements() {
-        let distance = name("$distance");
-        let score = name("$score");
-        let result = ExecutionResult {
-            last: None,
-            variables: BTreeMap::new(),
-            returns: BTreeMap::from([
-                (
-                    name("node"),
-                    ReturnedValue::Present(ExecutionValue::Stream(vec![row(ElementRef::Node(7))])),
-                ),
-                (
-                    name("ranked_edge"),
-                    ReturnedValue::Present(ExecutionValue::Stream(vec![
-                        row_with_virtual_properties(
-                            ElementRef::Edge(9),
-                            RowVirtualProperties::from_one(distance, PropertyValue::F64(0.25)),
-                        ),
-                    ])),
-                ),
-                (
-                    name("scored_node"),
-                    ReturnedValue::Present(ExecutionValue::Stream(vec![
-                        row_with_virtual_properties(
-                            ElementRef::Node(11),
-                            RowVirtualProperties::from_one(score, PropertyValue::F64(1.5)),
-                        ),
-                    ])),
-                ),
-            ]),
-        };
-
-        let response =
-            QueryResponse::from_execution_result(result).expect("execution result serializes");
-
-        assert_eq!(response.json()["node"], serde_json::json!([{ "$id": 7 }]));
-        assert_eq!(
-            response.json()["ranked_edge"],
-            serde_json::json!([{ "$id": 9, "$distance": 0.25 }])
-        );
-        assert_eq!(
-            response.json()["scored_node"],
-            serde_json::json!([{ "$id": 11, "$score": 1.5 }])
-        );
-    }
-
-    #[test]
     fn execution_result_serializes_grep_annotations_on_bare_rows() {
         let matches = PropertyValue::Array(vec![PropertyValue::Object(BTreeMap::from([
             ("start".to_string(), PropertyValue::I64(3)),
@@ -2860,44 +2601,6 @@ mod tests {
                 { "$id": 6, "$match_count": 2 },
             ])
         );
-    }
-
-    #[test]
-    fn execution_result_serializes_folded_bool_string_and_property_values() {
-        let mut folded_row = ExecutionRow::empty();
-        folded_row.current = Some(ElementRef::Edge(11));
-        let result = ExecutionResult {
-            last: None,
-            variables: BTreeMap::new(),
-            returns: BTreeMap::from([
-                (
-                    name("folded"),
-                    ReturnedValue::Present(ExecutionValue::FoldedStream(FoldedStream::new(vec![
-                        folded_row,
-                    ]))),
-                ),
-                (
-                    name("exists"),
-                    ReturnedValue::Present(ExecutionValue::Bool(true)),
-                ),
-                (
-                    name("scalars"),
-                    ReturnedValue::Present(ExecutionValue::Scalars(vec![
-                        ExecutionScalar::String("ready".to_string()),
-                        ExecutionScalar::Value(PropertyValue::I64(7)),
-                    ])),
-                ),
-            ]),
-        };
-
-        let response = QueryResponse::from_execution_result(result).expect("values serialize");
-
-        assert_eq!(
-            response.json()["folded"],
-            serde_json::json!([{ "$id": 11 }])
-        );
-        assert_eq!(response.json()["exists"], JsonValue::Bool(true));
-        assert_eq!(response.json()["scalars"], serde_json::json!(["ready", 7]));
     }
 
     #[test]

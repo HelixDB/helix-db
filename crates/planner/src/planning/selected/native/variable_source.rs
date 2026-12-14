@@ -13,9 +13,7 @@ use crate::{error, ir, logical};
 pub(super) enum NativeVariableSourceRoot {
     /// The AST root is a source-injected variable.
     Source(logical::VariableSource),
-    /// The AST root is an input-consuming variable pipeline wrapper.
-    InputConsuming,
-    /// The AST root is not a variable-source family root.
+    /// The AST root is not a source-injected variable.
     NotVariableSource,
 }
 
@@ -29,7 +27,6 @@ pub(super) fn native_variable_source_from_ast(
         } => Ok(NativeVariableSourceRoot::Source(
             logical::VariableSource::new(names::non_empty(variable, ir::NameField::Variable)?),
         )),
-        AstNode::Inject { input: Some(_), .. } => Ok(NativeVariableSourceRoot::InputConsuming),
         _ => Ok(NativeVariableSourceRoot::NotVariableSource),
     }
 }
@@ -72,7 +69,10 @@ mod tests {
             variable: "seed".to_owned(),
         })
         .unwrap();
-        assert!(matches!(source, NativeVariableSourceRoot::InputConsuming));
+        assert!(matches!(
+            source,
+            NativeVariableSourceRoot::NotVariableSource
+        ));
         assert!(matches!(
             native_variable_source_from_ast(&AstNode::Context).unwrap(),
             NativeVariableSourceRoot::NotVariableSource

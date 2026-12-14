@@ -7,10 +7,10 @@ use crate::index_lifecycle::{work, ValidatedTextIndexDefinition};
 /// One label/property membership decision before indexed-value validation.
 ///
 /// A candidate can still fail text or tenant validation. Keeping that state
-/// distinct from definite absence lets mutation admission skip only entities
-/// that cannot contribute to the index while preserving fail-closed behavior
-/// for malformed indexed documents.
-pub(super) enum TextSourceCandidate<'a> {
+/// distinct from definite absence lets [`project`] report absence only for
+/// entities that cannot contribute to the index while preserving fail-closed
+/// behavior for malformed indexed documents.
+enum TextSourceCandidate<'a> {
     /// The label does not match or the indexed property is absent.
     NotIndexed,
     /// The indexed property is present and still requires complete validation.
@@ -76,7 +76,7 @@ pub(super) fn project(
 }
 
 /// Classifies only definite index absence without validating candidate data.
-pub(super) fn source_candidate<'a>(
+fn source_candidate<'a>(
     definition: &ValidatedTextIndexDefinition,
     properties: &'a [Property],
 ) -> TextSourceCandidate<'a> {

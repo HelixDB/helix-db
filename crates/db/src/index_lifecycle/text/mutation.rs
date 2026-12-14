@@ -67,17 +67,6 @@ pub(in crate::index_lifecycle) enum TextMutationTargetOrdinal {
 }
 
 impl TextMutationSet {
-    /// Constructs an empty set for focused configured-index tests.
-    #[cfg(test)]
-    pub(crate) const fn empty() -> Self {
-        Self {
-            building: Vec::new(),
-            active: Vec::new(),
-            substring_building: Vec::new(),
-            substring_active: Vec::new(),
-        }
-    }
-
     /// Resolves one routed text target for queued maintenance.
     pub(crate) fn queued_target(
         &self,

@@ -30,18 +30,12 @@ pub(in crate::planning::selected::native) fn control_flow_from_ast(
     root: &AstNode,
     scope: NativeAstScope,
 ) -> Result<ControlFlowRoot, error::PlannerError> {
-    match root {
-        AstNode::Union { .. }
-        | AstNode::Choose { .. }
-        | AstNode::Coalesce { .. }
-        | AstNode::Optional { .. } => match branch::branch_from_ast(ctx, root, scope)? {
-            branch::ScopedBranchRoot::Branch(branch) => Ok(ControlFlowRoot::Branch(*branch)),
-            branch::ScopedBranchRoot::NotBranch => Ok(ControlFlowRoot::NotControlFlow),
-        },
-        AstNode::Repeat { .. } => match repeat::repeat_from_ast(ctx, root, scope)? {
-            repeat::ScopedRepeatRoot::Repeat(repeat) => Ok(ControlFlowRoot::Repeat(*repeat)),
-            repeat::ScopedRepeatRoot::NotRepeat => Ok(ControlFlowRoot::NotControlFlow),
-        },
-        _ => Ok(ControlFlowRoot::NotControlFlow),
+    match branch::branch_from_ast(ctx, root, scope)? {
+        branch::ScopedBranchRoot::Branch(branch) => return Ok(ControlFlowRoot::Branch(*branch)),
+        branch::ScopedBranchRoot::NotBranch => {}
+    }
+    match repeat::repeat_from_ast(ctx, root, scope)? {
+        repeat::ScopedRepeatRoot::Repeat(repeat) => Ok(ControlFlowRoot::Repeat(*repeat)),
+        repeat::ScopedRepeatRoot::NotRepeat => Ok(ControlFlowRoot::NotControlFlow),
     }
 }

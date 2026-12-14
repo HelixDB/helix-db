@@ -31,6 +31,7 @@ impl RuleLogicalKinds {
     }
 
     /// True when the set contains `kind`.
+    #[cfg(test)]
     pub fn contains(&self, kind: logical::LogicalExprKind) -> bool {
         self.kinds.contains(kind)
     }
@@ -81,6 +82,7 @@ impl RulePureOpKinds {
     }
 
     /// True when the set contains `kind`.
+    #[cfg(test)]
     pub fn contains(&self, kind: logical::PureLogicalOpKind) -> bool {
         self.kinds.contains(kind)
     }
@@ -131,6 +133,7 @@ impl RuleStreamPipelineOpKinds {
     }
 
     /// True when the set contains `kind`.
+    #[cfg(test)]
     pub fn contains(&self, kind: logical::StreamPipelineOpKind) -> bool {
         self.kinds.contains(kind)
     }
@@ -181,6 +184,7 @@ impl RuleAccessSourceKinds {
     }
 
     /// True when the set contains `kind`.
+    #[cfg(test)]
     pub fn contains(&self, kind: logical::AccessSourceKind) -> bool {
         self.kinds.contains(kind)
     }
@@ -231,6 +235,7 @@ impl<T> CanonicalKindSet<T> {
         self.kinds.as_ref()
     }
 
+    #[cfg(test)]
     fn contains(&self, kind: T) -> bool
     where
         T: PartialEq,

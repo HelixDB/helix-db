@@ -56,23 +56,6 @@ fn exact_child_context_encodes_parent_arity() {
 }
 
 #[test]
-fn exact_child_context_preserves_ordered_selection() {
-    let result = optimization_result();
-    let mut selection = result.selection_session();
-    let first = memo::MemoGroupId::new(1).unwrap();
-    let second = memo::MemoGroupId::new(1).unwrap();
-    let mut exact = exactly(context(&mut selection, vec![first, second]), 2)
-        .expect("expected arity matches children");
-
-    assert_eq!(exact.selected(0).unwrap().selected.group, first);
-    assert_eq!(exact.selected(1).unwrap().selected.group, second);
-    assert_eq!(
-        exact.selected(2).unwrap_err(),
-        rejection::unsupported(rejection::Reason::MemoChildPlanMissing)
-    );
-}
-
-#[test]
 fn exact_single_child_context_is_only_constructible_for_one_child() {
     let result = optimization_result();
     let mut selection = result.selection_session();

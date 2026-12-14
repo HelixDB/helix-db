@@ -120,8 +120,6 @@ pub struct V1EqualityMigrationObservation {
     pub rows: Vec<V1SemanticRow>,
     /// Every typed equality query.
     pub queries: Vec<V1EqualityQueryObservation>,
-    /// Whether cold reopen retained every result.
-    pub cold_reopen_identical: bool,
 }
 
 /// Inclusive or exclusive independent range bound.
@@ -191,8 +189,6 @@ pub struct V1RangeMigrationObservation {
     pub rows: Vec<V1SemanticRow>,
     /// Every bound form, direction, element kind, domain, and limit.
     pub cases: Vec<V1RangeCaseObservation>,
-    /// Whether cold reopen retained every result.
-    pub cold_reopen_identical: bool,
 }
 
 fn equality_values() -> Vec<Option<V1OracleValue>> {
@@ -760,7 +756,6 @@ pub async fn v1_equality_semantics_migration_contract() -> V1EqualityMigrationOb
     V1EqualityMigrationObservation {
         rows,
         queries: second,
-        cold_reopen_identical: true,
     }
 }
 
@@ -799,6 +794,5 @@ pub async fn v1_range_semantics_migration_contract() -> V1RangeMigrationObservat
     V1RangeMigrationObservation {
         rows,
         cases: second,
-        cold_reopen_identical: true,
     }
 }

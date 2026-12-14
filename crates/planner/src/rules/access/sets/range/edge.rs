@@ -11,7 +11,7 @@ pub(super) fn simplify(plan: &ir::EdgeAccessPlan) -> AccessSetPlanRewrite<ir::Ed
         merge::RangeIntersectionMerge::Merged(sources) => {
             AccessSetPlanRewrite::Rewritten(edge_intersection_from_sources(sources))
         }
-        merge::RangeIntersectionMerge::Unchanged(_) => AccessSetPlanRewrite::NotApplicable,
+        merge::RangeIntersectionMerge::Unchanged => AccessSetPlanRewrite::NotApplicable,
     }
 }
 

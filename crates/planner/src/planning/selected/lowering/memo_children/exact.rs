@@ -27,12 +27,4 @@ impl<'result, 'selection> ExactMemoChildPlanContext<'result, 'selection> {
     ) -> MemoChildPlanCursor<'result, 'selection> {
         MemoChildPlanCursor::new(self.context)
     }
-
-    #[cfg(test)]
-    pub(super) fn selected(
-        &mut self,
-        index: usize,
-    ) -> Result<MemoChildPlan<'result, '_>, error::PlannerError> {
-        self.context.selected(index)
-    }
 }

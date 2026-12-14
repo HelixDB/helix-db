@@ -120,36 +120,6 @@ impl<'db> ExecutionContext<'db> {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(super) async fn set_node_property(
-        &self,
-        txn: &impl crate::transaction::Mutation,
-        node_id: u64,
-        property: Property,
-        index_context: &mut MutationIndexContext,
-    ) -> Result<()> {
-        if property.name == "$label" && property.value.as_str().is_none() {
-            return Err(HelixDbError::Query(
-                "node `$label` mutations require a string value".to_string(),
-            ));
-        }
-        let key = self.storage_key(keys::DataKeyKind::NodeProperty(keys::NodePropertyKey::new(
-            node_id,
-        )));
-        let observed = txn
-            .get(&key)
-            .await?
-            .map(|encoded| {
-                CanonicalPropertyRow::decode_with_budget(encoded, self.row_memory.as_ref())
-            })
-            .transpose()?;
-        let _ = self
-            .set_node_property_observed(txn, node_id, property, observed, index_context)
-            .await?;
-        index_context.flush_topology(txn)?;
-        Ok(())
-    }
-
     pub(super) async fn set_node_property_observed(
         &self,
         txn: &impl crate::transaction::Mutation,
@@ -234,35 +204,6 @@ impl<'db> ExecutionContext<'db> {
             self.row_memory.as_ref(),
         )?;
         Ok(final_row)
-    }
-
-    #[cfg(test)]
-    pub(super) async fn remove_node_property(
-        &self,
-        txn: &impl crate::transaction::Mutation,
-        node_id: u64,
-        name: &ir::NonEmptyString,
-        index_context: &mut MutationIndexContext,
-    ) -> Result<()> {
-        if name.as_ref() == "$label" {
-            return Err(HelixDbError::Query(
-                "node `$label` cannot be removed".to_string(),
-            ));
-        }
-        let key = self.storage_key(keys::DataKeyKind::NodeProperty(keys::NodePropertyKey::new(
-            node_id,
-        )));
-        let observed = txn
-            .get(&key)
-            .await?
-            .map(|encoded| {
-                CanonicalPropertyRow::decode_with_budget(encoded, self.row_memory.as_ref())
-            })
-            .transpose()?;
-        let _ = self
-            .remove_node_property_observed(txn, node_id, name, observed, index_context)
-            .await?;
-        Ok(())
     }
 
     pub(super) async fn remove_node_property_observed(
@@ -683,36 +624,6 @@ impl<'db> ExecutionContext<'db> {
             ir::NodeTargetPlan::FromVar { variable } => self.variable_nodes(variable),
         }
     }
-
-    #[cfg(test)]
-    pub(super) async fn ensure_node_exists(&self, node_id: u64) -> Result<()> {
-        let key = keys::DataKey::Data {
-            scope: self.tenant_scope,
-            kind: keys::DataKeyKind::NodeProperty(keys::NodePropertyKey::new(node_id)),
-        }
-        .to_bytes();
-        if self.get_raw(&key).await?.is_some() {
-            Ok(())
-        } else {
-            Err(HelixDbError::NodeNotFound(node_id))
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) async fn ensure_node_exists_in_tx(
-        &self,
-        txn: &impl crate::transaction::Mutation,
-        node_id: u64,
-    ) -> Result<()> {
-        let key = self.storage_key(keys::DataKeyKind::NodeProperty(keys::NodePropertyKey::new(
-            node_id,
-        )));
-        if txn.get(&key).await?.is_some() {
-            Ok(())
-        } else {
-            Err(HelixDbError::NodeNotFound(node_id))
-        }
-    }
 }
 
 #[cfg(test)]
@@ -724,6 +635,55 @@ mod tests {
 
     use super::super::super::test_support;
     use super::*;
+
+    impl ExecutionContext<'_> {
+        async fn set_node_property(
+            &self,
+            txn: &impl crate::transaction::Mutation,
+            node_id: u64,
+            property: Property,
+            index_context: &mut MutationIndexContext,
+        ) -> Result<()> {
+            let key = self.storage_key(keys::DataKeyKind::NodeProperty(
+                keys::NodePropertyKey::new(node_id),
+            ));
+            let observed = txn
+                .get(&key)
+                .await?
+                .map(|encoded| {
+                    CanonicalPropertyRow::decode_with_budget(encoded, self.row_memory.as_ref())
+                })
+                .transpose()?;
+            let _ = self
+                .set_node_property_observed(txn, node_id, property, observed, index_context)
+                .await?;
+            index_context.flush_topology(txn)?;
+            Ok(())
+        }
+
+        async fn remove_node_property(
+            &self,
+            txn: &impl crate::transaction::Mutation,
+            node_id: u64,
+            name: &ir::NonEmptyString,
+            index_context: &mut MutationIndexContext,
+        ) -> Result<()> {
+            let key = self.storage_key(keys::DataKeyKind::NodeProperty(
+                keys::NodePropertyKey::new(node_id),
+            ));
+            let observed = txn
+                .get(&key)
+                .await?
+                .map(|encoded| {
+                    CanonicalPropertyRow::decode_with_budget(encoded, self.row_memory.as_ref())
+                })
+                .transpose()?;
+            let _ = self
+                .remove_node_property_observed(txn, node_id, name, observed, index_context)
+                .await?;
+            Ok(())
+        }
+    }
 
     async fn all_rows(db: &HelixDB) -> BTreeMap<Bytes, Bytes> {
         let mut scan = db.inner_db().scan(..).await.unwrap();
@@ -1094,10 +1054,15 @@ mod tests {
                 .unwrap(),
             None
         );
-        assert!(matches!(
-            context.ensure_node_exists_in_tx(&txn, to).await,
-            Err(HelixDbError::NodeNotFound(id)) if id == to
-        ));
+        assert!(txn
+            .get(
+                &context.storage_key(keys::DataKeyKind::NodeProperty(keys::NodePropertyKey::new(
+                    to
+                )))
+            )
+            .await
+            .unwrap()
+            .is_none());
 
         context
             .delete_elements::<HelixDbError>(&txn, &[], &[99], |_| Ok(()), &mut index_context)
@@ -1119,26 +1084,27 @@ mod tests {
                 .unwrap(),
             vec![alice, bob]
         );
-        context
-            .ensure_node_exists(alice)
+        let node_key = |node_id| {
+            context.storage_key(keys::DataKeyKind::NodeProperty(keys::NodePropertyKey::new(
+                node_id,
+            )))
+        };
+        assert!(context
+            .get_raw(&node_key(alice))
             .await
-            .expect("reader finds existing node");
-        assert!(matches!(
-            context.ensure_node_exists(99).await,
-            Err(HelixDbError::NodeNotFound(99))
-        ));
+            .expect("reader reads existing node")
+            .is_some());
+        assert!(context.get_raw(&node_key(99)).await.unwrap().is_none());
 
         let txn = db
             .inner_db()
             .begin(IsolationLevel::Snapshot)
             .expect("snapshot transaction begins");
-        context
-            .ensure_node_exists_in_tx(&txn, bob)
+        assert!(txn
+            .get(&node_key(bob))
             .await
-            .expect("transaction finds existing node");
-        assert!(matches!(
-            context.ensure_node_exists_in_tx(&txn, 99).await,
-            Err(HelixDbError::NodeNotFound(99))
-        ));
+            .expect("transaction reads existing node")
+            .is_some());
+        assert!(txn.get(&node_key(99)).await.unwrap().is_none());
     }
 }

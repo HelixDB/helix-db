@@ -1,3 +1,4 @@
+use super::super::property_conversion::{properties, to_property};
 use super::super::*;
 use crate::encoding::v2::values::property::property_value::PropertyValue as P;
 use r::GraphValues;
@@ -169,7 +170,10 @@ async fn native_storage_reads_retain_and_release_query_memory_on_every_result_pa
 
     let prefix = bytes::Bytes::from(vec![keys::KeyPrefix::NodeProperty.as_u8()]);
     assert!(matches!(
-        context.scan_raw_prefix(prefix.clone()).await.unwrap_err(),
+        context
+            .scan_raw_prefix_limited(prefix.clone(), None)
+            .await
+            .unwrap_err(),
         crate::HelixDbError::QueryMemoryLimitExceeded
     ));
     assert_eq!(context.row_budget().available(), 4096);
@@ -252,7 +256,7 @@ fn stored_value_conversion_preserves_widths_and_rejects_unstorable_composites() 
             .map(|i| r::Value::Boolean(i % 3 == 0))
             .collect::<Vec<_>>();
         let bound = input.capacity() * size_of::<r::Value>();
-        let P::Array(values) = graph::to_property(r::Value::List(input)).unwrap() else {
+        let P::Array(values) = to_property(r::Value::List(input)).unwrap() else {
             panic!("boolean array storage form")
         };
         assert!(values.capacity() * size_of::<P>() <= bound);
@@ -318,7 +322,7 @@ fn stored_value_conversion_preserves_widths_and_rejects_unstorable_composites() 
         ]),
     ] {
         assert_eq!(
-            property_conversion::Conversion::new(graph::to_property(value.clone()).unwrap())
+            property_conversion::Conversion::new(to_property(value.clone()).unwrap())
                 .finish()
                 .unwrap(),
             value
@@ -333,16 +337,16 @@ fn stored_value_conversion_preserves_widths_and_rejects_unstorable_composites() 
         r::Value::Path(r::Path::new(vec![1], vec![]).unwrap()),
     ] {
         assert!(
-            matches!(graph::to_property(value),Err(Error::Query(error)) if error.detail=="invalid_property_type")
+            matches!(to_property(value),Err(Error::Query(error)) if error.detail=="invalid_property_type")
         );
     }
-    assert!(graph::properties(BTreeMap::from([(
+    assert!(properties(BTreeMap::from([(
         "$label".into(),
         r::Value::String("wrong".into())
     )]))
     .is_err());
     for name in ["", "$label", "$custom"] {
-        assert!(graph::properties(BTreeMap::from([(name.into(), r::Value::Null)])).is_err());
+        assert!(properties(BTreeMap::from([(name.into(), r::Value::Null)])).is_err());
     }
     let graph = GraphBatch::default();
     for (value, expected) in [

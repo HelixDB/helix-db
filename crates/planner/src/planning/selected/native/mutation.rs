@@ -14,9 +14,7 @@ use crate::{error, ir, logical};
 pub(super) enum NativeMutationRoot {
     /// The AST root is a validated source-only mutation.
     Source(logical::RootMutation),
-    /// The AST root is a mutation family that requires a selected input child.
-    InputConsuming,
-    /// The AST root is not a mutation.
+    /// The AST root is not a source-only mutation.
     NotMutation,
 }
 
@@ -41,14 +39,6 @@ pub(super) fn native_mutation_from_ast(
                 edges: mutation_contracts::edge_target(edges)?,
             }),
         )),
-        AstNode::AddN { input: Some(_), .. }
-        | AstNode::AddE { .. }
-        | AstNode::SetProperty { .. }
-        | AstNode::RemoveProperty { .. }
-        | AstNode::Drop { .. }
-        | AstNode::DropEdge { .. }
-        | AstNode::DropEdgeLabeled { .. }
-        | AstNode::DropEdgeById { input: Some(_), .. } => Ok(NativeMutationRoot::InputConsuming),
         _ => Ok(NativeMutationRoot::NotMutation),
     }
 }
@@ -118,7 +108,7 @@ mod tests {
             properties: Vec::new(),
         })
         .unwrap();
-        assert!(matches!(input_add, NativeMutationRoot::InputConsuming));
+        assert!(matches!(input_add, NativeMutationRoot::NotMutation));
 
         let input_drop = native_mutation_from_ast(&AstNode::DropEdgeById {
             input: Some(Box::new(AstNode::Nodes {
@@ -127,7 +117,7 @@ mod tests {
             edges: EdgeRef::Ids(vec![7]),
         })
         .unwrap();
-        assert!(matches!(input_drop, NativeMutationRoot::InputConsuming));
+        assert!(matches!(input_drop, NativeMutationRoot::NotMutation));
 
         assert!(matches!(
             native_mutation_from_ast(&AstNode::Context).unwrap(),

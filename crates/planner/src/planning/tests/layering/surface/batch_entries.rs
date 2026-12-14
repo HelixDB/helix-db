@@ -85,37 +85,6 @@ fn batch_run_output_distinguishes_bound_and_discarded_results() {
 }
 
 #[test]
-fn write_batch_entrypoint_plans_nested_foreach_bodies() {
-    let body = write_batch().var_as(
-        "created",
-        g().add_n(
-            "Audit",
-            vec![("event_id", PropertyInput::param("event_id"))],
-        ),
-    );
-    let batch = write_batch()
-        .for_each_param("events", body)
-        .returning(["created"]);
-    let plan = crate::planning::plan_write_batch(&batch, &PlannerContext::default()).unwrap();
-
-    assert_eq!(plan.kind(), PlanKind::Write);
-    let ExecOp::ForEach { param, body } = &plan.steps()[0].op else {
-        panic!("expected foreach entry: {:?}", plan.steps());
-    };
-    assert_eq!(param.as_ref(), "events");
-    assert_eq!(
-        body.steps()[0].output,
-        BatchOutputPlan::Bind(NonEmptyString::new("created").unwrap())
-    );
-    assert!(matches!(
-        &body.steps()[0].op,
-        ExecOp::Mutation {
-            plan: ExecMutationPlan::AddNodeSource { .. },
-        }
-    ));
-}
-
-#[test]
 fn executable_entrypoint_uses_cascades_selected_foreach_body() {
     let body = write_batch().var_as(
         "created",
@@ -140,6 +109,8 @@ fn executable_entrypoint_uses_cascades_selected_foreach_body() {
         crate::exec::ExecOp::ForEach { param, body }
             if param.as_ref() == "events"
                 && body.steps().len() == 1
+                && body.steps()[0].output
+                    == BatchOutputPlan::Bind(NonEmptyString::new("created").unwrap())
                 && matches!(
                     &body.steps()[0].op,
                     crate::exec::ExecOp::Mutation {

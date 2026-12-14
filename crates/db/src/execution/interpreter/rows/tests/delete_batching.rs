@@ -2,25 +2,12 @@
 //! in bounded chunks, and store exactly what deleting each element alone
 //! stores.
 use super::super::*;
+use super::write_batching::all_rows;
 use crate::encoding::v2::keys;
 use crate::execution::interpreter::{mutation::DeletionTargets, test_support};
-use bytes::Bytes;
 use helix_planner::context;
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 use serde_json::json;
-
-/// Every stored row except index catalog records, which carry a random
-/// operation ID per database.
-async fn all_rows(db: &crate::HelixDB) -> BTreeMap<Bytes, Bytes> {
-    let mut scan = db.inner_db().scan(..).await.unwrap();
-    let mut rows = BTreeMap::new();
-    while let Some(row) = scan.next().await.unwrap() {
-        if !row.key.starts_with(&[6, 1]) && !row.key.starts_with(&[6, 2]) {
-            rows.insert(row.key, row.value);
-        }
-    }
-    rows
-}
 
 fn targets(ctx: &ExecutionContext<'_>, entities: &[r::Entity]) -> DeletionTargets {
     let mut targets = DeletionTargets::new(ctx.row_budget()).unwrap();

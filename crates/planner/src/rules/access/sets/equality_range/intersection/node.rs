@@ -150,7 +150,8 @@ fn restrict_equality_union_by_range(
             return replacement::EqualityUnionRangeRestriction::NotApplicable;
         }
     }
-    replacement::EqualityUnionRangeRestriction::Restricted(node_source_from_union_candidates(
-        retained,
-    ))
+    let restricted = ir::NodeAccessSourcePlan::from_unfiltered(
+        super::super::super::node_union_from_sources(retained),
+    );
+    replacement::EqualityUnionRangeRestriction::Restricted(restricted)
 }

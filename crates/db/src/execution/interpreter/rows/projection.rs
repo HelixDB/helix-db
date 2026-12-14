@@ -208,7 +208,7 @@ impl ExecutionContext<'_> {
                     continue;
                 }
                 if output.len() < limit {
-                    push_row(&mut output, row, limits)?;
+                    push_row(&mut output, row)?;
                 }
             }
         }

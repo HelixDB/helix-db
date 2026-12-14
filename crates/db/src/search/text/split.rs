@@ -19,7 +19,7 @@ use tantivy::{Directory, HasLen};
 use crate::error::HelixDbError;
 
 use super::hot_directory::write_hotcache;
-use super::{should_persist_file, TextSplitRef, META_JSON_FILE};
+use super::{TextSplitRef, META_JSON_FILE};
 
 const SPLIT_TRAILER_MAGIC: [u8; 8] = *b"HLXSPT01";
 const SPLIT_TRAILER_VERSION: u32 = 1;
@@ -97,7 +97,7 @@ pub(crate) fn build_split_bundle(dir: &Path) -> Result<BuiltTextSplit, HelixDbEr
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
             let file_name = entry.file_name().to_string_lossy().into_owned();
-            if file_name == META_JSON_FILE || should_persist_file(&file_name) {
+            if !file_name.ends_with(".lock") {
                 Some(file_name)
             } else {
                 None

@@ -227,8 +227,8 @@ fn executable_execution_order_covers_serial_parallel_conditions_and_barriers() {
         panic!("parallel dependency group should execute before its merge root");
     };
     assert_eq!(stage.ids(), &[id(1), id(2)]);
-    assert_eq!(stage.max_concurrency().get(), 1);
-    assert!(stage.preserve_order());
+    assert_eq!(stage.policy().max_concurrency().get(), 1);
+    assert!(stage.policy().preserve_order());
     assert_eq!(*root, id(3));
 
     let prefixed_parallel = executable(
@@ -259,8 +259,8 @@ fn executable_execution_order_covers_serial_parallel_conditions_and_barriers() {
     };
     assert_eq!(*prefix, id(1));
     assert_eq!(prefixed_stage.ids(), &[id(2), id(3)]);
-    assert_eq!(prefixed_stage.max_concurrency().get(), 1);
-    assert!(!prefixed_stage.preserve_order());
+    assert_eq!(prefixed_stage.policy().max_concurrency().get(), 1);
+    assert!(!prefixed_stage.policy().preserve_order());
     assert_eq!(*prefixed_merge, id(4));
     assert_eq!(*prefixed_root, id(5));
 
@@ -422,14 +422,6 @@ fn executable_plan_accessors_serde_and_errors_cover_validation_contract() {
         .unwrap(),
         Vec::<KvMultiGetPlan>::new()
     );
-    assert!(matches!(
-        KvMultiGetPlan::new(
-            Vec::new(),
-            properties::KeyLocality::Close,
-            properties::PositiveUsize::new(4).unwrap()
-        ),
-        Err(ExecPlanError::EmptyMultiGet)
-    ));
 
     let errors = [
         ExecPlanError::EmptyMultiGet,

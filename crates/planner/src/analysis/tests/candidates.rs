@@ -1,6 +1,6 @@
 use helix_ast::{expr, value::PropertyValue};
 
-use super::allocations;
+use crate::test_support::allocations;
 
 #[test]
 fn candidate_classification_borrows_large_literals_without_allocating() {

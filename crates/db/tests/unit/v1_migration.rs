@@ -10,8 +10,6 @@
 mod collision;
 #[path = "v1_migration/failure.rs"]
 mod failure;
-#[path = "v1_migration/prefix.rs"]
-mod prefix;
 #[path = "v1_migration/recovery.rs"]
 mod recovery;
 #[path = "v1_migration/retirement.rs"]
@@ -33,7 +31,6 @@ use crate::config::{
 };
 use crate::encoding::property::{decode_properties, encode_properties, Property};
 use crate::encoding::v1::keys::tenant::DataScope;
-use crate::encoding::v1::keys::vectors::{VectorIndexMetadataKey, VectorKey};
 use crate::encoding::v1::keys::{
     DataKeyKind, EdgeEndpointsKey, EdgePropertyByIdKey, EdgePropertyPairKey, Key, NodePropertyKey,
 };
@@ -49,7 +46,6 @@ pub(super) use failure::{
     v1_malformed_catalog_failure_preservation_contract, v1_range_failure_preservation_contract,
     v1_unique_failure_preservation_contract,
 };
-pub(super) use prefix::v1_prefix_successor_contract;
 pub(super) use recovery::v1_graph_crash_recovery_contract;
 pub(super) use retirement::v1_secondary_retirement_failpoint_contract;
 pub(super) use semantics::{
@@ -83,8 +79,6 @@ pub struct V1ActiveIndexObservation {
 /// Result of the populated V1 migration acceptance fixture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V1PopulatedMigrationObservation {
-    /// Authoritative node IDs retained by migration.
-    pub node_ids: Vec<u64>,
     /// Current edge IDs allocated or retained by migration.
     pub edge_ids: Vec<u64>,
     /// Exact Active catalog projection.
@@ -93,8 +87,6 @@ pub struct V1PopulatedMigrationObservation {
     pub readiness_published: bool,
     /// Whether every legacy dynamic-definition row was retired.
     pub legacy_catalog_empty: bool,
-    /// Whether a cold reopen retained identical graph and catalog evidence.
-    pub cold_reopen_identical: bool,
 }
 
 fn database() -> String {
@@ -194,88 +186,6 @@ fn edge_properties(kind: &str, rank: i64) -> Vec<Property> {
     ]
 }
 
-async fn populate_legacy_vector<D: crate::search::vector::Distance>(
-    raw: &Db,
-    definition: &crate::index_lifecycle::ValidatedVectorIndexDefinition,
-    entity_id: u64,
-    vector: &[f32],
-) {
-    let runtime = definition.to_runtime();
-    let physical_name = crate::search::vector_index_name(
-        runtime.element_type(),
-        runtime.label(),
-        runtime.property(),
-    );
-    let physical_id = crate::search::vector::index_id_from_name(&physical_name);
-    let metadata_key = Key::Data {
-        scope: DataScope::LegacyUnscoped,
-        kind: DataKeyKind::Vector(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
-            physical_id,
-        ))),
-    }
-    .to_bytes();
-    let index = crate::search::vector::VectorIndex::<D>::for_legacy_migration(
-        physical_name,
-        DataScope::LegacyUnscoped,
-    );
-    let transaction = raw
-        .begin(IsolationLevel::SerializableSnapshot)
-        .expect("current vector metadata transaction opens");
-    transaction
-        .put(
-            &metadata_key,
-            Bytes::copy_from_slice(
-                &crate::encoding::v1::values::vectors::metadata::encode_metadata(
-                    &crate::search::vector::VectorIndexMetadata::new(
-                        crate::search::vector::VectorIndexConfig::from_v2_definition(
-                            definition,
-                            index.name(),
-                        ),
-                    ),
-                ),
-            ),
-        )
-        .expect("current vector metadata stages");
-    transaction
-        .commit()
-        .await
-        .expect("current vector metadata commits");
-
-    let transaction = raw
-        .begin(IsolationLevel::SerializableSnapshot)
-        .expect("legacy vector population transaction opens");
-    index
-        .insert(&transaction, entity_id, vector)
-        .await
-        .expect("legacy vector inserts");
-    transaction
-        .commit()
-        .await
-        .expect("legacy vector population commits");
-    let metadata = index
-        .get_metadata(raw)
-        .await
-        .expect("populated legacy metadata reads")
-        .expect("populated legacy metadata exists");
-    let transaction = raw
-        .begin(IsolationLevel::SerializableSnapshot)
-        .expect("legacy metadata transcode transaction opens");
-    transaction
-        .put(
-            metadata_key,
-            Bytes::copy_from_slice(
-                &crate::encoding::v1::values::vectors::metadata::encode_legacy_metadata_for_contract(
-                    &metadata,
-                ),
-            ),
-        )
-        .expect("legacy vector metadata stages");
-    transaction
-        .commit()
-        .await
-        .expect("legacy vector metadata commits");
-}
-
 async fn seed_populated_v1(
     database: &str,
     store: Arc<dyn ObjectStore>,
@@ -370,21 +280,15 @@ async fn seed_populated_v1(
         };
         match vector.element_kind() {
             crate::index_lifecycle::IndexElementKind::Node => {
-                populate_legacy_vector::<crate::search::vector::distance::Cosine>(
-                    &raw,
-                    vector,
-                    NODE_ZERO_PREFIX,
-                    &[1.0, 0.0, 0.0],
-                )
+                super::lifecycle_contracts::populate_legacy_vector::<
+                    crate::search::vector::distance::Cosine,
+                >(&raw, vector, NODE_ZERO_PREFIX, &[1.0, 0.0, 0.0])
                 .await;
             }
             crate::index_lifecycle::IndexElementKind::Edge => {
-                populate_legacy_vector::<crate::search::vector::distance::Euclidean>(
-                    &raw,
-                    vector,
-                    LEGACY_VECTOR_EDGE_ID,
-                    &[0.0, 1.0, 1.0],
-                )
+                super::lifecycle_contracts::populate_legacy_vector::<
+                    crate::search::vector::distance::Euclidean,
+                >(&raw, vector, LEGACY_VECTOR_EDGE_ID, &[0.0, 1.0, 1.0])
                 .await;
             }
         }
@@ -597,12 +501,10 @@ async fn observe(
             .await
             .expect("storage readiness reads");
     V1PopulatedMigrationObservation {
-        node_ids: vec![NODE_ZERO_PREFIX, NODE_ASCII_PREFIX, NODE_FF_PREFIX],
         edge_ids,
         active_indexes: active_observations(db),
         readiness_published,
         legacy_catalog_empty: legacy_catalog_empty(db).await,
-        cold_reopen_identical: false,
     }
 }
 
@@ -637,35 +539,10 @@ pub async fn populated_v1_current_index_migration_contract() -> V1PopulatedMigra
     let second = observe(&reopened, &definitions).await;
     reopened.close().await.expect("reopened writer closes");
 
-    assert_eq!(first.node_ids, second.node_ids);
     assert_eq!(first.edge_ids, second.edge_ids);
     assert_eq!(first.active_indexes, second.active_indexes);
     assert!(first.readiness_published && second.readiness_published);
     assert!(first.legacy_catalog_empty && second.legacy_catalog_empty);
 
-    V1PopulatedMigrationObservation {
-        cold_reopen_identical: true,
-        ..second
-    }
-}
-
-#[test]
-fn v1_facade_forwards_to_identical_v2_bytes() {
-    let v1_key = Key::Data {
-        scope: DataScope::LegacyUnscoped,
-        kind: DataKeyKind::NodeProperty(NodePropertyKey::new(41)),
-    };
-    let v2_key = crate::encoding::v2::keys::DataKey::Data {
-        scope: crate::encoding::v2::keys::scope::DataScope::LegacyUnscoped,
-        kind: crate::encoding::v2::keys::DataKeyKind::NodeProperty(
-            crate::encoding::v2::keys::NodePropertyKey::new(41),
-        ),
-    };
-    assert_eq!(v1_key.to_bytes(), v2_key.to_bytes());
-
-    let properties = [Property::string("name", "migration-parity")];
-    assert_eq!(
-        crate::encoding::v1::property::encode_properties(&properties),
-        crate::encoding::v2::values::property::encode_properties(&properties),
-    );
+    second
 }

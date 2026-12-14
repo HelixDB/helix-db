@@ -61,20 +61,6 @@ impl NonEmptyPathBuf {
     }
 }
 
-impl TryFrom<PathBuf> for NonEmptyPathBuf {
-    type Error = ConfigError;
-
-    fn try_from(path: PathBuf) -> ConfigResult<Self> {
-        Self::try_new(path)
-    }
-}
-
-impl From<NonEmptyPathBuf> for PathBuf {
-    fn from(path: NonEmptyPathBuf) -> Self {
-        path.path
-    }
-}
-
 /// Disk cache backing with a required path and positive byte capacity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskCacheConfig {

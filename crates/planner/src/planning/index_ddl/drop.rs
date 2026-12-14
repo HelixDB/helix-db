@@ -1,10 +1,7 @@
 //! Drop-index DDL payload validation facade.
 //!
-//! Drop specs keep only index identity fields. Secondary and search index
-//! families are split so create-only attributes cannot bleed into drop payloads.
-
-mod search;
-mod secondary;
+//! Drop specs keep only index identity fields, so create-only attributes cannot
+//! bleed into drop payloads.
 
 use helix_ast::index::IndexSpec;
 
@@ -19,35 +16,54 @@ pub(in crate::planning) fn index_ddl_drop_spec(
             label,
             property,
             unique,
-        } => secondary::node_equality(label, property, *unique),
+        } => Ok(ir::IndexDdlDropSpec::NodeEquality {
+            key: shared::scoped_property_key(label, property)?,
+            uniqueness: shared::index_uniqueness(*unique),
+        }),
         IndexSpec::NodeRange {
             label,
             property,
             direction,
-        } => secondary::node_range(label, property, *direction),
-        IndexSpec::EdgeEquality { label, property } => {
-            secondary::edge_equality(label, property, catalog::IndexUniqueness::NonUnique)
-        }
+        } => Ok(ir::IndexDdlDropSpec::NodeRange {
+            key: shared::scoped_property_direction_key(label, property, *direction)?,
+        }),
+        IndexSpec::EdgeEquality { label, property } => Ok(ir::IndexDdlDropSpec::EdgeEquality {
+            key: shared::scoped_property_key(label, property)?,
+            uniqueness: catalog::IndexUniqueness::NonUnique,
+        }),
         IndexSpec::EdgeUniqueEquality { label, property } => {
-            secondary::edge_equality(label, property, catalog::IndexUniqueness::Unique)
+            Ok(ir::IndexDdlDropSpec::EdgeEquality {
+                key: shared::scoped_property_key(label, property)?,
+                uniqueness: catalog::IndexUniqueness::Unique,
+            })
         }
         IndexSpec::EdgeRange {
             label,
             property,
             direction,
-        } => secondary::edge_range(label, property, *direction),
+        } => Ok(ir::IndexDdlDropSpec::EdgeRange {
+            key: shared::scoped_property_direction_key(label, property, *direction)?,
+        }),
         IndexSpec::NodeVector {
             label, property, ..
-        } => search::node_vector(label, property),
+        } => Ok(ir::IndexDdlDropSpec::NodeVector {
+            key: shared::scoped_property_key(label, property)?,
+        }),
         IndexSpec::NodeText {
             label, property, ..
-        } => search::node_text(label, property),
+        } => Ok(ir::IndexDdlDropSpec::NodeText {
+            key: shared::scoped_property_key(label, property)?,
+        }),
         IndexSpec::EdgeVector {
             label, property, ..
-        } => search::edge_vector(label, property),
+        } => Ok(ir::IndexDdlDropSpec::EdgeVector {
+            key: shared::scoped_property_key(label, property)?,
+        }),
         IndexSpec::EdgeText {
             label, property, ..
-        } => search::edge_text(label, property),
+        } => Ok(ir::IndexDdlDropSpec::EdgeText {
+            key: shared::scoped_property_key(label, property)?,
+        }),
         IndexSpec::NodeSubstring { label, source } => Ok(ir::IndexDdlDropSpec::NodeSubstring {
             label: shared::label(label)?,
             source: shared::substring_source(source)?,

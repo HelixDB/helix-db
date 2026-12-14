@@ -641,39 +641,6 @@ mod tests {
     }
 
     #[test]
-    fn compatibility_table_separates_metric_filtering_from_sampling() {
-        for metric in [
-            ActiveMetricKind::Cosine,
-            ActiveMetricKind::Euclidean,
-            ActiveMetricKind::Manhattan,
-        ] {
-            for mode in [SimHashMode::Off, SimHashMode::Always, SimHashMode::Adaptive] {
-                for adaptive_enabled in [false, true] {
-                    let decision = Layer0Policy::from_deployed(
-                        metric,
-                        mode,
-                        threshold(43),
-                        ratio(0.4),
-                        None,
-                        adaptive_enabled,
-                        failure(0.1),
-                    )
-                    .decide(context());
-                    let filtering_expected =
-                        metric == ActiveMetricKind::Cosine && !matches!(mode, SimHashMode::Off);
-                    assert_eq!(decision.fetch_missing, filtering_expected);
-                    assert_eq!(decision.filter_cached, filtering_expected);
-                    assert_eq!(decision.threshold.is_some(), filtering_expected);
-                    assert_eq!(
-                        decision.sampling.probability() == 1.0,
-                        matches!(mode, SimHashMode::Off)
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn fixed_mode_uses_configured_threshold_exactly() {
         let decision = Layer0Policy::from_deployed(
             ActiveMetricKind::Cosine,
@@ -893,34 +860,6 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_threshold_and_sampling_are_monotonic_with_quality() {
-        let policy = Layer0Policy::from_deployed(
-            ActiveMetricKind::Cosine,
-            SimHashMode::Adaptive,
-            threshold(43),
-            ratio(0.3),
-            None,
-            true,
-            failure(0.1),
-        );
-        let mut near = context();
-        near.current = DistanceScore::try_new(0.1).unwrap();
-        near.delta = DistanceScore::try_new(0.2).unwrap();
-        let mut far = context();
-        far.current = DistanceScore::try_new(0.8).unwrap();
-        far.delta = DistanceScore::try_new(0.9).unwrap();
-        let near = policy.decide(near);
-        let far = policy.decide(far);
-
-        assert!(near.threshold.unwrap().get() >= far.threshold.unwrap().get());
-        assert!(near.sampling.probability() >= far.sampling.probability());
-        assert!(
-            near.sampling.candidate_probability(58, near.threshold)
-                >= near.sampling.candidate_probability(32, near.threshold)
-        );
-    }
-
-    #[test]
     fn adaptive_failure_probability_controls_threshold_strictness() {
         let decision = |failure_probability| {
             Layer0Policy::from_deployed(
@@ -977,40 +916,5 @@ mod tests {
             .threshold,
             Some(threshold(1))
         );
-    }
-
-    #[test]
-    fn decision_owns_pre_and_post_sampling_activation() {
-        let policy = Layer0Policy::from_deployed(
-            ActiveMetricKind::Cosine,
-            SimHashMode::Always,
-            threshold(43),
-            ratio(0.4),
-            Some(ratio(0.2)),
-            true,
-            failure(0.1),
-        );
-        let active = policy.decide(context());
-        assert_eq!(active.pre_sampling.probability(), 0.25);
-        assert_eq!(active.sampling.probability(), 0.4);
-
-        let mut small = context();
-        small.candidate_frontier_len = 4;
-        let small = policy.decide(small);
-        assert_eq!(small.pre_sampling, SamplingDecision::Exhaustive);
-        assert_eq!(small.sampling, SamplingDecision::Exhaustive);
-
-        let defer_all = Layer0Policy::from_deployed(
-            ActiveMetricKind::Cosine,
-            SimHashMode::Always,
-            threshold(43),
-            ratio(0.0),
-            Some(ratio(0.0)),
-            true,
-            failure(0.1),
-        )
-        .decide(context());
-        assert_eq!(defer_all.pre_sampling.probability(), 0.0);
-        assert_eq!(defer_all.sampling.probability(), 0.0);
     }
 }

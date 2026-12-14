@@ -34,17 +34,17 @@ impl optimizer::OptimizerRule for AccessPipelineOrderRule {
             return optimizer::RuleResult::NotApplicable;
         };
         let mut order = None;
-        for (index, op) in pipeline.ops().iter().enumerate() {
+        for op in pipeline.ops().iter() {
             match op {
                 logical::StreamPipelineOp::Filter { .. } => {}
                 logical::StreamPipelineOp::Order { ordering } => {
-                    order = Some((index, ordering));
+                    order = Some(ordering);
                     break;
                 }
                 _ => break,
             }
         }
-        let Some((_order_index, ordering)) = order else {
+        let Some(ordering) = order else {
             return optimizer::RuleResult::NotApplicable;
         };
         let order = logical::AccessOrder::new(pipeline.access().clone(), ordering.clone());

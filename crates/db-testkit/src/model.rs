@@ -10,9 +10,7 @@ use crate::action::{
     SecondaryRangeBound, SecondaryRangeDirection, SecondaryRangeValue, TraversalDirection,
     VectorMetric, WriteAction,
 };
-use crate::ids::{
-    EntityId, FiniteF32, GenerationId, IndexName, LabelName, PropertyName, RequestId, Sequence,
-};
+use crate::ids::{EntityId, FiniteF32, GenerationId, IndexName, LabelName, PropertyName, Sequence};
 use crate::lifecycle::{
     IndexAction, IndexActionKind, IndexBlocker, IndexDefinition, IndexFamily, IndexGeneration,
 };
@@ -160,18 +158,6 @@ impl GraphModel {
         }
         let mut staged = self.clone();
         staged.apply_inner(action)?;
-        *self = staged;
-        Ok(ModelWriteResult::Applied)
-    }
-
-    /// Applies a transaction atomically or leaves the graph unchanged.
-    pub fn apply_transaction(&mut self, actions: &[WriteAction]) -> Result<ModelWriteResult> {
-        let mut staged = self.clone();
-        for action in actions {
-            if staged.apply(action)? == ModelWriteResult::Conflict {
-                return Ok(ModelWriteResult::Conflict);
-            }
-        }
         *self = staged;
         Ok(ModelWriteResult::Applied)
     }
@@ -596,25 +582,10 @@ impl OracleState {
         &self.current.lifecycle
     }
 
-    /// Mutably borrows current lifecycle state for modeled worker outcomes.
-    pub fn lifecycle_mut(&mut self) -> &mut LifecycleModel {
-        &mut self.current.lifecycle
-    }
-
     /// Applies one atomic graph write and records a committed snapshot.
     pub fn apply_write(&mut self, action: &WriteAction) -> Result<ModelWriteResult> {
         let mut next = self.current.clone();
         let result = next.graph.apply(action)?;
-        if result == ModelWriteResult::Applied {
-            self.commit_snapshot(next)?;
-        }
-        Ok(result)
-    }
-
-    /// Applies one transaction atomically and records exactly one committed snapshot.
-    pub fn apply_transaction(&mut self, actions: &[WriteAction]) -> Result<ModelWriteResult> {
-        let mut next = self.current.clone();
-        let result = next.graph.apply_transaction(actions)?;
         if result == ModelWriteResult::Applied {
             self.commit_snapshot(next)?;
         }
@@ -1114,19 +1085,6 @@ pub fn secondary_range_total_compare(
     })
 }
 
-/// Returns graph IDs whose independent values equal the requested value.
-pub fn secondary_equality_ids(
-    rows: &[(EntityId, PropertyValue)],
-    query: &PropertyValue,
-) -> Vec<EntityId> {
-    let mut ids = rows
-        .iter()
-        .filter_map(|(entity, value)| secondary_values_equal(value, query).then_some(*entity))
-        .collect::<Vec<_>>();
-    ids.sort_unstable();
-    ids
-}
-
 /// Returns graph IDs under equality semantics where a missing property is null.
 pub fn secondary_optional_equality_ids(
     rows: &[(EntityId, Option<PropertyValue>)],
@@ -1242,137 +1200,6 @@ fn vector_distance(
     FiniteF32::try_new(distance)
 }
 
-/// One serializable committed transaction record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommitRecord {
-    /// Request that committed.
-    pub request: RequestId,
-    /// Snapshot used by the transaction.
-    pub snapshot: Sequence,
-    /// Commit sequence.
-    pub commit: Sequence,
-    /// Atomic writes.
-    pub writes: Vec<WriteAction>,
-}
-
-/// Independent MVCC history checker for snapshot and commit ordering.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MvccHistory {
-    baseline: Sequence,
-    current: Sequence,
-    active: BTreeMap<RequestId, Sequence>,
-    commits: Vec<CommitRecord>,
-}
-
-impl MvccHistory {
-    /// Starts history checking after an already-committed fixture baseline.
-    pub fn from_baseline(baseline: Sequence) -> Self {
-        Self {
-            baseline,
-            current: baseline,
-            active: BTreeMap::new(),
-            commits: Vec::new(),
-        }
-    }
-
-    /// Returns the latest committed sequence.
-    pub const fn current(&self) -> Sequence {
-        self.current
-    }
-
-    /// Begins a request at an existing snapshot.
-    pub fn begin(&mut self, request: RequestId, snapshot: Sequence) -> Result<()> {
-        if snapshot > self.current {
-            return Err(TestkitError::ModelViolation(
-                "request snapshot is newer than committed state".to_string(),
-            ));
-        }
-        if self.active.insert(request, snapshot).is_some() {
-            return Err(TestkitError::ModelViolation(
-                "request already has an active snapshot".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Commits all writes atomically at the next sequence.
-    pub fn commit(&mut self, request: RequestId, writes: Vec<WriteAction>) -> Result<Sequence> {
-        let Some(snapshot) = self.active.remove(&request) else {
-            return Err(TestkitError::ModelViolation(
-                "commit has no active request".to_string(),
-            ));
-        };
-        self.current = self.current.checked_next()?;
-        self.commits.push(CommitRecord {
-            request,
-            snapshot,
-            commit: self.current,
-            writes,
-        });
-        Ok(self.current)
-    }
-
-    /// Aborts one request without a commit record.
-    pub fn abort(&mut self, request: RequestId) -> Result<()> {
-        if self.active.remove(&request).is_none() {
-            return Err(TestkitError::ModelViolation(
-                "abort has no active request".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Returns the stable snapshot owned by one active request.
-    pub fn snapshot_for(&self, request: RequestId) -> Result<Sequence> {
-        self.active.get(&request).copied().ok_or_else(|| {
-            TestkitError::ModelViolation("request has no active snapshot".to_string())
-        })
-    }
-
-    /// Returns the number of requests retaining snapshots or transactions.
-    pub fn active_count(&self) -> usize {
-        self.active.len()
-    }
-
-    /// Returns commits visible from one snapshot.
-    pub fn visible_commits(&self, snapshot: Sequence) -> impl Iterator<Item = &CommitRecord> {
-        self.commits
-            .iter()
-            .filter(move |record| record.commit <= snapshot)
-    }
-
-    /// Verifies strict commit order and that every snapshot predates its commit.
-    pub fn validate(&self) -> Result<()> {
-        let mut previous = self.baseline;
-        for record in &self.commits {
-            if record.commit != previous.checked_next()? || record.snapshot >= record.commit {
-                return Err(TestkitError::ModelViolation(
-                    "MVCC commit history is not serial and snapshot-ordered".to_string(),
-                ));
-            }
-            previous = record.commit;
-        }
-        Ok(())
-    }
-
-    /// Verifies that every request released its snapshot or transaction.
-    pub fn assert_quiescent(&self) -> Result<()> {
-        if self.active.is_empty() {
-            Ok(())
-        } else {
-            Err(TestkitError::ModelViolation(format!(
-                "{} requests retain MVCC resources",
-                self.active.len()
-            )))
-        }
-    }
-
-    /// Borrows committed history.
-    pub fn commits(&self) -> &[CommitRecord] {
-        &self.commits
-    }
-}
-
 /// Resource category tracked for leak assertions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1427,11 +1254,6 @@ impl ResourceAccounting {
             self.counts.remove(&kind);
         }
         Ok(())
-    }
-
-    /// Returns the current count for one resource.
-    pub fn count(&self, kind: ResourceKind) -> u64 {
-        self.counts.get(&kind).copied().unwrap_or(0)
     }
 
     /// Verifies all resources returned to zero.
@@ -1921,16 +1743,6 @@ mod tests {
 
     #[test]
     fn mvcc_and_resource_models_reject_ordering_and_leak_failures() {
-        let request = RequestId::new(1).unwrap();
-        let mut history = MvccHistory::default();
-        assert!(history.begin(request, Sequence::new(1)).is_err());
-        history.begin(request, Sequence::initial()).unwrap();
-        let commit = history.commit(request, Vec::new()).unwrap();
-        assert_eq!(commit, Sequence::new(1));
-        history.validate().unwrap();
-        assert_eq!(history.visible_commits(Sequence::initial()).count(), 0);
-        assert_eq!(history.visible_commits(commit).count(), 1);
-
         let mut resources = ResourceAccounting::default();
         assert!(resources.release(ResourceKind::Snapshot).is_err());
         resources.acquire(ResourceKind::Snapshot).unwrap();

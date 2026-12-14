@@ -81,7 +81,6 @@ jobs:
           index_lifecycle::failpoints::
           index_lifecycle::typed_boundary_tests::
           index_lifecycle::text::active_preflight::contract_tests::
-          index_lifecycle::text::active_retirement::contract_tests::
           index_lifecycle::text::serving::contract_tests::
           migrations::lifecycle_contracts::writer_migration_requirements_are_typed
 

@@ -79,9 +79,7 @@ impl<'db> ExecutionContext<'db> {
     }
 }
 
-pub(in crate::execution::interpreter::access) fn db_value_to_query_vector(
-    value: DbPropertyValue,
-) -> Result<Vec<f32>> {
+fn db_value_to_query_vector(value: DbPropertyValue) -> Result<Vec<f32>> {
     let vector = match value {
         DbPropertyValue::F32Array(values) => values,
         DbPropertyValue::F64Array(values) => values.into_iter().map(|value| value as f32).collect(),
@@ -130,9 +128,7 @@ fn numeric_property_to_f32(value: DbPropertyValue) -> Result<f32> {
     }
 }
 
-pub(in crate::execution::interpreter::access) fn validate_query_vector(
-    vector: Vec<f32>,
-) -> Result<Vec<f32>> {
+fn validate_query_vector(vector: Vec<f32>) -> Result<Vec<f32>> {
     if vector.is_empty() {
         return Err(HelixDbError::Query(
             "vector search query must not be empty".to_string(),

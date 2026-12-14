@@ -196,7 +196,9 @@ pub(super) async fn drain(db: &HelixDB, target: QueueTarget) {
     }
 }
 
-fn ordinals(found: Vec<(u64, u64)>, ids: &[u64]) -> Vec<(usize, u64)> {
+/// Maps node IDs to workload insertion ordinals so databases compare by
+/// entity rather than by raw ID.
+pub(super) fn ordinals(found: Vec<(u64, u64)>, ids: &[u64]) -> Vec<(usize, u64)> {
     found
         .into_iter()
         .map(|(id, score)| {

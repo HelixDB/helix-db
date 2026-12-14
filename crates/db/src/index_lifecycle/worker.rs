@@ -164,7 +164,7 @@ impl IndexFamilyCapabilities {
     }
 
     /// Returns the installed secondary driver reserved for explicit stepping.
-    pub(crate) fn explicit_secondary_driver(
+    fn explicit_secondary_driver(
         &self,
     ) -> Option<(&Arc<dyn IndexOperationDriver>, SearchIndexBatchLimits)> {
         match self.secondary.scheduling {
@@ -1235,6 +1235,20 @@ mod tests {
         }
     }
 
+    /// An active-text compactor that never has work.
+    struct NoCompaction;
+
+    #[async_trait]
+    impl ActiveTextCompactionDriver for NoCompaction {
+        async fn may_compact_active_text(&self, _db: &Db, _lane: CompactionLane) -> Result<bool> {
+            Ok(false)
+        }
+
+        async fn compact_active_text_once(&self, _db: &Db, _lane: CompactionLane) -> Result<bool> {
+            Ok(false)
+        }
+    }
+
     fn fixture(ordinal: u8) -> (IndexRecordV2, IndexOperationRecord) {
         let definition = ValidatedDynamicIndexDefinition::try_from(
             SecondaryIndexDefinition::node_equality(format!("User{ordinal}"), "email").unwrap(),
@@ -1549,25 +1563,6 @@ mod tests {
             SearchIndexBackfillLimits::default().batch(),
             IndexDriverScheduling::Automatic,
         );
-        struct NoCompaction;
-        #[async_trait]
-        impl ActiveTextCompactionDriver for NoCompaction {
-            async fn may_compact_active_text(
-                &self,
-                _db: &Db,
-                _lane: CompactionLane,
-            ) -> Result<bool> {
-                Ok(false)
-            }
-
-            async fn compact_active_text_once(
-                &self,
-                _db: &Db,
-                _lane: CompactionLane,
-            ) -> Result<bool> {
-                Ok(false)
-            }
-        }
         IndexFamilyCapabilities::new(
             capability.clone(),
             capability.clone(),
@@ -2180,25 +2175,6 @@ mod tests {
             SearchIndexBackfillLimits::default().batch(),
             IndexDriverScheduling::Automatic,
         );
-        struct NoCompaction;
-        #[async_trait]
-        impl ActiveTextCompactionDriver for NoCompaction {
-            async fn may_compact_active_text(
-                &self,
-                _db: &Db,
-                _lane: CompactionLane,
-            ) -> Result<bool> {
-                Ok(false)
-            }
-
-            async fn compact_active_text_once(
-                &self,
-                _db: &Db,
-                _lane: CompactionLane,
-            ) -> Result<bool> {
-                Ok(false)
-            }
-        }
         let supervisor = IndexWorkerSupervisor::start(
             Arc::clone(&db),
             IndexFamilyCapabilities::new(
@@ -2249,25 +2225,6 @@ mod tests {
             SearchIndexBackfillLimits::default().batch(),
             IndexDriverScheduling::Automatic,
         );
-        struct NoCompaction;
-        #[async_trait]
-        impl ActiveTextCompactionDriver for NoCompaction {
-            async fn may_compact_active_text(
-                &self,
-                _db: &Db,
-                _lane: CompactionLane,
-            ) -> Result<bool> {
-                Ok(false)
-            }
-
-            async fn compact_active_text_once(
-                &self,
-                _db: &Db,
-                _lane: CompactionLane,
-            ) -> Result<bool> {
-                Ok(false)
-            }
-        }
         let wake = IndexWorkerWakeHandle::default();
         // One task at a time in the lane, as the vector lane has.
         let supervisor = IndexWorkerSupervisor::start(

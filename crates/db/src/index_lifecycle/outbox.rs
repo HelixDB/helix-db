@@ -34,6 +34,13 @@ use crate::transaction::{CommitDurability, Mutation};
 mod failure;
 #[cfg(test)]
 pub(crate) mod step_pause;
+#[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
+pub(crate) use test_support::{
+    abort_operation, enqueue_operation, execute_claimed_step, retry_operation,
+    WriteDuringStepDriver,
+};
 
 use super::failpoints::{self, IndexOutboxFailpoint};
 use super::{
@@ -46,7 +53,7 @@ use super::{
 };
 
 /// Maximum scheduling delay used for one observation of a persisted deadline.
-pub(crate) const MAX_OPERATION_BACKOFF_MILLIS: u64 = 30_000;
+const MAX_OPERATION_BACKOFF_MILLIS: u64 = 30_000;
 const BASE_OPERATION_BACKOFF_MILLIS: u64 = 1_000;
 
 /// Checked bounded page size for fair global-pointer scans.
@@ -183,10 +190,6 @@ pub(crate) enum CleanupEnd {
 }
 
 impl CleanupEnd {
-    /// Every end a cleanup has.
-    #[cfg(test)]
-    pub(crate) const ALL: [Self; 2] = [Self::Drop, Self::BuildAbort];
-
     /// The end of a cleanup that runs for a drop, or with `aborting` for the
     /// abort of a build, as the drivers' cleanup steps are told.
     pub(crate) const fn of(aborting: bool) -> Self {
@@ -528,24 +531,6 @@ impl PreparedIndexOperationStep {
             }
         }
     }
-
-    /// Releases external preparation after proving no operation commit occurred.
-    async fn discard(self) -> Result<()> {
-        match self {
-            Self::DriverOwned { .. } | Self::Secondary { .. } => Ok(()),
-            Self::Text(step) => (*step).discard().await,
-        }
-    }
-
-    /// Performs post-commit external work once the step's commit is applied.
-    ///
-    /// A progressed step's commit is not yet durable here, so this work must
-    /// stay sound if a crash loses that commit.
-    async fn after_commit(self) {
-        if let Self::Text(step) = self {
-            (*step).after_commit().await;
-        }
-    }
 }
 
 /// Family-specific physical work contract.
@@ -695,24 +680,6 @@ struct StagedOperationStep {
     after_stage: IndexOperationStage,
     resources: StepResourceUsage,
     committed_state: Option<CommittedStepState>,
-}
-
-/// Atomically stores the next canonical state, operation, and runnable pointer.
-///
-/// Starting a later operation deletes the exact prior terminal operation in
-/// the same transaction, retaining at most one operation per logical index.
-#[cfg(test)]
-pub(crate) async fn enqueue_operation(
-    db: &Db,
-    scope: DataScope,
-    expected: ExpectedCanonicalRevision,
-    next_index: &IndexRecordV2,
-    operation: &IndexOperationRecord,
-) -> Result<()> {
-    let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
-    stage_operation(&transaction, scope, expected, next_index, operation).await?;
-    transaction.commit().await?;
-    Ok(())
 }
 
 /// Stages a new operation into a caller-owned serializable transaction.
@@ -1155,37 +1122,6 @@ pub(crate) async fn claim_operation(
     }))
 }
 
-/// Runs one claimed physical step and commits its checkpoint atomically.
-#[cfg_attr(
-    feature = "index-lifecycle-testing",
-    allow(
-        dead_code,
-        reason = "feature builds use the evidence-returning wrapper in automatic and explicit harnesses"
-    )
-)]
-#[cfg(test)]
-pub(crate) async fn execute_claimed_step(
-    db: &Db,
-    claimed: &ClaimedOperation,
-    driver: &dyn IndexOperationDriver,
-    limits: SearchIndexBatchLimits,
-    now_unix_millis: u64,
-) -> Result<CommittedOperationStep> {
-    Ok(execute_claimed_step_with_evidence(
-        db,
-        claimed,
-        driver,
-        limits,
-        now_unix_millis,
-        ClaimContinuation::Release,
-        // A fixture that steps by hand has no retirer to tell.
-        &dropped::Registry::default(),
-    )
-    .await?
-    .evidence
-    .outcome)
-}
-
 /// Runs one claimed step and returns disposable resource and stage evidence.
 ///
 /// # Durability
@@ -1271,7 +1207,6 @@ pub(crate) async fn execute_claimed_step_with_evidence(
         }
     };
     if prepared.family() != driver.family() {
-        prepared.discard().await?;
         return Err(corruption(
             "family driver prepared work for a different operation family",
         ));
@@ -1452,10 +1387,7 @@ pub(crate) async fn execute_claimed_step_with_evidence(
             committed,
             before_stage,
             after_stage,
-            resources: classify_stage_resources(
-                before_stage,
-                counter_resources.saturating_add(resources),
-            ),
+            resources: counter_resources.saturating_add(resources),
             committed_state,
         }))
     }
@@ -1474,7 +1406,7 @@ pub(crate) async fn execute_claimed_step_with_evidence(
     }) = (match staged {
         Ok(staged) => staged,
         Err(error) => {
-            prepared.discard().await?;
+            drop(prepared);
             if driver_failed {
                 return record_driver_failure(db, claimed, driver, error, now_unix_millis, started)
                     .await
@@ -1484,7 +1416,7 @@ pub(crate) async fn execute_claimed_step_with_evidence(
         }
     })
     else {
-        prepared.discard().await?;
+        drop(prepared);
         release_transient_claim(db, claimed, now_unix_millis, TransientRetry::Backoff).await?;
         let stage = IndexOperationStatus::from_record(&claimed.record)
             .common()
@@ -1515,7 +1447,7 @@ pub(crate) async fn execute_claimed_step_with_evidence(
     {
         Ok(_) => {}
         Err(commit) => {
-            prepared.discard().await?;
+            drop(prepared);
             let error = HelixDbError::from(commit);
             if !error.is_transaction_conflict() {
                 return Err(error);
@@ -1549,7 +1481,7 @@ pub(crate) async fn execute_claimed_step_with_evidence(
     if committed == CommittedOperationStep::Completed {
         dropped.operation_committed();
     }
-    prepared.after_commit().await;
+    drop(prepared);
     driver
         .after_commit(
             claimed.scope,
@@ -1772,39 +1704,8 @@ fn elapsed_micros(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
-fn classify_stage_resources(
-    stage: IndexOperationStage,
-    resources: StepResourceUsage,
-) -> StepResourceUsage {
-    match stage {
-        IndexOperationStage::Scan
-        | IndexOperationStage::ScanPartitions
-        | IndexOperationStage::CatchUp
-        | IndexOperationStage::Validate
-        | IndexOperationStage::ValidateDescriptor
-        | IndexOperationStage::ValidateLegacyPhysical
-        | IndexOperationStage::Compact
-        | IndexOperationStage::PrepareManifests
-        | IndexOperationStage::ValidateManifests
-        | IndexOperationStage::Activate
-        | IndexOperationStage::DeleteEntries
-        | IndexOperationStage::RetireCache
-        | IndexOperationStage::DeletePhysical
-        | IndexOperationStage::DeleteDeltas
-        | IndexOperationStage::DeleteMetadata
-        | IndexOperationStage::Finalize
-        | IndexOperationStage::AbortingDeleteEntries
-        | IndexOperationStage::AbortingRetireCache
-        | IndexOperationStage::AbortingDeletePhysical
-        | IndexOperationStage::AbortingDeleteDeltas
-        | IndexOperationStage::AbortingDeleteMetadata
-        | IndexOperationStage::AbortingFinalize => {}
-    }
-    resources
-}
-
 /// Requeues a blocked operation at its exact checkpoint and recreates its pointer.
-pub(crate) async fn retry_blocked_operation(
+async fn retry_blocked_operation(
     db: &Db,
     scope: DataScope,
     operation_id: IndexOperationId,
@@ -1827,17 +1728,8 @@ pub(crate) async fn retry_blocked_operation(
     };
     let index = decode_index_record(&index_value)?;
     match operation.execution_state() {
-        IndexOperationExecutionState::Blocked(blocker) => {
+        IndexOperationExecutionState::Blocked(_) => {
             let next = operation.retry().map_err(operation_model_error)?;
-            match blocker {
-                IndexOperationBlocker::InvalidSourceData { .. }
-                | IndexOperationBlocker::UniquenessViolation { .. }
-                | IndexOperationBlocker::OversizedEntity { .. }
-                | IndexOperationBlocker::ManifestLimit { .. }
-                | IndexOperationBlocker::ObjectStoreConfigurationUnavailable
-                | IndexOperationBlocker::InvariantViolation
-                | IndexOperationBlocker::InvalidLegacyPhysical => {}
-            }
             let pointer = pointer_for(scope, &next);
             validate_link(scope, &index, &next, Some(&pointer))?;
             Mutation::put(&transaction, operation_key, encode_operation_record(&next))?;
@@ -1922,18 +1814,6 @@ pub(crate) async fn read_operation(
     Ok(Some(operation))
 }
 
-/// Convergently ensures a retained operation is runnable and returns its
-/// resulting public status source record.
-#[cfg(test)]
-pub(crate) async fn retry_operation(
-    db: &Db,
-    scope: DataScope,
-    operation_id: IndexOperationId,
-) -> Result<IndexOperationRecord> {
-    let execution_control = execution_control::ExecutionControl::unlimited();
-    retry_operation_with_control(db, scope, operation_id, &execution_control).await
-}
-
 /// Requeues one request-owned blocked operation at its durable boundary.
 pub(crate) async fn retry_operation_with_control(
     db: &Db,
@@ -1966,18 +1846,6 @@ pub(crate) async fn retry_operation_with_control(
         };
         return Ok(next);
     }
-}
-
-/// Converts a constructing BUILD into abort cleanup, or converges on an
-/// already-aborting/aborted BUILD with the same operation ID.
-#[cfg(test)]
-pub(crate) async fn abort_operation(
-    db: &Db,
-    scope: DataScope,
-    operation_id: IndexOperationId,
-) -> Result<IndexOperationRecord> {
-    let execution_control = execution_control::ExecutionControl::unlimited();
-    abort_operation_with_control(db, scope, operation_id, &execution_control).await
 }
 
 /// Aborts one request-owned constructing operation at its durable boundary.
@@ -2372,73 +2240,6 @@ fn operation_model_error(error: super::IndexOperationModelError) -> HelixDbError
 
 fn corruption(reason: impl Into<String>) -> HelixDbError {
     HelixDbError::IndexCatalogCorruption(reason.into())
-}
-
-/// Test driver that commits `writes` after `inner` stages a step and before
-/// the outbox commits it, as a foreground write inside the step's window.
-#[cfg(test)]
-pub(crate) struct WriteDuringStepDriver<'a> {
-    pub(crate) inner: &'a dyn IndexOperationDriver,
-    pub(crate) writes: Vec<(Bytes, Bytes)>,
-}
-
-#[cfg(test)]
-#[async_trait]
-impl IndexOperationDriver for WriteDuringStepDriver<'_> {
-    fn family(&self) -> IndexOperationFamily {
-        self.inner.family()
-    }
-
-    async fn acquire_generation_ownership(
-        &self,
-        scope: DataScope,
-        operation: &IndexOperationRecord,
-    ) -> Box<dyn IndexOperationStepPermit> {
-        self.inner
-            .acquire_generation_ownership(scope, operation)
-            .await
-    }
-
-    async fn prepare_step(
-        &self,
-        db: &Db,
-        scope: DataScope,
-        operation: &IndexOperationRecord,
-        limits: SearchIndexBatchLimits,
-    ) -> Result<PreparedIndexOperationStep> {
-        self.inner.prepare_step(db, scope, operation, limits).await
-    }
-
-    async fn step(
-        &self,
-        db: &Db,
-        transaction: &DbTransaction,
-        scope: DataScope,
-        operation: &IndexOperationRecord,
-        limits: SearchIndexBatchLimits,
-    ) -> Result<IndexOperationStepExecution> {
-        let execution = self
-            .inner
-            .step(db, transaction, scope, operation, limits)
-            .await?;
-        for (key, value) in &self.writes {
-            db.put(key, value).await?;
-        }
-        Ok(execution)
-    }
-
-    async fn after_commit(
-        &self,
-        scope: DataScope,
-        index: &IndexRecordV2,
-        operation: &IndexOperationRecord,
-        committed: CommittedOperationStep,
-        state: Option<CommittedStepState>,
-    ) {
-        self.inner
-            .after_commit(scope, index, operation, committed, state)
-            .await;
-    }
 }
 
 #[cfg(test)]
@@ -3001,11 +2802,6 @@ mod tests {
         let prepared =
             PreparedIndexOperationStep::driver_owned(IndexOperationFamily::Secondary, Box::new(()));
         assert_eq!(prepared.family(), IndexOperationFamily::Secondary);
-        prepared.after_commit().await;
-        PreparedIndexOperationStep::driver_owned(IndexOperationFamily::Vector, Box::new(()))
-            .discard()
-            .await
-            .unwrap();
 
         assert!(matches!(
             operation_model_error(super::super::IndexOperationModelError::ZeroClaimSequence),
@@ -4452,7 +4248,7 @@ mod tests {
             [CleanupEnd::Drop, CleanupEnd::BuildAbort]
         );
         assert_eq!(
-            CleanupEnd::ALL.map(CleanupEnd::outcome),
+            [CleanupEnd::Drop, CleanupEnd::BuildAbort].map(CleanupEnd::outcome),
             [
                 IndexOperationOutcome::DropSucceeded,
                 IndexOperationOutcome::Build(BuildOperationOutcome::Aborted),

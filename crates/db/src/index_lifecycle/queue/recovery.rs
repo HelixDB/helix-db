@@ -20,8 +20,6 @@ use crate::config::QueueLayout;
 use crate::encoding::v2::keys::scope::{DataScope, TenantId, TENANT_KEY_PREFIX};
 use crate::encoding::v2::keys::{ManagedIndexKey, RecordKind, ScopedKey};
 use crate::encoding::v2::values::decode_index_record;
-#[cfg(test)]
-use crate::encoding::v2::values::indexes::operation_queue::OperationQueue;
 use crate::encoding::v2::values::indexes::operation_queue::QueueFamily;
 use crate::error::{HelixDbError, Result};
 use crate::index_lifecycle::{IndexId, IndexRecordV2, ValidatedDynamicIndexDefinition};
@@ -31,30 +29,6 @@ use super::storage::{
     discovery_range, stage_queue_delete, DiscoveredQueue, QueueDiscovery, QueueStore,
 };
 use super::QueueTarget;
-
-/// Reads and validates one generation queue through `reader`.
-///
-/// Absence is the empty queue; a present value must decode completely and
-/// belong to `family`, otherwise the read fails closed.
-#[cfg(test)]
-pub(crate) async fn read_queue(
-    reader: &(impl DbReadOps + Sync),
-    target: QueueTarget,
-    family: QueueFamily,
-) -> Result<Option<OperationQueue>> {
-    let Some(value) = reader.get(target.key()).await? else {
-        return Ok(None);
-    };
-    let queue = OperationQueue::decode(&value)?;
-    if queue.family() != family {
-        return Err(HelixDbError::IndexCatalogCorruption(format!(
-            "operation queue for index {} generation {} holds another family",
-            target.index_id.get(),
-            target.generation.get()
-        )));
-    }
-    Ok(Some(queue))
-}
 
 /// Discovers every data scope with at least one stored row.
 #[cfg(any(test, feature = "async-index-benchmark"))]

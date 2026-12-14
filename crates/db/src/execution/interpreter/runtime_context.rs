@@ -261,20 +261,15 @@ impl RequestWriteScopeState {
     pub(in crate::execution::interpreter) const fn is_active(&self) -> bool {
         matches!(self, Self::Active(_))
     }
-
-    /// Returns whether this context belongs to an enclosing write request.
-    pub(in crate::execution::interpreter) const fn is_enabled(&self) -> bool {
-        matches!(self, Self::Active(_))
-    }
 }
 
 pub(in crate::execution::interpreter) struct ExecutionContext<'db> {
     pub(in crate::execution::interpreter) db: &'db HelixDB,
-    pub(in crate::execution::interpreter) row_memory: Option<super::rows::memory::Budget>,
+    pub(in crate::execution::interpreter) row_memory: Option<crate::query_resources::Budget>,
     /// Immutable relationship types remain observable through references after
     /// deletion in the same statement. Reservations live with the cached types.
     pub(in crate::execution::interpreter) row_relationship_types:
-        BTreeMap<u64, (String, super::rows::memory::Reservation)>,
+        BTreeMap<u64, (String, crate::query_resources::Reservation)>,
     pub(in crate::execution::interpreter) tenant_scope: crate::encoding::keys::scope::DataScope,
     pub(in crate::execution::interpreter) params: ParamBindingsOwnership,
     pub(in crate::execution::interpreter) variables: ExecutionValueStore<ir::NonEmptyString>,
@@ -464,14 +459,10 @@ impl<'db> ExecutionContext<'db> {
         self.request_write_scope.active()
     }
 
-    /// Returns whether a mutation has opened the request transaction.
+    /// Returns whether this context owns its write request's transaction, so a
+    /// write plan must resume that ownership after an inline DDL barrier.
     pub(in crate::execution::interpreter) const fn has_active_write_tx(&self) -> bool {
         self.request_write_scope.is_active()
-    }
-
-    /// Returns whether a write plan must resume ownership after an inline DDL barrier.
-    pub(in crate::execution::interpreter) const fn has_request_write_scope(&self) -> bool {
-        self.request_write_scope.is_enabled()
     }
 
     pub(in crate::execution::interpreter) fn check_execution_deadline(&self) -> Result<()> {

@@ -1,4 +1,4 @@
-pub(super) use std::collections::{BTreeMap, BTreeSet};
+pub(super) use std::collections::BTreeMap;
 
 pub(super) use helix_ast::batch::{BatchEntry, NamedQuery, ReadBatch};
 pub(super) use helix_ast::expr::{Expr, Predicate, StreamBound};
@@ -9,10 +9,6 @@ pub(super) use helix_planner::{context, exec, ir, planning};
 
 pub(super) use super::super::super::test_support;
 pub(super) use super::super::super::{ElementRef, ExecutionRow, ExecutionScalar, ExecutionValue};
-pub(super) use super::super::bounds::{eval_stream_bound, limit_rows, skip_rows, slice_rows};
-pub(super) use super::super::sets::{
-    bind_rows, distinct_rows, filter_within_rows, filter_without_rows, merge_streams,
-};
 pub(super) use crate::encoding::property::property_value::PropertyValue as DbPropertyValue;
 
 pub(super) use helix_planner::catalog;

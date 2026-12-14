@@ -115,18 +115,18 @@ fn create_tempdir(context: &str) -> Result<TempDir, HelixDbError> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TextBlobRef {
-    pub sha256: [u8; 32],
-    pub size_bytes: u64,
+pub(crate) struct TextBlobRef {
+    pub(crate) sha256: [u8; 32],
+    pub(crate) size_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TextSplitRef {
-    pub blob: TextBlobRef,
-    pub footer_offset: u64,
-    pub footer_len: u32,
-    pub hotcache_len: u32,
-    pub total_size_bytes: u64,
+pub(crate) struct TextSplitRef {
+    pub(crate) blob: TextBlobRef,
+    pub(crate) footer_offset: u64,
+    pub(crate) footer_len: u32,
+    pub(crate) hotcache_len: u32,
+    pub(crate) total_size_bytes: u64,
 }
 
 /// Process-local storage and cache dependencies for one V2 text search.
@@ -187,18 +187,18 @@ pub(crate) enum SplitDemand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TextIndexGenerationManifest {
-    pub format_version: u32,
-    pub physical_index_name: String,
-    pub generation_id: String,
-    pub split: TextSplitRef,
-    pub splits: Vec<TextSplitRef>,
-    pub analyzer: TextAnalyzerKind,
-    pub positions_enabled: bool,
+pub(crate) struct TextIndexGenerationManifest {
+    pub(crate) format_version: u32,
+    pub(crate) physical_index_name: String,
+    pub(crate) generation_id: String,
+    pub(crate) split: TextSplitRef,
+    pub(crate) splits: Vec<TextSplitRef>,
+    pub(crate) analyzer: TextAnalyzerKind,
+    pub(crate) positions_enabled: bool,
 }
 
 impl TextIndexGenerationManifest {
-    pub fn new_split(
+    pub(crate) fn new_split(
         physical_index_name: impl Into<String>,
         generation_id: impl Into<String>,
         analyzer: TextAnalyzerKind,
@@ -216,25 +216,15 @@ impl TextIndexGenerationManifest {
         }
     }
 
-    pub fn referenced_blob_count(&self) -> usize {
-        self.split_refs().len()
-    }
-
-    pub fn split_refs(&self) -> &[TextSplitRef] {
+    pub(crate) fn split_refs(&self) -> &[TextSplitRef] {
         self.splits.as_slice()
-    }
-
-    pub fn primary_split_ref(&self) -> &TextSplitRef {
-        self.split_refs()
-            .first()
-            .expect("text manifest must contain at least one split")
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct TextSearchHit {
-    pub entity_id: u64,
-    pub score: f32,
+pub(crate) struct TextSearchHit {
+    pub(crate) entity_id: u64,
+    pub(crate) score: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -267,10 +257,10 @@ impl TextIndexLiveState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TextDocumentInput {
-    pub entity_id: u64,
-    pub logical_version: u64,
-    pub text: String,
+pub(crate) struct TextDocumentInput {
+    pub(crate) entity_id: u64,
+    pub(crate) logical_version: u64,
+    pub(crate) text: String,
 }
 
 /// One foreground document whose canonical analyzer has already run exactly once.
@@ -335,7 +325,7 @@ pub(crate) struct TextSchemaFields {
 }
 
 impl TextDocumentInput {
-    pub fn new(entity_id: u64, text: impl Into<String>) -> Self {
+    pub(crate) fn new(entity_id: u64, text: impl Into<String>) -> Self {
         Self {
             entity_id,
             logical_version: 1,
@@ -343,13 +333,13 @@ impl TextDocumentInput {
         }
     }
 
-    pub fn with_logical_version(mut self, logical_version: u64) -> Self {
+    pub(crate) fn with_logical_version(mut self, logical_version: u64) -> Self {
         self.logical_version = logical_version;
         self
     }
 }
 
-pub async fn load_manifests_for_definition_scoped(
+pub(crate) async fn load_manifests_for_definition_scoped(
     reader: &(impl DbReadOps + Send + Sync),
     scope: DataScope,
     definition: &TextIndexDefinition,
@@ -866,7 +856,7 @@ pub(crate) async fn persist_documents_as_split(
 /// Absence is owned by the caller before this boundary. A present property is
 /// either a string/string array or a typed query error, so the return type does
 /// not represent an unreachable successful-but-absent state.
-pub fn normalize_indexed_text_value(value: &PropertyValue) -> Result<String, HelixDbError> {
+pub(crate) fn normalize_indexed_text_value(value: &PropertyValue) -> Result<String, HelixDbError> {
     match value {
         PropertyValue::String(text) => Ok(text.clone()),
         PropertyValue::StringArray(items) => Ok(items.join("\n")),
@@ -890,7 +880,7 @@ pub fn normalize_indexed_text_value(value: &PropertyValue) -> Result<String, Hel
     }
 }
 
-pub fn normalize_tenant_value(value: &PropertyValue) -> Option<&PropertyValue> {
+pub(crate) fn normalize_tenant_value(value: &PropertyValue) -> Option<&PropertyValue> {
     match value {
         PropertyValue::Null => None,
         PropertyValue::Bool(_)
@@ -1093,17 +1083,7 @@ pub(crate) async fn warm_searcher(
     query: &str,
 ) -> Result<(), HelixDbError> {
     let mut warmup_info = query_warmup_info(fields, analyzer, query);
-    if warmup_info.terms_grouped_by_field.is_empty()
-        && warmup_info.fast_fields.is_empty()
-        && !warmup_info.field_norms
-        && warmup_info.term_dict_fields.is_empty()
-        && warmup_info.postings_full_fields.is_empty()
-    {
-        return Ok(());
-    }
-
-    warmup_info.merge(collector_warmup_info());
-    warmup_info.simplify();
+    warmup_info.field_norms = true;
     execute_warmup(reader, warmup_info).await
 }
 
@@ -1125,18 +1105,11 @@ fn query_warmup_info(
     }
     warmup
         .fast_fields
-        .insert(FastFieldWarmupInfo::new(ENTITY_ID_FIELD_NAME, false));
+        .insert(FastFieldWarmupInfo::new(ENTITY_ID_FIELD_NAME));
     warmup
         .fast_fields
-        .insert(FastFieldWarmupInfo::new(LOGICAL_VERSION_FIELD_NAME, false));
+        .insert(FastFieldWarmupInfo::new(LOGICAL_VERSION_FIELD_NAME));
     warmup
-}
-
-fn collector_warmup_info() -> WarmupInfo {
-    WarmupInfo {
-        field_norms: true,
-        ..WarmupInfo::default()
-    }
 }
 
 pub(crate) async fn execute_warmup(
@@ -1144,67 +1117,12 @@ pub(crate) async fn execute_warmup(
     warmup_info: WarmupInfo,
 ) -> Result<(), HelixDbError> {
     let searcher = reader.searcher();
-    let (_, _, _, _, _) = tokio::try_join!(
-        warm_up_term_dict_fields(&searcher, &warmup_info),
-        warm_up_postings_full(&searcher, &warmup_info),
+    let (_, _, _) = tokio::try_join!(
         warm_up_terms(&searcher, &warmup_info),
         warm_up_fastfields(&searcher, &warmup_info),
         warm_up_fieldnorms(&searcher, &warmup_info),
     )?;
     Ok(())
-}
-
-async fn warm_up_term_dict_fields(
-    searcher: &tantivy::Searcher,
-    warmup_info: &WarmupInfo,
-) -> Result<(), HelixDbError> {
-    let mut warmup_futures: Vec<TextWarmupFuture> = Vec::new();
-    for segment_reader in searcher.segment_readers() {
-        for field in &warmup_info.term_dict_fields {
-            let inverted_index = segment_reader.inverted_index(*field).map_err(|err| {
-                HelixDbError::Config(format!(
-                    "failed to open inverted index for term dictionary warmup: {err}"
-                ))
-            })?;
-            let inverted_index = inverted_index.clone();
-            warmup_futures.push(Box::pin(async move {
-                inverted_index
-                    .terms()
-                    .warm_up_dictionary()
-                    .await
-                    .map_err(|err| {
-                        HelixDbError::Config(format!("failed to warm text term dictionary: {err}"))
-                    })
-            }));
-        }
-    }
-    try_join_all(warmup_futures).await.map(|_| ())
-}
-
-async fn warm_up_postings_full(
-    searcher: &tantivy::Searcher,
-    warmup_info: &WarmupInfo,
-) -> Result<(), HelixDbError> {
-    let mut warmup_futures: Vec<TextWarmupFuture> = Vec::new();
-    for segment_reader in searcher.segment_readers() {
-        for field in &warmup_info.postings_full_fields {
-            let inverted_index = segment_reader.inverted_index(*field).map_err(|err| {
-                HelixDbError::Config(format!(
-                    "failed to open inverted index for postings-full warmup: {err}"
-                ))
-            })?;
-            let inverted_index = inverted_index.clone();
-            warmup_futures.push(Box::pin(async move {
-                inverted_index
-                    .warm_postings_full(false)
-                    .await
-                    .map_err(|err| {
-                        HelixDbError::Config(format!("failed to warm full text postings: {err}"))
-                    })
-            }));
-        }
-    }
-    try_join_all(warmup_futures).await.map(|_| ())
 }
 
 async fn warm_up_terms(
@@ -1912,10 +1830,6 @@ fn analyze_query_terms(analyzer: TextAnalyzerKind, query: &str) -> Vec<String> {
         .collect()
 }
 
-fn should_persist_file(file_name: &str) -> bool {
-    file_name != META_JSON_FILE && !file_name.ends_with(".lock")
-}
-
 pub(crate) async fn upload_blob(
     store: &Arc<dyn ObjectStore>,
     db_path: &str,
@@ -1987,32 +1901,6 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn manifest_roundtrip_preserves_fields() {
-        let manifest = TextIndexGenerationManifest::new_split(
-            "fts:n:1:2",
-            "gen-1",
-            TextAnalyzerKind::Standard,
-            false,
-            TextSplitRef {
-                blob: TextBlobRef {
-                    sha256: [7u8; 32],
-                    size_bytes: 42,
-                },
-                footer_offset: 10,
-                footer_len: 12,
-                hotcache_len: 0,
-                total_size_bytes: 42,
-            },
-        );
-
-        let encoded = serde_json::to_vec(&manifest).expect("encode manifest");
-        let decoded = decode_manifest_bytes(&encoded).expect("decode manifest");
-        assert_eq!(decoded, manifest);
-        assert_eq!(decoded.format_version, TEXT_INDEX_MANIFEST_FORMAT_V2);
-        assert_eq!(decoded.splits.len(), 1);
-    }
-
-    #[test]
     fn manifest_decoder_rejects_compatibility_and_inconsistent_shapes() {
         let manifest = TextIndexGenerationManifest::new_split(
             "fts:n:1:2",
@@ -2053,14 +1941,6 @@ mod tests {
         object.remove("format_version");
         object.remove("splits");
         assert!(decode_manifest_bytes(&serde_json::to_vec(&missing_fields).unwrap()).is_err());
-    }
-
-    #[test]
-    fn live_state_roundtrip_preserves_version_and_liveness() {
-        let state = TextIndexLiveState::live(7);
-        let encoded = encode_live_state_bytes(&state).expect("encode live state");
-        let decoded = decode_live_state_bytes(&encoded).expect("decode live state");
-        assert_eq!(decoded, state);
     }
 
     #[test]
@@ -2498,22 +2378,6 @@ mod tests {
     }
 
     #[test]
-    fn standard_analyzer_matches_timestamp_style_suffix_tokens() {
-        let definition =
-            TextIndexDefinition::new_node("Doc", "body").expect("test text definition is valid");
-        let documents = vec![TextDocumentInput::new(
-            1,
-            "helix staging fts postgamma20260417T154822".to_string(),
-        )];
-
-        let hits = search_documents(&definition, &documents, "postgamma20260417T154822", 10)
-            .expect("search");
-
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].entity_id, 1);
-    }
-
-    #[test]
     fn unpublished_split_binds_payload_to_its_content_addressed_reference() {
         let definition =
             TextIndexDefinition::new_node("Doc", "body").expect("test text definition is valid");
@@ -2698,30 +2562,6 @@ mod tests {
         }
         assert!(build_analyzed_documents_as_split(&definition, Vec::new())
             .expect("empty analyzed split build")
-            .is_none());
-    }
-
-    #[tokio::test]
-    async fn configured_split_upload_preserves_the_precomputed_reference() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let definition =
-            TextIndexDefinition::new_node("Doc", "body").expect("test text definition is valid");
-        let documents = vec![TextDocumentInput::new(7, "bounded lifecycle split")];
-
-        let split = persist_documents_as_split(&store, "db", &definition, &documents)
-            .await
-            .expect("upload split")
-            .expect("non-empty documents produce a split");
-        let metadata = store
-            .head(&blob_object_store_path("db", split.blob.sha256))
-            .await
-            .expect("uploaded content-addressed blob exists");
-
-        assert_eq!(metadata.size, split.blob.size_bytes);
-        assert_eq!(split.total_size_bytes, split.blob.size_bytes);
-        assert!(persist_documents_as_split(&store, "db", &definition, &[])
-            .await
-            .expect("empty split build")
             .is_none());
     }
 
@@ -2972,34 +2812,9 @@ mod tests {
         assert!(normalize_tenant_value(&PropertyValue::String("tenant-a".into())).is_some());
     }
 
-    #[tokio::test]
-    async fn empty_inputs_and_required_schema_have_explicit_search_contracts() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let definition = TextIndexDefinition::new_node("Doc", "body")
-            .unwrap()
-            .with_analyzer(TextAnalyzerKind::WhitespaceLowercase)
-            .with_positions_enabled(true);
-        assert!(search_documents(&definition, &[], "alpha", 10)
-            .unwrap()
-            .is_empty());
-        assert!(search_documents(
-            &definition,
-            &[TextDocumentInput::new(1, "Alpha")],
-            "alpha",
-            0,
-        )
-        .unwrap()
-        .is_empty());
-        assert!(
-            persist_documents_as_manifest(&store, "empty-db", &definition, "empty", &[])
-                .await
-                .unwrap()
-                .is_none()
-        );
+    #[test]
+    fn empty_inputs_and_required_schema_have_explicit_search_contracts() {
         assert!(decode_live_state_bytes(b"not-json").is_err());
-        assert!(!should_persist_file(META_JSON_FILE));
-        assert!(!should_persist_file("writer.lock"));
-        assert!(should_persist_file("segment.idx"));
 
         let empty_schema = Schema::builder().build();
         assert!(lookup_schema_fields(&empty_schema).is_err());

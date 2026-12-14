@@ -142,11 +142,11 @@ impl MutationIndexContext {
             property_writes: super::property_writes::Pending::default(),
             _scope_permit: None,
             active: crate::index_lifecycle::mutation_catalog::ActiveMutationCatalog::default(),
-            secondary: crate::index_lifecycle::secondary::SecondaryMutationSet::empty(),
+            secondary: crate::index_lifecycle::secondary::SecondaryMutationSet::default(),
             secondary_runtime: crate::index_lifecycle::secondary::SecondaryMutationRuntime::default(
             ),
             vector: crate::index_lifecycle::vector::VectorMutationSet::empty(),
-            text: crate::index_lifecycle::text::mutation::TextMutationSet::empty(),
+            text: crate::index_lifecycle::text::mutation::TextMutationSet::default(),
             routes: crate::index_lifecycle::mutation_catalog::MutationRouteCatalog::default(),
             topology_runtime: super::topology::TopologyMutationRuntime::new(
                 None,
@@ -412,22 +412,6 @@ impl MutationIndexContext {
             _text: text,
         })
     }
-
-    /// Reclassifies a backend commit conflict when canonical DDL invalidated
-    /// one of the exact active generations read by this graph transaction.
-    ///
-    /// Ordinary row conflicts retain the backend transaction error. A changed
-    /// active record instead returns the stable `stale_index_generation`
-    /// contract so callers know the graph mutation must restart with a fresh
-    /// lifecycle snapshot.
-    #[cfg(test)]
-    pub(crate) async fn classify_commit_error(
-        &self,
-        reader: &(impl slatedb::DbReadOps + Sync),
-        error: slatedb::Error,
-    ) -> crate::HelixDbError {
-        classify_commit_error(self.active.generations(), reader, error).await
-    }
 }
 
 impl PreparedMutationIndexContext {
@@ -441,6 +425,13 @@ impl PreparedMutationIndexContext {
     }
 }
 
+/// Reclassifies a backend commit conflict when canonical DDL invalidated
+/// one of the exact active generations read by this graph transaction.
+///
+/// Ordinary row conflicts retain the backend transaction error. A changed
+/// active record instead returns the stable `stale_index_generation`
+/// contract so callers know the graph mutation must restart with a fresh
+/// lifecycle snapshot.
 async fn classify_commit_error(
     active_generations: &[crate::index_lifecycle::ActiveIndexHandle],
     reader: &(impl slatedb::DbReadOps + Sync),
@@ -476,12 +467,12 @@ mod tests {
         let mut context = MutationIndexContext::for_configured_index_test();
 
         let inner = db.inner_db();
-        let error = context
-            .classify_commit_error(
-                inner.as_ref(),
-                slatedb::Error::invalid("injected non-transaction commit failure".to_string()),
-            )
-            .await;
+        let error = classify_commit_error(
+            context.active.generations(),
+            inner.as_ref(),
+            slatedb::Error::invalid("injected non-transaction commit failure".to_string()),
+        )
+        .await;
 
         assert!(matches!(
             error,
@@ -524,12 +515,12 @@ mod tests {
             .expect("active record persists");
         context.active.insert_for_test(handle);
 
-        let error = context
-            .classify_commit_error(
-                inner.as_ref(),
-                slatedb::Error::transaction("injected transaction commit conflict".to_string()),
-            )
-            .await;
+        let error = classify_commit_error(
+            context.active.generations(),
+            inner.as_ref(),
+            slatedb::Error::transaction("injected transaction commit conflict".to_string()),
+        )
+        .await;
         assert!(matches!(
             error,
             crate::HelixDbError::Storage(error)

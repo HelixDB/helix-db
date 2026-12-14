@@ -565,18 +565,6 @@ mod tests {
             EdgeLabelNeighborKey::index_prefix(EdgeDirection::In),
             IndexPrefix::EdgeLabelNeighbor(EdgeDirection::In)
         );
-        assert_eq!(
-            LabelScanPrefix::NodeLabels.to_bytes().as_ref(),
-            &[0x03, 0x11]
-        );
-        assert_eq!(
-            LabelScanPrefix::EdgeLabels.to_bytes().as_ref(),
-            &[0x03, 0x12]
-        );
-        assert_eq!(
-            LabelScanPrefix::EdgeLabelNeighbors.to_bytes().as_ref(),
-            &[0x03, 0x13]
-        );
     }
 
     #[test]

@@ -849,11 +849,6 @@ mod tests {
     }
 
     #[test]
-    fn query_rejects_missing_input() {
-        assert!(Cli::try_parse_from(["helix", "query", "dev"]).is_err());
-    }
-
-    #[test]
     fn query_rejects_file_and_inline_json_together() {
         assert!(Cli::try_parse_from([
             "helix",

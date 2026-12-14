@@ -1,6 +1,6 @@
 //! Access-window logical rewrite outcomes.
 
-use super::super::super::super::{access_path_result, access_window_result};
+use super::super::super::super::{access_path_result, logical_result};
 use super::super::contracts::{AccessWindowSourceRejection, AccessWindowSourceRewrite};
 use super::super::{edge, node};
 use crate::{logical, optimizer};
@@ -21,7 +21,9 @@ impl AccessWindowRewrite {
         match self {
             Self::NotApplicable => optimizer::RuleResult::NotApplicable,
             Self::FoldedAccess(access) => access_path_result(access),
-            Self::TightenedWindow(window) => access_window_result(window),
+            Self::TightenedWindow(window) => {
+                logical_result(logical::LogicalExpr::AccessWindow(window))
+            }
         }
     }
 }

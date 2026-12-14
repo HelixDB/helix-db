@@ -1,10 +1,5 @@
 //! Physical search storage call contracts.
 
-#[cfg(test)]
-use std::cmp::Ordering;
-#[cfg(test)]
-use std::collections::BTreeMap;
-
 use futures::StreamExt;
 
 use super::generation::{
@@ -464,36 +459,6 @@ async fn search_text_manifest_in_view(
     .await
 }
 
-/// Merges one page's top hits while retaining at most the global top `k`.
-#[cfg(test)]
-fn retain_best_text_hits(
-    retained: &mut Vec<search::text::TextSearchHit>,
-    page_hits: Vec<search::text::TextSearchHit>,
-    k: usize,
-) -> Result<()> {
-    let mut by_entity = BTreeMap::new();
-    for hit in retained.drain(..).chain(page_hits) {
-        if let Some(existing) = by_entity.insert(hit.entity_id, hit.clone())
-            && existing.score.to_bits() != hit.score.to_bits()
-        {
-            return Err(HelixDbError::IndexCatalogCorruption(
-                "duplicate live text versions have different cross-page BM25 score bits"
-                    .to_string(),
-            ));
-        }
-    }
-    retained.extend(by_entity.into_values());
-    retained.sort_by(|left, right| {
-        right
-            .score
-            .partial_cmp(&left.score)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| left.entity_id.cmp(&right.entity_id))
-    });
-    retained.truncate(k);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU64;
@@ -529,69 +494,6 @@ mod tests {
         generation: ValidatedVectorGenerationHandle,
     ) -> ResolvedVectorGenerationHandle {
         ResolvedVectorGenerationHandle::for_storage_test(generation)
-    }
-
-    #[test]
-    fn paged_text_hit_merge_deduplicates_and_retains_global_top_k() {
-        let mut retained = vec![
-            search::text::TextSearchHit {
-                entity_id: 1,
-                score: 0.8,
-            },
-            search::text::TextSearchHit {
-                entity_id: 2,
-                score: 0.4,
-            },
-        ];
-        retain_best_text_hits(
-            &mut retained,
-            vec![
-                search::text::TextSearchHit {
-                    entity_id: 1,
-                    score: 0.8,
-                },
-                search::text::TextSearchHit {
-                    entity_id: 3,
-                    score: 0.7,
-                },
-            ],
-            2,
-        )
-        .unwrap();
-
-        assert_eq!(
-            retained,
-            vec![
-                search::text::TextSearchHit {
-                    entity_id: 1,
-                    score: 0.8,
-                },
-                search::text::TextSearchHit {
-                    entity_id: 3,
-                    score: 0.7,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn paged_text_hit_merge_rejects_divergent_duplicate_score_bits() {
-        let mut retained = vec![search::text::TextSearchHit {
-            entity_id: 1,
-            score: 0.5,
-        }];
-        assert!(matches!(
-            retain_best_text_hits(
-                &mut retained,
-                vec![search::text::TextSearchHit {
-                    entity_id: 1,
-                    score: 0.8,
-                }],
-                1,
-            ),
-            Err(HelixDbError::IndexCatalogCorruption(reason))
-                if reason.contains("different cross-page BM25 score bits")
-        ));
     }
 
     #[tokio::test]

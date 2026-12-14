@@ -145,7 +145,7 @@ fn checked_pruned_predicate<P: Borrow<Predicate>>(
     if scalar::predicate_is_statically_tautological(predicate.borrow()) {
         return Ok(PrunedPredicate::Tautology);
     }
-    if scalar::predicate_is_statically_impossible(predicate.borrow())
+    if scalar::scalar_property_conjunction_is_impossible(predicate.borrow())
         || matches!(
             labels::label_scope(predicate.borrow())?,
             LabelScope::Impossible
@@ -163,7 +163,7 @@ pub(super) fn feasible_pruned_predicate<P: Borrow<Predicate>>(
         LabelScope::Impossible => Ok(PrunedPredicate::Impossible),
         LabelScope::Feasible(label) => {
             debug_assert!(
-                !scalar::predicate_is_statically_impossible(predicate.borrow()),
+                !scalar::scalar_property_conjunction_is_impossible(predicate.borrow()),
                 "pruning must not rebuild scalar-impossible predicates"
             );
             debug_assert!(

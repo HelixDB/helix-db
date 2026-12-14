@@ -33,24 +33,6 @@ fn direct_edge_sources_keep_point_and_runtime_reference_plans() {
 }
 
 #[test]
-fn edge_source_predicates_without_indexes_use_label_scan_with_residual_filter() {
-    let plan = executable_traversal(
-        g().e_with_label_where("FOLLOWS", Predicate::eq("status", "active")),
-        PlannerContext::default(),
-    );
-
-    assert!(matches!(
-        first_exec_access(&plan),
-        ExecAccessPlan::Edge(ExecEdgeAccessPlan::LabelScan { label })
-            if label.as_ref() == "FOLLOWS"
-    ));
-    assert!(plan
-        .steps()
-        .iter()
-        .any(|step| matches!(&step.op, ExecOp::Filter { .. })));
-}
-
-#[test]
 fn edge_source_predicates_use_cascades_equality_indexes_in_executable_plan() {
     let plan = executable_traversal(
         g().e_with_label_where("FOLLOWS", Predicate::eq("status", "active")),

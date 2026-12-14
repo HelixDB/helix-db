@@ -621,10 +621,7 @@ impl<D: Distance> VectorIndex<D> {
     /// and cache fencing inside the same caller-owned transaction. A supplied
     /// layer makes planning deterministic; otherwise the façade's configured
     /// selector chooses it exactly once.
-    #[allow(
-        dead_code,
-        reason = "retained behind direct legacy and measured lifecycle mutation contracts"
-    )]
+    #[cfg(any(test, feature = "bench-internals"))]
     pub(in crate::search::vector) async fn insert_with_measured_transaction(
         &self,
         txn: &MeasuredVectorTransaction<'_>,
@@ -1833,17 +1830,14 @@ impl<D: Distance> VectorIndex<D> {
 
     /// Stages one complete HNSW deletion in a caller-owned measured write set.
     ///
-    /// Lifecycle catch-up uses this boundary to measure deletion, optional
-    /// replacement insertion, additive applied proof, and delta consumption as
-    /// one indivisible transaction. The method preserves the deployed vector
-    /// keys and row codecs; only ownership of measurement moves to the caller.
+    /// Tests use this one-operation boundary; lifecycle catch-up deletes
+    /// through [`Self::stage_delete_with_build_session`]. The method preserves
+    /// the deployed vector keys and row codecs; only ownership of measurement
+    /// moves to the caller.
     /// A missing canonical item is treated as corrupt residue, not proof that
     /// deletion is complete: reverse locators, neighbor references, hot rows,
     /// SimHash, and entry-candidate state are still removed exhaustively.
-    #[allow(
-        dead_code,
-        reason = "retained behind direct legacy and measured lifecycle mutation contracts"
-    )]
+    #[cfg(test)]
     pub(crate) async fn stage_delete(
         &self,
         txn: &MeasuredVectorTransaction<'_>,
@@ -5115,188 +5109,6 @@ mod tests {
         assert_eq!(cache.retained_payload_bytes().unwrap(), 0);
     }
 
-    #[test]
-    fn build_session_namespaces_positive_and_negative_state_by_complete_identity() {
-        use crate::encoding::v2::keys::scope::{DataScope, TenantId};
-
-        let first = session_identity(DataScope::Tenant(TenantId::from_u128(1)), 31);
-        let second = session_identity(DataScope::Tenant(TenantId::from_u128(2)), 31);
-        let mut session = VectorBuildSession::<crate::search::vector::distance::Cosine>::new(
-            NonZeroU64::new(1024).unwrap(),
-        );
-
-        let mut first_cache = session.take_cache(&first, 8, 4).unwrap();
-        first_cache.put_item(0, 9, None, 0);
-        first_cache.put_simhash(9, None);
-        first_cache.install_loaded_neighbor(
-            MutationOpCache::<crate::search::vector::distance::Cosine>::node_row_id(0, 9),
-            NeighborRowValue::KnownAbsent,
-        );
-        session.restore_cache(first.clone(), first_cache);
-
-        let mut second_cache = session.take_cache(&second, 8, 4).unwrap();
-        assert!(second_cache.item(0, 9).is_none());
-        assert_eq!(second_cache.simhash(9), None);
-        assert!(!second_cache.contains_neighbor(MutationOpCache::<
-            crate::search::vector::distance::Cosine,
-        >::node_row_id(0, 9)));
-        second_cache.put_item(0, 9, None, 0);
-        session.restore_cache(second, second_cache);
-
-        let mut first_cache = session.take_cache(&first, 8, 4).unwrap();
-        assert!(matches!(first_cache.item(0, 9), Some(None)));
-        assert!(matches!(first_cache.simhash(9), Some(None)));
-        session.restore_cache(first, first_cache);
-        assert_eq!(session.item_count(), 2);
-        assert_eq!(session.stats().item_hits(), 1);
-        assert_eq!(session.stats().simhash_hits(), 1);
-    }
-
-    #[tokio::test]
-    async fn build_session_enforces_every_class_limit_and_payload_ceiling() {
-        use crate::encoding::v2::keys::scope::DataScope;
-
-        let identity = session_identity(DataScope::LegacyUnscoped, 41);
-        let mut session =
-            VectorBuildSession::<crate::search::vector::distance::Cosine>::with_test_limits(
-                NonZeroU64::new(1).unwrap(),
-                1,
-                1,
-                1,
-            );
-        let mut cache = session.take_cache(&identity, 8, 4).unwrap();
-        cache.put_item(0, 1, None, 8);
-        cache.put_item(0, 2, None, 8);
-        cache.put_simhash(1, None);
-        cache.put_simhash(2, None);
-        for node_id in [1, 2] {
-            cache.install_loaded_neighbor(
-                MutationOpCache::<crate::search::vector::distance::Cosine>::node_row_id(0, node_id),
-                NeighborRowValue::KnownAbsent,
-            );
-        }
-        session.restore_cache(identity, cache);
-
-        let db = session_test_db("vector-build-session-limits").await;
-        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&transaction);
-        session.enforce_limits(&measured).unwrap();
-
-        assert!(session.item_count() <= 1);
-        assert!(session.neighbor_count() <= 1);
-        assert!(session.simhash_count() <= 1);
-        assert!(session.retained_payload_bytes().unwrap() <= session.max_payload_bytes());
-        let stats = session.stats();
-        assert!(stats.item_evictions() >= 1);
-        assert!(stats.neighbor_evictions() >= 1);
-        assert!(stats.simhash_evictions() >= 1);
-        assert!(stats.max_retained_payload_bytes() <= 1);
-    }
-
-    #[tokio::test]
-    async fn failed_session_neighbor_flush_preserves_dirty_state() {
-        use crate::encoding::v2::keys::scope::DataScope;
-
-        let identity = session_identity(DataScope::LegacyUnscoped, 51);
-        let row = MutationOpCache::<crate::search::vector::distance::Cosine>::node_row_id(0, 1);
-        let mut session = VectorBuildSession::<crate::search::vector::distance::Cosine>::new(
-            NonZeroU64::new(1024).unwrap(),
-        );
-        let mut cache = session.take_cache(&identity, 8, 4).unwrap();
-        cache.install_loaded_neighbor(row, NeighborRowValue::KnownAbsent);
-        cache
-            .stage_loaded_neighbor(row, neighbors(1, vec![2]))
-            .unwrap();
-        session.restore_cache(identity.clone(), cache);
-
-        let db = session_test_db("vector-build-session-flush-failure").await;
-        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&transaction);
-        measured.fail_next_write();
-        assert!(session.flush_all(&measured).is_err());
-        assert!(session
-            .caches
-            .get(&identity)
-            .unwrap()
-            .neighbor(row)
-            .unwrap()
-            .is_dirty());
-
-        session.flush_all(&measured).unwrap();
-        assert!(!session
-            .caches
-            .get(&identity)
-            .unwrap()
-            .neighbor(row)
-            .unwrap()
-            .is_dirty());
-        assert_eq!(session.stats().dirty_neighbor_flushes(), 1);
-        assert!(measured.measurement().unwrap().operations() > 0);
-    }
-
-    #[tokio::test]
-    async fn build_session_reuses_upper_beam_neighbor_item_and_simhash_state() {
-        use crate::encoding::v2::keys::scope::DataScope;
-
-        let identity = session_identity(DataScope::LegacyUnscoped, 61);
-        let handle = crate::search::vector::ValidatedVectorGenerationHandle::create_current::<
-            crate::search::vector::distance::Cosine,
-        >(identity)
-        .unwrap();
-        let index =
-            VectorIndex::<crate::search::vector::distance::Cosine>::from_generation(&handle);
-        let db = session_test_db("vector-build-session-traversal-reuse").await;
-        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&transaction);
-        index
-            .stage_create(
-                &measured,
-                crate::search::vector::VectorIndexConfig::new(
-                    handle.physical_name(),
-                    "embedding",
-                    2,
-                ),
-            )
-            .await
-            .unwrap();
-        let mut session = VectorBuildSession::new(NonZeroU64::new(64 * 1024).unwrap());
-
-        index
-            .stage_known_fresh_at_layer_with_session(
-                &measured,
-                1,
-                &[1.0, 0.0],
-                2,
-                FreshVectorBuildProof::for_test(),
-                &mut session,
-            )
-            .await
-            .unwrap();
-        session.flush_all(&measured).unwrap();
-        index
-            .stage_known_fresh_at_layer_with_session(
-                &measured,
-                2,
-                &[0.0, 1.0],
-                0,
-                FreshVectorBuildProof::for_test(),
-                &mut session,
-            )
-            .await
-            .unwrap();
-        session.flush_all(&measured).unwrap();
-        index
-            .stage_upsert_at_layer_with_session(&measured, 2, &[0.2, 0.8], 0, &mut session)
-            .await
-            .unwrap();
-        session.flush_all(&measured).unwrap();
-
-        let stats = session.stats();
-        assert!(stats.item_hits() > 0);
-        assert!(stats.neighbor_hits() > 0);
-        assert!(stats.simhash_hits() > 0);
-    }
-
     /// Nodes of the replay graph; [`replay_layer`] puts some on upper layers.
     const REPLAY_NODES: NodeId = 24;
 
@@ -5574,30 +5386,6 @@ mod tests {
         }
     }
 
-    /// Inside a [`REPLACE_REPLAYS`] scope, a replay takes the full path.
-    #[tokio::test]
-    async fn replays_inside_a_replace_scope_take_the_full_path() {
-        let mut session = replay_session();
-        let (db, index) = replay_graph("vector-replay-replace-scope", &mut session).await;
-        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&transaction);
-        REPLACE_REPLAYS
-            .scope(
-                (),
-                index.stage_upsert_at_layer_with_session(
-                    &measured,
-                    9,
-                    &replay_vector(9),
-                    replay_layer(9),
-                    &mut session,
-                ),
-            )
-            .await
-            .unwrap();
-        session.flush_all(&measured).unwrap();
-        assert!(measured.measurement().unwrap().operations() > 0);
-    }
-
     #[test]
     fn targeted_invalidation_removes_every_layer_of_exactly_one_node() {
         type Cache = MutationOpCache<crate::search::vector::distance::Cosine>;
@@ -5634,74 +5422,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Cache::node_row_id(0, 2)]
         );
-    }
-
-    #[tokio::test]
-    async fn build_session_discard_removes_only_the_unadmitted_entity() {
-        use crate::encoding::v2::keys::scope::DataScope;
-        use crate::search::vector::distance::Cosine;
-        type Cache = MutationOpCache<Cosine>;
-
-        let existing = session_identity(DataScope::LegacyUnscoped, 71);
-        let created = session_identity(DataScope::LegacyUnscoped, 72);
-        let mut session = VectorBuildSession::<Cosine>::new(NonZeroU64::new(1 << 20).unwrap());
-
-        // An admitted entity leaves clean state for nodes 1 and 2.
-        let mut cache = session.take_cache(&existing, 8, 4).unwrap();
-        cache.put_item(0, 1, None, 8);
-        cache.put_simhash(1, None);
-        cache.install_loaded_neighbor(Cache::node_row_id(0, 1), neighbors(1, vec![2]));
-        cache.install_loaded_neighbor(Cache::node_row_id(0, 2), neighbors(2, vec![1]));
-        session.restore_cache(existing.clone(), cache);
-        session.record_entity_changes(&existing, 1, []);
-        session.admit_entity();
-
-        // The unadmitted entity inserts node 3, relinks node 2, and creates a namespace.
-        let row_2 = Cache::node_row_id(0, 2);
-        let row_3 = Cache::node_row_id(0, 3);
-        let mut cache = session.take_cache(&existing, 8, 4).unwrap();
-        cache.begin_entity();
-        cache.put_item(0, 3, None, 8);
-        cache.put_item(1, 3, None, 8);
-        cache.put_simhash(3, None);
-        let proof = cache.prove_new_neighbor_row(row_3).unwrap();
-        cache.stage_new_neighbor(proof, neighbors(3, vec![2]));
-        cache
-            .stage_loaded_neighbor(row_2, neighbors(2, vec![1, 3]))
-            .unwrap();
-        cache.mark_neighbor_flushed(row_3);
-        cache.mark_neighbor_flushed(row_2);
-        let changed = cache.finish_entity_changes();
-        session.restore_cache(existing.clone(), cache);
-        session.record_entity_changes(&existing, 3, changed);
-        let mut created_cache = session.take_cache(&created, 8, 4).unwrap();
-        created_cache.put_item(0, 3, None, 8);
-        session.restore_cache(created.clone(), created_cache);
-        session.record_entity_changes(&created, 3, []);
-        assert!(!session.has_dirty_neighbors());
-
-        session.discard_entity();
-
-        assert!(!session.caches.contains_key(&created));
-        let cache = session.caches.get(&existing).unwrap();
-        assert!(!cache.items.contains_key(&(0, 3)));
-        assert!(!cache.items.contains_key(&(1, 3)));
-        assert!(!cache.simhashes.contains_key(&3));
-        assert!(!cache.contains_neighbor(row_3));
-        assert!(!cache.contains_neighbor(row_2));
-        assert!(cache.item_is_known_absent(0, 1));
-        assert!(cache.simhashes.contains_key(&1));
-        assert_eq!(
-            cache
-                .neighbor(Cache::node_row_id(0, 1))
-                .map(CachedNeighbor::current),
-            Some(&neighbors(1, vec![2]))
-        );
-
-        // An empty journal discards nothing.
-        let retained = session.retained_bytes().unwrap();
-        session.discard_entity();
-        assert_eq!(session.retained_bytes().unwrap(), retained);
     }
 
     #[tokio::test]

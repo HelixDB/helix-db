@@ -155,6 +155,40 @@ mod tests {
         assert!(!params.query_values.contains_key(&property_name));
     }
 
+    #[test]
+    fn parameter_bindings_builder_records_property_values() {
+        let params = ParamBindings::default()
+            .with_value(ir::NonEmptyString::new("limit").unwrap(), 10)
+            .with_value(ir::NonEmptyString::new("tenant").unwrap(), "acme")
+            .with_query_value(
+                ir::NonEmptyString::new("payload").unwrap(),
+                QueryValue::String("raw".to_string()),
+            );
+
+        assert_eq!(params.values.get("limit"), Some(&PropertyValue::from(10)));
+        assert_eq!(
+            params.values.get("tenant"),
+            Some(&PropertyValue::from("acme"))
+        );
+        assert_eq!(
+            params.query_values.get("payload"),
+            Some(&QueryValue::String("raw".to_string()))
+        );
+        assert_eq!(
+            serde_json::to_string(&params.values).unwrap(),
+            r#"{"limit":{"i64":10},"tenant":{"string":"acme"}}"#
+        );
+        assert!(serde_json::from_str::<ParamBindings>(
+            r#"{"values":{"":{"i64":1}},"query_values":{}}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ParamBindings>(
+            r#"{"values":{},"query_values":{"":"raw"}}"#
+        )
+        .is_err());
+        assert!(ir::NonEmptyString::new("").is_none());
+    }
+
     /// Planning a count, whose cardinality expressions carry the request's
     /// bindings through every rewrite, shares the bindings and releases them:
     /// they come back from the context as the same allocation.

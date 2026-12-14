@@ -144,10 +144,9 @@ impl OpenedSubstringSplit {
             terms_grouped_by_field: terms,
             ..WarmupInfo::default()
         };
-        warmup.fast_fields.insert(FastFieldWarmupInfo::new(
-            super::split::ENTITY_ID_FIELD,
-            false,
-        ));
+        warmup
+            .fast_fields
+            .insert(FastFieldWarmupInfo::new(super::split::ENTITY_ID_FIELD));
         crate::search::text::execute_warmup(self.index_reader(), warmup).await
     }
 }

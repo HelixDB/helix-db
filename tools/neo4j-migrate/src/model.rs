@@ -100,10 +100,6 @@ impl LabelPolicy {
         }
     }
 
-    pub fn priority(&self) -> &[String] {
-        &self.priority
-    }
-
     /// This policy with `labels` appended to the priority list (skipping
     /// labels already in it).
     pub fn then_prefer(mut self, labels: impl IntoIterator<Item = String>) -> Self {

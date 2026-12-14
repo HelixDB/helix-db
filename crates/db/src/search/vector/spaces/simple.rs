@@ -142,7 +142,11 @@ pub fn euclidean_distance(u: &UnalignedVector<f32>, v: &UnalignedVector<f32>) ->
 
 // Don't use dot-product: avoid catastrophic cancellation in
 // https://github.com/spotify/annoy/issues/314.
-pub fn euclidean_distance_non_optimized(u: &UnalignedVector<f32>, v: &UnalignedVector<f32>) -> f32 {
+#[cfg(test)]
+pub(crate) fn euclidean_distance_non_optimized(
+    u: &UnalignedVector<f32>,
+    v: &UnalignedVector<f32>,
+) -> f32 {
     let pair = SameDimensionPair::try_new(u, v)
         .unwrap_or_else(|error| panic!("euclidean distance input is invalid: {error}"));
     euclidean_distance_scalar(pair)
@@ -172,8 +176,9 @@ pub fn dot_product(u: &UnalignedVector<f32>, v: &UnalignedVector<f32>) -> f32 {
         }
     }
 }
+#[cfg(test)]
 #[inline(always)]
-pub fn dot_product_non_optimized(u: &UnalignedVector<f32>, v: &UnalignedVector<f32>) -> f32 {
+pub(crate) fn dot_product_non_optimized(u: &UnalignedVector<f32>, v: &UnalignedVector<f32>) -> f32 {
     let pair = SameDimensionPair::try_new(u, v)
         .unwrap_or_else(|error| panic!("dot product input is invalid: {error}"));
     dot_product_scalar(pair)

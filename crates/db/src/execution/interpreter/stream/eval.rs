@@ -3,8 +3,6 @@
 //! The facade keeps the interpreter-visible methods in one place while each
 //! child module owns one contract family and its focused tests.
 
-#[cfg(test)]
-mod expr;
 mod numeric;
 mod params;
 mod predicate;

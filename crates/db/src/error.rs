@@ -19,8 +19,6 @@ pub enum IndexFamily {
     Vector,
     /// Tantivy text indexes.
     Text,
-    /// All dynamic families when graph mutation maintenance cannot be proven.
-    DynamicIndexes,
 }
 
 impl core::fmt::Display for IndexFamily {
@@ -29,7 +27,6 @@ impl core::fmt::Display for IndexFamily {
             Self::Secondary => "secondary",
             Self::Vector => "vector",
             Self::Text => "text",
-            Self::DynamicIndexes => "dynamic indexes",
         })
     }
 }
@@ -39,8 +36,6 @@ impl core::fmt::Display for IndexFamily {
 pub enum IndexLifecycleUnavailableReason {
     /// Canonical V2 catalog and physical-generation authority is not installed.
     CanonicalStateUnavailable,
-    /// A graph write cannot prove exact same-transaction family maintenance.
-    MutationMaintenanceUnavailable,
 }
 
 /// Writer-owned storage work that must complete before a reader may open.
@@ -207,9 +202,6 @@ impl core::fmt::Display for IndexLifecycleUnavailableReason {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter.write_str(match self {
             Self::CanonicalStateUnavailable => "canonical V2 state is not installed",
-            Self::MutationMaintenanceUnavailable => {
-                "same-transaction V2 mutation maintenance is not installed"
-            }
         })
     }
 }
@@ -228,14 +220,6 @@ pub enum SecondaryIndexValueError {
     UnsupportedRangeValue {
         /// Stable property-value variant name.
         value_type: &'static str,
-    },
-    /// Runtime range bounds belong to incomparable domains.
-    #[error("range bounds are not comparable: {lower_type} and {upper_type}")]
-    NonComparableDynamicBounds {
-        /// Stable lower-bound variant name.
-        lower_type: &'static str,
-        /// Stable upper-bound variant name.
-        upper_type: &'static str,
     },
     /// NaN has no ordered range-index position.
     #[error("NaN is not supported by range indexes")]
@@ -1115,21 +1099,6 @@ impl HelixDbError {
         matches!(self, Self::TransactionConflict(_))
             || matches!(self, Self::Storage(storage_err) if storage_err.kind() == ErrorKind::Transaction)
     }
-
-    /// Returns true when a public vector failed caller-controlled validation.
-    ///
-    /// Invalid persisted vector rows use [`Self::InvalidVectorItem`] or a
-    /// legacy-specific error and deliberately remain internal failures.
-    #[must_use]
-    pub fn is_invalid_vector_input(&self) -> bool {
-        matches!(
-            self,
-            Self::InvalidDimension { .. }
-                | Self::InvalidVectorComponent { .. }
-                | Self::VectorComponentMagnitudeExceeded { .. }
-                | Self::ZeroNormCosineVector
-        )
-    }
 }
 
 impl From<VectorValidationError> for HelixDbError {
@@ -1244,27 +1213,8 @@ mod tests {
         ];
         assert!(invalid_inputs
             .iter()
-            .all(HelixDbError::is_invalid_vector_input));
-        assert!(invalid_inputs
-            .iter()
             .all(|error| error.error_code().failure_class()
                 == error_code::QueryFailureClass::InvalidRequest));
-
-        assert!(
-            !HelixDbError::InvalidVectorItem(VectorItemDecodeError::HeaderMismatch)
-                .is_invalid_vector_input()
-        );
-        assert!(!HelixDbError::LegacyZeroNormCosineVector {
-            element_kind: crate::index_lifecycle::IndexElementKind::Node,
-            label: "Document".to_string(),
-            property: "embedding".to_string(),
-            entity_id: 7,
-        }
-        .is_invalid_vector_input());
-        assert!(
-            !HelixDbError::InvariantViolation("stored row is corrupt".to_string())
-                .is_invalid_vector_input()
-        );
     }
 
     #[test]

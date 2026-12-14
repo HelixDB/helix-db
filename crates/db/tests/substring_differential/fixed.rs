@@ -380,7 +380,7 @@ fn churn() -> Vec<Op> {
     ]
 }
 
-pub fn corpus() -> Scenario {
+fn corpus() -> Scenario {
     let reads = reads();
     let nct = Query {
         source: label(),

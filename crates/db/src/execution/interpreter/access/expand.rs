@@ -314,27 +314,6 @@ impl<'db> ExecutionContext<'db> {
         }
     }
 
-    /// Neighborhood candidates for a graph-pattern expansion. Label-neighbor
-    /// indexes prune endpoints, but parallel edges can have different types.
-    /// The row operator must check candidate types before expanding another hop.
-    /// This avoids reading the global relationship-label bitmap per source node.
-    #[cfg(test)]
-    pub(in crate::execution::interpreter) async fn expand_edge_candidate_ids(
-        &self,
-        node_id: u64,
-        direction: ir::ExpandDirection,
-        label: &ir::ExpandLabelPlan,
-        target: Option<u64>,
-        batch_size: usize,
-    ) -> Result<bitmap::Bitmap> {
-        Box::pin(super::EdgeCursor::new(
-            self, node_id, direction, label, target, batch_size,
-        ))
-        .await?
-        .collect(self, None)
-        .await
-    }
-
     /// Expands each of `rows` as expanding it alone would: the IDs it expands
     /// to in order, or the error decoding one of its stored rows raises.
     ///
@@ -779,10 +758,6 @@ impl<'db> ExecutionContext<'db> {
         pairs: Vec<(u64, u64)>,
         scan: &Scan,
     ) -> Result<Rows<(u64, u64)>> {
-        #[cfg(test)]
-        self.pull_work
-            .pair_reads
-            .fetch_add(pairs.len(), std::sync::atomic::Ordering::Relaxed);
         // Pair keys lead with their from IDs. The rows between pairs of one
         // node are its pairs to the IDs between, of the expansion's label or
         // not: their number is unknown here, so a scan that steps over many

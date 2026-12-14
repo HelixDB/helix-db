@@ -33,7 +33,7 @@ impl shared::AccessFilterIndexFamily for NodeIndexFamily {
     }
 
     fn source_common_label(source: &Self::Source) -> Option<&ir::NonEmptyString> {
-        super::super::super::sources::node_source_common_label(source)
+        source.common_label()
     }
 
     fn path_from_source(source: Self::Source) -> Self::Path {

@@ -54,32 +54,10 @@ impl SubstringGeneration {
         self.authority.definition()
     }
 
-    /// The logical index the generation belongs to.
-    #[cfg(test)]
-    pub(in crate::execution::interpreter) const fn index_id(
-        &self,
-    ) -> crate::index_lifecycle::IndexId {
-        self.authority.index_id()
-    }
-
-    /// The physical generation.
-    #[cfg(test)]
-    pub(in crate::execution::interpreter) const fn generation(
-        &self,
-    ) -> crate::index_lifecycle::IndexGenerationId {
-        self.authority.generation()
-    }
-
     /// The number of splits; [`ExecutionContext::open_substring_split`]
     /// opens split `0..split_count()`.
     pub(in crate::execution::interpreter) fn split_count(&self) -> usize {
         self.splits.len()
-    }
-
-    /// The splits' references, in manifest order.
-    #[cfg(test)]
-    pub(in crate::execution::interpreter) fn splits(&self) -> &[work::SplitRef] {
-        &self.splits
     }
 
     fn queue_target(&self) -> QueueTarget {
@@ -344,8 +322,8 @@ mod tests {
             read.close_request_read_view().unwrap();
             QueueTarget::new(
                 crate::encoding::v2::keys::DataScope::LegacyUnscoped,
-                generation.index_id(),
-                generation.generation(),
+                generation.authority.index_id(),
+                generation.authority.generation(),
             )
         };
         // A crash after the upload and before the commit, and a commit
@@ -396,7 +374,10 @@ mod tests {
         read.close_request_read_view().unwrap();
 
         assert_eq!(
-            (generation.index_id(), generation.generation()),
+            (
+                generation.authority.index_id(),
+                generation.authority.generation()
+            ),
             (target.index_id, target.generation)
         );
         // A commit whose response was lost publishes; reconciliation then
@@ -428,7 +409,6 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(generation.split_count(), 1);
-        assert_eq!(generation.splits().len(), 1);
         let split = read.open_substring_split(&generation, 0).await.unwrap();
         let exact = gram::Gram::exact(['N', 'C', 'T']);
         let folded = gram::Gram::folded(['n', 'c', 't']);

@@ -1,6 +1,5 @@
 //! Shared equality/range proof helpers.
 
-use super::super::{edge_union_from_sources, node_union_from_sources};
 use crate::{catalog, digest, ir};
 
 pub(super) struct NodeRangeBucketEntry<'a> {
@@ -89,18 +88,6 @@ pub(super) fn edge_literal_equality_parts(
         } => Some((key, value)),
         _ => None,
     }
-}
-
-pub(super) fn node_source_from_union_candidates(
-    plans: Vec<ir::NodeAccessSourcePlan>,
-) -> ir::NodeAccessSourcePlan {
-    ir::NodeAccessSourcePlan::from_unfiltered(node_union_from_sources(plans))
-}
-
-pub(super) fn edge_source_from_union_candidates(
-    plans: Vec<ir::EdgeAccessSourcePlan>,
-) -> ir::EdgeAccessSourcePlan {
-    ir::EdgeAccessSourcePlan::from_unfiltered(edge_union_from_sources(plans))
 }
 
 #[cfg(test)]

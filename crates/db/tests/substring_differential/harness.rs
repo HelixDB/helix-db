@@ -102,7 +102,7 @@ pub type Answer = Result<Value, QueryErrorCode>;
 
 pub struct Pair {
     pub mode: Mode,
-    pub coverage: Coverage,
+    coverage: Coverage,
     pub element: Element,
     baseline: HelixDB,
     subject: HelixDB,

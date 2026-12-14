@@ -467,7 +467,7 @@ async fn assert_failpoint_blocks_reader_until_recovery(failpoint: MigrationFailp
     assert_reader_migration_gate(&database, store, true).await;
 }
 
-async fn populate_legacy_vector<D: crate::search::vector::Distance>(
+pub(super) async fn populate_legacy_vector<D: crate::search::vector::Distance>(
     raw: &Db,
     definition: &crate::index_lifecycle::ValidatedVectorIndexDefinition,
     entity_id: u64,

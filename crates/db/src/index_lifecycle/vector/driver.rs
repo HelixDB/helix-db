@@ -35,7 +35,7 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use rand::{rngs::StdRng, SeedableRng};
 use sha2::{Digest, Sha256};
-use slatedb::{Db, DbTransaction, IsolationLevel};
+use slatedb::{Db, DbReadOps, DbTransaction, IsolationLevel};
 
 use crate::config::{
     IndexLifecycleScanTuning, SearchIndexBackfillLimits, SearchIndexBatchLimits,
@@ -49,6 +49,9 @@ use crate::encoding::v2::keys::ManagedIndexKey as IndexKey;
 use crate::encoding::v2::keys::{DataKey, DataKeyKind};
 use crate::encoding::v2::keys::{
     GlobalKey, IndexEntity, IndexEntityStateKey, RecordKind, ScopedKey,
+};
+use crate::encoding::v2::legacy::vector::transaction_guard::{
+    decode_active_txn_guard, LegacyVectorTxnGuardKey,
 };
 use crate::encoding::v2::values::property::view;
 use crate::encoding::v2::values::{
@@ -734,6 +737,20 @@ impl VectorBuildCache {
     #[cfg(test)]
     pub(crate) fn publication_evictions(&self) -> u64 {
         self.publication_evictions.load(Ordering::Relaxed)
+    }
+
+    /// Holds the retained sessions, so every planning checkout and retention
+    /// waits until the returned guard drops.
+    #[cfg(all(test, feature = "index-lifecycle-testing"))]
+    pub(crate) async fn hold_planning_sessions(&self) -> impl Send + use<> {
+        Arc::clone(&self.retained).lock_owned().await
+    }
+
+    /// Returns how many holders of the retained-session lock exist outside
+    /// the cache: held guards plus checkouts or retentions waiting for one.
+    #[cfg(all(test, feature = "index-lifecycle-testing"))]
+    pub(crate) fn planning_session_lock_holders(&self) -> usize {
+        Arc::strong_count(&self.retained) - 1
     }
 
     /// Checks out a fresh session of unbounded demand, as a build step
@@ -3806,9 +3823,9 @@ async fn scan_source<D: Distance>(
 /// [`VectorPublicationCheckpoint`] the publisher's.
 pub(super) struct VectorPlanTarget<'a> {
     scope: DataScope,
-    index_id: IndexId,
-    generation: IndexGenerationId,
-    layout: VectorPhysicalLayout,
+    pub(super) index_id: IndexId,
+    pub(super) generation: IndexGenerationId,
+    pub(super) layout: VectorPhysicalLayout,
     owner: VectorPlanOwner<'a>,
 }
 
@@ -3878,7 +3895,7 @@ impl<'a> VectorPlanTarget<'a> {
     }
 
     /// Projects one physical namespace of the generation under its owner.
-    fn physical<D: Distance>(
+    pub(super) fn physical<D: Distance>(
         &self,
         physical_index_id: VectorPhysicalIndexId,
     ) -> Result<ValidatedVectorGenerationHandle> {
@@ -3900,88 +3917,77 @@ impl<'a> VectorPlanTarget<'a> {
     }
 }
 
-/// Starts workers scoring `effects`' upcoming inserts beside the planner.
+/// Stages the reclamation of a tenant partition `write` emptied, returning
+/// whether it did.
 ///
-/// Workers read a snapshot of their own, because planning writes through its
-/// transaction. Nothing has committed to the generation since the session's
-/// checkpoint, since publication is its sole writer. Tenant-partitioned
-/// generations plan alone: each entity would need its own partition's graph.
-///
-/// Workers only save the planner work, so a failure here leaves it to plan
-/// alone and report whatever is wrong, per entity.
-pub(super) async fn start_presearch<D: Distance + 'static>(
-    db: &Db,
-    target: &VectorPlanTarget<'_>,
-    definition: &ValidatedVectorIndexDefinition,
-    effects: &[super::publication::QueuedVectorEffect],
-    resources: &super::super::queue::publication::VectorPublicationResources,
-    session: &mut CheckedOutSession<D>,
-) -> Option<vector::PresearchRun<D>> {
-    try_start_presearch(db, target, definition, effects, resources, session)
-        .await
-        .unwrap_or_else(|error| {
-            tracing::debug!(%error, "vector publication plans without workers");
-            None
-        })
-}
-
-async fn try_start_presearch<D: Distance + 'static>(
-    db: &Db,
-    target: &VectorPlanTarget<'_>,
-    definition: &ValidatedVectorIndexDefinition,
-    effects: &[super::publication::QueuedVectorEffect],
-    resources: &super::super::queue::publication::VectorPublicationResources,
-    session: &mut CheckedOutSession<D>,
-) -> Result<Option<vector::PresearchRun<D>>> {
-    let (Some(workers), VectorPhysicalLayout::Unpartitioned { physical_index_id }) =
-        (resources.presearch_workers, target.layout)
-    else {
-        return Ok(None);
-    };
-    #[cfg(test)]
-    if vector::PRESEARCH_START_FAILS
-        .try_with(|fails| fails.replace(!fails.get()))
-        .unwrap_or(false)
-    {
-        return Err(crate::error::HelixDbError::InvariantViolation(
-            "injected pre-search start failure".to_string(),
+/// A partition that still holds entities stages nothing. Otherwise every
+/// physical lane is proven empty except the metadata and the optional legacy
+/// transaction guard, and both are deleted through `write`. The V2 count is an
+/// exact fast-path signal for newly allocated generations; every lane is still
+/// probed. The planner deletes the mapping and retires the partition's cache
+/// only once the entity is admitted.
+async fn stage_empty_tenant_reclamation<D: Distance>(
+    write: &MeasuredVectorTransaction<'_>,
+    generation: &ValidatedVectorGenerationHandle,
+) -> Result<bool> {
+    let metadata = vector::VectorIndex::<D>::from_generation(generation)
+        .get_metadata(write)
+        .await?
+        .ok_or_else(|| corruption("tenant vector partition lost metadata during deletion"))?;
+    if metadata.count != 0 {
+        return Ok(false);
+    }
+    if metadata.validated_state()? != vector::VectorIndexState::Empty {
+        return Err(HelixDbError::InvariantViolation(
+            "zero-count tenant vector partition retains populated metadata state".to_string(),
         ));
     }
-    let handle = target.physical::<D>(physical_index_id)?;
-    let index = VectorIndex::<D>::from_generation(&handle)
-        .with_simhasher_registry(Arc::clone(&resources.simhasher_registry))
-        .with_batch_reads(resources.batch_reads);
-    let jobs = effects
-        .iter()
-        .map(|effect| {
-            effect.replacement.as_ref().map(|replacement| {
-                let document = VectorIndexedDocument {
-                    partition: replacement.partition().clone(),
-                    vector: replacement.vector().to_vec(),
-                };
-                let layer = deterministic_layer(
-                    target.index_id,
-                    target.generation,
-                    definition,
-                    effect.entity_id,
-                    &document,
-                );
-                vector::PresearchJob {
-                    node_id: effect.entity_id.get(),
-                    vector: document.vector,
-                    layer,
-                }
-            })
-        })
-        .collect::<Vec<_>>();
-    let changed = effects
-        .iter()
-        .map(|effect| effect.entity_id.get())
-        .collect::<foldhash::HashSet<_>>();
-    let snapshot = db.begin(slatedb::IsolationLevel::Snapshot)?;
-    index
-        .start_presearch(snapshot, jobs, changed, workers, session)
-        .await
+    let expected =
+        VectorIndexConfig::from_v2_definition(generation.definition(), generation.physical_name());
+    if !metadata.config.has_same_physical_contract(&expected) {
+        return Err(corruption(
+            "empty tenant vector metadata conflicts with its active generation",
+        ));
+    }
+    let scope = generation.scope();
+    let physical_index_id = generation.physical_index_id();
+    let metadata_key = DataKey::Data {
+        scope,
+        kind: DataKeyKind::Vector(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
+            physical_index_id,
+        ))),
+    }
+    .to_bytes();
+    let guard_key = DataKey::Data {
+        scope,
+        kind: DataKeyKind::Vector(VectorKey::TxnGuard(LegacyVectorTxnGuardKey::new(
+            physical_index_id,
+        ))),
+    }
+    .to_bytes();
+    for lane in VectorStorageLane::ALL {
+        let prefix = DataKey::data_prefix(scope, lane.prefix_key(physical_index_id).to_bytes());
+        let mut rows = write.scan_prefix(prefix, ..).await?;
+        while let Some(row) = rows.next().await? {
+            if lane == VectorStorageLane::Core && row.key == metadata_key {
+                continue;
+            }
+            if lane == VectorStorageLane::Core && row.key == guard_key {
+                decode_active_txn_guard(&row.value).map_err(|error| {
+                    HelixDbError::InvariantViolation(format!(
+                        "empty tenant vector partition has a malformed transaction guard: {error}"
+                    ))
+                })?;
+                continue;
+            }
+            return Err(HelixDbError::InvariantViolation(format!(
+                "zero-count tenant vector partition {physical_index_id} retains a {lane:?} row"
+            )));
+        }
+    }
+    write.delete(metadata_key)?;
+    write.delete(guard_key)?;
+    Ok(true)
 }
 
 /// Plans one entity's transition and applies it to `transaction` if it fits.
@@ -4071,9 +4077,7 @@ pub(super) async fn plan_and_apply<D: Distance>(
                 let TextPartition::TenantValue(_) = partition else {
                     continue;
                 };
-                if super::publication::stage_empty_tenant_reclamation::<D>(&planning_write, handle)
-                    .await?
-                {
+                if stage_empty_tenant_reclamation::<D>(&planning_write, handle).await? {
                     let tenant = VectorTenantPartition::try_from_partition((*partition).clone())
                         .map_err(|error| corruption(error.to_string()))?;
                     reclaimed.push((tenant, handle.clone()));
@@ -4445,7 +4449,7 @@ impl IndexStateVectorPhysical {
 /// The layer depends only on the logical index, generation, entity, and
 /// partition, so a build and queue publication place an entity alike and a
 /// replanned entity keeps its layer.
-fn deterministic_layer(
+pub(super) fn deterministic_layer(
     index_id: IndexId,
     generation: IndexGenerationId,
     definition: &ValidatedVectorIndexDefinition,
@@ -5363,7 +5367,7 @@ pub(super) mod driver_contracts;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/vector_publication_contracts.rs"]
-pub(super) mod publication_contract_tests;
+mod publication_contract_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5396,148 +5400,6 @@ mod tests {
         DistanceScore, SearchParams, SimHashMode, ValidatedVectorGenerationHandle,
     };
 
-    #[tokio::test]
-    async fn diagnostic_and_error_adapters_preserve_their_error_categories() {
-        super::driver_contracts::diagnostic_and_error_adapters_preserve_their_error_categories()
-            .await;
-    }
-
-    #[tokio::test]
-    async fn partitioned_drop_resumes_each_mapping_and_removes_every_namespace() {
-        super::driver_contracts::partitioned_drop_resumes_each_mapping_and_removes_every_namespace(
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn cleanup_checkpoint_rejections_and_limit_blockers_are_typed() {
-        super::driver_contracts::cleanup_checkpoint_rejections_and_limit_blockers_are_typed().await;
-    }
-
-    #[tokio::test]
-    async fn unpartitioned_drop_resumes_past_deleted_rows_and_sweeps_before_leaving() {
-        super::driver_contracts::unpartitioned_drop_resumes_past_deleted_rows_and_sweeps_before_leaving()
-            .await;
-    }
-
-    #[tokio::test]
-    async fn delete_steps_start_at_the_row_their_preparation_read() {
-        super::driver_contracts::delete_steps_start_at_the_row_their_preparation_read().await;
-    }
-
-    #[tokio::test]
-    async fn a_drop_that_loses_its_position_rescans_from_the_start() {
-        super::driver_contracts::a_drop_that_loses_its_position_rescans_from_the_start().await;
-    }
-
-    #[tokio::test]
-    async fn partitioned_drop_resumes_within_each_namespace() {
-        super::driver_contracts::partitioned_drop_resumes_within_each_namespace().await;
-    }
-
-    #[tokio::test]
-    async fn delta_cleanup_resumes_past_deleted_rows_and_sweeps_before_finalizing() {
-        super::driver_contracts::delta_cleanup_resumes_past_deleted_rows_and_sweeps_before_finalizing()
-            .await;
-    }
-
-    #[tokio::test]
-    async fn drop_delete_steps_hold_no_write_fence_and_aborts_keep_theirs() {
-        super::driver_contracts::drop_delete_steps_hold_no_write_fence_and_aborts_keep_theirs()
-            .await;
-    }
-
-    #[tokio::test]
-    async fn activation_looks_for_applied_state_before_its_permit() {
-        super::driver_contracts::activation_looks_for_applied_state_before_its_permit().await;
-    }
-
-    #[tokio::test]
-    async fn source_scan_rejects_every_preplanning_boundary() {
-        super::driver_contracts::source_scan_rejects_every_preplanning_boundary().await;
-    }
-
-    #[tokio::test]
-    async fn a_scan_step_ends_before_a_blocker_behind_admitted_rows() {
-        super::driver_contracts::a_scan_step_ends_before_a_blocker_behind_admitted_rows().await;
-    }
-
-    #[tokio::test]
-    async fn a_scan_step_ends_before_an_entity_its_output_budget_cannot_admit() {
-        super::driver_contracts::a_scan_step_ends_before_an_entity_its_output_budget_cannot_admit()
-            .await;
-    }
-
-    #[tokio::test]
-    async fn descriptor_validation_cursor_dispatch_is_typed() {
-        super::driver_contracts::descriptor_validation_cursor_dispatch_is_typed().await;
-    }
-
-    #[tokio::test]
-    async fn pre_queue_build_deltas_block_catch_up_validation_and_activation() {
-        super::driver_contracts::pre_queue_build_deltas_block_catch_up_validation_and_activation()
-            .await;
-    }
-
-    #[tokio::test]
-    async fn typed_row_decoders_and_batch_accounting_fail_closed() {
-        super::driver_contracts::typed_row_decoders_and_batch_accounting_fail_closed().await;
-    }
-
-    #[tokio::test]
-    async fn oversized_partition_build_blocks_before_mapping_or_watermark_writes() {
-        super::driver_contracts::oversized_partition_build_blocks_before_mapping_or_watermark_writes().await;
-    }
-
-    #[tokio::test]
-    async fn abort_removes_hidden_physical_rows_and_builder_work() {
-        super::driver_contracts::abort_removes_hidden_physical_rows_and_builder_work().await;
-    }
-
-    #[tokio::test]
-    async fn adoption_abort_restores_source_reservation_without_deleting_physical_rows() {
-        super::driver_contracts::adoption_abort_restores_source_reservation_without_deleting_physical_rows().await;
-    }
-
-    #[tokio::test]
-    async fn a_physical_id_allocated_before_planning_conflicts_and_a_stale_watermark_fails_closed()
-    {
-        super::driver_contracts::a_physical_id_allocated_before_planning_conflicts_and_a_stale_watermark_fails_closed().await;
-    }
-
-    #[tokio::test]
-    async fn cleanup_batches_resume_and_block_on_oversized_rows() {
-        super::driver_contracts::cleanup_batches_resume_and_block_on_oversized_rows().await;
-    }
-
-    #[tokio::test]
-    async fn descriptor_validation_batches_and_blocks() {
-        super::driver_contracts::descriptor_validation_batches_and_blocks().await;
-    }
-
-    #[tokio::test]
-    async fn adoption_and_activation_guards_fail_closed() {
-        super::driver_contracts::adoption_and_activation_guards_fail_closed().await;
-    }
-
-    #[tokio::test]
-    async fn an_admitted_drop_deletes_only_unfiltered_rows_and_leaves_its_entry() {
-        super::driver_contracts::an_admitted_drop_deletes_only_unfiltered_rows_and_leaves_its_entry()
-            .await;
-    }
-
-    #[tokio::test]
-    async fn a_drop_that_must_not_be_filtered_deletes_every_row_and_leaves_no_entry() {
-        super::driver_contracts::a_drop_that_must_not_be_filtered_deletes_every_row_and_leaves_no_entry()
-            .await;
-    }
-
-    #[tokio::test]
-    async fn a_drop_whose_unfiltered_rows_need_several_steps_leaves_the_rest() {
-        super::driver_contracts::a_drop_whose_unfiltered_rows_need_several_steps_leaves_the_rest()
-            .await;
-    }
-
     /// Failpoints are process-global, so the contracts that arm one run in
     /// their own process.
     fn isolated<F: std::future::Future<Output = ()>>(contract: impl FnOnce() -> F) {
@@ -5562,65 +5424,11 @@ mod tests {
         isolated(super::driver_contracts::a_refresh_that_fails_before_its_flush_arms_nothing);
     }
 
-    #[tokio::test]
-    async fn an_admitted_abort_deletes_only_unfiltered_rows_and_leaves_its_entry() {
-        super::driver_contracts::an_admitted_abort_deletes_only_unfiltered_rows_and_leaves_its_entry()
-            .await;
-    }
-
-    #[tokio::test]
-    async fn an_abort_admitted_half_way_is_handed_to_its_entry() {
-        super::driver_contracts::an_abort_admitted_half_way_is_handed_to_its_entry().await;
-    }
-
     #[test]
     fn a_failed_final_step_of_an_abort_leaves_neither_the_entry_nor_the_dropped_record() {
         isolated(
             super::driver_contracts::a_failed_final_step_of_an_abort_leaves_neither_the_entry_nor_the_dropped_record,
         );
-    }
-
-    #[tokio::test]
-    async fn a_drop_admitted_half_way_is_handed_to_its_entry() {
-        super::driver_contracts::a_drop_admitted_half_way_is_handed_to_its_entry().await;
-    }
-
-    #[tokio::test]
-    async fn an_admitted_partitioned_drop_keeps_its_mappings_and_leaves_its_entry() {
-        super::driver_contracts::an_admitted_partitioned_drop_keeps_its_mappings_and_leaves_its_entry()
-            .await;
-    }
-
-    #[tokio::test]
-    async fn a_partitioned_drop_admitted_half_way_is_handed_to_its_entry() {
-        super::driver_contracts::a_partitioned_drop_admitted_half_way_is_handed_to_its_entry()
-            .await;
-    }
-
-    #[tokio::test]
-    async fn a_partition_whose_unfiltered_rows_need_several_steps() {
-        super::driver_contracts::a_partition_whose_unfiltered_rows_need_several_steps().await;
-    }
-
-    #[tokio::test]
-    async fn a_refresh_arms_a_completed_drop_behind_its_gate() {
-        super::driver_contracts::a_refresh_arms_a_completed_drop_behind_its_gate().await;
-    }
-
-    #[tokio::test]
-    async fn a_refresh_quarantines_an_entry_the_catalog_contradicts() {
-        super::driver_contracts::a_refresh_quarantines_an_entry_the_catalog_contradicts().await;
-    }
-
-    #[tokio::test]
-    async fn a_refresh_quarantines_an_entry_whose_drop_has_not_completed() {
-        super::driver_contracts::a_refresh_quarantines_an_entry_whose_drop_has_not_completed()
-            .await;
-    }
-
-    #[tokio::test]
-    async fn an_id_an_entry_names_is_never_allocated_or_never_discarded() {
-        super::driver_contracts::an_id_an_entry_names_is_never_allocated_or_never_discarded().await;
     }
 
     #[test]

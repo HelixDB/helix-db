@@ -12,10 +12,6 @@ pub(in crate::exec) use self::access::{
     element_point_delivered_properties, node_access_delivered_properties,
     node_access_hard_upper_bound,
 };
-#[cfg(test)]
-pub(in crate::exec) use self::stream::{
-    aggregate_delivered_properties, project_delivered_properties,
-};
 pub(in crate::exec) use self::stream::{
     expand_delivered_properties, filtered_delivered_properties, limit_delivered_properties,
     materialized_delivered_properties, ordered_delivered_properties, preserve_barrier_effect,
