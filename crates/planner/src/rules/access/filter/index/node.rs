@@ -96,7 +96,7 @@ impl shared::AccessFilterIndexFamily for NodeIndexFamily {
 
     fn intersection_source(sources: Vec<Self::Source>) -> Self::Source {
         ir::NodeAccessSourcePlan::from_unfiltered(
-            super::super::super::sources::node_intersection_from_sources(sources),
+            super::super::super::sources::node_predicate_intersection_from_sources(sources),
         )
     }
 

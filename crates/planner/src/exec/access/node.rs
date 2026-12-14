@@ -374,6 +374,23 @@ pub struct ExecNodeSecondaryRangePlan {
     pub iteration: ir::RangeScanIteration,
 }
 
+impl ExecNodeSecondaryRangePlan {
+    /// Whether this range, as a filter of an ordered intersection driven by
+    /// `driver` under a limit, is checked on each driver row's record instead
+    /// of read from its own index.
+    ///
+    /// It is when it ranges over the driver's label and, judged without
+    /// statistics by [`ir::IndexRange::width`], is no narrower than the
+    /// driver: the limit then bounds every read. A narrower filter, as when
+    /// an ordering picks the driver, likely holds fewer rows than the driver
+    /// would scan, so it is read in full first. Without a limit every filter
+    /// is read in full: its set then spares a record read for each driver
+    /// entry outside it, and the driver is read to its end anyway.
+    pub fn checked_per_driver_row(&self, driver: &Self) -> bool {
+        self.key.label == driver.key.label && self.range.width() >= driver.range.width()
+    }
+}
+
 /// V2-aware node secondary-ID set.
 ///
 /// Raw physical keys, index IDs, generations, and tenant scope are deliberately
@@ -441,6 +458,12 @@ pub enum ExecNodeSecondarySetPlan {
     },
     /// Range-ordered intersection. Filters are fully applied before a limit may
     /// consume the ordered result.
+    ///
+    /// Under a limit, a range filter [checked per driver row] is tested on the
+    /// record that verifies each driver entry; the other filters are resolved
+    /// before the scan.
+    ///
+    /// [checked per driver row]: ExecNodeSecondaryRangePlan::checked_per_driver_row
     OrderedIntersect {
         /// Range scan that defines result order.
         driver: ExecNodeSecondaryRangePlan,

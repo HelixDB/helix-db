@@ -17,7 +17,7 @@ pub use equality::{
 };
 pub use range::{
     BoundInclusivity, IndexBetweenRange, IndexBound, IndexRange, RangeIndexF32, RangeIndexF64,
-    RangeIndexLiteral, RangeIndexValue,
+    RangeIndexLiteral, RangeIndexValue, RangeWidth,
 };
 pub use search::{
     RestrictedTextSearchPlan, RestrictedVectorSearchPlan, SearchIndexPlan, SearchTenantPlan,

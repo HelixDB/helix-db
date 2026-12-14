@@ -96,7 +96,7 @@ impl shared::AccessFilterIndexFamily for EdgeIndexFamily {
 
     fn intersection_source(sources: Vec<Self::Source>) -> Self::Source {
         ir::EdgeAccessSourcePlan::from_unfiltered(
-            super::super::super::sources::edge_intersection_from_sources(sources),
+            super::super::super::sources::edge_predicate_intersection_from_sources(sources),
         )
     }
 
