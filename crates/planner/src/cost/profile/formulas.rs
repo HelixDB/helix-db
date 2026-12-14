@@ -183,12 +183,6 @@ impl StorageCostProfile {
             .serial(self.explicit_sort(rows))
     }
 
-    /// Cost an equality-index lookup over an estimated result count.
-    pub fn equality_index_lookup(&self, estimated_rows: EstimatedRows) -> CostVector {
-        self.bitmap_equality_lookup(estimated_rows)
-            .serial(self.secondary_row_materialization(estimated_rows))
-    }
-
     /// Cost one V4 non-unique equality bitmap point read and decode.
     pub fn bitmap_equality_lookup(&self, estimated_rows: EstimatedRows) -> CostVector {
         let rows = estimated_rows.as_rows();

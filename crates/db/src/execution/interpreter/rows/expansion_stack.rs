@@ -176,14 +176,6 @@ impl<'a> ExpansionStack<'a> {
     {
         let steps = &plan.steps;
         assert!(completed <= steps.len());
-        assert!(steps[completed..].iter().all(|step| matches!(
-            step,
-            r::MatchStep::Scan(_)
-                | r::MatchStep::Expand { .. }
-                | r::MatchStep::HashJoin { .. }
-                | r::MatchStep::IndexLookup(_)
-                | r::MatchStep::ScanRelationship { .. }
-        )));
         let capacity = steps.len() - completed + 1;
         let memory = budget.reserve(
             size_of::<Self>().saturating_add(capacity.saturating_mul(size_of::<Frame<'_>>())),

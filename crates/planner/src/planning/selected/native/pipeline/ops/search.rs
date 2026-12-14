@@ -31,7 +31,7 @@ pub(super) fn pipeline_op_from_ast<'a>(
                 index,
                 query_text,
                 k,
-            } = search.plan
+            } = search
             else {
                 unreachable!("node text-search builder returned another access family")
             };
@@ -68,7 +68,7 @@ pub(super) fn pipeline_op_from_ast<'a>(
                 index,
                 query_text,
                 k,
-            } = search.plan
+            } = search
             else {
                 unreachable!("edge text-search builder returned another access family")
             };
@@ -105,7 +105,7 @@ pub(super) fn pipeline_op_from_ast<'a>(
                 index,
                 query_vector,
                 k,
-            } = search.plan
+            } = search
             else {
                 unreachable!("node vector-search builder returned another access family")
             };
@@ -142,7 +142,7 @@ pub(super) fn pipeline_op_from_ast<'a>(
                 index,
                 query_vector,
                 k,
-            } = search.plan
+            } = search
             else {
                 unreachable!("edge vector-search builder returned another access family")
             };

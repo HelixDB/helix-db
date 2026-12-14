@@ -92,9 +92,4 @@ mod tests {
         assert_eq!(json["type"], "open_url");
         assert_eq!(json["url"], "https://example.com");
     }
-
-    #[test]
-    fn chef_permission_mode_is_absent_without_test_override() {
-        assert_eq!(test_chef_permission_mode().unwrap(), None);
-    }
 }

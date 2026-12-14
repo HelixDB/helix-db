@@ -60,16 +60,6 @@ impl SelectedOptimizerProvenance {
         self.group
     }
 
-    /// Source memo expression that produced the selected alternative.
-    pub const fn source_expr(&self) -> memo::MemoExprId {
-        self.source_expr
-    }
-
-    /// Selected physical alternative ID inside the memo group.
-    pub const fn alternative(&self) -> memo::PhysicalAlternativeId {
-        self.alternative
-    }
-
     /// Child memo groups referenced by the source expression.
     pub fn source_children(&self) -> &[memo::MemoGroupId] {
         self.source_children.as_slice()

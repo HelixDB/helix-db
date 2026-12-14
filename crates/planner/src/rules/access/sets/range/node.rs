@@ -11,7 +11,7 @@ pub(super) fn simplify(plan: &ir::NodeAccessPlan) -> AccessSetPlanRewrite<ir::No
         merge::RangeIntersectionMerge::Merged(sources) => {
             AccessSetPlanRewrite::Rewritten(node_intersection_from_sources(sources))
         }
-        merge::RangeIntersectionMerge::Unchanged(_) => AccessSetPlanRewrite::NotApplicable,
+        merge::RangeIntersectionMerge::Unchanged => AccessSetPlanRewrite::NotApplicable,
     }
 }
 

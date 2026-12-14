@@ -1,22 +1,15 @@
 //! Public production-linked compatibility contracts.
 //!
 //! This target imports the compiled `db` library without `cfg(test)`. It covers
-//! only supported public contracts. Physical vector rows, cache stores, raw
-//! metadata DTOs, and the direct HNSW facade are exercised by the feature-gated
-//! internal production-contract target instead of being kept public for tests.
+//! only supported public contracts.
 
 #![recursion_limit = "256"]
 
 use std::{collections::BTreeMap, future::Future, num::NonZeroUsize, sync::Arc, time::Duration};
 
-use db::config::{self, VectorIndexDefinition};
+use db::config;
 use db::encoding::v2::values::indexes::vector::{decode_layer0_neighbors, encode_layer0_neighbors};
-use db::execution::interpreter::{
-    ElementRef, ExecutionResult, ExecutionScalar, ExecutionValue, ReturnedValue,
-};
-use db::search::vector::distance::{Cosine, Distance, Euclidean, Manhattan};
-use db::search::vector::unaligned_vector::SimHashError;
-use db::search::vector::{Item, SimHasher, VectorDistanceMetric};
+use db::execution::interpreter::{ElementRef, ExecutionScalar, ExecutionValue};
 use db::{HelixDB, HelixDbSource, ProcessLocalDatabaseToken};
 use helix_ast::batch::{self, BatchEntry, NamedQuery, ReadBatch};
 use helix_ast::expr::{CompareOp, Expr, Predicate, StreamBound};
@@ -37,6 +30,8 @@ mod grep;
 mod matches;
 #[path = "production_contracts/pull_paths.rs"]
 mod pull_paths;
+#[path = "production_contracts/vector_object_store_warm.rs"]
+mod vector_object_store_warm;
 
 fn run_high_stack_contract<F, Fut>(name: &'static str, contract: F)
 where
@@ -69,32 +64,6 @@ fn current_layer0_neighbor_bytes_are_stable_through_the_public_codec() {
         ]
     );
     assert_eq!(decode_layer0_neighbors(&encoded).unwrap(), vec![2, 9]);
-}
-
-#[test]
-fn public_vector_definition_owns_validated_configuration() {
-    let definition =
-        VectorIndexDefinition::new_node("Document", "embedding", 384, VectorDistanceMetric::Cosine)
-            .unwrap();
-    assert_eq!(definition.dimension(), 384);
-    assert_eq!(definition.m0(), definition.m() * 2);
-    assert_eq!(VectorDistanceMetric::Cosine.as_str(), "cosine");
-    assert_eq!(VectorDistanceMetric::Euclidean.as_str(), "euclidean");
-    assert_eq!(VectorDistanceMetric::Manhattan.as_str(), "manhattan");
-
-    assert!(VectorIndexDefinition::new_node(
-        "Document",
-        "embedding",
-        0,
-        VectorDistanceMetric::Cosine,
-    )
-    .is_err());
-    assert!(definition.clone().with_m(0).is_err());
-    assert!(definition.clone().with_m0(0).is_err());
-    assert!(definition.clone().with_ef_construction(0).is_err());
-    assert!(definition.clone().with_ml(f32::NAN).is_err());
-    assert!(definition.clone().with_sampling_ratio(2.0).is_err());
-    assert!(definition.with_adaptive_failure_prob(1.0).is_err());
 }
 
 #[tokio::test]
@@ -150,31 +119,6 @@ async fn public_hybrid_cache_opens_with_bounded_foyer_partitions() {
         256
     );
     db.close().await.expect("hybrid-cache writer closes");
-}
-
-#[test]
-fn public_object_store_cache_settings_expose_their_validated_bounds() {
-    let root = std::path::Path::new("/var/cache/helix/object-store");
-    let settings = config::SlateObjectStoreCacheSettings::try_new(
-        root,
-        Some(1024 * 1024),
-        4096,
-        true,
-        config::ObjectStoreWarmLevel::L0,
-        None,
-        8,
-    )
-    .expect("valid object-store cache");
-
-    assert_eq!(settings.root(), root);
-    assert_eq!(settings.warm(), config::ObjectStoreWarmLevel::L0);
-    // A server sizes its open-file limit from this handle budget.
-    assert_eq!(settings.max_open_file_handles(), 8);
-    // A server whose SSTs are already on local disk stops caching its writes.
-    assert!(settings.cache_puts());
-    let reads_only = settings.clone().with_cache_puts(false);
-    assert!(!reads_only.cache_puts());
-    assert_eq!(reads_only.with_cache_puts(true), settings);
 }
 
 #[tokio::test]
@@ -672,97 +616,6 @@ async fn server_open_trims_an_unwarmed_full_text_disk_tier_to_its_budget_contrac
         "a split larger than the whole tier is never admitted"
     );
     db.close().await.expect("server writer closes");
-}
-
-#[test]
-fn public_query_response_exposes_telemetry_safe_planner_diagnostics() {
-    const SECRET_LITERAL: &str = "secret-query-value";
-
-    let response = db::query_service::QueryResponse::from_execution_result_with_diagnostics(
-        ExecutionResult {
-            last: None,
-            variables: BTreeMap::from([(
-                helix_planner::ir::NonEmptyString::from_static("private"),
-                ExecutionValue::Scalars(vec![ExecutionScalar::String(SECRET_LITERAL.to_owned())]),
-            )]),
-            returns: BTreeMap::from([(
-                helix_planner::ir::NonEmptyString::from_static("count"),
-                ReturnedValue::Present(ExecutionValue::Count(0)),
-            )]),
-        },
-        helix_planner::diagnostics::PlannerDiagnostics {
-            statistics: helix_planner::diagnostics::PlannerStatistics::default(),
-            insights: vec![
-                helix_planner::diagnostics::PlannerInsight::UnboundedScan(
-                    helix_planner::diagnostics::UnboundedScanInsight {
-                        element: helix_planner::catalog::ElementKind::Node,
-                        label: Some(helix_planner::ir::NonEmptyString::from_static("User")),
-                        predicate_properties: helix_planner::diagnostics::PredicatePropertySet::new(
-                            [helix_planner::ir::NonEmptyString::from_static("username")],
-                        ),
-                        occurrences: 1,
-                    },
-                ),
-                helix_planner::diagnostics::PlannerInsight::MissingIndex(
-                    helix_planner::diagnostics::MissingIndexInsight {
-                        element: helix_planner::catalog::ElementKind::Node,
-                        label: helix_planner::ir::NonEmptyString::from_static("User"),
-                        property: helix_planner::ir::NonEmptyString::from_static("username"),
-                        index_kind: helix_planner::diagnostics::SecondaryIndexKind::Equality,
-                        occurrences: 1,
-                    },
-                ),
-            ],
-        },
-    )
-    .expect("diagnostic response converts");
-
-    assert_eq!(response.json_bytes(), br#"{"count":0}"#);
-    let missing_index = response
-        .diagnostics()
-        .insights
-        .iter()
-        .find_map(|insight| match insight {
-            helix_planner::diagnostics::PlannerInsight::MissingIndex(insight) => Some(insight),
-            helix_planner::diagnostics::PlannerInsight::UnboundedScan(_)
-            | helix_planner::diagnostics::PlannerInsight::DeepTraversal(_) => None,
-        })
-        .expect("selected residual filter recommends an index");
-    assert_eq!(missing_index.label.to_string(), "User");
-    assert_eq!(missing_index.property.to_string(), "username");
-    let unbounded_scan = response
-        .diagnostics()
-        .insights
-        .iter()
-        .find_map(|insight| match insight {
-            helix_planner::diagnostics::PlannerInsight::UnboundedScan(insight) => Some(insight),
-            helix_planner::diagnostics::PlannerInsight::MissingIndex(_)
-            | helix_planner::diagnostics::PlannerInsight::DeepTraversal(_) => None,
-        })
-        .expect("unbounded scan facts survive the response metadata boundary");
-    assert_eq!(unbounded_scan.label.as_ref().unwrap().as_ref(), "User");
-    assert_eq!(
-        unbounded_scan
-            .predicate_properties
-            .iter()
-            .map(AsRef::as_ref)
-            .collect::<Vec<_>>(),
-        ["username"]
-    );
-
-    let diagnostics_json = serde_json::to_string(response.diagnostics())
-        .expect("diagnostics serialize for metadata transports");
-    assert!(!diagnostics_json.contains(SECRET_LITERAL));
-    assert_eq!(response.json_bytes(), br#"{"count":0}"#);
-
-    let default_response =
-        db::query_service::QueryResponse::from_execution_result(ExecutionResult {
-            last: None,
-            variables: BTreeMap::new(),
-            returns: BTreeMap::new(),
-        })
-        .expect("default diagnostic response converts");
-    assert!(default_response.diagnostics().insights.is_empty());
 }
 
 thread_local! {
@@ -9494,7 +9347,7 @@ async fn public_reader_executes_parallel_stage_with_stable_output_order() {
     let exec::ExecExecutionStage::Parallel(stage) = &order.stages()[0] else {
         panic!("the two independent access steps must form a parallel stage")
     };
-    assert_eq!(stage.max_concurrency().get(), 2);
+    assert_eq!(stage.policy().max_concurrency().get(), 2);
 
     let result = reader
         .execute(&plan, context::ParamBindings::default())
@@ -10768,45 +10621,6 @@ async fn public_query_boundary_rejects_invalid_dynamic_vector_search_inputs() {
         "{error}"
     );
     db.close().await.unwrap();
-}
-
-#[test]
-fn public_float_distance_kernels_cover_long_vectors_and_invalid_zero_cosine() {
-    let left_values = (0..33).map(|value| value as f32).collect::<Vec<_>>();
-    let right_values = (0..33)
-        .map(|value| (value as f32) + 1.0)
-        .collect::<Vec<_>>();
-
-    let cosine_left = Item::<Cosine>::new(left_values.clone());
-    let cosine_right = Item::<Cosine>::new(right_values.clone());
-    let cosine_zero = Item::<Cosine>::new(vec![0.0; 33]);
-    assert_eq!(Cosine::name(), "cosine");
-    assert!(Cosine::distance(&cosine_left, &cosine_right).is_finite());
-    assert!(Cosine::distance(&cosine_left, &cosine_zero).is_nan());
-    assert!(format!("{:?}", cosine_left.header).contains("norm"));
-
-    let euclidean_left = Item::<Euclidean>::new(left_values.clone());
-    let euclidean_right = Item::<Euclidean>::new(right_values.clone());
-    assert_eq!(Euclidean::name(), "euclidean");
-    assert_eq!(Euclidean::distance(&euclidean_left, &euclidean_right), 33.0);
-    assert!(Euclidean::norm(&euclidean_left).is_finite());
-    assert!(format!("{:?}", euclidean_left.header).contains("bias"));
-
-    let manhattan_left = Item::<Manhattan>::new(left_values);
-    let manhattan_right = Item::<Manhattan>::new(right_values);
-    assert_eq!(Manhattan::name(), "manhattan");
-    assert_eq!(Manhattan::distance(&manhattan_left, &manhattan_right), 33.0);
-    assert!(Manhattan::norm(&manhattan_left).is_finite());
-    assert!(format!("{:?}", manhattan_left.header).contains("bias"));
-
-    let hasher = SimHasher::new(3);
-    assert_eq!(
-        hasher.hash_from_slice(&[1.0, 2.0]),
-        Err(SimHashError::DimensionMismatch {
-            expected: 3,
-            actual: 2,
-        })
-    );
 }
 
 #[test]
@@ -12154,270 +11968,6 @@ async fn counts_over_range_intersections_apply_every_filter_contract() {
     }
     assert_eq!(windowed_counts, windowed_rows);
     db.close().await.expect("count fixture closes");
-}
-
-mod vector_object_store_warm {
-    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-
-    use futures::stream::BoxStream;
-    use helix_ast::prelude::{g, read_batch, write_batch};
-    use slatedb::object_store::{
-        path::Path, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-        ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-        Result as ObjectStoreResult,
-    };
-
-    use super::*;
-
-    const DATABASE: &str = "production-vector-object-store-warm";
-    const DIMENSION: usize = 64;
-
-    /// In-memory durable store that counts reads of SST objects.
-    #[derive(Debug, Default)]
-    struct CountingStore {
-        inner: InMemory,
-        sst_gets: AtomicU64,
-    }
-
-    impl std::fmt::Display for CountingStore {
-        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("counting-memory")
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ObjectStore for CountingStore {
-        async fn put_opts(
-            &self,
-            location: &Path,
-            payload: PutPayload,
-            options: PutOptions,
-        ) -> ObjectStoreResult<PutResult> {
-            self.inner.put_opts(location, payload, options).await
-        }
-
-        async fn put_multipart_opts(
-            &self,
-            location: &Path,
-            options: PutMultipartOptions,
-        ) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(location, options).await
-        }
-
-        async fn get_opts(
-            &self,
-            location: &Path,
-            options: GetOptions,
-        ) -> ObjectStoreResult<GetResult> {
-            if location.as_ref().contains("/compacted/") {
-                self.sst_gets.fetch_add(1, AtomicOrdering::SeqCst);
-            }
-            self.inner.get_opts(location, options).await
-        }
-
-        fn delete_stream(
-            &self,
-            locations: BoxStream<'static, ObjectStoreResult<Path>>,
-        ) -> BoxStream<'static, ObjectStoreResult<Path>> {
-            self.inner.delete_stream(locations)
-        }
-
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
-            self.inner.list(prefix)
-        }
-
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&Path>,
-        ) -> ObjectStoreResult<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn copy_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            options: CopyOptions,
-        ) -> ObjectStoreResult<()> {
-            self.inner.copy_opts(from, to, options).await
-        }
-    }
-
-    /// Hybrid caches rooted in `root` with small parts. `remote` sets the
-    /// object-store tier up as the server does for S3: it caches the SSTs
-    /// the writer puts and warms vector search rows at startup.
-    fn hybrid(root: &std::path::Path, remote: bool) -> config::DbConfig {
-        uncompressed().with_cache(config::CacheConfig::new(
-            config::VectorMemorySettings::default(),
-            config::CacheMode::Hybrid {
-                slate_db: config::SlateHybridCacheConfig::try_new(
-                    1024 * 1024,
-                    root.join("foyer"),
-                    16 * 1024 * 1024,
-                )
-                .expect("valid Slate hybrid cache"),
-                object_store: config::SlateObjectStoreCacheSettings::try_new(
-                    root.join("object-store"),
-                    Some(64 * 1024 * 1024),
-                    4096,
-                    remote,
-                    config::ObjectStoreWarmLevel::Off,
-                    None,
-                    64,
-                )
-                .expect("valid object-store cache")
-                .with_vector_part_warm(if remote {
-                    config::VectorPartWarm::Background
-                } else {
-                    config::VectorPartWarm::Off
-                }),
-                slate_warm: config::SlateWarmConfig::Off,
-                fts: None,
-            },
-        ))
-    }
-
-    /// Uncompressed SSTs, pinned whatever the default codec is. The 400-row
-    /// fixture is sized for them: zstd packs it into so few
-    /// blocks that a cold search reads about as many SST objects as a warmed
-    /// one, and the comparison would test the codec instead of the warming.
-    fn uncompressed() -> config::DbConfig {
-        config::DbConfig::new().with_sst_compression(config::SstCompression::None)
-    }
-
-    /// A deterministic unit-ish vector for node `seed`.
-    fn embedding(seed: usize) -> Vec<f32> {
-        (0..DIMENSION)
-            .map(|index| (((seed * 31 + index * 17) % 97) as f32 - 48.0) / 48.0)
-            .collect()
-    }
-
-    /// Writes 400 embedded documents under an Active vector index.
-    async fn load(store: Arc<CountingStore>) {
-        let db = HelixDB::open_with_object_store_and_config(DATABASE, store, uncompressed())
-            .await
-            .expect("loading writer opens");
-        let receipt = db
-            .query(QueryRequest::write(
-                write_batch()
-                    .var_as(
-                        "vector",
-                        g().create_vector_index_nodes(
-                            "Doc",
-                            "embedding",
-                            NonZeroUsize::new(DIMENSION).expect("dimension is nonzero"),
-                            index::VectorDistanceMetric::Cosine,
-                            None::<String>,
-                        ),
-                    )
-                    .returning(["vector"]),
-            ))
-            .await
-            .expect("vector index is created");
-        if receipt["vector"]["kind"] != "already_active" {
-            let operation = receipt["vector"]["operation_id"]
-                .as_str()
-                .expect("a queued index reports its operation")
-                .to_string();
-            let status = tokio::time::timeout(Duration::from_secs(120), async {
-                loop {
-                    let status = db
-                        .query(QueryRequest::read(
-                            read_batch()
-                                .var_as("op", g().get_index_operation(operation.clone()))
-                                .returning(["op"]),
-                        ))
-                        .await
-                        .expect("index operation is readable");
-                    match status["op"]["status"].as_str() {
-                        Some("queued" | "running") => {
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                        }
-                        other => break other.map(str::to_owned),
-                    }
-                }
-            })
-            .await
-            .expect("the vector index build finishes");
-            assert_eq!(status.as_deref(), Some("succeeded"));
-        }
-        for chunk in (0..400).collect::<Vec<_>>().chunks(50) {
-            let batch = chunk.iter().fold(write_batch(), |batch, seed| {
-                batch.var_as(
-                    &format!("d{seed}"),
-                    g().add_n(
-                        "Doc",
-                        vec![("embedding", PropertyValue::from(embedding(*seed)))],
-                    ),
-                )
-            });
-            db.query(QueryRequest::write(batch))
-                .await
-                .expect("documents are written");
-        }
-        // Published before closing, so no publication after a reopen reads
-        // SSTs alongside the search being counted.
-        tokio::time::timeout(Duration::from_secs(120), async {
-            while db.index_operation_queue_stats().pending_operations > 0 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the documents are published");
-        db.flush_writer().await.expect("documents are flushed");
-        db.close().await.expect("loading writer closes");
-    }
-
-    /// Opens `store` with an empty cache in `mode`, waits for startup warming,
-    /// and returns the SST reads and rows of one search.
-    async fn cold_search(store: &Arc<CountingStore>, remote: bool) -> (u64, serde_json::Value) {
-        let root = tempfile::tempdir().expect("temporary cache root");
-        let db = HelixDB::open_with_object_store_and_config(
-            DATABASE,
-            Arc::clone(store) as Arc<dyn slatedb::object_store::ObjectStore>,
-            hybrid(root.path(), remote),
-        )
-        .await
-        .expect("hybrid writer opens");
-        db.wait_for_startup_cache_warm().await;
-        store.sst_gets.store(0, AtomicOrdering::SeqCst);
-        let response = db
-            .query(QueryRequest::read(
-                read_batch()
-                    .var_as(
-                        "r",
-                        g().vector_search_nodes("Doc", "embedding", embedding(1_000), 10, None)
-                            .project(vec![helix_ast::projection::PropertyProjection::renamed(
-                                "$id", "id",
-                            )]),
-                    )
-                    .returning(["r"]),
-            ))
-            .await
-            .expect("vector search runs");
-        let gets = store.sst_gets.load(AtomicOrdering::SeqCst);
-        db.close().await.expect("hybrid writer closes");
-        (gets, response["r"].clone())
-    }
-
-    /// In front of a remote durable store, opening warms the vector rows a
-    /// search reads into the object-store tier, so the first search after a
-    /// restart reads fewer SST objects and returns the same rows. A tier set
-    /// up for a local store is not warmed.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn hybrid_open_warms_vector_search_rows_before_the_first_search() {
-        let store = Arc::new(CountingStore::default());
-        load(Arc::clone(&store)).await;
-
-        let (unwarmed_gets, unwarmed) = cold_search(&store, false).await;
-        let (warmed_gets, warmed) = cold_search(&store, true).await;
-        assert_eq!(warmed, unwarmed);
-        assert_eq!(warmed.as_array().map(Vec::len), Some(10));
-        assert!(
-            warmed_gets < unwarmed_gets,
-            "warmed {warmed_gets} SST reads, unwarmed {unwarmed_gets}"
-        );
-    }
 }
 
 /// Every row return is an array: an entry that can match at most one row

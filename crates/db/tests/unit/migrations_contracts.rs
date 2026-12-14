@@ -133,46 +133,6 @@ fn legacy_dynamic_definition_families_preserve_identity_and_runtime_shape() {
 }
 
 #[test]
-fn legacy_catalog_rows_round_trip_definition_and_tombstone_variants() {
-    use crate::index_lifecycle::ValidatedDynamicIndexDefinition;
-
-    let definitions = [
-        ValidatedDynamicIndexDefinition::try_from(
-            config::SecondaryIndexDefinition::node_equality("Document", "score").unwrap(),
-        )
-        .unwrap(),
-        ValidatedDynamicIndexDefinition::try_from(
-            config::VectorIndexDefinition::new_edge(
-                "Document",
-                "embedding",
-                3,
-                crate::search::vector::VectorDistanceMetric::Euclidean,
-            )
-            .unwrap(),
-        )
-        .unwrap(),
-        ValidatedDynamicIndexDefinition::try_from(
-            config::TextIndexDefinition::new_node("Document", "body").unwrap(),
-        )
-        .unwrap(),
-    ];
-
-    for definition in definitions {
-        for tombstone in [false, true] {
-            let (key, value) = migration_parity_legacy_catalog_row(&definition, tombstone)
-                .expect("legacy catalog row encodes");
-            assert!(!key.is_empty());
-            let decoded: LegacyDynamicIndexCatalogEntry =
-                serde_json::from_slice(&value).expect("legacy catalog row decodes");
-            assert_eq!(
-                matches!(decoded, LegacyDynamicIndexCatalogEntry::Tombstone { .. }),
-                tombstone
-            );
-        }
-    }
-}
-
-#[test]
 fn migration_identity_mode_stage_and_resume_contracts_are_exhaustive() {
     let ids = [
         MigrationId::GraphFormatV1Rewrite,

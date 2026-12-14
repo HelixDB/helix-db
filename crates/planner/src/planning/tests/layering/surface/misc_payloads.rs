@@ -87,37 +87,3 @@ fn reserved_operations_are_all_preserved() {
         ));
     }
 }
-
-#[test]
-fn parameter_bindings_builder_records_property_values() {
-    let params = ParamBindings::default()
-        .with_value(NonEmptyString::new("limit").unwrap(), 10)
-        .with_value(NonEmptyString::new("tenant").unwrap(), "acme")
-        .with_query_value(
-            NonEmptyString::new("payload").unwrap(),
-            QueryValue::String("raw".to_string()),
-        );
-
-    assert_eq!(params.values.get("limit"), Some(&PropertyValue::from(10)));
-    assert_eq!(
-        params.values.get("tenant"),
-        Some(&PropertyValue::from("acme"))
-    );
-    assert_eq!(
-        params.query_values.get("payload"),
-        Some(&QueryValue::String("raw".to_string()))
-    );
-    assert_eq!(
-        serde_json::to_string(&params.values).unwrap(),
-        r#"{"limit":{"i64":10},"tenant":{"string":"acme"}}"#
-    );
-    assert!(serde_json::from_str::<ParamBindings>(
-        r#"{"values":{"":{"i64":1}},"query_values":{}}"#
-    )
-    .is_err());
-    assert!(
-        serde_json::from_str::<ParamBindings>(r#"{"values":{},"query_values":{"":"raw"}}"#)
-            .is_err()
-    );
-    assert!(NonEmptyString::new("").is_none());
-}

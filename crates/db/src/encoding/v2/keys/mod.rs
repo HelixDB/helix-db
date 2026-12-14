@@ -44,7 +44,7 @@ pub(crate) use indexes::{
 #[allow(unused_imports)]
 pub(crate) use lifecycle::{
     IndexEntity, IndexEntityStateKey, IndexOperationKey, IndexOperationQueueKey,
-    IndexOperationRowKey, IndexRecordKey,
+    IndexOperationRowKey,
 };
 #[cfg(test)]
 pub(crate) use managed_index::wire_fixtures;

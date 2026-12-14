@@ -204,11 +204,6 @@ impl ReplayTrace {
         &self.requests
     }
 
-    /// Consumes the trace into requests.
-    pub fn into_requests(self) -> Vec<RequestTrace> {
-        self.requests
-    }
-
     /// Validates clocks, identities, commit order, and lifecycle action order.
     pub fn validate(&self) -> Result<()> {
         if self.schema_version != TRACE_SCHEMA_VERSION {

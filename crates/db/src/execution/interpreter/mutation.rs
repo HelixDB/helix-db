@@ -1,6 +1,5 @@
 //! Graph mutation execution with transactional index-maintenance ownership.
 
-mod adjacency;
 mod contracts;
 mod edge;
 mod footprint;

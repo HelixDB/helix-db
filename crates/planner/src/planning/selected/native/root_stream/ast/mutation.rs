@@ -15,8 +15,7 @@ pub(super) fn source_mutation_root_stream_from_ast(
                 logical::RootStream::Mutation(Box::new(mutation)),
             )));
         }
-        mutation::NativeMutationRoot::InputConsuming
-        | mutation::NativeMutationRoot::NotMutation => {}
+        mutation::NativeMutationRoot::NotMutation => {}
     }
     Ok(NativeRootStream::NotRootStream)
 }

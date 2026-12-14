@@ -8,7 +8,6 @@ use crate::{error, exec, logical, physical};
 impl SelectedCascadesPlanner<'_> {
     pub(super) fn selected_count_run_root(
         &mut self,
-        _cardinality: &logical::StreamCardinality,
         count: &physical::PhysicalCountPlan,
         alternative: physical::PhysicalAlternative,
         provenance: exec::SelectedRootProvenance,

@@ -981,4 +981,25 @@ mod tests {
             .eq_value(&PropertyValue::F32Array(vec![f32::NAN])));
         assert!(!PropertyValue::F32Array(vec![1.0]).eq_value(&PropertyValue::F32Array(vec![2.0])));
     }
+
+    #[test]
+    fn regression_exact_numeric_semantics_do_not_round_i64_through_f64() {
+        let exactly_representable = PropertyValue::I64(9_007_199_254_740_992);
+        let next_integer = PropertyValue::I64(9_007_199_254_740_993);
+        let float = PropertyValue::F64(9_007_199_254_740_992.0);
+
+        assert!(exactly_representable.eq_value(&float));
+        assert!(float.eq_value(&exactly_representable));
+        assert!(!next_integer.eq_value(&float));
+        assert!(!float.eq_value(&next_integer));
+        assert_eq!(
+            exactly_representable.compare(&next_integer),
+            Some(std::cmp::Ordering::Less)
+        );
+        assert_eq!(
+            next_integer.compare(&float),
+            Some(std::cmp::Ordering::Greater)
+        );
+        assert_eq!(float.compare(&next_integer), Some(std::cmp::Ordering::Less));
+    }
 }

@@ -3,7 +3,7 @@
 use helix_ast::traversal::AstNode;
 
 use super::{NativeTerminalOp, NativeTerminalPayload, NativeTerminalRoot};
-use crate::error;
+use crate::{error, ir};
 
 pub(super) fn reserved_payload_from_ast(
     root: &AstNode,
@@ -11,45 +11,51 @@ pub(super) fn reserved_payload_from_ast(
     Ok(match root {
         AstNode::Fold { input } => NativeTerminalRoot::Terminal(NativeTerminalOp::new(
             input.as_ref(),
-            NativeTerminalPayload::Reserved(super::super::super::reserved::fold()),
+            NativeTerminalPayload::Reserved(ir::ReservedOp::Fold),
         )),
         AstNode::Unfold { input } => NativeTerminalRoot::Terminal(NativeTerminalOp::new(
             input.as_ref(),
-            NativeTerminalPayload::Reserved(super::super::super::reserved::unfold()),
+            NativeTerminalPayload::Reserved(ir::ReservedOp::Unfold),
         )),
         AstNode::Path { input } => NativeTerminalRoot::Terminal(NativeTerminalOp::new(
             input.as_ref(),
-            NativeTerminalPayload::Reserved(super::super::super::reserved::path()),
+            NativeTerminalPayload::Reserved(ir::ReservedOp::Path),
         )),
         AstNode::SimplePath { input } => NativeTerminalRoot::Terminal(NativeTerminalOp::new(
             input.as_ref(),
-            NativeTerminalPayload::Reserved(super::super::super::reserved::simple_path()),
+            NativeTerminalPayload::Reserved(ir::ReservedOp::SimplePath),
         )),
         AstNode::WithSack { input, initial } => {
             NativeTerminalRoot::Terminal(NativeTerminalOp::new(
                 input.as_ref(),
-                NativeTerminalPayload::Reserved(super::super::super::reserved::with_sack(initial)),
+                NativeTerminalPayload::Reserved(ir::ReservedOp::WithSack(initial.clone())),
             ))
         }
         AstNode::SackSet { input, property } => {
             NativeTerminalRoot::Terminal(NativeTerminalOp::new(
                 input.as_ref(),
-                NativeTerminalPayload::Reserved(super::super::super::reserved::sack_set(
-                    property.as_str(),
-                )?),
+                NativeTerminalPayload::Reserved(ir::ReservedOp::SackSet(
+                    super::super::super::names::non_empty(
+                        property.as_str(),
+                        ir::NameField::Property,
+                    )?,
+                )),
             ))
         }
         AstNode::SackAdd { input, property } => {
             NativeTerminalRoot::Terminal(NativeTerminalOp::new(
                 input.as_ref(),
-                NativeTerminalPayload::Reserved(super::super::super::reserved::sack_add(
-                    property.as_str(),
-                )?),
+                NativeTerminalPayload::Reserved(ir::ReservedOp::SackAdd(
+                    super::super::super::names::non_empty(
+                        property.as_str(),
+                        ir::NameField::Property,
+                    )?,
+                )),
             ))
         }
         AstNode::SackGet { input } => NativeTerminalRoot::Terminal(NativeTerminalOp::new(
             input.as_ref(),
-            NativeTerminalPayload::Reserved(super::super::super::reserved::sack_get()),
+            NativeTerminalPayload::Reserved(ir::ReservedOp::SackGet),
         )),
         _ => NativeTerminalRoot::NotTerminal,
     })

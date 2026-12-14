@@ -1,5 +1,5 @@
 use super::*;
-use crate::analysis::tests::allocations;
+use crate::test_support::allocations;
 
 fn bindings(count: usize) -> Vec<r::Binding> {
     (0..count)

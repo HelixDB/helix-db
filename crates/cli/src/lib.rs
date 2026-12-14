@@ -7,20 +7,20 @@ pub mod errors;
 pub(crate) mod external_tools;
 pub(crate) mod host_actions;
 pub mod image;
-pub mod local_runtime;
+pub(crate) mod local_runtime;
 pub use helix_metrics::cli as metrics_sender;
 pub mod output;
 pub(crate) mod paths;
-pub mod port;
-pub mod project;
-pub mod prompts;
+pub(crate) mod port;
+pub(crate) mod project;
+pub(crate) mod prompts;
 pub(crate) mod service_endpoints;
-pub mod setup;
+pub(crate) mod setup;
 #[cfg(test)]
 mod test_isolation;
-pub mod ts_query;
+pub(crate) mod ts_query;
 pub mod update;
-pub mod utils;
+pub(crate) mod utils;
 
 #[derive(Subcommand)]
 pub enum AuthAction {

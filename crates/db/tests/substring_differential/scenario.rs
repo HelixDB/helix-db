@@ -515,7 +515,7 @@ fn audit_atoms() -> Vec<Atom> {
 }
 
 /// The rows of a stream answer: an array, one optional scalar, or nothing.
-pub fn rows_of(answer: &Value) -> Vec<Value> {
+fn rows_of(answer: &Value) -> Vec<Value> {
     match answer {
         Value::Array(rows) => rows.clone(),
         Value::Null => Vec::new(),
@@ -818,7 +818,7 @@ fn step() -> impl Strategy<Value = Step> {
     ]
 }
 
-pub fn scenario() -> impl Strategy<Value = Scenario> {
+fn scenario() -> impl Strategy<Value = Scenario> {
     (
         any::<bool>(),
         any::<bool>(),
@@ -833,7 +833,7 @@ pub fn scenario() -> impl Strategy<Value = Scenario> {
 }
 
 /// Cases per random test: `SUBSTRING_DIFFERENTIAL_CASES`, default 8.
-pub fn cases() -> u32 {
+fn cases() -> u32 {
     std::env::var("SUBSTRING_DIFFERENTIAL_CASES")
         .ok()
         .and_then(|cases| cases.parse().ok())

@@ -16,7 +16,6 @@ mod workload;
 use serde::{Deserialize, Serialize};
 
 use crate::properties;
-use crate::{error, exec};
 
 pub use self::case::PlanningScalabilityCase;
 pub use self::shape::PlanningScalabilityShape;
@@ -65,10 +64,5 @@ impl PlanScalabilityFixture {
             batch::workload_for(self.shape, self.scale),
             thresholds::thresholds_for(self.shape, self.scale),
         )
-    }
-
-    /// Plan the fixture query.
-    pub fn plan(self) -> Result<exec::ExecutablePlan, error::PlannerError> {
-        self.case().plan()
     }
 }

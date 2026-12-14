@@ -32,26 +32,6 @@ impl PlannerMetricThresholds {
         })
     }
 
-    /// Maximum memo groups.
-    pub const fn max_memo_groups(self) -> properties::PositiveUsize {
-        self.max_memo_groups
-    }
-
-    /// Maximum memo expressions.
-    pub const fn max_memo_exprs(self) -> properties::PositiveUsize {
-        self.max_memo_exprs
-    }
-
-    /// Maximum rule fires.
-    pub const fn max_rule_fires(self) -> properties::PositiveUsize {
-        self.max_rule_fires
-    }
-
-    /// Maximum physical alternatives considered.
-    pub const fn max_alternatives_considered(self) -> properties::PositiveUsize {
-        self.max_alternatives_considered
-    }
-
     /// Check metrics against this threshold set.
     pub fn check(self, metrics: &PlannerMetrics) -> Result<(), PlannerMetricRegression> {
         [

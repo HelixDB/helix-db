@@ -17,5 +17,5 @@ pub(super) fn search_index_metadata(
         input::tenant_value_plan(tenant_value)?,
         kind,
     )?;
-    Ok(index::search_index_plan(index_id, tenant))
+    Ok(ir::SearchIndexPlan { index_id, tenant })
 }

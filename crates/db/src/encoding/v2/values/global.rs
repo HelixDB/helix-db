@@ -19,55 +19,6 @@ const DROPPED_LAYOUT_PARTITIONED: u8 = 0x02;
 /// Layout byte of a dropped secondary or text generation.
 const DROPPED_LAYOUT_KEYED_BY_GENERATION: u8 = 0x03;
 
-#[test]
-fn dropped_generation_value_rejects_family_and_layout_pairs_that_do_not_exist() {
-    let scope = crate::encoding::v2::keys::scope::DataScope::LegacyUnscoped;
-    let encoded = encode_metadata_value(&IndexV2MetadataValue::DroppedGeneration(
-        DroppedGenerationValue {
-            scope,
-            rows: DroppedGenerationRows::Secondary,
-        },
-    ));
-    // [version][0x09][scope][family][layout]
-    const FAMILY_OFFSET: usize = 3;
-    const LAYOUT_OFFSET: usize = FAMILY_OFFSET + 1;
-    let valid = [
-        (0x01, DROPPED_LAYOUT_KEYED_BY_GENERATION),
-        (0x02, DROPPED_LAYOUT_PARTITIONED),
-        (0x03, DROPPED_LAYOUT_KEYED_BY_GENERATION),
-    ];
-    for family in 0..=u8::MAX {
-        for layout in 0..=u8::MAX {
-            let mut bytes = encoded.to_vec();
-            bytes[FAMILY_OFFSET] = family;
-            bytes[LAYOUT_OFFSET] = layout;
-            assert_eq!(
-                decode_metadata_value(&bytes).is_ok(),
-                valid.contains(&(family, layout)),
-                "family {family:#04x} layout {layout:#04x}"
-            );
-        }
-    }
-    // The unpartitioned layout needs its physical id, which must be non-zero,
-    // and no layout accepts trailing bytes.
-    let mut unpartitioned = encoded.to_vec();
-    unpartitioned[FAMILY_OFFSET] = 0x02;
-    unpartitioned[LAYOUT_OFFSET] = DROPPED_LAYOUT_UNPARTITIONED;
-    assert!(decode_metadata_value(&unpartitioned).is_err());
-    unpartitioned.extend_from_slice(&0_u64.to_be_bytes());
-    assert!(decode_metadata_value(&unpartitioned).is_err());
-    let mut trailing = encoded.to_vec();
-    trailing.push(0);
-    assert!(decode_metadata_value(&trailing).is_err());
-}
-
-#[test]
-fn retired_membership_activation_value_is_not_reused() {
-    for mode in 0..=u8::MAX {
-        assert!(decode_metadata_value(&[INDEX_V2_VALUE_VERSION, 0x08, mode]).is_err());
-    }
-}
-
 pub(crate) fn encode_metadata_value(value: &IndexV2MetadataValue) -> Bytes {
     let kind = match value {
         IndexV2MetadataValue::StorageVersion(_) => 0x01,
@@ -234,4 +185,58 @@ pub(crate) fn decode_metadata_value(value: &[u8]) -> Result<IndexV2MetadataValue
     };
     decoder.finish()?;
     Ok(decoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropped_generation_value_rejects_family_and_layout_pairs_that_do_not_exist() {
+        let scope = crate::encoding::v2::keys::scope::DataScope::LegacyUnscoped;
+        let encoded = encode_metadata_value(&IndexV2MetadataValue::DroppedGeneration(
+            DroppedGenerationValue {
+                scope,
+                rows: DroppedGenerationRows::Secondary,
+            },
+        ));
+        // [version][0x09][scope][family][layout]
+        const FAMILY_OFFSET: usize = 3;
+        const LAYOUT_OFFSET: usize = FAMILY_OFFSET + 1;
+        let valid = [
+            (0x01, DROPPED_LAYOUT_KEYED_BY_GENERATION),
+            (0x02, DROPPED_LAYOUT_PARTITIONED),
+            (0x03, DROPPED_LAYOUT_KEYED_BY_GENERATION),
+        ];
+        for family in 0..=u8::MAX {
+            for layout in 0..=u8::MAX {
+                let mut bytes = encoded.to_vec();
+                bytes[FAMILY_OFFSET] = family;
+                bytes[LAYOUT_OFFSET] = layout;
+                assert_eq!(
+                    decode_metadata_value(&bytes).is_ok(),
+                    valid.contains(&(family, layout)),
+                    "family {family:#04x} layout {layout:#04x}"
+                );
+            }
+        }
+        // The unpartitioned layout needs its physical id, which must be non-zero,
+        // and no layout accepts trailing bytes.
+        let mut unpartitioned = encoded.to_vec();
+        unpartitioned[FAMILY_OFFSET] = 0x02;
+        unpartitioned[LAYOUT_OFFSET] = DROPPED_LAYOUT_UNPARTITIONED;
+        assert!(decode_metadata_value(&unpartitioned).is_err());
+        unpartitioned.extend_from_slice(&0_u64.to_be_bytes());
+        assert!(decode_metadata_value(&unpartitioned).is_err());
+        let mut trailing = encoded.to_vec();
+        trailing.push(0);
+        assert!(decode_metadata_value(&trailing).is_err());
+    }
+
+    #[test]
+    fn retired_membership_activation_value_is_not_reused() {
+        for mode in 0..=u8::MAX {
+            assert!(decode_metadata_value(&[INDEX_V2_VALUE_VERSION, 0x08, mode]).is_err());
+        }
+    }
 }

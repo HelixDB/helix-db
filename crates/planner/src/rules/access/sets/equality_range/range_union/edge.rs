@@ -15,7 +15,7 @@ pub(super) fn simplify(plan: &ir::EdgeAccessPlan) -> AccessSetPlanRewrite<ir::Ed
         removal::CoveredSourceRemoval::Removed(sources) => {
             AccessSetPlanRewrite::Rewritten(super::super::super::edge_union_from_sources(sources))
         }
-        removal::CoveredSourceRemoval::Unchanged(_) => AccessSetPlanRewrite::NotApplicable,
+        removal::CoveredSourceRemoval::Unchanged => AccessSetPlanRewrite::NotApplicable,
     }
 }
 

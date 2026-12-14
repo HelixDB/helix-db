@@ -25,7 +25,7 @@ impl shared::AccessWindowFamily for NodeWindowFamily {
     type SearchKey = catalog::NodeSearchIndexKey;
 
     fn hard_cardinality_upper_bound(source: &Self::Source) -> Option<usize> {
-        super::super::sources::node_source_hard_cardinality_upper_bound(source)
+        source.hard_cardinality_upper_bound()
     }
 
     fn empty_source() -> Self::Source {

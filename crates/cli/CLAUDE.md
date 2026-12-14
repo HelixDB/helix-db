@@ -29,15 +29,16 @@ The Rust DSL builder lives in `sdks/rust/` (a client library), not in this CLI.
 - `lib.rs` — the public crate root; defines the subcommand enums (`InitTarget`, `AddTarget`, `AuthAction`, `MetricsAction`, `WorkspaceAction`, `ProjectAction`, `ClusterAction`, `DatabaseAction`, `ServiceCredentialAction`, `CloudApiAction`), the shared `ScopeArgs` (`--workspace`/`--project`), and re-exports modules.
 - `cloud/` — `client.rs` (strict WorkOS session loading, locked refresh rotation, WFE requests, typed `fetch`, paginated `list`), `model.rs` (typed `Workspace`/`Project`/`Cluster`/`Tenant`/`Database`/`DatabaseKey`/`ServiceCredential`, unknown fields kept in `extra`), and `resolve.rs` (`Scope`: resolves optional ID/slug/name arguments via explicit arg → helix.toml `Link` → sole candidate → cliclack picker → error listing candidates).
 - `config.rs` — `helix.toml` (`HelixConfig`) load/save/validation; stable project and typed database linkage only.
-- `project.rs` — `ProjectContext::find_and_load()` walks up the tree to find `helix.toml`; resolves `.helix/<instance>` state dirs; `resolve_local_instance` picks the instance for start/stop/restart. `get_helix_cache_dir()` honors `HELIX_CACHE_DIR`.
+- `project.rs` — `ProjectContext::find_and_load()` walks up the tree to find `helix.toml`; resolves `.helix/<instance>` state dirs; `resolve_local_instance` picks the instance for start/stop/restart.
 - `local_runtime.rs` — `LocalRuntime`: Docker/Podman container lifecycle (`check_available`, `container_name` = `helix-<project>-<instance>`, pull/run/stop/restart/status/prune). Disk mode also spins up a SeaweedFS S3 container + volume + network (and removes MinIO sidecars left by older releases); memory mode is the Helix container alone. Health-checks via TCP probe.
+- `paths.rs` — Helix home and cache locations; `helix_cache_dir()` honors `HELIX_CACHE_DIR`.
 - `service_endpoints.rs` — resolves the WFE base URL from `CLOUD_AUTHORITY` or the production default.
 - `metrics_sender.rs` — `MetricsSender` + `MetricsConfig` (level Full/Basic/Off, user_id, email). Async event sender to the logs endpoint; created in `main`, `shutdown()` on exit.
-- `port.rs` — `is_port_available`, `find_available_port`, `ensure_port_available` (scans up to 100 ports).
+- `port.rs` — `is_port_available`, `ensure_port_available` (scans up to 100 ports).
 - `update.rs` — `check_for_updates` (cached 24h in `~/.helix/`), `current_version`; `commands::update` does the actual `self_update` binary swap.
 - `output/` — the output contract above: `OutputMode`/`Verbosity` (global atomic), `emit`, chrome helpers, `Operation` (an intro/outro session), `Step` (live spinner on a TTY, plain lines off one, hidden when quiet/JSON; `println`/`set_message`/`set_completion`), `report_error`/`print_error`, `table` (tables, key/values, state colouring), `json::pretty`, and `HelixTheme`.
 - `prompts.rs` — `is_interactive()` and cliclack prompts (`confirm`, `input_instance_name`, `input_port`, `select_local_disk_mode`, …).
-- `utils.rs` — `command_exists` (via `which`), `add_env_var_to_file`.
+- `utils.rs` — `command_exists` (via `which`).
 - `errors.rs` — `CliError` (message/context/caused_by/hint/candidates; `Serialize`) with cliclack-style `render()` and `from_report`; typed `ConfigError`/`ProjectError`/`PortError` that convert into it.
 
 ## Command reference

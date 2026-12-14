@@ -145,38 +145,6 @@ impl<'a> PropertyIndexKey<'a> {
         }
     }
 
-    #[inline]
-    #[cfg(test)]
-    pub(crate) fn key_prefix(&self) -> KeyPrefix {
-        match self {
-            PropertyIndexKey::Equality(_) => EqualityIndexKey::key_prefix(),
-            PropertyIndexKey::Range(_) => RangeIndexKey::key_prefix(),
-            PropertyIndexKey::EdgeEquality(_) => EdgeEqualityIndexKey::key_prefix(),
-            PropertyIndexKey::NodeLabel(_) => NodeLabelKey::key_prefix(),
-            PropertyIndexKey::EdgeLabel(_) => EdgeLabelKey::key_prefix(),
-            PropertyIndexKey::EdgeLabelNeighbor(_) => EdgeLabelNeighborKey::key_prefix(),
-            PropertyIndexKey::EdgeRange(_) => EdgeRangeIndexKey::key_prefix(),
-            PropertyIndexKey::GlobalEdgeEquality(_) => GlobalEdgeEqualityIndexKey::key_prefix(),
-            PropertyIndexKey::GlobalEdgeRange(_) => GlobalEdgeRangeIndexKey::key_prefix(),
-        }
-    }
-
-    #[inline]
-    #[cfg(test)]
-    pub(crate) fn index_prefix(&self) -> IndexPrefix {
-        match self {
-            PropertyIndexKey::Equality(_) => EqualityIndexKey::index_prefix(),
-            PropertyIndexKey::Range(key) => key.index_prefix(),
-            PropertyIndexKey::EdgeEquality(_) => EdgeEqualityIndexKey::index_prefix(),
-            PropertyIndexKey::NodeLabel(_) => NodeLabelKey::index_prefix(),
-            PropertyIndexKey::EdgeLabel(_) => EdgeLabelKey::index_prefix(),
-            PropertyIndexKey::EdgeLabelNeighbor(key) => key.index_prefix_for_key(),
-            PropertyIndexKey::EdgeRange(key) => key.index_prefix(),
-            PropertyIndexKey::GlobalEdgeEquality(_) => GlobalEdgeEqualityIndexKey::index_prefix(),
-            PropertyIndexKey::GlobalEdgeRange(key) => key.index_prefix(),
-        }
-    }
-
     pub fn parse_from_slice(slice: &'a [u8]) -> Result<Self, EncodingError> {
         let prefix = IndexPrefix::from_slice(slice)?;
         match prefix {
@@ -339,6 +307,21 @@ mod tests {
         assert_eq!(hash_property_value("value"), hash_property_value("value"));
         assert_ne!(hash_property_name("name"), hash_property_name("other"));
         assert_ne!(hash_property_value("value"), hash_property_value("other"));
+    }
+
+    #[test]
+    fn regression_property_hash_collision_fixture_is_exact() {
+        let first = crate::config::scoped_secondary_index_property("User", "property_16755");
+        let second = crate::config::scoped_secondary_index_property("User", "property_36911");
+
+        assert_eq!(first, "User\u{1f}property_16755");
+        assert_eq!(second, "User\u{1f}property_36911");
+        assert_ne!(first, second);
+        assert_eq!(
+            hash_property_name(&first),
+            hash_property_name(&second),
+            "the fixture must retain the confirmed legacy 32-bit collision"
+        );
     }
 
     #[test]
@@ -551,10 +534,9 @@ mod tests {
             global_edge_range,
         ] {
             let prefix = key.prefix();
-            assert_eq!(key.key_prefix(), KeyPrefix::PropertyIndex);
-            assert_eq!(key.index_prefix(), prefix);
             let mut encoded = Vec::with_capacity(key.encoded_len());
             key.encode_into(&mut encoded);
+            assert_eq!(encoded[0], KeyPrefix::PropertyIndex.as_u8());
             assert_eq!(IndexPrefix::from_slice(&encoded).unwrap(), prefix);
             assert_eq!(PropertyIndexKey::parse_from_slice(&encoded).unwrap(), key);
             assert_eq!(encoded.len(), key.encoded_len());

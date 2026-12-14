@@ -202,7 +202,6 @@ fn collect_rejection_preserves_state_and_grouping_does_not_add_user_depth() {
 #[test]
 fn runtime_depth_does_not_apply_the_literal_cardinality_limit() {
     let wide = r::Value::List(vec![r::Value::Null; 200_000]);
-    wide.validate_depth().unwrap();
     let error = wide.validate_shape().unwrap_err();
     assert_eq!(error.phase, r::ErrorPhase::Compile);
     depth_error(r::GroupingKey::new(wide.clone()).unwrap_err());
@@ -237,7 +236,6 @@ fn runtime_depth_does_not_apply_the_literal_cardinality_limit() {
 
 #[test]
 fn averages_use_bounded_numeric_state_without_overflowing_the_sum() {
-    use helix_planner::relational as r;
     for distinct in [false, true] {
         for (values, expected) in [
             (
@@ -331,4 +329,85 @@ fn grouped_scalar_average_shares_numeric_and_null_semantics() {
         };
         assert_eq!(evaluation.eval(&expression).unwrap(), expected);
     }
+}
+
+#[test]
+fn grouping_hashes_match_total_equality_without_rounding_integers() {
+    use std::hash::{Hash, Hasher};
+    let hash = |value: r::Value| {
+        let mut state = std::hash::DefaultHasher::new();
+        r::GroupingKey::new(value).unwrap().hash(&mut state);
+        state.finish()
+    };
+    for (a, b) in [
+        (r::Value::Integer(1), r::Value::Float(1.0)),
+        (r::Value::Integer(0), r::Value::Float(-0.0)),
+        (r::Value::Float(f64::NAN), r::Value::Float(-f64::NAN)),
+        (
+            r::Value::List(vec![r::Value::Integer(1), r::Value::Null]),
+            r::Value::List(vec![r::Value::Float(1.0), r::Value::Null]),
+        ),
+    ] {
+        assert_eq!(
+            r::GroupingKey::new(a.clone()).unwrap(),
+            r::GroupingKey::new(b.clone()).unwrap()
+        );
+        assert_eq!(hash(a), hash(b));
+    }
+    let exact = r::GroupingKey::new(r::Value::Integer(9_007_199_254_740_993)).unwrap();
+    let rounded = r::GroupingKey::new(r::Value::Float(9_007_199_254_740_992.0)).unwrap();
+    assert_ne!(exact, rounded);
+    assert_eq!(exact.value(), &r::Value::Integer(9_007_199_254_740_993));
+}
+
+#[test]
+fn incremental_aggregates_bound_distinct_state_and_keep_failed_updates_atomic() {
+    let mut count = r::Accumulator::new(r::Aggregate::Count, true);
+    for _ in 0..100_000 {
+        count.push(r::Value::Integer(7), 1, 2048).unwrap();
+    }
+    assert!(count.allocated_bytes() < 2048);
+    assert_eq!(count.finish().unwrap(), r::Value::Integer(1));
+    for (function, expected) in [
+        (r::Aggregate::Sum, r::Value::Integer(6)),
+        (r::Aggregate::Avg, r::Value::Float(2.0)),
+        (r::Aggregate::Min, r::Value::Integer(1)),
+        (r::Aggregate::Max, r::Value::Integer(3)),
+    ] {
+        let mut state = r::Accumulator::new(function, false);
+        state.push(r::Value::Null, 1, 2048).unwrap();
+        for value in [1, 2, 3] {
+            state.push(r::Value::Integer(value), 1, 2048).unwrap();
+        }
+        assert_eq!(state.finish().unwrap(), expected);
+    }
+    let mut sum = r::Accumulator::new(r::Aggregate::Sum, true);
+    sum.push(r::Value::Integer(1), 10, 2048).unwrap();
+    assert!(sum
+        .push(r::Value::String("invalid".into()), 10, 2048)
+        .is_err());
+    sum.push(r::Value::Integer(2), 10, 2048).unwrap();
+    assert_eq!(sum.finish().unwrap(), r::Value::Integer(3));
+    let mut collect = r::Accumulator::new(r::Aggregate::Collect, true);
+    collect.push(r::Value::Integer(2), 1, 2048).unwrap();
+    assert_eq!(
+        collect
+            .push(r::Value::Integer(3), 1, 2048)
+            .unwrap_err()
+            .detail,
+        "collection_limit"
+    );
+    assert_eq!(
+        collect.finish().unwrap(),
+        r::Value::List(vec![r::Value::Integer(2)])
+    );
+    let mut minimum = r::Accumulator::new(r::Aggregate::Min, false);
+    assert_eq!(
+        minimum
+            .push(r::Value::String("x".repeat(4096)), 10, 2048)
+            .unwrap_err()
+            .detail,
+        "memory_limit"
+    );
+    assert_eq!(minimum.finish().unwrap(), r::Value::Null);
 }

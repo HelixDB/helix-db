@@ -229,16 +229,6 @@ impl ActiveIndexHandle {
     pub(crate) fn matches_record(&self, scope: DataScope, record: &IndexRecordV2) -> bool {
         Self::try_from_record(scope, record).as_ref() == Some(self)
     }
-
-    /// Returns the public family for production boundary contracts.
-    #[cfg(test)]
-    pub(crate) const fn family(&self) -> crate::error::IndexFamily {
-        match self {
-            Self::Secondary { .. } => crate::error::IndexFamily::Secondary,
-            Self::Vector { .. } => crate::error::IndexFamily::Vector,
-            Self::Text { .. } | Self::Substring { .. } => crate::error::IndexFamily::Text,
-        }
-    }
 }
 
 /// Planner catalog plus exact active handles loaded for one scope.
@@ -417,7 +407,6 @@ mod tests {
         assert_eq!(handle.substring_definition(), Some(&definition));
         assert!(handle.text_definition().is_none());
         assert!(handle.secondary_definition().is_none());
-        assert_eq!(handle.family(), crate::error::IndexFamily::Text);
         assert_eq!(handle.identity(), &definition.identity());
         let planner = catalog.runtime().planner_snapshot();
         let (key, meta) = planner.substring.iter().next().unwrap();

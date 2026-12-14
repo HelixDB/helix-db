@@ -28,13 +28,15 @@ fn selected_exact_access_payloads_are_copied_without_reclassification() {
     let node_exact = ExecNodeAccessPlan::SecondarySet {
         set: node_secondary_set(&node_plan).unwrap(),
     };
-    let node_subplan = ExecutableSubplan::from_selected_executable_alternative(
+    let node_subplan = lower_alternative(
         &node_access_expr(node_plan),
         &exact_access_alternative(
             properties::ElementKind::Node,
             physical::PhysicalAccess::NodeExact(Box::new(node_exact.clone())),
         ),
         &cost::StorageCostProfile::default(),
+        ir::BatchOutputPlan::Discard,
+        ExecCondition::Always,
     )
     .unwrap();
     assert!(matches!(
@@ -52,13 +54,15 @@ fn selected_exact_access_payloads_are_copied_without_reclassification() {
         unreachable!()
     };
     let edge_exact = ExecEdgeAccessPlan::exact_equality(index.clone(), key.clone(), value.clone());
-    let edge_subplan = ExecutableSubplan::from_selected_executable_alternative(
+    let edge_subplan = lower_alternative(
         &edge_access_expr(edge_plan),
         &exact_access_alternative(
             properties::ElementKind::Edge,
             physical::PhysicalAccess::EdgeExact(Box::new(edge_exact.clone())),
         ),
         &cost::StorageCostProfile::default(),
+        ir::BatchOutputPlan::Discard,
+        ExecCondition::Always,
     )
     .unwrap();
     assert!(matches!(
@@ -80,13 +84,15 @@ fn selected_exact_access_rejects_a_payload_for_another_logical_equality() {
     let mismatched = ExecNodeAccessPlan::exact_equality(index, key, index_value("paused"));
 
     assert!(matches!(
-        ExecutableSubplan::from_selected_executable_alternative(
+        lower_alternative(
             &source,
             &exact_access_alternative(
                 properties::ElementKind::Node,
                 physical::PhysicalAccess::NodeExact(Box::new(mismatched)),
             ),
             &cost::StorageCostProfile::default(),
+            ir::BatchOutputPlan::Discard,
+            ExecCondition::Always,
         ),
         Err(ExecPlanError::UnsupportedSelectedExecutableAlternative { .. })
     ));
@@ -109,10 +115,12 @@ fn selected_executable_alternative_rejects_incompatible_source_contracts() {
     );
 
     assert!(matches!(
-        ExecutableSubplan::from_selected_executable_alternative(
+        lower_alternative(
             &source,
             &edge_alternative,
-            &cost::StorageCostProfile::default()
+            &cost::StorageCostProfile::default(),
+            ir::BatchOutputPlan::Discard,
+            ExecCondition::Always,
         ),
         Err(ExecPlanError::UnsupportedSelectedExecutableAlternative { .. })
     ));
@@ -148,18 +156,18 @@ fn selected_executable_alternative_family_contract_filters_non_executable_pairs(
         access: physical::PhysicalAccess::LabelScan,
     };
     assert_eq!(
-        selected_executable_alternative_family(&source, &source_kv),
-        Ok(SelectedExecutableAlternativeFamily::KV_SOURCE)
+        SelectedExecutableAlternativeFamily::try_classify(&source, &source_kv),
+        Ok(SelectedExecutableAlternativeFamily::KvSource)
     );
     assert_eq!(
-        selected_executable_alternative_family(&source, &source_label),
+        SelectedExecutableAlternativeFamily::try_classify(&source, &source_label),
         Err(SelectedAlternativeConstructionError::UnsupportedLogicalPhysicalPair)
     );
 
     let access_path = node_access_expr(ir::NodeAccessPlan::AllScan);
     assert_eq!(
-        selected_executable_alternative_family(&access_path, &source_label),
-        Ok(SelectedExecutableAlternativeFamily::NODE_ACCESS_PATH)
+        SelectedExecutableAlternativeFamily::try_classify(&access_path, &source_label),
+        Ok(SelectedExecutableAlternativeFamily::NodeAccessPath)
     );
     let edge_access = edge_access_expr(ir::EdgeAccessPlan::AllScan);
     let edge_physical = physical::PhysicalExpr::Access {
@@ -167,53 +175,53 @@ fn selected_executable_alternative_family_contract_filters_non_executable_pairs(
         access: physical::PhysicalAccess::LabelScan,
     };
     assert_eq!(
-        selected_executable_alternative_family(&edge_access, &edge_physical),
-        Ok(SelectedExecutableAlternativeFamily::EDGE_ACCESS_PATH)
+        SelectedExecutableAlternativeFamily::try_classify(&edge_access, &edge_physical),
+        Ok(SelectedExecutableAlternativeFamily::EdgeAccessPath)
     );
     assert_eq!(
-        selected_executable_alternative_family(
+        SelectedExecutableAlternativeFamily::try_classify(
             &logical::LogicalExpr::Pure(logical::PureLogicalOp::NoOp),
             &physical::PhysicalExpr::NoOp,
         ),
-        Ok(SelectedExecutableAlternativeFamily::NO_OP)
+        Ok(SelectedExecutableAlternativeFamily::NoOp)
     );
     assert_eq!(
-        selected_executable_alternative_family(
+        SelectedExecutableAlternativeFamily::try_classify(
             &logical::LogicalExpr::VariableSource(logical::VariableSource::new(name("seed"))),
             &physical::PhysicalExpr::Stream(physical::PhysicalStreamOp::Variable),
         ),
-        Ok(SelectedExecutableAlternativeFamily::VARIABLE_SOURCE)
+        Ok(SelectedExecutableAlternativeFamily::VariableSource)
     );
     assert_eq!(
-        selected_executable_alternative_family(
+        SelectedExecutableAlternativeFamily::try_classify(
             &node_access_filter_expr(ir::NodeAccessPlan::AllScan, predicate()),
             &physical_pipeline(),
         ),
-        Ok(SelectedExecutableAlternativeFamily::ACCESS_FILTER_PIPELINE)
+        Ok(SelectedExecutableAlternativeFamily::AccessFilterPipeline)
     );
     assert_eq!(
-        selected_executable_alternative_family(
+        SelectedExecutableAlternativeFamily::try_classify(
             &node_access_window_expr(
                 ir::NodeAccessPlan::AllScan,
                 logical::AccessWindowRange::new(1, Some(3)).unwrap(),
             ),
             &physical_pipeline(),
         ),
-        Ok(SelectedExecutableAlternativeFamily::ACCESS_WINDOW_PIPELINE)
+        Ok(SelectedExecutableAlternativeFamily::AccessWindowPipeline)
     );
     assert_eq!(
-        selected_executable_alternative_family(
+        SelectedExecutableAlternativeFamily::try_classify(
             &node_access_order_expr(ir::NodeAccessPlan::AllScan, order_keys()),
             &physical_pipeline(),
         ),
-        Ok(SelectedExecutableAlternativeFamily::ACCESS_ORDER_PIPELINE)
+        Ok(SelectedExecutableAlternativeFamily::AccessOrderPipeline)
     );
     assert_eq!(
-        selected_executable_alternative_family(
+        SelectedExecutableAlternativeFamily::try_classify(
             &node_access_distinct_expr(ir::NodeAccessPlan::AllScan),
             &physical_pipeline(),
         ),
-        Ok(SelectedExecutableAlternativeFamily::ACCESS_DISTINCT_PIPELINE)
+        Ok(SelectedExecutableAlternativeFamily::AccessDistinctPipeline)
     );
     let access_pipeline = logical::LogicalExpr::AccessPipeline(
         logical::AccessPipeline::new(
@@ -223,11 +231,11 @@ fn selected_executable_alternative_family_contract_filters_non_executable_pairs(
         .unwrap(),
     );
     assert_eq!(
-        selected_executable_alternative_family(&access_pipeline, &physical_pipeline()),
-        Ok(SelectedExecutableAlternativeFamily::ACCESS_PIPELINE)
+        SelectedExecutableAlternativeFamily::try_classify(&access_pipeline, &physical_pipeline()),
+        Ok(SelectedExecutableAlternativeFamily::AccessPipeline)
     );
     assert_eq!(
-        selected_executable_alternative_family(
+        SelectedExecutableAlternativeFamily::try_classify(
             &logical::LogicalExpr::Pure(logical::PureLogicalOp::Empty),
             &physical::PhysicalExpr::Empty
         ),
@@ -244,7 +252,7 @@ fn selected_variable_source_lowers_to_native_source_inject_step() {
         cost::StorageCostProfile::default().source_inject(),
     );
 
-    let subplan = ExecutableSubplan::from_selected_executable_alternative_with_io(
+    let subplan = lower_alternative(
         &source,
         &alternative,
         &cost::StorageCostProfile::default(),
@@ -415,7 +423,7 @@ fn selected_root_payload_barriers_lower_to_native_dag() {
             properties: ir::PropertyAssignments::default(),
         }));
     assert!(matches!(
-        ExecutableSubplan::from_selected_executable_alternative_with_io(
+        lower_alternative(
             &mutation_source,
             &mutation_alternative,
             &profile,
@@ -428,7 +436,7 @@ fn selected_root_payload_barriers_lower_to_native_dag() {
     let ddl_source =
         logical::LogicalExpr::RootIndexDdl(logical::RootIndexDdl::new(ddl_plan.clone()));
     assert!(matches!(
-        ExecutableSubplan::from_selected_executable_alternative_with_io(
+        lower_alternative(
             &ddl_source,
             &ddl_alternative,
             &profile,
@@ -444,10 +452,12 @@ fn selected_root_payload_barriers_lower_to_native_dag() {
         cost::CostVector::ZERO,
     );
     assert!(matches!(
-        ExecutableSubplan::from_selected_executable_alternative(
+        lower_alternative(
             &mutation_source,
             &incompatible,
-            &profile
+            &profile,
+            ir::BatchOutputPlan::Discard,
+            ExecCondition::Always,
         ),
         Err(ExecPlanError::UnsupportedSelectedExecutableAlternative { .. })
     ));
@@ -477,7 +487,7 @@ fn selected_root_control_flow_direct_alternatives_require_selected_wrappers() {
     );
 
     assert!(matches!(
-        ExecutableSubplan::from_selected_executable_alternative_with_io(
+        lower_alternative(
             &pipeline_source,
             &pipeline_alternative,
             &profile,
@@ -505,7 +515,7 @@ fn selected_root_control_flow_direct_alternatives_require_selected_wrappers() {
     );
 
     assert!(matches!(
-        ExecutableSubplan::from_selected_executable_alternative_with_io(
+        lower_alternative(
             &terminal_source,
             &terminal_alternative,
             &profile,
@@ -526,7 +536,7 @@ fn selected_root_control_flow_direct_alternatives_require_selected_wrappers() {
     let branch_alternative = selected_branch_alternative(&profile);
 
     assert!(matches!(
-        ExecutableSubplan::from_selected_executable_alternative_with_io(
+        lower_alternative(
             &branch_source,
             &branch_alternative,
             &profile,
@@ -548,7 +558,7 @@ fn selected_root_control_flow_direct_alternatives_require_selected_wrappers() {
     let repeat_alternative = selected_repeat_alternative(&profile);
 
     assert!(matches!(
-        ExecutableSubplan::from_selected_executable_alternative_with_io(
+        lower_alternative(
             &repeat_source,
             &repeat_alternative,
             &profile,
@@ -564,10 +574,12 @@ fn selected_root_control_flow_direct_alternatives_require_selected_wrappers() {
         cost::CostVector::ZERO,
     );
     assert!(matches!(
-        ExecutableSubplan::from_selected_executable_alternative(
+        lower_alternative(
             &branch_source,
             &wrong_control,
-            &profile
+            &profile,
+            ir::BatchOutputPlan::Discard,
+            ExecCondition::Always,
         ),
         Err(ExecPlanError::UnsupportedSelectedExecutableAlternative { .. })
     ));

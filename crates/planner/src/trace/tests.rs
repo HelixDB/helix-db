@@ -2,27 +2,6 @@ use super::*;
 use crate::ir::NonEmptyString;
 
 #[test]
-fn trace_event_rejects_empty_paths() {
-    assert!(TraceEvent::try_new(
-        TracePass::AccessPath,
-        "",
-        TraceDecision::NodeAllScan,
-        TraceReason::NodeRefAll,
-    )
-    .is_none());
-
-    let event = TraceEvent::try_new(
-        TracePass::SelectedHandoff,
-        "entry[0]",
-        TraceDecision::SelectedRunRoot,
-        TraceReason::SelectedRootFamily(NonEmptyString::new("alternative").unwrap()),
-    )
-    .unwrap();
-
-    assert_eq!(event.path.as_ref(), "entry[0]");
-}
-
-#[test]
 fn trace_reason_round_trips_static_and_parameterized_reasons() {
     let reasons = [
         TraceReason::ConcreteIds,

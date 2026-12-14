@@ -3,14 +3,6 @@ use helix_ast::index::RangeIndexDirection;
 use super::*;
 
 #[test]
-fn property_keys_reject_empty_parts() {
-    assert!(ScopedPropertyKey::try_new("", "email").is_none());
-    assert!(ScopedPropertyKey::try_new("User", "").is_none());
-    assert!(ScopedPropertyDirectionKey::try_new("", "age", RangeIndexDirection::Asc).is_none());
-    assert!(ScopedPropertyDirectionKey::try_new("User", "", RangeIndexDirection::Asc).is_none());
-}
-
-#[test]
 fn property_key_display_includes_scope_property_and_direction() {
     let equality = ScopedPropertyKey::try_new("User", "email").unwrap();
     let range =

@@ -93,46 +93,6 @@ impl KeyPrefix {
     }
 }
 
-/// High-level keyspace classification for node-id carrying backfill scans.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(test)]
-pub(crate) enum KeySpace {
-    /// Node property row.
-    NodeProperty,
-    /// Secondary property-index row.
-    PropertyIndex,
-    /// Any other keyspace prefix.
-    Other(u8),
-}
-
-#[cfg(test)]
-impl KeySpace {
-    pub(crate) const fn prefix(self) -> u8 {
-        match self {
-            Self::NodeProperty => KeyPrefix::NodeProperty.as_u8(),
-            Self::PropertyIndex => KeyPrefix::PropertyIndex.as_u8(),
-            Self::Other(prefix) => prefix,
-        }
-    }
-}
-
-/// Parse a node-id carrying key prefix used by backfill scanners.
-#[cfg(test)]
-pub(crate) fn parse_node_key(key: &[u8]) -> (KeySpace, NodeId) {
-    let key_space = match key.first().copied() {
-        Some(prefix) if prefix == KeyPrefix::NodeProperty.as_u8() => KeySpace::NodeProperty,
-        Some(prefix) if prefix == KeyPrefix::PropertyIndex.as_u8() => KeySpace::PropertyIndex,
-        Some(prefix) => KeySpace::Other(prefix),
-        None => KeySpace::Other(0),
-    };
-    let node_id = key
-        .get(PREFIX_LEN..PREFIX_LEN + ID_LEN)
-        .and_then(|bytes| bytes.try_into().ok())
-        .map(u64::from_be_bytes)
-        .unwrap_or_default();
-    (key_space, node_id)
-}
-
 /// Tenant-owned logical data key variants, without data scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[repr(u8)]
@@ -166,38 +126,6 @@ pub(crate) enum DataKeyKind<'a> {
 }
 
 impl<'a> DataKeyKind<'a> {
-    #[inline]
-    #[cfg(test)]
-    pub(crate) fn prefix(&self) -> KeyPrefix {
-        match self {
-            DataKeyKind::Adjacency(key) => key.into(),
-            DataKeyKind::EdgePropertyPair(key) => key.into(),
-            DataKeyKind::EdgePropertyById(key) => key.into(),
-            DataKeyKind::NodeProperty(key) => key.into(),
-            DataKeyKind::PropertyIndex(_) => KeyPrefix::PropertyIndex,
-            DataKeyKind::EdgeEndpoints(key) => key.into(),
-            DataKeyKind::EdgePairIndex(key) => key.into(),
-            DataKeyKind::Vector(_) => KeyPrefix::PropertyIndex,
-            DataKeyKind::IndexMetadata(key) => key.into(),
-        }
-    }
-
-    #[inline]
-    /// Number of ids in the key
-    #[cfg(test)]
-    pub(crate) const fn id_count(&self) -> usize {
-        match self {
-            DataKeyKind::EdgePropertyPair(..) | DataKeyKind::EdgePairIndex(..) => 2,
-            DataKeyKind::Adjacency(_)
-            | DataKeyKind::NodeProperty(_)
-            | DataKeyKind::EdgeEndpoints(_)
-            | DataKeyKind::EdgePropertyById(_) => 1,
-            DataKeyKind::PropertyIndex(_)
-            | DataKeyKind::Vector(_)
-            | DataKeyKind::IndexMetadata(_) => 0,
-        }
-    }
-
     #[inline]
     /// Length of the key in bytes
     fn encoded_len(&self) -> usize {
@@ -448,25 +376,6 @@ mod tests {
                 actual: 0
             })
         ));
-    }
-
-    #[test]
-    fn parse_node_key_classifies_backfill_scan_rows() {
-        let node_id = 0x0102_0304_0506_0708u64;
-        let node_key = fixed_key_bytes(KeyPrefix::NodeProperty.as_u8(), &[node_id]);
-        assert_eq!(parse_node_key(&node_key), (KeySpace::NodeProperty, node_id));
-        assert_eq!(KeySpace::NodeProperty.prefix(), 0x02);
-
-        let index_key = fixed_key_bytes(KeyPrefix::PropertyIndex.as_u8(), &[node_id]);
-        assert_eq!(
-            parse_node_key(&index_key),
-            (KeySpace::PropertyIndex, node_id)
-        );
-        assert_eq!(KeySpace::PropertyIndex.prefix(), 0x03);
-
-        assert_eq!(parse_node_key(&[0x77]), (KeySpace::Other(0x77), 0));
-        assert_eq!(KeySpace::Other(0x77).prefix(), 0x77);
-        assert_eq!(parse_node_key(&[]), (KeySpace::Other(0), 0));
     }
 
     #[test]
@@ -754,65 +663,6 @@ mod tests {
             EdgePairIndexKey::parse_from_slice(&edge_pair),
             Err(EncodingError::InvalidKey(_))
         ));
-    }
-
-    #[test]
-    fn key_variant_contracts_report_prefix_and_id_count() {
-        let equality = PropertyIndexKey::Equality(EqualityIndexKey::new([1; 4], [2; 8]));
-        let variants = [
-            (
-                DataKeyKind::Adjacency(AdjacencyKey::new(1)),
-                KeyPrefix::Adjacency,
-                1,
-            ),
-            (
-                DataKeyKind::EdgePropertyPair(EdgePropertyPairKey::new(1, 2)),
-                KeyPrefix::EdgePropertyPair,
-                2,
-            ),
-            (
-                DataKeyKind::EdgePropertyById(EdgePropertyByIdKey::new(3)),
-                KeyPrefix::EdgePropertyById,
-                1,
-            ),
-            (
-                DataKeyKind::NodeProperty(NodePropertyKey::new(4)),
-                KeyPrefix::NodeProperty,
-                1,
-            ),
-            (
-                DataKeyKind::PropertyIndex(equality),
-                KeyPrefix::PropertyIndex,
-                0,
-            ),
-            (
-                DataKeyKind::EdgeEndpoints(EdgeEndpointsKey::new(5)),
-                KeyPrefix::EdgeEndpoints,
-                1,
-            ),
-            (
-                DataKeyKind::EdgePairIndex(EdgePairIndexKey::new(6, 7)),
-                KeyPrefix::EdgePairIndex,
-                2,
-            ),
-            (
-                DataKeyKind::Vector(vector::VectorKey::IndexPrefix(
-                    vector::VectorIndexPrefixKey::new(8),
-                )),
-                KeyPrefix::PropertyIndex,
-                0,
-            ),
-            (
-                DataKeyKind::IndexMetadata(MetadataKey::new(b"catalog")),
-                KeyPrefix::Metadata,
-                0,
-            ),
-        ];
-
-        for (key, prefix, id_count) in variants {
-            assert_eq!(key.prefix(), prefix);
-            assert_eq!(key.id_count(), id_count);
-        }
     }
 
     #[test]

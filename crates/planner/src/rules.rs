@@ -38,11 +38,5 @@ fn access_path_result(access: logical::AccessPath) -> optimizer::RuleResult {
     ))
 }
 
-fn access_window_result(window: logical::AccessWindow) -> optimizer::RuleResult {
-    optimizer::RuleResult::Applied(optimizer::RuleEffect::Logical(
-        ir::AtLeast::<_, 1>::from_one(logical::LogicalExpr::AccessWindow(window)),
-    ))
-}
-
 #[cfg(test)]
 mod tests;

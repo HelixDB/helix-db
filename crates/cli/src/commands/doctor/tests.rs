@@ -129,7 +129,6 @@ fn server_urls_must_be_http_and_lose_their_trailing_slash() {
 fn container_states_map_to_pass_fail_or_skip() {
     let status = |status: &str, ports: &str| {
         Ok(Some(LocalStatus {
-            instance_name: "dev".into(),
             container_name: "helix-app-dev".into(),
             status: status.into(),
             ports: ports.into(),

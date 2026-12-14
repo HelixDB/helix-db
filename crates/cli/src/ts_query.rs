@@ -11,7 +11,6 @@
 use crate::errors::CliError;
 use crate::external_tools::{self, ExternalTool};
 use crate::output::Step;
-use crate::project::get_helix_cache_dir;
 use eyre::{Report, Result};
 use serde_json::{json, Value};
 use std::fs;
@@ -73,7 +72,7 @@ fn ensure_node() -> Result<()> {
 /// Ensure the pinned SDK is installed in a cached runtime dir, returning that dir.
 /// Installs only when missing or version-mismatched, so repeat queries are fast.
 fn ensure_sdk() -> Result<PathBuf> {
-    let cache_dir = get_helix_cache_dir()?;
+    let cache_dir = crate::paths::helix_cache_dir()?;
     fs::create_dir_all(&cache_dir)?;
     ensure_sdk_in(&cache_dir, install_source()?)
 }

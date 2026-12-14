@@ -15,7 +15,7 @@ use std::time::Instant;
 use slatedb::object_store::memory::InMemory;
 use slatedb::IsolationLevel;
 
-use super::{scale_result_id, VectorIndex};
+use super::VectorIndex;
 use crate::encoding::v2::keys::indexes::vector::{
     VectorIndexMetadataKey, VectorItemKey, VectorKey, VectorLayer0NeighborsKey,
 };
@@ -105,7 +105,7 @@ async fn seed_scale_index(entity_count: u64) -> (std::sync::Arc<slatedb::Db>, Ve
         .with_m(32)
         .with_m0(64)
         .with_ef_construction(200);
-    let simhash = SimHashCache::new(index.scale_index_id(), DIMENSION);
+    let simhash = SimHashCache::new(index.id(), DIMENSION);
 
     let mut first_entity = 1_u64;
     while first_entity <= entity_count {
@@ -119,7 +119,7 @@ async fn seed_scale_index(entity_count: u64) -> (std::sync::Arc<slatedb::Db>, Ve
                 .compute_and_cache(&txn, entity_id, &vector)
                 .expect("scale SimHash is encoded");
             let item_key = index.vector_key(VectorKey::Vector(VectorItemKey::new(
-                index.scale_index_id(),
+                index.id(),
                 order_code_from_simhash_bits(hash.bits()),
                 entity_id,
             )));
@@ -127,7 +127,7 @@ async fn seed_scale_index(entity_count: u64) -> (std::sync::Arc<slatedb::Db>, Ve
                 .expect("scale item row is staged");
 
             let neighbor_key = index.vector_key(VectorKey::Layer0Neighbors(
-                VectorLayer0NeighborsKey::new(index.scale_index_id(), entity_id),
+                VectorLayer0NeighborsKey::new(index.id(), entity_id),
             ));
             txn.put(
                 neighbor_key,
@@ -146,7 +146,7 @@ async fn seed_scale_index(entity_count: u64) -> (std::sync::Arc<slatedb::Db>, Ve
     metadata.entry_point = Some(1);
     metadata.count = entity_count;
     let metadata_key = index.vector_key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
-        index.scale_index_id(),
+        index.id(),
     )));
     metadata_txn
         .put(metadata_key, encode_metadata(&metadata))
@@ -196,7 +196,7 @@ async fn observe_scale(entity_count: u64) -> ScaleObservation {
                 let exact = exact_neighbors(*query, entity_count);
                 matched += results
                     .iter()
-                    .filter(|result| exact.contains(&scale_result_id(result)))
+                    .filter(|result| exact.contains(&result.entity_id()))
                     .count();
                 observed += RESULT_COUNT;
             }

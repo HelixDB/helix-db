@@ -196,7 +196,7 @@ async fn match_producer_drop_and_cancellation_release_parents_sources_and_frames
         for _ in 0..32 {
             let mut row = vec![r::Value::Null; plan.query().bindings().len()];
             row[0] = r::Value::Integer(1);
-            push_row(&mut input, row, limits).unwrap();
+            push_row(&mut input, row).unwrap();
         }
         let parameters = BTreeMap::new();
         let stage = BoundMatch::new(

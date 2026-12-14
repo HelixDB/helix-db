@@ -176,8 +176,6 @@ impl std::error::Error for CliError {}
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("cannot find home directory")]
-    HomeDirNotFound,
     #[error("failed to read helix.toml at {path}: {source}")]
     ReadHelixConfig {
         path: PathBuf,
@@ -275,7 +273,6 @@ pub enum PortError {
 impl ConfigError {
     pub fn to_cli_error(&self) -> CliError {
         match self {
-            ConfigError::HomeDirNotFound => CliError::new("cannot find home directory"),
             ConfigError::ReadHelixConfig { path, source } => {
                 CliError::new(format!("failed to read helix.toml at {}", path.display()))
                     .with_caused_by(source.to_string())
@@ -404,37 +401,6 @@ impl PortError {
     }
 }
 
-impl From<std::io::Error> for CliError {
-    fn from(err: std::io::Error) -> Self {
-        match err.kind() {
-            std::io::ErrorKind::NotFound => {
-                CliError::new("file or directory not found").with_caused_by(err.to_string())
-            }
-            std::io::ErrorKind::PermissionDenied => CliError::new("permission denied")
-                .with_caused_by(err.to_string())
-                .with_hint("check file permissions and try again"),
-            std::io::ErrorKind::InvalidInput => {
-                CliError::new("invalid input").with_caused_by(err.to_string())
-            }
-            _ => CliError::new("I/O operation failed").with_caused_by(err.to_string()),
-        }
-    }
-}
-
-impl From<toml::de::Error> for CliError {
-    fn from(err: toml::de::Error) -> Self {
-        CliError::new("failed to parse TOML configuration")
-            .with_caused_by(err.to_string())
-            .with_hint("check the helix.toml file for syntax errors")
-    }
-}
-
-impl From<serde_json::Error> for CliError {
-    fn from(err: serde_json::Error) -> Self {
-        CliError::new("failed to parse JSON").with_caused_by(err.to_string())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,7 +485,6 @@ mod tests {
         let path = PathBuf::from("/tmp/helix.toml");
         let parse_helix = toml::from_str::<crate::config::HelixConfig>("=").unwrap_err();
         let errors = vec![
-            ConfigError::HomeDirNotFound,
             ConfigError::ReadHelixConfig {
                 path: path.clone(),
                 source: io_error(std::io::ErrorKind::NotFound),
@@ -601,16 +566,5 @@ mod tests {
         }
         .to_cli_error();
         assert!(port.message.contains("6969-6979"));
-
-        for (kind, expected) in [
-            (std::io::ErrorKind::NotFound, "file or directory not found"),
-            (std::io::ErrorKind::PermissionDenied, "permission denied"),
-            (std::io::ErrorKind::InvalidInput, "invalid input"),
-            (std::io::ErrorKind::Other, "I/O operation failed"),
-        ] {
-            let error = CliError::from(io_error(kind));
-            assert_eq!(error.message, expected);
-            assert!(error.caused_by.is_some());
-        }
     }
 }

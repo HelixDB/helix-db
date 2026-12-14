@@ -246,8 +246,8 @@ async fn hydration_leaves_unreadable_labels_unset_and_skips_vanished_relationshi
                     id,
                 ))),
                 property::encode_properties(&[
-                    Property::new("$label", label),
-                    Property::i64("k", id as i64),
+                    property::Property::new("$label", label),
+                    property::Property::i64("k", id as i64),
                 ]),
             )
             .await
@@ -300,9 +300,9 @@ async fn returned_entities_with_unreadable_properties_fail_with_the_stored_value
                 7,
             ))),
             property::encode_properties(&[
-                Property::string("$label", "N"),
-                Property::i64("k", 1),
-                Property::new("when", P::Bytes(vec![1])),
+                property::Property::string("$label", "N"),
+                property::Property::i64("k", 1),
+                property::Property::new("when", P::Bytes(vec![1])),
             ]),
         )
         .await

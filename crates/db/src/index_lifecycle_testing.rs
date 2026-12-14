@@ -11,7 +11,7 @@
 //! };
 //!
 //! let controller = LifecycleTestController::new();
-//! assert_eq!(LifecycleTestScheduling::Explicit.as_str(), "explicit");
+//! assert_ne!(LifecycleTestScheduling::Explicit, LifecycleTestScheduling::Automatic);
 //! let _ = controller;
 //! ```
 
@@ -44,9 +44,7 @@ mod contracts;
 mod substring_rows;
 mod text_generation_rows;
 
-pub use substring_rows::{
-    expected_substring_documents, substring_index_documents, SubstringDocumentGrams,
-};
+pub(crate) use substring_rows::{expected_substring_documents, substring_index_documents};
 pub use text_generation_rows::{
     damage_text_build, damage_text_split_object, restore_text_split_object,
     text_compaction_pointer_count, text_manifest_row_counts, text_manifest_split_counts,
@@ -222,15 +220,8 @@ pub async fn run_deterministic_lifecycle_reopen_contracts() {
     contracts::run_tenant_reopen_recovery().await;
 }
 
-/// Returns every stable process-abort boundary from the production failpoint ADT.
-pub fn index_outbox_failpoint_names(
-) -> [&'static str; crate::index_lifecycle::failpoints::IndexOutboxFailpoint::ALL.len()] {
-    crate::index_lifecycle::failpoints::IndexOutboxFailpoint::ALL
-        .map(|failpoint| failpoint.as_str())
-}
-
 /// Injects one recoverable process-local error at a stable outbox boundary.
-pub fn inject_index_outbox_error_once(name: &str) -> Result<()> {
+pub(crate) fn inject_index_outbox_error_once(name: &str) -> Result<()> {
     let Some(failpoint) = crate::index_lifecycle::failpoints::IndexOutboxFailpoint::parse(name)
     else {
         return Err(HelixDbError::Config(format!(
@@ -255,7 +246,7 @@ pub fn inject_index_outbox_error_once_for_operation(
 }
 
 /// Reports whether the most recently injected one-shot error fired.
-pub fn index_outbox_error_was_triggered() -> bool {
+pub(crate) fn index_outbox_error_was_triggered() -> bool {
     crate::index_lifecycle::failpoints::was_triggered()
 }
 
@@ -269,14 +260,6 @@ pub enum LifecycleTestScheduling {
 }
 
 impl LifecycleTestScheduling {
-    /// Returns the stable report/CLI spelling.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Automatic => "automatic",
-            Self::Explicit => "explicit",
-        }
-    }
-
     const fn internal(self) -> IndexLifecycleScheduling {
         match self {
             Self::Automatic => IndexLifecycleScheduling::Configured,
@@ -315,40 +298,6 @@ pub enum LifecycleStage {
     Operation(IndexOperationStage),
 }
 
-impl LifecycleStage {
-    /// Every stable operation stage.
-    ///
-    /// Matrix-completeness tests compare generated cases with this closed list,
-    /// so adding a stage to an owning ADT requires an explicit crash policy.
-    pub fn all() -> Vec<Self> {
-        const OPERATION_STAGES: [IndexOperationStage; 22] = [
-            IndexOperationStage::Scan,
-            IndexOperationStage::ScanPartitions,
-            IndexOperationStage::CatchUp,
-            IndexOperationStage::Validate,
-            IndexOperationStage::ValidateDescriptor,
-            IndexOperationStage::ValidateLegacyPhysical,
-            IndexOperationStage::Compact,
-            IndexOperationStage::PrepareManifests,
-            IndexOperationStage::ValidateManifests,
-            IndexOperationStage::Activate,
-            IndexOperationStage::DeleteEntries,
-            IndexOperationStage::RetireCache,
-            IndexOperationStage::DeletePhysical,
-            IndexOperationStage::DeleteDeltas,
-            IndexOperationStage::DeleteMetadata,
-            IndexOperationStage::Finalize,
-            IndexOperationStage::AbortingDeleteEntries,
-            IndexOperationStage::AbortingRetireCache,
-            IndexOperationStage::AbortingDeletePhysical,
-            IndexOperationStage::AbortingDeleteDeltas,
-            IndexOperationStage::AbortingDeleteMetadata,
-            IndexOperationStage::AbortingFinalize,
-        ];
-        OPERATION_STAGES.into_iter().map(Self::Operation).collect()
-    }
-}
-
 /// Presence of one exact durable checkpoint before or after a step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleCheckpoint {
@@ -383,45 +332,10 @@ pub enum LifecycleStepOutcome {
         /// Remaining persisted delay.
         delay_millis: u64,
     },
-    /// An active request still owns this upload.
-    WaitingOnOwner,
     /// A stale discovery pointer was removed.
     StalePointerRemoved,
     /// A GC root disappeared or has no runnable phase.
     Idle,
-}
-
-/// Disposable vector planning behavior observed during one lifecycle turn.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LifecycleVectorPlanningUsage {
-    /// Typed HNSW/metadata planning executions.
-    pub planning_executions: u64,
-    /// Final exact vector writes admitted into target transactions.
-    pub planned_writes: u64,
-    /// Deprecated replay executions; must remain zero on exact-plan builds.
-    pub replay_executions: u64,
-    /// Decoded-item cache hits.
-    pub item_hits: u64,
-    /// Decoded-item cache misses, including cached absence.
-    pub item_misses: u64,
-    /// Neighbor-row cache hits.
-    pub neighbor_hits: u64,
-    /// Neighbor-row cache misses, including cached absence.
-    pub neighbor_misses: u64,
-    /// SimHash cache hits.
-    pub simhash_hits: u64,
-    /// SimHash cache misses, including cached absence.
-    pub simhash_misses: u64,
-    /// Decoded-item entries evicted by bounded LRU.
-    pub item_evictions: u64,
-    /// Neighbor rows evicted by bounded LRU.
-    pub neighbor_evictions: u64,
-    /// SimHashes evicted by bounded LRU.
-    pub simhash_evictions: u64,
-    /// Dirty neighbor rows flushed into the typed recorder.
-    pub dirty_neighbor_flushes: u64,
-    /// Peak retained session payload after enforcing the configured ceiling.
-    pub retained_payload_bytes: u64,
 }
 
 /// Actual bounded resources consumed by one committed controller turn.
@@ -451,8 +365,6 @@ pub struct LifecycleStepResourceUsage {
     pub text_manifest_page_bytes: u64,
     /// Encoded text manifest root bytes, when applicable.
     pub text_manifest_root_bytes: u64,
-    /// Vector planner/cache behavior retained only as runtime evidence.
-    pub vector_planning: LifecycleVectorPlanningUsage,
 }
 
 /// Evidence returned after one exact explicit lifecycle turn.
@@ -474,11 +386,7 @@ pub struct LifecycleStepEvidence {
 
 const OPERATION_STAGE_COUNT: usize = 22;
 const LIFECYCLE_STAGE_COUNT: usize = OPERATION_STAGE_COUNT;
-const RESOURCE_FIELD_COUNT: usize = 12;
-const VECTOR_PLANNING_FIELD_COUNT: usize = 14;
 const WORKER_TASK_KIND_COUNT: usize = 3;
-const LATENCY_BUCKET_UPPER_MICROS: [u64; 8] =
-    [100, 500, 1_000, 5_000, 10_000, 50_000, 100_000, u64::MAX];
 
 /// One non-empty automatic-worker stage-transition counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -494,24 +402,10 @@ pub struct LifecycleStageTransitionCount {
 /// Bounded aggregate metrics from an automatically scheduled writer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutomaticLifecycleMetricsSnapshot {
-    /// Total operation turns observed.
-    pub lifecycle_steps: u64,
     /// Total operation turns observed by the automatic worker.
     pub operation_steps: u64,
-    /// Saturating cumulative disposable resource counters.
-    pub resource_totals: LifecycleStepResourceUsage,
-    /// Maximum disposable resource counters from any one turn.
-    pub resource_maxima: LifecycleStepResourceUsage,
-    /// Fixed latency bucket upper bounds in microseconds.
-    pub latency_bucket_upper_micros: [u64; 8],
-    /// Saturating count in each fixed latency bucket.
-    pub latency_bucket_counts: [u64; 8],
     /// Non-zero cells from the fixed stage-transition matrix.
     pub stage_transitions: Vec<LifecycleStageTransitionCount>,
-    /// Saturating cumulative vector planning/cache counters.
-    pub vector_planning_totals: LifecycleVectorPlanningUsage,
-    /// Maximum vector planning/cache value observed in one turn.
-    pub vector_planning_maxima: LifecycleVectorPlanningUsage,
     /// Bounded dispatcher concurrency and recovery counters.
     pub worker: LifecycleWorkerMetrics,
 }
@@ -554,38 +448,10 @@ impl AutomaticLifecycleTaskKind {
     }
 }
 
-/// Bounded SlateDB state sampled by the lifecycle benchmark harness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LifecycleLsmSnapshot {
-    /// Highest sequence durably persisted by this writer.
-    pub durable_sequence: u64,
-    /// Current unsegmented L0 SST count.
-    pub l0_sst_count: u64,
-    /// Current unsegmented compacted-run count.
-    pub compacted_run_count: u64,
-    /// Current manifest version observed by this writer.
-    pub manifest_version: u64,
-}
-
-/// Runtime projection of one canonical index definition row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LifecycleDefinitionSnapshot {
-    /// Stable lifecycle state name, or `None` when no canonical row exists.
-    pub state: Option<&'static str>,
-    /// Current or last generation, or `None` when no canonical row exists.
-    pub generation: Option<u64>,
-}
-
 /// Atomic, fixed-capacity accumulator owned by one writer runtime.
 pub(crate) struct AutomaticLifecycleMetrics {
-    lifecycle_steps: AtomicU64,
     operation_steps: AtomicU64,
-    resource_totals: [AtomicU64; RESOURCE_FIELD_COUNT],
-    resource_maxima: [AtomicU64; RESOURCE_FIELD_COUNT],
-    latency_buckets: [AtomicU64; 8],
     stage_transitions: [AtomicU64; LIFECYCLE_STAGE_COUNT * LIFECYCLE_STAGE_COUNT],
-    vector_planning_totals: [AtomicU64; VECTOR_PLANNING_FIELD_COUNT],
-    vector_planning_maxima: [AtomicU64; VECTOR_PLANNING_FIELD_COUNT],
     worker_in_flight: [AtomicU64; WORKER_TASK_KIND_COUNT],
     worker_in_flight_maxima: [AtomicU64; WORKER_TASK_KIND_COUNT],
     worker_total_in_flight: AtomicU64,
@@ -613,14 +479,8 @@ impl Drop for AutomaticLifecycleTaskGuard {
 impl AutomaticLifecycleMetrics {
     pub(crate) fn new() -> Self {
         Self {
-            lifecycle_steps: AtomicU64::new(0),
             operation_steps: AtomicU64::new(0),
-            resource_totals: std::array::from_fn(|_| AtomicU64::new(0)),
-            resource_maxima: std::array::from_fn(|_| AtomicU64::new(0)),
-            latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             stage_transitions: std::array::from_fn(|_| AtomicU64::new(0)),
-            vector_planning_totals: std::array::from_fn(|_| AtomicU64::new(0)),
-            vector_planning_maxima: std::array::from_fn(|_| AtomicU64::new(0)),
             worker_in_flight: std::array::from_fn(|_| AtomicU64::new(0)),
             worker_in_flight_maxima: std::array::from_fn(|_| AtomicU64::new(0)),
             worker_total_in_flight: AtomicU64::new(0),
@@ -673,35 +533,10 @@ impl AutomaticLifecycleMetrics {
         self.observe(
             LifecycleStage::Operation(evidence.before_stage),
             LifecycleStage::Operation(evidence.after_stage),
-            evidence.resources.into(),
-            evidence.elapsed_micros,
         );
     }
 
-    fn observe(
-        &self,
-        before: LifecycleStage,
-        after: LifecycleStage,
-        resources: LifecycleStepResourceUsage,
-        elapsed_micros: u64,
-    ) {
-        saturating_atomic_add(&self.lifecycle_steps, 1);
-        for (index, value) in resource_values(resources).into_iter().enumerate() {
-            saturating_atomic_add(&self.resource_totals[index], value);
-            self.resource_maxima[index].fetch_max(value, Ordering::Relaxed);
-        }
-        for (index, value) in vector_planning_values(resources.vector_planning)
-            .into_iter()
-            .enumerate()
-        {
-            saturating_atomic_add(&self.vector_planning_totals[index], value);
-            self.vector_planning_maxima[index].fetch_max(value, Ordering::Relaxed);
-        }
-        let latency_index = LATENCY_BUCKET_UPPER_MICROS
-            .iter()
-            .position(|upper| elapsed_micros <= *upper)
-            .unwrap_or(LATENCY_BUCKET_UPPER_MICROS.len() - 1);
-        saturating_atomic_add(&self.latency_buckets[latency_index], 1);
+    fn observe(&self, before: LifecycleStage, after: LifecycleStage) {
         let before = lifecycle_stage_index(before);
         let after = lifecycle_stage_index(after);
         saturating_atomic_add(
@@ -711,16 +546,6 @@ impl AutomaticLifecycleMetrics {
     }
 
     pub(crate) fn snapshot(&self) -> AutomaticLifecycleMetricsSnapshot {
-        let totals =
-            std::array::from_fn(|index| self.resource_totals[index].load(Ordering::Relaxed));
-        let maxima =
-            std::array::from_fn(|index| self.resource_maxima[index].load(Ordering::Relaxed));
-        let latency_bucket_counts =
-            std::array::from_fn(|index| self.latency_buckets[index].load(Ordering::Relaxed));
-        let vector_planning_totals =
-            std::array::from_fn(|index| self.vector_planning_totals[index].load(Ordering::Relaxed));
-        let vector_planning_maxima =
-            std::array::from_fn(|index| self.vector_planning_maxima[index].load(Ordering::Relaxed));
         let mut stage_transitions = Vec::new();
         for before in 0..LIFECYCLE_STAGE_COUNT {
             for after in 0..LIFECYCLE_STAGE_COUNT {
@@ -736,15 +561,8 @@ impl AutomaticLifecycleMetrics {
             }
         }
         AutomaticLifecycleMetricsSnapshot {
-            lifecycle_steps: self.lifecycle_steps.load(Ordering::Relaxed),
             operation_steps: self.operation_steps.load(Ordering::Relaxed),
-            resource_totals: resource_values_to_usage(totals),
-            resource_maxima: resource_values_to_usage(maxima),
-            latency_bucket_upper_micros: LATENCY_BUCKET_UPPER_MICROS,
-            latency_bucket_counts,
             stage_transitions,
-            vector_planning_totals: vector_planning_values_to_usage(vector_planning_totals),
-            vector_planning_maxima: vector_planning_values_to_usage(vector_planning_maxima),
             worker: LifecycleWorkerMetrics {
                 max_in_flight: self.worker_max_in_flight.load(Ordering::Relaxed),
                 max_secondary_in_flight: self.worker_in_flight_maxima[0].load(Ordering::Relaxed),
@@ -763,83 +581,6 @@ fn saturating_atomic_add(value: &AtomicU64, increment: u64) {
     let _ = value.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
         Some(current.saturating_add(increment))
     });
-}
-
-fn resource_values(resources: LifecycleStepResourceUsage) -> [u64; RESOURCE_FIELD_COUNT] {
-    [
-        resources.entities,
-        resources.input_bytes,
-        resources.output_operations,
-        resources.output_bytes,
-        resources.vector_output_bytes,
-        resources.text_artifact_bytes,
-        resources.text_upload_bytes,
-        resources.text_compaction_fan_in,
-        resources.text_compaction_input_bytes,
-        resources.text_temporary_bytes,
-        resources.text_manifest_page_bytes,
-        resources.text_manifest_root_bytes,
-    ]
-}
-
-fn resource_values_to_usage(values: [u64; RESOURCE_FIELD_COUNT]) -> LifecycleStepResourceUsage {
-    LifecycleStepResourceUsage {
-        entities: values[0],
-        input_bytes: values[1],
-        output_operations: values[2],
-        output_bytes: values[3],
-        vector_output_bytes: values[4],
-        text_artifact_bytes: values[5],
-        text_upload_bytes: values[6],
-        text_compaction_fan_in: values[7],
-        text_compaction_input_bytes: values[8],
-        text_temporary_bytes: values[9],
-        text_manifest_page_bytes: values[10],
-        text_manifest_root_bytes: values[11],
-        vector_planning: LifecycleVectorPlanningUsage::default(),
-    }
-}
-
-fn vector_planning_values(
-    usage: LifecycleVectorPlanningUsage,
-) -> [u64; VECTOR_PLANNING_FIELD_COUNT] {
-    [
-        usage.planning_executions,
-        usage.planned_writes,
-        usage.replay_executions,
-        usage.item_hits,
-        usage.item_misses,
-        usage.neighbor_hits,
-        usage.neighbor_misses,
-        usage.simhash_hits,
-        usage.simhash_misses,
-        usage.item_evictions,
-        usage.neighbor_evictions,
-        usage.simhash_evictions,
-        usage.dirty_neighbor_flushes,
-        usage.retained_payload_bytes,
-    ]
-}
-
-fn vector_planning_values_to_usage(
-    values: [u64; VECTOR_PLANNING_FIELD_COUNT],
-) -> LifecycleVectorPlanningUsage {
-    LifecycleVectorPlanningUsage {
-        planning_executions: values[0],
-        planned_writes: values[1],
-        replay_executions: values[2],
-        item_hits: values[3],
-        item_misses: values[4],
-        neighbor_hits: values[5],
-        neighbor_misses: values[6],
-        simhash_hits: values[7],
-        simhash_misses: values[8],
-        item_evictions: values[9],
-        neighbor_evictions: values[10],
-        simhash_evictions: values[11],
-        dirty_neighbor_flushes: values[12],
-        retained_payload_bytes: values[13],
-    }
 }
 
 fn lifecycle_stage_index(stage: LifecycleStage) -> usize {
@@ -970,88 +711,6 @@ impl LifecycleTestController {
         Ok(ids)
     }
 
-    /// Seeds authoritative rows plus secondary build deltas in bounded transactions.
-    ///
-    /// This test-only saturation boundary must run while explicit lifecycle
-    /// scheduling is quiescent and one secondary generation is `Building`.
-    /// It uses the production secondary mutation projection for every entity,
-    /// but omits unrelated public mutation work so scale tests can measure a
-    /// pre-existing catch-up backlog independently of writer throughput.
-    pub async fn seed_secondary_build_delta_rows<F>(
-        &self,
-        db: &HelixDB,
-        scope: DataScope,
-        row_count: NonZeroU64,
-        batch_rows: NonZeroUsize,
-        properties: F,
-    ) -> Result<Range<u64>>
-    where
-        F: Fn(u64) -> Vec<Property>,
-    {
-        if db.inner.lifecycle_test_scheduling != IndexLifecycleScheduling::ExplicitOnly {
-            return Err(HelixDbError::Config(
-                "secondary backlog seeding requires explicit lifecycle scheduling".to_string(),
-            ));
-        }
-        let HelixStorage::Writer(writer) = db.storage() else {
-            return Err(HelixDbError::WriterModeRequired {
-                actual: db.mode().as_str(),
-            });
-        };
-        let ids = writer.node_ids().allocate_batch(row_count.get()).await?;
-        let batch_rows = u64::try_from(batch_rows.get()).map_err(|_| {
-            HelixDbError::Config("lifecycle seed batch rows exceed u64".to_string())
-        })?;
-        let mut batch_start = ids.start;
-        while batch_start < ids.end {
-            let batch_end = ids.end.min(batch_start.saturating_add(batch_rows));
-            let transaction = writer
-                .db()
-                .begin(slatedb::IsolationLevel::SerializableSnapshot)?;
-            let mutations =
-                crate::index_lifecycle::secondary::load_mutation_set(&transaction, scope).await?;
-            let mut staged =
-                crate::index_lifecycle::secondary::delta_ledger::StagedBuildDeltas::default();
-            for entity_id in batch_start..batch_end {
-                let properties = properties(entity_id - ids.start);
-                staged.append(
-                    crate::index_lifecycle::secondary::maintain_entity(
-                        &transaction,
-                        scope,
-                        &mutations,
-                        crate::index_lifecycle::IndexElementKind::Node,
-                        entity_id,
-                        &[],
-                        &properties,
-                    )
-                    .await?,
-                );
-                transaction.put(
-                    DataKey::Data {
-                        scope,
-                        kind: DataKeyKind::NodeProperty(NodePropertyKey::new(entity_id)),
-                    }
-                    .to_bytes(),
-                    encode_properties(&properties),
-                )?;
-                crate::index_lifecycle::label_source::testing::stage_labels(
-                    &transaction,
-                    scope,
-                    crate::index_lifecycle::IndexElementKind::Node,
-                    entity_id,
-                    &[],
-                    &properties,
-                )
-                .await;
-            }
-            let committed = transaction.commit().await;
-            db.inner.index_scope_gates.delta_ledgers().record(staged);
-            committed?;
-            batch_start = batch_end;
-        }
-        Ok(ids)
-    }
-
     /// Advances exactly one selected work item through the production driver.
     pub async fn advance(
         &self,
@@ -1138,9 +797,9 @@ impl LifecycleTestController {
 
     /// Snapshots fixed-capacity metrics recorded by the automatic worker.
     ///
-    /// The accumulator stores only atomic totals, maxima, histogram buckets,
-    /// and a fixed stage-transition matrix; its memory use does not grow with
-    /// entity or step count.
+    /// The accumulator stores only atomic counters, maxima, and a fixed
+    /// stage-transition matrix; its memory use does not grow with entity or
+    /// step count.
     pub fn automatic_metrics(&self, db: &HelixDB) -> Result<AutomaticLifecycleMetricsSnapshot> {
         if db.inner.lifecycle_test_scheduling == IndexLifecycleScheduling::ExplicitOnly {
             return Err(HelixDbError::Config(
@@ -1148,44 +807,6 @@ impl LifecycleTestController {
             ));
         }
         Ok(db.inner.lifecycle_metrics.snapshot())
-    }
-
-    /// Samples fixed-size LSM state without retaining manifest history.
-    pub fn lsm_snapshot(&self, db: &HelixDB) -> Result<LifecycleLsmSnapshot> {
-        let status = db.lifecycle_test_writer_db()?.status();
-        Ok(LifecycleLsmSnapshot {
-            durable_sequence: status.durable_seq,
-            l0_sst_count: u64::try_from(status.current_manifest.l0().len()).unwrap_or(u64::MAX),
-            compacted_run_count: u64::try_from(status.current_manifest.compacted().len())
-                .unwrap_or(u64::MAX),
-            manifest_version: status.current_manifest.id(),
-        })
-    }
-
-    /// Reads one canonical definition without retaining storage ownership.
-    pub async fn definition_snapshot(
-        &self,
-        db: &HelixDB,
-        scope: DataScope,
-        definition: &ValidatedDynamicIndexDefinition,
-    ) -> Result<LifecycleDefinitionSnapshot> {
-        let record = crate::index_lifecycle::repository::load_index_record(
-            db.lifecycle_test_writer_db()?,
-            scope,
-            &definition.identity(),
-        )
-        .await?;
-        let Some(record) = record else {
-            return Ok(LifecycleDefinitionSnapshot {
-                state: None,
-                generation: None,
-            });
-        };
-        let state = record.state();
-        Ok(LifecycleDefinitionSnapshot {
-            state: Some(state.name()),
-            generation: Some(state.generation().get()),
-        })
     }
 
     /// Rewrites one multi-split Active text manifest into two valid pages.
@@ -1933,22 +1554,6 @@ impl From<outbox::StepResourceUsage> for LifecycleStepResourceUsage {
             text_temporary_bytes: value.temporary_bytes,
             text_manifest_page_bytes: value.manifest_page_bytes,
             text_manifest_root_bytes: value.manifest_root_bytes,
-            vector_planning: LifecycleVectorPlanningUsage {
-                planning_executions: value.vector_planning.planning_executions,
-                planned_writes: value.vector_planning.planned_writes,
-                replay_executions: value.vector_planning.replay_executions,
-                item_hits: value.vector_planning.item_hits,
-                item_misses: value.vector_planning.item_misses,
-                neighbor_hits: value.vector_planning.neighbor_hits,
-                neighbor_misses: value.vector_planning.neighbor_misses,
-                simhash_hits: value.vector_planning.simhash_hits,
-                simhash_misses: value.vector_planning.simhash_misses,
-                item_evictions: value.vector_planning.item_evictions,
-                neighbor_evictions: value.vector_planning.neighbor_evictions,
-                simhash_evictions: value.vector_planning.simhash_evictions,
-                dirty_neighbor_flushes: value.vector_planning.dirty_neighbor_flushes,
-                retained_payload_bytes: value.vector_planning.retained_payload_bytes,
-            },
         }
     }
 }

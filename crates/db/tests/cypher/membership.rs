@@ -1,25 +1,11 @@
-use super::{database, run};
+use super::{create_index, database, on_large_stack, run};
 use db::cypher;
 use helix_ast::{batch, expr, index, query, traversal, value};
 use serde_json::json;
 
 #[test]
 fn wide_native_and_cypher_membership_match_an_independent_graph_model() {
-    // Match the native index lifecycle suite's stack allowance. Keep the async
-    // contract separate from runtime/stack setup so its cases stay readable.
-    std::thread::Builder::new()
-        .name("cypher-membership-contract".into())
-        .stack_size(16 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(verify_membership());
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+    on_large_stack("cypher-membership-contract", verify_membership);
 }
 
 async fn verify_membership() {
@@ -33,35 +19,7 @@ async fn verify_membership() {
     // model against both frontend and access choices.
     for indexed in [false, true] {
         if indexed {
-            let create = batch::write_batch()
-                .var_as(
-                    "operation",
-                    traversal::g().create_index_if_not_exists(index::IndexSpec::node_equality(
-                        "Membership",
-                        "key",
-                    )),
-                )
-                .returning(["operation"]);
-            let receipt = db.query(query::QueryRequest::write(create)).await.unwrap();
-            let operation = receipt["operation"]["operation_id"].as_str().unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                loop {
-                    let status_query = batch::read_batch()
-                        .var_as("status", traversal::g().get_index_operation(operation))
-                        .returning(["status"]);
-                    let status = db
-                        .query(query::QueryRequest::read(status_query))
-                        .await
-                        .unwrap();
-                    match status["status"]["status"].as_str() {
-                        Some("succeeded") => break,
-                        Some("queued" | "running") => tokio::task::yield_now().await,
-                        state => panic!("unexpected index state: {state:?}"),
-                    }
-                }
-            })
-            .await
-            .unwrap();
+            create_index(&db, index::IndexSpec::node_equality("Membership", "key")).await;
         }
         for keys in [
             Vec::new(),
@@ -152,45 +110,7 @@ async fn verify_membership() {
 
 #[test]
 fn literal_and_parameter_membership_uses_equality_indexes_with_cypher_semantics() {
-    std::thread::Builder::new()
-        .name("cypher-indexed-membership".into())
-        .stack_size(16 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(verify_indexed_membership());
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-}
-
-pub(super) async fn create_index(db: &db::HelixDB, spec: index::IndexSpec) {
-    let create = batch::write_batch()
-        .var_as("operation", traversal::g().create_index_if_not_exists(spec))
-        .returning(["operation"]);
-    let receipt = db.query(query::QueryRequest::write(create)).await.unwrap();
-    let operation = receipt["operation"]["operation_id"].as_str().unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            let status_query = batch::read_batch()
-                .var_as("status", traversal::g().get_index_operation(operation))
-                .returning(["status"]);
-            let status = db
-                .query(query::QueryRequest::read(status_query))
-                .await
-                .unwrap();
-            match status["status"]["status"].as_str() {
-                Some("succeeded") => break,
-                Some("queued" | "running") => tokio::task::yield_now().await,
-                state => panic!("unexpected index state: {state:?}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
+    on_large_stack("cypher-indexed-membership", verify_indexed_membership);
 }
 
 /// Each case runs before and after its index exists; the unindexed label scan

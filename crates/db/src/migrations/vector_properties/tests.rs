@@ -1,0 +1,531 @@
+use std::sync::Arc;
+
+use slatedb::object_store::memory::InMemory;
+use slatedb::{Db, IsolationLevel};
+
+use super::*;
+use crate::config::VectorIndexDefinition;
+use crate::encoding::keys::{EdgeEndpointsKey, EdgePropertyByIdKey, NodePropertyKey};
+use crate::encoding::v1::keys::vectors::{
+    VectorIndexMetadataKey, VectorItemKey, VectorKey, VectorSimHashKey,
+};
+use crate::encoding::v1::values::edge_endpoints::EdgeEndpointsValue;
+use crate::encoding::v1::values::vectors::simhash;
+use crate::encoding::v2::legacy::vector::metadata as legacy_metadata;
+use crate::index_lifecycle::ValidatedVectorIndexDefinition;
+use crate::search::vector::{self, Item, VectorDistanceMetric, VectorIndexConfig};
+
+async fn database(name: &str) -> Db {
+    Db::builder(name, Arc::new(InMemory::new()))
+        .with_merge_operator(Arc::new(crate::merge_operator::HelixMergeOperator::new()))
+        .build()
+        .await
+        .expect("materialization test database opens")
+}
+
+fn definition(metric: VectorDistanceMetric) -> ValidatedVectorIndexDefinition {
+    let definition: ValidatedDynamicIndexDefinition =
+        VectorIndexDefinition::new_node("Document", "embedding", 3, metric)
+            .expect("test definition is valid")
+            .try_into()
+            .expect("test definition validates for V2");
+    let ValidatedDynamicIndexDefinition::Vector(definition) = definition else {
+        unreachable!("vector definition validates as vector")
+    };
+    definition
+}
+
+fn catalog(
+    definitions: impl IntoIterator<Item = ValidatedVectorIndexDefinition>,
+) -> LegacyVectorPropertyCatalog {
+    let mut by_scope = BTreeMap::new();
+    for definition in definitions {
+        by_scope
+            .entry((
+                definition.element_kind(),
+                definition.label().as_str().to_string(),
+            ))
+            .or_insert_with(Vec::new)
+            .push(definition);
+    }
+    LegacyVectorPropertyCatalog { by_scope }
+}
+
+async fn populate_legacy_vector<D: vector::Distance>(
+    db: &Db,
+    definition: &ValidatedVectorIndexDefinition,
+    entity_id: u64,
+    value: &[f32],
+) {
+    let runtime = definition.to_runtime();
+    let physical_name =
+        search::vector_index_name(runtime.element_type(), runtime.label(), runtime.property());
+    populate_legacy_vector_named::<D>(db, definition, physical_name, entity_id, value).await;
+}
+
+async fn populate_legacy_vector_named<D: vector::Distance>(
+    db: &Db,
+    definition: &ValidatedVectorIndexDefinition,
+    physical_name: String,
+    entity_id: u64,
+    value: &[f32],
+) {
+    let physical_id = vector::index_id_from_name(&physical_name);
+    let metadata_key = Key::Data {
+        scope: DataScope::LegacyUnscoped,
+        kind: DataKeyKind::Vector(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
+            physical_id,
+        ))),
+    }
+    .to_bytes();
+    let index = VectorIndex::<D>::for_legacy_migration(physical_name, DataScope::LegacyUnscoped);
+    let create = db.begin(IsolationLevel::Snapshot).unwrap();
+    index
+        .create(
+            &create,
+            VectorIndexConfig::from_v2_definition(definition, index.name()),
+        )
+        .await
+        .unwrap();
+    create.commit().await.unwrap();
+    let insert = db.begin(IsolationLevel::Snapshot).unwrap();
+    index.insert(&insert, entity_id, value).await.unwrap();
+    insert.commit().await.unwrap();
+    let current = index.get_metadata(db).await.unwrap().unwrap();
+    db.put(
+        metadata_key,
+        Bytes::copy_from_slice(&legacy_metadata::encode_legacy_metadata_for_contract(
+            &current,
+        )),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn node_batch_restores_the_hnsw_vector_as_a_graph_property() {
+    let db = database("materialize-node-vector").await;
+    let definition = definition(VectorDistanceMetric::Cosine);
+    let entity_id = 41;
+    populate_legacy_vector::<vector::distance::Cosine>(
+        &db,
+        &definition,
+        entity_id,
+        &[1.0, 2.0, 3.0],
+    )
+    .await;
+    let property_key = Key::Data {
+        scope: DataScope::LegacyUnscoped,
+        kind: DataKeyKind::NodeProperty(NodePropertyKey::new(entity_id)),
+    }
+    .to_bytes();
+    db.put(
+        &property_key,
+        property::encode_properties(&[
+            Property::string("$label", "Document"),
+            Property::string("title", "retained"),
+        ]),
+    )
+    .await
+    .unwrap();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    let batch = materialize_node_batch(
+        &transaction,
+        DataScope::LegacyUnscoped,
+        config::MigrationTuning::default(),
+        &MigrationJob::new(
+            super::super::MigrationId::LegacyVectorPropertyMaterialization,
+            super::super::MigrationMode::BlockingStartup,
+        ),
+        &catalog([definition]),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(batch, MigrationBatch::Advanced { rows: 1, .. }));
+    transaction.commit().await.unwrap();
+
+    let properties =
+        property::decode_properties(&db.get(property_key).await.unwrap().unwrap()).unwrap();
+    assert!(properties.contains(&Property::string("title", "retained")));
+    assert!(properties.contains(&Property::f32_array("embedding", vec![1.0, 2.0, 3.0])));
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn node_batch_bounds_combined_graph_hnsw_and_staged_bytes() {
+    let db = database("materialize-node-vector-byte-bound").await;
+    let definition = definition(VectorDistanceMetric::Cosine);
+    let entity_id = 42;
+    populate_legacy_vector::<vector::distance::Cosine>(
+        &db,
+        &definition,
+        entity_id,
+        &[1.0, 2.0, 3.0],
+    )
+    .await;
+    let property_key = Key::Data {
+        scope: DataScope::LegacyUnscoped,
+        kind: DataKeyKind::NodeProperty(NodePropertyKey::new(entity_id)),
+    }
+    .to_bytes();
+    let property_value = property::encode_properties(&[
+        Property::string("$label", "Document"),
+        Property::string("title", "retained"),
+    ]);
+    db.put(&property_key, property_value.clone()).await.unwrap();
+    let job = MigrationJob::new(
+        super::super::MigrationId::LegacyVectorPropertyMaterialization,
+        super::super::MigrationMode::BlockingStartup,
+    );
+    let definitions = catalog([definition]);
+    let measurement = db.begin(IsolationLevel::Snapshot).unwrap();
+    let MigrationBatch::Advanced {
+        rows: 1,
+        source_bytes,
+        ..
+    } = materialize_node_batch(
+        &measurement,
+        DataScope::LegacyUnscoped,
+        config::MigrationTuning::default()
+            .with_batch_rows(config::MigrationBatchRows::new(1).expect("one row is positive")),
+        &job,
+        &definitions,
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("one materialized row returns its measured batch")
+    };
+    measurement.rollback();
+    assert!(
+        source_bytes > u64::try_from(property_key.len() + property_value.len()).unwrap(),
+        "the budget includes HNSW reads and the staged graph value"
+    );
+
+    let below_limit = db.begin(IsolationLevel::Snapshot).unwrap();
+    let error = materialize_node_batch(
+        &below_limit,
+        DataScope::LegacyUnscoped,
+        config::MigrationTuning::default()
+            .with_batch_rows(config::MigrationBatchRows::new(1).expect("one row is positive"))
+            .with_batch_bytes(
+                config::MigrationBatchBytes::new(
+                    usize::try_from(source_bytes - 1).expect("test bytes fit usize"),
+                )
+                .expect("measured bytes exceed one"),
+            ),
+        &job,
+        &definitions,
+    )
+    .await
+    .expect_err("one byte below the complete item must fail closed");
+    below_limit.rollback();
+    assert!(error.to_string().contains("exceeding the"));
+
+    let exact_limit = db.begin(IsolationLevel::Snapshot).unwrap();
+    let batch = materialize_node_batch(
+        &exact_limit,
+        DataScope::LegacyUnscoped,
+        config::MigrationTuning::default()
+            .with_batch_rows(config::MigrationBatchRows::new(1).expect("one row is positive"))
+            .with_batch_bytes(
+                config::MigrationBatchBytes::new(
+                    usize::try_from(source_bytes).expect("test bytes fit usize"),
+                )
+                .expect("measured bytes are positive"),
+            ),
+        &job,
+        &definitions,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        batch,
+        MigrationBatch::Advanced {
+            rows: 1,
+            source_bytes: exact,
+            ..
+        } if exact == source_bytes
+    ));
+    exact_limit.rollback();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn materialization_covers_nodes_edges_tenants_metrics_and_missing_items() {
+    let db = database("materialize-vector-contract-matrix").await;
+    let validated = |definition: VectorIndexDefinition| {
+        let definition: ValidatedDynamicIndexDefinition = definition
+            .try_into()
+            .expect("test definition validates for V2");
+        let ValidatedDynamicIndexDefinition::Vector(definition) = definition else {
+            unreachable!("vector definition validates as vector")
+        };
+        definition
+    };
+    let cosine = validated(
+        VectorIndexDefinition::new_node(
+            "Document",
+            "cosine_embedding",
+            3,
+            VectorDistanceMetric::Cosine,
+        )
+        .expect("cosine definition is valid"),
+    );
+    let euclidean = validated(
+        VectorIndexDefinition::new_node(
+            "Document",
+            "euclidean_embedding",
+            3,
+            VectorDistanceMetric::Euclidean,
+        )
+        .expect("euclidean definition is valid")
+        .with_tenant_property("tenant")
+        .expect("tenant property is valid"),
+    );
+    let manhattan = validated(
+        VectorIndexDefinition::new_edge(
+            "LINKS",
+            "manhattan_embedding",
+            3,
+            VectorDistanceMetric::Manhattan,
+        )
+        .expect("manhattan definition is valid"),
+    );
+    let node_id = 11;
+    let missing_node_id = 12;
+    let edge_id = 21;
+    populate_legacy_vector::<vector::distance::Cosine>(&db, &cosine, node_id, &[1.0, 0.0, 0.0])
+        .await;
+    let tenant = Property::string("tenant", "alpha");
+    let tenant_runtime = euclidean.to_runtime();
+    let tenant_name = search::vector_tenant_index_name(
+        tenant_runtime.element_type(),
+        tenant_runtime.label(),
+        tenant_runtime.property(),
+        tenant_runtime
+            .tenant_property()
+            .expect("fixture is tenant partitioned"),
+        &tenant.value,
+    );
+    populate_legacy_vector_named::<vector::distance::Euclidean>(
+        &db,
+        &euclidean,
+        tenant_name,
+        node_id,
+        &[2.0, 3.0, 4.0],
+    )
+    .await;
+    populate_legacy_vector::<vector::distance::Manhattan>(
+        &db,
+        &manhattan,
+        edge_id,
+        &[5.0, 6.0, 7.0],
+    )
+    .await;
+
+    let present_node_key = Key::Data {
+        scope: DataScope::LegacyUnscoped,
+        kind: DataKeyKind::NodeProperty(NodePropertyKey::new(node_id)),
+    }
+    .to_bytes();
+    db.put(
+        &present_node_key,
+        property::encode_properties(&[
+            Property::string("$label", "Document"),
+            tenant.clone(),
+            Property::string("title", "retained"),
+            Property::f32_array("cosine_embedding", vec![9.0, 9.0, 9.0]),
+            Property::f32_array("euclidean_embedding", vec![9.0, 9.0, 9.0]),
+        ]),
+    )
+    .await
+    .unwrap();
+    let missing_node_key = Key::Data {
+        scope: DataScope::LegacyUnscoped,
+        kind: DataKeyKind::NodeProperty(NodePropertyKey::new(missing_node_id)),
+    }
+    .to_bytes();
+    db.put(
+        &missing_node_key,
+        property::encode_properties(&[
+            Property::string("$label", "Document"),
+            tenant,
+            Property::f32_array("cosine_embedding", vec![8.0, 8.0, 8.0]),
+            Property::f32_array("euclidean_embedding", vec![8.0, 8.0, 8.0]),
+        ]),
+    )
+    .await
+    .unwrap();
+    db.put(
+        Key::Data {
+            scope: DataScope::LegacyUnscoped,
+            kind: DataKeyKind::EdgeEndpoints(EdgeEndpointsKey::new(edge_id)),
+        }
+        .to_bytes(),
+        EdgeEndpointsValue::new(node_id, missing_node_id).encode(),
+    )
+    .await
+    .unwrap();
+    let edge_property_key = Key::Data {
+        scope: DataScope::LegacyUnscoped,
+        kind: DataKeyKind::EdgePropertyById(EdgePropertyByIdKey::new(edge_id)),
+    }
+    .to_bytes();
+    db.put(
+        &edge_property_key,
+        property::encode_properties(&[
+            Property::string("$label", "LINKS"),
+            Property::string("title", "retained"),
+            Property::f32_array("manhattan_embedding", vec![7.0, 7.0, 7.0]),
+        ]),
+    )
+    .await
+    .unwrap();
+
+    let definitions = catalog([cosine, euclidean, manhattan]);
+    let mut job = MigrationJob::new(
+        super::super::MigrationId::LegacyVectorPropertyMaterialization,
+        super::super::MigrationMode::BlockingStartup,
+    );
+    let node_transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    let node_batch = materialize_node_batch(
+        &node_transaction,
+        DataScope::LegacyUnscoped,
+        config::MigrationTuning::default(),
+        &job,
+        &definitions,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        node_batch,
+        MigrationBatch::Advanced { rows: 2, .. }
+    ));
+    node_transaction.commit().await.unwrap();
+    super::super::advance_or_complete(&mut job);
+    let edge_transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    let edge_batch = materialize_edge_batch(
+        &edge_transaction,
+        DataScope::LegacyUnscoped,
+        config::MigrationTuning::default(),
+        &job,
+        &definitions,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        edge_batch,
+        MigrationBatch::Advanced { rows: 1, .. }
+    ));
+    edge_transaction.commit().await.unwrap();
+
+    let present =
+        property::decode_properties(&db.get(present_node_key).await.unwrap().unwrap()).unwrap();
+    assert!(present.contains(&Property::string("title", "retained")));
+    assert!(present.contains(&Property::f32_array(
+        "cosine_embedding",
+        vec![1.0, 0.0, 0.0],
+    )));
+    assert!(present.contains(&Property::f32_array(
+        "euclidean_embedding",
+        vec![2.0, 3.0, 4.0],
+    )));
+    let missing =
+        property::decode_properties(&db.get(missing_node_key).await.unwrap().unwrap()).unwrap();
+    assert!(!missing.iter().any(|property| {
+        matches!(
+            property.name.as_str(),
+            "cosine_embedding" | "euclidean_embedding"
+        )
+    }));
+    let edge =
+        property::decode_properties(&db.get(edge_property_key).await.unwrap().unwrap()).unwrap();
+    assert!(edge.contains(&Property::string("title", "retained")));
+    assert!(edge.contains(&Property::f32_array(
+        "manhattan_embedding",
+        vec![5.0, 6.0, 7.0],
+    )));
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn zero_norm_cosine_reports_the_exact_legacy_entity() {
+    let db = database("materialize-zero-cosine").await;
+    let definition = definition(VectorDistanceMetric::Cosine);
+    let runtime = definition.to_runtime();
+    let physical_name =
+        search::vector_index_name(runtime.element_type(), runtime.label(), runtime.property());
+    let physical_id = vector::index_id_from_name(&physical_name);
+    let entity_id = 73;
+    let config = VectorIndexConfig::from_v2_definition(&definition, &physical_name);
+    let bits = 0;
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    transaction
+        .put(
+            Key::Data {
+                scope: DataScope::LegacyUnscoped,
+                kind: DataKeyKind::Vector(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
+                    physical_id,
+                ))),
+            }
+            .to_bytes(),
+            Bytes::copy_from_slice(&legacy_metadata::encode_legacy_metadata_for_contract(
+                &vector::VectorIndexMetadata::new(config),
+            )),
+        )
+        .unwrap();
+    transaction
+        .put(
+            Key::Data {
+                scope: DataScope::LegacyUnscoped,
+                kind: DataKeyKind::Vector(VectorKey::SimHash(VectorSimHashKey::new(
+                    physical_id,
+                    entity_id,
+                ))),
+            }
+            .to_bytes(),
+            Bytes::copy_from_slice(&simhash::encode_simhash(bits)),
+        )
+        .unwrap();
+    transaction
+        .put(
+            Key::Data {
+                scope: DataScope::LegacyUnscoped,
+                kind: DataKeyKind::Vector(VectorKey::Vector(VectorItemKey::new(
+                    physical_id,
+                    vector::simhash::order_code_from_simhash_bits(bits),
+                    entity_id,
+                ))),
+            }
+            .to_bytes(),
+            vector::encode_item(&Item::<vector::distance::Cosine>::new(vec![0.0, 0.0, 0.0])),
+        )
+        .unwrap();
+    transaction.commit().await.unwrap();
+    let mut properties = vec![Property::string("$label", "Document")];
+    let materialization = db.begin(IsolationLevel::Snapshot).unwrap();
+
+    let error = materialize_properties(
+        &materialization,
+        DataScope::LegacyUnscoped,
+        &catalog([definition]),
+        IndexElementKind::Node,
+        entity_id,
+        &mut properties,
+    )
+    .await
+    .expect_err("zero-norm cosine must block migration");
+    assert!(matches!(
+        error,
+        HelixDbError::LegacyZeroNormCosineVector {
+            element_kind: IndexElementKind::Node,
+            ref label,
+            ref property,
+            entity_id: 73,
+        } if label == "Document" && property == "embedding"
+    ));
+    assert_eq!(properties, vec![Property::string("$label", "Document")]);
+    materialization.rollback();
+    db.close().await.unwrap();
+}

@@ -312,6 +312,81 @@ pub(crate) fn decode_entry(
     Ok(decoded)
 }
 
+/// Decoded current equality-row value containing node or edge identifiers.
+///
+/// The key family determines whether the identifiers are nodes or edges. The
+/// value deliberately retains the deployed untyped integer bitmap so existing
+/// bytes remain unchanged; callers receive it only after this codec validates
+/// the portable Roaring representation.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SecondaryEqualityValue(RoaringTreemap);
+
+impl SecondaryEqualityValue {
+    /// Preserve the built-in codec's deployed portable-prefix leniency while
+    /// retaining strict framing for membership deltas.
+    pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedBitmap<'_>, EncodingError> {
+        if bytes.starts_with(BITMAP_MEMBERSHIP_DELTA_MAGIC) {
+            return SecondaryEqualityBitmapValue::prepare(bytes);
+        }
+        PreparedBitmap::portable(bytes)
+    }
+
+    /// Encodes identifiers with the exact current portable Roaring format.
+    #[cfg(test)]
+    pub(crate) fn encode_ids(ids: &RoaringTreemap) -> Bytes {
+        let mut bytes = Vec::new();
+        ids.serialize_into(&mut bytes)
+            .expect("serializing a RoaringTreemap into memory is infallible");
+        Bytes::from(bytes)
+    }
+
+    /// Decodes the exact current portable Roaring equality-row value.
+    pub(crate) fn decode(data: &[u8]) -> Result<Self, EncodingError> {
+        if let Some(delta) = BitmapMembershipDelta::decode_if_delta(data)? {
+            return Ok(Self(delta.additions));
+        }
+        let ids = RoaringTreemap::deserialize_from(Cursor::new(data)).map_err(|error| {
+            EncodingError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Failed to decode RoaringTreemap: {error}"),
+            ))
+        })?;
+        Ok(Self(ids))
+    }
+
+    /// Releases the validated identifier set to existing search callers.
+    pub(crate) fn into_ids(self) -> RoaringTreemap {
+        self.0
+    }
+}
+
+/// Estimated retained allocation of a compressed ID bitmap. Roaring exposes
+/// array capacity but not spare run/container-vector capacity. Fresh decoded
+/// query bitmaps retain their structural preflight bound instead of shrinking
+/// their reservation to this estimate.
+pub(crate) fn retained_allocation_estimate(bitmap: &roaring::RoaringTreemap) -> usize {
+    bitmap.bitmaps().fold(
+        size_of::<roaring::RoaringTreemap>(),
+        |bytes, (_, bitmap)| {
+            let statistics = bitmap.statistics();
+            // roaring 0.11.3 reports BitmapStore::capacity() (bits) in
+            // n_bytes_bitset_containers. A portable bitset owns 65,536 bits,
+            // so derive its byte footprint from the container count instead.
+            let payload = statistics
+                .n_bytes_array_containers
+                .saturating_add(
+                    u64::from(statistics.n_bitset_containers)
+                        .saturating_mul(65536 / u64::from(u8::BITS)),
+                )
+                .saturating_add(statistics.n_bytes_run_containers);
+            bytes
+                .saturating_add(usize::try_from(payload).unwrap_or(usize::MAX))
+                .saturating_add((statistics.n_containers as usize).saturating_mul(256))
+                .saturating_add(512)
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Write;
@@ -459,71 +534,6 @@ mod tests {
             @"010500000000000000010000000000000002080000000000000003"
         );
     }
-}
-
-/// Decoded current equality-row value containing node or edge identifiers.
-///
-/// The key family determines whether the identifiers are nodes or edges. The
-/// value deliberately retains the deployed untyped integer bitmap so existing
-/// bytes remain unchanged; callers receive it only after this codec validates
-/// the portable Roaring representation.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct SecondaryEqualityValue(RoaringTreemap);
-
-impl SecondaryEqualityValue {
-    /// Preserve the built-in codec's deployed portable-prefix leniency while
-    /// retaining strict framing for membership deltas.
-    pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedBitmap<'_>, EncodingError> {
-        if bytes.starts_with(BITMAP_MEMBERSHIP_DELTA_MAGIC) {
-            return SecondaryEqualityBitmapValue::prepare(bytes);
-        }
-        PreparedBitmap::portable(bytes)
-    }
-
-    /// Encodes identifiers with the exact current portable Roaring format.
-    #[cfg(test)]
-    pub(crate) fn encode_ids(ids: &RoaringTreemap) -> Bytes {
-        let mut bytes = Vec::new();
-        ids.serialize_into(&mut bytes)
-            .expect("serializing a RoaringTreemap into memory is infallible");
-        Bytes::from(bytes)
-    }
-
-    /// Decodes the exact current portable Roaring equality-row value.
-    pub(crate) fn decode(data: &[u8]) -> Result<Self, EncodingError> {
-        if let Some(delta) = BitmapMembershipDelta::decode_if_delta(data)? {
-            return Ok(Self(delta.additions));
-        }
-        let ids = RoaringTreemap::deserialize_from(Cursor::new(data)).map_err(|error| {
-            EncodingError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("Failed to decode RoaringTreemap: {error}"),
-            ))
-        })?;
-        Ok(Self(ids))
-    }
-
-    /// Returns whether this physical equality row contains an exact entity ID.
-    #[cfg(test)]
-    pub(crate) fn contains(&self, id: u64) -> bool {
-        self.0.contains(id)
-    }
-
-    /// Returns the number of entity IDs represented by this physical row.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> u64 {
-        self.0.len()
-    }
-
-    /// Releases the validated identifier set to existing search callers.
-    pub(crate) fn into_ids(self) -> RoaringTreemap {
-        self.0
-    }
-}
-
-#[cfg(test)]
-mod deployed_row_tests {
-    use super::*;
 
     #[test]
     fn equality_value_preserves_ids_and_rejects_malformed_bytes() {
@@ -531,38 +541,7 @@ mod deployed_row_tests {
         let encoded = SecondaryEqualityValue::encode_ids(&ids);
         let decoded = SecondaryEqualityValue::decode(&encoded).unwrap();
 
-        assert_eq!(decoded.len(), 3);
-        assert!(decoded.contains(7));
-        assert!(decoded.contains(u64::from(u32::MAX) + 1));
-        assert!(!decoded.contains(8));
         assert_eq!(decoded.into_ids(), ids);
         assert!(SecondaryEqualityValue::decode(b"not a bitmap").is_err());
     }
-}
-
-/// Estimated retained allocation of a compressed ID bitmap. Roaring exposes
-/// array capacity but not spare run/container-vector capacity. Fresh decoded
-/// query bitmaps retain their structural preflight bound instead of shrinking
-/// their reservation to this estimate.
-pub(crate) fn retained_allocation_estimate(bitmap: &roaring::RoaringTreemap) -> usize {
-    bitmap.bitmaps().fold(
-        size_of::<roaring::RoaringTreemap>(),
-        |bytes, (_, bitmap)| {
-            let statistics = bitmap.statistics();
-            // roaring 0.11.3 reports BitmapStore::capacity() (bits) in
-            // n_bytes_bitset_containers. A portable bitset owns 65,536 bits,
-            // so derive its byte footprint from the container count instead.
-            let payload = statistics
-                .n_bytes_array_containers
-                .saturating_add(
-                    u64::from(statistics.n_bitset_containers)
-                        .saturating_mul(65536 / u64::from(u8::BITS)),
-                )
-                .saturating_add(statistics.n_bytes_run_containers);
-            bytes
-                .saturating_add(usize::try_from(payload).unwrap_or(usize::MAX))
-                .saturating_add((statistics.n_containers as usize).saturating_mul(256))
-                .saturating_add(512)
-        },
-    )
 }

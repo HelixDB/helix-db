@@ -10,8 +10,6 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 #[cfg(any(test, feature = "production-scale"))]
 use std::future::Future;
-#[cfg(feature = "production-scale")]
-use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(any(test, feature = "production-scale"))]
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -80,69 +78,6 @@ const BRIDGE_HOP_PENALTY_BITS: u32 = 1;
 /// Inherited rank when the discovering row has no known rank (uncorrelated).
 const BRIDGE_UNKNOWN_HAMMING: u32 = (SIMHASH_BITS / 2) as u32;
 const FILTERED_VECTOR_PAYLOAD_LIMIT: usize = MAX_RESTRICTED_RESULT_COUNT;
-
-#[cfg(feature = "production-scale")]
-static FILTERED_BEAM_PERCENT_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
-
-/// Closed benchmark-only choices for comparing the deployed restricted beam.
-#[cfg(feature = "production-scale")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RestrictedBeamScale {
-    Base,
-    OneAndHalf,
-    Double,
-}
-
-#[cfg(feature = "production-scale")]
-impl RestrictedBeamScale {
-    pub(crate) const fn percent(self) -> usize {
-        match self {
-            Self::Base => 100,
-            Self::OneAndHalf => 150,
-            Self::Double => 200,
-        }
-    }
-
-    pub(crate) const fn width(self, base_ef: usize) -> usize {
-        base_ef.saturating_mul(self.percent()) / FILTERED_BEAM_PERCENT_DENOMINATOR
-    }
-}
-
-/// Exclusive process-local override used only by production-scale benchmarks.
-#[cfg(feature = "production-scale")]
-pub(crate) struct RestrictedBeamOverrideGuard {
-    scale: RestrictedBeamScale,
-}
-
-#[cfg(feature = "production-scale")]
-impl RestrictedBeamOverrideGuard {
-    pub(crate) fn acquire(scale: RestrictedBeamScale) -> Self {
-        FILTERED_BEAM_PERCENT_OVERRIDE
-            .compare_exchange(0, scale.percent(), Ordering::AcqRel, Ordering::Acquire)
-            .expect("only one restricted beam benchmark override may be active");
-        Self { scale }
-    }
-}
-
-#[cfg(feature = "production-scale")]
-impl Drop for RestrictedBeamOverrideGuard {
-    fn drop(&mut self) {
-        FILTERED_BEAM_PERCENT_OVERRIDE
-            .compare_exchange(self.scale.percent(), 0, Ordering::AcqRel, Ordering::Acquire)
-            .expect("restricted beam benchmark guard owns the active override");
-    }
-}
-
-fn effective_filtered_beam_percent() -> usize {
-    #[cfg(feature = "production-scale")]
-    {
-        let percent = FILTERED_BEAM_PERCENT_OVERRIDE.load(Ordering::Acquire);
-        if percent > 0 {
-            return percent;
-        }
-    }
-    FILTERED_BEAM_PERCENT
-}
 
 /// Restricted-search execution selected by exact candidate cardinality and bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -767,26 +702,7 @@ impl<D: Distance> VectorIndex<D> {
             query,
             params,
             allowed,
-            effective_filtered_beam_percent(),
-        )
-        .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn search_restricted_with_beam_multiplier(
-        &self,
-        read: &(impl DbReadOps + Send + Sync),
-        query: &[f32],
-        params: &SearchParams,
-        allowed: &RestrictedVectorCandidates,
-        beam_multiplier: usize,
-    ) -> Result<(Vec<SearchResult>, RestrictedSearchStats), HelixDbError> {
-        self.search_restricted_observed_with_beam_percent(
-            read,
-            query,
-            params,
-            allowed,
-            beam_multiplier.saturating_mul(FILTERED_BEAM_PERCENT_DENOMINATOR),
+            FILTERED_BEAM_PERCENT,
         )
         .await
     }

@@ -57,11 +57,6 @@ impl MemoChildGroups {
         self.children.is_empty()
     }
 
-    /// Consume into the underlying ordered group list.
-    pub fn into_vec(self) -> Vec<MemoGroupId> {
-        self.children
-    }
-
     /// Stable compact trace summary.
     pub fn summary(&self) -> String {
         let children = self

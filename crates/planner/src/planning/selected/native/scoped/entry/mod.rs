@@ -46,7 +46,7 @@ pub(in crate::planning::selected::native) fn scoped_selectable_root_from_ast(
         family::NativeAstFamily::Terminal => recursive::terminal_root_from_ast(ctx, root, scope),
         family::NativeAstFamily::VariableSource
         | family::NativeAstFamily::IndexDdl
-        | family::NativeAstFamily::ShortestPath => native::native_only_root_from_ast(ctx, root),
+        | family::NativeAstFamily::ShortestPath => native::try_native_root_from_ast(ctx, root),
         family::NativeAstFamily::SourceMutation => {
             recursive::mutation_root_from_ast(ctx, root, scope)
         }

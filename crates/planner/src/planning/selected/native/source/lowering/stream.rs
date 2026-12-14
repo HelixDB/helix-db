@@ -111,8 +111,7 @@ impl<'a> NativeSourceAst<'a> {
                     tenant_value,
                     query_vector,
                     k,
-                )?
-                .plan,
+                )?,
             )),
             Self::NodeTextSearch {
                 label,
@@ -128,8 +127,7 @@ impl<'a> NativeSourceAst<'a> {
                     tenant_value,
                     query_text,
                     k,
-                )?
-                .plan,
+                )?,
             )),
             Self::EdgeVectorSearch {
                 label,
@@ -145,8 +143,7 @@ impl<'a> NativeSourceAst<'a> {
                     tenant_value,
                     query_vector,
                     k,
-                )?
-                .plan,
+                )?,
             )),
             Self::EdgeTextSearch {
                 label,
@@ -162,8 +159,7 @@ impl<'a> NativeSourceAst<'a> {
                     tenant_value,
                     query_text,
                     k,
-                )?
-                .plan,
+                )?,
             )),
         })
     }

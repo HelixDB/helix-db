@@ -1,5 +1,4 @@
-use super::membership::create_index;
-use super::{database, run};
+use super::{create_index, database, run};
 use helix_ast::expr::Predicate;
 use helix_ast::{batch, index, query, traversal};
 

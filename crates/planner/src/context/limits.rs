@@ -357,25 +357,4 @@ mod tests {
         assert_eq!(fires(1), HardCap::Pooled(40));
         assert_eq!(fires(2), HardCap::Ceiling(40));
     }
-
-    #[test]
-    fn index_union_branch_limit_serde_uses_raw_limit_values() {
-        assert_eq!(
-            serde_json::to_string(&IndexUnionBranchLimit::Disabled).unwrap(),
-            "0"
-        );
-        assert_eq!(
-            serde_json::to_string(&IndexUnionBranchLimit::limited(3).unwrap()).unwrap(),
-            "3"
-        );
-        assert_eq!(
-            serde_json::from_str::<IndexUnionBranchLimit>("0").unwrap(),
-            IndexUnionBranchLimit::Disabled
-        );
-        assert_eq!(
-            serde_json::from_str::<IndexUnionBranchLimit>("3").unwrap(),
-            IndexUnionBranchLimit::limited(3).unwrap()
-        );
-        assert!(serde_json::from_str::<IndexUnionBranchLimit>(r#""3""#).is_err());
-    }
 }

@@ -205,7 +205,7 @@ async fn correlated_source_owners_survive_cursor_changes_and_release_on_failure(
             for _ in 0..3 {
                 let mut row = vec![r::Value::Null; plan.query().bindings().len()];
                 row[0] = r::Value::Integer(marker);
-                push_row(&mut rows, row, limits).unwrap();
+                push_row(&mut rows, row).unwrap();
             }
             let mut cursor = BoundCursor::new(rows.finish(), ctx.row_budget()).unwrap();
             let first = stage

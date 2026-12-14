@@ -516,10 +516,6 @@ async fn composed_windows_bound_storage_reads_as_the_graph_grows() {
             optimized.resources.reads
         );
         assert!(optimized.resources.peak_memory_bytes <= 256 * 1024);
-        eprintln!(
-            "composed window at {size} nodes: optimized={:?}, materialized={:?}",
-            optimized.resources.reads, reference.resources.reads
-        );
     }
     db.close().await.unwrap();
 }

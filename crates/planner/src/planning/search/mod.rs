@@ -11,10 +11,7 @@ mod index;
 mod input;
 mod lookup;
 
-pub use access::{
-    edge_text_search, edge_vector_search, node_text_search, node_vector_search, SearchAccessPlan,
-};
-pub use index::{search_index_plan, SearchTenantInput};
+pub use access::{edge_text_search, edge_vector_search, node_text_search, node_vector_search};
 
 use crate::{error, ir};
 

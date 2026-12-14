@@ -1,6 +1,6 @@
 use super::*;
-use crate::ir;
-use crate::{context, error, logical};
+use crate::{context, error, ir, logical};
+use helix_ast::expr::Predicate;
 use helix_ast::traversal::AstNode;
 use std::num::NonZeroUsize;
 
@@ -12,18 +12,32 @@ fn source_add_node() -> AstNode {
     }
 }
 
-fn node_root() -> logical::LogicalExpr {
-    logical::LogicalExpr::AccessPath(logical::AccessPath::Node(logical::NodeAccessPath::new(
-        ir::NodeAccessSourcePlan::new(ir::NodeAccessPlan::AllScan).unwrap(),
-    )))
+fn name(value: &str) -> ir::NonEmptyString {
+    ir::NonEmptyString::new(value).unwrap()
 }
 
-fn source_mutation() -> logical::RootMutation {
-    logical::RootMutation::new(ir::MutationPlan::AddNode {
-        input: ir::MutationInput::Source,
-        label: ir::NonEmptyString::new("User").unwrap(),
-        properties: ir::PropertyAssignments::default(),
-    })
+fn access_path() -> logical::AccessPath {
+    logical::AccessPath::Node(logical::NodeAccessPath::new(
+        ir::NodeAccessSourcePlan::new(ir::NodeAccessPlan::AllScan).unwrap(),
+    ))
+}
+
+fn access_expr() -> logical::LogicalExpr {
+    logical::LogicalExpr::AccessPath(access_path())
+}
+
+fn variable_stream() -> logical::RootStream {
+    logical::RootStream::VariableSource(logical::VariableSource::new(name("seed")))
+}
+
+fn root_pipeline() -> logical::RootPipeline {
+    logical::RootPipeline::new(
+        variable_stream(),
+        ir::AtLeast::<_, 1>::from_one(logical::StreamPipelineOp::Limit {
+            count: ir::StreamBoundPlan::Literal(1),
+        }),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -78,40 +92,6 @@ fn root_stream_admits_control_flow_roots() {
 }
 
 #[test]
-fn root_stream_expr_admits_root_barrier_contracts() {
-    let mutation =
-        root_stream_from_expr(logical::LogicalExpr::RootMutation(source_mutation())).unwrap();
-    assert!(matches!(mutation, logical::RootStream::Mutation(_)));
-
-    let branch = root_stream_from_expr(logical::LogicalExpr::RootBranch(logical::RootBranch::new(
-        node_root(),
-        ir::BranchPlan::Optional(Box::new(node_root())),
-    )))
-    .unwrap();
-    assert!(matches!(branch, logical::RootStream::Branch(_)));
-
-    let repeat = root_stream_from_expr(logical::LogicalExpr::RootRepeat(logical::RootRepeat::new(
-        node_root(),
-        ir::RepeatPlan {
-            body: Box::new(node_root()),
-            stop: ir::RepeatStopPlan::MaxDepthOnly,
-            emit: ir::RepeatEmitPlan::None,
-            max_depth: NonZeroUsize::new(2).unwrap(),
-        },
-    )))
-    .unwrap();
-    assert!(matches!(repeat, logical::RootStream::Repeat(_)));
-}
-
-#[test]
-fn root_stream_expr_rejects_non_stream_logical_roots() {
-    assert!(matches!(
-        root_stream_from_expr(logical::LogicalExpr::Pure(logical::PureLogicalOp::NoOp)),
-        Err(error::PlannerError::UnsupportedCascadesPlan { .. })
-    ));
-}
-
-#[test]
 fn root_stream_keeps_source_mutation_pipelines_in_cascades_contracts() {
     let stream = root_stream_from_ast(
         &context::PlannerContext::default(),
@@ -144,5 +124,145 @@ fn root_stream_reports_non_stream_roots_explicitly() {
     assert!(matches!(
         root_stream_from_ast(&context::PlannerContext::default(), &AstNode::Context).unwrap(),
         NativeRootStream::NotRootStream
+    ));
+}
+
+#[test]
+fn root_stream_from_expr_maps_supported_stream_roots() {
+    let predicate = ir::PredicatePlan::new(Predicate::eq("active", true)).unwrap();
+    assert!(matches!(
+        root_stream_from_expr(logical::LogicalExpr::AccessPath(access_path())).unwrap(),
+        logical::RootStream::Access(logical::AccessStream::Path(_))
+    ));
+    assert!(matches!(
+        root_stream_from_expr(logical::LogicalExpr::AccessFilter(
+            logical::AccessFilter::new(access_path(), predicate),
+        ))
+        .unwrap(),
+        logical::RootStream::Access(logical::AccessStream::Filter(_))
+    ));
+    assert!(matches!(
+        root_stream_from_expr(logical::LogicalExpr::AccessWindow(
+            logical::AccessWindow::new(
+                access_path(),
+                logical::AccessWindowRange::new(0, Some(1)).unwrap(),
+            ),
+        ))
+        .unwrap(),
+        logical::RootStream::Access(logical::AccessStream::Window(_))
+    ));
+    assert!(matches!(
+        root_stream_from_expr(logical::LogicalExpr::AccessOrder(
+            logical::AccessOrder::new(
+                access_path(),
+                ir::OrderKeys::from(ir::OrderKey {
+                    property: name("age"),
+                    order: helix_ast::traversal::Order::Asc,
+                }),
+            )
+        ))
+        .unwrap(),
+        logical::RootStream::Access(logical::AccessStream::Order(_))
+    ));
+    assert!(matches!(
+        root_stream_from_expr(logical::LogicalExpr::AccessDistinct(
+            logical::AccessDistinct::new(access_path()),
+        ))
+        .unwrap(),
+        logical::RootStream::Access(logical::AccessStream::Distinct(_))
+    ));
+    assert!(matches!(
+        root_stream_from_expr(logical::LogicalExpr::AccessPipeline(
+            logical::AccessPipeline::new(
+                access_path(),
+                ir::AtLeast::<_, 1>::from_one(logical::StreamPipelineOp::Limit {
+                    count: ir::StreamBoundPlan::Literal(1),
+                }),
+            )
+            .unwrap(),
+        ))
+        .unwrap(),
+        logical::RootStream::Access(logical::AccessStream::Pipeline(_))
+    ));
+    assert!(matches!(
+        root_stream_from_expr(logical::LogicalExpr::VariableSource(
+            logical::VariableSource::new(name("seed")),
+        ))
+        .unwrap(),
+        logical::RootStream::VariableSource(_)
+    ));
+    assert!(matches!(
+        root_stream_from_expr(logical::LogicalExpr::RootMutation(
+            logical::RootMutation::new(ir::MutationPlan::AddNode {
+                input: ir::MutationInput::Source,
+                label: name("User"),
+                properties: ir::PropertyAssignments::default(),
+            }),
+        ))
+        .unwrap(),
+        logical::RootStream::Mutation(_)
+    ));
+    assert!(matches!(
+        root_stream_from_expr(logical::LogicalExpr::RootBranch(logical::RootBranch::new(
+            access_expr(),
+            ir::BranchPlan::Optional(Box::new(access_expr())),
+        )))
+        .unwrap(),
+        logical::RootStream::Branch(_)
+    ));
+    assert!(matches!(
+        root_stream_from_expr(logical::LogicalExpr::RootRepeat(logical::RootRepeat::new(
+            access_expr(),
+            ir::RepeatPlan {
+                body: Box::new(access_expr()),
+                stop: ir::RepeatStopPlan::MaxDepthOnly,
+                emit: ir::RepeatEmitPlan::None,
+                max_depth: NonZeroUsize::new(1).unwrap(),
+            },
+        )))
+        .unwrap(),
+        logical::RootStream::Repeat(_)
+    ));
+    assert!(matches!(
+        root_stream_from_expr(logical::LogicalExpr::RootPipeline(root_pipeline())).unwrap(),
+        logical::RootStream::Pipeline(_)
+    ));
+    assert!(matches!(
+        root_stream_from_expr(logical::LogicalExpr::StreamReserved(
+            logical::StreamReserved::new(variable_stream(), ir::ReservedOp::Fold),
+        ))
+        .unwrap(),
+        logical::RootStream::Reserved(_)
+    ));
+    assert!(matches!(
+        root_stream_from_expr(logical::LogicalExpr::StreamProject(
+            logical::StreamProject::new(variable_stream(), ir::ProjectionPlan::Exists),
+        ))
+        .unwrap(),
+        logical::RootStream::Project(_)
+    ));
+    assert!(matches!(
+        root_stream_from_expr(logical::LogicalExpr::StreamAggregate(
+            logical::StreamAggregate::new(
+                variable_stream(),
+                ir::AggregatePlan::Group(name("kind"))
+            ),
+        ))
+        .unwrap(),
+        logical::RootStream::Aggregate(_)
+    ));
+    assert!(matches!(
+        root_stream_from_expr(logical::LogicalExpr::StreamVariableWrite(
+            logical::StreamVariableWrite::new(
+                variable_stream(),
+                logical::StreamVariableWriteOp::Store(name("saved")),
+            ),
+        ))
+        .unwrap(),
+        logical::RootStream::VariableWrite(_)
+    ));
+    assert!(matches!(
+        root_stream_from_expr(logical::LogicalExpr::Pure(logical::PureLogicalOp::NoOp)),
+        Err(error::PlannerError::UnsupportedCascadesPlan { .. })
     ));
 }

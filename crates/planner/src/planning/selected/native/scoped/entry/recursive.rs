@@ -48,8 +48,7 @@ pub(super) fn mutation_root_from_ast(
                 SelectableRunRoot::new(logical::LogicalExpr::RootMutation(mutation)),
             )));
         }
-        input_mutation::InputMutationRoot::SourceOnly
-        | input_mutation::InputMutationRoot::NotMutation => {}
+        input_mutation::InputMutationRoot::NotMutation => {}
     }
     Ok(ScopedSelectableRoot::NotSelectable)
 }

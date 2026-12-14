@@ -1,4 +1,4 @@
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use super::cache::{
@@ -11,10 +11,6 @@ use super::migrations::MigrationTuning;
 use super::search_index_backfill::SearchIndexBackfillLimits;
 use super::secondary_index_lifecycle::SecondaryIndexLifecycleTuning;
 use super::utils::{ConfigError, ConfigResult};
-use crate::encoding::v2::values::adjacency::{
-    EDGE_UPDATE_ADAPTIVE, EDGE_UPDATE_EAGER, EDGE_UPDATE_LAZY, ENCODING_TYPE_EFP,
-    ENCODING_TYPE_NONE,
-};
 use crate::id_allocator::{DEFAULT_LEASE_REFILL_THRESHOLD, DEFAULT_LEASE_SIZE};
 
 const MIB: u64 = 1024 * 1024;
@@ -58,97 +54,6 @@ impl EmbeddedStorageProfile {
     }
 }
 
-/// Edge storage encoding selected for newly written edge lists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum EdgeEncoding {
-    /// Store edge lists without compression.
-    #[default]
-    None,
-    /// Store edge lists using EFP compression.
-    Efp,
-}
-
-impl EdgeEncoding {
-    /// Return the byte used by the edge encoding layer.
-    pub const fn as_u8(self) -> u8 {
-        match self {
-            Self::None => ENCODING_TYPE_NONE,
-            Self::Efp => ENCODING_TYPE_EFP,
-        }
-    }
-}
-
-impl TryFrom<u8> for EdgeEncoding {
-    type Error = ConfigError;
-
-    fn try_from(value: u8) -> ConfigResult<Self> {
-        match value {
-            ENCODING_TYPE_NONE | 0 => Ok(Self::None),
-            ENCODING_TYPE_EFP | 1 => Ok(Self::Efp),
-            other => Err(ConfigError::new(format!(
-                "invalid edge encoding type {other}; expected none or efp"
-            ))),
-        }
-    }
-}
-
-/// Edge update policy for maintaining adjacency rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum EdgeUpdatePolicy {
-    /// Always use read-modify-write.
-    #[default]
-    Eager,
-    /// Always append deltas.
-    Lazy,
-    /// Choose eager/lazy by approximate vertex degree.
-    Adaptive,
-}
-
-impl EdgeUpdatePolicy {
-    /// Return the byte used by the edge update layer.
-    pub const fn as_u8(self) -> u8 {
-        match self {
-            Self::Eager => EDGE_UPDATE_EAGER,
-            Self::Lazy => EDGE_UPDATE_LAZY,
-            Self::Adaptive => EDGE_UPDATE_ADAPTIVE,
-        }
-    }
-}
-
-impl TryFrom<u8> for EdgeUpdatePolicy {
-    type Error = ConfigError;
-
-    fn try_from(value: u8) -> ConfigResult<Self> {
-        match value {
-            EDGE_UPDATE_EAGER => Ok(Self::Eager),
-            EDGE_UPDATE_LAZY => Ok(Self::Lazy),
-            EDGE_UPDATE_ADAPTIVE => Ok(Self::Adaptive),
-            other => Err(ConfigError::new(format!(
-                "invalid edge update policy {other}; expected eager, lazy, or adaptive"
-            ))),
-        }
-    }
-}
-
-/// Configuration options for HelixDb
-#[derive(Debug, Clone, Default)]
-pub struct OpenAttribution {
-    /// Stable identity for a specific opened DB client instance.
-    pub db_client_id: Option<String>,
-    /// Correlation ID for a specific writer-open attempt.
-    pub writer_open_id: Option<String>,
-    /// Human-readable reason for opening storage.
-    pub open_reason: Option<String>,
-    /// Requested control-plane term, when present.
-    pub requested_term: Option<u64>,
-    /// Correlates a sequence of election actions within one gateway tick.
-    pub election_tick_id: Option<String>,
-    /// Correlates demote/fence/promote decisions from one control-plane action.
-    pub fence_op_id: Option<String>,
-    /// Identifies the gateway process issuing the control-plane action.
-    pub gateway_instance_id: Option<String>,
-}
-
 /// Full runtime configuration for an opened Helix database.
 #[derive(Debug, Clone)]
 pub struct HelixConfig {
@@ -184,22 +89,6 @@ pub enum QueryTelemetry {
 pub struct DbConfig {
     /// Per-handle embedded telemetry policy; never stored in the database.
     query_telemetry: QueryTelemetry,
-    /// Default encoding type for edges (0 = none, 1 = EFP)
-    default_encoding_type: EdgeEncoding,
-
-    /// Whether to enable write-ahead logging
-    pub(crate) enable_wal: bool,
-
-    /// Maximum concurrent reads during traversal
-    max_concurrent_reads: NonZeroUsize,
-
-    /// Edge update policy (EDGE_UPDATE_EAGER, EDGE_UPDATE_LAZY, EDGE_UPDATE_ADAPTIVE)
-    edge_update_policy: EdgeUpdatePolicy,
-
-    /// Threshold for adaptive policy: vertices with approximate degree above this
-    /// use lazy updates, below use eager updates
-    pub(crate) high_degree_threshold: u64,
-
     /// Number of IDs to lease at a time for automatic ID allocation
     ///
     /// Higher values reduce storage operations but may "waste" IDs on restart.
@@ -234,9 +123,6 @@ pub struct DbConfig {
 
     /// Queued asynchronous vector/text operation policy.
     index_operation_queue: super::IndexOperationQueueTuning,
-
-    /// Optional attribution fields for the current open attempt.
-    pub(crate) open_attribution: Option<OpenAttribution>,
 }
 
 impl DbConfig {
@@ -244,12 +130,6 @@ impl DbConfig {
     pub fn new() -> Self {
         Self {
             query_telemetry: QueryTelemetry::FromEnvironment,
-            default_encoding_type: EdgeEncoding::None,
-            enable_wal: true,
-            max_concurrent_reads: NonZeroUsize::new(64)
-                .expect("default read concurrency is nonzero"),
-            edge_update_policy: EdgeUpdatePolicy::Eager,
-            high_degree_threshold: 1000, // Vertices with >1000 edges use lazy updates
             id_lease_size: NonZeroU64::new(DEFAULT_LEASE_SIZE)
                 .expect("default lease size is nonzero"),
             id_lease_refill_threshold: DEFAULT_LEASE_REFILL_THRESHOLD,
@@ -260,7 +140,6 @@ impl DbConfig {
             index_lifecycle_throughput: IndexLifecycleThroughputTuning::default(),
             migrations: MigrationTuning::default(),
             index_operation_queue: super::IndexOperationQueueTuning::default(),
-            open_attribution: None,
         }
     }
 
@@ -323,31 +202,6 @@ impl DbConfig {
             },
         );
         Self::new().with_slate_settings(slate).with_cache(cache)
-    }
-
-    /// Edge encoding used for newly written edge lists.
-    pub const fn default_encoding_type(&self) -> EdgeEncoding {
-        self.default_encoding_type
-    }
-
-    /// Raw edge encoding byte used by the storage layer.
-    pub const fn default_encoding_type_byte(&self) -> u8 {
-        self.default_encoding_type.as_u8()
-    }
-
-    /// Maximum concurrent reads during traversal.
-    pub const fn max_concurrent_reads(&self) -> usize {
-        self.max_concurrent_reads.get()
-    }
-
-    /// Edge update policy for adjacency maintenance.
-    pub const fn edge_update_policy(&self) -> EdgeUpdatePolicy {
-        self.edge_update_policy
-    }
-
-    /// Raw edge update policy byte used by the storage layer.
-    pub const fn edge_update_policy_byte(&self) -> u8 {
-        self.edge_update_policy.as_u8()
     }
 
     /// Number of IDs to lease at a time for automatic ID allocation.
@@ -440,86 +294,6 @@ impl DbConfig {
     /// Durable graph and catalog migration policy.
     pub const fn migrations(&self) -> MigrationTuning {
         self.migrations
-    }
-
-    /// Set the default encoding type for edges
-    pub fn with_encoding_type(mut self, encoding_type: EdgeEncoding) -> Self {
-        self.default_encoding_type = encoding_type;
-        self
-    }
-
-    /// Set the default edge encoding from a legacy raw byte.
-    pub fn try_with_encoding_type_u8(mut self, encoding_type: u8) -> ConfigResult<Self> {
-        self.default_encoding_type = EdgeEncoding::try_from(encoding_type)?;
-        Ok(self)
-    }
-
-    /// Enable or disable write-ahead logging
-    pub fn with_wal(mut self, enable: bool) -> Self {
-        self.enable_wal = enable;
-        self
-    }
-
-    /// Set maximum concurrent reads during traversal
-    pub fn with_max_concurrent_reads(mut self, max: usize) -> Self {
-        self.max_concurrent_reads =
-            NonZeroUsize::new(max).unwrap_or_else(|| NonZeroUsize::new(1).expect("one is nonzero"));
-        self
-    }
-
-    /// Attach structured attribution fields to the next storage open.
-    pub fn with_open_attribution(mut self, attribution: OpenAttribution) -> Self {
-        self.open_attribution = Some(attribution);
-        self
-    }
-
-    /// Set the edge update policy
-    ///
-    /// - `EDGE_UPDATE_EAGER`: Always use read-modify-write (default, safest)
-    /// - `EDGE_UPDATE_LAZY`: Always append deltas (best for high-degree graphs)
-    /// - `EDGE_UPDATE_ADAPTIVE`: Use Morris counter to choose per-node
-    pub fn with_edge_update_policy(mut self, policy: EdgeUpdatePolicy) -> Self {
-        self.edge_update_policy = policy;
-        self
-    }
-
-    /// Set the edge update policy from a legacy raw byte.
-    pub fn try_with_edge_update_policy_u8(mut self, policy: u8) -> ConfigResult<Self> {
-        self.edge_update_policy = EdgeUpdatePolicy::try_from(policy)?;
-        Ok(self)
-    }
-
-    /// Set the high-degree threshold for adaptive policy
-    ///
-    /// Vertices with approximate degree above this threshold will use
-    /// lazy updates when in adaptive mode.
-    pub fn with_high_degree_threshold(mut self, threshold: u64) -> Self {
-        self.high_degree_threshold = threshold;
-        self
-    }
-
-    /// Enable adaptive edge updates based on node degree
-    ///
-    /// This is a convenience method that sets:
-    /// - `edge_update_policy` to `EDGE_UPDATE_ADAPTIVE`
-    /// - `high_degree_threshold` to the specified value
-    pub fn with_adaptive_updates(mut self, threshold: u64) -> Self {
-        self.edge_update_policy = EdgeUpdatePolicy::Adaptive;
-        self.high_degree_threshold = threshold;
-        self
-    }
-
-    /// Set the ID lease size for automatic ID allocation
-    ///
-    /// Higher values reduce storage operations but may "waste" IDs when
-    /// the database is closed before the lease is exhausted.
-    /// The configured size is applied independently to both node and edge ID
-    /// allocators whenever a writer is opened.
-    ///
-    /// Default: 1,000,000
-    pub fn with_id_lease_size(mut self, size: NonZeroU64) -> Self {
-        self.id_lease_size = size;
-        self
     }
 
     /// Set the ID lease size from a raw integer, rejecting zero.

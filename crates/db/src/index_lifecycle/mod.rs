@@ -69,7 +69,7 @@ pub use model::*;
 pub use operation::*;
 pub use public::*;
 pub(crate) use scope_gate::*;
-pub use work::{BlobRef, TextPartition};
+pub use work::TextPartition;
 
 /// Preserves lifecycle corruption classification when a typed key contains a
 /// valid value from another V2 family.

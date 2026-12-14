@@ -182,7 +182,7 @@ impl<'db> ExecutionContext<'db> {
         // Share the matcher rather than cloning it: a cloned regex starts with
         // empty search caches.
         let matcher = std::sync::Arc::clone(matcher);
-        let scans = access::run_blocking(&self.execution_control, move |probe| {
+        let scans = crate::execution_control::run_blocking(&self.execution_control, move |probe| {
             texts
                 .into_iter()
                 .map(|(index, text)| {

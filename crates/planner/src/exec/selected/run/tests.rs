@@ -26,7 +26,7 @@ fn ordinary_alternative_root_stores_classified_family() {
 
     assert_eq!(
         root.family(),
-        super::super::family::SelectedExecutableAlternativeFamily::NODE_ACCESS_PATH
+        super::super::family::SelectedExecutableAlternativeFamily::NodeAccessPath
     );
 }
 
@@ -60,7 +60,7 @@ fn classified_ordinary_alternative_root_rejects_wrong_family_proofs() {
                 cost::CostVector::ZERO,
             ),
             test_selected_root_provenance(),
-            super::super::family::SelectedExecutableAlternativeFamily::EDGE_ACCESS_PATH,
+            super::super::family::SelectedExecutableAlternativeFamily::EdgeAccessPath,
         ),
         Err(super::super::SelectedAlternativeConstructionError::ClassifiedFamilyMismatch)
     );

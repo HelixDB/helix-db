@@ -68,8 +68,6 @@ pub(crate) mod active_batch;
 pub(crate) mod active_compaction;
 mod active_preflight;
 pub(crate) mod active_publication;
-#[cfg(test)]
-mod active_retirement;
 pub(crate) mod attachment;
 mod cleanup;
 mod compaction;

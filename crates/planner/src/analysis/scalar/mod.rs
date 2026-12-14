@@ -36,10 +36,6 @@ pub(super) fn has_literal_in_values(predicate: &Predicate) -> bool {
     extract::literal_in_collection(predicate).is_some()
 }
 
-pub(super) fn predicate_is_statically_impossible(predicate: &Predicate) -> bool {
-    constraints::predicate_is_statically_impossible(predicate)
-}
-
 #[cfg(test)]
 pub(super) fn static_predicate_value(predicate: &Predicate) -> Option<bool> {
     truth::static_predicate_value(predicate)

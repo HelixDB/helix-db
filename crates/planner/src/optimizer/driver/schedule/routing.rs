@@ -54,13 +54,12 @@ impl<'a> RuleSchedule<'a> {
                 )
             }
             logical::LogicalExpr::AccessPath(access) => {
-                let canonicalization =
-                    if rules::access_path_has_set_canonicalization_candidate(access) {
-                        self.access_set_canonicalization_candidates.as_slice()
-                    } else {
-                        CandidateSlice::empty()
-                    };
-                let subsumption = if rules::access_path_has_set_subsumption_candidate(access) {
+                let canonicalization = if access.has_set_canonicalization_candidate() {
+                    self.access_set_canonicalization_candidates.as_slice()
+                } else {
+                    CandidateSlice::empty()
+                };
+                let subsumption = if access.has_set_subsumption_candidate() {
                     self.access_set_subsumption_candidates.as_slice()
                 } else {
                     CandidateSlice::empty()

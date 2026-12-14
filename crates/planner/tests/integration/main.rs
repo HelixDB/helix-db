@@ -2,7 +2,7 @@
 //! remain local to each test thread; domain modules retain their own fixtures.
 //! The distinct live-allocation observer stays in the allocation_bounds target.
 
-#[path = "../../src/analysis/tests/allocations.rs"]
+#[path = "../../src/test_support/allocations.rs"]
 mod allocations;
 
 mod computed_values;

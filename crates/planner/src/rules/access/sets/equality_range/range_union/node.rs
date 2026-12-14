@@ -15,7 +15,7 @@ pub(super) fn simplify(plan: &ir::NodeAccessPlan) -> AccessSetPlanRewrite<ir::No
         removal::CoveredSourceRemoval::Removed(sources) => {
             AccessSetPlanRewrite::Rewritten(super::super::super::node_union_from_sources(sources))
         }
-        removal::CoveredSourceRemoval::Unchanged(_) => AccessSetPlanRewrite::NotApplicable,
+        removal::CoveredSourceRemoval::Unchanged => AccessSetPlanRewrite::NotApplicable,
     }
 }
 

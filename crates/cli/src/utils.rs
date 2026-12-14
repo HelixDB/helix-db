@@ -1,4 +1,3 @@
-use eyre::Result;
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -72,38 +71,6 @@ fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
-pub fn add_env_var_to_file(path: &std::path::Path, key: &str, value: &str) -> Result<()> {
-    let mut content = std::fs::read_to_string(path).unwrap_or_default();
-    let replacement = format!("{key}={value}");
-    let mut replaced = false;
-
-    let lines: Vec<String> = content
-        .lines()
-        .map(|line| {
-            if line.trim_start().starts_with(&format!("{key}=")) {
-                replaced = true;
-                replacement.clone()
-            } else {
-                line.to_string()
-            }
-        })
-        .collect();
-
-    content = lines.join("\n");
-    if !replaced {
-        if !content.is_empty() && !content.ends_with('\n') {
-            content.push('\n');
-        }
-        content.push_str(&replacement);
-    }
-    if !content.ends_with('\n') {
-        content.push('\n');
-    }
-
-    std::fs::write(path, content)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,24 +134,5 @@ mod tests {
             Some(dir.path().as_os_str().to_os_string()),
             None,
         ));
-    }
-
-    #[test]
-    fn env_file_values_are_added_replaced_and_newline_terminated() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".env");
-
-        add_env_var_to_file(&path, "EXAMPLE_TOKEN", "first").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "EXAMPLE_TOKEN=first\n"
-        );
-
-        std::fs::write(&path, "OTHER=value\n  EXAMPLE_TOKEN=old\nTAIL=value").unwrap();
-        add_env_var_to_file(&path, "EXAMPLE_TOKEN", "second").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "OTHER=value\nEXAMPLE_TOKEN=second\nTAIL=value\n"
-        );
     }
 }

@@ -5,23 +5,9 @@ use super::contracts::reject_label_mutation;
 use super::*;
 
 impl<'db> ExecutionContext<'db> {
-    pub(super) async fn node_create_properties(
-        &self,
-        row: &ExecutionRow,
-        label: &ir::NonEmptyString,
-        assignments: &ir::PropertyAssignments,
-    ) -> Result<Vec<Property>> {
-        let mut properties = Vec::with_capacity(assignments.as_ref().len() + 1);
-        properties.push(Property::new(
-            "$label",
-            DbPropertyValue::String(label.as_ref().to_string()),
-        ));
-        self.push_assignment_properties(row, assignments, &mut properties)
-            .await?;
-        Ok(properties)
-    }
-
-    pub(super) async fn edge_create_properties(
+    /// Builds the stored properties of a created node or edge: its `$label`
+    /// followed by the evaluated assignments.
+    pub(super) async fn labeled_create_properties(
         &self,
         row: &ExecutionRow,
         label: &ir::NonEmptyString,
@@ -95,11 +81,11 @@ mod tests {
         let assignments = test_support::assignments(vec![("rank", AstPropertyValue::I64(8))]);
         for properties in [
             context
-                .node_create_properties(&row, &test_support::name("Document"), &assignments)
+                .labeled_create_properties(&row, &test_support::name("Document"), &assignments)
                 .await
                 .unwrap(),
             context
-                .edge_create_properties(&row, &test_support::name("MENTIONS"), &assignments)
+                .labeled_create_properties(&row, &test_support::name("MENTIONS"), &assignments)
                 .await
                 .unwrap(),
         ] {

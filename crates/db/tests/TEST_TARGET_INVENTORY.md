@@ -365,7 +365,7 @@ Current production-linked replacements:
 - `public_vector_configuration_rejects_every_invalid_field_family` covers
   current configuration validation and bounded layer selection without relying
   on unit-only constructors.
-- `public_dynamic_vector_ddl_backfills_existing_nodes` covers dynamic vector
+- `public_vector_lifecycle_matches_reference_model` covers dynamic vector
   DDL backfill through the current production executable-plan boundary.
 - `public_node_mutations_keep_vector_generation_synchronized` covers node add,
   set-property, remove-property, and drop maintenance through committed planner

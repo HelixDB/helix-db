@@ -18,16 +18,6 @@ use super::{
 const TENANT_ID_LEN: usize = core::mem::size_of::<u128>();
 const GLOBAL_SENTINEL_LEN: usize = TENANT_ID_LEN + core::mem::size_of::<u8>();
 
-#[test]
-fn retired_membership_activation_key_is_not_reused() {
-    let mut bytes = GlobalKey::StorageVersion.to_bytes().to_vec();
-    bytes[GLOBAL_SENTINEL_LEN] = 0x0C;
-    assert!(matches!(
-        GlobalKey::parse_from_slice(&bytes),
-        Err(EncodingError::InvalidKey(_))
-    ));
-}
-
 /// Exact V2-only database-global envelope.
 pub(crate) const GLOBAL_SENTINEL: [u8; GLOBAL_SENTINEL_LEN] = [0xFE; GLOBAL_SENTINEL_LEN];
 
@@ -282,5 +272,20 @@ impl GlobalKey {
         };
         decoder.finish()?;
         Ok(key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retired_membership_activation_key_is_not_reused() {
+        let mut bytes = GlobalKey::StorageVersion.to_bytes().to_vec();
+        bytes[GLOBAL_SENTINEL_LEN] = 0x0C;
+        assert!(matches!(
+            GlobalKey::parse_from_slice(&bytes),
+            Err(EncodingError::InvalidKey(_))
+        ));
     }
 }

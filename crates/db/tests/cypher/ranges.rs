@@ -1,5 +1,4 @@
-use super::membership::create_index;
-use super::{database, run};
+use super::{create_index, database, run};
 use db::cypher;
 use helix_ast::index;
 use serde_json::json;

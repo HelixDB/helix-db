@@ -3,9 +3,6 @@
 /// Frozen value framing version.
 pub(crate) const INDEX_V2_VALUE_VERSION: u8 = 0x01;
 
-/// Value framing version for V3 split-bearing rows.
-pub(crate) const INDEX_V3_SPLIT_VALUE_VERSION: u8 = 0x02;
-
 use bytes::{BufMut, Bytes};
 
 use crate::config::{RangeIndexDirection, TextAnalyzerKind};
@@ -13,17 +10,14 @@ use crate::encoding::error::EncodingError;
 use crate::encoding::indexes::range::RangeIndexDirection as StorageRangeIndexDirection;
 use crate::encoding::v2::keys::scope::{DataScope, TenantId};
 use crate::encoding::v2::keys::{CanonicalSecondaryValue, SecondaryEntryLane};
-use crate::index_lifecycle::work::{BlobRef, SplitPruning, SplitRef, SPLIT_PRUNING_BLOOM_WORDS};
 use crate::index_lifecycle::{
-    ActiveVectorCodecV2, ClaimSequence, CosineNormPolicyV2, IndexComponent, IndexCursor,
-    IndexElementKind, IndexEntityId, IndexGenerationId, IndexId, IndexIdentity,
-    IndexIdentityFamily, IndexOperationBlocker, IndexOperationId, IndexOperationRevision,
-    IndexRevision, OperationClaim, OperationCounters, PhysicalGeneration, SubstringSource,
-    TextLogicalVersion, TextManifestRevision, TextPartition, ValidatedDynamicIndexDefinition,
-    ValidatedSecondaryIndexDefinition, ValidatedSubstringIndexDefinition,
-    ValidatedTextIndexDefinition, ValidatedVectorIndexDefinition, VectorGenerationDescriptor,
-    VectorPhysicalIndexId, VectorPhysicalLayout, VectorRoutingLayoutV2, VectorScoreSemanticV2,
-    WriterEpoch,
+    ActiveVectorCodecV2, CosineNormPolicyV2, IndexComponent, IndexElementKind, IndexGenerationId,
+    IndexId, IndexIdentity, IndexIdentityFamily, IndexOperationId, IndexOperationRevision,
+    IndexRevision, PhysicalGeneration, SubstringSource, TextLogicalVersion, TextManifestRevision,
+    TextPartition, ValidatedDynamicIndexDefinition, ValidatedSecondaryIndexDefinition,
+    ValidatedSubstringIndexDefinition, ValidatedTextIndexDefinition,
+    ValidatedVectorIndexDefinition, VectorGenerationDescriptor, VectorPhysicalIndexId,
+    VectorPhysicalLayout, VectorRoutingLayoutV2, VectorScoreSemanticV2,
 };
 use crate::search::vector::VectorDistanceMetric;
 
@@ -678,70 +672,6 @@ pub(super) fn take_partition(
     }
 }
 
-pub(super) fn put_blob_ref(encoder: &mut ValueEncoder, blob: BlobRef) {
-    encoder.put_raw(blob.hash());
-    encoder.put_u64(blob.size());
-}
-
-pub(super) fn take_blob_ref(decoder: &mut ValueDecoder<'_>) -> Result<BlobRef, EncodingError> {
-    Ok(BlobRef::new(
-        decoder.take_array::<HASH_LEN>()?,
-        decoder.take_u64()?,
-    ))
-}
-
-pub(super) fn put_split_ref(encoder: &mut ValueEncoder, split: SplitRef) {
-    put_blob_ref(encoder, split.blob());
-    encoder.put_u64(split.footer_offset());
-    encoder.put_u32(split.footer_length());
-    encoder.put_u32(split.hot_cache_length());
-    encoder.put_u64(split.total_size());
-    match split.pruning() {
-        SplitPruning::Unavailable => encoder.put_u8(0x00),
-        SplitPruning::TermBloom256(bits) => {
-            encoder.put_u8(0x01);
-            for word in bits {
-                encoder.put_u64(word);
-            }
-        }
-    }
-}
-
-pub(super) fn take_split_ref(
-    decoder: &mut ValueDecoder<'_>,
-    pruning_version: bool,
-) -> Result<SplitRef, EncodingError> {
-    let blob = take_blob_ref(decoder)?;
-    let footer_offset = decoder.take_u64()?;
-    let footer_length = decoder.take_u32()?;
-    let hot_cache_length = decoder.take_u32()?;
-    let total_size = decoder.take_u64()?;
-    let pruning = if pruning_version {
-        match decoder.take_u8()? {
-            0x00 => SplitPruning::Unavailable,
-            0x01 => {
-                let mut bits = [0; SPLIT_PRUNING_BLOOM_WORDS];
-                for word in &mut bits {
-                    *word = decoder.take_u64()?;
-                }
-                SplitPruning::TermBloom256(bits)
-            }
-            unknown => return Err(unknown_discriminant("split pruning", unknown)),
-        }
-    } else {
-        SplitPruning::Unavailable
-    };
-    SplitRef::try_new(
-        blob,
-        footer_offset,
-        footer_length,
-        hot_cache_length,
-        total_size,
-        pruning,
-    )
-    .map_err(work_model_error)
-}
-
 pub(super) fn put_scope(encoder: &mut ValueEncoder, scope: DataScope) {
     match scope {
         DataScope::LegacyUnscoped => encoder.put_u8(0x00),
@@ -760,139 +690,6 @@ pub(super) fn take_scope(decoder: &mut ValueDecoder<'_>) -> Result<DataScope, En
         )))),
         unknown => Err(unknown_discriminant("scope", unknown)),
     }
-}
-
-pub(super) fn put_cursor(encoder: &mut ValueEncoder, cursor: Option<&IndexCursor>) {
-    put_option(encoder, cursor, |encoder, cursor| {
-        encoder.put_bytes(cursor.as_bytes())
-    });
-}
-
-pub(super) fn take_cursor(
-    decoder: &mut ValueDecoder<'_>,
-) -> Result<Option<IndexCursor>, EncodingError> {
-    decoder.take_option(|decoder| {
-        IndexCursor::try_new(decoder.take_bytes(crate::index_lifecycle::INDEX_CURSOR_MAX_LEN)?)
-            .map_err(operation_model_error)
-    })
-}
-
-pub(super) fn put_counters(encoder: &mut ValueEncoder, counters: OperationCounters) {
-    encoder.put_u64(counters.entities);
-    encoder.put_u64(counters.input_bytes);
-    encoder.put_u64(counters.output_operations);
-    encoder.put_u64(counters.output_bytes);
-}
-
-pub(super) fn take_counters(
-    decoder: &mut ValueDecoder<'_>,
-) -> Result<OperationCounters, EncodingError> {
-    Ok(OperationCounters {
-        entities: decoder.take_u64()?,
-        input_bytes: decoder.take_u64()?,
-        output_operations: decoder.take_u64()?,
-        output_bytes: decoder.take_u64()?,
-    })
-}
-
-pub(super) fn put_claim(encoder: &mut ValueEncoder, claim: OperationClaim) {
-    put_writer_epoch(encoder, claim.writer_epoch);
-    encoder.put_u64(claim.sequence.get());
-}
-
-pub(super) fn take_claim(decoder: &mut ValueDecoder<'_>) -> Result<OperationClaim, EncodingError> {
-    Ok(OperationClaim {
-        writer_epoch: take_writer_epoch(decoder)?,
-        sequence: ClaimSequence::new(decoder.take_u64()?).map_err(operation_model_error)?,
-    })
-}
-
-pub(super) fn put_blocker(encoder: &mut ValueEncoder, blocker: &IndexOperationBlocker) {
-    match blocker {
-        IndexOperationBlocker::InvalidSourceData {
-            entity_kind,
-            entity_id,
-        } => {
-            encoder.put_u8(0x01);
-            put_element_kind(encoder, *entity_kind);
-            encoder.put_u64(entity_id.get());
-        }
-        IndexOperationBlocker::UniquenessViolation {
-            first_entity_id,
-            second_entity_id,
-        } => {
-            encoder.put_u8(0x02);
-            encoder.put_u64(first_entity_id.get());
-            encoder.put_u64(second_entity_id.get());
-        }
-        IndexOperationBlocker::OversizedEntity {
-            entity_kind,
-            entity_id,
-            observed,
-            limit,
-        } => {
-            encoder.put_u8(0x03);
-            put_element_kind(encoder, *entity_kind);
-            encoder.put_u64(entity_id.get());
-            encoder.put_u64(*observed);
-            encoder.put_u64(*limit);
-        }
-        IndexOperationBlocker::ManifestLimit {
-            partition,
-            observed,
-            limit,
-        } => {
-            encoder.put_u8(0x04);
-            put_partition(encoder, partition);
-            encoder.put_u64(*observed);
-            encoder.put_u64(*limit);
-        }
-        IndexOperationBlocker::ObjectStoreConfigurationUnavailable => encoder.put_u8(0x06),
-        IndexOperationBlocker::InvariantViolation => encoder.put_u8(0x07),
-        IndexOperationBlocker::InvalidLegacyPhysical => encoder.put_u8(0x0A),
-    }
-}
-
-pub(super) enum DecodedIndexOperationBlocker {
-    Current(IndexOperationBlocker),
-    LegacyReaderCoordinationUnavailable,
-}
-
-pub(super) fn take_blocker(
-    decoder: &mut ValueDecoder<'_>,
-) -> Result<DecodedIndexOperationBlocker, EncodingError> {
-    let blocker = match decoder.take_u8()? {
-        0x01 => DecodedIndexOperationBlocker::Current(IndexOperationBlocker::InvalidSourceData {
-            entity_kind: take_element_kind(decoder)?,
-            entity_id: IndexEntityId::new(decoder.take_u64()?),
-        }),
-        0x02 => DecodedIndexOperationBlocker::Current(IndexOperationBlocker::UniquenessViolation {
-            first_entity_id: IndexEntityId::new(decoder.take_u64()?),
-            second_entity_id: IndexEntityId::new(decoder.take_u64()?),
-        }),
-        0x03 => DecodedIndexOperationBlocker::Current(IndexOperationBlocker::OversizedEntity {
-            entity_kind: take_element_kind(decoder)?,
-            entity_id: IndexEntityId::new(decoder.take_u64()?),
-            observed: decoder.take_u64()?,
-            limit: decoder.take_u64()?,
-        }),
-        0x04 => DecodedIndexOperationBlocker::Current(IndexOperationBlocker::ManifestLimit {
-            partition: take_partition(decoder)?,
-            observed: decoder.take_u64()?,
-            limit: decoder.take_u64()?,
-        }),
-        0x05 => DecodedIndexOperationBlocker::LegacyReaderCoordinationUnavailable,
-        0x06 => DecodedIndexOperationBlocker::Current(
-            IndexOperationBlocker::ObjectStoreConfigurationUnavailable,
-        ),
-        0x07 => DecodedIndexOperationBlocker::Current(IndexOperationBlocker::InvariantViolation),
-        0x0A => DecodedIndexOperationBlocker::Current(IndexOperationBlocker::InvalidLegacyPhysical),
-        unknown => return Err(unknown_discriminant("operation blocker", unknown)),
-    };
-    if let DecodedIndexOperationBlocker::Current(blocker) = &blocker {
-        blocker.validate().map_err(operation_model_error)?;
-    }
-    Ok(blocker)
 }
 
 pub(super) fn put_secondary_value(encoder: &mut ValueEncoder, value: &CanonicalSecondaryValue) {
@@ -966,16 +763,6 @@ pub(super) fn take_logical_version(
     decoder: &mut ValueDecoder<'_>,
 ) -> Result<TextLogicalVersion, EncodingError> {
     TextLogicalVersion::new(decoder.take_u64()?).map_err(model_error)
-}
-
-pub(super) fn put_writer_epoch(encoder: &mut ValueEncoder, value: WriterEpoch) {
-    encoder.put_uuid(value.as_bytes());
-}
-
-pub(super) fn take_writer_epoch(
-    decoder: &mut ValueDecoder<'_>,
-) -> Result<WriterEpoch, EncodingError> {
-    WriterEpoch::from_bytes(decoder.take_array::<UUID_LEN>()?).map_err(model_error)
 }
 
 pub(super) fn put_element_kind(encoder: &mut ValueEncoder, kind: IndexElementKind) {
@@ -1057,6 +844,92 @@ pub(super) fn work_model_error(
     EncodingError::Custom(error.to_string())
 }
 
+#[inline]
+pub(super) fn ensure_min_len(data: &[u8], expected: usize) -> Result<(), EncodingError> {
+    if data.len() < expected {
+        return Err(EncodingError::BufferTooShort {
+            expected,
+            actual: data.len(),
+        });
+    }
+
+    Ok(())
+}
+
+#[inline]
+pub(super) fn ensure_exact_len(data: &[u8], expected: usize) -> Result<(), EncodingError> {
+    if data.len() != expected {
+        return Err(EncodingError::BufferTooShort {
+            expected,
+            actual: data.len(),
+        });
+    }
+
+    Ok(())
+}
+
+#[inline]
+pub(super) fn checked_len_with_element_count(
+    prefix_len: usize,
+    count: usize,
+    element_len: usize,
+    overflow_message: &str,
+) -> Result<usize, EncodingError> {
+    let payload_len = count
+        .checked_mul(element_len)
+        .ok_or_else(|| EncodingError::Custom(overflow_message.to_string()))?;
+    prefix_len
+        .checked_add(payload_len)
+        .ok_or_else(|| EncodingError::Custom(overflow_message.to_string()))?;
+    Ok(payload_len + prefix_len)
+}
+
+#[inline]
+pub(super) fn take_slice<'a>(
+    data: &'a [u8],
+    offset: &mut usize,
+    len: usize,
+) -> Result<&'a [u8], EncodingError> {
+    let start = *offset;
+    let end = start
+        .checked_add(len)
+        .ok_or(EncodingError::BufferTooShort {
+            expected: usize::MAX,
+            actual: data.len(),
+        })?;
+    let slice = data.get(start..end).ok_or(EncodingError::BufferTooShort {
+        expected: end,
+        actual: data.len(),
+    })?;
+    *offset = end;
+    Ok(slice)
+}
+
+#[inline]
+pub(super) fn take_u8(data: &[u8], offset: &mut usize) -> Result<u8, EncodingError> {
+    Ok(take_slice(data, offset, ENCODING_TYPE_LEN)?[0])
+}
+
+#[inline]
+pub(super) fn take_u32_le(data: &[u8], offset: &mut usize) -> Result<usize, EncodingError> {
+    let bytes = take_slice(data, offset, U32_LEN)?;
+    Ok(u32::from_le_bytes(bytes.try_into().expect("u32 field is 4 bytes")) as usize)
+}
+
+#[inline]
+pub(super) fn take_u32_be(data: &[u8], offset: &mut usize) -> Result<usize, EncodingError> {
+    let bytes = take_slice(data, offset, U32_LEN)?;
+    Ok(u32::from_be_bytes(bytes.try_into().expect("u32 field is 4 bytes")) as usize)
+}
+
+#[inline]
+pub(super) fn take_u64_le(data: &[u8], offset: &mut usize) -> Result<u64, EncodingError> {
+    let bytes = take_slice(data, offset, U64_LEN)?;
+    Ok(u64::from_le_bytes(
+        bytes.try_into().expect("u64 field is 8 bytes"),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1116,7 +989,6 @@ mod tests {
         assert!(take_physical_generation(&mut decoder(&[0xFF])).is_err());
         assert!(take_partition(&mut decoder(&[0xFF])).is_err());
         assert!(take_scope(&mut decoder(&[0xFF])).is_err());
-        assert!(take_blocker(&mut decoder(&[0xFF])).is_err());
         assert!(take_secondary_value(&mut decoder(&[0xFF])).is_err());
         assert!(take_element_kind(&mut decoder(&[0xFF])).is_err());
         assert!(take_range_direction(&mut decoder(&[0xFF])).is_err());
@@ -1183,12 +1055,13 @@ mod tests {
                 VectorRoutingLayoutV2::SimHashDirectoryV1,
             )
             .unwrap(),
-            VectorGenerationDescriptor::try_new(
+            VectorGenerationDescriptor::try_new_with_routing(
                 1,
                 VectorDistanceMetric::Manhattan,
                 ActiveVectorCodecV2::F32V1,
                 VectorScoreSemanticV2::ManhattanF32V1,
                 CosineNormPolicyV2::NotApplicable,
+                VectorRoutingLayoutV2::SimHashDirectoryV1,
             )
             .unwrap()
         );
@@ -1369,97 +1242,6 @@ mod tests {
         );
         assert!(error.to_string().contains("claim sequence"));
     }
-}
-
-#[inline]
-pub(super) fn ensure_min_len(data: &[u8], expected: usize) -> Result<(), EncodingError> {
-    if data.len() < expected {
-        return Err(EncodingError::BufferTooShort {
-            expected,
-            actual: data.len(),
-        });
-    }
-
-    Ok(())
-}
-
-#[inline]
-pub(super) fn ensure_exact_len(data: &[u8], expected: usize) -> Result<(), EncodingError> {
-    if data.len() != expected {
-        return Err(EncodingError::BufferTooShort {
-            expected,
-            actual: data.len(),
-        });
-    }
-
-    Ok(())
-}
-
-#[inline]
-pub(super) fn checked_len_with_element_count(
-    prefix_len: usize,
-    count: usize,
-    element_len: usize,
-    overflow_message: &str,
-) -> Result<usize, EncodingError> {
-    let payload_len = count
-        .checked_mul(element_len)
-        .ok_or_else(|| EncodingError::Custom(overflow_message.to_string()))?;
-    prefix_len
-        .checked_add(payload_len)
-        .ok_or_else(|| EncodingError::Custom(overflow_message.to_string()))?;
-    Ok(payload_len + prefix_len)
-}
-
-#[inline]
-pub(super) fn take_slice<'a>(
-    data: &'a [u8],
-    offset: &mut usize,
-    len: usize,
-) -> Result<&'a [u8], EncodingError> {
-    let start = *offset;
-    let end = start
-        .checked_add(len)
-        .ok_or(EncodingError::BufferTooShort {
-            expected: usize::MAX,
-            actual: data.len(),
-        })?;
-    let slice = data.get(start..end).ok_or(EncodingError::BufferTooShort {
-        expected: end,
-        actual: data.len(),
-    })?;
-    *offset = end;
-    Ok(slice)
-}
-
-#[inline]
-pub(super) fn take_u8(data: &[u8], offset: &mut usize) -> Result<u8, EncodingError> {
-    Ok(take_slice(data, offset, ENCODING_TYPE_LEN)?[0])
-}
-
-#[inline]
-pub(super) fn take_u32_le(data: &[u8], offset: &mut usize) -> Result<usize, EncodingError> {
-    let bytes = take_slice(data, offset, U32_LEN)?;
-    Ok(u32::from_le_bytes(bytes.try_into().expect("u32 field is 4 bytes")) as usize)
-}
-
-#[inline]
-pub(super) fn take_u32_be(data: &[u8], offset: &mut usize) -> Result<usize, EncodingError> {
-    let bytes = take_slice(data, offset, U32_LEN)?;
-    Ok(u32::from_be_bytes(bytes.try_into().expect("u32 field is 4 bytes")) as usize)
-}
-
-#[inline]
-pub(super) fn take_u64_le(data: &[u8], offset: &mut usize) -> Result<u64, EncodingError> {
-    let bytes = take_slice(data, offset, U64_LEN)?;
-    Ok(u64::from_le_bytes(
-        bytes.try_into().expect("u64 field is 8 bytes"),
-    ))
-}
-
-#[cfg(test)]
-mod raw_tests {
-    use super::*;
 
     #[test]
     fn ensure_len_helpers_report_exact_contracts() {

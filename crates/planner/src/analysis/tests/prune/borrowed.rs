@@ -5,7 +5,7 @@ use helix_ast::{expr, value::PropertyValue};
 use crate::analysis::{self, PrunedPredicate};
 use crate::{error, ir};
 
-use super::super::allocations;
+use crate::test_support::allocations;
 
 mod legacy;
 

@@ -1,8 +1,8 @@
 //! Shared access-filter index application flow.
 
 use super::super::atoms::{
-    AccessEqualityDomain, AccessFilterIndexAtom, AccessFilterIndexAtoms, AccessFilterIndexPlan,
-    AccessFilterIndexPlanMatch,
+    access_filter_index_plan, AccessEqualityDomain, AccessFilterIndexAtom, AccessFilterIndexAtoms,
+    AccessFilterIndexPlan, AccessFilterIndexPlanMatch,
 };
 use super::super::labels::access_filter_label;
 use super::contracts::{
@@ -188,7 +188,7 @@ pub(super) fn predicate_index_source<F>(
 where
     F: AccessFilterIndexFamily,
 {
-    match super::index_plan(predicate, label, planner_limits) {
+    match access_filter_index_plan(predicate, label, planner_limits) {
         AccessFilterIndexPlanMatch::Planned(plan) => {
             index_source_for_plan::<F>(label, &plan, indexes)
                 .map_err(AccessFilterIndexRejection::MissingIndex)
@@ -204,9 +204,6 @@ where
 pub(super) struct ConjunctIndexSplit<S> {
     /// Intersection of every admitted conjunct source.
     pub(super) source: S,
-    /// Conjuncts decided by `source` for label rows, including conjuncts that
-    /// are tautological for the label, in predicate order. Never empty.
-    pub(super) decided: Vec<helix_ast::expr::Predicate>,
     /// Conjuncts `source` cannot decide, in predicate order.
     pub(super) residual: Vec<helix_ast::expr::Predicate>,
 }
@@ -230,17 +227,14 @@ where
     };
 
     let mut indexed = Vec::new();
-    let mut decided = Vec::new();
     let mut residual = Vec::new();
     for predicate in predicates {
         if analysis::predicate_is_tautological_for_label(predicate, label) {
-            decided.push(predicate.clone());
             continue;
         }
         match predicate_index_source::<F>(predicate, label, indexes, planner_limits) {
             Ok(source) if admit(&source, predicate) => {
                 indexed.push(source);
-                decided.push(predicate.clone());
             }
             Ok(_) | Err(_) => residual.push(predicate.clone()),
         }
@@ -253,11 +247,7 @@ where
             .expect("partial-index rewrite already proved one indexed conjunct"),
         _ => F::intersection_source(indexed),
     };
-    Ok(ConjunctIndexSplit {
-        source,
-        decided,
-        residual,
-    })
+    Ok(ConjunctIndexSplit { source, residual })
 }
 
 /// Validated conjunction of already-validated conjuncts, if any.

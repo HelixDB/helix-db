@@ -181,7 +181,7 @@ async fn hash_probe_continuations_preserve_error_order_and_release_owned_state()
         r::Value::Entity(r::Entity::Node(ids[0])),
         r::Value::Entity(r::Entity::Node(u64::MAX)),
     ] {
-        push_row(&mut rows, vec![value, r::Value::Null], limits).unwrap();
+        push_row(&mut rows, vec![value, r::Value::Null]).unwrap();
     }
     let mut cursor = ProbeCursor::new(rows.finish());
     let first = cursor
@@ -244,7 +244,6 @@ async fn hash_probe_continuations_preserve_error_order_and_release_owned_state()
             push_row(
                 &mut rows,
                 vec![r::Value::Entity(r::Entity::Node(ids[0])), r::Value::Null],
-                limits,
             )
             .unwrap();
         }

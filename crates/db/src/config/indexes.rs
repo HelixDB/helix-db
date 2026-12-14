@@ -164,11 +164,6 @@ impl TextIndexDefinition {
         self.positions_enabled
     }
 
-    /// Return the lookup key for this definition.
-    pub fn key(&self) -> (TextElementType, String, String) {
-        (self.element_type, self.label.clone(), self.property.clone())
-    }
-
     /// Create a new node text index definition.
     pub fn new_node(label: impl Into<String>, property: impl Into<String>) -> ConfigResult<Self> {
         Self::new(TextElementType::Node, label, property)
@@ -333,11 +328,6 @@ impl VectorIndexDefinition {
     /// Failure probability for adaptive thresholding.
     pub const fn adaptive_failure_prob(&self) -> f32 {
         self.adaptive_failure_prob.get()
-    }
-
-    /// Return the lookup key for this definition
-    pub fn key(&self) -> (VectorElementType, String, String) {
-        (self.element_type, self.label.clone(), self.property.clone())
     }
 
     /// Create a new node vector index definition
@@ -631,7 +621,7 @@ impl SecondaryIndexDefinition {
     ///
     /// let definition = SecondaryIndexDefinition::edge_unique_equality("PAID", "event_id").unwrap();
     /// assert!(definition.unique());
-    /// assert!(definition.is_edge());
+    /// assert_eq!(definition.element_type(), db::config::SecondaryIndexElementType::Edge);
     /// assert!(!SecondaryIndexDefinition::edge_equality("PAID", "event_id").unwrap().unique());
     /// ```
     pub fn edge_unique_equality(
@@ -727,21 +717,6 @@ impl SecondaryIndexDefinition {
     pub fn scoped_property(&self) -> String {
         scoped_secondary_index_property(self.label(), self.property())
     }
-
-    /// Return a human-readable name for the scoped property.
-    pub fn display_scope(&self) -> String {
-        format!("{}.{}", self.label(), self.property())
-    }
-
-    /// Whether this definition applies to node properties.
-    pub fn is_node(&self) -> bool {
-        self.element_type() == SecondaryIndexElementType::Node
-    }
-
-    /// Whether this definition applies to edge properties.
-    pub fn is_edge(&self) -> bool {
-        self.element_type() == SecondaryIndexElementType::Edge
-    }
 }
 
 /// Build the internal property key used for label-scoped secondary indexes.
@@ -761,11 +736,6 @@ pub fn split_scoped_secondary_index_property(property: &str) -> Option<(&str, &s
     }
 
     Some((label, property))
-}
-
-/// Check whether an internal secondary-index key is label scoped.
-pub fn is_scoped_secondary_index_property(property: &str) -> bool {
-    split_scoped_secondary_index_property(property).is_some()
 }
 
 /// Effective runtime projection of canonical V2 `Active` definitions.

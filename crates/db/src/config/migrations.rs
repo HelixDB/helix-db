@@ -152,23 +152,10 @@ impl MigrationTuning {
         self
     }
 
-    /// Replaces the active-loop interval.
-    pub const fn with_active_interval_millis(
-        self,
-        interval: MigrationActiveIntervalMillis,
-    ) -> Self {
-        self.with_active_interval(interval)
-    }
-
     /// Replaces the idle-loop interval.
     pub const fn with_idle_interval(mut self, interval: MigrationIdleIntervalMillis) -> Self {
         self.idle_interval_millis = interval;
         self
-    }
-
-    /// Replaces the idle-loop interval.
-    pub const fn with_idle_interval_millis(self, interval: MigrationIdleIntervalMillis) -> Self {
-        self.with_idle_interval(interval)
     }
 }
 

@@ -14,7 +14,7 @@ pub(in crate::planning::selected::native) fn native_access_stream_from_ast(
 ) -> Result<NativeAccessStreamRoot, error::PlannerError> {
     match family::access_stream_shape_from_ast(root) {
         family::NativeAccessStreamShape::Source(source) => {
-            source_access_stream_from_source(ctx, source)
+            source::source_stream_from_source(ctx, source).map(NativeAccessStreamRoot::Stream)
         }
         family::NativeAccessStreamShape::Wrapper(wrapper) => {
             wrapped_access_stream_from_ast(ctx, wrapper)
@@ -23,13 +23,6 @@ pub(in crate::planning::selected::native) fn native_access_stream_from_ast(
             Ok(NativeAccessStreamRoot::NotAccessStream)
         }
     }
-}
-
-fn source_access_stream_from_source(
-    ctx: &context::PlannerContext,
-    source: source::NativeSourceAst<'_>,
-) -> Result<NativeAccessStreamRoot, error::PlannerError> {
-    source::source_stream_from_source(ctx, source).map(NativeAccessStreamRoot::Stream)
 }
 
 fn wrapped_access_stream_from_ast(

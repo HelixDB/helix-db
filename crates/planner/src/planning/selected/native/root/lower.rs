@@ -26,8 +26,7 @@ pub(super) fn variable_source_root_from_ast(
         variable_source::NativeVariableSourceRoot::Source(source) => Ok(result::selectable_expr(
             logical::LogicalExpr::VariableSource(source),
         )),
-        variable_source::NativeVariableSourceRoot::InputConsuming
-        | variable_source::NativeVariableSourceRoot::NotVariableSource => {
+        variable_source::NativeVariableSourceRoot::NotVariableSource => {
             Ok(NativeSelectableRoot::NotSelectable)
         }
     }
@@ -51,8 +50,7 @@ pub(super) fn source_mutation_root_from_ast(
         mutation::NativeMutationRoot::Source(mutation) => Ok(result::selectable_expr(
             logical::LogicalExpr::RootMutation(mutation),
         )),
-        mutation::NativeMutationRoot::InputConsuming
-        | mutation::NativeMutationRoot::NotMutation => Ok(NativeSelectableRoot::NotSelectable),
+        mutation::NativeMutationRoot::NotMutation => Ok(NativeSelectableRoot::NotSelectable),
     }
 }
 

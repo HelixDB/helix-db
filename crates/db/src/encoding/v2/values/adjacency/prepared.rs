@@ -102,7 +102,7 @@ mod tests {
         for bytes in [
             encode_edges(&edges),
             delta.encode(),
-            empty_edges_bytes(),
+            encode_edges(&Edges::new()),
             Bytes::new(),
         ] {
             let prepared = prepare_edges(&bytes).unwrap();

@@ -3,17 +3,6 @@
 use super::*;
 
 impl<'db> ExecutionContext<'db> {
-    #[cfg(test)]
-    pub(in crate::execution::interpreter::stream::projection) async fn binding_projection(
-        &self,
-        row: &ExecutionRow,
-        projection: &ir::BindingProjectionPlan,
-    ) -> Result<Option<(String, DbPropertyValue)>> {
-        let mut resolver = eval::RowValueResolver::new(self);
-        self.binding_projection_with_resolver(row, projection, &mut resolver)
-            .await
-    }
-
     pub(in crate::execution::interpreter::stream::projection) async fn binding_projection_with_resolver(
         &self,
         row: &ExecutionRow,

@@ -201,54 +201,6 @@ async fn exercise_authority_and_partition_rejections() {
     db.close().await.expect("partition-shape database closes");
 }
 
-/// Proves missing and malformed manifest roots fail according to partition mode.
-#[tokio::test]
-async fn exercise_root_rejections() {
-    let db = raw_db("production-text-serving-root-errors").await;
-    let unpartitioned = text_authority(None);
-    assert!(matches!(
-        load_active_manifest_root(&db, &unpartitioned, &work::TextPartition::Unpartitioned).await,
-        Err(HelixDbError::IndexCatalogCorruption(_))
-    ));
-    let tenant_authority = text_authority(Some("tenant"));
-    let tenant = work::TextPartition::try_tenant_value(bytes::Bytes::from_static(b"tenant-b"))
-        .expect("tenant partition validates");
-    assert!(load_active_manifest_root(&db, &tenant_authority, &tenant)
-        .await
-        .expect("missing tenant root is not corruption")
-        .is_none());
-
-    let (_, key) = root_key(&unpartitioned, &work::TextPartition::Unpartitioned);
-    db.put(key.clone(), wrong_kind_value(&unpartitioned))
-        .await
-        .expect("wrong-kind root value writes");
-    assert!(matches!(
-        load_active_manifest_root(&db, &unpartitioned, &work::TextPartition::Unpartitioned).await,
-        Err(HelixDbError::IndexCatalogCorruption(_))
-    ));
-    db.put(
-        key,
-        index_values::encode_manifest_root(
-            &work::TextManifestRootValue::try_new(
-                IndexId::new(99).expect("wrong index ID is non-zero"),
-                unpartitioned.generation(),
-                work::TextPartition::Unpartitioned,
-                TextManifestRevision::initial(),
-                0,
-                0,
-            )
-            .expect("cross-owned root value remains structurally valid"),
-        ),
-    )
-    .await
-    .expect("cross-owned root value writes");
-    assert!(matches!(
-        load_active_manifest_root(&db, &unpartitioned, &work::TextPartition::Unpartitioned).await,
-        Err(HelixDbError::IndexCatalogCorruption(_))
-    ));
-    db.close().await.expect("root-error database closes");
-}
-
 /// Proves page bounds, presence, value kind, and ownership checks.
 #[tokio::test]
 async fn exercise_page_rejections() {

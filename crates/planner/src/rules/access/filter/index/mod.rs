@@ -16,7 +16,6 @@ use self::contracts::{
     AccessFilterIndexApplication, AccessFilterIndexRejection, PartialIndexFilterApplication,
     PartialIndexFilterRejection,
 };
-use super::atoms::{access_filter_index_plan, AccessFilterIndexPlanMatch};
 use super::AccessFilterRewrite;
 use crate::{analysis, catalog, context, ir, logical};
 
@@ -228,12 +227,4 @@ fn partial_index_application_rewrite<T>(
             | PartialIndexFilterRejection::ResidualBranchesUnrepresentable,
         ) => AccessFilterRewrite::NotApplicable,
     }
-}
-
-fn index_plan(
-    predicate: &helix_ast::expr::Predicate,
-    label: &crate::ir::NonEmptyString,
-    planner_limits: &context::PlannerLimits,
-) -> AccessFilterIndexPlanMatch {
-    access_filter_index_plan(predicate, label, planner_limits)
 }

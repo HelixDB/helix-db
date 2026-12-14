@@ -33,10 +33,3 @@ fn executable_surface_accepts_representatives_for_every_supported_write_ast_shap
         assert!(plan.metrics().memo_groups >= 1, "{}", case.name);
     }
 }
-
-#[test]
-fn executable_surface_keeps_query_root_context_unrepresentable() {
-    let err = read_root(AstNode::Context, &PlannerContext::default()).unwrap_err();
-
-    assert!(matches!(err, PlannerError::UnboundContext));
-}

@@ -297,7 +297,6 @@ fn shape_validation_has_no_heap_frontier_for_scalar_wide_or_deep_values() {
     ] {
         let (peak, live) = observe(|| {
             value.validate_shape().unwrap();
-            value.validate_depth().unwrap();
             OBSERVATION.with(Cell::get).peak
         });
         assert_eq!(

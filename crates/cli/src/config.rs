@@ -242,110 +242,6 @@ impl S3StorageConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct VectorConfig {
-    #[serde(default = "default_m")]
-    pub m: u32,
-    #[serde(default = "default_ef_construction")]
-    pub ef_construction: u32,
-    #[serde(default = "default_ef_search")]
-    pub ef_search: u32,
-    #[serde(default = "default_db_max_size_gb")]
-    pub db_max_size_gb: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct GraphConfig {
-    #[serde(default)]
-    pub secondary_indices: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DbConfig {
-    #[serde(default, skip_serializing_if = "is_default_vector_config")]
-    pub vector_config: VectorConfig,
-    #[serde(default, skip_serializing_if = "is_default_graph_config")]
-    pub graph_config: GraphConfig,
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
-    pub mcp: bool,
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
-    pub bm25: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schema: Option<String>,
-    #[serde(
-        default = "default_embedding_model",
-        skip_serializing_if = "is_default_embedding_model"
-    )]
-    pub embedding_model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub graphvis_node_label: Option<String>,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_m() -> u32 {
-    16
-}
-
-fn default_ef_construction() -> u32 {
-    128
-}
-
-fn default_ef_search() -> u32 {
-    768
-}
-
-fn default_db_max_size_gb() -> u32 {
-    20
-}
-
-fn default_embedding_model() -> Option<String> {
-    Some("text-embedding-ada-002".to_string())
-}
-
-fn is_default_embedding_model(value: &Option<String>) -> bool {
-    *value == default_embedding_model()
-}
-
-fn is_true(value: &bool) -> bool {
-    *value
-}
-
-fn is_default_vector_config(value: &VectorConfig) -> bool {
-    *value == VectorConfig::default()
-}
-
-fn is_default_graph_config(value: &GraphConfig) -> bool {
-    *value == GraphConfig::default()
-}
-
-impl Default for VectorConfig {
-    fn default() -> Self {
-        Self {
-            m: default_m(),
-            ef_construction: default_ef_construction(),
-            ef_search: default_ef_search(),
-            db_max_size_gb: default_db_max_size_gb(),
-        }
-    }
-}
-
-impl Default for DbConfig {
-    fn default() -> Self {
-        Self {
-            vector_config: VectorConfig::default(),
-            graph_config: GraphConfig::default(),
-            mcp: true,
-            bm25: true,
-            schema: None,
-            embedding_model: default_embedding_model(),
-            graphvis_node_label: None,
-        }
-    }
-}
-
 fn default_local_port() -> u16 {
     DEFAULT_LOCAL_PORT
 }
@@ -421,12 +317,6 @@ pub enum DatabaseReference {
 }
 
 impl DatabaseReference {
-    pub fn id(&self) -> &str {
-        match self {
-            Self::Cluster(id) | Self::Tenant(id) => id,
-        }
-    }
-
     pub fn query_request(&self) -> serde_json::Value {
         match self {
             Self::Cluster(id) => serde_json::json!({"clusterId": id}),
@@ -501,19 +391,6 @@ pub struct EnterpriseInstanceConfig {
 pub enum InstanceInfo<'a> {
     Local(&'a LocalInstanceConfig),
     Enterprise(&'a EnterpriseInstanceConfig),
-}
-
-impl InstanceInfo<'_> {
-    pub fn is_local(&self) -> bool {
-        matches!(self, Self::Local(_))
-    }
-
-    pub fn database(&self) -> Option<&DatabaseReference> {
-        match self {
-            Self::Local(_) => None,
-            Self::Enterprise(config) => Some(&config.database),
-        }
-    }
 }
 
 impl HelixConfig {

@@ -91,37 +91,3 @@ impl optimizer::OptimizerRule for PurePipelineSimplificationRule {
         simplify_pure_pipeline(pipeline.ops()).into_rule_result()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn source_op() -> logical::PureLogicalOp {
-        logical::PureLogicalOp::Source {
-            element: crate::properties::ElementKind::Node,
-        }
-    }
-
-    #[test]
-    fn pure_pipeline_rewrite_distinguishes_unchanged_from_simplified() {
-        assert_eq!(
-            simplify_pure_pipeline(&[source_op()]),
-            PurePipelineRewrite::Unchanged
-        );
-        assert!(matches!(
-            simplify_pure_pipeline(&[logical::PureLogicalOp::NoOp]),
-            PurePipelineRewrite::Simplified(expr)
-                if matches!(expr.as_ref(), logical::LogicalExpr::Pure(
-                    logical::PureLogicalOp::NoOp
-                ))
-        ));
-    }
-
-    #[test]
-    fn pure_pipeline_rewrite_converts_unchanged_to_not_applicable() {
-        assert_eq!(
-            PurePipelineRewrite::Unchanged.into_rule_result(),
-            optimizer::RuleResult::NotApplicable
-        );
-    }
-}

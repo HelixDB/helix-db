@@ -2,12 +2,11 @@
 
 use super::{
     scoped_secondary_index_property, CacheConfig, CacheMode, CacheWarmMode, DbConfig,
-    DiskCacheConfig, EdgeEncoding, EdgeUpdatePolicy, FtsHybridCacheConfig, FtsMemoryCacheConfig,
-    FtsWarmConfig, HelixConfig, MigrationActiveIntervalMillis, MigrationBatchBytes,
-    MigrationBatchRows, MigrationIdleIntervalMillis, MigrationTuning, MigrationWorkerMode,
-    NonEmptyPathBuf, ObjectStoreWarmLevel, RangeIndexDirection, RuntimeIndexCatalog,
-    SecondaryIndexDefinition, SecondaryIndexElementType, SecondaryIndexKind,
-    SecondaryIndexLifecycleBatchRows, SimHasherCacheSettings, SlateHybridCacheConfig,
+    DiskCacheConfig, FtsHybridCacheConfig, FtsMemoryCacheConfig, FtsWarmConfig, HelixConfig,
+    MigrationActiveIntervalMillis, MigrationBatchBytes, MigrationBatchRows,
+    MigrationIdleIntervalMillis, MigrationTuning, MigrationWorkerMode, NonEmptyPathBuf,
+    ObjectStoreWarmLevel, RangeIndexDirection, RuntimeIndexCatalog, SecondaryIndexDefinition,
+    SecondaryIndexElementType, SecondaryIndexKind, SimHasherCacheSettings, SlateHybridCacheConfig,
     SlateMemoryCacheConfig, SlateObjectStoreCacheSettings, SlateWarmConfig, SstCompression,
     TextAnalyzerKind, TextElementType, TextIndexDefinition, VectorElementType,
     VectorIndexDefinition, VectorMemoryBudget, VectorMemoryHydrationMode, VectorMemorySettings,
@@ -66,10 +65,6 @@ fn text_index_definition_exposes_validated_semantics_without_persistence_identit
         .with_analyzer(TextAnalyzerKind::WhitespaceLowercase)
         .with_positions_enabled(true);
     assert_eq!(definition.element_type(), TextElementType::Edge);
-    assert_eq!(
-        definition.key(),
-        (TextElementType::Edge, "Message".into(), "body".into())
-    );
     assert_eq!(definition.analyzer().as_str(), "whitespace_lowercase");
     assert!(definition.positions_enabled());
 }
@@ -77,10 +72,6 @@ fn text_index_definition_exposes_validated_semantics_without_persistence_identit
 #[test]
 fn db_config_rejects_invalid_raw_values() {
     assert!(DbConfig::new().try_with_id_lease_size(0).is_err());
-    assert!(DbConfig::new().try_with_encoding_type_u8(0xff).is_err());
-    assert!(DbConfig::new()
-        .try_with_edge_update_policy_u8(0xff)
-        .is_err());
     assert!(NonEmptyPathBuf::try_new("").is_err());
     assert!(DiskCacheConfig::try_new("/tmp/cache", 0).is_err());
     assert!(SlateObjectStoreCacheSettings::try_new(
@@ -124,88 +115,21 @@ fn slate_hybrid_disk_layout_scales_embedded_and_managed_caches() {
 }
 
 #[test]
-fn db_config_uses_typed_edge_settings() {
-    let config = DbConfig::new()
-        .with_encoding_type(EdgeEncoding::Efp)
-        .with_edge_update_policy(EdgeUpdatePolicy::Lazy)
-        .with_max_concurrent_reads(0);
-
-    assert_eq!(config.default_encoding_type(), EdgeEncoding::Efp);
-    assert_eq!(config.edge_update_policy(), EdgeUpdatePolicy::Lazy);
-    assert_eq!(EdgeUpdatePolicy::Lazy.as_u8(), 0x01);
-    assert_eq!(config.max_concurrent_reads(), 1);
-    assert!(matches!(config.cache().mode(), CacheMode::Memory { .. }));
-
-    for (raw, expected) in [
-        (0, EdgeEncoding::None),
-        (0x10, EdgeEncoding::None),
-        (1, EdgeEncoding::Efp),
-        (0x11, EdgeEncoding::Efp),
-    ] {
-        assert_eq!(EdgeEncoding::try_from(raw).unwrap(), expected);
-    }
-    for (raw, expected) in [
-        (0, EdgeUpdatePolicy::Eager),
-        (1, EdgeUpdatePolicy::Lazy),
-        (2, EdgeUpdatePolicy::Adaptive),
-    ] {
-        assert_eq!(EdgeUpdatePolicy::try_from(raw).unwrap(), expected);
-    }
-}
-
-#[test]
 fn db_config_builders_preserve_checked_runtime_contracts() {
     let cache = CacheConfig::new(VectorMemorySettings::default(), CacheMode::VectorMemoryOnly);
     let config = DbConfig::new()
-        .try_with_encoding_type_u8(1)
-        .expect("legacy EFP byte is valid")
-        .try_with_edge_update_policy_u8(2)
-        .expect("legacy adaptive policy byte is valid")
         .try_with_id_lease_size(42)
         .expect("positive lease size is valid")
         .with_id_lease_refill_threshold(21)
-        .with_wal(false)
-        .with_adaptive_updates(2048)
-        .with_cache(cache.clone())
-        .with_open_attribution(super::OpenAttribution {
-            db_client_id: Some("client-1".to_string()),
-            writer_open_id: Some("open-1".to_string()),
-            open_reason: Some("test".to_string()),
-            requested_term: Some(7),
-            election_tick_id: Some("tick-1".to_string()),
-            fence_op_id: Some("fence-1".to_string()),
-            gateway_instance_id: Some("gateway-1".to_string()),
-        });
+        .with_cache(cache.clone());
 
-    assert_eq!(config.default_encoding_type(), EdgeEncoding::Efp);
-    assert_eq!(
-        config.default_encoding_type_byte(),
-        EdgeEncoding::Efp.as_u8()
-    );
-    assert_eq!(config.edge_update_policy(), EdgeUpdatePolicy::Adaptive);
-    assert_eq!(
-        config.edge_update_policy_byte(),
-        EdgeUpdatePolicy::Adaptive.as_u8()
-    );
+    assert!(matches!(
+        DbConfig::new().cache().mode(),
+        CacheMode::Memory { .. }
+    ));
     assert_eq!(config.id_lease_size(), 42);
     assert_eq!(config.id_lease_refill_threshold(), 21);
-    assert!(!config.enable_wal);
-    assert_eq!(config.high_degree_threshold, 2048);
     assert_eq!(config.cache(), &cache);
-
-    let Some(attribution) = config.open_attribution.as_ref() else {
-        panic!("open attribution should be attached");
-    };
-    assert_eq!(attribution.db_client_id.as_deref(), Some("client-1"));
-    assert_eq!(attribution.writer_open_id.as_deref(), Some("open-1"));
-    assert_eq!(attribution.open_reason.as_deref(), Some("test"));
-    assert_eq!(attribution.requested_term, Some(7));
-    assert_eq!(attribution.election_tick_id.as_deref(), Some("tick-1"));
-    assert_eq!(attribution.fence_op_id.as_deref(), Some("fence-1"));
-    assert_eq!(
-        attribution.gateway_instance_id.as_deref(),
-        Some("gateway-1")
-    );
 }
 
 #[test]
@@ -374,14 +298,6 @@ fn warm_mode_parses_and_slate_cache_rejects_invalid_bounds() {
         .parse::<CacheWarmMode>()
         .unwrap_err()
         .contains("expected blocking, background, or off"));
-
-    // The total saturates rather than overflowing.
-    assert_eq!(
-        SlateMemoryCacheConfig::try_new(u64::MAX, 1)
-            .unwrap()
-            .total_bytes(),
-        u64::MAX
-    );
     assert!(SlateWarmConfig::background(1, 0).is_err());
     assert!(SlateWarmConfig::blocking(0, 1).is_err());
 
@@ -470,7 +386,6 @@ fn cache_config_represents_vector_only_memory_and_hybrid_states() {
         ObjectStoreWarmLevel::L0
     );
     assert_eq!(hybrid.fts_memory_bytes(), 32);
-    assert_eq!(hybrid.fts_disk_bytes(), 64);
 }
 
 #[test]
@@ -479,15 +394,8 @@ fn cache_config_projects_every_optional_fts_and_warm_lane() {
         CacheConfig::new(VectorMemorySettings::default(), CacheMode::VectorMemoryOnly);
     assert_eq!(vector_only.slate_warm(), None);
     assert_eq!(vector_only.fts_memory_bytes(), 0);
-    assert_eq!(vector_only.fts_disk_root(), None);
-    assert_eq!(vector_only.fts_disk_bytes(), 0);
     assert_eq!(vector_only.fts_warm_mode(), CacheWarmMode::Off);
-    assert_eq!(vector_only.fts_warm_concurrency(), 1);
     assert_eq!(vector_only.fts_startup_generation_limit(), None);
-    assert_eq!(
-        vector_only.fts_generation_grace_period(),
-        std::time::Duration::from_secs(300)
-    );
 
     let memory_without_fts = CacheConfig::new(
         VectorMemorySettings::default(),
@@ -499,9 +407,7 @@ fn cache_config_projects_every_optional_fts_and_warm_lane() {
     );
     assert_eq!(memory_without_fts.slate_warm(), Some(&SlateWarmConfig::Off));
     assert_eq!(memory_without_fts.fts_memory_bytes(), 0);
-    assert_eq!(memory_without_fts.fts_disk_root(), None);
     assert_eq!(memory_without_fts.fts_warm_mode(), CacheWarmMode::Off);
-    assert_eq!(memory_without_fts.fts_warm_concurrency(), 1);
     assert_eq!(memory_without_fts.fts_startup_generation_limit(), None);
 
     let memory_fts =
@@ -517,12 +423,7 @@ fn cache_config_projects_every_optional_fts_and_warm_lane() {
     );
     assert_eq!(memory_with_fts.fts_memory_bytes(), 23);
     assert_eq!(memory_with_fts.fts_warm_mode(), CacheWarmMode::Blocking);
-    assert_eq!(memory_with_fts.fts_warm_concurrency(), 29);
     assert_eq!(memory_with_fts.fts_startup_generation_limit(), Some(31));
-    assert_eq!(
-        memory_with_fts.fts_generation_grace_period(),
-        std::time::Duration::from_secs(37)
-    );
 
     let object_store = SlateObjectStoreCacheSettings::try_new(
         "/tmp/cache-config-object-store",
@@ -548,10 +449,7 @@ fn cache_config_projects_every_optional_fts_and_warm_lane() {
         Some(SlateWarmConfig::Blocking { .. })
     ));
     assert_eq!(hybrid_without_fts.fts_memory_bytes(), 0);
-    assert_eq!(hybrid_without_fts.fts_disk_root(), None);
-    assert_eq!(hybrid_without_fts.fts_disk_bytes(), 0);
     assert_eq!(hybrid_without_fts.fts_warm_mode(), CacheWarmMode::Off);
-    assert_eq!(hybrid_without_fts.fts_warm_concurrency(), 1);
     assert_eq!(hybrid_without_fts.fts_startup_generation_limit(), None);
 
     let hybrid_fts = FtsHybridCacheConfig::try_new(
@@ -572,18 +470,8 @@ fn cache_config_projects_every_optional_fts_and_warm_lane() {
         },
     );
     assert_eq!(hybrid_with_fts.fts_memory_bytes(), 41);
-    assert_eq!(
-        hybrid_with_fts.fts_disk_root(),
-        Some(std::path::PathBuf::from("/tmp/cache-config-fts"))
-    );
-    assert_eq!(hybrid_with_fts.fts_disk_bytes(), 43);
     assert_eq!(hybrid_with_fts.fts_warm_mode(), CacheWarmMode::Background);
-    assert_eq!(hybrid_with_fts.fts_warm_concurrency(), 47);
     assert_eq!(hybrid_with_fts.fts_startup_generation_limit(), None);
-    assert_eq!(
-        hybrid_with_fts.fts_generation_grace_period(),
-        std::time::Duration::from_secs(53)
-    );
 }
 
 #[test]
@@ -637,7 +525,6 @@ fn vector_memory_settings_are_always_enabled_and_may_be_bounded() {
     assert_eq!(configured.simhasher_cache(), simhasher);
     assert_eq!(simhasher.bytes(), 4096);
     assert_eq!(simhasher.entries(), 3);
-    assert_eq!(simhasher.maximum_f32_dimension(), 16);
 }
 
 #[test]
@@ -654,7 +541,6 @@ fn vector_memory_config_rejects_invalid_zero_values() {
     let defaults = SimHasherCacheSettings::default();
     assert_eq!(defaults.bytes(), 32 * 1024 * 1024);
     assert_eq!(defaults.entries(), 64);
-    assert_eq!(defaults.maximum_f32_dimension(), 131_072);
 }
 
 #[test]
@@ -697,9 +583,7 @@ fn migration_tuning_types_reject_zero_and_project_every_replacement() {
         .with_batch_rows(rows)
         .with_batch_bytes(bytes)
         .with_active_interval(active)
-        .with_active_interval_millis(active)
-        .with_idle_interval(idle)
-        .with_idle_interval_millis(idle);
+        .with_idle_interval(idle);
     assert_eq!(tuned.worker_mode(), MigrationWorkerMode::Disabled);
     assert_eq!(tuned.batch_rows(), rows);
     assert_eq!(tuned.batch_bytes(), bytes);
@@ -738,14 +622,6 @@ fn vector_index_definition_exposes_validated_semantics_without_persistence_ident
     .with_adaptive_failure_prob(0.25)
     .expect("valid failure probability");
     assert_eq!(definition.element_type(), VectorElementType::Edge);
-    assert_eq!(
-        definition.key(),
-        (
-            VectorElementType::Edge,
-            "MENTIONS".into(),
-            "embedding".into()
-        )
-    );
     assert_eq!(definition.dimension(), 4);
     assert_eq!(definition.metric(), VectorDistanceMetric::Euclidean);
     assert_eq!(definition.m(), 32);
@@ -756,25 +632,6 @@ fn vector_index_definition_exposes_validated_semantics_without_persistence_ident
     assert_eq!(definition.sampling_ratio(), 0.25);
     assert!(!definition.adaptive_enabled());
     assert_eq!(definition.adaptive_failure_prob(), 0.25);
-
-    let definition =
-        VectorIndexDefinition::new_node("Doc", "embedding", 3, VectorDistanceMetric::Cosine)
-            .unwrap();
-    assert!(definition.clone().with_m(0).is_err());
-    assert!(definition.clone().with_m0(0).is_err());
-    assert!(definition.clone().with_ef_construction(0).is_err());
-    assert!(definition.clone().with_ml(-1.0).is_err());
-    assert!(definition
-        .clone()
-        .with_simhash_threshold(SIMHASH_BITS + 8)
-        .is_err());
-    assert!(definition.clone().with_sampling_ratio(2.0).is_err());
-    assert!(definition.with_adaptive_failure_prob(2.0).is_err());
-
-    assert!(
-        VectorIndexDefinition::new_node("Doc", "embedding", 0, VectorDistanceMetric::Cosine)
-            .is_err()
-    );
 }
 
 #[test]
@@ -843,17 +700,11 @@ fn secondary_index_definition_constructors_preserve_validated_semantics() {
 
     for definition in definitions {
         assert_eq!(
-            definition.display_scope(),
-            format!("{}.{}", definition.label(), definition.property())
-        );
-        assert_eq!(
             super::split_scoped_secondary_index_property(&definition.scoped_property()),
             Some((definition.label(), definition.property()))
         );
     }
-    let scoped = scoped_secondary_index_property("User", "email");
-    assert!(super::is_scoped_secondary_index_property(&scoped));
-    assert!(!super::is_scoped_secondary_index_property("email"));
+    assert_eq!(super::split_scoped_secondary_index_property("email"), None);
     assert_eq!(
         super::split_scoped_secondary_index_property("\u{1f}email"),
         None
@@ -867,8 +718,6 @@ fn secondary_index_definition_constructors_preserve_validated_semantics() {
     assert_eq!(unique.element_type(), SecondaryIndexElementType::Node);
     assert_eq!(unique.kind(), SecondaryIndexKind::Equality);
     assert!(unique.unique());
-    assert!(unique.is_node());
-    assert!(!unique.is_edge());
     assert!(!SecondaryIndexDefinition::edge_equality("LIKES", "kind")
         .unwrap()
         .unique());
@@ -877,7 +726,6 @@ fn secondary_index_definition_constructors_preserve_validated_semantics() {
     assert_eq!(edge_unique.kind(), SecondaryIndexKind::Equality);
     assert_eq!(edge_unique.direction(), RangeIndexDirection::Asc);
     assert!(edge_unique.unique());
-    assert!(edge_unique.is_edge());
     assert!(SecondaryIndexDefinition::edge_unique_equality("LIKES\u{1f}internal", "id").is_err());
     assert!(SecondaryIndexDefinition::node_equality("User\u{1f}internal", "email").is_err());
 }
@@ -1556,21 +1404,32 @@ fn vector_index_definition_rejects_invalid_params() {
     let definition =
         VectorIndexDefinition::new_node("Doc", "embedding", 3, VectorDistanceMetric::Cosine)
             .expect("valid vector definition");
+    assert_eq!(definition.m0(), definition.m() * 2);
 
     assert!(definition.clone().with_m(0).is_err());
     assert!(definition.clone().with_m0(0).is_err());
     assert!(definition.clone().with_ef_construction(0).is_err());
+    assert!(definition.clone().with_ml(-1.0).is_err());
     assert!(definition
         .clone()
         .with_simhash_threshold(SIMHASH_BITS + 1)
         .is_err());
+    assert!(definition
+        .clone()
+        .with_simhash_threshold(SIMHASH_BITS + 8)
+        .is_err());
     assert!(definition.clone().with_sampling_ratio(f32::NAN).is_err());
-    assert!(definition.with_adaptive_failure_prob(f32::NAN).is_err());
-}
+    assert!(definition.clone().with_sampling_ratio(2.0).is_err());
+    assert!(definition
+        .clone()
+        .with_adaptive_failure_prob(f32::NAN)
+        .is_err());
+    assert!(definition.with_adaptive_failure_prob(2.0).is_err());
 
-#[test]
-fn secondary_index_lifecycle_batch_rows_reject_zero() {
-    assert_eq!(SecondaryIndexLifecycleBatchRows::new(0), None);
+    assert!(
+        VectorIndexDefinition::new_node("Doc", "embedding", 0, VectorDistanceMetric::Cosine)
+            .is_err()
+    );
 }
 
 #[test]

@@ -12,9 +12,8 @@ mod subsumption;
 
 use super::sources::{
     dedupe_edge_sources, dedupe_node_sources, edge_access_path_from_plan,
-    edge_intersection_from_sources, edge_union_from_sources, empty_access_path_like,
-    node_access_path_from_plan, node_intersection_from_sources, node_union_from_sources,
-    AccessPathFromPlan,
+    edge_intersection_from_sources, edge_union_from_sources, node_access_path_from_plan,
+    node_intersection_from_sources, node_union_from_sources, AccessPathFromPlan,
 };
 use crate::{catalog, digest, ir, logical, optimizer};
 
@@ -57,7 +56,7 @@ impl AccessSetRewrite {
     }
 
     pub(in crate::rules::access) fn rewritten_empty_like(access: &logical::AccessPath) -> Self {
-        Self::Rewritten(empty_access_path_like(access))
+        Self::Rewritten(access.empty_like())
     }
 
     pub(in crate::rules::access) fn into_rule_result(self) -> optimizer::RuleResult {

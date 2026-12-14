@@ -176,7 +176,7 @@ impl Fixture {
             .await
             .unwrap()
             .expect("every model split has a document");
-            split_refs.push(manifest.primary_split_ref().clone());
+            split_refs.push(manifest.split.clone());
         }
         let mut manifest = TextIndexGenerationManifest::new_split(
             index_name,

@@ -44,6 +44,6 @@ use subplan::{lower_selected_branch_plan, lower_selected_run_root_as_subplan};
 
 #[cfg(test)]
 pub(in crate::exec) use contracts::{
-    selected_stream_reserved_delivered_properties, selected_stream_variable_delivered_properties,
+    selected_stream_variable_delivered_properties,
     selected_stream_variable_write_delivered_properties,
 };

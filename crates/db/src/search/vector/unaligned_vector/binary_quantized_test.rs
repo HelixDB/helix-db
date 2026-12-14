@@ -71,21 +71,6 @@ fn test_to_vec_iter() {
 }
 
 #[test]
-fn unaligned_f32_vec() {
-    let original: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0];
-    let bytes: Vec<u8> = original.iter().flat_map(|f| f.to_ne_bytes()).collect();
-
-    let unaligned_owned_from_f32 = UnalignedVector::<f32>::from_vec(original.clone());
-    assert_eq!(bytes, unaligned_owned_from_f32.as_bytes());
-
-    let unchecked_unaligned_owned_from_bytes = UnalignedVector::<f32>::from_bytes_unchecked(&bytes);
-    assert_eq!(bytes, unchecked_unaligned_owned_from_bytes.as_bytes());
-
-    let unaligned_owned_from_bytes = UnalignedVector::<f32>::from_bytes(&bytes).unwrap();
-    assert_eq!(bytes, unaligned_owned_from_bytes.as_bytes());
-}
-
-#[test]
 fn unaligned_binary_quantized_iter_size() {
     let original: Vec<f32> = vec![-1.0, 2.0, -3.0, 4.0, 5.0];
     let unaligned = UnalignedVector::<BinaryQuantized>::from_slice(&original);

@@ -12,6 +12,54 @@ async fn database() -> HelixDB {
     .unwrap()
 }
 
+async fn create_index(db: &HelixDB, spec: helix_ast::index::IndexSpec) {
+    use helix_ast::{batch, query, traversal};
+    let create = batch::write_batch()
+        .var_as("operation", traversal::g().create_index_if_not_exists(spec))
+        .returning(["operation"]);
+    let receipt = db.query(query::QueryRequest::write(create)).await.unwrap();
+    let operation = receipt["operation"]["operation_id"].as_str().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let status_query = batch::read_batch()
+                .var_as("status", traversal::g().get_index_operation(operation))
+                .returning(["status"]);
+            let status = db
+                .query(query::QueryRequest::read(status_query))
+                .await
+                .unwrap();
+            match status["status"]["status"].as_str() {
+                Some("succeeded") => break,
+                Some("queued" | "running") => tokio::task::yield_now().await,
+                state => panic!("unexpected index state: {state:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// Runs `contract` on a current-thread runtime in a named thread with the
+/// native index lifecycle suite's 16 MiB stack allowance.
+fn on_large_stack<F: std::future::Future<Output = ()>>(
+    name: &str,
+    contract: impl FnOnce() -> F + Send + 'static,
+) {
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(contract());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 #[path = "cypher/graph_bindings.rs"]
 mod graph_bindings;
 
@@ -760,43 +808,76 @@ async fn plain_match_windows_bound_rows_and_response_bytes_include_the_envelope(
 
 #[test]
 fn cypher_updates_and_rollbacks_keep_native_indexes_consistent() {
-    // Use the same stack allowance as the native index lifecycle contract suite.
-    std::thread::Builder::new().name("cypher-index-contract".into()).stack_size(16 * 1024 * 1024).spawn(|| {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-            use helix_ast::{batch, expr, index, query, traversal};
-            let db = database().await;
-            run(&db,"CREATE (:Indexed {name:'Ada'})-[:LINK]->(:Indexed {name:'Bob'})").await;
-            let receipt = db.query(query::QueryRequest::write(batch::write_batch().var_as("operation",
-                traversal::g().create_index_if_not_exists(index::IndexSpec::node_unique_equality("Indexed","name"))).returning(["operation"]))).await.unwrap();
-            let operation = receipt["operation"]["operation_id"].as_str().unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(30),async {
-                loop {
-                    let status = db.query(query::QueryRequest::read(batch::read_batch().var_as("status",
-                        traversal::g().get_index_operation(operation)).returning(["status"]))).await.unwrap();
-                    match status["status"]["status"].as_str() {
-                        Some("succeeded") => break,
-                        Some("queued" | "running") => tokio::task::yield_now().await,
-                        state => panic!("unexpected index state: {state:?}"),
-                    }
-                }
-            }).await.unwrap();
-            assert_eq!(run(&db,"MATCH (n:Indexed {name:'Ada'}) SET n.name='Updated' WITH n MATCH (m:Indexed {name:'Updated'}) RETURN m.name").await.rows,vec![vec![json!("Updated")]]);
-            assert!(db.cypher(cypher::Request::new("MATCH (n:Indexed {name:'Updated'}) SET n.name='Changed' WITH n RETURN 1/0")).await.is_err());
-            let native = db.query(query::QueryRequest::read(batch::read_batch().var_as("names",
-                traversal::g().n_with_label_where("Indexed",expr::Predicate::eq("name","Updated")).value_map(Some(vec!["name".to_owned()]))).returning(["names"]))).await.unwrap();
-            assert_eq!(native["names"].as_array().unwrap().len(),1);
-            assert_eq!(native["names"][0]["name"],"Updated");
-            assert!(db.cypher(cypher::Request::new("CREATE (:Indexed {name:'new'}), (:Indexed {name:'Bob'})")).await.is_err());
-            assert_eq!(run(&db,"MATCH (n:Indexed {name:'new'}) RETURN count(n)").await.rows,vec![vec![json!(0)]]);
-            run(&db,"MATCH (n:Indexed {name:'Updated'}) DETACH DELETE n").await;
-            assert_eq!(run(&db,"MATCH (n:Indexed {name:'Updated'}) RETURN count(n)").await.rows,vec![vec![json!(0)]]);
-            assert_eq!(run(&db,"MATCH (n:Indexed {name:'Bob'}) RETURN n.name").await.rows,vec![vec![json!("Bob")]]);
-            run(&db,"MATCH (n:Indexed {name:'Bob'}) SET n.name=null").await;
-            assert_eq!(run(&db,"MATCH (n:Indexed {name:'Bob'}) RETURN count(n)").await.rows,vec![vec![json!(0)]]);
-            db.flush_writer().await.unwrap();
-            db.close().await.unwrap();
-        });
-    }).unwrap().join().unwrap();
+    on_large_stack("cypher-index-contract", || async {
+        use helix_ast::{batch, expr, index, query, traversal};
+        let db = database().await;
+        run(
+            &db,
+            "CREATE (:Indexed {name:'Ada'})-[:LINK]->(:Indexed {name:'Bob'})",
+        )
+        .await;
+        create_index(
+            &db,
+            index::IndexSpec::node_unique_equality("Indexed", "name"),
+        )
+        .await;
+        assert_eq!(run(&db,"MATCH (n:Indexed {name:'Ada'}) SET n.name='Updated' WITH n MATCH (m:Indexed {name:'Updated'}) RETURN m.name").await.rows,vec![vec![json!("Updated")]]);
+        assert!(db
+            .cypher(cypher::Request::new(
+                "MATCH (n:Indexed {name:'Updated'}) SET n.name='Changed' WITH n RETURN 1/0"
+            ))
+            .await
+            .is_err());
+        let native = db
+            .query(query::QueryRequest::read(
+                batch::read_batch()
+                    .var_as(
+                        "names",
+                        traversal::g()
+                            .n_with_label_where("Indexed", expr::Predicate::eq("name", "Updated"))
+                            .value_map(Some(vec!["name".to_owned()])),
+                    )
+                    .returning(["names"]),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(native["names"].as_array().unwrap().len(), 1);
+        assert_eq!(native["names"][0]["name"], "Updated");
+        assert!(db
+            .cypher(cypher::Request::new(
+                "CREATE (:Indexed {name:'new'}), (:Indexed {name:'Bob'})"
+            ))
+            .await
+            .is_err());
+        assert_eq!(
+            run(&db, "MATCH (n:Indexed {name:'new'}) RETURN count(n)")
+                .await
+                .rows,
+            vec![vec![json!(0)]]
+        );
+        run(&db, "MATCH (n:Indexed {name:'Updated'}) DETACH DELETE n").await;
+        assert_eq!(
+            run(&db, "MATCH (n:Indexed {name:'Updated'}) RETURN count(n)")
+                .await
+                .rows,
+            vec![vec![json!(0)]]
+        );
+        assert_eq!(
+            run(&db, "MATCH (n:Indexed {name:'Bob'}) RETURN n.name")
+                .await
+                .rows,
+            vec![vec![json!("Bob")]]
+        );
+        run(&db, "MATCH (n:Indexed {name:'Bob'}) SET n.name=null").await;
+        assert_eq!(
+            run(&db, "MATCH (n:Indexed {name:'Bob'}) RETURN count(n)")
+                .await
+                .rows,
+            vec![vec![json!(0)]]
+        );
+        db.flush_writer().await.unwrap();
+        db.close().await.unwrap();
+    });
 }
 
 #[tokio::test]

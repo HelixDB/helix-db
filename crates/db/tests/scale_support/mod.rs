@@ -40,11 +40,6 @@ pub async fn index_lifecycle_vector_ci_contracts() {
     index_lifecycle::run_vector_ci().await;
 }
 
-/// Runs the 50k 1536D indexed-prefilter, one-hop, restricted-vector benchmark.
-pub async fn traversal_vector_prefilter_scale_contract() {
-    index_lifecycle::run_traversal_vector_prefilter().await;
-}
-
 /// Runs the disk-backed 1M 1536D traversal benchmark at four selectivities.
 pub async fn traversal_vector_prefilter_1m_scale_contract() {
     index_lifecycle::run_traversal_vector_prefilter_1m().await;

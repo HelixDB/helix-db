@@ -18,32 +18,8 @@ use crate::encoding::v2::keys::indexes::vector::{
 };
 use crate::encoding::v2::values::indexes::vector::entry_candidate::encode_entry_candidate_layer;
 use crate::search::vector::distance::{Cosine, Distance, Euclidean, Manhattan};
+use crate::search::vector::unbound_distance::UnboundDistance;
 use crate::search::vector::{self, VectorIndexConfig, VectorWriteMeasurement};
-
-/// Distance type without an active persisted semantic binding.
-#[derive(Debug, Clone)]
-enum UnboundMutationDistance {}
-
-impl Distance for UnboundMutationDistance {
-    type Header = ();
-    type VectorCodec = f32;
-
-    fn name() -> &'static str {
-        "production-unbound-mutation-distance"
-    }
-
-    fn new_header(_vector: &UnalignedVector<Self::VectorCodec>) -> Self::Header {}
-
-    fn distance(_left: &Item<Self>, _right: &Item<Self>) -> f32 {
-        0.0
-    }
-
-    fn norm_no_header(_vector: &UnalignedVector<Self::VectorCodec>) -> f32 {
-        0.0
-    }
-}
-
-impl crate::search::vector::distance::sealed::Sealed for UnboundMutationDistance {}
 
 /// Builds one canonical present row for concise transition fixtures.
 fn neighbors(owner: NodeId, nodes: Vec<NodeId>) -> NeighborRowValue {
@@ -1812,7 +1788,7 @@ async fn unbound_metric_rejection_contract() {
         .unwrap();
     transaction.commit().await.unwrap();
 
-    let unbound = VectorIndex::<UnboundMutationDistance>::new(index_name);
+    let unbound = VectorIndex::<UnboundDistance>::new(index_name);
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     assert!(matches!(

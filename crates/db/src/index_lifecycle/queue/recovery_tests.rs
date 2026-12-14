@@ -225,7 +225,7 @@ pub(super) async fn raw_db(store: Arc<dyn ObjectStore>) -> Db {
         .unwrap()
 }
 
-pub(super) async fn flush(db: &Db) {
+async fn flush(db: &Db) {
     db.flush_with_options(slatedb::config::FlushOptions {
         flush_type: slatedb::config::FlushType::MemTable,
     })

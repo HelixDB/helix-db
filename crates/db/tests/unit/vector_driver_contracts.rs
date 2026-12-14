@@ -2,8 +2,9 @@
 //!
 //! This child of the vector lifecycle driver runs its build, cleanup, legacy
 //! adoption, and planning scenarios against raw SlateDB databases through the
-//! production outbox claim and step entry points. The driver's unit tests
-//! share these fixtures and run every scenario. Every fixture row uses the
+//! production outbox claim and step entry points. Each scenario is a test
+//! here; the driver's unit tests share these fixtures and run, each in its own
+//! process, the scenarios that arm a failpoint. Every fixture row uses the
 //! current key and value codecs; no row family or encoding is introduced.
 
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -144,19 +145,6 @@ pub(super) async fn drive_one(
     claim_sequence: &mut u64,
     limits: SearchIndexBatchLimits,
 ) -> CommittedOperationStep {
-    try_drive_one(db, driver, operation_id, claim_sequence, limits)
-        .await
-        .expect("vector step commits")
-}
-
-/// Claims `operation_id` and runs one step, which may fail.
-async fn try_drive_one(
-    db: &Db,
-    driver: &dyn IndexOperationDriver,
-    operation_id: IndexOperationId,
-    claim_sequence: &mut u64,
-    limits: SearchIndexBatchLimits,
-) -> Result<CommittedOperationStep> {
     let writer_epoch = WriterEpoch::from_bytes([0x6B; 16]).expect("writer epoch is non-nil");
     let observation = observe_operation_pointer(db, operation_id, writer_epoch, NOW_MILLIS)
         .await
@@ -179,7 +167,9 @@ async fn try_drive_one(
     .await
     .expect("vector claim succeeds")
     .expect("vector revision is claimable");
-    execute_claimed_step(db, &claimed, driver, limits, NOW_MILLIS).await
+    execute_claimed_step(db, &claimed, driver, limits, NOW_MILLIS)
+        .await
+        .expect("vector step commits")
 }
 
 pub(super) async fn drive_to_terminal(
@@ -295,7 +285,8 @@ async fn plan_new_partition(
 
 /// Exercises diagnostic and typed-error adapters that sit below the
 /// lifecycle state machine but still belong to the production surface.
-pub(super) async fn diagnostic_and_error_adapters_preserve_their_error_categories() {
+#[tokio::test]
+async fn diagnostic_and_error_adapters_preserve_their_error_categories() {
     assert!(format!("{:?}", driver()).contains("VectorIndexDriver"));
     assert!(matches!(
         invalid_source(IndexElementKind::Node, IndexEntityId::initial()),
@@ -337,7 +328,8 @@ pub(super) async fn diagnostic_and_error_adapters_preserve_their_error_categorie
 
 /// Proves partition mappings remain the cleanup cursor until their entire
 /// physical namespace is gone, including one-row batch restarts.
-pub(super) async fn partitioned_drop_resumes_each_mapping_and_removes_every_namespace() {
+#[tokio::test]
+async fn partitioned_drop_resumes_each_mapping_and_removes_every_namespace() {
     let db = test_db("vector-driver-partitioned-drop").await;
     let scope = DataScope::LegacyUnscoped;
     let definition = definition(Some("account_id"));
@@ -466,7 +458,8 @@ pub(super) async fn partitioned_drop_resumes_each_mapping_and_removes_every_name
 
 /// Exercises every cleanup checkpoint rejection before the outbox is
 /// allowed to commit a new durable progress value.
-pub(super) async fn cleanup_checkpoint_rejections_and_limit_blockers_are_typed() {
+#[tokio::test]
+async fn cleanup_checkpoint_rejections_and_limit_blockers_are_typed() {
     let db = test_db("vector-driver-cleanup-boundaries").await;
     let scope = DataScope::LegacyUnscoped;
     let definition = definition(None);
@@ -600,7 +593,8 @@ pub(super) async fn cleanup_checkpoint_rejections_and_limit_blockers_are_typed()
 
 /// Covers source-bound ordering, indivisible input admission, malformed
 /// documents, and duplicate applied-state rejection before HNSW planning.
-pub(super) async fn source_scan_rejects_every_preplanning_boundary() {
+#[tokio::test]
+async fn source_scan_rejects_every_preplanning_boundary() {
     let db = test_db("vector-driver-source-boundaries").await;
     let scope = DataScope::LegacyUnscoped;
     let definition = definition(None);
@@ -806,7 +800,8 @@ pub(super) async fn source_scan_rejects_every_preplanning_boundary() {
 /// admits rows and then meets an invalid one commits the admitted rows with
 /// the cursor at the last of them, the next step blocks with nothing staged,
 /// and once the row is repaired the retried build activates.
-pub(super) async fn a_scan_step_ends_before_a_blocker_behind_admitted_rows() {
+#[tokio::test]
+async fn a_scan_step_ends_before_a_blocker_behind_admitted_rows() {
     let db = test_db("vector-driver-blocker-behind-admitted-rows").await;
     let scope = DataScope::LegacyUnscoped;
     let definition = definition(Some("account_id"));
@@ -884,7 +879,8 @@ pub(super) async fn a_scan_step_ends_before_a_blocker_behind_admitted_rows() {
 /// entities ends the step like an invalid row: with an output budget of
 /// exactly the first entity's output, the first step commits that entity
 /// alone, and the build still activates under the default budget.
-pub(super) async fn a_scan_step_ends_before_an_entity_its_output_budget_cannot_admit() {
+#[tokio::test]
+async fn a_scan_step_ends_before_an_entity_its_output_budget_cannot_admit() {
     let scope = DataScope::LegacyUnscoped;
     let definition = definition(Some("account_id"));
     let seeded = |name: &'static str| {
@@ -957,7 +953,8 @@ pub(super) async fn a_scan_step_ends_before_an_entity_its_output_budget_cannot_a
 
 /// Verifies descriptor-validation cursors fail on malformed bytes and
 /// dispatch typed non-V2 and mapping keys to their exact scan lanes.
-pub(super) async fn descriptor_validation_cursor_dispatch_is_typed() {
+#[tokio::test]
+async fn descriptor_validation_cursor_dispatch_is_typed() {
     let db = test_db("vector-driver-validation-cursors").await;
     let scope = DataScope::LegacyUnscoped;
     let definition = definition(None);
@@ -1066,7 +1063,8 @@ pub(super) async fn descriptor_validation_cursor_dispatch_is_typed() {
 /// rows that nothing replays; every stage that could activate them
 /// blocks. Without a delta the same stages move on, so each block is the
 /// delta's.
-pub(super) async fn pre_queue_build_deltas_block_catch_up_validation_and_activation() {
+#[tokio::test]
+async fn pre_queue_build_deltas_block_catch_up_validation_and_activation() {
     let db = test_db("vector-driver-pre-queue-deltas").await;
     let scope = DataScope::LegacyUnscoped;
     let definition = definition(None);
@@ -1173,7 +1171,8 @@ pub(super) async fn pre_queue_build_deltas_block_catch_up_validation_and_activat
 /// Drives every typed vector work-row decoder through wrong-key,
 /// wrong-value, and key/value-ownership failures and covers helper states
 /// that normal lifecycle construction makes unreachable.
-pub(super) async fn typed_row_decoders_and_batch_accounting_fail_closed() {
+#[tokio::test]
+async fn typed_row_decoders_and_batch_accounting_fail_closed() {
     let db = test_db("vector-driver-row-boundaries").await;
     let scope = DataScope::LegacyUnscoped;
     let definition = definition(None);
@@ -1467,7 +1466,8 @@ pub(super) async fn typed_row_decoders_and_batch_accounting_fail_closed() {
     db.close().await.expect("vector test database closes");
 }
 
-pub(super) async fn oversized_partition_build_blocks_before_mapping_or_watermark_writes() {
+#[tokio::test]
+async fn oversized_partition_build_blocks_before_mapping_or_watermark_writes() {
     let db = test_db("vector-driver-block-before-physical").await;
     let scope = DataScope::LegacyUnscoped;
     let definition = definition(Some("account_id"));
@@ -1501,7 +1501,8 @@ pub(super) async fn oversized_partition_build_blocks_before_mapping_or_watermark
     db.close().await.expect("vector test database closes");
 }
 
-pub(super) async fn abort_removes_hidden_physical_rows_and_builder_work() {
+#[tokio::test]
+async fn abort_removes_hidden_physical_rows_and_builder_work() {
     let db = test_db("vector-driver-abort-cleanup").await;
     let scope = DataScope::LegacyUnscoped;
     let definition = definition(None);
@@ -1554,7 +1555,8 @@ pub(super) async fn abort_removes_hidden_physical_rows_and_builder_work() {
     db.close().await.expect("vector test database closes");
 }
 
-pub(super) async fn adoption_abort_restores_source_reservation_without_deleting_physical_rows() {
+#[tokio::test]
+async fn adoption_abort_restores_source_reservation_without_deleting_physical_rows() {
     adoption_abort("vector-driver-adoption-abort", false).await;
     adoption_abort("vector-driver-admitted-adoption-abort", true).await;
 }
@@ -1785,8 +1787,8 @@ async fn adoption_abort(name: &str, admitted: bool) {
 /// the scope allocated, with its namespace, before planning opened is a
 /// retryable conflict; a namespace the transaction sees too means the
 /// watermark trails it, which fails closed.
-pub(super) async fn a_physical_id_allocated_before_planning_conflicts_and_a_stale_watermark_fails_closed(
-) {
+#[tokio::test]
+async fn a_physical_id_allocated_before_planning_conflicts_and_a_stale_watermark_fails_closed() {
     let db = test_db("vector-driver-allocation-race").await;
     let scope = DataScope::LegacyUnscoped;
     let definition = definition(Some("account_id"));
@@ -2036,7 +2038,8 @@ async fn prefix_rows(db: &Db, prefix: Bytes) -> Vec<(Bytes, u64)> {
 /// emptied partition whose mapping delete exceeds the output ceiling, blocks.
 /// An aborted build's delta and applied-state rows are deleted in bounded
 /// batches that block on a row no batch can hold.
-pub(super) async fn cleanup_batches_resume_and_block_on_oversized_rows() {
+#[tokio::test]
+async fn cleanup_batches_resume_and_block_on_oversized_rows() {
     let scope = DataScope::LegacyUnscoped;
     let driver = driver();
     let generous = 16 * 1024 * 1024;
@@ -2351,7 +2354,8 @@ async fn deleting_physical(db: &Db, operation_id: IndexOperationId) -> bool {
 /// reaches the end hands on no position and stays in the stage, and the next
 /// step, scanning from the start, deletes the row and alone leaves the stage.
 /// The persisted cursor stays unset throughout.
-pub(super) async fn unpartitioned_drop_resumes_past_deleted_rows_and_sweeps_before_leaving() {
+#[tokio::test]
+async fn unpartitioned_drop_resumes_past_deleted_rows_and_sweeps_before_leaving() {
     let db = test_db("vector-driver-cleanup-resume").await;
     let scope = DataScope::LegacyUnscoped;
     let driver = driver();
@@ -2448,7 +2452,8 @@ pub(super) async fn unpartitioned_drop_resumes_past_deleted_rows_and_sweeps_befo
 /// steps resume. With no position, the preparation hands on the first row or
 /// that there is none, and a step handed "none" leaves the stage without
 /// scanning. A start read for another namespace is no start.
-pub(super) async fn delete_steps_start_at_the_row_their_preparation_read() {
+#[tokio::test]
+async fn delete_steps_start_at_the_row_their_preparation_read() {
     let db = test_db("vector-driver-cleanup-prepared-start").await;
     let scope = DataScope::LegacyUnscoped;
     let driver = driver();
@@ -2604,7 +2609,8 @@ pub(super) async fn delete_steps_start_at_the_row_their_preparation_read() {
 /// scans from the start: it deletes a row put back at the first key, which a
 /// resumed step would have skipped. A drop that blocks drops its position
 /// too. The drop then completes and leaves nothing.
-pub(super) async fn a_drop_that_loses_its_position_rescans_from_the_start() {
+#[tokio::test]
+async fn a_drop_that_loses_its_position_rescans_from_the_start() {
     let db = test_db("vector-driver-cleanup-restart").await;
     let scope = DataScope::LegacyUnscoped;
     let driver = driver();
@@ -2673,7 +2679,8 @@ pub(super) async fn a_drop_that_loses_its_position_rescans_from_the_start() {
 /// Proves a partitioned drop resumes inside each namespace, never carries a
 /// position from one namespace into the next, and deletes a mapping only
 /// once a scan from the start proved its namespace empty.
-pub(super) async fn partitioned_drop_resumes_within_each_namespace() {
+#[tokio::test]
+async fn partitioned_drop_resumes_within_each_namespace() {
     let db = test_db("vector-driver-partitioned-resume").await;
     let scope = DataScope::LegacyUnscoped;
     let definition = definition(Some("account_id"));
@@ -2827,7 +2834,8 @@ pub(super) async fn partitioned_drop_resumes_within_each_namespace() {
 /// Proves build-delta and applied-state cleanup resumes past the last row it
 /// deleted, in that row's prefix, and reports the rows exhausted only from a
 /// scan that started at the first prefix.
-pub(super) async fn delta_cleanup_resumes_past_deleted_rows_and_sweeps_before_finalizing() {
+#[tokio::test]
+async fn delta_cleanup_resumes_past_deleted_rows_and_sweeps_before_finalizing() {
     let db = test_db("vector-driver-cleanup-delta-resume").await;
     let scope = DataScope::LegacyUnscoped;
     let driver = driver();
@@ -3055,7 +3063,8 @@ pub(super) async fn delta_cleanup_resumes_past_deleted_rows_and_sweeps_before_fi
 ///
 /// A graph transaction holds the scope's shared mutation permit, so a fenced
 /// step is one whose permit keeps that permit from being granted.
-pub(super) async fn drop_delete_steps_hold_no_write_fence_and_aborts_keep_theirs() {
+#[tokio::test]
+async fn drop_delete_steps_hold_no_write_fence_and_aborts_keep_theirs() {
     let scope = DataScope::LegacyUnscoped;
     let gates = Arc::new(IndexScopeGates::default());
     let driver = VectorIndexDriver::new(
@@ -3185,7 +3194,8 @@ pub(super) async fn drop_delete_steps_hold_no_write_fence_and_aborts_keep_theirs
 /// The activation permit stops planning and every writer, and a scan of the
 /// applied-state prefix steps over every row validation deleted, so the step
 /// must not read the prefix while it holds the permit.
-pub(super) async fn activation_looks_for_applied_state_before_its_permit() {
+#[tokio::test]
+async fn activation_looks_for_applied_state_before_its_permit() {
     let db = test_db("vector-driver-activation-applied-state").await;
     let scope = DataScope::LegacyUnscoped;
     let definition = definition(None);
@@ -3307,7 +3317,8 @@ pub(super) async fn activation_looks_for_applied_state_before_its_permit() {
 /// Proves descriptor validation batches its applied-state and mapping lanes
 /// within every limit, blocks on a row or a namespace creation no batch can
 /// hold, and fails closed on foreign applied state.
-pub(super) async fn descriptor_validation_batches_and_blocks() {
+#[tokio::test]
+async fn descriptor_validation_batches_and_blocks() {
     let scope = DataScope::LegacyUnscoped;
     let generous = 16 * 1024 * 1024;
     let db = test_db("vector-driver-validation-batches").await;
@@ -3623,7 +3634,8 @@ pub(super) async fn descriptor_validation_batches_and_blocks() {
 /// cannot activate, and adoption graph rows, and returns to validation while
 /// applied state remains; planning rejects a record of another physical
 /// family and a partition that contradicts the layout.
-pub(super) async fn adoption_and_activation_guards_fail_closed() {
+#[tokio::test]
+async fn adoption_and_activation_guards_fail_closed() {
     let scope = DataScope::LegacyUnscoped;
     let db = test_db("vector-driver-ownership-guards").await;
     let unpartitioned = definition(None);
@@ -3950,7 +3962,8 @@ async fn generation_keys(db: &Db, entry: dropped::DroppedGeneration) -> Vec<Byte
 /// the last one commits the record is `Dropping` and no entry exists; the
 /// last one writes both. Every hot, layer-0 and generation-keyed row stays
 /// for compactions.
-pub(super) async fn an_admitted_drop_deletes_only_unfiltered_rows_and_leaves_its_entry() {
+#[tokio::test]
+async fn an_admitted_drop_deletes_only_unfiltered_rows_and_leaves_its_entry() {
     let db = test_db("vector-driver-dropped-entry").await;
     dropped::admit_fixture(&db).await;
     let scope = DataScope::LegacyUnscoped;
@@ -4035,7 +4048,8 @@ pub(super) async fn an_admitted_drop_deletes_only_unfiltered_rows_and_leaves_its
 /// binary that knows no entries. A generation with a legacy reservation was
 /// adopted from legacy storage, whose physical id this catalog did not
 /// allocate; the drop deletes the reservation with its last step.
-pub(super) async fn a_drop_that_must_not_be_filtered_deletes_every_row_and_leaves_no_entry() {
+#[tokio::test]
+async fn a_drop_that_must_not_be_filtered_deletes_every_row_and_leaves_no_entry() {
     for (name, admitted, adopted) in [
         ("vector-driver-unadmitted-drop", false, false),
         ("vector-driver-adopted-drop", true, true),
@@ -4100,7 +4114,8 @@ pub(super) async fn a_drop_that_must_not_be_filtered_deletes_every_row_and_leave
 ///
 /// The counters of the earlier steps do not turn the drop into a row-by-row
 /// one: the scan of the unfiltered rows resumes where the last step stopped.
-pub(super) async fn a_drop_whose_unfiltered_rows_need_several_steps_leaves_the_rest() {
+#[tokio::test]
+async fn a_drop_whose_unfiltered_rows_need_several_steps_leaves_the_rest() {
     let db = test_db("vector-driver-dropped-entry-fallback").await;
     dropped::admit_fixture(&db).await;
     let scope = DataScope::LegacyUnscoped;
@@ -4228,7 +4243,8 @@ pub(super) async fn a_failed_final_step_leaves_neither_the_entry_nor_the_dropped
 /// This is the store a binary that knows no entries leaves behind when it is
 /// replaced mid-drop. The new binary deletes no row a compaction filter
 /// matches, however many the old one had deleted and counted.
-pub(super) async fn a_drop_admitted_half_way_is_handed_to_its_entry() {
+#[tokio::test]
+async fn a_drop_admitted_half_way_is_handed_to_its_entry() {
     let db = test_db("vector-driver-dropped-entry-admitted-half-way").await;
     let scope = DataScope::LegacyUnscoped;
     let driver = driver();
@@ -4363,7 +4379,8 @@ async fn mapped_physical_ids(db: &Db, entry: dropped::DroppedGeneration) -> Vec<
 /// step commits the record is `Dropping`, no entry exists and a refresh arms
 /// nothing; afterwards a refresh arms the generation and one physical index
 /// for each mapping.
-pub(super) async fn an_admitted_partitioned_drop_keeps_its_mappings_and_leaves_its_entry() {
+#[tokio::test]
+async fn an_admitted_partitioned_drop_keeps_its_mappings_and_leaves_its_entry() {
     let db = test_db("vector-driver-dropped-partitioned-entry").await;
     dropped::admit_fixture(&db).await;
     let scope = DataScope::LegacyUnscoped;
@@ -4495,7 +4512,8 @@ pub(super) async fn an_admitted_partitioned_drop_keeps_its_mappings_and_leaves_i
 /// partitions that still have rows. From there the drop deletes only the
 /// rows no filter matches and keeps those mappings, and its entry gives up
 /// the generation and the partitions they name.
-pub(super) async fn a_partitioned_drop_admitted_half_way_is_handed_to_its_entry() {
+#[tokio::test]
+async fn a_partitioned_drop_admitted_half_way_is_handed_to_its_entry() {
     for (name, mappings_left_at_admission) in [
         ("vector-driver-dropped-partitioned-half-way-first", 2),
         ("vector-driver-dropped-partitioned-half-way-second", 1),
@@ -4590,7 +4608,8 @@ pub(super) async fn a_partitioned_drop_admitted_half_way_is_handed_to_its_entry(
 /// cursor stays on the partition until a scan from its start finds no
 /// unfiltered row, and the drop still leaves every other row and every
 /// mapping to its entry.
-pub(super) async fn a_partition_whose_unfiltered_rows_need_several_steps() {
+#[tokio::test]
+async fn a_partition_whose_unfiltered_rows_need_several_steps() {
     for (name, slow_partition) in [
         ("vector-driver-dropped-partitioned-slow-first", 0),
         ("vector-driver-dropped-partitioned-slow-second", 1),
@@ -4758,7 +4777,8 @@ fn metadata_key(scope: DataScope, physical_index_id: VectorPhysicalIndexId) -> B
 /// Proves a refresh arms a completed drop's entry with every owner its rows
 /// have, behind a gate that no view of the `Dropping` record reaches, and
 /// that a later refresh leaves an armed entry as it is.
-pub(super) async fn a_refresh_arms_a_completed_drop_behind_its_gate() {
+#[tokio::test]
+async fn a_refresh_arms_a_completed_drop_behind_its_gate() {
     let db = test_db("vector-driver-dropped-refresh").await;
     dropped::admit_fixture(&db).await;
     let scope = DataScope::LegacyUnscoped;
@@ -4886,7 +4906,8 @@ async fn put_mapping(
 /// keeps doing so. A registry that armed the drop's entry before the damage
 /// quarantines a second entry too; it does not look again at an entry it
 /// has armed.
-pub(super) async fn a_refresh_quarantines_an_entry_the_catalog_contradicts() {
+#[tokio::test]
+async fn a_refresh_quarantines_an_entry_the_catalog_contradicts() {
     for (name, contradiction, reason, adds_an_entry) in [
         (
             "index-above-watermark",
@@ -5181,7 +5202,8 @@ pub(super) async fn a_refresh_quarantines_an_entry_the_catalog_contradicts() {
 /// Proves an entry beside a record that is still `Dropping` is quarantined:
 /// the entry and the `Dropped` record are written together, so one without
 /// the other names rows a drop is still deleting.
-pub(super) async fn a_refresh_quarantines_an_entry_whose_drop_has_not_completed() {
+#[tokio::test]
+async fn a_refresh_quarantines_an_entry_whose_drop_has_not_completed() {
     let db = test_db("vector-driver-dropped-contradiction-dropping").await;
     dropped::admit_fixture(&db).await;
     let scope = DataScope::LegacyUnscoped;
@@ -5273,7 +5295,8 @@ pub(super) async fn a_refresh_that_fails_before_its_flush_arms_nothing() {
 /// A vector physical id is not skipped when it is allocated. An entry that
 /// names an unallocated one is quarantined instead, and stays quarantined
 /// once a build has taken the id: the build's record owns it.
-pub(super) async fn an_id_an_entry_names_is_never_allocated_or_never_discarded() {
+#[tokio::test]
+async fn an_id_an_entry_names_is_never_allocated_or_never_discarded() {
     let scope = DataScope::LegacyUnscoped;
     let contradictions = |registry: &dropped::Registry| {
         registry
@@ -5576,7 +5599,8 @@ async fn aborting_build(
 /// and every namespace as owners, and still does once the index is built
 /// again as a later generation, whose build touches none of the rows the
 /// entry gives up.
-pub(super) async fn an_admitted_abort_deletes_only_unfiltered_rows_and_leaves_its_entry() {
+#[tokio::test]
+async fn an_admitted_abort_deletes_only_unfiltered_rows_and_leaves_its_entry() {
     for (name, tenant_property, namespaces) in [
         ("vector-driver-aborted-entry", None, 1),
         (
@@ -5728,7 +5752,8 @@ pub(super) async fn an_admitted_abort_deletes_only_unfiltered_rows_and_leaves_it
 
 /// Proves a store admitted while an abort is half-way through its rows hands
 /// what is left to the abort's entry, as it does a drop's.
-pub(super) async fn an_abort_admitted_half_way_is_handed_to_its_entry() {
+#[tokio::test]
+async fn an_abort_admitted_half_way_is_handed_to_its_entry() {
     let db = test_db("vector-driver-aborted-entry-admitted-half-way").await;
     let scope = DataScope::LegacyUnscoped;
     let driver = driver();

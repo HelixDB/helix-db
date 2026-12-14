@@ -589,54 +589,9 @@ mod tests {
     use std::sync::Arc;
 
     use slatedb::object_store::memory::InMemory;
-    use slatedb::{DbReadOps, IsolationLevel};
+    use slatedb::IsolationLevel;
 
     use super::*;
-
-    #[tokio::test]
-    async fn measurement_matches_final_same_key_replacement_semantics() {
-        let db = slatedb::Db::open("vector-write-measurement", Arc::new(InMemory::new()))
-            .await
-            .unwrap();
-        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&txn);
-
-        measured.put(b"old", b"stable").unwrap();
-        let checkpoint = measured.checkpoint();
-        measured.put(b"first", b"superseded").unwrap();
-        measured.put(b"first", b"final").unwrap();
-        measured
-            .put_bytes(Bytes::from_static(b"second"), Bytes::from_static(b"value"))
-            .unwrap();
-        measured.delete(b"second").unwrap();
-
-        assert_eq!(
-            measured.measurement().unwrap(),
-            VectorWriteMeasurement {
-                operations: 3,
-                encoded_bytes: (b"old".len()
-                    + b"stable".len()
-                    + b"first".len()
-                    + b"final".len()
-                    + b"second".len()) as u64,
-            }
-        );
-        let plan = measured.plan_since(checkpoint).unwrap();
-        assert_eq!(
-            plan.measurement(),
-            VectorWriteMeasurement {
-                operations: 2,
-                encoded_bytes: (b"first".len() + b"final".len() + b"second".len()) as u64,
-            }
-        );
-        let foreign = MeasuredVectorTransaction::new(&txn).checkpoint();
-        assert!(matches!(
-            measured.plan_since(foreign),
-            Err(VectorWriteMeasurementError::ForeignCheckpoint)
-        ));
-        assert_eq!(measured.get(b"first").await.unwrap().unwrap(), b"final"[..]);
-        assert_eq!(measured.get(b"second").await.unwrap(), None);
-    }
 
     #[tokio::test]
     async fn recorder_preserves_cumulative_identity_across_short_borrows() {

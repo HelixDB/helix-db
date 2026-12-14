@@ -294,7 +294,7 @@ async fn bound_expansion_continuations_release_every_level_on_failure_or_drop() 
         for _ in 0..32 {
             let mut row = vec![r::Value::Null; plan.query().bindings().len()];
             row[incoming.0 as usize] = r::Value::Entity(r::Entity::Node(id));
-            push_row(&mut rows, row, limits).unwrap();
+            push_row(&mut rows, row).unwrap();
         }
         let mut cursor = BoundCursor::new(rows.finish(), ctx.row_budget()).unwrap();
         let mut stage = BoundMatch::new(
@@ -345,7 +345,7 @@ async fn bound_expansion_continuations_release_every_level_on_failure_or_drop() 
     let mut row = vec![r::Value::Null; plan.query().bindings().len()];
     row[incoming.0 as usize] = r::Value::Entity(r::Entity::Node(id));
     for _ in 0..3 {
-        push_row(&mut rows, row.clone(), limits).unwrap();
+        push_row(&mut rows, row.clone()).unwrap();
     }
     let mut cursor = BoundCursor::new(rows.finish(), ctx.row_budget()).unwrap();
     let mut stage = BoundMatch::new(
@@ -460,7 +460,7 @@ async fn bound_pattern_admission_failures_release_every_owner() {
                     row[slot.0 as usize] = r::Value::Entity(r::Entity::Node(id));
                 }
                 let mut input = RowBuffer::new(ctx.row_budget()).unwrap();
-                push_row(&mut input, row, limits).unwrap();
+                push_row(&mut input, row).unwrap();
                 let mut cursor = BoundCursor::new(input.finish(), ctx.row_budget()).unwrap();
                 let mut stage = BoundMatch::new(
                     matches::Match {

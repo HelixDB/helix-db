@@ -234,87 +234,6 @@ fn relationship_scans_replace_full_scans_of_unbound_endpoints() {
 }
 
 #[test]
-fn grouping_hashes_match_total_equality_without_rounding_integers() {
-    use std::hash::{Hash, Hasher};
-    let hash = |value: r::Value| {
-        let mut state = std::hash::DefaultHasher::new();
-        r::GroupingKey::new(value).unwrap().hash(&mut state);
-        state.finish()
-    };
-    for (a, b) in [
-        (r::Value::Integer(1), r::Value::Float(1.0)),
-        (r::Value::Integer(0), r::Value::Float(-0.0)),
-        (r::Value::Float(f64::NAN), r::Value::Float(-f64::NAN)),
-        (
-            r::Value::List(vec![r::Value::Integer(1), r::Value::Null]),
-            r::Value::List(vec![r::Value::Float(1.0), r::Value::Null]),
-        ),
-    ] {
-        assert_eq!(
-            r::GroupingKey::new(a.clone()).unwrap(),
-            r::GroupingKey::new(b.clone()).unwrap()
-        );
-        assert_eq!(hash(a), hash(b));
-    }
-    let exact = r::GroupingKey::new(r::Value::Integer(9_007_199_254_740_993)).unwrap();
-    let rounded = r::GroupingKey::new(r::Value::Float(9_007_199_254_740_992.0)).unwrap();
-    assert_ne!(exact, rounded);
-    assert_eq!(exact.value(), &r::Value::Integer(9_007_199_254_740_993));
-}
-
-#[test]
-fn incremental_aggregates_bound_distinct_state_and_keep_failed_updates_atomic() {
-    let mut count = r::Accumulator::new(r::Aggregate::Count, true);
-    for _ in 0..100_000 {
-        count.push(r::Value::Integer(7), 1, 2048).unwrap();
-    }
-    assert!(count.allocated_bytes() < 2048);
-    assert_eq!(count.finish().unwrap(), r::Value::Integer(1));
-    for (function, expected) in [
-        (r::Aggregate::Sum, r::Value::Integer(6)),
-        (r::Aggregate::Avg, r::Value::Float(2.0)),
-        (r::Aggregate::Min, r::Value::Integer(1)),
-        (r::Aggregate::Max, r::Value::Integer(3)),
-    ] {
-        let mut state = r::Accumulator::new(function, false);
-        state.push(r::Value::Null, 1, 2048).unwrap();
-        for value in [1, 2, 3] {
-            state.push(r::Value::Integer(value), 1, 2048).unwrap();
-        }
-        assert_eq!(state.finish().unwrap(), expected);
-    }
-    let mut sum = r::Accumulator::new(r::Aggregate::Sum, true);
-    sum.push(r::Value::Integer(1), 10, 2048).unwrap();
-    assert!(sum
-        .push(r::Value::String("invalid".into()), 10, 2048)
-        .is_err());
-    sum.push(r::Value::Integer(2), 10, 2048).unwrap();
-    assert_eq!(sum.finish().unwrap(), r::Value::Integer(3));
-    let mut collect = r::Accumulator::new(r::Aggregate::Collect, true);
-    collect.push(r::Value::Integer(2), 1, 2048).unwrap();
-    assert_eq!(
-        collect
-            .push(r::Value::Integer(3), 1, 2048)
-            .unwrap_err()
-            .detail,
-        "collection_limit"
-    );
-    assert_eq!(
-        collect.finish().unwrap(),
-        r::Value::List(vec![r::Value::Integer(2)])
-    );
-    let mut minimum = r::Accumulator::new(r::Aggregate::Min, false);
-    assert_eq!(
-        minimum
-            .push(r::Value::String("x".repeat(4096)), 10, 2048)
-            .unwrap_err()
-            .detail,
-        "memory_limit"
-    );
-    assert_eq!(minimum.finish().unwrap(), r::Value::Null);
-}
-
-#[test]
 fn correlated_lookup_contracts_and_scan_alternatives_share_the_memo() {
     use helix_planner::catalog;
     let storage = cost::StorageCostProfile::default();
@@ -381,5 +300,59 @@ fn correlated_lookup_contracts_and_scan_alternatives_share_the_memo() {
         assert_eq!(schedule.cartesian_products, 0);
         assert_eq!(result.metrics().memo_groups, 1);
         assert!(!result.metrics().guardrail_hit);
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn randomized_graph_plans_keep_every_edge_and_bound_memo_work(
+        endpoints in proptest::collection::vec((0_usize..8,0_usize..8),0..16),
+        incoming in proptest::collection::btree_set(0_u32..8,0..8),
+        scannable in proptest::collection::vec(proptest::bool::ANY,16),
+        budget in 1_usize..16,
+    ) {
+        let incoming=incoming.into_iter().map(r::Slot).collect::<std::collections::BTreeSet<_>>();
+        let pattern=r::GraphPatternOrder::new(
+            (0..8).map(|slot|r::PatternSource { slot:r::Slot(slot),rows:1_u64<<slot,access_cost:cost::CostVector::ZERO }).collect(),
+            endpoints.iter().enumerate().map(|(i,(from,to))|r::PatternExpansion {
+                from:r::Slot(*from as u32),to:r::Slot(*to as u32),relationship:r::Slot(8+i as u32),forward_rows:2,reverse_rows:3,
+                scan:(scannable[i] && !incoming.contains(&r::Slot(*from as u32)) && !incoming.contains(&r::Slot(*to as u32))).then_some(r::RelationshipScan { edges:4, undirected:i%2==0 }),
+            }).collect(),incoming.clone(),
+        ).unwrap();
+        let mut ctx=context::PlannerContext::default();
+        ctx.optimizer_limits.rule_fires=properties::PositiveUsize::at_least_one(budget);
+        let seed=rules::SeedRuleSet::default();
+        let result=seed.optimizer().optimize(logical::LogicalExpr::GraphPattern(pattern.clone()),&optimizer::OptimizerConfig::from_context(&ctx)).unwrap();
+        proptest::prop_assert!(result.metrics().rule_fires<=budget);
+        let order=match result.best_alternative(result.roots()[0]) {
+            Ok(alternative)=>match &alternative.expr {physical::PhysicalExpr::GraphPattern(order)=>order, _=>unreachable!()},
+            Err(_)=>{proptest::prop_assert!(result.metrics().guardrail_hit);&pattern}
+        };
+        let schedule=order.schedule(&ctx.storage);
+        let edges=schedule.steps.iter().filter_map(|step|match step {r::MatchStep::Expand{relationship,..}|r::MatchStep::ScanRelationship{relationship}=>Some(*relationship), _=>None}).collect::<std::collections::BTreeSet<_>>();
+        proptest::prop_assert_eq!(edges.len(),endpoints.len());
+        proptest::prop_assert!(schedule.steps.len()<=8+endpoints.len());
+        // Expansions start from a bound endpoint; scans bind three unbound slots.
+        let mut known=incoming;
+        for step in &schedule.steps {
+            match step {
+                r::MatchStep::Expand{from,to,relationship,..}=>{
+                    proptest::prop_assert!(known.contains(from));
+                    known.extend([*to,r::Slot(8+*relationship as u32)]);
+                }
+                r::MatchStep::ScanRelationship{relationship}=>{
+                    proptest::prop_assert!(scannable[*relationship]);
+                    let (from,to)=endpoints[*relationship];
+                    let slots=[r::Slot(from as u32),r::Slot(to as u32),r::Slot(8+*relationship as u32)];
+                    proptest::prop_assert!(slots.iter().all(|slot|!known.contains(slot)));
+                    known.extend(slots);
+                }
+                r::MatchStep::Scan(slot)=>{
+                    proptest::prop_assert!(!known.contains(slot));
+                    known.insert(*slot);
+                }
+                r::MatchStep::IndexLookup(_)|r::MatchStep::HashJoin{..}=>unreachable!("no lookups or joins"),
+            }
+        }
     }
 }

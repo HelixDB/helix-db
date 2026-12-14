@@ -53,11 +53,6 @@ string_id!(
 );
 string_id!(LabelName, "label name", "Non-empty graph label name.");
 string_id!(IndexName, "index name", "Non-empty logical index name.");
-string_id!(
-    DatabaseName,
-    "database name",
-    "Non-empty logical database name used by a fixture."
-);
 
 macro_rules! non_zero_u64_id {
     ($name:ident, $kind:literal, $doc:literal) => {
@@ -89,11 +84,6 @@ non_zero_u64_id!(
     GenerationId,
     "generation ID",
     "Stable non-zero physical index generation identity."
-);
-non_zero_u64_id!(
-    CommitId,
-    "commit ID",
-    "Stable non-zero committed transaction identity."
 );
 
 impl GenerationId {

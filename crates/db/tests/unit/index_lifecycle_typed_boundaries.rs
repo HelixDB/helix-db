@@ -8,7 +8,7 @@
 
 use crate::config::{SecondaryIndexDefinition, TextIndexDefinition, VectorIndexDefinition};
 use crate::encoding::v2::keys::scope::{DataScope, TenantId};
-use crate::error::{HelixDbError, IndexFamily};
+use crate::error::HelixDbError;
 use crate::index_lifecycle::{
     ActiveIndexHandle, IndexGenerationId, IndexId, IndexOperationId, IndexRecordV2, IndexRevision,
     IndexStateTransition, IndexStorageVersion, LoadedV2ScopeCatalog, PhysicalGeneration,
@@ -116,13 +116,11 @@ fn typed_model_catalog_and_resource_boundaries_fail_closed() {
         assert!(handle.matches_record(scope, record));
         assert!(!handle.matches_record(DataScope::LegacyUnscoped, record));
     }
-    assert_eq!(handles[0].family(), IndexFamily::Secondary);
     assert!(handles[0].secondary_definition().is_some());
     assert!(handles[0].text_definition().is_none());
-    assert_eq!(handles[1].family(), IndexFamily::Vector);
+    assert!(matches!(handles[1], ActiveIndexHandle::Vector { .. }));
     assert!(handles[1].secondary_definition().is_none());
     assert!(handles[1].text_definition().is_none());
-    assert_eq!(handles[2].family(), IndexFamily::Text);
     assert!(handles[2].secondary_definition().is_none());
     assert!(handles[2].text_definition().is_some());
 

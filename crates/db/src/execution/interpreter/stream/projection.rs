@@ -2,7 +2,6 @@
 
 mod bindings;
 mod dispatch;
-mod helpers;
 mod rows;
 mod scalar;
 

@@ -9,7 +9,6 @@ use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
 
 use super::publication::{PublicationOutcome, QueuePublisher};
-use super::recovery::read_queue;
 use super::QueueTarget;
 use crate::config::{
     ActiveTextMutationLimits, DbConfig, IndexOperationQueueTuning, SearchIndexBatchLimits,
@@ -113,6 +112,29 @@ pub(super) async fn rows(
         }
     }
     kept
+}
+
+/// Reads and validates one generation queue through `reader`.
+///
+/// Absence is the empty queue; a present value must decode completely and
+/// belong to `family`, otherwise the read fails closed.
+async fn read_queue(
+    reader: &(impl slatedb::DbReadOps + Sync),
+    target: QueueTarget,
+    family: QueueFamily,
+) -> crate::Result<Option<OperationQueue>> {
+    let Some(value) = reader.get(target.key()).await? else {
+        return Ok(None);
+    };
+    let queue = OperationQueue::decode(&value)?;
+    if queue.family() != family {
+        return Err(HelixDbError::IndexCatalogCorruption(format!(
+            "operation queue for index {} generation {} holds another family",
+            target.index_id.get(),
+            target.generation.get()
+        )));
+    }
+    Ok(Some(queue))
 }
 
 pub(super) async fn queue(db: &HelixDB, family: QueueFamily) -> Option<OperationQueue> {

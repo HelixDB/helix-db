@@ -92,7 +92,7 @@ enum ManifestBlobMetadataProof {
 /// stages only family-specific rows and returns the next closed progress ADT.
 pub(crate) struct TextIndexDriver {
     scope_gates: Arc<crate::index_lifecycle::IndexScopeGates>,
-    storage: Option<TextStorageRuntime>,
+    storage: TextStorageRuntime,
     /// Limits of the queued publication that later replaces each built
     /// document; source scans admit every document against them.
     document_limits: ActiveTextMutationLimits,
@@ -103,32 +103,11 @@ impl core::fmt::Debug for TextIndexDriver {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
             .debug_struct("TextIndexDriver")
-            .field("storage_installed", &self.storage.is_some())
-            .finish()
-    }
-}
-
-impl Default for TextIndexDriver {
-    fn default() -> Self {
-        Self::new()
+            .finish_non_exhaustive()
     }
 }
 
 impl TextIndexDriver {
-    /// Constructs a source-only driver for repository-only unit tests.
-    ///
-    /// It scans sources against the default policy's document limits, and
-    /// every split-producing stage fails transiently without storage.
-    pub(crate) fn new() -> Self {
-        Self {
-            scope_gates: Arc::new(crate::index_lifecycle::IndexScopeGates::default()),
-            storage: None,
-            document_limits: crate::config::SearchIndexBackfillLimits::default()
-                .active_text_mutation(),
-            scan_tuning: IndexLifecycleScanTuning::default(),
-        }
-    }
-
     /// Constructs a complete text driver sharing the production mutation gate.
     ///
     /// `limits` is the policy the queue publisher also runs under, so builds
@@ -141,12 +120,12 @@ impl TextIndexDriver {
     ) -> Self {
         Self {
             scope_gates,
-            storage: Some(TextStorageRuntime {
+            storage: TextStorageRuntime {
                 object_store,
                 db_path: db_path.into(),
                 compaction_limits: limits.text_compaction(),
                 compaction_lanes: Default::default(),
-            }),
+            },
             document_limits: limits.active_text_mutation(),
             scan_tuning: IndexLifecycleScanTuning::default(),
         }
@@ -166,10 +145,7 @@ impl crate::index_lifecycle::worker::ActiveTextCompactionDriver for TextIndexDri
         db: &Db,
         lane: super::active_compaction::CompactionLane,
     ) -> Result<bool> {
-        let Some(runtime) = &self.storage else {
-            return Ok(false);
-        };
-        super::active_compaction::may_compact(db, lane, &runtime.compaction_lanes).await
+        super::active_compaction::may_compact(db, lane, &self.storage.compaction_lanes).await
     }
 
     async fn compact_active_text_once(
@@ -177,9 +153,7 @@ impl crate::index_lifecycle::worker::ActiveTextCompactionDriver for TextIndexDri
         db: &Db,
         lane: super::active_compaction::CompactionLane,
     ) -> Result<bool> {
-        let Some(runtime) = &self.storage else {
-            return Ok(false);
-        };
+        let runtime = &self.storage;
         super::active_compaction::compact_once(
             db,
             &self.scope_gates,
@@ -611,14 +585,6 @@ impl PreparedTextOperationStep {
             },
         }
     }
-
-    /// Direct uploads are immutable; discarded preparation may leave an orphan.
-    pub(crate) async fn discard(self) -> Result<()> {
-        Ok(())
-    }
-
-    /// Direct object I/O completed before the transaction was staged.
-    pub(crate) async fn after_commit(self) {}
 }
 
 fn operation_input_delta(before: &IndexOperationRecord, after: &IndexOperationRecord) -> u64 {
@@ -704,18 +670,7 @@ impl IndexOperationDriver for TextIndexDriver {
         };
         match stage {
             TextBuildStage::ScanPartitions(progress) => {
-                let Some(runtime) = &self.storage else {
-                    return Ok(PreparedIndexOperationStep::text(
-                        PreparedTextOperationStep::Repository(Box::new(
-                            PreparedTextRepositoryStep {
-                                source_operation: operation.clone(),
-                                expected_reads: Vec::new(),
-                                writes: Vec::new(),
-                                result: IndexOperationStepResult::TransientFailure,
-                            },
-                        )),
-                    ));
-                };
+                let runtime = &self.storage;
                 let step = prepare_partition_step_with_scan_tuning(
                     db,
                     scope,
@@ -730,52 +685,19 @@ impl IndexOperationDriver for TextIndexDriver {
                 Ok(PreparedIndexOperationStep::text(step))
             }
             TextBuildStage::Compact(progress) => {
-                let Some(runtime) = &self.storage else {
-                    return Ok(PreparedIndexOperationStep::text(
-                        PreparedTextOperationStep::Repository(Box::new(
-                            PreparedTextRepositoryStep {
-                                source_operation: operation.clone(),
-                                expected_reads: Vec::new(),
-                                writes: Vec::new(),
-                                result: IndexOperationStepResult::TransientFailure,
-                            },
-                        )),
-                    ));
-                };
+                let runtime = &self.storage;
                 let step = prepare_compaction_step(db, scope, operation, progress, limits, runtime)
                     .await?;
                 Ok(PreparedIndexOperationStep::text(step))
             }
             TextBuildStage::PrepareManifests(progress) => {
-                let Some(runtime) = &self.storage else {
-                    return Ok(PreparedIndexOperationStep::text(
-                        PreparedTextOperationStep::Repository(Box::new(
-                            PreparedTextRepositoryStep {
-                                source_operation: operation.clone(),
-                                expected_reads: Vec::new(),
-                                writes: Vec::new(),
-                                result: IndexOperationStepResult::TransientFailure,
-                            },
-                        )),
-                    ));
-                };
+                let runtime = &self.storage;
                 let step =
                     prepare_manifest_step(db, scope, operation, progress, limits, runtime).await?;
                 Ok(PreparedIndexOperationStep::text(step))
             }
             TextBuildStage::ValidateManifests(progress) => {
-                let Some(runtime) = &self.storage else {
-                    return Ok(PreparedIndexOperationStep::text(
-                        PreparedTextOperationStep::Repository(Box::new(
-                            PreparedTextRepositoryStep {
-                                source_operation: operation.clone(),
-                                expected_reads: Vec::new(),
-                                writes: Vec::new(),
-                                result: IndexOperationStepResult::TransientFailure,
-                            },
-                        )),
-                    ));
-                };
+                let runtime = &self.storage;
                 let step = prepare_validation_step(db, scope, operation, progress, limits, runtime)
                     .await?;
                 Ok(PreparedIndexOperationStep::text(step))
@@ -1723,7 +1645,7 @@ async fn prepare_validation_step(
 /// complete operations that the publisher applies after activation. Rows left
 /// by an in-flight pre-queue build are not replayed, so that build blocks
 /// until it is aborted and the index is created again.
-pub(super) async fn has_pre_queue_deltas(
+async fn has_pre_queue_deltas(
     transaction: &DbTransaction,
     scope: DataScope,
     operation: &IndexOperationRecord,
@@ -3117,11 +3039,6 @@ mod tests {
     use slatedb::object_store::memory::InMemory;
 
     use super::*;
-    use crate::index_lifecycle::worker::ActiveTextCompactionDriver;
-    use crate::index_lifecycle::{
-        IndexGenerationId, IndexId, IndexOperationId, IndexOperationKind, IndexOperationRevision,
-        IndexRevision,
-    };
 
     /// Text projection of the selectively decoded source equals projection
     /// of the complete row for every membership, tenant and value shape, and
@@ -3202,57 +3119,15 @@ mod tests {
         }
     }
 
-    fn operation() -> IndexOperationRecord {
-        let runtime = crate::config::TextIndexDefinition::new_node("Document", "body")
-            .expect("text test definition validates");
-        let definition = ValidatedTextIndexDefinition::try_from_runtime(&runtime)
-            .expect("text test definition has a V2 representation");
-        IndexOperationRecord::try_new(
-            IndexOperationId::new_v4(),
-            IndexId::initial(),
-            definition.identity(),
-            IndexGenerationId::initial(),
-            IndexRevision::initial(),
-            IndexOperationRevision::initial(),
-            IndexOperationKind::Build,
-            IndexOperationFamily::Text,
-            IndexOperationProgress::TextBuild(TextBuildProgress::Constructing(
-                TextBuildStage::CatchUp(PrefixScanProgress {
-                    cursor: None,
-                    counters: OperationCounters::default(),
-                }),
-            )),
-            0,
-            IndexOperationExecutionState::Queued {
-                not_before_unix_millis: None,
-            },
-        )
-        .expect("text test operation is internally consistent")
-    }
-
     #[tokio::test]
     async fn driver_and_manifest_root_boundaries_preserve_exact_observations() {
-        let source_only =
-            TextIndexDriver::default().with_scan_tuning(IndexLifecycleScanTuning::default());
-        assert!(format!("{source_only:?}").contains("storage_installed: false"));
-
         let db = Db::open("text-driver-root-contracts", Arc::new(InMemory::new()))
             .await
             .expect("text driver test database opens");
-        for lane in super::super::active_compaction::CompactionLane::ALL {
-            assert!(!source_only
-                .may_compact_active_text(&db, lane)
-                .await
-                .unwrap());
-            assert!(!source_only
-                .compact_active_text_once(&db, lane)
-                .await
-                .unwrap());
-        }
         let transaction = db
             .begin(IsolationLevel::Snapshot)
             .expect("text driver test transaction begins");
-        let operation = operation();
+        let operation = super::super::test_support::operation();
         let scope = DataScope::LegacyUnscoped;
 
         let missing = prepare_empty_manifest_root(

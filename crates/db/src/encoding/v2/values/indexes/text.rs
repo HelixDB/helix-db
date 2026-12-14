@@ -2,21 +2,23 @@
 
 use bytes::Bytes;
 
+use super::super::INDEX_V2_VALUE_VERSION;
 use super::super::{
-    put_element_kind, put_generation, put_index_id, put_partition, put_split_ref,
-    take_element_kind, take_generation, take_index_id, take_logical_version,
-    take_manifest_revision, take_partition, take_split_ref, unknown_discriminant, work_model_error,
-    ValueDecoder, ValueEncoder, HASH_LEN, MAX_COLLECTION_ITEMS, MAX_LENGTH_DELIMITED_FIELD,
-    U32_LEN,
+    put_element_kind, put_generation, put_index_id, put_partition, take_element_kind,
+    take_generation, take_index_id, take_logical_version, take_manifest_revision, take_partition,
+    unknown_discriminant, work_model_error, ValueDecoder, ValueEncoder, HASH_LEN,
+    MAX_COLLECTION_ITEMS, MAX_LENGTH_DELIMITED_FIELD, U32_LEN,
 };
-use super::super::{INDEX_V2_VALUE_VERSION, INDEX_V3_SPLIT_VALUE_VERSION};
 use crate::encoding::error::EncodingError;
 use crate::index_lifecycle::work::{
-    TextBuildArtifactValue, TextCorpusStatisticsValue, TextEntityStateValue, TextManifestPageValue,
-    TextManifestRootValue, TextStatisticsContribution, TextStatisticsEntityValue,
-    TextTermStatisticsValue,
+    BlobRef, SplitPruning, SplitRef, TextBuildArtifactValue, TextCorpusStatisticsValue,
+    TextEntityStateValue, TextManifestPageValue, TextManifestRootValue, TextStatisticsContribution,
+    TextStatisticsEntityValue, TextTermStatisticsValue, SPLIT_PRUNING_BLOOM_WORDS,
 };
 use crate::index_lifecycle::IndexEntityId;
+
+/// Value framing version for V3 split-bearing rows.
+const INDEX_V3_SPLIT_VALUE_VERSION: u8 = 0x02;
 
 const MANIFEST_ROOT_KIND: u8 = 0x06;
 const MANIFEST_PAGE_KIND: u8 = 0x07;
@@ -287,6 +289,70 @@ pub(crate) fn decode_statistics_entity(
         entity_id,
         contribution,
     })
+}
+
+fn put_blob_ref(encoder: &mut ValueEncoder, blob: BlobRef) {
+    encoder.put_raw(blob.hash());
+    encoder.put_u64(blob.size());
+}
+
+fn take_blob_ref(decoder: &mut ValueDecoder<'_>) -> Result<BlobRef, EncodingError> {
+    Ok(BlobRef::new(
+        decoder.take_array::<HASH_LEN>()?,
+        decoder.take_u64()?,
+    ))
+}
+
+fn put_split_ref(encoder: &mut ValueEncoder, split: SplitRef) {
+    put_blob_ref(encoder, split.blob());
+    encoder.put_u64(split.footer_offset());
+    encoder.put_u32(split.footer_length());
+    encoder.put_u32(split.hot_cache_length());
+    encoder.put_u64(split.total_size());
+    match split.pruning() {
+        SplitPruning::Unavailable => encoder.put_u8(0x00),
+        SplitPruning::TermBloom256(bits) => {
+            encoder.put_u8(0x01);
+            for word in bits {
+                encoder.put_u64(word);
+            }
+        }
+    }
+}
+
+fn take_split_ref(
+    decoder: &mut ValueDecoder<'_>,
+    pruning_version: bool,
+) -> Result<SplitRef, EncodingError> {
+    let blob = take_blob_ref(decoder)?;
+    let footer_offset = decoder.take_u64()?;
+    let footer_length = decoder.take_u32()?;
+    let hot_cache_length = decoder.take_u32()?;
+    let total_size = decoder.take_u64()?;
+    let pruning = if pruning_version {
+        match decoder.take_u8()? {
+            0x00 => SplitPruning::Unavailable,
+            0x01 => {
+                let mut bits = [0; SPLIT_PRUNING_BLOOM_WORDS];
+                for word in &mut bits {
+                    *word = decoder.take_u64()?;
+                }
+                SplitPruning::TermBloom256(bits)
+            }
+            unknown => return Err(unknown_discriminant("split pruning", unknown)),
+        }
+    } else {
+        SplitPruning::Unavailable
+    };
+    SplitRef::try_new(
+        blob,
+        footer_offset,
+        footer_length,
+        hot_cache_length,
+        total_size,
+        pruning,
+    )
+    .map_err(work_model_error)
 }
 
 #[cfg(test)]

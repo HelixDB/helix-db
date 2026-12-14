@@ -2,7 +2,7 @@
 //!
 //! This child module exercises compatibility and scoped cache
 //! construction, descriptor-bound registry admission, current f32 hashing,
-//! measured writes, typed reads, corruption rejection, and deletion. It uses
+//! measured writes, typed reads, and corruption rejection. It uses
 //! the deployed dedicated SimHash key and value codecs without adding a format.
 
 use std::num::{NonZeroU16, NonZeroUsize};
@@ -68,7 +68,7 @@ fn constructor_contracts() {
     );
 }
 
-/// Verifies missing, present, corrupt, measured, and deleted row transitions.
+/// Verifies missing, present, corrupt, and measured row transitions.
 #[tokio::test]
 async fn transaction_contracts() {
     let db = Db::open(
@@ -98,8 +98,6 @@ async fn transaction_contracts() {
             got: 2,
         })
     ));
-    cache.delete(&txn, 1).unwrap();
-    assert_eq!(cache.get(&txn, 1).await.unwrap(), None);
     txn.commit().await.unwrap();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();

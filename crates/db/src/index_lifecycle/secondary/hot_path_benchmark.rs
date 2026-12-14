@@ -157,8 +157,9 @@ pub struct SecondaryEqualityInspection {
 }
 
 /// Exact I/O observations from checking every configured equality index.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SecondaryEqualityLookupInspection {
+struct SecondaryEqualityLookupInspection {
     /// Equality lookups issued, one per index.
     pub lookups: usize,
     /// Entities each lookup returned.
@@ -206,7 +207,8 @@ impl SecondaryEqualityHotPathFixture {
     }
 
     /// Creates the bounded 50-index by 100-node correctness fixture.
-    pub async fn open_correctness(database: impl Into<String>) -> Result<Self> {
+    #[cfg(test)]
+    async fn open_correctness(database: impl Into<String>) -> Result<Self> {
         Self::open_with_entity_count(database, CORRECTNESS_ENTITY_COUNT).await
     }
 
@@ -332,7 +334,8 @@ impl SecondaryEqualityHotPathFixture {
     }
 
     /// Decodes every V4 bitmap row for exact state comparison across writers.
-    pub async fn decoded_bitmap_rows(&self) -> Result<Vec<(Vec<u8>, Vec<u64>)>> {
+    #[cfg(test)]
+    async fn decoded_bitmap_rows(&self) -> Result<Vec<(Vec<u8>, Vec<u64>)>> {
         let HelixStorage::Writer(writer) = self.db.storage() else {
             unreachable!("hot-path correctness fixture opens a writer")
         };
@@ -354,7 +357,8 @@ impl SecondaryEqualityHotPathFixture {
 
     /// Checks all 50 indexes against the exact decoded ID set and records the
     /// complete equality-serving I/O contract.
-    pub async fn inspect_all_lookups(&self) -> Result<SecondaryEqualityLookupInspection> {
+    #[cfg(test)]
+    async fn inspect_all_lookups(&self) -> Result<SecondaryEqualityLookupInspection> {
         crate::index_lifecycle::secondary::EqualityReadObserver::default()
             .scope(async {
                 let rows = self.decoded_bitmap_rows().await?;
@@ -744,20 +748,6 @@ fn equality_search_plan(ordinal: usize) -> exec::ExecutablePlan {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn percentile_uses_nearest_rank() {
-        let values = (1..=100).collect::<Vec<_>>();
-        assert_eq!(percentile(&values, 50), 50);
-        assert_eq!(percentile(&values, 95), 95);
-    }
-
-    #[test]
-    fn million_sequential_ids_round_trip_portably() {
-        let sample = benchmark_million_sequential_id_bitmap();
-        assert_eq!(sample.cardinality, MILLION_BITMAP_CARDINALITY);
-        assert!(sample.encoded_bytes > 0);
-    }
 
     /// Proves bounded sequential and concurrent V4 writes produce identical
     /// bitmaps and that every configured equality lookup is one point read.

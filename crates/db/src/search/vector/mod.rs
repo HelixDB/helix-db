@@ -129,6 +129,9 @@ pub mod simhash;
 pub mod spaces;
 mod storage;
 pub mod unaligned_vector;
+#[cfg(test)]
+#[path = "../../../tests/unit/vector/unbound_distance.rs"]
+pub(crate) mod unbound_distance;
 
 use std::num::NonZeroUsize;
 
@@ -138,7 +141,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::HelixDbError;
 
-use crate::encoding::v2::keys::indexes::vector::{VectorKey, VectorMetadataScanPrefix};
 use crate::encoding::v2::values::indexes::vector as vector_values;
 use crate::encoding::NodeId;
 
@@ -201,11 +203,9 @@ pub(crate) use hnsw::mutation::{
 pub(crate) use hnsw::restricted::observe_restricted_search;
 #[cfg(any(test, feature = "production-scale"))]
 pub use hnsw::restricted::RestrictedSearchStrategy;
-pub(crate) use hnsw::restricted::RestrictedVectorCandidates;
 #[cfg(feature = "production-scale")]
-pub(crate) use hnsw::restricted::{
-    RestrictedBeamOverrideGuard, RestrictedBeamScale, RestrictedSearchTermination,
-};
+pub(crate) use hnsw::restricted::RestrictedSearchTermination;
+pub(crate) use hnsw::restricted::RestrictedVectorCandidates;
 pub(crate) use hnsw::search::score_exact_in_memory;
 pub use item::Item;
 pub use parameters::{
@@ -240,17 +240,6 @@ pub enum VectorDistanceMetric {
     Euclidean,
     /// Manhattan (L1) distance
     Manhattan,
-}
-
-impl VectorDistanceMetric {
-    /// Human-readable metric name
-    pub fn as_str(self) -> &'static str {
-        match self {
-            VectorDistanceMetric::Cosine => "cosine",
-            VectorDistanceMetric::Euclidean => "euclidean",
-            VectorDistanceMetric::Manhattan => "manhattan",
-        }
-    }
 }
 
 #[cfg(any(test, feature = "bench-internals"))]
@@ -324,17 +313,6 @@ impl VectorIndexConfig {
     #[cfg(test)]
     pub(crate) fn with_sampling_ratio(mut self, ratio: f32) -> Self {
         self.sampling_ratio = ratio;
-        self
-    }
-
-    /// Set failure probability for Hoeffding-style adaptive thresholding.
-    ///
-    /// The deployed DTO stores the exact supplied value. The crate-private
-    /// validation boundary rejects non-finite values and values outside
-    /// `(0, 1)` before physical work can use it.
-    #[cfg(test)]
-    pub(crate) fn with_adaptive_failure_prob(mut self, failure_prob: f32) -> Self {
-        self.adaptive_failure_prob = failure_prob;
         self
     }
 }
@@ -488,12 +466,6 @@ impl SearchParams {
         Ok(self)
     }
 
-    /// Clear pre-SimHash sampling ratio override.
-    pub fn clear_pre_simhash_sampling_ratio_override(mut self) -> Self {
-        self.pre_simhash_sampling_ratio_override = None;
-        self
-    }
-
     /// Reports whether filtering or sampling can consume the query SimHash.
     ///
     /// `Off` is exhaustive unless its explicit pre-filter sampling override is
@@ -542,12 +514,6 @@ impl SearchParams {
         Ok(self)
     }
 
-    /// Clear per-query SimHash sampling ratio override.
-    pub fn clear_simhash_sampling_ratio_override(mut self) -> Self {
-        self.simhash_sampling_ratio_override = None;
-        self
-    }
-
     /// Override SimHash failure probability (`epsilon`) for this query.
     pub fn with_simhash_failure_prob(
         mut self,
@@ -555,21 +521,6 @@ impl SearchParams {
     ) -> Result<Self, VectorParameterError> {
         self.simhash_failure_prob_override = Some(FailureProbability::try_new(failure_prob)?);
         Ok(self)
-    }
-
-    /// Clear per-query SimHash failure probability override.
-    pub fn clear_simhash_failure_prob_override(mut self) -> Self {
-        self.simhash_failure_prob_override = None;
-        self
-    }
-
-    /// Throughput-oriented preset for workloads with recall floor ~= 0.92.
-    pub fn throughput_profile_floor_92(k: usize) -> Result<Self, VectorParameterError> {
-        let params = Self::new(k)?.with_ef(k.max(48))?;
-        let params = params
-            .with_simhash_mode(SimHashMode::Adaptive)
-            .with_pre_simhash_sampling_ratio(0.20)?;
-        params.with_simhash_bypass_tuning(24, 4, 0.12, 3)
     }
 }
 
@@ -664,41 +615,6 @@ pub(crate) fn default_ml_for_m(m: usize) -> f32 {
 #[inline]
 pub fn index_id_from_name(name: &str) -> u64 {
     xxhash_rust::xxh3::xxh3_64(name.as_bytes())
-}
-
-// =============================================================================
-// Key Space Layout for Vector Indexes
-// =============================================================================
-
-/// Create the current core-vector prefix used to discover metadata rows.
-///
-/// The deployed key layout places the row kind after the hashed index ID, so
-/// this prefix also covers non-metadata core rows. Every result must be parsed
-/// and filtered; bounded callers must count those unrelated rows as scan work.
-pub fn make_vector_index_metadata_scan_prefix() -> Bytes {
-    VectorMetadataScanPrefix::new().to_bytes()
-}
-
-pub fn is_vector_index_metadata_key(key: &[u8]) -> bool {
-    matches!(
-        VectorKey::parse_from_slice(key),
-        Ok(VectorKey::IndexMetadata(_))
-    )
-}
-
-/// Encode entry-candidate node layer as `[layer:2]`.
-pub fn encode_entry_candidate_layer(layer: u16) -> Bytes {
-    vector_values::entry_candidate::encode_entry_candidate_layer(layer)
-}
-
-/// Decode entry-candidate node layer from `[layer:2]`.
-pub fn decode_entry_candidate_layer(data: &[u8]) -> Result<u16, String> {
-    vector_values::entry_candidate::decode_entry_candidate_layer(data).map_err(|_| {
-        format!(
-            "Invalid entry-candidate layer length: expected 2 bytes, got {}",
-            data.len()
-        )
-    })
 }
 
 // =============================================================================
@@ -1004,462 +920,5 @@ impl From<VectorValidationError> for VectorItemDecodeError {
     }
 }
 
-/// Serialize neighbor list (Vec<NodeId>)
-pub fn encode_neighbors(neighbors: &[NodeId]) -> Bytes {
-    vector_values::neighbors::encode_flat_neighbors(neighbors)
-}
-
-/// Deserialize neighbor list
-pub fn decode_neighbors(data: &[u8]) -> Result<Vec<NodeId>, String> {
-    vector_values::neighbors::decode_flat_neighbors(data)
-        .map_err(|_| "Invalid neighbor data length".to_string())
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use bytemuck::{Pod, Zeroable};
-    use rand::SeedableRng;
-    use std::borrow::Cow;
-    use std::collections::HashMap;
-
-    #[derive(Debug, Clone)]
-    enum BinaryTestDistance {}
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-    struct BinaryTestHeader {
-        marker: u32,
-    }
-
-    impl Distance for BinaryTestDistance {
-        type Header = BinaryTestHeader;
-        type VectorCodec = unaligned_vector::Binary;
-
-        fn name() -> &'static str {
-            "binary-test"
-        }
-
-        fn new_header(
-            _vector: &unaligned_vector::UnalignedVector<Self::VectorCodec>,
-        ) -> Self::Header {
-            BinaryTestHeader { marker: 7 }
-        }
-
-        fn distance(_p: &Item<Self>, _q: &Item<Self>) -> f32 {
-            0.0
-        }
-
-        fn norm_no_header(_v: &unaligned_vector::UnalignedVector<Self::VectorCodec>) -> f32 {
-            0.0
-        }
-    }
-
-    impl distance::sealed::Sealed for BinaryTestDistance {}
-
-    #[test]
-    fn test_config_builder_with_m_rederives_ml() {
-        let config = VectorIndexConfig::new("test_idx", "embedding", 128).with_m(32);
-        assert!((config.ml - default_ml_for_m(32)).abs() < 1e-6);
-    }
-
-    #[test]
-    fn test_metric_names_and_raw_config_does_not_repair_invalid_m0() {
-        assert_eq!(VectorDistanceMetric::Cosine.as_str(), "cosine");
-        assert_eq!(VectorDistanceMetric::Euclidean.as_str(), "euclidean");
-        assert_eq!(VectorDistanceMetric::Manhattan.as_str(), "manhattan");
-
-        let mut config = VectorIndexConfig::new("idx", "embedding", 8);
-        config.m0 = 0;
-        let invalid = config.with_m(12);
-        assert_eq!(invalid.m0, 0);
-        assert!(invalid.validate().is_err());
-    }
-
-    #[test]
-    fn test_config_builder_with_ml_override() {
-        let config = VectorIndexConfig::new("idx", "embedding", 8)
-            .with_m(24)
-            .with_ml(0.25);
-        assert!((config.ml - 0.25).abs() < f32::EPSILON);
-
-        let invalid = VectorIndexConfig::new("idx", "embedding", 8)
-            .with_m(24)
-            .with_ml(f32::NAN);
-        assert!(invalid.ml.is_nan());
-        assert!(invalid.validate().is_err());
-    }
-
-    #[test]
-    fn test_raw_config_preserves_invalid_probabilities_for_rejection() {
-        let invalid_low =
-            VectorIndexConfig::new("idx", "embedding", 8).with_adaptive_failure_prob(0.0);
-        let invalid_high =
-            VectorIndexConfig::new("idx", "embedding", 8).with_adaptive_failure_prob(1.0);
-        let non_finite =
-            VectorIndexConfig::new("idx", "embedding", 8).with_adaptive_failure_prob(f32::NAN);
-
-        assert_eq!(invalid_low.adaptive_failure_prob, 0.0);
-        assert_eq!(invalid_high.adaptive_failure_prob, 1.0);
-        assert!(non_finite.adaptive_failure_prob.is_nan());
-        assert!(invalid_low.validate().is_err());
-        assert!(invalid_high.validate().is_err());
-        assert!(non_finite.validate().is_err());
-    }
-
-    #[test]
-    fn test_raw_config_preserves_invalid_sampling_ratio_for_rejection() {
-        let out_of_range = VectorIndexConfig::new("idx", "embedding", 8).with_sampling_ratio(2.0);
-        let non_finite =
-            VectorIndexConfig::new("idx", "embedding", 8).with_sampling_ratio(f32::NAN);
-
-        assert_eq!(out_of_range.sampling_ratio, 2.0);
-        assert!(non_finite.sampling_ratio.is_nan());
-        assert!(out_of_range.validate().is_err());
-        assert!(non_finite.validate().is_err());
-    }
-
-    #[test]
-    fn test_search_params() {
-        let params = SearchParams::new(10).unwrap().with_ef(100).unwrap();
-        assert_eq!(params.k(), 10);
-        assert_eq!(params.ef(), 100);
-
-        assert!(SearchParams::new(0).is_err());
-        assert!(SearchParams::new(100).unwrap().with_ef(50).is_err());
-        assert!(SearchParams::new(10)
-            .unwrap()
-            .with_pre_simhash_sampling_ratio(2.0)
-            .is_err());
-        assert!(SearchParams::new(10)
-            .unwrap()
-            .with_simhash_bypass_tuning(0, 4, 0.12, 3)
-            .is_err());
-        assert!(SearchParams::new(10)
-            .unwrap()
-            .with_simhash_bypass_tuning(24, 0, 0.12, 3)
-            .is_err());
-        assert!(SearchParams::new(10)
-            .unwrap()
-            .with_simhash_bypass_tuning(24, 4, 0.12, 0)
-            .is_err());
-        assert!(SearchParams::new(10)
-            .unwrap()
-            .with_simhash_sampling_ratio(f32::NAN)
-            .is_err());
-        assert!(SearchParams::new(10)
-            .unwrap()
-            .with_simhash_failure_prob(1.0)
-            .is_err());
-
-        let tuned = SearchParams::new(10)
-            .unwrap()
-            .with_simhash_mode(SimHashMode::Off)
-            .with_pre_simhash_sampling_ratio(0.75)
-            .unwrap()
-            .with_simhash_bypass_tuning(2, 3, 0.25, 4)
-            .unwrap()
-            .with_simhash_sampling_ratio(0.5)
-            .unwrap()
-            .with_simhash_failure_prob(0.2)
-            .unwrap();
-        assert_eq!(tuned.simhash_mode, SimHashMode::Off);
-        assert_eq!(
-            tuned
-                .pre_simhash_sampling_ratio_override
-                .map(UnitInterval::get),
-            Some(0.75)
-        );
-        assert_eq!(tuned.simhash_bypass_min_frontier.get(), 2);
-        assert_eq!(tuned.simhash_bypass_window_expansions.get(), 3);
-        assert_eq!(tuned.simhash_bypass_min_filter_rate.get(), 0.25);
-        assert_eq!(tuned.simhash_read_budget_multiplier.get(), 4);
-        assert_eq!(
-            tuned.simhash_sampling_ratio_override.map(UnitInterval::get),
-            Some(0.5)
-        );
-        assert_eq!(
-            tuned
-                .simhash_failure_prob_override
-                .map(FailureProbability::get),
-            Some(0.2)
-        );
-
-        let cleared = tuned
-            .clear_pre_simhash_sampling_ratio_override()
-            .clear_simhash_sampling_ratio_override()
-            .clear_simhash_failure_prob_override();
-        assert_eq!(cleared.pre_simhash_sampling_ratio_override, None);
-        assert_eq!(cleared.simhash_sampling_ratio_override, None);
-        assert_eq!(cleared.simhash_failure_prob_override, None);
-
-        let profile = SearchParams::throughput_profile_floor_92(10).unwrap();
-        assert_eq!(profile.ef(), 48);
-        assert_eq!(profile.simhash_mode, SimHashMode::Adaptive);
-        assert_eq!(
-            profile
-                .pre_simhash_sampling_ratio_override
-                .map(UnitInterval::get),
-            Some(0.2)
-        );
-    }
-
-    #[test]
-    fn test_decoders_reject_invalid_inputs() {
-        assert!(decode_entry_candidate_layer(&[0]).is_err());
-        assert_eq!(decode_metadata(&[]).unwrap_err(), "Empty metadata data");
-        assert!(matches!(
-            decode_item::<BinaryTestDistance>(&[0; 3], VectorDimension::try_new(8).unwrap()),
-            Err(VectorItemDecodeError::HeaderTooShort { .. })
-        ));
-        assert_eq!(
-            decode_neighbors(&[0]).unwrap_err(),
-            "Invalid neighbor data length"
-        );
-    }
-
-    #[test]
-    fn test_metadata_encoding() {
-        let config = VectorIndexConfig::new("test", "emb", 64);
-        let metadata = VectorIndexMetadata::new(config);
-
-        let encoded = encode_metadata(&metadata);
-        let decoded = decode_metadata(&encoded).unwrap();
-
-        assert_eq!(metadata.config.index_name, decoded.config.index_name);
-        assert_eq!(metadata.config.dimension, decoded.config.dimension);
-    }
-
-    #[test]
-    fn test_item_encoding_roundtrip_binary_codec() {
-        let vector = unaligned_vector::UnalignedVector::<unaligned_vector::Binary>::from_slice(&[
-            1.0, -1.0, 3.0, 0.0, 2.0, -5.0, 0.0, 1.0,
-        ]);
-        assert_eq!(BinaryTestDistance::name(), "binary-test");
-        assert_eq!(BinaryTestDistance::new_header(&vector).marker, 7);
-        assert_eq!(BinaryTestDistance::norm_no_header(&vector), 0.0);
-        let item = Item::<BinaryTestDistance> {
-            header: BinaryTestDistance::new_header(&vector),
-            vector: std::borrow::Cow::Owned(vector.into_owned()),
-        };
-        assert_eq!(BinaryTestDistance::distance(&item, &item), 0.0);
-
-        let encoded = encode_item(&item);
-        let decoded =
-            decode_item::<BinaryTestDistance>(&encoded, VectorDimension::try_new(8).unwrap())
-                .unwrap();
-
-        assert_eq!(decoded.header.marker, 7);
-        assert_eq!(decoded.vector.as_bytes(), item.vector.as_bytes());
-    }
-
-    #[test]
-    fn test_item_encoding_roundtrip_f32_codec() {
-        let vector = unaligned_vector::UnalignedVector::<f32>::from_slice(&[1.0, -2.0, 0.5, 3.25]);
-        let item = Item::<distance::Cosine> {
-            header: distance::Cosine::new_header(&vector),
-            vector: std::borrow::Cow::Owned(vector.into_owned()),
-        };
-
-        let encoded = encode_item(&item);
-        let decoded =
-            decode_item::<distance::Cosine>(&encoded, VectorDimension::try_new(4).unwrap())
-                .unwrap();
-
-        assert_eq!(
-            bytemuck::bytes_of(&decoded.header),
-            bytemuck::bytes_of(&item.header)
-        );
-        assert_eq!(decoded.vector.as_bytes(), item.vector.as_bytes());
-    }
-
-    #[test]
-    fn item_decoder_rejects_dimension_finiteness_header_and_trailing_payload_corruption() {
-        let vector = unaligned_vector::UnalignedVector::<f32>::from_slice(&[1.0, 2.0, 3.0]);
-        let item = Item::<distance::Cosine> {
-            header: distance::Cosine::new_header(&vector),
-            vector,
-        };
-        let encoded = encode_item(&item);
-        let dimension = VectorDimension::try_new(3).unwrap();
-
-        assert!(matches!(
-            decode_item::<distance::Cosine>(&encoded, VectorDimension::try_new(2).unwrap()),
-            Err(VectorItemDecodeError::DimensionMismatch {
-                expected: 2,
-                actual: 3
-            })
-        ));
-
-        let mut trailing = encoded.to_vec();
-        trailing.extend_from_slice(&4.0_f32.to_ne_bytes());
-        assert!(matches!(
-            decode_item::<distance::Cosine>(&trailing, dimension),
-            Err(VectorItemDecodeError::DimensionMismatch {
-                expected: 3,
-                actual: 4
-            })
-        ));
-
-        let mut non_finite = encoded.to_vec();
-        let header_size = core::mem::size_of::<<distance::Cosine as Distance>::Header>();
-        non_finite[header_size..header_size + core::mem::size_of::<f32>()]
-            .copy_from_slice(&f32::NAN.to_ne_bytes());
-        assert!(matches!(
-            decode_item::<distance::Cosine>(&non_finite, dimension),
-            Err(VectorItemDecodeError::NonFiniteComponent { index: 0 })
-        ));
-
-        let mut wrong_header = encoded.to_vec();
-        wrong_header[0] ^= 1;
-        assert!(matches!(
-            decode_item::<distance::Cosine>(&wrong_header, dimension),
-            Err(VectorItemDecodeError::HeaderMismatch)
-        ));
-    }
-
-    #[test]
-    fn test_index_id_deterministic() {
-        let id_a = index_id_from_name("idx");
-        let id_b = index_id_from_name("idx");
-        let id_c = index_id_from_name("other_idx");
-
-        assert_eq!(id_a, id_b);
-        assert_ne!(id_a, id_c);
-    }
-
-    #[test]
-    fn test_layer_selection() {
-        use rand::rngs::StdRng;
-
-        let ml = default_ml_for_m(16);
-        let mut rng = StdRng::seed_from_u64(42);
-
-        // Generate 1000 layers and check distribution
-        let mut layers = vec![];
-        for _ in 0..1000 {
-            let layer = select_layer(ml, &mut rng);
-            layers.push(layer);
-        }
-
-        // Most nodes should be at layer 0
-        let layer_0_count = layers.iter().filter(|&&l| l == 0).count();
-        assert!(
-            layer_0_count > 850,
-            "Expected >850 nodes at layer 0 for m=16-derived ml, got {}",
-            layer_0_count
-        );
-
-        // Some nodes should be at higher layers
-        let higher_layers = layers.iter().filter(|&&l| l > 0).count();
-        assert!(higher_layers > 0, "Expected some nodes at higher layers");
-        assert!(
-            higher_layers < 200,
-            "Expected <200 nodes above layer 0 for m=16-derived ml, got {}",
-            higher_layers
-        );
-
-        // Very few nodes should be at very high layers
-        let very_high = layers.iter().filter(|&&l| l > 5).count();
-        assert!(
-            very_high < 50,
-            "Expected <50 nodes at layer >5, got {}",
-            very_high
-        );
-
-        assert!(layers.iter().all(|&l| l <= MAX_SELECTED_LAYER));
-    }
-
-    fn euclidean_item(value: f32) -> Item<'static, distance::Euclidean> {
-        let vector = unaligned_vector::UnalignedVector::<f32>::from_vec(vec![value]);
-        Item::<distance::Euclidean> {
-            header: distance::Euclidean::new_header(&vector),
-            vector: Cow::Owned(vector.into_owned()),
-        }
-    }
-
-    #[test]
-    fn test_select_diverse_prefers_separated_candidates() {
-        let query = euclidean_item(0.0);
-
-        let mut item_map: HashMap<NodeId, Item<'static, distance::Euclidean>> = HashMap::new();
-        item_map.insert(1, euclidean_item(1.0));
-        item_map.insert(2, euclidean_item(1.1));
-        item_map.insert(3, euclidean_item(-10.0));
-        item_map.insert(4, euclidean_item(20.0));
-
-        let mut candidates = [
-            Candidate::try_new(
-                1,
-                distance::Euclidean::distance(&query, item_map.get(&1).unwrap()),
-            )
-            .unwrap(),
-            Candidate::try_new(
-                2,
-                distance::Euclidean::distance(&query, item_map.get(&2).unwrap()),
-            )
-            .unwrap(),
-            Candidate::try_new(
-                3,
-                distance::Euclidean::distance(&query, item_map.get(&3).unwrap()),
-            )
-            .unwrap(),
-            Candidate::try_new(
-                4,
-                distance::Euclidean::distance(&query, item_map.get(&4).unwrap()),
-            )
-            .unwrap(),
-        ];
-        candidates.sort();
-
-        let selected = select_diverse(
-            &query,
-            candidates
-                .iter()
-                .map(|&candidate| (candidate, item_map.get(&candidate.node_id))),
-            2,
-        )
-        .unwrap();
-        assert_eq!(selected, vec![1, 3]);
-    }
-
-    #[test]
-    fn test_select_diverse_skips_missing_items_and_backfills() {
-        let query = euclidean_item(0.0);
-        let mut item_map: HashMap<NodeId, Item<'static, distance::Euclidean>> = HashMap::new();
-        item_map.insert(1, euclidean_item(1.0));
-        item_map.insert(2, euclidean_item(1.1));
-        let candidates = [
-            Candidate::try_new(99, 0.5).unwrap(),
-            Candidate::try_new(1, 1.0).unwrap(),
-            Candidate::try_new(2, 1.1).unwrap(),
-        ];
-
-        let selected = select_diverse(
-            &query,
-            candidates
-                .iter()
-                .map(|&candidate| (candidate, item_map.get(&candidate.node_id))),
-            2,
-        )
-        .unwrap();
-        assert_eq!(selected, vec![1, 2]);
-    }
-
-    #[test]
-    fn test_layer_selection_handles_zero_uniform() {
-        let ml = default_ml_for_m(16);
-        let layer = select_layer_from_uniform(ml, 0.0);
-        assert!(layer <= MAX_SELECTED_LAYER);
-        assert_ne!(layer, u16::MAX);
-
-        assert_eq!(select_layer_from_uniform(f32::NAN, 1.0), 0);
-        assert!(select_layer_from_uniform(ml, f32::NAN) <= MAX_SELECTED_LAYER);
-    }
-
-    #[test]
-    fn test_layer_selection_caps_extreme_values() {
-        let layer = select_layer_from_uniform(1_000.0, f32::MIN_POSITIVE);
-        assert_eq!(layer, MAX_SELECTED_LAYER);
-    }
-}
+mod tests;

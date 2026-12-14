@@ -18,10 +18,6 @@ pub(in crate::exec) use self::access_leaf::{
     edge_exec_access, node_exec_access, SimpleEdgeAccessLeaf, SimpleNodeAccessLeaf,
 };
 pub(in crate::exec) use self::conditions::{followup_exec_condition, initial_exec_condition};
-#[cfg(test)]
-pub(in crate::exec) use self::contracts::{
-    aggregate_delivered_properties, project_delivered_properties,
-};
 pub(in crate::exec) use self::contracts::{
     edge_access_delivered_properties, edge_access_hard_upper_bound,
     element_point_delivered_properties, expand_delivered_properties, filtered_delivered_properties,

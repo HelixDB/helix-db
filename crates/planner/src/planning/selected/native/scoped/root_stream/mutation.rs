@@ -19,8 +19,7 @@ pub(super) fn mutation_root_stream_from_ast(
                 logical::RootStream::Mutation(Box::new(mutation)),
             )));
         }
-        source_mutation::NativeMutationRoot::InputConsuming
-        | source_mutation::NativeMutationRoot::NotMutation => {}
+        source_mutation::NativeMutationRoot::NotMutation => {}
     }
     match input_mutation::input_mutation_from_ast(ctx, root, scope)? {
         input_mutation::InputMutationRoot::Mutation(mutation) => {
@@ -28,8 +27,7 @@ pub(super) fn mutation_root_stream_from_ast(
                 logical::RootStream::Mutation(Box::new(mutation)),
             )));
         }
-        input_mutation::InputMutationRoot::SourceOnly
-        | input_mutation::InputMutationRoot::NotMutation => {}
+        input_mutation::InputMutationRoot::NotMutation => {}
     }
     Ok(ScopedRootStream::NotRootStream)
 }

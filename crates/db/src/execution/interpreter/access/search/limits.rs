@@ -115,10 +115,7 @@ const DEFAULT_MAX_SEARCH_RESULT_COUNT: usize = 800;
 pub(in crate::execution::interpreter::access::search) const MAX_SUPPRESSED_SEARCH_RESULTS: usize =
     DEFAULT_MAX_SEARCH_RESULT_COUNT;
 
-pub(in crate::execution::interpreter::access) fn limited_search_k(
-    k: usize,
-    limit: Option<properties::PositiveUsize>,
-) -> usize {
+fn limited_search_k(k: usize, limit: Option<properties::PositiveUsize>) -> usize {
     access_limited_k(k.min(DEFAULT_MAX_SEARCH_RESULT_COUNT), limit)
 }
 
@@ -129,17 +126,6 @@ fn access_limited_k(k: usize, limit: Option<properties::PositiveUsize>) -> usize
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn search_read_limit_preserves_search_limit_and_optional_access_cap() {
-        let search_limit = ir::SearchLimitPlan::new(helix_ast::expr::StreamBound::Literal(10))
-            .expect("positive search limit");
-        let access_limit = properties::PositiveUsize::new(3);
-        let limit = SearchReadLimit::new(&search_limit, access_limit);
-
-        assert!(std::ptr::eq(limit.search_limit, &search_limit));
-        assert_eq!(limit.access_limit.map(|value| value.get()), Some(3));
-    }
 
     #[test]
     fn limited_search_k_tightens_only_when_access_cap_is_lower() {

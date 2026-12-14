@@ -231,29 +231,6 @@ impl<'db> ExecutionContext<'db> {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(super) async fn set_edge_property(
-        &self,
-        txn: &impl crate::transaction::Mutation,
-        edge_id: u64,
-        property: Property,
-        index_context: &mut MutationIndexContext,
-    ) -> Result<()> {
-        let observed = self
-            .observe_edge_rows(txn, std::iter::once(edge_id))
-            .await?;
-        let _ = self
-            .set_edge_property_observed(
-                txn,
-                edge_id,
-                property,
-                observed.observed(edge_id),
-                index_context,
-            )
-            .await?;
-        Ok(())
-    }
-
     pub(super) async fn set_edge_property_observed(
         &self,
         txn: &impl crate::transaction::Mutation,
@@ -293,24 +270,6 @@ impl<'db> ExecutionContext<'db> {
             self.row_memory.as_ref(),
         )?;
         Ok(final_row)
-    }
-
-    #[cfg(test)]
-    pub(super) async fn remove_edge_property(
-        &self,
-        txn: &impl crate::transaction::Mutation,
-        edge_id: u64,
-        name: &ir::NonEmptyString,
-        index_context: &mut MutationIndexContext,
-    ) -> Result<()> {
-        let observed = self
-            .observe_edge_rows(txn, std::iter::once(edge_id))
-            .await?
-            .observed(edge_id);
-        let _ = self
-            .remove_edge_property_observed(txn, edge_id, name, observed, index_context)
-            .await?;
-        Ok(())
     }
 
     pub(super) async fn remove_edge_property_observed(
@@ -576,27 +535,6 @@ impl<'db> ExecutionContext<'db> {
         })
     }
 
-    #[cfg(test)]
-    pub(super) async fn delete_edge(
-        &self,
-        txn: &impl crate::transaction::Mutation,
-        edge_id: u64,
-        index_context: &mut MutationIndexContext,
-    ) -> Result<()> {
-        index_context.flush_topology(txn)?;
-        let mut observed = self
-            .observe_edge_deletions(
-                txn,
-                std::iter::once(edge_id),
-                PairMembers::default(),
-                index_context,
-            )
-            .await?;
-        self.delete_edge_observed(txn, edge_id, observed.take(edge_id)?, index_context)
-            .await?;
-        index_context.flush_topology(txn)
-    }
-
     pub(super) async fn delete_edge_observed(
         &self,
         txn: &impl crate::transaction::Mutation,
@@ -666,22 +604,6 @@ impl<'db> ExecutionContext<'db> {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(super) async fn edge_matches_label(
-        &self,
-        txn: &impl crate::transaction::Mutation,
-        edge_id: u64,
-        expected: Option<&ir::NonEmptyString>,
-    ) -> Result<bool> {
-        let Some(expected) = expected else {
-            return Ok(true);
-        };
-        let properties =
-            crate::search::get_edge_properties_by_id_scoped(txn, edge_id, self.tenant_scope)
-                .await?;
-        Ok(label_of(&properties) == Some(expected.as_ref()))
-    }
-
     pub(super) fn edge_targets(&self, plan: &ir::EdgeTargetPlan) -> Result<Vec<u64>> {
         match plan {
             ir::EdgeTargetPlan::Empty => Ok(Vec::new()),
@@ -700,6 +622,67 @@ mod tests {
 
     use super::super::super::test_support;
     use super::*;
+
+    impl ExecutionContext<'_> {
+        async fn set_edge_property(
+            &self,
+            txn: &impl crate::transaction::Mutation,
+            edge_id: u64,
+            property: Property,
+            index_context: &mut MutationIndexContext,
+        ) -> Result<()> {
+            let observed = self
+                .observe_edge_rows(txn, std::iter::once(edge_id))
+                .await?;
+            let _ = self
+                .set_edge_property_observed(
+                    txn,
+                    edge_id,
+                    property,
+                    observed.observed(edge_id),
+                    index_context,
+                )
+                .await?;
+            Ok(())
+        }
+
+        async fn remove_edge_property(
+            &self,
+            txn: &impl crate::transaction::Mutation,
+            edge_id: u64,
+            name: &ir::NonEmptyString,
+            index_context: &mut MutationIndexContext,
+        ) -> Result<()> {
+            let observed = self
+                .observe_edge_rows(txn, std::iter::once(edge_id))
+                .await?
+                .observed(edge_id);
+            let _ = self
+                .remove_edge_property_observed(txn, edge_id, name, observed, index_context)
+                .await?;
+            Ok(())
+        }
+
+        pub(in crate::execution::interpreter::mutation) async fn delete_edge(
+            &self,
+            txn: &impl crate::transaction::Mutation,
+            edge_id: u64,
+            index_context: &mut MutationIndexContext,
+        ) -> Result<()> {
+            index_context.flush_topology(txn)?;
+            let mut observed = self
+                .observe_edge_deletions(
+                    txn,
+                    std::iter::once(edge_id),
+                    PairMembers::default(),
+                    index_context,
+                )
+                .await?;
+            self.delete_edge_observed(txn, edge_id, observed.take(edge_id)?, index_context)
+                .await?;
+            index_context.flush_topology(txn)
+        }
+    }
 
     #[tokio::test]
     async fn missing_edges_have_explicit_property_and_delete_contracts() {
@@ -858,15 +841,6 @@ mod tests {
                 && property.value == DbPropertyValue::String("active".to_string())
         }));
         assert!(!properties.iter().any(|property| property.name == "weight"));
-        assert!(context.edge_matches_label(&txn, first, None).await.unwrap());
-        assert!(context
-            .edge_matches_label(&txn, first, Some(&test_support::name("FOLLOWS")))
-            .await
-            .unwrap());
-        assert!(!context
-            .edge_matches_label(&txn, first, Some(&test_support::name("LIKES")))
-            .await
-            .unwrap());
 
         context
             .delete_edge(&txn, first, &mut index_context)

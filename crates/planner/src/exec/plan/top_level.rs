@@ -6,7 +6,6 @@ use crate::exec::validation::execution_order;
 use crate::exec::{
     selected, ExecCondition, ExecExecutionOrder, ExecPlanError, ExecStep, ExecStepId,
     ExecutableReturns, PlannerMetrics, SelectedExecutableBatchPlanRequest,
-    SelectedExecutablePlanRequest,
 };
 
 /// Interpreter-facing executable DAG plan.
@@ -83,30 +82,6 @@ impl ExecutablePlan {
         )?;
         let (steps, root) = subplan.into_parts();
         Self::new(kind, returns, steps, root, trace, metrics)
-    }
-
-    /// Build a validated executable plan from a Cascades-selected standalone
-    /// physical alternative with explicit batch output and run condition.
-    pub fn from_selected_executable_alternative_with_io(
-        request: SelectedExecutablePlanRequest<'_>,
-    ) -> Result<Self, ExecPlanError> {
-        let subplan = selected::lowering::lower_selected_executable_alternative(
-            request.source_expr,
-            request.alternative,
-            request.profile,
-            Vec::new(),
-            request.output,
-            request.condition,
-        )?;
-        let (steps, root) = subplan.into_parts();
-        Self::new(
-            request.kind,
-            request.returns,
-            steps,
-            root,
-            request.trace,
-            request.metrics,
-        )
     }
 
     /// Build a validated executable plan from selected executable batch entries.

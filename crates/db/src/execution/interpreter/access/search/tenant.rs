@@ -36,7 +36,7 @@ impl<'db> ExecutionContext<'db> {
 ///
 /// Physical V2 identity comes from the active generation and its typed mapping;
 /// this boundary deliberately returns no display-name-derived storage key.
-pub(in crate::execution::interpreter::access) fn validate_vector_search_tenant(
+pub(super) fn validate_vector_search_tenant(
     definition: &VectorIndexDefinition,
     tenant: &ir::SearchTenantPlan,
     tenant_value: Option<&DbPropertyValue>,
@@ -55,7 +55,7 @@ pub(in crate::execution::interpreter::access) fn validate_vector_search_tenant(
 ///
 /// The selected value is normalized into a typed V2 partition only after this
 /// boundary proves that the planner property matches the canonical definition.
-pub(in crate::execution::interpreter::access) fn validate_text_search_tenant(
+pub(super) fn validate_text_search_tenant(
     definition: &TextIndexDefinition,
     tenant: &ir::SearchTenantPlan,
     tenant_value: Option<&DbPropertyValue>,

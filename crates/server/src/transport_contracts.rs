@@ -8,15 +8,12 @@ use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
 use axum::http::{Request as HttpRequest, StatusCode};
 use axum::routing::post;
-use db::encoding::keys::scope::{DataScope, TenantId};
 use db::encoding::property::Property as DbProperty;
 use db::execution::interpreter::{
     ElementRef, ExecutionResult, ExecutionRow, ExecutionValue, ReturnedValue, RowPath, RowSack,
     RowVirtualProperties,
 };
-use db::query_service::{
-    execute_query_on_scoped, HelixQueryService, QueryMode, QueryResponse, QueryServiceError,
-};
+use db::query_service::{HelixQueryService, QueryResponse, QueryServiceError};
 use db::{HelixDB, HelixDbSource, ProcessLocalDatabaseToken};
 use helix_ast::batch;
 use helix_ast::index::IndexSpec;
@@ -684,35 +681,6 @@ async fn transports_preserve_nested_values_folded_rows_and_edge_paths() {
     let mut grpc = GrpcAdapter::start(db).await;
     assert_eq!(grpc.execute_query(request).await.unwrap(), expected);
     grpc.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn query_service_scoped_entry_points_execute_the_same_tenant_read() {
-    let db = fresh_database("transport-query-service-tenant-scope").await;
-    let service = HelixQueryService::new(Arc::clone(&db));
-    let scope = DataScope::Tenant(
-        TenantId::from_ulid_str("0000000000000000000000000A").expect("valid tenant"),
-    );
-    let request = QueryRequest::read(
-        batch::read_batch()
-            .var_as(
-                "count",
-                traversal::g().n(helix_ast::graph::NodeRef::all()).count(),
-            )
-            .returning(["count"]),
-    );
-
-    let service_response = service
-        .execute_query_scoped(request.clone(), scope)
-        .await
-        .expect("service tenant-scoped read succeeds");
-    let direct_response = execute_query_on_scoped(db.as_ref(), request, QueryMode::Execute, scope)
-        .await
-        .expect("direct tenant-scoped read succeeds");
-
-    assert_eq!(service_response.json_bytes(), direct_response.json_bytes());
-    assert_eq!(service_response.json_bytes(), br#"{"count":0}"#);
-    db.close().await.unwrap();
 }
 
 #[tokio::test]

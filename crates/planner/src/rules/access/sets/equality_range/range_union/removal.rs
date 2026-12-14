@@ -5,7 +5,7 @@ use crate::ir;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CoveredSourceRemoval<S> {
     Removed(Vec<S>),
-    Unchanged(Vec<S>),
+    Unchanged,
 }
 
 pub(super) fn remove_covered_sources<'a, S, B, BuildBuckets, IsCovered>(
@@ -31,7 +31,7 @@ where
     if changed {
         CoveredSourceRemoval::Removed(retained)
     } else {
-        CoveredSourceRemoval::Unchanged(retained)
+        CoveredSourceRemoval::Unchanged
     }
 }
 
@@ -57,7 +57,7 @@ mod tests {
         let plans = ir::AtLeast::<_, 2>::from_pair(1_u8, 2);
         assert_eq!(
             remove_covered_sources(&plans, |_| (), |_, _| false),
-            CoveredSourceRemoval::Unchanged(vec![1, 2])
+            CoveredSourceRemoval::Unchanged
         );
     }
 }

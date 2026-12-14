@@ -768,69 +768,6 @@ async fn text_dispatch_returns_empty_for_an_absent_managed_tenant_partition() {
     assert_eq!(result, ExecutionValue::Scalars(Vec::new()));
 }
 
-#[test]
-fn search_vector_runtime_values_validate_shape_and_components() {
-    assert_eq!(
-        db_value_to_query_vector(DbPropertyValue::I64Array(vec![1, 2])).unwrap(),
-        vec![1.0, 2.0]
-    );
-    assert_eq!(
-        db_value_to_query_vector(DbPropertyValue::Array(vec![
-            DbPropertyValue::I64(1),
-            DbPropertyValue::F64(2.5),
-        ]))
-        .unwrap(),
-        vec![1.0, 2.5]
-    );
-    assert!(validate_query_vector(Vec::new()).is_err());
-    assert!(validate_query_vector(vec![1.0, f32::NAN]).is_err());
-    assert!(db_value_to_query_vector(DbPropertyValue::String("nope".to_string())).is_err());
-}
-
-#[test]
-fn vector_search_tenant_validation_enforces_tenant_shape() {
-    let unscoped = config::VectorIndexDefinition::new_node(
-        "Doc",
-        "embedding",
-        2,
-        search::vector::VectorDistanceMetric::Cosine,
-    )
-    .expect("valid vector index definition");
-    validate_vector_search_tenant(&unscoped, &ir::SearchTenantPlan::Unscoped, None).unwrap();
-    assert!(validate_vector_search_tenant(
-        &unscoped,
-        &ir::SearchTenantPlan::Scoped {
-            property: test_support::name("tenant_id"),
-        },
-        None,
-    )
-    .is_err());
-
-    let tenant_value =
-        ir::SearchTenantValuePlan::new(ir::PropertyInputPlan::Value(PropertyValue::from("acme")))
-            .expect("valid tenant value");
-    let scoped = config::VectorIndexDefinition::new_node(
-        "Doc",
-        "embedding",
-        2,
-        search::vector::VectorDistanceMetric::Cosine,
-    )
-    .expect("valid vector index definition")
-    .with_tenant_property("tenant_id")
-    .expect("valid tenant property");
-    let tenant = DbPropertyValue::String("acme".to_string());
-    validate_vector_search_tenant(
-        &scoped,
-        &ir::SearchTenantPlan::ScopedValue {
-            property: test_support::name("tenant_id"),
-            value: tenant_value,
-        },
-        Some(&tenant),
-    )
-    .unwrap();
-    assert!(validate_vector_search_tenant(&scoped, &ir::SearchTenantPlan::Unscoped, None).is_err());
-}
-
 #[tokio::test]
 async fn text_search_without_a_manifest_is_empty() {
     let database = "access-text-missing-manifest";

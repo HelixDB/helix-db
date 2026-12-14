@@ -80,7 +80,7 @@ fn text_spec() -> IndexSpec {
 }
 
 /// Returns the operation ID named anywhere in a DDL receipt.
-fn operation_id(value: &serde_json::Value) -> Option<String> {
+pub(super) fn operation_id(value: &serde_json::Value) -> Option<String> {
     match value {
         serde_json::Value::Object(object) => object
             .get("operation_id")
@@ -122,7 +122,7 @@ pub(super) async fn drop_index(db: &HelixDB, spec: IndexSpec) -> Option<String> 
     operation_id(&receipt)
 }
 
-async fn status(db: &HelixDB, operation: &str) -> serde_json::Value {
+pub(super) async fn status(db: &HelixDB, operation: &str) -> serde_json::Value {
     let result = Box::pin(
         db.query(QueryRequest::read(
             batch::read_batch()
@@ -3941,7 +3941,7 @@ async fn a_retry_or_abort_committed_after_a_blocker_repair_reserves_fails_the_re
         }
         transaction
             .put(
-                transition.graph_key(),
+                transition.entity().property_key(transition.scope()),
                 transition.after().unwrap().encoded().clone(),
             )
             .unwrap();

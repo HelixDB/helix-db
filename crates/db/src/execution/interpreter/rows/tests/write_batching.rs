@@ -32,7 +32,7 @@ fn read_key(key: &str) -> r::Expression {
 
 /// Every stored row except index catalog records, which carry a random
 /// operation ID per database.
-async fn all_rows(db: &crate::HelixDB) -> BTreeMap<Bytes, Bytes> {
+pub(super) async fn all_rows(db: &crate::HelixDB) -> BTreeMap<Bytes, Bytes> {
     let mut scan = db.inner_db().scan(..).await.unwrap();
     let mut rows = BTreeMap::new();
     while let Some(row) = scan.next().await.unwrap() {

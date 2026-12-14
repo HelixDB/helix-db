@@ -25,7 +25,6 @@ mod pipeline;
 mod pipeline_tests;
 mod projection;
 mod rejection;
-mod reserved;
 mod root;
 mod root_stream;
 mod scope;

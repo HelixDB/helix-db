@@ -64,7 +64,7 @@ pub(in crate::rules) fn access_window_stream_contract(
     )
 }
 
-pub(in crate::rules) fn access_window_range_delivered(
+fn access_window_range_delivered(
     delivered: properties::DeliveredProperties,
     range: ir::StreamLiteralRange,
 ) -> properties::DeliveredProperties {
@@ -76,7 +76,7 @@ pub(in crate::rules) fn access_window_range_delivered(
     }
 }
 
-pub(in crate::rules) fn access_window_skip_delivered(
+fn access_window_skip_delivered(
     delivered: properties::DeliveredProperties,
     start: usize,
 ) -> properties::DeliveredProperties {

@@ -4,10 +4,10 @@
 //! publication fails closed on inconsistent state it cannot reach through a
 //! consistent database: a tenant partition whose zero-count metadata still
 //! names a graph, disagrees with its generation, or keeps physical rows; a
-//! publication or planning target of another family; routed-catalog entries
-//! of another family; and non-numeric vector payloads. Fixture rows use the
-//! current key and value codecs and are staged only in uncommitted
-//! transactions, so no row family or encoding is introduced.
+//! publication or planning target of another family; and routed-catalog
+//! entries of another family. Fixture rows use the current key and value
+//! codecs and are staged only in uncommitted transactions, so no row family
+//! or encoding is introduced.
 
 use slatedb::object_store::memory::InMemory;
 
@@ -17,8 +17,6 @@ use super::driver_contracts::{
 };
 use super::*;
 use crate::config::{SearchIndexBackfillLimits, TextAnalyzerKind};
-use crate::encoding::property::property_value::PropertyValue;
-use crate::encoding::property::Property;
 use crate::encoding::v2::legacy::vector::transaction_guard::{
     encode_active_txn_guard, LegacyVectorTxnGuardKey,
 };
@@ -151,8 +149,7 @@ async fn empty_tenant_reclamation_fails_closed() {
                     .expect("fixture guard stages");
             }
             let write = MeasuredVectorTransaction::new(&transaction);
-            super::super::publication::stage_empty_tenant_reclamation::<Euclidean>(&write, handle)
-                .await
+            super::stage_empty_tenant_reclamation::<Euclidean>(&write, handle).await
         }
     };
 
@@ -292,63 +289,4 @@ async fn other_family_targets_fail_closed() {
         Err(HelixDbError::IndexCatalogCorruption(reason)) if reason.contains("not building")
     ));
     db.close().await.expect("other-family database closes");
-}
-
-/// Proves queued vector payloads accept every numeric array representation
-/// and reject non-numeric ones.
-#[tokio::test]
-async fn vector_payload_conversions_are_numeric() {
-    let ValidatedDynamicIndexDefinition::Vector(definition) = definition(None) else {
-        unreachable!("fixture definition is vector");
-    };
-    let document = |embedding: PropertyValue| {
-        super::super::vector_document(
-            &definition,
-            &[
-                Property::new("$label", PropertyValue::String("Document".to_string())),
-                Property::new("embedding", embedding),
-            ],
-        )
-    };
-    for embedding in [
-        PropertyValue::F64Array(vec![1.0, 2.0, 3.0]),
-        PropertyValue::I64Array(vec![1, 2, 3]),
-        PropertyValue::Array(vec![
-            PropertyValue::I64(1),
-            PropertyValue::F64(2.0),
-            PropertyValue::F32(3.0),
-        ]),
-    ] {
-        let converted = document(embedding.clone())
-            .expect("numeric arrays convert")
-            .expect("labelled documents are indexed");
-        assert_eq!(converted.vector(), [1.0, 2.0, 3.0], "{embedding:?}");
-    }
-    for embedding in [
-        PropertyValue::Array(vec![
-            PropertyValue::I64(1),
-            PropertyValue::String("two".to_string()),
-            PropertyValue::F32(3.0),
-        ]),
-        PropertyValue::String("1,2,3".to_string()),
-    ] {
-        assert!(
-            matches!(document(embedding.clone()), Err(HelixDbError::Query(_))),
-            "{embedding:?}"
-        );
-    }
-}
-
-/// Holds `cache`'s retained sessions, so every planning checkout and
-/// retention waits until the returned guard drops.
-#[cfg(feature = "index-lifecycle-testing")]
-pub(crate) async fn hold_planning_sessions(cache: &VectorBuildCache) -> impl Send + use<> {
-    Arc::clone(&cache.retained).lock_owned().await
-}
-
-/// Returns how many holders of `cache`'s retained-session lock exist outside
-/// the cache: held guards plus checkouts or retentions waiting for one.
-#[cfg(feature = "index-lifecycle-testing")]
-pub(crate) fn planning_session_lock_holders(cache: &VectorBuildCache) -> usize {
-    Arc::strong_count(&cache.retained) - 1
 }

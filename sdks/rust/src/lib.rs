@@ -1505,8 +1505,10 @@ mod tests {
     }
 
     #[query]
-    #[allow(unused_variables)] // `for_each_param` names the parameter rather than reading it
     fn q_rows(rows: Vec<ParamObject>) {
+        // `for_each_param` names the parameter rather than reading the `Expr` binding the
+        // macro generates in the batch-building function, so mark that binding as read.
+        let _ = rows;
         write_batch().for_each_param(
             "rows",
             write_batch().var_as(

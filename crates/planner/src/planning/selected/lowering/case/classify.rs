@@ -49,15 +49,17 @@ impl<'a> SelectedRootPlanCase<'a> {
                 physical::PhysicalExpr::Pipeline(_),
             ) => Ok(Self::Terminal(TerminalRootPayload::VariableWrite(write))),
             (
-                logical::LogicalExpr::StreamCardinality(cardinality),
+                logical::LogicalExpr::StreamCardinality(_),
                 physical::PhysicalExpr::Cardinality(count),
-            ) => Ok(Self::Count(cardinality, count.clone())),
+            ) => Ok(Self::Count(count.clone())),
             _ if selected_root_physical_mismatch(source_expr, physical_expr) => Err(
                 rejection::unsupported(rejection::Reason::SelectedRootPhysicalMismatch),
             ),
-            _ => exec::selected_executable_alternative_family(source_expr, physical_expr)
-                .map(Self::GenericAlternative)
-                .map_err(rejection::unsupported_alternative_construction),
+            _ => {
+                exec::SelectedExecutableAlternativeFamily::try_classify(source_expr, physical_expr)
+                    .map(Self::GenericAlternative)
+                    .map_err(rejection::unsupported_alternative_construction)
+            }
         }
     }
 }

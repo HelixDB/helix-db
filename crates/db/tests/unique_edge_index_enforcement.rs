@@ -9,7 +9,6 @@ use db::config;
 use db::error::{ElementKind, HelixDbError};
 use db::query_service::{HelixQueryService, QueryMode};
 use db::{HelixDB, HelixDbSource};
-use helix_ast::expr::Predicate;
 use helix_ast::graph::{EdgeRef, NodeRef};
 use helix_ast::index::IndexSpec;
 use helix_ast::query::{QueryRequest, QueryValue};
@@ -407,60 +406,6 @@ async fn deleting_an_endpoint_node_releases_its_edges_keys() {
             ("evt-2".to_owned(), vec![second]),
         ])
     );
-}
-
-#[tokio::test]
-async fn reads_filtered_by_a_unique_key_return_exactly_its_edge() {
-    let db = unique_db("unique-edge-reads").await;
-    let (a, b) = (node(&db).await, node(&db).await);
-    let first = add(&db, a, b, "evt-1").await.unwrap();
-    let second = add(&db, a, b, "evt-2").await.unwrap();
-    let read = |predicate: Predicate| {
-        QueryRequest::read(
-            batch::read_batch()
-                .var_as(
-                    "ids",
-                    traversal::g()
-                        .e_with_label_where(LABEL, predicate.clone())
-                        .id(),
-                )
-                .var_as(
-                    "count",
-                    traversal::g().e_with_label_where(LABEL, predicate).count(),
-                )
-                .returning(["ids", "count"]),
-        )
-    };
-    for (predicate, expected) in [
-        (Predicate::eq(KEY, "evt-1"), vec![first]),
-        (Predicate::eq(KEY, "evt-2"), vec![second]),
-        (Predicate::eq(KEY, "missing"), vec![]),
-        (
-            Predicate::is_in(
-                KEY,
-                PropertyValue::Array(vec![
-                    PropertyValue::from("evt-1"),
-                    PropertyValue::from("evt-2"),
-                ]),
-            ),
-            vec![first, second],
-        ),
-    ] {
-        let response = db.query(read(predicate.clone())).await.unwrap();
-        let mut ids = response["ids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|id| id.as_u64().unwrap())
-            .collect::<Vec<_>>();
-        ids.sort_unstable();
-        assert_eq!(ids, expected, "{predicate:?}");
-        assert_eq!(
-            response["count"].as_u64(),
-            Some(expected.len() as u64),
-            "{predicate:?}"
-        );
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

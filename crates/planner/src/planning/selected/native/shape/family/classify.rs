@@ -2,16 +2,15 @@
 
 use helix_ast::traversal::AstNode;
 
-use super::{source, wrapper, NativeAccessStreamShape};
+use super::{wrapper, NativeAccessStreamShape};
+use crate::planning::selected::native::source;
 
 pub(in crate::planning::selected::native::shape) fn access_stream_shape_from_ast(
     root: &AstNode,
 ) -> NativeAccessStreamShape<'_> {
-    match source::source_from_ast(root) {
-        source::NativeAccessStreamSourceMatch::Source(source) => {
-            NativeAccessStreamShape::Source(source)
-        }
-        source::NativeAccessStreamSourceMatch::NotSource => match wrapper::wrapper_from_ast(root) {
+    match source::NativeSourceAst::from_ast(root) {
+        source::NativeSourceAstMatch::Source(source) => NativeAccessStreamShape::Source(source),
+        source::NativeSourceAstMatch::NotSource => match wrapper::wrapper_from_ast(root) {
             wrapper::NativeAccessStreamWrapperMatch::Wrapper(wrapper) => {
                 NativeAccessStreamShape::Wrapper(wrapper)
             }

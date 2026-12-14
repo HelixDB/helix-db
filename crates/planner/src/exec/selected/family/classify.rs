@@ -17,43 +17,43 @@ impl SelectedExecutableAlternativeFamily {
                     element: properties::ElementKind::Node,
                     ..
                 },
-            ) => Self::NODE_ACCESS_PATH,
+            ) => Self::NodeAccessPath,
             (
                 logical::LogicalExpr::AccessPath(logical::AccessPath::Edge(_)),
                 physical::PhysicalExpr::Access {
                     element: properties::ElementKind::Edge,
                     ..
                 },
-            ) => Self::EDGE_ACCESS_PATH,
+            ) => Self::EdgeAccessPath,
             (
                 logical::LogicalExpr::Pure(logical::PureLogicalOp::Source { element }),
                 physical::PhysicalExpr::Access {
                     element: physical_element,
                     access: physical::PhysicalAccess::Kv(_),
                 },
-            ) if element == physical_element => Self::KV_SOURCE,
+            ) if element == physical_element => Self::KvSource,
             (
                 logical::LogicalExpr::Pure(logical::PureLogicalOp::NoOp),
                 physical::PhysicalExpr::NoOp,
-            ) => Self::NO_OP,
+            ) => Self::NoOp,
             (
                 logical::LogicalExpr::VariableSource(_),
                 physical::PhysicalExpr::Stream(physical::PhysicalStreamOp::Variable),
-            ) => Self::VARIABLE_SOURCE,
+            ) => Self::VariableSource,
             (logical::LogicalExpr::AccessFilter(_), physical::PhysicalExpr::Pipeline(_)) => {
-                Self::ACCESS_FILTER_PIPELINE
+                Self::AccessFilterPipeline
             }
             (logical::LogicalExpr::AccessWindow(_), physical::PhysicalExpr::Pipeline(_)) => {
-                Self::ACCESS_WINDOW_PIPELINE
+                Self::AccessWindowPipeline
             }
             (logical::LogicalExpr::AccessOrder(_), physical::PhysicalExpr::Pipeline(_)) => {
-                Self::ACCESS_ORDER_PIPELINE
+                Self::AccessOrderPipeline
             }
             (logical::LogicalExpr::AccessDistinct(_), physical::PhysicalExpr::Pipeline(_)) => {
-                Self::ACCESS_DISTINCT_PIPELINE
+                Self::AccessDistinctPipeline
             }
             (logical::LogicalExpr::AccessPipeline(_), physical::PhysicalExpr::Pipeline(_)) => {
-                Self::ACCESS_PIPELINE
+                Self::AccessPipeline
             }
             _ => return SelectedExecutableAlternativeClassification::Unsupported,
         };

@@ -97,16 +97,6 @@ fn only_membership(plan: &ExecutablePlan) -> &crate::exec::ExecNodeIndexMembersh
     membership
 }
 
-fn filter_predicates(plan: &ExecutablePlan) -> Vec<&Predicate> {
-    plan.steps()
-        .iter()
-        .filter_map(|step| match &step.op {
-            ExecOp::Filter { predicate } => Some(predicate.predicate()),
-            _ => None,
-        })
-        .collect()
-}
-
 fn count_cursor(plan: &ExecutablePlan) -> &crate::exec::ExecCountCursorPlan {
     let counted = plan
         .steps()

@@ -32,7 +32,7 @@ fn selected_access_filter_pipeline_lowers_to_native_access_then_filter() {
         selected_cost,
     );
 
-    let subplan = ExecutableSubplan::from_selected_executable_alternative_with_io(
+    let subplan = lower_alternative(
         &source,
         &alternative,
         &profile,
@@ -96,7 +96,7 @@ fn selected_access_window_order_and_distinct_pipelines_lower_to_native_dag() {
             profile.range_scan(profile.default_unknown_scan_rows),
         );
 
-        let subplan = ExecutableSubplan::from_selected_executable_alternative_with_io(
+        let subplan = lower_alternative(
             &source,
             &alternative,
             &profile,
@@ -154,7 +154,7 @@ fn selected_access_window_pushes_static_end_into_kv_scan_limit() {
         profile.range_scan(profile.default_unknown_scan_rows),
     );
 
-    let subplan = ExecutableSubplan::from_selected_executable_alternative_with_io(
+    let subplan = lower_alternative(
         &source,
         &alternative,
         &profile,
@@ -202,7 +202,7 @@ fn selected_access_window_elides_prefix_limit_after_pushing_read_cap() {
         profile.range_scan(profile.default_unknown_scan_rows),
     );
 
-    let subplan = ExecutableSubplan::from_selected_executable_alternative_with_io(
+    let subplan = lower_alternative(
         &source,
         &alternative,
         &profile,
@@ -251,7 +251,7 @@ fn selected_access_window_pushes_static_end_into_native_access_limit() {
         profile.stream_operator(profile.default_unknown_scan_rows),
     );
 
-    let subplan = ExecutableSubplan::from_selected_executable_alternative_with_io(
+    let subplan = lower_alternative(
         &source,
         &alternative,
         &profile,
@@ -315,7 +315,7 @@ fn selected_access_pipeline_elides_leading_prefix_limit_and_keeps_later_ops() {
         cost::CostVector::ZERO,
     );
 
-    let subplan = ExecutableSubplan::from_selected_executable_alternative_with_io(
+    let subplan = lower_alternative(
         &source,
         &alternative,
         &profile,
@@ -432,7 +432,7 @@ fn selected_access_pipeline_pushes_only_leading_window_into_kv_scan_limit() {
         cost::CostVector::ZERO,
     );
 
-    let leading_subplan = ExecutableSubplan::from_selected_executable_alternative_with_io(
+    let leading_subplan = lower_alternative(
         &leading_window,
         &leading_alternative,
         &profile,
@@ -440,7 +440,7 @@ fn selected_access_pipeline_pushes_only_leading_window_into_kv_scan_limit() {
         ExecCondition::Always,
     )
     .unwrap();
-    let leading_native_subplan = ExecutableSubplan::from_selected_executable_alternative_with_io(
+    let leading_native_subplan = lower_alternative(
         &leading_native_window,
         &leading_native_alternative,
         &profile,
@@ -448,7 +448,7 @@ fn selected_access_pipeline_pushes_only_leading_window_into_kv_scan_limit() {
         ExecCondition::Always,
     )
     .unwrap();
-    let after_filter_subplan = ExecutableSubplan::from_selected_executable_alternative_with_io(
+    let after_filter_subplan = lower_alternative(
         &after_filter,
         &after_filter_alternative,
         &profile,
@@ -516,7 +516,7 @@ fn selected_access_pipeline_lowers_composed_stream_to_native_dag() {
         cost::CostVector::ZERO,
     );
 
-    let subplan = ExecutableSubplan::from_selected_executable_alternative_with_io(
+    let subplan = lower_alternative(
         &source,
         &alternative,
         &profile,
@@ -586,7 +586,7 @@ fn selected_access_pipeline_lowers_expansion_to_native_dag() {
         cost::CostVector::ZERO,
     );
 
-    let subplan = ExecutableSubplan::from_selected_executable_alternative_with_io(
+    let subplan = lower_alternative(
         &source,
         &alternative,
         &profile,
@@ -640,7 +640,7 @@ fn selected_access_pipeline_lowers_variable_to_native_dag() {
         cost::CostVector::ZERO,
     );
 
-    let subplan = ExecutableSubplan::from_selected_executable_alternative_with_io(
+    let subplan = lower_alternative(
         &source,
         &alternative,
         &profile,
@@ -691,14 +691,12 @@ fn selected_order_proof_rejects_a_driver_that_does_not_supply_the_claimed_order(
         },
         cost::CostVector::ZERO,
     );
-    assert!(
-        ExecutableSubplan::from_selected_executable_alternative_with_io(
-            &source,
-            &alternative,
-            &profile,
-            ir::BatchOutputPlan::Discard,
-            ExecCondition::Always
-        )
-        .is_err()
-    );
+    assert!(lower_alternative(
+        &source,
+        &alternative,
+        &profile,
+        ir::BatchOutputPlan::Discard,
+        ExecCondition::Always
+    )
+    .is_err());
 }

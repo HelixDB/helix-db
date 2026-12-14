@@ -279,7 +279,7 @@ async fn correlated_cancellation_and_early_drop_release_cache_and_active_lookup(
                 } else {
                     r::Value::Integer(value)
                 };
-                push_row(&mut input, row, limits).unwrap();
+                push_row(&mut input, row).unwrap();
             }
             let mut cursor = MatchCursor::new(input.finish(), ctx.row_budget()).unwrap();
             let mut stage = NodeMatch::new(
@@ -380,7 +380,7 @@ async fn correlated_lookup_admission_failures_release_every_owner() {
                     r::Value::Integer(1)
                 };
                 let mut input = RowBuffer::new(ctx.row_budget()).unwrap();
-                push_row(&mut input, row, limits).unwrap();
+                push_row(&mut input, row).unwrap();
                 let mut cursor = MatchCursor::new(input.finish(), ctx.row_budget()).unwrap();
                 let mut stage = NodeMatch::new(
                     matches::Match {

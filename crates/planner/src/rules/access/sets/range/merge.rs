@@ -7,7 +7,7 @@ use crate::{digest, ir};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RangeIntersectionMerge<S> {
     Merged(Vec<S>),
-    Unchanged(Vec<S>),
+    Unchanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,11 +55,10 @@ where
             BucketMergeStatus::Changed
         );
     }
-    let sources = slots.into_iter().flatten().collect();
     if changed {
-        RangeIntersectionMerge::Merged(sources)
+        RangeIntersectionMerge::Merged(slots.into_iter().flatten().collect())
     } else {
-        RangeIntersectionMerge::Unchanged(sources)
+        RangeIntersectionMerge::Unchanged
     }
 }
 
@@ -170,10 +169,7 @@ mod tests {
 
         assert_eq!(
             merge_intersection_sources(&input, digest, merge),
-            RangeIntersectionMerge::Unchanged(vec![
-                TestSource::new(1, 0, 100),
-                TestSource::new(2, 0, 20),
-            ])
+            RangeIntersectionMerge::Unchanged
         );
     }
 
@@ -184,10 +180,7 @@ mod tests {
 
         assert_eq!(
             merge_intersection_sources(&input, digest, merge),
-            RangeIntersectionMerge::Unchanged(vec![
-                TestSource::new(0, 0, 100),
-                TestSource::new(0, 10, 90),
-            ])
+            RangeIntersectionMerge::Unchanged
         );
     }
 }

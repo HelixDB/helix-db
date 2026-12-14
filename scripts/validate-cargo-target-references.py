@@ -163,8 +163,6 @@ V1_SOURCE_FILES = {
 RAW_RUNTIME_CODEC_EXEMPTIONS = {
     # Canonical hash preimages are model data, not stored database values.
     "crates/db/src/index_lifecycle/work.rs",
-    # V3 tenant framing remains private to the blocking V3-to-V4 migration.
-    "crates/db/src/index_lifecycle/tenant_envelope_migration.rs",
 }
 
 
@@ -840,18 +838,18 @@ def validate_codec_architecture(root: Path) -> list[str]:
                 "crates/db/src/encoding/v2/keys/indexes/vector/storage_prefixes.rs",
                 "crates/db/src/fuzzing.rs",
                 "crates/db/src/index_lifecycle/cursor_contracts.rs",
-                "crates/db/src/index_lifecycle/tenant_envelope_migration.rs",
                 "crates/db/src/index_lifecycle/vector/driver.rs",
+                "crates/db/src/index_lifecycle/vector/driver/tests.rs",
                 "crates/db/src/index_lifecycle/vector/publication.rs",
                 "crates/db/src/index_lifecycle_testing.rs",
                 "crates/db/src/merge_operator.rs",
                 "crates/db/src/migration_parity.rs",
-                "crates/db/src/migrations.rs",
                 "crates/db/src/search/mod.rs",
                 "crates/db/src/search/text/mod.rs",
                 "crates/db/src/search/vector/hnsw/index.rs",
                 "crates/db/src/search/vector/mod.rs",
                 "crates/db/src/search/vector/storage/mod.rs",
+                "crates/db/src/search/vector/storage/tests.rs",
             }
             or relative_path.startswith("crates/db/src/migrations/")
             or relative_path.startswith("crates/db/tests/")
@@ -871,10 +869,11 @@ def validate_codec_architecture(root: Path) -> list[str]:
         production_text = text.split("#[cfg(test)]\nmod tests", 1)[0]
         if fixture_encoder_call.search(production_text) and relative_path not in {
             "crates/db/src/index_lifecycle_testing.rs",
-            "crates/db/src/index_lifecycle/tenant_envelope_migration.rs",
             "crates/db/src/migration_parity.rs",
-            "crates/db/src/migrations.rs",
             "crates/db/src/search/text/mod.rs",
+            # Unit-test modules of files whose tests use the fixture encoders.
+            "crates/db/src/index_lifecycle/vector/driver/tests.rs",
+            "crates/db/src/search/vector/storage/tests.rs",
         }:
             errors.append(f"{relative_path}: production source calls a legacy fixture encoder")
 
@@ -916,7 +915,6 @@ def validate_codec_architecture(root: Path) -> list[str]:
     def v1_import_allowed(relative_path: str) -> bool:
         return (
             relative_path == "crates/db/src/migration_parity.rs"
-            or relative_path == "crates/db/src/migrations.rs"
             or relative_path.startswith("crates/db/src/migrations/")
             or relative_path == "crates/db/tests/public_encoding_compatibility.rs"
             or relative_path == "crates/db/tests/unit/v1_migration.rs"

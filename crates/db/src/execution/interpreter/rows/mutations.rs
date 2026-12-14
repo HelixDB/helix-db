@@ -6,7 +6,7 @@
 //! transaction, so a later check commits nothing a check per row would not.
 use super::super::mutation::EditKind;
 use super::memory::Rows;
-use super::{graph, ExecutionContext, Limits, Result};
+use super::{graph, property_conversion, ExecutionContext, Limits, Result};
 use crate::index_lifecycle::graph_mutation::map;
 use helix_planner::relational as r;
 use helix_planner::relational::{category, detail};
@@ -43,7 +43,7 @@ impl ExecutionContext<'_> {
             memory.resize(bytes)?;
             properties.insert(key.clone(), value);
         }
-        Ok((graph::properties(properties)?, memory))
+        Ok((property_conversion::properties(properties)?, memory))
     }
 
     pub(super) async fn create_rows(
@@ -374,7 +374,7 @@ impl ExecutionContext<'_> {
                         let value = if value == r::Value::Null {
                             None
                         } else {
-                            Some(graph::to_property(value)?)
+                            Some(property_conversion::to_property(value)?)
                         };
                         // Validate after this value's conversion, before the
                         // next item, preserving the frontend's error order.

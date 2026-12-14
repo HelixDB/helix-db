@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use roaring::RoaringTreemap;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use slatedb::object_store::ObjectStore;
 use slatedb::DbReadOps;
@@ -32,7 +31,7 @@ use crate::encoding::v2::values::{
 };
 use crate::{migrations, search, HelixDB, HelixStorage, Result};
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ParityValue {
     Null,
     Bool(bool),
@@ -51,13 +50,13 @@ pub enum ParityValue {
     DateTimeArray(Vec<i64>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ParityProperty {
     pub name: String,
     pub value: ParityValue,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ParityEdge {
     pub edge_id: u64,
     pub from: u64,
@@ -66,34 +65,34 @@ pub struct ParityEdge {
     pub properties: Vec<ParityProperty>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ParityLegacyEdgePair {
     pub from: u64,
     pub to: u64,
     pub properties: Vec<ParityProperty>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ParityPairIndex {
     pub from: u64,
     pub to: u64,
     pub edge_ids: Vec<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ParityAdjacency {
     pub node_id: u64,
     pub outgoing: Vec<u64>,
     pub incoming: Vec<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationParityTextHit {
     pub entity_id: u64,
     pub score_bits: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationParityTextSplit {
     pub sha256: [u8; 32],
     pub size_bytes: u64,
@@ -103,7 +102,7 @@ pub struct MigrationParityTextSplit {
     pub total_size_bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationParityTextSearch {
     pub identity: String,
     pub analyzer: String,
@@ -117,7 +116,7 @@ pub struct MigrationParityTextSearch {
     pub hits: Vec<MigrationParityTextHit>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationParitySnapshot {
     pub nodes: BTreeMap<u64, Vec<ParityProperty>>,
     pub current_edges: BTreeMap<u64, ParityEdge>,
@@ -132,7 +131,7 @@ pub struct MigrationParitySnapshot {
     pub consistency_findings: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MigrationParityVectorMigrationStats {
     pub adopted_indexes: u64,
     pub rebuilt_indexes: u64,
@@ -143,7 +142,7 @@ pub struct MigrationParityVectorMigrationStats {
     pub reused_physical_ids: Vec<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationParityV2Record {
     pub identity: String,
     pub definition: BTreeMap<String, String>,
@@ -154,7 +153,7 @@ pub struct MigrationParityV2Record {
     pub physical: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MigrationParityTextCorpusStatistics {
     pub index_id: u64,
     pub generation: u64,
@@ -163,7 +162,7 @@ pub struct MigrationParityTextCorpusStatistics {
     pub total_token_count: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MigrationParityTextTermStatistics {
     pub index_id: u64,
     pub generation: u64,
@@ -172,7 +171,7 @@ pub struct MigrationParityTextTermStatistics {
     pub document_frequency: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MigrationParityTextEntityContribution {
     Absent,
     Present {
@@ -183,7 +182,7 @@ pub enum MigrationParityTextEntityContribution {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MigrationParityTextEntityStatistics {
     pub index_id: u64,
     pub generation: u64,
@@ -222,7 +221,7 @@ fn migration_parity_text_partition(
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MigrationParityV2State {
     pub storage_version: Option<u16>,
     pub canonical_records: Vec<MigrationParityV2Record>,
@@ -247,16 +246,6 @@ impl HelixDB {
                 actual: self.mode().as_str(),
             }),
         }
-    }
-
-    /// Converts a complete current writer store into the exact version-2
-    /// fixture consumed by storage-version compatibility tests.
-    ///
-    /// Normal runtime code must never move a durable version backwards.
-    #[cfg(test)]
-    pub(crate) async fn migration_parity_make_storage_v2_fixture(&self) -> Result<()> {
-        let db = self.migration_parity_inner_db()?;
-        crate::migrations::make_legacy_equality_fixture(&db, 2).await
     }
 
     /// Deletes one exact text-statistics row in an otherwise valid Active generation.
@@ -697,7 +686,7 @@ async fn text_search_from_read(
     Ok(searches)
 }
 
-pub(crate) fn parity_properties(properties: &[Property]) -> Vec<ParityProperty> {
+fn parity_properties(properties: &[Property]) -> Vec<ParityProperty> {
     properties
         .iter()
         .map(|property| ParityProperty {
@@ -707,7 +696,7 @@ pub(crate) fn parity_properties(properties: &[Property]) -> Vec<ParityProperty> 
         .collect()
 }
 
-pub(crate) fn parity_value(value: &PropertyValue) -> ParityValue {
+fn parity_value(value: &PropertyValue) -> ParityValue {
     match value {
         PropertyValue::Null => ParityValue::Null,
         PropertyValue::Bool(value) => ParityValue::Bool(*value),
@@ -1590,35 +1579,4 @@ fn increment_count(counts: &mut BTreeMap<String, u64>, name: &str) {
         .entry(name.to_string())
         .and_modify(|count| *count = count.saturating_add(1))
         .or_insert(1);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn parity_state_reports_current_storage_without_a_write_mode() {
-        let db = crate::HelixDB::open(crate::HelixDbSource::InMemory {
-            database: "migration-parity-default-membership".to_string(),
-        })
-        .await
-        .unwrap();
-        let mut state = MigrationParityV2State::default();
-        scan_v2_state(
-            db.inner_db().as_ref(),
-            DataScope::LegacyUnscoped,
-            &mut state,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            state.storage_version,
-            Some(crate::index_lifecycle::IndexStorageVersion::CURRENT.get())
-        );
-        assert!(serde_json::to_value(&state)
-            .unwrap()
-            .get("membership_delta_write_mode")
-            .is_none());
-        db.close().await.unwrap();
-    }
 }

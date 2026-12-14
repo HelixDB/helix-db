@@ -304,6 +304,7 @@ const fn decode_byte(direction: RangeIndexDirection, byte: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn indexed(value: &PropertyValue, direction: RangeIndexDirection) -> CanonicalRangeValue {
         let RangeValueProjection::Indexed(value) = project_range_value(value, direction) else {
@@ -553,6 +554,166 @@ mod tests {
                 assert_eq!(decoded.direction(), direction);
                 assert_eq!(decoded, projected);
             }
+        }
+    }
+
+    fn current_range_bytes(direction: RangeIndexDirection, value: &PropertyValue) -> Vec<u8> {
+        let RangeValueProjection::Indexed(value) = project_range_value(value, direction) else {
+            panic!("range regression fixture must be indexable");
+        };
+        value.encoded().to_vec()
+    }
+
+    fn current_range_key_bytes(
+        direction: RangeIndexDirection,
+        value: &str,
+        entity_id: u64,
+    ) -> Vec<u8> {
+        let RangeValueProjection::Indexed(value) =
+            project_range_value(&PropertyValue::String(value.to_string()), direction)
+        else {
+            panic!("range regression fixture must be indexable");
+        };
+        value.entity_key_suffix(entity_id).to_vec()
+    }
+
+    #[test]
+    fn regression_secondary_range_ascending_values_are_prefix_framed_before_entity_ids() {
+        let ordered_values = ["", "\0", "a", "a\0", "aa", "aaa"];
+        let entity_ids = [
+            0x0000_0000_0000_0001,
+            0x4100_0000_0000_0001,
+            0xFF00_0000_0000_0001,
+        ];
+
+        for pair in ordered_values.windows(2) {
+            let left = current_range_key_bytes(
+                RangeIndexDirection::Asc,
+                pair[0],
+                *entity_ids.last().unwrap(),
+            );
+            let right = current_range_key_bytes(RangeIndexDirection::Asc, pair[1], entity_ids[0]);
+            assert!(
+                left < right,
+                "value framing must keep {left:?} before {right:?} regardless of entity ID"
+            );
+        }
+
+        for pair in entity_ids.windows(2) {
+            assert!(
+                current_range_key_bytes(RangeIndexDirection::Asc, "a", pair[0])
+                    < current_range_key_bytes(RangeIndexDirection::Asc, "a", pair[1]),
+                "equal values must use entity ID as the deterministic tie-breaker"
+            );
+            assert!(
+                current_range_key_bytes(RangeIndexDirection::Desc, "a", pair[0])
+                    < current_range_key_bytes(RangeIndexDirection::Desc, "a", pair[1]),
+                "descending values must retain ascending entity-ID tie-breaking"
+            );
+        }
+
+        for pair in ordered_values.windows(2) {
+            assert!(
+                current_range_key_bytes(
+                    RangeIndexDirection::Desc,
+                    pair[0],
+                    *entity_ids.last().unwrap(),
+                ) > current_range_key_bytes(RangeIndexDirection::Desc, pair[1], entity_ids[0]),
+                "descending encoding must exactly reverse value order"
+            );
+        }
+    }
+
+    #[test]
+    fn regression_secondary_range_encoding_handles_integer_extremes_and_sign_transitions() {
+        let ordered = [i64::MIN, -10, -2, -1, 0, 1, 2, 10, i64::MAX];
+        for pair in ordered.windows(2) {
+            let left = PropertyValue::I64(pair[0]);
+            let right = PropertyValue::I64(pair[1]);
+            assert!(
+                current_range_bytes(RangeIndexDirection::Asc, &left)
+                    < current_range_bytes(RangeIndexDirection::Asc, &right),
+                "ascending bytes must preserve {left:?} < {right:?}"
+            );
+            assert!(
+                current_range_bytes(RangeIndexDirection::Desc, &left)
+                    > current_range_bytes(RangeIndexDirection::Desc, &right),
+                "descending bytes must reverse {left:?} < {right:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn regression_secondary_range_encoding_handles_float_boundaries() {
+        let ordered = [
+            f64::NEG_INFINITY,
+            -1.0e100,
+            -10.0,
+            -1.0,
+            -f64::MIN_POSITIVE,
+            -0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            1.0,
+            10.0,
+            1.0e100,
+            f64::INFINITY,
+        ];
+        for pair in ordered.windows(2) {
+            let left = PropertyValue::F64(pair[0]);
+            let right = PropertyValue::F64(pair[1]);
+            assert!(
+                left.compare(&right) == Some(std::cmp::Ordering::Less),
+                "fixture must be in semantic order: {left:?} < {right:?}"
+            );
+            assert!(
+                current_range_bytes(RangeIndexDirection::Asc, &left)
+                    < current_range_bytes(RangeIndexDirection::Asc, &right),
+                "ascending bytes must preserve {left:?} < {right:?}"
+            );
+            assert!(
+                current_range_bytes(RangeIndexDirection::Desc, &left)
+                    > current_range_bytes(RangeIndexDirection::Desc, &right),
+                "descending bytes must reverse {left:?} < {right:?}"
+            );
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn regression_secondary_range_i64_encoding_is_monotonic(left in any::<i64>(), right in any::<i64>()) {
+            let left_value = PropertyValue::I64(left);
+            let right_value = PropertyValue::I64(right);
+            prop_assert_eq!(
+                current_range_bytes(RangeIndexDirection::Asc, &left_value)
+                    .cmp(&current_range_bytes(RangeIndexDirection::Asc, &right_value)),
+                left.cmp(&right),
+            );
+            prop_assert_eq!(
+                current_range_bytes(RangeIndexDirection::Desc, &left_value)
+                    .cmp(&current_range_bytes(RangeIndexDirection::Desc, &right_value)),
+                right.cmp(&left),
+            );
+        }
+
+        #[test]
+        fn regression_secondary_range_f64_encoding_is_monotonic(
+            left in any::<f64>().prop_filter("range values exclude NaN", |value| !value.is_nan()),
+            right in any::<f64>().prop_filter("range values exclude NaN", |value| !value.is_nan()),
+        ) {
+            let left_value = PropertyValue::F64(left);
+            let right_value = PropertyValue::F64(right);
+            let semantic = left.partial_cmp(&right).expect("non-NaN values are comparable");
+            prop_assert_eq!(
+                current_range_bytes(RangeIndexDirection::Asc, &left_value)
+                    .cmp(&current_range_bytes(RangeIndexDirection::Asc, &right_value)),
+                semantic,
+            );
+            prop_assert_eq!(
+                current_range_bytes(RangeIndexDirection::Desc, &left_value)
+                    .cmp(&current_range_bytes(RangeIndexDirection::Desc, &right_value)),
+                semantic.reverse(),
+            );
         }
     }
 }

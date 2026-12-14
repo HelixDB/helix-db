@@ -7,6 +7,8 @@
 mod alternative;
 mod root;
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod tests;
 
 pub use self::alternative::SelectedExecutableAlternativeRoot;

@@ -33,27 +33,6 @@ pub enum EdgeRangeIndexDirection {
     Desc = 0x06,
 }
 
-impl EdgeRangeIndexDirection {
-    #[cfg(test)]
-    pub(crate) fn as_u8(&self) -> u8 {
-        match self {
-            EdgeRangeIndexDirection::Asc => 0x03,
-            EdgeRangeIndexDirection::Desc => 0x06,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_u8(u: u8) -> Result<Self, EncodingError> {
-        match u {
-            0x03 => Ok(EdgeRangeIndexDirection::Asc),
-            0x06 => Ok(EdgeRangeIndexDirection::Desc),
-            _ => Err(EncodingError::InvalidIndexKey(
-                "expected edge range index direction".to_string(),
-            )),
-        }
-    }
-}
-
 /// Edge range index: source+prop+value+edgeId -> presence
 ///
 /// ```text
@@ -93,16 +72,6 @@ impl<'a> EdgeRangeIndexKey<'a> {
             value,
             edge_id,
         }
-    }
-
-    #[inline]
-    pub(crate) const fn key_prefix() -> KeyPrefix {
-        KeyPrefix::PropertyIndex
-    }
-
-    #[inline]
-    pub(crate) const fn index_prefix(&self) -> IndexPrefix {
-        IndexPrefix::EdgeRange(self.range_direction, self.edge_direction)
     }
 
     pub(crate) const fn property_hash(&self) -> &PropertyHash {
@@ -274,18 +243,6 @@ impl<'a> EdgeRangeIndexKey<'a> {
     }
 }
 
-impl From<&EdgeRangeIndexKey<'_>> for KeyPrefix {
-    fn from(_: &EdgeRangeIndexKey<'_>) -> KeyPrefix {
-        EdgeRangeIndexKey::key_prefix()
-    }
-}
-
-impl From<&EdgeRangeIndexKey<'_>> for IndexPrefix {
-    fn from(key: &EdgeRangeIndexKey<'_>) -> IndexPrefix {
-        key.index_prefix()
-    }
-}
-
 /// Global edge range index: property+value+edgeId -> presence.
 ///
 /// ```text
@@ -441,18 +398,6 @@ impl<'a> GlobalEdgeRangeIndexKey<'a> {
     }
 }
 
-impl From<&GlobalEdgeRangeIndexKey<'_>> for KeyPrefix {
-    fn from(_: &GlobalEdgeRangeIndexKey<'_>) -> KeyPrefix {
-        GlobalEdgeRangeIndexKey::key_prefix()
-    }
-}
-
-impl From<&GlobalEdgeRangeIndexKey<'_>> for IndexPrefix {
-    fn from(key: &GlobalEdgeRangeIndexKey<'_>) -> IndexPrefix {
-        key.index_prefix()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,88 +522,6 @@ mod tests {
                 Cow::Borrowed("az"),
                 11,
             )))
-        );
-    }
-
-    #[test]
-    fn range_direction_helpers_cover_all_wire_values() {
-        assert_eq!(RangeIndexDirection::Asc.as_u8(), 0x01);
-        assert_eq!(RangeIndexDirection::Desc.as_u8(), 0x05);
-        assert_eq!(
-            RangeIndexDirection::from_slice(&[0x01]).unwrap(),
-            RangeIndexDirection::Asc
-        );
-        assert_eq!(
-            RangeIndexDirection::from_slice(&[0x05]).unwrap(),
-            RangeIndexDirection::Desc
-        );
-        assert!(matches!(
-            RangeIndexDirection::from_slice(&[0x02]),
-            Err(EncodingError::InvalidIndexKey(_))
-        ));
-        assert_eq!(EdgeRangeIndexDirection::Asc.as_u8(), 0x03);
-        assert_eq!(EdgeRangeIndexDirection::Desc.as_u8(), 0x06);
-        assert_eq!(
-            EdgeRangeIndexDirection::from_u8(0x03).unwrap(),
-            EdgeRangeIndexDirection::Asc
-        );
-        assert_eq!(
-            EdgeRangeIndexDirection::from_u8(0x06).unwrap(),
-            EdgeRangeIndexDirection::Desc
-        );
-        assert!(matches!(
-            EdgeRangeIndexDirection::from_u8(0x04),
-            Err(EncodingError::InvalidIndexKey(_))
-        ));
-    }
-
-    #[test]
-    fn range_key_prefix_contracts_cover_all_shapes() {
-        let range = RangeIndexKey::new(RangeIndexDirection::Desc, PROP, Cow::Borrowed("a"), 1);
-        assert_eq!(RangeIndexKey::key_prefix(), KeyPrefix::PropertyIndex);
-        assert_eq!(
-            range.index_prefix(),
-            IndexPrefix::Range(RangeIndexDirection::Desc)
-        );
-        assert_eq!(KeyPrefix::from(&range), KeyPrefix::PropertyIndex);
-        assert_eq!(
-            IndexPrefix::from(&range),
-            IndexPrefix::Range(RangeIndexDirection::Desc)
-        );
-
-        let edge = EdgeRangeIndexKey::new(
-            EdgeDirection::In,
-            EdgeRangeIndexDirection::Asc,
-            2,
-            PROP,
-            Cow::Borrowed("b"),
-            3,
-        );
-        assert_eq!(EdgeRangeIndexKey::key_prefix(), KeyPrefix::PropertyIndex);
-        assert_eq!(
-            edge.index_prefix(),
-            IndexPrefix::EdgeRange(EdgeRangeIndexDirection::Asc, EdgeDirection::In)
-        );
-        assert_eq!(KeyPrefix::from(&edge), KeyPrefix::PropertyIndex);
-        assert_eq!(
-            IndexPrefix::from(&edge),
-            IndexPrefix::EdgeRange(EdgeRangeIndexDirection::Asc, EdgeDirection::In)
-        );
-
-        let global =
-            GlobalEdgeRangeIndexKey::new(RangeIndexDirection::Asc, PROP, Cow::Borrowed("c"), 4);
-        assert_eq!(
-            GlobalEdgeRangeIndexKey::key_prefix(),
-            KeyPrefix::PropertyIndex
-        );
-        assert_eq!(
-            global.index_prefix(),
-            IndexPrefix::GlobalEdgeRange(RangeIndexDirection::Asc)
-        );
-        assert_eq!(KeyPrefix::from(&global), KeyPrefix::PropertyIndex);
-        assert_eq!(
-            IndexPrefix::from(&global),
-            IndexPrefix::GlobalEdgeRange(RangeIndexDirection::Asc)
         );
     }
 

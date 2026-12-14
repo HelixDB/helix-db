@@ -1136,46 +1136,13 @@ fn typed_secondary_decoders_reject_wrong_kind_family_and_ownership() {
     .is_err());
 }
 
-#[tokio::test]
-async fn generation_source_and_cursor_helpers_cover_empty_present_and_wrong_lanes() {
-    let db = tests::test_db("secondary-helper-contracts").await;
-    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+#[test]
+fn generation_source_and_cursor_helpers_cover_empty_present_and_wrong_lanes() {
     let scope = DataScope::LegacyUnscoped;
-    assert!(!generation_has_rows(
-        &transaction,
-        scope,
-        RecordKind::BuildDelta,
-        IndexId::initial(),
-        IndexGenerationId::initial(),
-    )
-    .await
-    .unwrap());
     let entity = IndexEntity {
         kind: IndexElementKind::Edge,
         id: IndexEntityId::new(6),
     };
-    transaction
-        .put(
-            scoped_index_key(
-                scope,
-                ScopedKey::BuildDelta(IndexEntityStateKey {
-                    index_id: IndexId::initial(),
-                    generation: IndexGenerationId::initial(),
-                    entity,
-                }),
-            ),
-            Bytes::from_static(b"present"),
-        )
-        .unwrap();
-    assert!(generation_has_rows(
-        &transaction,
-        scope,
-        RecordKind::BuildDelta,
-        IndexId::initial(),
-        IndexGenerationId::initial(),
-    )
-    .await
-    .unwrap());
 
     let node_key = authoritative_property_key(
         scope,
@@ -1214,8 +1181,6 @@ async fn generation_source_and_cursor_helpers_cover_empty_present_and_wrong_lane
         Some(&IndexCursor::try_new(Bytes::from_static(b"other/suffix")).unwrap()),
     )
     .is_err());
-    transaction.rollback();
-    db.close().await.unwrap();
 }
 
 #[tokio::test]

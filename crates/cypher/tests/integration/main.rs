@@ -1,7 +1,7 @@
 //! Related integration contracts share one executable. Allocation observations
 //! remain local to each test thread; domain modules retain their own fixtures.
 
-#[path = "../../../planner/src/analysis/tests/allocations.rs"]
+#[path = "../../../planner/src/test_support/allocations.rs"]
 mod allocations;
 
 mod api;

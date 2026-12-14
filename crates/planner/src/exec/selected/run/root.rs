@@ -5,8 +5,6 @@ use super::super::count::SelectedRootCount;
 use super::super::family::SelectedExecutableAlternativeFamily;
 use super::super::index_ddl::SelectedRootIndexDdl;
 use super::super::mutation::SelectedRootMutation;
-#[cfg(test)]
-use super::super::provenance::test_selected_root_provenance;
 use super::super::provenance::SelectedRootProvenance;
 use super::super::root_stream::{SelectedRootPipeline, SelectedRootTerminalPlan};
 use super::super::shortest_path::SelectedRootShortestPath;
@@ -39,38 +37,6 @@ pub enum SelectedExecutableRunRoot {
 }
 
 impl SelectedExecutableRunRoot {
-    /// Build an ordinary selected physical alternative root.
-    #[cfg(test)]
-    pub fn alternative(
-        source_expr: logical::LogicalExpr,
-        alternative: physical::PhysicalAlternative,
-    ) -> Self {
-        Self::alternative_with_provenance(source_expr, alternative, test_selected_root_provenance())
-    }
-
-    /// Build an ordinary selected physical alternative root with provenance.
-    #[cfg(test)]
-    pub fn alternative_with_provenance(
-        source_expr: logical::LogicalExpr,
-        alternative: physical::PhysicalAlternative,
-        provenance: SelectedRootProvenance,
-    ) -> Self {
-        Self::try_alternative_with_provenance(source_expr, alternative, provenance)
-            .expect("selected executable alternative root must be an executable ordinary family")
-    }
-
-    /// Try to build an ordinary selected physical alternative root with
-    /// provenance, rejecting unsupported logical/physical pairs.
-    pub fn try_alternative_with_provenance(
-        source_expr: logical::LogicalExpr,
-        alternative: physical::PhysicalAlternative,
-        provenance: SelectedRootProvenance,
-    ) -> Result<Self, SelectedAlternativeConstructionError> {
-        SelectedExecutableAlternativeRoot::new(source_expr, alternative, provenance)
-            .map(Box::new)
-            .map(Self::Alternative)
-    }
-
     pub(crate) fn classified_alternative_with_provenance(
         source_expr: logical::LogicalExpr,
         alternative: physical::PhysicalAlternative,

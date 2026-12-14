@@ -80,16 +80,6 @@ fn keyed(key: Predicate) -> Predicate {
     Predicate::and(std::iter::once(key).chain(predicates).collect())
 }
 
-fn filter_predicates(plan: &ExecutablePlan) -> Vec<&Predicate> {
-    plan.steps()
-        .iter()
-        .filter_map(|step| match &step.op {
-            ExecOp::Filter { predicate } => Some(predicate.predicate()),
-            _ => None,
-        })
-        .collect()
-}
-
 /// `lookups` unique edge lookups, no other index read or scan, and
 /// `residual` as the only per-row filter.
 fn assert_key_driven(

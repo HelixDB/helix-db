@@ -17,6 +17,3 @@ pub use search::{
     SearchQueryInputPlanError, SearchVector, SearchVectorComponent, SearchVectorError,
     TextQueryInputPlan, VectorQueryInputPlan,
 };
-
-#[cfg(test)]
-mod tests;

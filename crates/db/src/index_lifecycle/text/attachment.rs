@@ -1,23 +1,11 @@
 //! Shared typed helpers for text build and manifest metadata.
 
-#[cfg(test)]
-use bytes::Bytes;
-
 use crate::encoding::v2::keys as index_keys;
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::encoding::v2::keys::ManagedIndexKey;
 use crate::encoding::v2::values as index_values;
 use crate::error::{HelixDbError, Result};
 use crate::index_lifecycle::work;
-
-#[cfg(test)]
-pub(super) fn scoped_key(scope: DataScope, logical_key: index_keys::ScopedKey) -> Bytes {
-    ManagedIndexKey::Data {
-        scope,
-        kind: logical_key,
-    }
-    .to_bytes()
-}
 
 /// Decodes and cross-checks one generation-owned text build artifact.
 pub(super) fn decode_build_artifact(

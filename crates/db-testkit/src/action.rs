@@ -233,11 +233,6 @@ impl SecondaryRangeBound {
             Self::Inclusive(value) | Self::Exclusive(value) => value,
         }
     }
-
-    /// Reports whether exact equality satisfies this bound.
-    pub const fn is_inclusive(&self) -> bool {
-        matches!(self, Self::Inclusive(_))
-    }
 }
 
 /// Requested physical ordering for a secondary range read.

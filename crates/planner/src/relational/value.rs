@@ -116,18 +116,6 @@ impl Value {
         ))
     }
 
-    /// Validate computed or borrowed values before cloning, accounting or
-    /// returning them. Runtime collection cardinality is budgeted separately;
-    /// this check imposes no literal-size cap and allocates no traversal state.
-    ///
-    /// ```
-    /// use helix_planner::relational::Value;
-    /// Value::List(vec![Value::Integer(1)]).validate_depth().unwrap();
-    /// ```
-    pub fn validate_depth(&self) -> Result<()> {
-        self.validate_runtime_shape(0, usize::MAX)
-    }
-
     pub(super) fn validate_runtime_shape(&self, depth: usize, mut max_items: usize) -> Result<()> {
         if self.check_shape(depth, &mut max_items, usize::MAX).is_ok() {
             return Ok(());

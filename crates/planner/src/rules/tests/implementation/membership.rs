@@ -5,21 +5,6 @@ fn indexes() -> catalog::IndexCatalogSnapshot {
         .with_node_eq(catalog::ScopedPropertyKey::try_new("Attribute", "kind").unwrap())
 }
 
-/// The implementation rules of every expression kind the membership rewrite
-/// matches.
-fn implementation_rules() -> [Box<dyn optimizer::OptimizerRule>; 8] {
-    [
-        Box::new(AccessFilterImplementationRule::default()),
-        Box::new(AccessPipelineImplementationRule::default()),
-        Box::new(RootPipelineImplementationRule::default()),
-        Box::new(StreamReservedImplementationRule::default()),
-        Box::new(StreamCardinalityImplementationRule::default()),
-        Box::new(StreamProjectImplementationRule::default()),
-        Box::new(StreamAggregateImplementationRule::default()),
-        Box::new(StreamVariableWriteImplementationRule::default()),
-    ]
-}
-
 /// Apply the one implementation rule for `expr`'s kind.
 fn implement(expr: &logical::LogicalExpr) -> optimizer::RuleResult {
     let rules = implementation_rules();
@@ -96,13 +81,6 @@ fn exprs(predicate: helix_ast::expr::Predicate) -> [logical::LogicalExpr; 8] {
             logical::StreamVariableWriteOp::Store(name("rows")),
         )),
     ]
-}
-
-fn is_physical(result: &optimizer::RuleResult) -> bool {
-    matches!(
-        result,
-        optimizer::RuleResult::Applied(optimizer::RuleEffect::Physical(_))
-    )
 }
 
 #[test]

@@ -77,17 +77,6 @@ impl RangeIndexDirection {
             RangeIndexDirection::Desc => 0x05,
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn from_slice(slice: &[u8]) -> Result<Self, EncodingError> {
-        match slice {
-            [0x01] => Ok(RangeIndexDirection::Asc),
-            [0x05] => Ok(RangeIndexDirection::Desc),
-            _ => Err(EncodingError::InvalidIndexKey(
-                "expected range index direction".to_string(),
-            )),
-        }
-    }
 }
 
 /// Range index: property+value+nodeId -> presence
@@ -126,11 +115,6 @@ impl<'a> RangeIndexKey<'a> {
     #[inline]
     pub(crate) const fn key_prefix() -> KeyPrefix {
         KeyPrefix::PropertyIndex
-    }
-
-    #[inline]
-    pub(crate) const fn index_prefix(&self) -> IndexPrefix {
-        IndexPrefix::Range(self.range_direction)
     }
 
     #[cfg(test)]
@@ -233,17 +217,5 @@ impl<'a> RangeIndexKey<'a> {
             }
         }
         buf.put_u64(self.node_id);
-    }
-}
-
-impl From<&RangeIndexKey<'_>> for KeyPrefix {
-    fn from(_: &RangeIndexKey<'_>) -> KeyPrefix {
-        RangeIndexKey::key_prefix()
-    }
-}
-
-impl From<&RangeIndexKey<'_>> for IndexPrefix {
-    fn from(key: &RangeIndexKey<'_>) -> IndexPrefix {
-        key.index_prefix()
     }
 }

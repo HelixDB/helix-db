@@ -1,7 +1,7 @@
 use std::num::NonZeroUsize;
 
 use helix_ast::expr::Predicate;
-use helix_ast::traversal::{EmitBehavior, RepeatConfig};
+use helix_ast::traversal::EmitBehavior;
 
 use crate::{error, ir};
 
@@ -63,24 +63,6 @@ pub fn repeat_emit(
     }
 }
 
-/// Build a repeat payload from a validated body and AST repeat config.
-pub fn repeat_plan<T>(
-    body: T,
-    config: &RepeatConfig,
-) -> Result<ir::RepeatPlan<T>, error::PlannerError> {
-    Ok(ir::RepeatPlan {
-        body: Box::new(body),
-        stop: repeat_stop(config.times, config.until.as_ref(), plan_predicate)?,
-        emit: repeat_emit(config.emit, config.emit_predicate.as_ref(), plan_predicate)?,
-        max_depth: positive_repeat_count(error::RepeatCountField::MaxDepth, config.max_depth)?,
-    })
-}
-
-/// Lower a repeat predicate as-is, with no parameter specialization.
-fn plan_predicate(predicate: &Predicate) -> Result<ir::PredicatePlan, error::PlannerError> {
-    Ok(ir::PredicatePlan::new(predicate.clone())?)
-}
-
 fn positive_repeat_count(
     field: error::RepeatCountField,
     actual: usize,
@@ -91,16 +73,10 @@ fn positive_repeat_count(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logical;
 
-    fn node_source() -> ir::PhysicalOp {
-        ir::PhysicalOp::NodeAccess(ir::NodeAccessPlan::AllScan)
-    }
-
-    fn logical_node_source() -> logical::LogicalExpr {
-        logical::LogicalExpr::AccessPath(logical::AccessPath::Node(logical::NodeAccessPath::new(
-            ir::NodeAccessSourcePlan::new(ir::NodeAccessPlan::AllScan).unwrap(),
-        )))
+    /// Lower a repeat predicate as-is, with no parameter specialization.
+    fn plan_predicate(predicate: &Predicate) -> Result<ir::PredicatePlan, error::PlannerError> {
+        Ok(ir::PredicatePlan::new(predicate.clone())?)
     }
 
     #[test]
@@ -192,28 +168,6 @@ mod tests {
                     Err(error::PlannerError::InvalidRepeatEmit { emit })
                 );
             });
-    }
-
-    #[test]
-    fn repeat_plan_validates_depth_and_stays_payload_generic() {
-        let config = RepeatConfig::new(helix_ast::traversal::sub());
-        let repeat: ir::RepeatPlan<logical::LogicalExpr> =
-            repeat_plan(logical_node_source(), &config).unwrap();
-        assert!(matches!(
-            repeat.body.as_ref(),
-            logical::LogicalExpr::AccessPath(_)
-        ));
-
-        let mut invalid_config = RepeatConfig::new(helix_ast::traversal::sub());
-        invalid_config.max_depth = 0;
-        let invalid = repeat_plan(node_source(), &invalid_config).unwrap_err();
-        assert!(matches!(
-            invalid,
-            error::PlannerError::InvalidRepeatCount {
-                field: error::RepeatCountField::MaxDepth,
-                actual: 0,
-            }
-        ));
     }
 
     #[test]

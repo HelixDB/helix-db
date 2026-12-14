@@ -210,11 +210,4 @@ async fn multi_get_restores_original_edge_order_after_sorted_physical_reads() {
     );
 }
 
-#[test]
-fn search_limits_tighten_search_k() {
-    assert_eq!(limited_search_k(10, properties::PositiveUsize::new(4)), 4);
-    assert_eq!(limited_search_k(3, properties::PositiveUsize::new(4)), 3);
-    assert_eq!(limited_search_k(7, None), 7);
-}
-
 mod cursor_views;

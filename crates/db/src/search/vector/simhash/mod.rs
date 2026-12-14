@@ -3,17 +3,23 @@
 //! SimHash values are persisted as dedicated vector-hot key rows:
 //! `[0xF0][index_id:8][kind=0x12][node_id:8]`.
 //! This keeps lookup and refresh paths independent from layer-0 edge rows.
+#[cfg(test)]
 use slatedb::DbTransaction;
 use std::num::{NonZeroU16, NonZeroUsize};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::OnceLock;
 
 use crate::encoding::keys::{scope::DataScope, DataKey, DataKeyKind};
 use crate::encoding::v2::keys::indexes::vector::{VectorKey, VectorSimHashKey};
-use crate::encoding::v2::values::indexes::vector::simhash::{decode_simhash, encode_simhash};
+#[cfg(test)]
+use crate::encoding::v2::values::indexes::vector::simhash::decode_simhash;
+use crate::encoding::v2::values::indexes::vector::simhash::encode_simhash;
 use crate::encoding::NodeId;
 use crate::error::HelixDbError;
 use crate::search::vector::generation::{CURRENT_SIMHASH_ALGORITHM_VERSION, CURRENT_SIMHASH_SEED};
 use crate::search::vector::storage::transaction::MeasuredVectorTransaction;
+#[cfg(test)]
 use crate::transaction::Mutation;
 
 use self::registry::SimHasherRegistryError;
@@ -102,43 +108,6 @@ fn current_simhash_identity(dimension: usize) -> Result<SimHashIdentity, SimHash
 }
 
 impl SimHashCache {
-    /// Create a new SimHash cache
-    ///
-    /// # Arguments
-    /// * `index_id` - Stable index id (for key namespacing)
-    /// * `dimension` - Dimension of vectors (for SimHasher initialization)
-    pub fn new(index_id: u64, dimension: usize) -> Self {
-        Self::try_new(index_id, dimension)
-            .expect("SimHash cache dimension must fit the configured registry")
-    }
-
-    /// Creates a legacy-unscoped cache with bounded hasher admission.
-    pub(crate) fn try_new(index_id: u64, dimension: usize) -> Result<Self, SimHasherRegistryError> {
-        Self::try_new_scoped(index_id, dimension, DataScope::LegacyUnscoped)
-    }
-
-    /// Creates a scoped cache after reserving its descriptor-bound projection table.
-    #[cfg(test)]
-    pub(crate) fn new_scoped(index_id: u64, dimension: usize, tenant_scope: DataScope) -> Self {
-        Self::try_new_scoped(index_id, dimension, tenant_scope)
-            .expect("SimHash cache dimension must fit the configured registry")
-    }
-
-    /// Fallible scoped constructor used by production vector operations.
-    pub(crate) fn try_new_scoped(
-        index_id: u64,
-        dimension: usize,
-        tenant_scope: DataScope,
-    ) -> Result<Self, SimHasherRegistryError> {
-        static COMPATIBILITY_REGISTRY: OnceLock<SimHasherRegistry> = OnceLock::new();
-        Self::try_new_scoped_in(
-            index_id,
-            dimension,
-            tenant_scope,
-            COMPATIBILITY_REGISTRY.get_or_init(SimHasherRegistry::default),
-        )
-    }
-
     /// Constructs a cache through the registry owned by the calling runtime.
     pub(crate) fn try_new_scoped_in(
         index_id: u64,
@@ -182,8 +151,78 @@ impl SimHashCache {
         .to_bytes()
     }
 
+    /// Computes and stages SimHash through the measured vector-write boundary.
+    ///
+    /// HNSW insertion uses this variant so the dedicated current-format SimHash
+    /// row is included in the exact final transaction capacity calculation.
+    pub(crate) fn compute_and_cache_measured<C>(
+        &self,
+        txn: &MeasuredVectorTransaction<'_>,
+        node_id: NodeId,
+        vector: &ValidatedMetricVector<'_, C>,
+    ) -> Result<SimHash, HelixDbError>
+    where
+        C: UnalignedVectorCodec,
+    {
+        let simhash = C::compute_simhash(vector.values(), &self.simhasher).map_err(|error| {
+            let SimHashError::DimensionMismatch { expected, actual } = error;
+            HelixDbError::InvalidDimension {
+                expected,
+                got: actual,
+            }
+        })?;
+        let key = self.make_simhash_key(node_id);
+        txn.put(key, encode_simhash(simhash.bits()))?;
+        Ok(simhash)
+    }
+
+    /// Get the SimHasher (for direct use by codecs)
+    pub fn simhasher(&self) -> &SimHasher {
+        &self.simhasher
+    }
+}
+
+/// Unmeasured constructors and row accessors used only as test fixtures.
+#[cfg(test)]
+impl SimHashCache {
+    /// Create a new SimHash cache
+    ///
+    /// # Arguments
+    /// * `index_id` - Stable index id (for key namespacing)
+    /// * `dimension` - Dimension of vectors (for SimHasher initialization)
+    pub(crate) fn new(index_id: u64, dimension: usize) -> Self {
+        Self::try_new(index_id, dimension)
+            .expect("SimHash cache dimension must fit the configured registry")
+    }
+
+    /// Creates a legacy-unscoped cache with bounded hasher admission.
+    pub(crate) fn try_new(index_id: u64, dimension: usize) -> Result<Self, SimHasherRegistryError> {
+        Self::try_new_scoped(index_id, dimension, DataScope::LegacyUnscoped)
+    }
+
+    /// Creates a scoped cache after reserving its descriptor-bound projection table.
+    pub(crate) fn new_scoped(index_id: u64, dimension: usize, tenant_scope: DataScope) -> Self {
+        Self::try_new_scoped(index_id, dimension, tenant_scope)
+            .expect("SimHash cache dimension must fit the configured registry")
+    }
+
+    /// Fallible scoped constructor through a process-wide compatibility registry.
+    pub(crate) fn try_new_scoped(
+        index_id: u64,
+        dimension: usize,
+        tenant_scope: DataScope,
+    ) -> Result<Self, SimHasherRegistryError> {
+        static COMPATIBILITY_REGISTRY: OnceLock<SimHasherRegistry> = OnceLock::new();
+        Self::try_new_scoped_in(
+            index_id,
+            dimension,
+            tenant_scope,
+            COMPATIBILITY_REGISTRY.get_or_init(SimHasherRegistry::default),
+        )
+    }
+
     /// Get SimHash and return read count.
-    pub async fn get_counted(
+    pub(crate) async fn get_counted(
         &self,
         txn: &DbTransaction,
         node_id: NodeId,
@@ -202,7 +241,7 @@ impl SimHashCache {
     /// Get SimHash from dedicated key.
     ///
     /// Returns None if the SimHash hasn't been computed yet for this node.
-    pub async fn get(
+    pub(crate) async fn get(
         &self,
         txn: &DbTransaction,
         node_id: NodeId,
@@ -217,7 +256,7 @@ impl SimHashCache {
     /// - Will be rolled back if the transaction aborts
     /// - Protected by SSI conflict detection
     /// - Durable after commit (persisted via WAL)
-    pub fn set(
+    pub(crate) fn set(
         &self,
         txn: &DbTransaction,
         node_id: NodeId,
@@ -230,18 +269,16 @@ impl SimHashCache {
 
     /// Compute SimHash from vector and cache it
     ///
-    /// This is the primary method used during vector insertion.
-    /// Computes the SimHash and stores it in transactional memory.
-    pub fn compute_and_cache(
+    /// Computes the SimHash and stores it in transactional memory without the
+    /// measured vector-write boundary used by HNSW insertion.
+    pub(crate) fn compute_and_cache(
         &self,
         txn: &DbTransaction,
         node_id: NodeId,
         vector: &[f32],
     ) -> Result<SimHash, HelixDbError> {
         let simhash = self.simhasher.hash_from_slice(vector).map_err(|error| {
-            let SimHashError::DimensionMismatch { expected, actual } = error else {
-                return HelixDbError::InvariantViolation(error.to_string());
-            };
+            let SimHashError::DimensionMismatch { expected, actual } = error;
             HelixDbError::InvalidDimension {
                 expected,
                 got: actual,
@@ -249,45 +286,6 @@ impl SimHashCache {
         })?;
         self.set(txn, node_id, simhash)?;
         Ok(simhash)
-    }
-
-    /// Computes and stages SimHash through the measured vector-write boundary.
-    ///
-    /// HNSW insertion uses this variant so the dedicated current-format SimHash
-    /// row is included in the exact final transaction capacity calculation.
-    pub(crate) fn compute_and_cache_measured<C>(
-        &self,
-        txn: &MeasuredVectorTransaction<'_>,
-        node_id: NodeId,
-        vector: &ValidatedMetricVector<'_, C>,
-    ) -> Result<SimHash, HelixDbError>
-    where
-        C: UnalignedVectorCodec,
-    {
-        let simhash = C::compute_simhash(vector.values(), &self.simhasher).map_err(|error| {
-            let SimHashError::DimensionMismatch { expected, actual } = error else {
-                return HelixDbError::InvariantViolation(error.to_string());
-            };
-            HelixDbError::InvalidDimension {
-                expected,
-                got: actual,
-            }
-        })?;
-        let key = self.make_simhash_key(node_id);
-        txn.put(key, encode_simhash(simhash.bits()))?;
-        Ok(simhash)
-    }
-
-    /// Get the SimHasher (for direct use by codecs)
-    pub fn simhasher(&self) -> &SimHasher {
-        &self.simhasher
-    }
-
-    /// Delete SimHash for a node.
-    pub fn delete(&self, txn: &DbTransaction, node_id: NodeId) -> Result<(), HelixDbError> {
-        let key = self.make_simhash_key(node_id);
-        txn.delete(key)?;
-        Ok(())
     }
 }
 
@@ -358,31 +356,6 @@ mod tests {
             Some(legacy_key.as_ref())
         );
         assert_ne!(scoped_key.as_ref(), legacy_key.as_ref());
-    }
-
-    #[tokio::test]
-    async fn simhash_cache_computes_reads_and_deletes_transactional_rows() {
-        let db = test_db("simhash_cache_lifecycle").await;
-        let txn = db
-            .begin(IsolationLevel::Snapshot)
-            .expect("transaction should open");
-        let cache = SimHashCache::new(7, 3);
-        let vector = [0.25, -0.5, 1.0];
-
-        assert_eq!(cache.get_counted(&txn, 42).await.unwrap(), (None, 1));
-
-        let expected = cache.simhasher().hash_from_slice(&vector).unwrap();
-        assert_eq!(
-            cache.compute_and_cache(&txn, 42, &vector).unwrap(),
-            expected
-        );
-        assert_eq!(
-            cache.get_counted(&txn, 42).await.unwrap(),
-            (Some(expected), 1)
-        );
-        assert_eq!(cache.get(&txn, 42).await.unwrap(), Some(expected));
-        cache.delete(&txn, 42).unwrap();
-        assert_eq!(cache.get(&txn, 42).await.unwrap(), None);
     }
 
     #[tokio::test]

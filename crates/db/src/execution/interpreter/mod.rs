@@ -128,12 +128,14 @@ pub struct Interpreter<'db> {
 
 impl<'db> Interpreter<'db> {
     /// Create an interpreter for one request.
-    pub fn new(db: &'db HelixDB, params: context::ParamBindings) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(db: &'db HelixDB, params: context::ParamBindings) -> Self {
         Self::new_scoped(db, params, DataScope::LegacyUnscoped)
     }
 
     /// Create an interpreter for one tenant-scoped request.
-    pub fn new_scoped(
+    #[cfg(test)]
+    pub(crate) fn new_scoped(
         db: &'db HelixDB,
         params: context::ParamBindings,
         tenant_scope: DataScope,

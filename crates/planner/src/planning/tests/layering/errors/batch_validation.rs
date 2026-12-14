@@ -399,6 +399,26 @@ fn variable_batch_conditions_reject_empty_names_from_raw_batch() {
 }
 
 #[test]
+fn variable_batch_conditions_reject_zero_min_size_from_raw_batch() {
+    let batch = ReadBatch::try_from_parts(
+        vec![BatchEntry::Query(Box::new(NamedQuery {
+            name: Some("valid".to_string()),
+            root: AstNode::Nodes {
+                reference: NodeRef::all(),
+            },
+            condition: Some(BatchCondition::VarMinSize("users".to_string(), 0)),
+        }))],
+        Vec::new(),
+    )
+    .expect("read fixture should be valid");
+
+    assert_eq!(
+        plan_read_checked(&batch, &PlannerContext::default()).unwrap_err(),
+        PlannerError::InvalidBatchConditionMinSize { actual: 0 }
+    );
+}
+
+#[test]
 fn previous_result_condition_rejects_first_entry_positions_from_raw_batch() {
     let invalid_query = || {
         BatchEntry::Query(Box::new(NamedQuery {

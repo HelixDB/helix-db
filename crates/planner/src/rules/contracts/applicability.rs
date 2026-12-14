@@ -3,6 +3,7 @@
 mod candidates;
 mod kind_sets;
 mod known;
+#[cfg(test)]
 mod matching;
 
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,6 @@ pub(crate) use candidates::{
     access_filter_has_index_candidate, access_filter_has_simplification_candidate,
     access_path_has_contradiction_candidate, access_path_has_equality_range_intersection_candidate,
     access_path_has_equality_range_union_candidate, access_path_has_range_intersection_candidate,
-    access_path_has_set_canonicalization_candidate, access_path_has_set_subsumption_candidate,
     root_branch_has_empty_input, root_repeat_has_empty_input,
 };
 pub use kind_sets::{
@@ -122,11 +122,6 @@ pub(crate) const REQUIRED_STREAM_FILTER_KINDS: [logical::LogicalExprKind; 8] = [
 ];
 
 impl RuleApplicability {
-    /// Match every logical expression.
-    pub const fn any() -> Self {
-        Self::Any
-    }
-
     /// Match one top-level logical expression kind.
     pub fn only(kind: logical::LogicalExprKind) -> Self {
         Self::LogicalKinds(RuleLogicalKinds::one(kind))

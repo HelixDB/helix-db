@@ -510,4 +510,73 @@ mod tests {
             CanonicalEqualityValue::try_from_parts([0; EQUALITY_DIGEST_LEN], oversized).is_err()
         );
     }
+
+    fn assert_distinct_equality_identities(left: PropertyValue, right: PropertyValue) {
+        assert_ne!(
+            project_equality_value(&left),
+            project_equality_value(&right),
+            "unequal typed values must retain distinct canonical identities: {left:?} and {right:?}"
+        );
+    }
+
+    #[test]
+    fn regression_secondary_equality_canonicalization_distinguishes_bool_and_string() {
+        assert_distinct_equality_identities(
+            PropertyValue::Bool(true),
+            PropertyValue::String("true".into()),
+        );
+    }
+
+    #[test]
+    fn regression_secondary_equality_canonicalization_distinguishes_integer_and_string() {
+        assert_distinct_equality_identities(
+            PropertyValue::I64(42),
+            PropertyValue::String("00000000000000000042".into()),
+        );
+    }
+
+    #[test]
+    fn regression_secondary_equality_canonicalization_distinguishes_same_length_arrays() {
+        assert_distinct_equality_identities(
+            PropertyValue::I64Array(vec![1, 2]),
+            PropertyValue::I64Array(vec![8, 9]),
+        );
+        assert_distinct_equality_identities(
+            PropertyValue::StringArray(vec!["a".into(), "b".into()]),
+            PropertyValue::StringArray(vec!["x".into(), "y".into()]),
+        );
+    }
+
+    #[test]
+    fn regression_secondary_equality_canonicalization_distinguishes_bytes_and_string() {
+        assert_distinct_equality_identities(
+            PropertyValue::Bytes(vec![1, 2]),
+            PropertyValue::String("<bytes:[1, 2]>".into()),
+        );
+    }
+
+    #[test]
+    fn regression_secondary_equality_canonicalization_distinguishes_null_and_string() {
+        assert_distinct_equality_identities(
+            PropertyValue::Null,
+            PropertyValue::String("null".into()),
+        );
+    }
+
+    #[test]
+    fn regression_secondary_equality_canonicalization_matches_semantic_numeric_equality() {
+        let equal_pairs = [
+            (PropertyValue::I64(42), PropertyValue::F64(42.0)),
+            (PropertyValue::F64(0.0), PropertyValue::F64(-0.0)),
+            (PropertyValue::F32(0.0), PropertyValue::F32(-0.0)),
+        ];
+
+        for (left, right) in equal_pairs {
+            assert_eq!(
+                project_equality_value(&left),
+                project_equality_value(&right),
+                "semantically equal numeric values must share one canonical identity: {left:?} and {right:?}"
+            );
+        }
+    }
 }

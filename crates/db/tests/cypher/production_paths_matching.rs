@@ -3,8 +3,7 @@
 //! equality joins, nonblocking pipelines, expansions and resource limits.
 //! Each query states its exact result, and index-backed plans also equal the
 //! same query on a database without indexes.
-use super::membership::create_index;
-use super::{database, run};
+use super::{create_index, database, run};
 use db::cypher;
 use helix_ast::{index, query::QueryValue};
 use helix_planner::relational as r;

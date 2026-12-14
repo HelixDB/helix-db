@@ -482,12 +482,6 @@ impl GraphMutationTransition {
             Self::Create { .. } | Self::Delete { .. } => None,
         }
     }
-
-    /// Returns the canonical scoped graph-row key.
-    #[cfg(test)]
-    pub(crate) fn graph_key(&self) -> Bytes {
-        self.entity().property_key(self.scope())
-    }
 }
 
 #[cfg(test)]
@@ -553,27 +547,11 @@ mod tests {
                 .and_then(|property| property.value.as_str()),
             Some("Grace")
         );
-        let (changed_scope, changed_entity, before, after) = (
-            changed.scope(),
-            changed.entity(),
-            changed.before().cloned(),
-            changed.after().cloned(),
-        );
-        assert_eq!(changed_scope, scope);
-        assert_eq!(changed_entity, entity);
+        assert_eq!(changed.scope(), scope);
+        assert_eq!(changed.entity(), entity);
         assert_eq!(
-            before.as_ref().map(CanonicalPropertyRow::properties),
+            changed.before().map(CanonicalPropertyRow::properties),
             Some(row().properties())
-        );
-        assert_eq!(
-            after
-                .as_ref()
-                .and_then(|row| row
-                    .properties()
-                    .iter()
-                    .find(|property| property.name == "name"))
-                .and_then(|property| property.value.as_str()),
-            Some("Grace")
         );
 
         let PropertyEditOutcome::Changed(added) = GraphMutationTransition::edit(
@@ -731,40 +709,18 @@ mod tests {
         assert!(delete.before().is_some());
         assert!(delete.after().is_none());
         assert!(matches!(
-            DataKey::parse_from_slice(scope, &create.graph_key()).unwrap(),
+            DataKey::parse_from_slice(scope, &node.property_key(scope)).unwrap(),
             DataKey::Data {
                 kind: DataKeyKind::NodeProperty(_),
                 ..
             }
         ));
         assert!(matches!(
-            DataKey::parse_from_slice(scope, &delete.graph_key()).unwrap(),
+            DataKey::parse_from_slice(scope, &edge.property_key(scope)).unwrap(),
             DataKey::Data {
                 kind: DataKeyKind::EdgePropertyById(_),
                 ..
             }
         ));
-
-        let (create_scope, create_entity, before, after) = (
-            create.scope(),
-            create.entity(),
-            create.before().cloned(),
-            create.after().cloned(),
-        );
-        assert_eq!(create_scope, scope);
-        assert_eq!(create_entity, node);
-        assert!(before.is_none());
-        assert!(after.is_some());
-
-        let (delete_scope, delete_entity, before, after) = (
-            delete.scope(),
-            delete.entity(),
-            delete.before().cloned(),
-            delete.after().cloned(),
-        );
-        assert_eq!(delete_scope, scope);
-        assert_eq!(delete_entity, edge);
-        assert!(before.is_some());
-        assert!(after.is_none());
     }
 }

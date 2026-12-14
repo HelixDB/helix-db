@@ -196,7 +196,8 @@ impl SlateMemoryCacheConfig {
     /// use db::config::SlateMemoryCacheConfig;
     ///
     /// let cache = SlateMemoryCacheConfig::try_new(48 * 1024 * 1024, 16 * 1024 * 1024)?;
-    /// assert_eq!(cache.total_bytes(), 64 * 1024 * 1024);
+    /// assert_eq!(cache.block_bytes(), 48 * 1024 * 1024);
+    /// assert_eq!(cache.metadata_bytes(), 16 * 1024 * 1024);
     /// # Ok::<(), db::config::ConfigError>(())
     /// ```
     pub fn try_new(block_bytes: u64, metadata_bytes: u64) -> ConfigResult<Self> {
@@ -216,13 +217,6 @@ impl SlateMemoryCacheConfig {
     /// Resident metadata-cache capacity.
     pub const fn metadata_bytes(self) -> u64 {
         self.metadata_bytes.get()
-    }
-
-    /// Combined resident capacity.
-    pub const fn total_bytes(self) -> u64 {
-        self.block_bytes
-            .get()
-            .saturating_add(self.metadata_bytes.get())
     }
 }
 
@@ -822,11 +816,6 @@ impl FtsHybridCacheConfig {
         &self.disk
     }
 
-    /// Startup warm policy.
-    pub const fn warm(&self) -> &FtsWarmConfig {
-        &self.warm
-    }
-
     /// Resolved startup warm mode.
     pub const fn warm_mode(&self) -> CacheWarmMode {
         self.warm.mode()
@@ -888,7 +877,7 @@ impl SimHasherCacheSettings {
     /// use db::config::SimHasherCacheSettings;
     ///
     /// let settings = SimHasherCacheSettings::try_new(32 * 1024 * 1024, 64)?;
-    /// assert_eq!(settings.maximum_f32_dimension(), 131_072);
+    /// assert_eq!(settings.bytes(), 32 * 1024 * 1024);
     /// # Ok::<(), db::config::ConfigError>(())
     /// ```
     pub fn try_new(bytes: usize, entries: usize) -> ConfigResult<Self> {
@@ -908,11 +897,6 @@ impl SimHasherCacheSettings {
     /// Maximum ready, failed, or constructing identities in the registry.
     pub const fn entries(self) -> usize {
         self.entries.get()
-    }
-
-    /// Largest f32 vector dimension whose 64 projections fit this byte cap.
-    pub const fn maximum_f32_dimension(self) -> usize {
-        self.bytes.get() / (64 * core::mem::size_of::<f32>())
     }
 }
 
@@ -1177,26 +1161,6 @@ impl CacheConfig {
         }
     }
 
-    /// FTS disk root when the hybrid split cache is enabled.
-    pub fn fts_disk_root(&self) -> Option<PathBuf> {
-        match &self.mode {
-            CacheMode::Hybrid { fts: Some(fts), .. } => Some(fts.disk_root()),
-            CacheMode::VectorMemoryOnly
-            | CacheMode::Memory { .. }
-            | CacheMode::Hybrid { fts: None, .. } => None,
-        }
-    }
-
-    /// FTS disk capacity, or zero without an enabled disk tier.
-    pub const fn fts_disk_bytes(&self) -> u64 {
-        match &self.mode {
-            CacheMode::Hybrid { fts: Some(fts), .. } => fts.disk_bytes(),
-            CacheMode::VectorMemoryOnly
-            | CacheMode::Memory { .. }
-            | CacheMode::Hybrid { fts: None, .. } => 0,
-        }
-    }
-
     /// FTS warm mode, resolving a disabled cache to off.
     pub const fn fts_warm_mode(&self) -> CacheWarmMode {
         match &self.mode {
@@ -1208,17 +1172,6 @@ impl CacheConfig {
         }
     }
 
-    /// Maximum FTS warm concurrency, resolving a disabled cache to one.
-    pub const fn fts_warm_concurrency(&self) -> usize {
-        match &self.mode {
-            CacheMode::Memory { fts: Some(fts), .. } => fts.warm_concurrency(),
-            CacheMode::Hybrid { fts: Some(fts), .. } => fts.warm_concurrency(),
-            CacheMode::VectorMemoryOnly
-            | CacheMode::Memory { fts: None, .. }
-            | CacheMode::Hybrid { fts: None, .. } => 1,
-        }
-    }
-
     /// Optional active-generation cap for FTS startup warming.
     pub const fn fts_startup_generation_limit(&self) -> Option<usize> {
         match &self.mode {
@@ -1227,19 +1180,6 @@ impl CacheConfig {
             CacheMode::VectorMemoryOnly
             | CacheMode::Memory { fts: None, .. }
             | CacheMode::Hybrid { fts: None, .. } => None,
-        }
-    }
-
-    /// FTS stale-artifact grace period.
-    pub const fn fts_generation_grace_period(&self) -> Duration {
-        match &self.mode {
-            CacheMode::Memory { fts: Some(fts), .. } => fts.generation_grace_period(),
-            CacheMode::Hybrid { fts: Some(fts), .. } => fts.generation_grace_period(),
-            CacheMode::VectorMemoryOnly
-            | CacheMode::Memory { fts: None, .. }
-            | CacheMode::Hybrid { fts: None, .. } => {
-                Duration::from_secs(DEFAULT_FTS_GENERATION_GRACE_PERIOD_SECS)
-            }
         }
     }
 }
