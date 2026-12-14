@@ -8,6 +8,8 @@ mod expand;
 #[cfg(test)]
 mod kv;
 #[cfg(test)]
+mod scoped_search_domain;
+#[cfg(test)]
 mod search_access;
 #[cfg(test)]
 mod secondary_indexes;
