@@ -67,10 +67,10 @@ mod dependencies;
 mod dispatch;
 #[cfg(test)]
 mod early_termination_tests;
-#[cfg(test)]
-mod range_window_tests;
 mod mutation;
 mod pull;
+#[cfg(test)]
+mod range_window_tests;
 pub(crate) mod read_view;
 mod reserved;
 mod row_mode;

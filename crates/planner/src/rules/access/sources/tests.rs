@@ -385,18 +385,24 @@ fn intersections_merge_complementary_same_key_bounds_into_one_range() {
     ] {
         assert_eq!(
             node_intersection_from_sources(vec![created(left), created(right)]),
-            created(between(int(10, true), int(20, false))).as_ref().clone()
+            created(between(int(10, true), int(20, false)))
+                .as_ref()
+                .clone()
         );
     }
     // Inclusive and exclusive bounds keep their own kind on each side, and
     // equal bounds are one point.
     assert_eq!(
         node_intersection_from_sources(vec![created(lower(10, false)), created(upper(20, true))]),
-        created(between(int(10, false), int(20, true))).as_ref().clone()
+        created(between(int(10, false), int(20, true)))
+            .as_ref()
+            .clone()
     );
     assert_eq!(
         node_intersection_from_sources(vec![created(lower(5, true)), created(upper(5, true))]),
-        created(between(int(5, true), int(5, true))).as_ref().clone()
+        created(between(int(5, true), int(5, true)))
+            .as_ref()
+            .clone()
     );
     // A redundant bound keeps the tighter one, exclusive at a tie.
     assert_eq!(
@@ -408,7 +414,8 @@ fn intersections_merge_complementary_same_key_bounds_into_one_range() {
         created(lower(50, false)).as_ref().clone()
     );
     // Mixed numeric literals compare exactly.
-    let float = |value: f64, inclusive| bound(helix_ast::value::PropertyValue::F64(value), inclusive);
+    let float =
+        |value: f64, inclusive| bound(helix_ast::value::PropertyValue::F64(value), inclusive);
     assert_eq!(
         node_intersection_from_sources(vec![
             created(lower(5, true)),
@@ -416,7 +423,9 @@ fn intersections_merge_complementary_same_key_bounds_into_one_range() {
                 upper: float(10.5, false),
             }),
         ]),
-        created(between(int(5, true), float(10.5, false))).as_ref().clone()
+        created(between(int(5, true), float(10.5, false)))
+            .as_ref()
+            .clone()
     );
     // Dynamic bounds on opposite sides merge as well.
     assert_eq!(
@@ -428,7 +437,9 @@ fn intersections_merge_complementary_same_key_bounds_into_one_range() {
                 upper: param_bound("to"),
             }),
         ]),
-        created(between(param_bound("from"), param_bound("to"))).as_ref().clone()
+        created(between(param_bound("from"), param_bound("to")))
+            .as_ref()
+            .clone()
     );
 }
 
@@ -501,10 +512,9 @@ fn intersections_flatten_nested_sets_and_merge_at_the_first_range() {
     });
     let score = node_range("score", lower(3, true));
     // A later `where` adds a bound to an intersection built earlier.
-    let earlier = node_source(ir::NodeAccessPlan::Intersect(ir::AtLeast::<_, 2>::from_pair(
-        created(lower(10, true)),
-        status.clone(),
-    )));
+    let earlier = node_source(ir::NodeAccessPlan::Intersect(
+        ir::AtLeast::<_, 2>::from_pair(created(lower(10, true)), status.clone()),
+    ));
     assert_eq!(
         node_intersection_from_sources(vec![earlier, score.clone(), created(upper(20, false))]),
         ir::NodeAccessPlan::Intersect(
@@ -523,12 +533,16 @@ fn edge_intersections_merge_same_key_bounds() {
     let since = |range| edge_range("since", range);
     assert_eq!(
         edge_intersection_from_sources(vec![since(lower(10, true)), since(upper(20, false))]),
-        since(between(int(10, true), int(20, false))).as_ref().clone()
+        since(between(int(10, true), int(20, false)))
+            .as_ref()
+            .clone()
     );
-    let nested = edge_source(ir::EdgeAccessPlan::Intersect(ir::AtLeast::<_, 2>::from_pair(
-        since(lower(10, true)),
-        edge_range("weight", lower(1, true)),
-    )));
+    let nested = edge_source(ir::EdgeAccessPlan::Intersect(
+        ir::AtLeast::<_, 2>::from_pair(
+            since(lower(10, true)),
+            edge_range("weight", lower(1, true)),
+        ),
+    ));
     assert_eq!(
         edge_intersection_from_sources(vec![nested, since(upper(20, false))]),
         ir::EdgeAccessPlan::Intersect(ir::AtLeast::<_, 2>::from_pair(

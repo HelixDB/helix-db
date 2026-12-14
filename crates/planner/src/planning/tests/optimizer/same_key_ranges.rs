@@ -34,7 +34,8 @@ fn params_ctx(values: &[(&str, i64)], late_bound: bool) -> PlannerContext {
         params: values
             .iter()
             .fold(ParamBindings::default(), |bindings, (name, value)| {
-                bindings.with_query_value(NonEmptyString::new(*name).unwrap(), QueryValue::I64(*value))
+                bindings
+                    .with_query_value(NonEmptyString::new(*name).unwrap(), QueryValue::I64(*value))
             })
             .into(),
         ..ctx(indexes())
@@ -97,7 +98,10 @@ fn window() -> Predicate {
 /// The node shapes the audit measured, each with a suffix after the source.
 fn node_shapes(
     predicate: Predicate,
-) -> Vec<(&'static str, Traversal<helix_ast::traversal::Terminal, ReadOnly>)> {
+) -> Vec<(
+    &'static str,
+    Traversal<helix_ast::traversal::Terminal, ReadOnly>,
+)> {
     let source = || g().n_with_label_where("Post", predicate.clone());
     vec![
         ("values", source().values(vec!["createdAt"])),
@@ -309,12 +313,7 @@ fn bounds_that_cannot_be_combined_keep_both_ranges() {
         .values(vec!["createdAt"]),
         params_ctx(&[("a", 1), ("b", 2)], true),
     );
-    assert_eq!(
-        ranges(&plan, "createdAt").len(),
-        2,
-        "{:#?}",
-        plan.steps()
-    );
+    assert_eq!(ranges(&plan, "createdAt").len(), 2, "{:#?}", plan.steps());
 }
 
 #[test]
