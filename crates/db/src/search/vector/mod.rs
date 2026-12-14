@@ -145,7 +145,6 @@ use crate::encoding::v2::values::indexes::vector as vector_values;
 use crate::encoding::NodeId;
 
 pub(crate) use access::read::{ValidatedVectorReadIndex, VectorReadVisibility};
-pub(crate) use access::read_view::VectorReadView;
 #[cfg(feature = "bench-internals")]
 pub(crate) use benchmarks::{
     observe_retained_payload as observe_benchmark_retained_payload,

@@ -25,7 +25,6 @@ use crate::search::vector::generation::{CURRENT_SIMHASH_ALGORITHM_VERSION, CURRE
 use crate::search::vector::read_fault::{FaultingRead, ReadFault};
 use crate::search::vector::test_support;
 use crate::search::vector::unaligned_vector::UnalignedVector;
-use crate::search::vector::VectorReadView;
 use crate::search::vector::{
     encode_item, Item, LegacyVectorValidationMode, SimHashIdentity, SimHashMode, SimHasherRegistry,
     SimHasherRegistryLimits, VectorConfigError, VectorDimensionError, VectorDistanceMetric,
@@ -603,17 +602,17 @@ async fn run_row_contracts(db: &Db) {
     txn.rollback();
 
     let snapshot = db.snapshot().unwrap();
-    let read_view = VectorReadView::snapshot(snapshot.as_ref());
+    let read_view = snapshot.as_ref();
     assert_eq!(
         index
-            .search_layer_greedy(&read_view, &Item::<Cosine>::new(vec![0.0, 0.0, 1.0]), 1, 1,)
+            .search_layer_greedy(read_view, &Item::<Cosine>::new(vec![0.0, 0.0, 1.0]), 1, 1,)
             .await
             .unwrap(),
         1
     );
     assert!(!index
         .search_with_stats(
-            &read_view,
+            read_view,
             &[1.0, 0.0, 0.0],
             &SearchParams::new(3).unwrap().with_ef(8).unwrap(),
         )
@@ -893,10 +892,10 @@ where
     txn.rollback();
 
     let snapshot = db.snapshot().unwrap();
-    let read_view = VectorReadView::snapshot(snapshot.as_ref());
+    let read_view = snapshot.as_ref();
     assert_eq!(
         index
-            .search_layer_greedy(&read_view, &Item::<D>::new(vec![1.0, 0.0, 0.0]), 100, 1,)
+            .search_layer_greedy(read_view, &Item::<D>::new(vec![1.0, 0.0, 0.0]), 100, 1,)
             .await
             .unwrap(),
         101
@@ -904,7 +903,7 @@ where
     assert_eq!(
         index
             .search_with_stats(
-                &read_view,
+                read_view,
                 &[1.0, 0.0, 0.0],
                 &SearchParams::new(3)
                     .unwrap()
