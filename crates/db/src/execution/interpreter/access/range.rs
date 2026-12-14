@@ -192,6 +192,7 @@ impl<'db> ExecutionContext<'db> {
             range,
             ir::RangeScanIteration::Forward,
             &[],
+            &[],
             limit,
         )
         .await
@@ -209,11 +210,13 @@ impl<'db> ExecutionContext<'db> {
             range,
             ir::RangeScanIteration::Forward,
             &[],
+            &[],
             limit,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::execution::interpreter) async fn range_index_ids(
         &self,
         element_kind: crate::index_lifecycle::IndexElementKind,
@@ -221,6 +224,7 @@ impl<'db> ExecutionContext<'db> {
         range: &ir::IndexRange,
         iteration: ir::RangeScanIteration,
         membership: &[&roaring::RoaringTreemap],
+        residual: &[crate::index_lifecycle::secondary::ResidualRange],
         limit: Option<properties::PositiveUsize>,
     ) -> Result<Vec<u64>> {
         self.check_execution_deadline()?;
@@ -242,13 +246,14 @@ impl<'db> ExecutionContext<'db> {
                 direction,
                 iteration,
                 membership,
+                residual,
                 limit,
             )
             .await;
         }
         if let Some(view) = self.request_read_view() {
             return scan_managed_range_in_view(
-                self, view, &identity, query, direction, iteration, membership, limit,
+                self, view, &identity, query, direction, iteration, membership, residual, limit,
             )
             .await;
         }
@@ -264,6 +269,7 @@ impl<'db> ExecutionContext<'db> {
                             direction,
                             iteration,
                             membership,
+                            residual,
                             limit,
                         )
                         .await
@@ -277,6 +283,7 @@ impl<'db> ExecutionContext<'db> {
                             direction,
                             iteration,
                             membership,
+                            residual,
                             limit,
                         )
                         .await
@@ -294,6 +301,26 @@ impl<'db> ExecutionContext<'db> {
                 }
                 .to_string(),
             )),
+        )
+    }
+
+    /// The check of `range` on `key`'s property made on another range scan's
+    /// records, or `None` when that property's range index would serve no row.
+    ///
+    /// The property's own index is not read, so its lifecycle state does not
+    /// matter: the check reads the authoritative record it would be built from.
+    pub(in crate::execution::interpreter) fn residual_range(
+        &self,
+        key: &catalog::ScopedPropertyDirectionKey,
+        range: &ir::IndexRange,
+    ) -> Result<Option<crate::index_lifecycle::secondary::ResidualRange>> {
+        crate::index_lifecycle::secondary::ResidualRange::new(
+            key.property.as_ref().to_owned(),
+            storage_range_direction(key.direction),
+            match range_query(self, range)? {
+                OwnedRangeQuery::All => None,
+                OwnedRangeQuery::Bounded(query) => Some(query),
+            },
         )
     }
 }
@@ -327,12 +354,13 @@ async fn scan_managed_range_in_view(
     requested_direction: StorageRangeIndexDirection,
     iteration: ir::RangeScanIteration,
     membership: &[&roaring::RoaringTreemap],
+    residual: &[crate::index_lifecycle::secondary::ResidualRange],
     limit: Option<usize>,
 ) -> Result<Vec<u64>> {
     let active =
         active_range_handle_in_view(context, reader, identity, requested_direction).await?;
     crate::index_lifecycle::secondary::scan_active_range_generation_ordered(
-        reader, &active, query, iteration, limit, membership, context,
+        reader, &active, query, iteration, limit, membership, residual, context,
     )
     .await
 }

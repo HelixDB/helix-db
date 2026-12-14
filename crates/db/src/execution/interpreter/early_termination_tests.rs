@@ -1481,6 +1481,7 @@ async fn reverse_limit_retains_bounded_ties() {
             &ir::IndexRange::All,
             ir::RangeScanIteration::Reverse,
             &[],
+            &[],
             properties::PositiveUsize::new(1),
         )
         .await

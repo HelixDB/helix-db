@@ -46,6 +46,7 @@ struct RangeScan<'a, R> {
     direction: StorageRangeIndexDirection,
     lane: SecondaryEntryLane,
     query: Option<&'a SecondaryRangeQuery>,
+    residual: &'a [ResidualRange],
     membership: Membership<'a>,
     progress: &'a dyn ExactRangeScanProgress,
 }
@@ -112,6 +113,7 @@ impl<R: DbReadOps + Sync> RangeScan<'_, R> {
             self.direction,
             value,
             self.query,
+            self.residual,
             self.progress,
         )
         .await?;
@@ -179,6 +181,8 @@ impl<R: DbReadOps + Sync> RangeScan<'_, R> {
 /// Serve an ordered range without changing its physical lane or persisted data.
 /// Reverse scans retain at most the remaining result count in each tie group.
 /// The count bounds accepted rows, never the number of scanned physical entries.
+/// A row is accepted only when it is in every `membership` set and every
+/// `residual` admits its authoritative record.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn scan_active_range_generation_ordered(
     reader: &(impl DbReadOps + Sync),
@@ -187,6 +191,7 @@ pub(crate) async fn scan_active_range_generation_ordered(
     iteration: RangeScanIteration,
     limit: Option<usize>,
     membership: &[&roaring::RoaringTreemap],
+    residual: &[ResidualRange],
     progress: &dyn ExactRangeScanProgress,
 ) -> Result<Vec<u64>> {
     progress.checkpoint()?;
@@ -227,6 +232,7 @@ pub(crate) async fn scan_active_range_generation_ordered(
         direction,
         lane: definition_lane(definition),
         query,
+        residual,
         membership: Membership::Borrowed(membership),
         progress,
     };
@@ -352,6 +358,7 @@ pub(crate) struct OrderedRangeCursor {
     pending: Vec<CheckedEntry>,
     lookahead: Option<CheckedEntry>,
     membership: Vec<bitmap::Bitmap>,
+    residual: Vec<ResidualRange>,
 }
 
 impl OrderedRangeCursor {
@@ -362,6 +369,13 @@ impl OrderedRangeCursor {
             self.lookahead = None;
         }
         self.membership = membership;
+        self
+    }
+
+    /// Accept only rows every `residual` admits, checked on the record read
+    /// that verifies each scanned entry.
+    pub(crate) fn with_residual(mut self, residual: Vec<ResidualRange>) -> Self {
+        self.residual = residual;
         self
     }
 
@@ -421,6 +435,7 @@ impl OrderedRangeCursor {
             pending: Vec::new(),
             lookahead: None,
             membership: Vec::new(),
+            residual: Vec::new(),
         })
     }
 
@@ -444,6 +459,7 @@ impl OrderedRangeCursor {
             direction,
             lane: definition_lane(definition),
             query: self.query.as_ref(),
+            residual: &self.residual,
             membership: Membership::Owned(&self.membership),
             progress,
         };
