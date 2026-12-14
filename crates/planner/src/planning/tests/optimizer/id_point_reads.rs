@@ -1,0 +1,387 @@
+//! `$id` filters read their elements by point reads.
+//!
+//! A filter `$id == v` or `$id IN [...]` over every node or edge, or over one
+//! label, used to scan the whole graph (or decode the label's whole bitmap)
+//! to evaluate the ID of each element. It now reads only the listed IDs,
+//! batched into multi-gets, and checks the label on each record it reads, so
+//! the plan is the same whatever the size of the graph or the label.
+
+use crate::planning::tests::support::*;
+
+fn id_list(values: &[i64]) -> PropertyValue {
+    PropertyValue::I64Array(values.to_vec())
+}
+
+/// Element IDs the point reads of `plan` name, in ascending order.
+fn point_read_ids(plan: &ExecutablePlan) -> Vec<u64> {
+    let mut ids = plan
+        .steps()
+        .iter()
+        .flat_map(|step| match &step.op {
+            ExecOp::KvRead(KvReadPlan::Get { key }) => vec![key.id()],
+            ExecOp::KvRead(KvReadPlan::MultiGet(batch)) => {
+                batch.keys().iter().map(|key| key.id()).collect()
+            }
+            _ => Vec::new(),
+        })
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids
+}
+
+fn multi_get_batches(plan: &ExecutablePlan) -> usize {
+    plan.steps()
+        .iter()
+        .filter(|step| matches!(step.op, ExecOp::KvRead(KvReadPlan::MultiGet(_))))
+        .count()
+}
+
+fn filter_predicates(plan: &ExecutablePlan) -> Vec<&Predicate> {
+    plan.steps()
+        .iter()
+        .filter_map(|step| match &step.op {
+            ExecOp::Filter { predicate } => Some(predicate.predicate()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// No scan, label bitmap, index read, set intersection or membership.
+fn assert_reads_no_set(plan: &ExecutablePlan, context: &PlannerContext) {
+    let statistics = crate::diagnostics::analyze(plan, context).statistics;
+    for accesses in [&statistics.node_accesses, &statistics.edge_accesses] {
+        assert_eq!(accesses.all_scans, 0, "{:#?}", plan.steps());
+        assert_eq!(accesses.label_scans, 0, "{:#?}", plan.steps());
+        assert_eq!(accesses.equality_index_lookups, 0, "{:#?}", plan.steps());
+        assert_eq!(accesses.range_index_scans, 0, "{:#?}", plan.steps());
+    }
+    assert_eq!(statistics.intersections, 0, "{:#?}", plan.steps());
+    assert!(
+        !plan.steps().iter().any(|step| matches!(
+            step.op,
+            ExecOp::KvRead(KvReadPlan::RangeScan { .. } | KvReadPlan::PrefixScan { .. })
+                | ExecOp::IndexMembership { .. }
+        )),
+        "{:#?}",
+        plan.steps()
+    );
+}
+
+fn bound(context: PlannerContext) -> PlannerContext {
+    PlannerContext {
+        params: ParamBindings::default()
+            .with_value(NonEmptyString::new("id").unwrap(), PropertyValue::I64(5))
+            .with_value(NonEmptyString::new("ids").unwrap(), id_list(&[7, 5, 9]))
+            .into(),
+        ..context
+    }
+}
+
+/// The four ID tests of one kind: a literal and a bound parameter, as one
+/// value and as a list, with the IDs each reads.
+fn id_tests() -> [(Predicate, Vec<u64>); 4] {
+    [
+        (Predicate::eq("$id", 5_i64), vec![5]),
+        (Predicate::eq_param("$id", "id"), vec![5]),
+        (Predicate::is_in("$id", id_list(&[9, 5, 7])), vec![5, 7, 9]),
+        (Predicate::is_in_param("$id", "ids"), vec![5, 7, 9]),
+    ]
+}
+
+#[test]
+fn unlabeled_id_filters_read_only_the_listed_ids() {
+    let context = bound(ctx(IndexCatalogSnapshot::default()));
+    for (predicate, expected) in id_tests() {
+        for plan in [
+            executable_traversal(g().n_where(predicate.clone()), context.clone()),
+            executable_traversal(g().e_where(predicate.clone()), context.clone()),
+            executable_traversal(g().n(NodeRef::All).where_(predicate.clone()), context.clone()),
+        ] {
+            assert_eq!(point_read_ids(&plan), expected, "{predicate:?}");
+            assert_reads_no_set(&plan, &context);
+            // The read decides the whole filter.
+            assert!(filter_predicates(&plan).is_empty(), "{:#?}", plan.steps());
+        }
+    }
+}
+
+#[test]
+fn labeled_id_filters_check_the_label_on_each_record_read() {
+    let context = bound(ctx(IndexCatalogSnapshot::default()));
+    for (predicate, expected) in id_tests() {
+        for (plan, label) in [
+            (
+                executable_traversal(
+                    g().n_with_label_where("User", predicate.clone()),
+                    context.clone(),
+                ),
+                "User",
+            ),
+            (
+                executable_traversal(
+                    g().e_with_label_where("FOLLOWS", predicate.clone()),
+                    context.clone(),
+                ),
+                "FOLLOWS",
+            ),
+        ] {
+            assert_eq!(point_read_ids(&plan), expected, "{predicate:?}");
+            assert_reads_no_set(&plan, &context);
+            assert_eq!(
+                filter_predicates(&plan),
+                [&Predicate::eq("$label", label)],
+                "{:#?}",
+                plan.steps()
+            );
+        }
+    }
+}
+
+#[test]
+fn id_plans_do_not_depend_on_graph_or_label_size() {
+    let plans = |context: PlannerContext| {
+        [
+            executable_traversal(
+                g().n_where(Predicate::is_in("$id", id_list(&[1, 2, 3]))),
+                context.clone(),
+            ),
+            executable_traversal(
+                g().n_with_label_where("User", Predicate::eq("$id", 2_i64)),
+                context.clone(),
+            ),
+            executable_traversal(
+                g().e_with_label_where("FOLLOWS", Predicate::is_in("$id", id_list(&[4, 8]))),
+                context,
+            ),
+        ]
+    };
+    let sized = |rows: u64| {
+        let mut context = ctx(IndexCatalogSnapshot::default());
+        context.stats = StatsSnapshot::default()
+            .with_node_label_cardinality(NonEmptyString::new("User").unwrap(), rows)
+            .with_edge_label_cardinality(NonEmptyString::new("FOLLOWS").unwrap(), rows);
+        context.storage.default_unknown_scan_rows = crate::cost::EstimatedRows::rows(rows);
+        context
+    };
+    let ops = |plan: ExecutablePlan| {
+        plan.steps()
+            .iter()
+            .map(|step| step.op.clone())
+            .collect::<Vec<_>>()
+    };
+    for (small, large) in plans(sized(10)).into_iter().zip(plans(sized(100_000_000))) {
+        assert_eq!(ops(small), ops(large));
+    }
+}
+
+#[test]
+fn missing_duplicate_negative_and_empty_ids_read_what_can_match() {
+    let context = ctx(IndexCatalogSnapshot::default());
+    // Repeats read once; a negative ID names no element.
+    let repeated = executable_traversal(
+        g().n_where(Predicate::is_in("$id", id_list(&[3, 3, -1, 1, 3]))),
+        context.clone(),
+    );
+    assert_eq!(point_read_ids(&repeated), [1, 3]);
+    assert_reads_no_set(&repeated, &context);
+
+    // An ID no element has is still read once: the read finds nothing.
+    let missing = executable_traversal(
+        g().n_where(Predicate::eq("$id", i64::MAX)),
+        context.clone(),
+    );
+    assert_eq!(point_read_ids(&missing), [u64::try_from(i64::MAX).unwrap()]);
+
+    // Filters no ID satisfies read nothing at all.
+    for predicate in [
+        Predicate::is_in("$id", id_list(&[])),
+        Predicate::is_in("$id", id_list(&[-4, -2])),
+        Predicate::eq("$id", -1_i64),
+    ] {
+        for plan in [
+            executable_traversal(g().n_where(predicate.clone()), context.clone()),
+            executable_traversal(
+                g().n_with_label_where("User", predicate.clone()),
+                context.clone(),
+            ),
+            executable_traversal(
+                g().e_with_label_where("FOLLOWS", predicate.clone()),
+                context.clone(),
+            ),
+        ] {
+            assert!(point_read_ids(&plan).is_empty(), "{predicate:?}");
+            assert_reads_no_set(&plan, &context);
+            assert!(
+                plan.steps().iter().all(|step| !matches!(
+                    &step.op,
+                    ExecOp::Access { plan }
+                        if !matches!(
+                            plan.as_ref(),
+                            ExecAccessPlan::Node(ExecNodeAccessPlan::Empty)
+                                | ExecAccessPlan::Edge(ExecEdgeAccessPlan::Empty)
+                        )
+                )),
+                "{:#?}",
+                plan.steps()
+            );
+        }
+    }
+}
+
+#[test]
+fn large_id_lists_read_in_multi_get_batches() {
+    let context = ctx(IndexCatalogSnapshot::default());
+    let listed = (0..50_000_i64).rev().collect::<Vec<_>>();
+    for plan in [
+        executable_traversal(
+            g().n_where(Predicate::is_in("$id", id_list(&listed))),
+            context.clone(),
+        ),
+        executable_traversal(
+            g().e_with_label_where("FOLLOWS", Predicate::is_in("$id", id_list(&listed))),
+            context.clone(),
+        ),
+    ] {
+        assert_eq!(point_read_ids(&plan), (0..50_000).collect::<Vec<_>>());
+        assert!(multi_get_batches(&plan) > 1, "{}", multi_get_batches(&plan));
+        assert_reads_no_set(&plan, &context);
+    }
+}
+
+#[test]
+fn other_conjuncts_are_evaluated_on_the_records_read() {
+    // Indexes that would otherwise answer `name` and `email`, and a label
+    // of a million users.
+    let mut context = ctx(IndexCatalogSnapshot::default()
+        .with_node_eq(ScopedPropertyKey::try_new("User", "name").unwrap())
+        .with_node_range(
+            ScopedPropertyDirectionKey::try_new("User", "age", RangeIndexDirection::Asc).unwrap(),
+        ));
+    context.stats = StatsSnapshot::default()
+        .with_node_label_cardinality(NonEmptyString::new("User").unwrap(), 1_000_000);
+    let rest = Predicate::and(vec![
+        Predicate::eq("name", "ada"),
+        Predicate::gt("age", 30_i64),
+    ]);
+    let filtered = executable_traversal(
+        g().n_with_label_where(
+            "User",
+            Predicate::and(vec![Predicate::is_in("$id", id_list(&[4, 2])), rest]),
+        ),
+        context.clone(),
+    );
+    assert_eq!(point_read_ids(&filtered), [2, 4]);
+    assert_reads_no_set(&filtered, &context);
+    let [residual] = filter_predicates(&filtered)[..] else {
+        panic!("one residual filter: {:#?}", filtered.steps());
+    };
+    let Predicate::And { predicates } = residual else {
+        panic!("a conjunctive residual: {residual:?}");
+    };
+    for conjunct in [
+        Predicate::eq("$label", "User"),
+        Predicate::eq("name", "ada"),
+        Predicate::gt("age", 30_i64),
+    ] {
+        assert!(predicates.contains(&conjunct), "{residual:?}");
+    }
+
+    // The same holds for named IDs under a label: they read their records
+    // and never an index set or the label's bitmap.
+    for predicate in [
+        Predicate::eq("$label", "User"),
+        Predicate::and(vec![
+            Predicate::eq("$label", "User"),
+            Predicate::eq("name", "ada"),
+        ]),
+    ] {
+        let named = executable_traversal(
+            g().n(NodeRef::Ids(vec![4, 2])).where_(predicate.clone()),
+            context.clone(),
+        );
+        assert_eq!(point_read_ids(&named), [2, 4], "{predicate:?}");
+        assert_reads_no_set(&named, &context);
+    }
+}
+
+#[test]
+fn the_narrowest_id_test_drives_and_the_others_stay_residual() {
+    let context = ctx(IndexCatalogSnapshot::default());
+    let wide = Predicate::is_in("$id", id_list(&[1, 2, 3]));
+    let plan = executable_traversal(
+        g().n_where(Predicate::and(vec![wide.clone(), Predicate::eq("$id", 2_i64)])),
+        context.clone(),
+    );
+    assert_eq!(point_read_ids(&plan), [2]);
+    assert_eq!(filter_predicates(&plan), [&wide]);
+    assert_reads_no_set(&plan, &context);
+}
+
+#[test]
+fn a_source_label_other_than_the_predicates_reads_nothing() {
+    let context = ctx(IndexCatalogSnapshot::default());
+    let plan = executable_traversal(
+        g().n_with_label_where(
+            "User",
+            Predicate::and(vec![
+                Predicate::eq("$label", "Account"),
+                Predicate::eq("$id", 1_i64),
+            ]),
+        ),
+        context.clone(),
+    );
+    assert!(point_read_ids(&plan).is_empty());
+    assert_reads_no_set(&plan, &context);
+}
+
+#[test]
+fn counts_and_existence_over_id_filters_read_only_the_listed_ids() {
+    let context = bound(ctx(IndexCatalogSnapshot::default()));
+    for (predicate, _) in id_tests() {
+        for plan in [
+            executable_traversal(g().n_where(predicate.clone()).count(), context.clone()),
+            executable_traversal(g().e_where(predicate.clone()).exists(), context.clone()),
+            executable_traversal(
+                g().n_with_label_where("User", predicate.clone()).count(),
+                context.clone(),
+            ),
+        ] {
+            assert_reads_no_set(&plan, &context);
+            // Counts read their IDs inside the count operator.
+            assert!(
+                !point_read_ids(&plan).is_empty()
+                    || format!("{:?}", plan.steps()).contains("PointReads"),
+                "{:#?}",
+                plan.steps()
+            );
+        }
+    }
+}
+
+/// Values a point read cannot decide exactly keep the per-element filter:
+/// a float or string that query equality may compare with an ID, a
+/// parameter bound only at runtime, and ID tests under `OR` or `NOT`.
+#[test]
+fn id_tests_point_reads_cannot_decide_keep_their_filter() {
+    let mut late = bound(ctx(IndexCatalogSnapshot::default()));
+    late.late_bound_params = [NonEmptyString::new("id").unwrap()].into_iter().collect();
+    let context = ctx(IndexCatalogSnapshot::default());
+    for (predicate, context) in [
+        (Predicate::eq("$id", 5.0_f64), &context),
+        (Predicate::eq("$id", "5"), &context),
+        (Predicate::eq_param("$id", "id"), &late),
+        (
+            Predicate::or(vec![Predicate::eq("$id", 1_i64), Predicate::eq("$id", 2_i64)]),
+            &context,
+        ),
+        (Predicate::not(Predicate::eq("$id", 1_i64)), &context),
+    ] {
+        let plan = executable_traversal(g().n_where(predicate.clone()), context.clone());
+        assert!(point_read_ids(&plan).is_empty(), "{predicate:?}");
+        assert!(
+            has_exec_op_family(&plan, ExecOpFamily::Filter),
+            "{predicate:?}: {:#?}",
+            plan.steps()
+        );
+    }
+}

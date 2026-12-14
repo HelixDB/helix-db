@@ -7,6 +7,7 @@ mod chosen_plans;
 mod control_flow;
 mod empty_sources;
 mod grep;
+mod id_point_reads;
 mod index_membership;
 mod index_served_sources;
 mod matches;
