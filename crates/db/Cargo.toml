@@ -163,6 +163,10 @@ required-features = [
 ]
 
 [[bench]]
+name = "text_backfill_quiescent"
+harness = false
+
+[[bench]]
 name = "fts_prefilter"
 harness = false
 required-features = ["bench-internals"]

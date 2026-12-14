@@ -105,6 +105,8 @@ pub(crate) struct IndexFamilyCapabilities {
     /// The writer's dropped-generation registry, which every committed step
     /// of every family is reported to.
     dropped: Arc<dropped::Registry>,
+    /// Process-local non-overlapping per-stage duration and byte metrics.
+    stage_reports: Arc<outbox::OperationStageReports>,
 }
 
 /// Runtime-only Active text compaction service installed by the text driver.
@@ -129,7 +131,7 @@ pub(crate) trait ActiveTextCompactionDriver: Send + Sync {
 impl IndexFamilyCapabilities {
     /// Builds a registry from the three installed family drivers and the
     /// writer's dropped-generation registry.
-    pub(crate) const fn new(
+    pub(crate) fn new(
         secondary: IndexFamilyCapability,
         vector: IndexFamilyCapability,
         text: IndexFamilyCapability,
@@ -142,7 +144,12 @@ impl IndexFamilyCapabilities {
             text,
             text_compactor,
             dropped,
+            stage_reports: Arc::new(outbox::OperationStageReports::default()),
         }
+    }
+
+    pub(crate) fn stage_reports(&self) -> &Arc<outbox::OperationStageReports> {
+        &self.stage_reports
     }
 
     fn driver(
@@ -311,6 +318,7 @@ enum InFlightTask {
         limits: SearchIndexBatchLimits,
         /// Told of each step the task commits.
         dropped: Arc<dropped::Registry>,
+        stage_reports: Arc<outbox::OperationStageReports>,
         /// Ends the claim slice early once shutdown is requested.
         shutdown: watch::Receiver<bool>,
         _permits: InFlightPermits,
@@ -342,15 +350,16 @@ impl InFlightTask {
         let target = self.target();
         let did_work = match self {
             Self::Operation {
+                target: operation_id,
                 claim,
                 driver,
                 limits,
                 dropped,
+                stage_reports,
                 shutdown,
                 _permits,
                 #[cfg(feature = "index-lifecycle-testing")]
                 lifecycle_metrics,
-                ..
             } => 'operation: {
                 let PendingClaim {
                     eligible,
@@ -399,15 +408,10 @@ impl InFlightTask {
                             crate::index_lifecycle_testing::AutomaticLifecycleTaskKind::Text
                         }
                     });
-                // The task target keeps every other task of this writer off
-                // the operation for the whole slice; see [`CLAIM_SLICE`].
                 let slice = std::time::Instant::now();
                 let mut claimed = claimed;
-                // Whether a step of this slice committed without waiting for
-                // its WAL upload.
-                let mut applied = false;
+                let mut last_applied_stage = None;
                 loop {
-                    // The dispatcher observed only the slice's first step.
                     #[cfg(test)]
                     crate::migrations::observe_legacy_text_migration_operation(&claimed.record)?;
                     let claim = if *shutdown.borrow() || slice.elapsed() >= CLAIM_SLICE {
@@ -415,7 +419,12 @@ impl InFlightTask {
                     } else {
                         ClaimContinuation::Retain
                     };
-                    let executed = outbox::execute_claimed_step_with_evidence(
+                    let before_stage =
+                        super::IndexOperationStatus::from_record(&claimed.record)
+                            .common()
+                            .stage;
+                    stage_reports.begin_step(operation_id, before_stage);
+                    let executed = match outbox::execute_claimed_step_with_evidence(
                         db.as_ref(),
                         &claimed,
                         driver.as_ref(),
@@ -424,26 +433,44 @@ impl InFlightTask {
                         claim,
                         &dropped,
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(executed) => executed,
+                        Err(error) => {
+                            stage_reports.cancel_step(operation_id);
+                            return Err(error);
+                        }
+                    };
+                    stage_reports.observe_step(operation_id, executed.evidence);
                     #[cfg(feature = "index-lifecycle-testing")]
                     lifecycle_metrics.observe_operation(executed.evidence);
-                    applied |=
-                        executed.evidence.outcome == outbox::CommittedOperationStep::Progressed;
+                    if executed.evidence.outcome == outbox::CommittedOperationStep::Progressed {
+                        last_applied_stage = Some(executed.evidence.before_stage);
+                    }
+                    if matches!(
+                        executed.evidence.outcome,
+                        outbox::CommittedOperationStep::Blocked
+                            | outbox::CommittedOperationStep::Completed
+                    ) {
+                        stage_reports.log_terminal(&claimed.record, executed.evidence.outcome);
+                    }
                     let Some(retained) = executed.retained else {
-                        // See [`CLAIM_SLICE`]: the slice ends once its steps
-                        // are durable. A blocked or completed step waited for
-                        // its upload, which made every earlier one durable;
-                        // after any other last step, such as a progressed one
-                        // or a retained claim found superseded, the slice
-                        // uploads what its progressed steps applied.
-                        if applied
+                        if let Some(flush_stage) = last_applied_stage
                             && !matches!(
                                 executed.evidence.outcome,
                                 outbox::CommittedOperationStep::Blocked
                                     | outbox::CommittedOperationStep::Completed
                             )
                         {
+                            let flush_started = std::time::Instant::now();
                             db.flush().await?;
+                            let flush_micros = u64::try_from(flush_started.elapsed().as_micros())
+                                .unwrap_or(u64::MAX);
+                            stage_reports.observe_slice_flush(
+                                operation_id,
+                                flush_stage,
+                                flush_micros,
+                            );
                         }
                         break;
                     };
@@ -660,7 +687,7 @@ pub(crate) async fn process_secondary_once(
             else {
                 continue;
             };
-            outbox::execute_claimed_step_with_evidence(
+            let executed = outbox::execute_claimed_step_with_evidence(
                 db,
                 &claimed,
                 driver.as_ref(),
@@ -670,6 +697,17 @@ pub(crate) async fn process_secondary_once(
                 &capabilities.dropped,
             )
             .await?;
+            capabilities
+                .stage_reports
+                .observe_step(operation_id, executed.evidence);
+            if matches!(
+                executed.evidence.outcome,
+                outbox::CommittedOperationStep::Blocked | outbox::CommittedOperationStep::Completed
+            ) {
+                capabilities
+                    .stage_reports
+                    .log_terminal(&claimed.record, executed.evidence.outcome);
+            }
             return Ok(true);
         }
         if page.prefix_exhausted {
@@ -1166,6 +1204,7 @@ async fn schedule_operation_task(
                     driver,
                     limits,
                     dropped: Arc::clone(&capabilities.dropped),
+                    stage_reports: Arc::clone(&capabilities.stage_reports),
                     shutdown: shutdown.clone(),
                     _permits: task_permits,
                     #[cfg(feature = "index-lifecycle-testing")]
@@ -1328,6 +1367,7 @@ mod tests {
             driver: Arc::new(NeverSteps),
             limits: SearchIndexBackfillLimits::default().batch(),
             dropped: Arc::default(),
+            stage_reports: Arc::default(),
             shutdown: watch::channel(false).1,
             _permits: permits
                 .try_operation(IndexOperationFamily::Secondary)
@@ -1711,6 +1751,7 @@ mod tests {
             driver: Arc::new(driver),
             limits: SearchIndexBackfillLimits::default().batch(),
             dropped: Arc::default(),
+            stage_reports: Arc::default(),
             shutdown,
             _permits: permits
                 .try_operation(IndexOperationFamily::Secondary)

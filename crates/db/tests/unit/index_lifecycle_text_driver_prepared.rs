@@ -541,6 +541,7 @@ fn split_input(counters: OperationCounters) -> PreparedTextSplitInput {
         completed_cursor: IndexCursor::try_new(Bytes::from_static(b"completed")).unwrap(),
         expected_reads: Vec::new(),
         lifecycle_writes: Vec::new(),
+        source_bytes_read: 0,
     }
 }
 
@@ -573,6 +574,7 @@ fn upload(
         ],
         retired_artifact_keys: Vec::new(),
         uploaded_bytes: 14,
+        source_bytes_read: 0,
     }
 }
 
@@ -596,11 +598,12 @@ async fn repository_and_upload_preparations_obey_exact_observations_and_variants
             value: Some(Bytes::from_static(b"put-value")),
         }],
         result: IndexOperationStepResult::Progressed(progressed(&operation)),
+        source_bytes_read: 0,
     }));
     assert_eq!(repository.resource_usage(), StepResourceUsage::default());
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(repository
-        .stage(&transaction, scope, &other_operation)
+        .stage(&db, &transaction, scope, &other_operation)
         .await
         .is_err());
     drop(transaction);
@@ -611,7 +614,7 @@ async fn repository_and_upload_preparations_obey_exact_observations_and_variants
         .unwrap();
     assert!(matches!(
         repository
-            .stage(&transaction, scope, &operation)
+            .stage(&db, &transaction, scope, &operation)
             .await
             .unwrap(),
         IndexOperationStepResult::TransientFailure
@@ -633,6 +636,7 @@ async fn repository_and_upload_preparations_obey_exact_observations_and_variants
                 },
             ],
             result: IndexOperationStepResult::Progressed(progressed(&operation)),
+            source_bytes_read: 0,
         }));
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction.put(b"repository-current", b"current").unwrap();
@@ -641,7 +645,7 @@ async fn repository_and_upload_preparations_obey_exact_observations_and_variants
         .unwrap();
     assert!(matches!(
         repository_current
-            .stage(&transaction, scope, &operation)
+            .stage(&db, &transaction, scope, &operation)
             .await
             .unwrap(),
         IndexOperationStepResult::Progressed(_)
@@ -686,7 +690,7 @@ async fn repository_and_upload_preparations_obey_exact_observations_and_variants
 
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(partition
-        .stage(&transaction, scope, &other_operation)
+        .stage(&db, &transaction, scope, &other_operation)
         .await
         .is_err());
     drop(transaction);
@@ -696,7 +700,7 @@ async fn repository_and_upload_preparations_obey_exact_observations_and_variants
         .put(b"partition-artifact", b"already-occupied")
         .unwrap();
     assert!(partition
-        .stage(&transaction, scope, &operation)
+        .stage(&db, &transaction, scope, &operation)
         .await
         .is_err());
     drop(transaction);
@@ -707,7 +711,7 @@ async fn repository_and_upload_preparations_obey_exact_observations_and_variants
         .unwrap();
     assert!(matches!(
         partition
-            .stage(&transaction, scope, &operation)
+            .stage(&db, &transaction, scope, &operation)
             .await
             .unwrap(),
         IndexOperationStepResult::TransientFailure
@@ -724,7 +728,7 @@ async fn repository_and_upload_preparations_obey_exact_observations_and_variants
     transaction.put(b"upload-delete", b"stale-row").unwrap();
     assert!(matches!(
         current_upload
-            .stage(&transaction, scope, &operation)
+            .stage(&db, &transaction, scope, &operation)
             .await
             .unwrap(),
         IndexOperationStepResult::Progressed(_)
@@ -741,7 +745,7 @@ async fn repository_and_upload_preparations_obey_exact_observations_and_variants
     drop(transaction);
 
     partition.discard().await.unwrap();
-    compaction.after_commit().await;
+    compaction.after_commit(None, None).await;
     db.close().await.expect("prepared-step database closes");
 }
 
@@ -776,7 +780,7 @@ async fn compaction_retirement_and_manifest_roots_fail_closed_at_every_boundary(
     );
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(retirement
-        .stage(&transaction, scope, &other_operation)
+        .stage(&db, &transaction, scope, &other_operation)
         .await
         .is_err());
     drop(transaction);
@@ -787,7 +791,7 @@ async fn compaction_retirement_and_manifest_roots_fail_closed_at_every_boundary(
         .unwrap();
     assert!(matches!(
         retirement
-            .stage(&transaction, scope, &operation)
+            .stage(&db, &transaction, scope, &operation)
             .await
             .unwrap(),
         IndexOperationStepResult::TransientFailure
@@ -804,7 +808,7 @@ async fn compaction_retirement_and_manifest_roots_fail_closed_at_every_boundary(
     ));
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(current_retirement
-        .stage(&transaction, scope, &operation)
+        .stage(&db, &transaction, scope, &operation)
         .await
         .is_err());
     drop(transaction);
@@ -1143,7 +1147,7 @@ async fn scan_source_case(
     .await;
     drop(transaction);
     db.close().await.unwrap();
-    result
+    result.map(|execution| execution.result().clone())
 }
 
 #[tokio::test]
@@ -1274,7 +1278,8 @@ async fn source_scan_attributes_every_input_output_and_corruption_boundary() {
             IndexLifecycleScanTuning::default(),
         )
         .await
-        .unwrap(),
+        .unwrap()
+        .result(),
         IndexOperationStepResult::Progressed(_)
     ));
     let greater = authoritative_property_key(
@@ -1701,7 +1706,8 @@ async fn partition_blocker_retries_once_its_graph_row_is_repaired() {
             IndexLifecycleScanTuning::default(),
         )
         .await
-        .unwrap(),
+        .unwrap()
+        .result(),
         IndexOperationStepResult::Progressed(IndexOperationProgress::TextBuild(
             TextBuildProgress::Constructing(TextBuildStage::ScanPartitions(_))
         ))
@@ -1750,7 +1756,7 @@ async fn partition_blocker_retries_once_its_graph_row_is_repaired() {
     let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     assert!(matches!(
         prepared
-            .stage(&transaction, scope, &operation)
+            .stage(&db, &transaction, scope, &operation)
             .await
             .unwrap(),
         IndexOperationStepResult::Blocked(IndexOperationBlocker::InvalidSourceData { .. })
@@ -1762,7 +1768,7 @@ async fn partition_blocker_retries_once_its_graph_row_is_repaired() {
     let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     assert!(matches!(
         prepared
-            .stage(&transaction, scope, &operation)
+            .stage(&db, &transaction, scope, &operation)
             .await
             .unwrap(),
         IndexOperationStepResult::TransientFailure
@@ -1851,10 +1857,11 @@ async fn partition_scan_separates_root_creation_document_upload_and_empty_exhaus
         (batch_limits(8, 1, u64::MAX, u64::MAX), 1),
         (batch_limits(8, u64::MAX, u64::MAX, 1), 1),
     ] {
-        let PartitionScanSelection::Blocked(
-            IndexOperationBlocker::ManifestLimit { limit, .. },
-            None,
-        ) = scan_partition_documents(
+        let PartitionScanSelection::Blocked {
+            blocker: IndexOperationBlocker::ManifestLimit { limit, .. },
+            graph_read: None,
+            ..
+        } = scan_partition_documents(
             &transaction,
             scope,
             &operation,
@@ -1874,8 +1881,11 @@ async fn partition_scan_separates_root_creation_document_upload_and_empty_exhaus
     assert!(root_input_bytes > 1);
     assert!(root_output_bytes > 1);
     let seed_limit = root_input_bytes.saturating_add(1);
-    let PartitionScanSelection::Blocked(IndexOperationBlocker::ManifestLimit { .. }, None) =
-        scan_partition_documents(
+    let PartitionScanSelection::Blocked {
+        blocker: IndexOperationBlocker::ManifestLimit { .. },
+        graph_read: None,
+        ..
+    } = scan_partition_documents(
             &transaction,
             scope,
             &operation,
@@ -2029,10 +2039,11 @@ async fn partition_scan_separates_root_creation_document_upload_and_empty_exhaus
         )
         .await
         .unwrap(),
-        PartitionScanSelection::Blocked(
-            IndexOperationBlocker::InvalidSourceData { .. },
-            Some(PreparedTextExpectedRead { key, value }),
-        ) if key == authoritative_property_key(scope, entity)
+        PartitionScanSelection::Blocked {
+            blocker: IndexOperationBlocker::InvalidSourceData { .. },
+            graph_read: Some(PreparedTextExpectedRead { key, value }),
+            ..
+        } if key == authoritative_property_key(scope, entity)
             && value.as_deref() == Some(b"malformed".as_slice())
     ));
 
@@ -2256,7 +2267,8 @@ async fn scanned_generation(
             IndexLifecycleScanTuning::default(),
         )
         .await
-        .unwrap(),
+        .unwrap()
+        .result(),
         IndexOperationStepResult::Progressed(IndexOperationProgress::TextBuild(
             TextBuildProgress::Constructing(TextBuildStage::ScanPartitions(_))
         ))
@@ -2354,15 +2366,17 @@ async fn partition_scan_reconciles_entities_changed_after_the_source_scan() {
         cursor: Some(first.completed_cursor.clone()),
         ..progress.clone()
     };
-    let PartitionScanSelection::Blocked(
-        IndexOperationBlocker::OversizedEntity {
-            entity_id,
-            observed,
-            limit: 2,
-            ..
-        },
-        Some(graph_read),
-    ) = scan(
+    let PartitionScanSelection::Blocked {
+        blocker:
+            IndexOperationBlocker::OversizedEntity {
+                entity_id,
+                observed,
+                limit: 2,
+                ..
+            },
+        graph_read: Some(graph_read),
+        ..
+    } = scan(
         after_stable.clone(),
         batch_limits(8, u64::MAX, 2, u64::MAX),
         document_limits(),
@@ -2437,8 +2451,11 @@ async fn partition_scan_reconciles_entities_changed_after_the_source_scan() {
             mutation_limits(crate::config::SearchIndexBackfillLimits::default().batch(), retirement_input, page),
         )
         .await,
-        PartitionScanSelection::Blocked(IndexOperationBlocker::ManifestLimit { observed, .. }, Some(_))
-            if observed == source
+        PartitionScanSelection::Blocked {
+            blocker: IndexOperationBlocker::ManifestLimit { observed, .. },
+            graph_read: Some(_),
+            ..
+        } if observed == source
     ));
     assert!(matches!(
         scan(
@@ -2447,8 +2464,11 @@ async fn partition_scan_reconciles_entities_changed_after_the_source_scan() {
             mutation_limits(crate::config::SearchIndexBackfillLimits::default().batch(), retirement_input - 1, page),
         )
         .await,
-        PartitionScanSelection::Blocked(IndexOperationBlocker::OversizedEntity { observed, .. }, Some(_))
-            if observed == retirement_input
+        PartitionScanSelection::Blocked {
+            blocker: IndexOperationBlocker::OversizedEntity { observed, .. },
+            graph_read: Some(_),
+            ..
+        } if observed == retirement_input
     ));
 
     // One unbounded run reconciles every change.
@@ -2841,10 +2861,11 @@ async fn partition_scan_reserves_the_upload_artifact_row() {
     ] {
         assert!(matches!(
             scan(max_output_operations, max_output_bytes).await,
-            PartitionScanSelection::Blocked(
-                IndexOperationBlocker::ManifestLimit { observed, .. },
-                Some(_),
-            ) if observed == admitted
+            PartitionScanSelection::Blocked {
+                blocker: IndexOperationBlocker::ManifestLimit { observed, .. },
+                graph_read: Some(_),
+                ..
+            } if observed == admitted
         ));
     }
     drop(snapshot);
@@ -3171,7 +3192,7 @@ async fn source_scan_reads_only_its_label() {
         .unwrap();
         let IndexOperationStepResult::Progressed(IndexOperationProgress::TextBuild(
             TextBuildProgress::Constructing(TextBuildStage::ScanPartitions(progress)),
-        )) = result
+        )) = result.result().clone()
         else {
             panic!("one step ends the scan of {members} rows: {result:?}");
         };
@@ -3265,7 +3286,7 @@ async fn source_scan_steps_resume_on_a_reopened_database() {
         db = open_graph_db(path, store.clone()).await.unwrap();
         let IndexOperationStepResult::Progressed(IndexOperationProgress::TextBuild(
             TextBuildProgress::Constructing(stage),
-        )) = result
+        )) = result.result().clone()
         else {
             panic!("a scan step progresses: {result:?}");
         };
@@ -3413,7 +3434,7 @@ async fn source_scans_read_their_label_at_every_label_identity_stage() {
             transaction.commit().await.unwrap();
             let IndexOperationStepResult::Progressed(IndexOperationProgress::TextBuild(
                 TextBuildProgress::Constructing(next),
-            )) = result
+            )) = result.result().clone()
             else {
                 panic!("a scan step progresses: {result:?}");
             };

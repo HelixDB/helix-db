@@ -1067,9 +1067,11 @@ fn populate_analyzed_index(
     fields: TextSchemaFields,
     documents: Vec<AnalyzedTextDocumentInput>,
 ) -> Result<(), HelixDbError> {
-    let mut writer = index.writer(15_000_000).map_err(|error| {
-        HelixDbError::Config(format!("failed to create Tantivy writer: {error}"))
-    })?;
+    let mut writer = index
+        .writer_with_num_threads(1, 15_000_000)
+        .map_err(|error| {
+            HelixDbError::Config(format!("failed to create Tantivy writer: {error}"))
+        })?;
     writer.set_merge_policy(Box::new(NoMergePolicy));
     for document in documents {
         let mut tantivy_document = TantivyDocument::default();
@@ -1641,6 +1643,114 @@ impl IndexedTextAnalysis {
 
     pub(crate) fn retained_bytes(&self) -> u64 {
         self.retained_bytes
+    }
+
+    pub(crate) fn encode_for_staging(&self, out: &mut Vec<u8>) -> Result<(), HelixDbError> {
+        let token_count = u32::try_from(self.pre_tokenized.tokens.len()).map_err(|_| {
+            HelixDbError::InvariantViolation("staged token count exceeds u32".to_string())
+        })?;
+        out.extend_from_slice(&self.retained_bytes.to_le_bytes());
+        out.extend_from_slice(&token_count.to_le_bytes());
+        for token in &self.pre_tokenized.tokens {
+            let offset_from = u32::try_from(token.offset_from).map_err(|_| {
+                HelixDbError::InvariantViolation("staged token offset exceeds u32".to_string())
+            })?;
+            let offset_to = u32::try_from(token.offset_to).map_err(|_| {
+                HelixDbError::InvariantViolation("staged token offset exceeds u32".to_string())
+            })?;
+            let position = u32::try_from(token.position).map_err(|_| {
+                HelixDbError::InvariantViolation("staged token position exceeds u32".to_string())
+            })?;
+            let position_length = u32::try_from(token.position_length).map_err(|_| {
+                HelixDbError::InvariantViolation(
+                    "staged token position_length exceeds u32".to_string(),
+                )
+            })?;
+            let text_bytes = token.text.as_bytes();
+            let text_len = u16::try_from(text_bytes.len()).map_err(|_| {
+                HelixDbError::InvariantViolation("staged token length exceeds u16".to_string())
+            })?;
+            out.extend_from_slice(&offset_from.to_le_bytes());
+            out.extend_from_slice(&offset_to.to_le_bytes());
+            out.extend_from_slice(&position.to_le_bytes());
+            out.extend_from_slice(&position_length.to_le_bytes());
+            out.extend_from_slice(&text_len.to_le_bytes());
+            out.extend_from_slice(text_bytes);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode_from_staging(bytes: &[u8]) -> Result<Self, HelixDbError> {
+        let truncated = || {
+            HelixDbError::InvariantViolation(
+                "truncated staged analyzed text payload".to_string(),
+            )
+        };
+        if bytes.len() < 12 {
+            return Err(truncated());
+        }
+        let retained_bytes = u64::from_le_bytes(
+            bytes[0..8]
+                .try_into()
+                .map_err(|_| truncated())?,
+        );
+        let token_count = u32::from_le_bytes(
+            bytes[8..12]
+                .try_into()
+                .map_err(|_| truncated())?,
+        ) as usize;
+        let mut offset = 12_usize;
+        let mut tokens = Vec::with_capacity(token_count);
+        let mut terms = BTreeSet::new();
+        for _ in 0..token_count {
+            let header_end = offset.checked_add(18).ok_or_else(truncated)?;
+            let header = bytes.get(offset..header_end).ok_or_else(truncated)?;
+            let offset_from = u32::from_le_bytes(header[0..4].try_into().map_err(|_| truncated())?)
+                as usize;
+            let offset_to = u32::from_le_bytes(header[4..8].try_into().map_err(|_| truncated())?)
+                as usize;
+            let position = u32::from_le_bytes(header[8..12].try_into().map_err(|_| truncated())?)
+                as usize;
+            let position_length =
+                u32::from_le_bytes(header[12..16].try_into().map_err(|_| truncated())?) as usize;
+            let text_len =
+                u16::from_le_bytes(header[16..18].try_into().map_err(|_| truncated())?) as usize;
+            let text_end = header_end.checked_add(text_len).ok_or_else(truncated)?;
+            let text_slice = bytes.get(header_end..text_end).ok_or_else(truncated)?;
+            let text = std::str::from_utf8(text_slice)
+                .map_err(|_| {
+                    HelixDbError::InvariantViolation("invalid UTF-8 in staged token".to_string())
+                })?
+                .to_owned();
+            if !terms.contains(text_slice) {
+                terms.insert(Bytes::copy_from_slice(text_slice));
+            }
+            tokens.push(Token {
+                offset_from,
+                offset_to,
+                position,
+                position_length,
+                text,
+            });
+            offset = text_end;
+        }
+        if offset != bytes.len() {
+            return Err(HelixDbError::InvariantViolation(
+                "trailing bytes in staged analyzed text payload".to_string(),
+            ));
+        }
+        Ok(Self {
+            statistics: AnalyzedText {
+                token_count: u64::try_from(tokens.len())
+                    .expect("staged token count fits u64"),
+                unique_terms: terms.into_iter().collect(),
+            },
+            pre_tokenized: PreTokenizedString {
+                text: String::new(),
+                tokens,
+            },
+            retained_bytes,
+        })
     }
 
     /// Charges `budget` exactly what analyzing this text again under it

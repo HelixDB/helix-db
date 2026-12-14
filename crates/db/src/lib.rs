@@ -3236,22 +3236,27 @@ impl HelixDB {
             }
             HelixStorage::Writer(_) | HelixStorage::Reader(_) => None,
         };
-        Ok(
-            self.vector_build_report(index_lifecycle::IndexOperationStatus::from_record(
-                index_lifecycle::status_record(&operation, durable.as_ref()),
-            )),
-        )
+        Ok(self.operation_reports(index_lifecycle::IndexOperationStatus::from_record(
+            index_lifecycle::status_record(&operation, durable.as_ref()),
+        )))
     }
 
-    /// Attaches what this process's vector driver knows of `status`'s
-    /// operation beside its record.
-    fn vector_build_report(
+    /// Attaches process-local vector build and per-stage execution metrics
+    /// beside `status`'s durable record.
+    fn operation_reports(
         &self,
         status: index_lifecycle::IndexOperationStatus,
     ) -> index_lifecycle::IndexOperationStatus {
         let operation_id = status.common().operation_id;
         let reports = &self.inner.vector_build_reports;
-        status.with_vector_build_report(reports.path(operation_id), reports.phase(operation_id))
+        status
+            .with_vector_build_report(reports.path(operation_id), reports.phase(operation_id))
+            .with_stage_metrics(
+                self.inner
+                    .index_capabilities
+                    .stage_reports()
+                    .snapshot(operation_id),
+            )
     }
 
     /// Compares every label bitmap of `scope` with the rows carrying its
@@ -3594,7 +3599,7 @@ impl HelixDB {
             self.notify_index_worker();
         }
         Ok(
-            self.vector_build_report(index_lifecycle::IndexOperationStatus::from_record(
+            self.operation_reports(index_lifecycle::IndexOperationStatus::from_record(
                 &operation,
             )),
         )
@@ -3652,7 +3657,7 @@ impl HelixDB {
             self.notify_index_worker();
         }
         Ok(
-            self.vector_build_report(index_lifecycle::IndexOperationStatus::from_record(
+            self.operation_reports(index_lifecycle::IndexOperationStatus::from_record(
                 &operation,
             )),
         )

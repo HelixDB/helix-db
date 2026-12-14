@@ -455,6 +455,38 @@ pub(crate) fn admit_document(
     Ok(analyzed)
 }
 
+/// Admits one document against the exact per-document allowances while
+/// retaining its canonical pre-tokenized stream for direct split construction.
+pub(crate) fn admit_document_for_indexing(
+    scope: DataScope,
+    record: &index_lifecycle::IndexRecordV2,
+    definition: &index_lifecycle::ValidatedTextIndexDefinition,
+    entity: index_keys::IndexEntity,
+    partition: &work::TextPartition,
+    text: &str,
+    limits: ActiveTextMutationLimits,
+) -> Result<crate::search::text::IndexedTextAnalysis> {
+    let owned = String::from(text);
+    let text_bytes = u64::try_from(owned.len()).unwrap_or(u64::MAX);
+    let analyzed = crate::search::text::analyze_text_for_indexing(
+        definition.analyzer(),
+        owned,
+        &mut crate::search::text::TextAnalysisMemoryBudget::new(limits.max_input_bytes()),
+    )?;
+    let unique_terms = &analyzed.statistics().unique_terms;
+    let totals = crate::search::text::TextAnalysisTotals {
+        analysis_bytes: analyzed.retained_bytes(),
+        text_bytes,
+        unique_terms: u64::try_from(unique_terms.len()).unwrap_or(u64::MAX),
+        unique_term_bytes: unique_terms
+            .iter()
+            .map(|term| u64::try_from(term.len()).unwrap_or(u64::MAX))
+            .fold(0, u64::saturating_add),
+    };
+    TextDocumentFootprint::measure(scope, record, entity, partition, totals)?.admit(limits)?;
+    Ok(analyzed)
+}
+
 /// Largest output allowance of one document.
 ///
 /// Each term adds a row and a marker entry, each holding at least the term's
