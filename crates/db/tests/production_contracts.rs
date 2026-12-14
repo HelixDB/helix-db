@@ -37,6 +37,8 @@ mod filter_hoisting;
 mod grep;
 #[path = "production_contracts/matches.rs"]
 mod matches;
+#[path = "production_contracts/order_through_dedup.rs"]
+mod order_through_dedup;
 #[path = "production_contracts/pull_paths.rs"]
 mod pull_paths;
 

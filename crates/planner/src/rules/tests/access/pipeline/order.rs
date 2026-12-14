@@ -317,3 +317,87 @@ fn access_pipeline_order_rule_rejects_pipeline_not_headed_by_order() {
         optimizer::RuleResult::NotApplicable
     );
 }
+
+#[test]
+fn access_pipeline_order_rule_reads_through_row_keeping_steps_only() {
+    let rule = AccessPipelineOrderRule::default();
+    let storage = cost::StorageCostProfile::default();
+    let desc_key = range_key("User", "age", helix_ast::index::RangeIndexDirection::Desc);
+    let indexes = catalog::IndexCatalogSnapshot::default().with_node_range(desc_key.clone());
+    let name = || ir::NonEmptyString::new("u").unwrap();
+    let apply = |before: logical::StreamPipelineOp| {
+        let expr = logical::LogicalExpr::AccessPipeline(
+            logical::AccessPipeline::new(
+                logical::AccessPath::Node(logical::NodeAccessPath::new(node_range_source(
+                    "User",
+                    "age",
+                    lower_range(18),
+                ))),
+                ir::AtLeast::<_, 1>::from_one_and_rest(
+                    before,
+                    vec![logical::StreamPipelineOp::Order {
+                        ordering: desc_order_keys(),
+                    }],
+                ),
+            )
+            .unwrap(),
+        );
+        rule.apply(optimizer::RuleInput {
+            expr: &expr,
+            storage: &storage,
+            indexes: &indexes,
+            planner_limits: default_planner_limits(),
+            stats: default_stats(),
+        })
+    };
+
+    for transparent in [
+        logical::StreamPipelineOp::Distinct,
+        logical::StreamPipelineOp::Variable {
+            op: logical::PureStreamVariableOp::Bind(name()),
+        },
+        logical::StreamPipelineOp::Variable {
+            op: logical::PureStreamVariableOp::Within(name()),
+        },
+        logical::StreamPipelineOp::Variable {
+            op: logical::PureStreamVariableOp::Without(name()),
+        },
+    ] {
+        let rewritten = logical_access_pipeline(apply(transparent.clone()));
+        assert!(
+            matches!(
+                rewritten.access(),
+                logical::AccessPath::Node(path)
+                    if matches!(
+                        path.source().as_ref(),
+                        ir::NodeAccessPlan::RangeIndex { key, .. } if key == &desc_key
+                    )
+            ),
+            "{transparent:?}"
+        );
+        assert_eq!(rewritten.ops()[0], transparent);
+    }
+    for blocking in [
+        logical::StreamPipelineOp::Limit {
+            count: ir::StreamBoundPlan::Literal(3),
+        },
+        logical::StreamPipelineOp::Skip {
+            count: ir::StreamBoundPlan::Literal(3),
+        },
+        logical::StreamPipelineOp::VariableWrite {
+            op: logical::StreamVariableWriteOp::As(name()),
+        },
+        logical::StreamPipelineOp::VariableWrite {
+            op: logical::StreamVariableWriteOp::Store(name()),
+        },
+        logical::StreamPipelineOp::Variable {
+            op: logical::PureStreamVariableOp::Select(name()),
+        },
+    ] {
+        assert_eq!(
+            apply(blocking.clone()),
+            optimizer::RuleResult::NotApplicable,
+            "{blocking:?}"
+        );
+    }
+}

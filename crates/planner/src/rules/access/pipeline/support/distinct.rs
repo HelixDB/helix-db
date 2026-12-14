@@ -8,15 +8,17 @@ pub(super) fn simplify_pipeline_distinct(
     pipeline: &logical::AccessPipeline,
 ) -> contracts::PipelineDistinctSimplification {
     let ops = pipeline.ops();
-    // Filters only drop rows, so a distinct after them is a no-op whenever
+    // Filters only drop rows, a binding keeps each row's element and an
+    // ordering only moves rows, so a distinct after them is a no-op whenever
     // it would be one directly over the access.
     let filters = ops
         .iter()
         .take_while(|op| {
             matches!(
-                op,
-                logical::StreamPipelineOp::Filter { .. }
-                    | logical::StreamPipelineOp::IndexMembership { .. }
+                op.row_effect(),
+                logical::StreamRowEffect::Retains
+                    | logical::StreamRowEffect::Binds
+                    | logical::StreamRowEffect::Reorders
             )
         })
         .count();
@@ -101,6 +103,52 @@ mod tests {
         ));
         assert!(matches!(
             simplify_pipeline_distinct(&pipeline(ir::NodeAccessPlan::AllScan)),
+            contracts::PipelineDistinctSimplification::Rewritten(_)
+        ));
+        assert!(matches!(
+            simplify_pipeline_distinct(&pipeline(ir::NodeAccessPlan::FromParam {
+                param: ir::NonEmptyString::new("ids").unwrap(),
+            })),
+            contracts::PipelineDistinctSimplification::NotApplicable(_)
+        ));
+    }
+
+    #[test]
+    fn a_distinct_after_orderings_and_bindings_is_dropped_but_not_after_a_limit() {
+        let order = logical::StreamPipelineOp::Order {
+            ordering: ir::OrderKeys::from(ir::OrderKey {
+                property: ir::NonEmptyString::new("seq").unwrap(),
+                order: helix_ast::traversal::Order::Desc,
+            }),
+        };
+        let bind = logical::StreamPipelineOp::Variable {
+            op: logical::PureStreamVariableOp::Bind(ir::NonEmptyString::new("u").unwrap()),
+        };
+        let pipeline = |first: logical::StreamPipelineOp, second: logical::StreamPipelineOp| {
+            logical::AccessPipeline::new(
+                logical::AccessPath::Node(logical::NodeAccessPath::new(
+                    ir::NodeAccessSourcePlan::from_unfiltered(ir::NodeAccessPlan::AllScan),
+                )),
+                ir::AtLeast::<_, 1>::from_one_and_rest(
+                    first,
+                    vec![second, logical::StreamPipelineOp::Distinct, limit_op()],
+                ),
+            )
+            .unwrap()
+        };
+
+        let contracts::PipelineDistinctSimplification::Rewritten(
+            crate::optimizer::RuleResult::Applied(crate::optimizer::RuleEffect::Logical(rewritten)),
+        ) = simplify_pipeline_distinct(&pipeline(order.clone(), bind.clone()))
+        else {
+            panic!("a distinct after an ordering and a binding is a no-op");
+        };
+        let [logical::LogicalExpr::AccessPipeline(rewritten)] = &rewritten[..] else {
+            panic!("dropping the distinct keeps one pipeline");
+        };
+        assert_eq!(rewritten.ops(), [order.clone(), bind, limit_op()]);
+        assert!(matches!(
+            simplify_pipeline_distinct(&pipeline(order, limit_op())),
             contracts::PipelineDistinctSimplification::NotApplicable(_)
         ));
     }

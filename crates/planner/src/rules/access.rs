@@ -50,6 +50,6 @@ pub use self::{
 };
 
 pub(in crate::rules) use order::{
-    access_order_satisfaction, rewrite_access_order_range_direction,
+    access_distinct_is_noop, access_order_satisfaction, rewrite_access_order_range_direction,
     AccessOrderRangeDirectionRewrite, AccessOrderSatisfaction,
 };

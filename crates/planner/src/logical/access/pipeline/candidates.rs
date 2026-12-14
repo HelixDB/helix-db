@@ -5,19 +5,22 @@
 //! access-pipeline simplification rule can rewrite the pipeline.
 
 use super::{AccessPipeline, StreamPipelineOp, StreamPipelineOpKind};
-use crate::logical::AccessSourceKind;
+use crate::logical;
 
 pub(super) fn pipeline_has_local_simplification_candidate(pipeline: &AccessPipeline) -> bool {
-    pipeline.access().source_kind() == AccessSourceKind::Empty
+    pipeline.access().source_kind() == logical::AccessSourceKind::Empty
         || has_distinct_simplification_candidate(pipeline.ops())
 }
 
-/// A distinct that only filters precede, or two adjacent distincts.
+/// A distinct that only set filters, bindings and orderings precede, or two
+/// adjacent distincts.
 fn has_distinct_simplification_candidate(ops: &[StreamPipelineOp]) -> bool {
     matches!(
         ops.iter().find(|op| !matches!(
-            op.kind(),
-            StreamPipelineOpKind::Filter | StreamPipelineOpKind::IndexMembership
+            op.row_effect(),
+            logical::StreamRowEffect::Retains
+                | logical::StreamRowEffect::Binds
+                | logical::StreamRowEffect::Reorders
         )),
         Some(StreamPipelineOp::Distinct)
     ) || has_adjacent_ops(ops, StreamPipelineOpKind::Distinct)
@@ -92,7 +95,29 @@ mod tests {
         )
         .unwrap();
 
+        let ordered_distinct = AccessPipeline::new(
+            access(ir::NodeAccessPlan::AllScan),
+            ir::AtLeast::<_, 1>::from_one_and_rest(
+                StreamPipelineOp::Order {
+                    ordering: ir::OrderKeys::from(ir::OrderKey {
+                        property: ir::NonEmptyString::new("seq").unwrap(),
+                        order: helix_ast::traversal::Order::Desc,
+                    }),
+                },
+                vec![
+                    StreamPipelineOp::Variable {
+                        op: crate::logical::PureStreamVariableOp::Bind(
+                            ir::NonEmptyString::new("u").unwrap(),
+                        ),
+                    },
+                    StreamPipelineOp::Distinct,
+                ],
+            ),
+        )
+        .unwrap();
+
         assert!(empty.has_local_simplification_candidate());
+        assert!(ordered_distinct.has_local_simplification_candidate());
         assert!(leading_distinct.has_local_simplification_candidate());
         assert!(adjacent_distinct.has_local_simplification_candidate());
         assert!(filtered_distinct.has_local_simplification_candidate());
