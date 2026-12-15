@@ -305,19 +305,29 @@ fn transport_response_preserves_ranked_public_element_metadata() {
 #[test]
 fn vector_input_errors_are_client_failures_but_physical_errors_are_internal() {
     let invalid_inputs = [
-        db::error::HelixDbError::InvalidDimension {
-            expected: 3,
-            got: 2,
-        },
-        db::error::HelixDbError::InvalidVectorComponent { index: 1 },
-        db::error::HelixDbError::VectorComponentMagnitudeExceeded {
-            metric: db::search::vector::VectorDistanceMetric::Euclidean,
-            dimension: 3,
-            component_index: 1,
-            observed_magnitude: 4.0,
-            inclusive_maximum: 3.0,
-        },
-        db::error::HelixDbError::ZeroNormCosineVector,
+        db::error::HelixDbError::InvalidVector(
+            db::search::vector::VectorValidationError::DimensionMismatch(
+                db::search::vector::VectorDimensionMismatch {
+                    expected: 3,
+                    actual: 2,
+                },
+            ),
+        ),
+        db::error::HelixDbError::InvalidVector(
+            db::search::vector::VectorValidationError::NonFiniteComponent { index: 1 },
+        ),
+        db::error::HelixDbError::InvalidVector(
+            db::search::vector::VectorValidationError::ComponentMagnitudeExceeded {
+                metric: db::search::vector::VectorDistanceMetric::Euclidean,
+                dimension: 3,
+                component_index: 1,
+                observed_magnitude: 4.0,
+                inclusive_maximum: 3.0,
+            },
+        ),
+        db::error::HelixDbError::InvalidVector(
+            db::search::vector::VectorValidationError::ZeroNormCosineVector,
+        ),
     ];
     for error in invalid_inputs {
         let error = QueryServiceError::Db(error);
@@ -328,19 +338,29 @@ fn vector_input_errors_are_client_failures_but_physical_errors_are_internal() {
     }
 
     let invalid_inputs = [
-        db::error::HelixDbError::InvalidDimension {
-            expected: 3,
-            got: 2,
-        },
-        db::error::HelixDbError::InvalidVectorComponent { index: 1 },
-        db::error::HelixDbError::VectorComponentMagnitudeExceeded {
-            metric: db::search::vector::VectorDistanceMetric::Manhattan,
-            dimension: 3,
-            component_index: 1,
-            observed_magnitude: 4.0,
-            inclusive_maximum: 3.0,
-        },
-        db::error::HelixDbError::ZeroNormCosineVector,
+        db::error::HelixDbError::InvalidVector(
+            db::search::vector::VectorValidationError::DimensionMismatch(
+                db::search::vector::VectorDimensionMismatch {
+                    expected: 3,
+                    actual: 2,
+                },
+            ),
+        ),
+        db::error::HelixDbError::InvalidVector(
+            db::search::vector::VectorValidationError::NonFiniteComponent { index: 1 },
+        ),
+        db::error::HelixDbError::InvalidVector(
+            db::search::vector::VectorValidationError::ComponentMagnitudeExceeded {
+                metric: db::search::vector::VectorDistanceMetric::Manhattan,
+                dimension: 3,
+                component_index: 1,
+                observed_magnitude: 4.0,
+                inclusive_maximum: 3.0,
+            },
+        ),
+        db::error::HelixDbError::InvalidVector(
+            db::search::vector::VectorValidationError::ZeroNormCosineVector,
+        ),
     ];
     for error in invalid_inputs {
         assert_eq!(

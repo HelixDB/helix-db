@@ -725,7 +725,12 @@ mod tests {
                 property("embedding", PropertyValue::F32Array(vec![0.0, -0.0, 0.0])),
             ],
         );
-        assert!(matches!(zero, Err(HelixDbError::ZeroNormCosineVector)));
+        assert!(matches!(
+            zero,
+            Err(HelixDbError::InvalidVector(
+                vector::VectorValidationError::ZeroNormCosineVector
+            ))
+        ));
 
         for (vector, invalid_index) in [
             (vec![f32::NAN, 2.0, 3.0], 0),
@@ -740,7 +745,7 @@ mod tests {
                         property("embedding", PropertyValue::F32Array(vector)),
                     ],
                 ),
-                Err(HelixDbError::InvalidVectorComponent { index }) if index == invalid_index
+                Err(HelixDbError::InvalidVector(vector::VectorValidationError::NonFiniteComponent { index })) if index == invalid_index
             ));
         }
 
@@ -754,7 +759,7 @@ mod tests {
                         property("embedding", PropertyValue::F32Array(vector)),
                     ],
                 ),
-                Err(HelixDbError::InvalidDimension { expected: 3, got }) if got == actual
+                Err(HelixDbError::InvalidVector(vector::VectorValidationError::DimensionMismatch(vector::VectorDimensionMismatch { expected: 3, actual: got }))) if got == actual
             ));
         }
 
@@ -770,7 +775,9 @@ mod tests {
         );
         assert!(matches!(
             overflow,
-            Err(HelixDbError::InvalidVectorComponent { index: 0 })
+            Err(HelixDbError::InvalidVector(
+                vector::VectorValidationError::NonFiniteComponent { index: 0 }
+            ))
         ));
 
         let unpartitioned = validated_definition(None, VectorDistanceMetric::Euclidean);

@@ -9,6 +9,7 @@
 
 use db::encoding::error::EncodingError;
 use db::error::HelixDbError;
+use db::search::vector::VectorValidationError;
 use helix_ast::error_code;
 use thiserror::Error;
 
@@ -125,10 +126,12 @@ impl From<HelixDbError> for HelixError {
             | HelixDbError::IndexNotFound(_)
             | HelixDbError::UniqueConstraintViolation { .. }
             | HelixDbError::UnsupportedUniqueIndexValueType { .. }
-            | HelixDbError::InvalidDimension { .. }
-            | HelixDbError::InvalidVectorComponent { .. }
-            | HelixDbError::VectorComponentMagnitudeExceeded { .. }
-            | HelixDbError::ZeroNormCosineVector => Self::InvalidRequest {
+            | HelixDbError::InvalidVector(
+                VectorValidationError::DimensionMismatch(_)
+                | VectorValidationError::NonFiniteComponent { .. }
+                | VectorValidationError::ComponentMagnitudeExceeded { .. }
+                | VectorValidationError::ZeroNormCosineVector,
+            ) => Self::InvalidRequest {
                 error: error_code,
                 msg,
             },
@@ -153,6 +156,7 @@ impl From<HelixDbError> for HelixError {
             },
             HelixDbError::Encoding(_)
             | HelixDbError::InvalidVectorItem(_)
+            | HelixDbError::InvalidVector(VectorValidationError::MagnitudeDomain(_))
             | HelixDbError::IndexLifecycleUnavailable { .. }
             | HelixDbError::InvalidIndexV2Model(_)
             | HelixDbError::WriterFencedCommitOutcomeUnknown
@@ -186,7 +190,10 @@ impl From<tokio::task::JoinError> for HelixError {
 #[cfg(test)]
 mod tests {
     use db::error::SecondaryIndexValueError;
-    use db::search::vector::{VectorConfigError, VectorDistanceMetric, VectorItemDecodeError};
+    use db::search::vector::{
+        VectorConfigError, VectorDimensionMismatch, VectorDistanceMetric, VectorItemDecodeError,
+        VectorMagnitudeDomainError,
+    };
 
     use super::*;
 
@@ -199,28 +206,36 @@ mod tests {
             HelixError::InvalidConfig { .. }
         ));
         assert!(matches!(
-            HelixError::from(HelixDbError::InvalidDimension {
-                expected: 3,
-                got: 2,
-            }),
+            HelixError::from(HelixDbError::InvalidVector(
+                VectorValidationError::DimensionMismatch(VectorDimensionMismatch {
+                    expected: 3,
+                    actual: 2,
+                })
+            )),
             HelixError::InvalidRequest { .. }
         ));
         assert!(matches!(
-            HelixError::from(HelixDbError::InvalidVectorComponent { index: 0 }),
+            HelixError::from(HelixDbError::InvalidVector(
+                VectorValidationError::NonFiniteComponent { index: 0 }
+            )),
             HelixError::InvalidRequest { .. }
         ));
         assert!(matches!(
-            HelixError::from(HelixDbError::VectorComponentMagnitudeExceeded {
-                metric: VectorDistanceMetric::Euclidean,
-                dimension: 3,
-                component_index: 1,
-                observed_magnitude: 4.0,
-                inclusive_maximum: 3.0,
-            }),
+            HelixError::from(HelixDbError::InvalidVector(
+                VectorValidationError::ComponentMagnitudeExceeded {
+                    metric: VectorDistanceMetric::Euclidean,
+                    dimension: 3,
+                    component_index: 1,
+                    observed_magnitude: 4.0,
+                    inclusive_maximum: 3.0,
+                }
+            )),
             HelixError::InvalidRequest { .. }
         ));
         assert!(matches!(
-            HelixError::from(HelixDbError::ZeroNormCosineVector),
+            HelixError::from(HelixDbError::InvalidVector(
+                VectorValidationError::ZeroNormCosineVector
+            )),
             HelixError::InvalidRequest { .. }
         ));
         assert!(matches!(
@@ -228,6 +243,21 @@ mod tests {
                 VectorItemDecodeError::HeaderMismatch
             )),
             HelixError::Internal { .. }
+        ));
+        // A limit that cannot be derived is not the caller's mistake.
+        assert!(matches!(
+            HelixError::from(HelixDbError::InvalidVector(
+                VectorValidationError::MagnitudeDomain(
+                    VectorMagnitudeDomainError::InvalidComputedLimit {
+                        metric: VectorDistanceMetric::Manhattan,
+                        dimension: 7,
+                    }
+                )
+            )),
+            HelixError::Internal { error, msg }
+                if error == "internal_error"
+                    && msg == "Storage invariant violated: invalid Manhattan vector magnitude \
+                               limit for dimension 7"
         ));
     }
 

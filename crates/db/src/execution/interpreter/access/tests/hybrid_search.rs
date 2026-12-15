@@ -1309,7 +1309,12 @@ async fn parameter_bounds_are_checked_when_read() {
         .await
         .expect_err("a query vector of the wrong dimension");
     assert!(
-        matches!(error, HelixDbError::InvalidDimension { .. }),
+        matches!(
+            error,
+            HelixDbError::InvalidVector(
+                crate::search::vector::VectorValidationError::DimensionMismatch(_)
+            )
+        ),
         "{error:?}"
     );
     db.close().await.unwrap();
@@ -1896,7 +1901,12 @@ async fn within_parameters_are_read_only_for_a_non_empty_input() {
         .await
         .expect_err("a query vector of the wrong dimension");
     assert!(
-        matches!(error, HelixDbError::InvalidDimension { .. }),
+        matches!(
+            error,
+            HelixDbError::InvalidVector(
+                crate::search::vector::VectorValidationError::DimensionMismatch(_)
+            )
+        ),
         "{error:?}"
     );
     db.close().await.unwrap();

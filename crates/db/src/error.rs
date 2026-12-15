@@ -2,10 +2,7 @@
 
 use crate::config::ConfigError;
 use crate::encoding::error::EncodingError;
-use crate::search::vector::{
-    VectorConfigError, VectorDimensionMismatch, VectorDistanceMetric, VectorItemDecodeError,
-    VectorValidationError,
-};
+use crate::search::vector::{VectorConfigError, VectorItemDecodeError, VectorValidationError};
 use helix_ast::error_code;
 /// Whether a unique-index error names a node or an edge.
 pub use helix_planner::catalog::ElementKind;
@@ -698,6 +695,11 @@ pub enum HelixDbError {
     #[error("Invalid vector item: {0}")]
     InvalidVectorItem(#[from] VectorItemDecodeError),
 
+    /// A query vector or a written vector property cannot be bound to its
+    /// index's metric and dimension.
+    #[error(transparent)]
+    InvalidVector(#[from] VectorValidationError),
+
     /// Object store error
     #[error("Object store error: {0}")]
     ObjectStore(#[from] slatedb::object_store::Error),
@@ -842,43 +844,6 @@ pub enum HelixDbError {
         value_type: String,
     },
 
-    /// Invalid vector dimension
-    #[error("Invalid vector dimension: expected {expected}, got {got}")]
-    InvalidDimension {
-        /// Expected dimension
-        expected: usize,
-        /// Actual dimension
-        got: usize,
-    },
-
-    /// A vector component was NaN or infinite at a public boundary.
-    #[error("Invalid vector component at index {index}: value must be finite")]
-    InvalidVectorComponent {
-        /// Zero-based component offset.
-        index: usize,
-    },
-
-    /// A finite vector component exceeded its metric/dimension score-safe domain.
-    #[error(
-        "{metric:?} vector dimension {dimension} component {component_index} magnitude {observed_magnitude} exceeds inclusive maximum {inclusive_maximum}"
-    )]
-    VectorComponentMagnitudeExceeded {
-        /// Bound distance metric.
-        metric: VectorDistanceMetric,
-        /// Authoritative component count.
-        dimension: usize,
-        /// Zero-based component offset.
-        component_index: usize,
-        /// Absolute observed component value.
-        observed_magnitude: f32,
-        /// Inclusive accepted maximum.
-        inclusive_maximum: f32,
-    },
-
-    /// Cosine distance is undefined for a true zero vector.
-    #[error("Invalid cosine vector: norm must be non-zero")]
-    ZeroNormCosineVector,
-
     /// A legacy cosine payload cannot be materialized into authoritative graph state.
     #[error(
         "legacy cosine vector index {element_kind:?} {label}.{property} contains a zero-norm vector for entity {entity_id}"
@@ -940,6 +905,8 @@ impl HelixDbError {
             }
             Self::Encoding(_)
             | Self::InvalidVectorItem(_)
+            // No vector causes this one: its index's limit could not be derived.
+            | Self::InvalidVector(VectorValidationError::MagnitudeDomain(_))
             | Self::IdentifierAllocationFailed { .. }
             | Self::IndexCatalogCorruption(_)
             | Self::LegacyZeroNormCosineVector { .. }
@@ -1049,14 +1016,18 @@ impl HelixDbError {
             Self::UnsupportedUniqueIndexValueType { .. } => {
                 error_code::QueryErrorCode::UnsupportedUniqueIndexValueType
             }
-            Self::InvalidDimension { .. } => error_code::QueryErrorCode::InvalidVectorDimension,
-            Self::InvalidVectorComponent { .. } => {
+            Self::InvalidVector(VectorValidationError::DimensionMismatch(_)) => {
+                error_code::QueryErrorCode::InvalidVectorDimension
+            }
+            Self::InvalidVector(VectorValidationError::NonFiniteComponent { .. }) => {
                 error_code::QueryErrorCode::InvalidVectorComponent
             }
-            Self::VectorComponentMagnitudeExceeded { .. } => {
+            Self::InvalidVector(VectorValidationError::ComponentMagnitudeExceeded { .. }) => {
                 error_code::QueryErrorCode::VectorComponentMagnitudeExceeded
             }
-            Self::ZeroNormCosineVector => error_code::QueryErrorCode::ZeroNormCosineVector,
+            Self::InvalidVector(VectorValidationError::ZeroNormCosineVector) => {
+                error_code::QueryErrorCode::ZeroNormCosineVector
+            }
         }
     }
 
@@ -1125,45 +1096,13 @@ impl HelixDbError {
     pub fn is_invalid_vector_input(&self) -> bool {
         matches!(
             self,
-            Self::InvalidDimension { .. }
-                | Self::InvalidVectorComponent { .. }
-                | Self::VectorComponentMagnitudeExceeded { .. }
-                | Self::ZeroNormCosineVector
+            Self::InvalidVector(
+                VectorValidationError::DimensionMismatch(_)
+                    | VectorValidationError::NonFiniteComponent { .. }
+                    | VectorValidationError::ComponentMagnitudeExceeded { .. }
+                    | VectorValidationError::ZeroNormCosineVector
+            )
         )
-    }
-}
-
-impl From<VectorValidationError> for HelixDbError {
-    fn from(error: VectorValidationError) -> Self {
-        match error {
-            VectorValidationError::DimensionMismatch(VectorDimensionMismatch {
-                expected,
-                actual,
-            }) => Self::InvalidDimension {
-                expected,
-                got: actual,
-            },
-            VectorValidationError::NonFiniteComponent { index } => {
-                Self::InvalidVectorComponent { index }
-            }
-            VectorValidationError::ZeroNormCosineVector => Self::ZeroNormCosineVector,
-            VectorValidationError::ComponentMagnitudeExceeded {
-                metric,
-                dimension,
-                component_index,
-                observed_magnitude,
-                inclusive_maximum,
-            } => Self::VectorComponentMagnitudeExceeded {
-                metric,
-                dimension,
-                component_index,
-                observed_magnitude,
-                inclusive_maximum,
-            },
-            VectorValidationError::MagnitudeDomain(error) => {
-                Self::InvariantViolation(error.to_string())
-            }
-        }
     }
 }
 
@@ -1173,6 +1112,7 @@ pub type Result<T> = std::result::Result<T, HelixDbError>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::vector::{VectorDimensionMismatch, VectorDistanceMetric};
     use helix_ast::error_code::QueryErrorCode as Code;
     use helix_planner::catalog::{ElementKind, SearchIndexKind};
     use helix_planner::error::PlannerError;
@@ -1230,19 +1170,21 @@ mod tests {
     #[test]
     fn invalid_vector_input_classification_excludes_physical_corruption() {
         let invalid_inputs = [
-            HelixDbError::InvalidDimension {
-                expected: 3,
-                got: 2,
-            },
-            HelixDbError::InvalidVectorComponent { index: 1 },
-            HelixDbError::VectorComponentMagnitudeExceeded {
+            HelixDbError::InvalidVector(VectorValidationError::DimensionMismatch(
+                VectorDimensionMismatch {
+                    expected: 3,
+                    actual: 2,
+                },
+            )),
+            HelixDbError::InvalidVector(VectorValidationError::NonFiniteComponent { index: 1 }),
+            HelixDbError::InvalidVector(VectorValidationError::ComponentMagnitudeExceeded {
                 metric: VectorDistanceMetric::Euclidean,
                 dimension: 3,
                 component_index: 1,
                 observed_magnitude: 4.0,
                 inclusive_maximum: 3.0,
-            },
-            HelixDbError::ZeroNormCosineVector,
+            }),
+            HelixDbError::InvalidVector(VectorValidationError::ZeroNormCosineVector),
         ];
         assert!(invalid_inputs
             .iter()
@@ -1533,28 +1475,30 @@ mod tests {
                 Code::UnsupportedUniqueIndexValueType,
             ),
             (
-                HelixDbError::InvalidDimension {
-                    expected: 3,
-                    got: 2,
-                },
+                HelixDbError::InvalidVector(VectorValidationError::DimensionMismatch(
+                    VectorDimensionMismatch {
+                        expected: 3,
+                        actual: 2,
+                    },
+                )),
                 Code::InvalidVectorDimension,
             ),
             (
-                HelixDbError::InvalidVectorComponent { index: 0 },
+                HelixDbError::InvalidVector(VectorValidationError::NonFiniteComponent { index: 0 }),
                 Code::InvalidVectorComponent,
             ),
             (
-                HelixDbError::VectorComponentMagnitudeExceeded {
+                HelixDbError::InvalidVector(VectorValidationError::ComponentMagnitudeExceeded {
                     metric: VectorDistanceMetric::Euclidean,
                     dimension: 1,
                     component_index: 0,
                     observed_magnitude: 2.0,
                     inclusive_maximum: 1.0,
-                },
+                }),
                 Code::VectorComponentMagnitudeExceeded,
             ),
             (
-                HelixDbError::ZeroNormCosineVector,
+                HelixDbError::InvalidVector(VectorValidationError::ZeroNormCosineVector),
                 Code::ZeroNormCosineVector,
             ),
             (
@@ -1854,10 +1798,12 @@ mod tests {
             "Unique edge equality index PAID.eventId does not support value type F64 on edge 9"
         );
         assert_eq!(
-            HelixDbError::InvalidDimension {
-                expected: 3,
-                got: 2,
-            }
+            HelixDbError::InvalidVector(VectorValidationError::DimensionMismatch(
+                VectorDimensionMismatch {
+                    expected: 3,
+                    actual: 2,
+                }
+            ))
             .to_string(),
             "Invalid vector dimension: expected 3, got 2"
         );
