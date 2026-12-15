@@ -763,6 +763,16 @@ pub fn abort_index_operation(operation_id: &str) -> QueryRequest {
     .with_query_name("neo4j_migrate_abort_index")
 }
 
+/// Read the current build for this exact definition without creating one.
+pub fn index_build(spec: IndexSpec) -> QueryRequest {
+    QueryRequest::read(
+        read_batch()
+            .var_as("op", g().get_index_build(spec))
+            .returning(["op"]),
+    )
+    .with_query_name("neo4j_migrate_index_build")
+}
+
 /// Read an index operation's status. Response variable `op`.
 pub fn index_operation(operation_id: &str) -> QueryRequest {
     QueryRequest::read(

@@ -231,6 +231,13 @@ struct Tracked {
 }
 
 impl Tracked {
+    fn new(build: MirroredBuild) -> Self {
+        Self {
+            build,
+            status: Status::Pending("awaiting status".into()),
+        }
+    }
+
     async fn poll(&mut self, sink: &Sink) {
         let Status::Pending(last) = &mut self.status else {
             return;
@@ -300,23 +307,71 @@ impl Tracked {
 #[derive(Default)]
 pub struct Builds {
     tracked: Vec<Tracked>,
+    // A crash can leave only the intent, without the create receipts.
+    planned: Vec<IndexSpec>,
 }
 
 impl Builds {
     pub fn new(mirror: &IndexMirror) -> Self {
-        let IndexMirror::Started { builds } = mirror else {
-            return Self::default();
-        };
-        Self {
-            tracked: builds
-                .iter()
-                .cloned()
-                .map(|build| Tracked {
-                    build,
-                    status: Status::Pending("awaiting status".into()),
-                })
-                .collect(),
+        match mirror {
+            IndexMirror::Pending | IndexMirror::Disabled => Self::default(),
+            IndexMirror::Starting { specs } => Self {
+                planned: specs.clone(),
+                ..Self::default()
+            },
+            IndexMirror::Started { builds } => Self {
+                tracked: builds.iter().cloned().map(Tracked::new).collect(),
+                ..Self::default()
+            },
         }
+    }
+
+    /// An interrupted plan can contain both submitted and unsubmitted
+    /// definitions. Only read here. In particular, a new definition may
+    /// now occupy the same label and property as a superseded one.
+    async fn recover_receipts(&mut self, sink: &Sink, deadline: Instant) -> anyhow::Result<()> {
+        for index in &self.planned {
+            let request = requests::index_build(index.clone());
+            let response = match tokio::time::timeout_at(deadline, sink.send(&request, false))
+                .await
+                .map_err(|_| BuildError::Timeout(format!("looking up index build {index:?}")))?
+            {
+                Ok(value) => value,
+                Err(err)
+                    if matches!(
+                        err.code(),
+                        Some("index_not_found" | "index_operation_not_found")
+                    ) =>
+                {
+                    continue
+                }
+                // Older servers cannot look up a lost operation ID. They
+                // can still return it on a current create after catch-up.
+                Err(SendError::Rejected {
+                    status: 400,
+                    code,
+                    message,
+                }) if code == "invalid_query_json"
+                    && message.contains("unknown variant `get_index_build`") =>
+                {
+                    tracing::warn!(
+                        "upgrade Helix to recover interrupted builds by definition. \
+                         Resuming with current Neo4j definitions only."
+                    );
+                    break;
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| format!("looking up index build {index:?}"))
+                }
+            };
+            let id = find_str(&response, "operation_id")
+                .with_context(|| format!("missing build ID for {index:?}"))?;
+            self.tracked.push(Tracked::new(MirroredBuild {
+                index: index.clone(),
+                operation_id: id.to_owned(),
+            }));
+        }
+        Ok(())
     }
 
     async fn poll(&mut self, sink: &Sink) {
@@ -339,9 +394,11 @@ impl Builds {
         &mut self,
         sink: &Sink,
         budget: Duration,
-    ) -> Result<Duration, BuildError> {
+    ) -> anyhow::Result<Duration> {
         let started = Instant::now();
-        tokio::time::timeout(budget, self.poll(sink))
+        let deadline = started + budget;
+        self.recover_receipts(sink, deadline).await?;
+        tokio::time::timeout_at(deadline, self.poll(sink))
             .await
             .map_err(|_| BuildError::Timeout(self.outstanding()))?;
         Ok(budget.saturating_sub(started.elapsed()))
@@ -423,15 +480,14 @@ impl Builds {
     /// settled. Removed definitions fall out of the checkpoint. Changed or
     /// newly discovered ones use create-if-absent. A plain index backing a
     /// constraint may already have been upgraded by a previous finalize.
-    pub(crate) async fn retry(
-        &mut self,
-        sink: &Sink,
-        indexes: &[SourceIndex],
-        budget: Duration,
-        every: Duration,
-    ) -> Result<Vec<IndexSpec>, BuildError> {
-        self.wait(sink, budget, every).await?;
-        Ok(indexes
+    pub(crate) fn retry_specs(&self, indexes: &[SourceIndex]) -> Vec<IndexSpec> {
+        assert!(
+            self.tracked
+                .iter()
+                .all(|b| !matches!(b.status, Status::Pending(_))),
+            "wait for old builds to settle before planning retries"
+        );
+        indexes
             .iter()
             .filter_map(|source| {
                 let spec = mirror_spec(source)?;
@@ -439,11 +495,12 @@ impl Builds {
                 match previous.map(|t| &t.status) {
                     Some(Status::Active) => None,
                     Some(Status::Aborted) => Some(spec),
+                    None if self.planned.contains(&spec) => Some(spec),
                     _ if matches!(source, SourceIndex::Unique { .. }) => None,
                     _ => Some(spec),
                 }
             })
-            .collect())
+            .collect()
     }
 
     /// Replay can continue after an abort. Cutover cannot.
@@ -528,50 +585,31 @@ pub async fn finalize(
     Ok(())
 }
 
-/// Create every mirrored index; returns the builds not active yet.
-///
-/// Rerunnable: an index still building converges on its running build, whose
-/// operation id is returned again.
-pub async fn mirror(sink: &Sink, indexes: &[SourceIndex]) -> anyhow::Result<Vec<MirroredBuild>> {
-    start_builds(sink, indexes.iter().filter_map(mirror_spec), None).await
-}
-
-/// Reissuing a saved creation plan reattaches to any builds already
-/// accepted, even if their first response was lost.
+/// Submit a freshly reconciled plan after catch-up. A timeout or stop
+/// can lose a response, so the plan must already be durable.
 pub(crate) async fn start_builds(
     sink: &Sink,
     specs: impl IntoIterator<Item = IndexSpec>,
-    retry_source: Option<&[SourceIndex]>,
+    deadline: Instant,
 ) -> anyhow::Result<Vec<MirroredBuild>> {
     let mut builds = Vec::new();
     for index in specs {
-        let operation = match create(sink, index.clone()).await {
+        let result = tokio::time::timeout_at(deadline, create(sink, index.clone()))
+            .await
+            .map_err(|_| BuildError::Timeout(format!("creating {index:?}")))?;
+        let operation = match result {
             Err(err)
                 if err.downcast_ref::<SendError>().and_then(SendError::code)
                     == Some("index_definition_conflict") =>
             {
-                // Recover accepted IDs even when the source changed. A
-                // conflicting definition has no matching build to recover
-                // and can be skipped if the operator removed it.
-                if retry_source.is_some_and(|source| {
-                    !source
-                        .iter()
-                        .filter_map(mirror_spec)
-                        .any(|spec| spec == index)
-                }) {
-                    tracing::info!(
-                        ?index,
-                        "skipping superseded index after a definition conflict"
-                    );
-                    continue;
-                }
                 return Err(BuildError::Incomplete(format!(
                     "{index:?} conflicts with an existing Helix index. Compare the definitions, \
-                     reconcile the conflict and use `run --retry-indexes`. {err:#}"
+                     reconcile the conflict and use `run --retry-indexes`, or resume with \
+                     `run --no-mirror-indexes` to skip mirroring. {err:#}"
                 ))
                 .into());
             }
-            result => result?,
+            other => other?,
         };
         tracing::info!(?index, ?operation, "mirrored index created");
         let Some(operation_id) = operation else {

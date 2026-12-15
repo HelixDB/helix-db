@@ -127,6 +127,13 @@ fn sink_at(url: &str) -> Sink {
     .unwrap()
 }
 
+async fn acquire(sink: &Sink, key: &str) -> anyhow::Result<Lease> {
+    let (_done, stop) = tokio::sync::watch::channel(false);
+    Ok(Lease::acquire(sink, key, stop)
+        .await?
+        .expect("no stop requested"))
+}
+
 /// A leased sink with the migration indexes for `labels` and `types`.
 async fn leased(helix: &Helix, labels: &[&str], types: &[&str]) -> (Sink, Arc<Lease>) {
     let sink = helix.sink();
@@ -140,7 +147,7 @@ async fn leased(helix: &Helix, labels: &[&str], types: &[&str]) -> (Sink, Arc<Le
         )
         .await
         .unwrap();
-    let lease = Arc::new(Lease::acquire(&sink, KEY).await.unwrap());
+    let lease = Arc::new(acquire(&sink, KEY).await.unwrap());
     sink.set_lease(lease.clone());
     (sink, lease)
 }
@@ -246,16 +253,38 @@ async fn assert_no_fence_garbage(sink: &Sink) {
 
 // --- lease ------------------------------------------------------------------
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_interrupts_a_lease_wait_without_disturbing_the_holder() {
+    let helix = Helix::start("stop-lease-wait").await;
+    let (sink, holder) = leased(&helix, &[], &[]).await;
+    let (signal, stop) = tokio::sync::watch::channel(false);
+    let waiting = Lease::acquire(&sink, KEY, stop);
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut waiting)
+            .await
+            .is_err()
+    );
+    signal.send(true).unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("stop must interrupt the heartbeat wait")
+        .unwrap()
+        .is_none());
+    holder.renew(&sink).await.unwrap();
+    assert_eq!(lease_row(&sink).await["lease"][0]["owner"], holder.owner());
+}
+
 /// Start two acquirers together; exactly one gets the lease, the other keeps
 /// waiting for it to expire.
 async fn race(sink: &Sink) {
     let a = tokio::spawn({
         let sink = sink.clone();
-        async move { Lease::acquire(&sink, KEY).await }
+        async move { acquire(&sink, KEY).await }
     });
     let b = tokio::spawn({
         let sink = sink.clone();
-        async move { Lease::acquire(&sink, KEY).await }
+        async move { acquire(&sink, KEY).await }
     });
     let (winner, loser) = match futures::future::select(a, b).await {
         futures::future::Either::Left(won) | futures::future::Either::Right(won) => won,
@@ -298,7 +327,7 @@ async fn a_take_against_a_changed_heartbeat_takes_nothing() {
     let helix = Helix::start("cas").await;
     let sink = helix.sink();
     Ensurer::default().ensure_state_index(&sink).await.unwrap();
-    let first = Lease::acquire(&sink, KEY).await.unwrap();
+    let first = acquire(&sink, KEY).await.unwrap();
     let stale = Seen::Heartbeat {
         owner: Some(first.owner().to_string()),
         heartbeat_ms: Some(1),
@@ -342,7 +371,7 @@ async fn a_first_take_that_hits_the_unique_index_waits_instead_of_failing() {
     .unwrap();
     let acquiring = tokio::spawn({
         let sink = sink.clone();
-        async move { Lease::acquire(&sink, KEY).await }
+        async move { acquire(&sink, KEY).await }
     });
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(
@@ -376,9 +405,9 @@ async fn a_released_lease_is_taken_at_once() {
     let helix = Helix::start("release").await;
     let sink = helix.sink();
     Ensurer::default().ensure_state_index(&sink).await.unwrap();
-    let first = Lease::acquire(&sink, KEY).await.unwrap();
+    let first = acquire(&sink, KEY).await.unwrap();
     first.release(&sink).await.unwrap();
-    let second = tokio::time::timeout(Duration::from_secs(10), Lease::acquire(&sink, KEY))
+    let second = tokio::time::timeout(Duration::from_secs(10), acquire(&sink, KEY))
         .await
         .expect("a released lease needs no wait")
         .unwrap();
@@ -633,7 +662,7 @@ async fn a_takeover_during_retries_refuses_the_resend() {
         .ensure_targets(&a_sink, &["Doc".to_string()].into(), &Default::default())
         .await
         .unwrap();
-    let lease = Arc::new(Lease::acquire(&a_sink, KEY).await.unwrap());
+    let lease = Arc::new(acquire(&a_sink, KEY).await.unwrap());
     a_sink.set_lease(lease.clone());
     let fence = lease.fence();
 
@@ -1104,6 +1133,10 @@ async fn a_chunked_event_refused_in_its_last_chunk_is_dead_lettered_whole() {
 
 // --- mirrored index builds ---------------------------------------------------
 
+fn index_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_secs(60)
+}
+
 fn doc_vector_index() -> SourceIndex {
     SourceIndex::Vector {
         label: "Doc".into(),
@@ -1170,7 +1203,13 @@ async fn a_restart_reattaches_to_a_blocked_mirrored_build_and_aborts_it() {
     let (sink, lease) = leased(&helix, &["Doc"], &[]).await;
     write_docs(&sink, &lease, &[4, 3]).await;
 
-    let builds = indexes::mirror(&sink, &[doc_vector_index()]).await.unwrap();
+    let builds = indexes::start_builds(
+        &sink,
+        indexes::mirror_spec(&doc_vector_index()),
+        index_deadline(),
+    )
+    .await
+    .unwrap();
     assert_eq!(builds.len(), 1, "{builds:?}");
     let operation_id = builds[0].operation_id.clone();
     await_status(&sink, &operation_id, "blocked").await;
@@ -1192,13 +1231,20 @@ async fn a_restart_reattaches_to_a_blocked_mirrored_build_and_aborts_it() {
     // status pass and even with a much longer HTTP retry budget.
     let proxy = Proxy::start(&helix.url, "neo4j_migrate_abort_index").await;
     proxy.hold.store(true, Ordering::SeqCst);
-    let mut watch = indexes::Builds::new(&resumed.indexes);
+    // Even a crash before saving the operation ID must find this blocked
+    // build and try to unblock replay. The timeout must name the recovered ID.
+    let mut watch = indexes::Builds::new(&IndexMirror::Starting {
+        specs: vec![indexes::mirror_spec(&doc_vector_index()).unwrap()],
+    });
     let err = watch
         .reattach(&sink_at(&proxy.url), Duration::from_secs(1))
         .await
         .unwrap_err();
     assert!(proxy.refused.load(Ordering::SeqCst) > 0);
-    assert!(matches!(err, indexes::BuildError::Timeout(_)));
+    assert!(matches!(
+        err.downcast_ref(),
+        Some(indexes::BuildError::Timeout(_))
+    ));
     assert!(err.to_string().contains(&operation_id));
 
     let mut watch = indexes::Builds::new(&resumed.indexes);
@@ -1232,11 +1278,7 @@ async fn a_restart_reattaches_to_a_blocked_mirrored_build_and_aborts_it() {
     // A retry follows changes to the source definition, including removal.
     let budget = Duration::from_secs(60);
     let every = Duration::from_millis(50);
-    assert!(cutover
-        .retry(&sink, &[], budget, every)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(cutover.retry_specs(&[]).is_empty());
     let changed = SourceIndex::Vector {
         label: "Doc".into(),
         property: "embedding".into(),
@@ -1244,10 +1286,7 @@ async fn a_restart_reattaches_to_a_blocked_mirrored_build_and_aborts_it() {
         similarity: "euclidean".into(),
     };
     assert_eq!(
-        cutover
-            .retry(&sink, std::slice::from_ref(&changed), budget, every)
-            .await
-            .unwrap(),
+        cutover.retry_specs(std::slice::from_ref(&changed)),
         [indexes::mirror_spec(&changed).unwrap()]
     );
 
@@ -1264,7 +1303,10 @@ async fn a_restart_reattaches_to_a_blocked_mirrored_build_and_aborts_it() {
     let mut retry = indexes::Builds::new(&resumed.indexes);
     let proxied = sink_at(&proxy.url);
     let schema = [doc_vector_index()];
-    let plan = retry.retry(&proxied, &schema, budget, every);
+    let plan = async {
+        retry.wait(&proxied, budget, every).await.unwrap();
+        retry.retry_specs(&schema)
+    };
     tokio::pin!(plan);
     // Let the first running responses arrive without allowing the retry
     // to finish. Only after cleanup may it start a replacement.
@@ -1273,7 +1315,7 @@ async fn a_restart_reattaches_to_a_blocked_mirrored_build_and_aborts_it() {
         .is_err());
     assert!(proxy.refused.load(Ordering::SeqCst) > 0);
     proxy.hold.store(false, Ordering::SeqCst);
-    let replacement = indexes::start_builds(&sink, plan.await.unwrap(), None)
+    let replacement = indexes::start_builds(&sink, plan.await, index_deadline())
         .await
         .unwrap();
     assert_eq!(replacement.len(), 1);
@@ -1286,13 +1328,17 @@ async fn a_restart_reattaches_to_a_blocked_mirrored_build_and_aborts_it() {
         .await
         .unwrap();
     repaired.ensure_complete(&[]).unwrap();
-    assert!(indexes::mirror(&sink, &[doc_vector_index()])
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(indexes::start_builds(
+        &sink,
+        indexes::mirror_spec(&doc_vector_index()),
+        index_deadline()
+    )
+    .await
+    .unwrap()
+    .is_empty());
 }
 
-/// `mirror` converges on builds it already started (a crash between it and
+/// `start_builds` converges on builds it already started (a crash between it and
 /// the checkpoint reruns it), and a re-attached watch ends once every build
 /// succeeded. Expired operation history leaves the index unverified.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1308,8 +1354,20 @@ async fn rerun_mirroring_converges_and_the_watch_ends_when_builds_succeed() {
         },
     ];
 
-    let builds = indexes::mirror(&sink, &indexes).await.unwrap();
-    let again = indexes::mirror(&sink, &indexes).await.unwrap();
+    let builds = indexes::start_builds(
+        &sink,
+        indexes.iter().filter_map(indexes::mirror_spec),
+        index_deadline(),
+    )
+    .await
+    .unwrap();
+    let again = indexes::start_builds(
+        &sink,
+        indexes.iter().filter_map(indexes::mirror_spec),
+        index_deadline(),
+    )
+    .await
+    .unwrap();
     assert!(
         again.iter().all(|build| builds.contains(build)),
         "{again:?} not within {builds:?}"
@@ -1335,18 +1393,12 @@ async fn rerun_mirroring_converges_and_the_watch_ends_when_builds_succeed() {
     assert!(err.to_string().contains("Gone"));
     assert!(!err.to_string().contains("Doc"));
     // The missing operation is no longer required by the source.
-    let budget = Duration::from_secs(60);
-    let every = Duration::from_millis(50);
-    assert!(watch
-        .retry(&sink, &indexes, budget, every)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(watch.retry_specs(&indexes).is_empty());
     let retained = [SourceIndex::Range {
         label: "Gone".into(),
         property: "x".into(),
     }];
-    let retried = watch.retry(&sink, &retained, budget, every).await.unwrap();
+    let retried = watch.retry_specs(&retained);
     assert_eq!(retried, [indexes::mirror_spec(&retained[0]).unwrap()]);
     for build in &builds {
         assert_eq!(
@@ -1376,7 +1428,13 @@ async fn finalize_twice_rechecks_the_replacement_unique_index() {
         property: "key".into(),
     }];
     let mirror = IndexMirror::Started {
-        builds: indexes::mirror(&sink, &schema).await.unwrap(),
+        builds: indexes::start_builds(
+            &sink,
+            schema.iter().filter_map(indexes::mirror_spec),
+            index_deadline(),
+        )
+        .await
+        .unwrap(),
     };
     for _ in 0..2 {
         let mut watch = indexes::Builds::new(&mirror);
@@ -1386,16 +1444,7 @@ async fn finalize_twice_rechecks_the_replacement_unique_index() {
             .unwrap();
         // On the second pass the unique index is already live. Retrying
         // its retired plain index would cause index_definition_conflict.
-        assert!(watch
-            .retry(
-                &sink,
-                &schema,
-                Duration::from_secs(60),
-                Duration::from_millis(50)
-            )
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(watch.retry_specs(&schema).is_empty());
         indexes::finalize(
             &sink,
             &watch,
@@ -1432,15 +1481,16 @@ async fn interrupted_constraint_retry_recovers_its_replacement_and_cursor() {
     )
     .await;
     proxy.hold.store(true, Ordering::SeqCst);
-    let specs = indexes::Builds::new(&old)
-        .retry(
+    let mut interrupted = indexes::Builds::new(&old);
+    interrupted
+        .wait(
             &sink_at(&proxy.url),
-            &schema,
             Duration::from_secs(5),
             Duration::from_millis(50),
         )
         .await
         .unwrap();
+    let specs = interrupted.retry_specs(&schema);
     assert_eq!(specs, std::slice::from_ref(&plain));
     let mut checkpoint = state(1);
     checkpoint.phase = Phase::Cdc;
@@ -1459,32 +1509,39 @@ async fn interrupted_constraint_retry_recovers_its_replacement_and_cursor() {
         .unwrap();
     let (stored_state, _) = stored(&sink).await;
     let mut resumed = stored_state.unwrap();
-    migrate::resume_builds(&sink, &lease.fence(), &mut resumed, None)
+    let mut recovered = indexes::Builds::new(&resumed.indexes);
+    let budget = Duration::from_secs(60);
+    let every = Duration::from_millis(50);
+    let proxy = Proxy::with_reply(
+        &helix.url,
+        "neo4j_migrate_index_status",
+        (200, br#"{"op":{"status":"running"}}"#),
+    )
+    .await;
+    proxy.hold.store(true, Ordering::SeqCst);
+    let held = sink_at(&proxy.url);
+    recovered.reattach(&held, budget).await.unwrap();
+    let err = recovered
+        .wait(&held, Duration::from_millis(250), every)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(&id), "{err}");
+    recovered.wait(&sink, budget, every).await.unwrap();
+    let specs = recovered.retry_specs(&schema);
+    assert!(specs.is_empty());
+    migrate::submit_builds(&sink, &lease.fence(), &mut resumed, specs, index_deadline())
         .await
         .unwrap();
     let (after, cursor) = stored(&sink).await;
     assert_eq!(cursor.as_deref(), Some("C9"));
     assert_eq!(after.as_ref(), Some(&resumed));
-    let IndexMirror::Started { builds } = resumed.indexes else {
-        panic!("the plan did not finish")
-    };
-    if builds.is_empty() {
-        assert_eq!(operation_status(&sink, &id).await, "succeeded");
-    } else {
-        assert_eq!(
-            builds,
-            [MirroredBuild {
-                index: plain,
-                operation_id: id
-            }]
-        );
-    }
+    assert!(matches!(resumed.indexes, IndexMirror::Started { .. }));
 }
 
-/// A definition rejected by Helix can be removed in Neo4j without
-/// discarding a different, active index on the target.
+/// A rejected definition cannot prevent catch-up or stop the operator
+/// from retiring it. The different, active Helix index stays untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn retry_can_retire_a_rejected_definition_without_dropping_the_active_index() {
+async fn reattaching_to_a_conflicting_plan_only_reads_the_exact_definition() {
     let (_helix, sink, lease) = replay_target("index-conflict").await;
     let proposed = SourceIndex::Vector {
         label: "Doc".into(),
@@ -1494,38 +1551,188 @@ async fn retry_can_retire_a_rejected_definition_without_dropping_the_active_inde
     };
     let mut checkpoint = state(1);
     checkpoint.phase = Phase::Cdc;
-    checkpoint.indexes = IndexMirror::Starting {
-        specs: vec![indexes::mirror_spec(&proposed).unwrap()],
-    };
     let fence = lease.fence();
-    sink.send(
-        &requests::write_state(&fence, &checkpoint.to_json(), None),
-        true,
+    let specs = vec![indexes::mirror_spec(&proposed).unwrap()];
+    let err = migrate::submit_builds(
+        &sink,
+        &fence,
+        &mut checkpoint,
+        specs.clone(),
+        index_deadline(),
     )
     .await
-    .unwrap();
-    for source in [None, Some(std::slice::from_ref(&proposed))] {
-        let err = migrate::resume_builds(&sink, &fence, &mut checkpoint, source)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err.downcast_ref(), Some(indexes::BuildError::Incomplete(_))),
-            "{err:#}"
-        );
-    }
-    migrate::resume_builds(&sink, &fence, &mut checkpoint, Some(&[]))
+    .unwrap_err();
+    assert!(
+        matches!(err.downcast_ref(), Some(indexes::BuildError::Incomplete(_))),
+        "{err:#}"
+    );
+    let (stored_state, _) = stored(&sink).await;
+    let mut checkpoint = stored_state.unwrap();
+    let mut builds = indexes::Builds::new(&checkpoint.indexes);
+    let budget = Duration::from_secs(60);
+    builds.reattach(&sink, budget).await.unwrap();
+    // The 4-dimensional index must not produce a receipt for 3 dimensions.
+    assert_eq!(builds.retry_specs(&[proposed]), specs);
+    // Replay can commit new events before the very same conflict recurs.
+    builds
+        .during_replay(&sink, write_docs(&sink, &lease, &[4, 4]))
+        .await;
+    let err = migrate::submit_builds(&sink, &fence, &mut checkpoint, specs, index_deadline())
         .await
-        .unwrap();
-    assert_eq!(checkpoint.indexes, IndexMirror::Started { builds: vec![] });
-    // A crash before the new plan is durably saved still blocks cutover.
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref(),
+        Some(indexes::BuildError::Incomplete(_))
+    ));
+    assert_eq!(stored(&sink).await.1.as_deref(), Some("C1"));
+    let fresh = builds.retry_specs(&[]);
+    assert!(fresh.is_empty());
     assert!(migrate::cutover_state(&sink, KEY)
         .await
         .unwrap_err()
         .is::<indexes::BuildError>());
-    assert!(indexes::mirror(&sink, &[doc_vector_index()])
+    migrate::submit_builds(&sink, &fence, &mut checkpoint, fresh, index_deadline())
         .await
-        .unwrap()
-        .is_empty());
+        .unwrap();
+    assert!(
+        indexes::create(&sink, indexes::mirror_spec(&doc_vector_index()).unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A checkpointed plan may never have reached Helix. Discovering it must
+/// neither create a deleted index nor reserve the wrong similarity metric.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_never_creates_a_removed_or_redefined_unsubmitted_index() {
+    let helix = Helix::start("superseded-plan").await;
+    let (sink, lease) = leased(&helix, &["Doc"], &[]).await;
+    let cosine = indexes::mirror_spec(&doc_vector_index()).unwrap();
+    let mut checkpoint = state(1);
+    checkpoint.phase = Phase::Cdc;
+    checkpoint.indexes = IndexMirror::Starting {
+        specs: vec![cosine.clone()],
+    };
+    let mut watch = indexes::Builds::new(&checkpoint.indexes);
+    let budget = Duration::from_secs(60);
+    let every = Duration::from_millis(50);
+    watch.reattach(&sink, budget).await.unwrap();
+    assert!(watch.retry_specs(&[]).is_empty());
+    let euclidean = SourceIndex::Vector {
+        label: "Doc".into(),
+        property: "embedding".into(),
+        dimensions: 4,
+        similarity: "euclidean".into(),
+    };
+    let fresh = watch.retry_specs(std::slice::from_ref(&euclidean));
+    assert_eq!(fresh, [indexes::mirror_spec(&euclidean).unwrap()]);
+    let missing = sink
+        .send(&requests::index_build(cosine.clone()), false)
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), Some("index_not_found"));
+    migrate::submit_builds(
+        &sink,
+        &lease.fence(),
+        &mut checkpoint,
+        fresh,
+        index_deadline(),
+    )
+    .await
+    .unwrap();
+    let mut active = indexes::Builds::new(&checkpoint.indexes);
+    active.wait(&sink, budget, every).await.unwrap();
+    active.ensure_complete(&[]).unwrap();
+    let wrong = sink
+        .send(&requests::index_build(cosine), false)
+        .await
+        .unwrap_err();
+    assert_eq!(wrong.code(), Some("index_not_found"));
+}
+
+/// A rolling upgrade can leave an older target with no receipt lookup.
+/// Only that specific capability miss permits recovery without a receipt.
+#[tokio::test]
+async fn an_older_target_can_resume_without_creating_a_removed_index() {
+    let proxy = Proxy::with_reply(
+        "",
+        "neo4j_migrate_index_build",
+        (
+            400,
+            br#"{"error":"invalid_query_json","msg":"unknown variant `get_index_build`"}"#,
+        ),
+    )
+    .await;
+    proxy.hold.store(true, Ordering::SeqCst);
+    let spec = indexes::mirror_spec(&doc_vector_index()).unwrap();
+    let mut builds = indexes::Builds::new(&IndexMirror::Starting {
+        specs: vec![spec.clone()],
+    });
+    builds
+        .reattach(&sink_at(&proxy.url), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(proxy.refused.load(Ordering::SeqCst), 1);
+    assert!(builds.retry_specs(&[]).is_empty());
+    assert_eq!(builds.retry_specs(&[doc_vector_index()]), [spec]);
+
+    // A different decoding error must not silently discard receipts.
+    let invalid = Proxy::with_reply(
+        "",
+        "neo4j_migrate_index_build",
+        (
+            400,
+            br#"{"error":"invalid_query_json","msg":"malformed definition"}"#,
+        ),
+    )
+    .await;
+    invalid.hold.store(true, Ordering::SeqCst);
+    let err = builds
+        .reattach(&sink_at(&invalid.url), Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("malformed definition"));
+}
+
+/// Time spent retrying a create is charged to the command. A timeout leaves
+/// the intent recoverable and never lets finalize see a completed mirror.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_create_is_bounded_and_leaves_a_recoverable_plan() {
+    let helix = Helix::start("create-timeout").await;
+    let (sink, lease) = leased(&helix, &["Doc"], &[]).await;
+    let proxy = Proxy::start(&helix.url, "neo4j_migrate_create_index").await;
+    proxy.hold.store(true, Ordering::SeqCst);
+    let mut checkpoint = state(1);
+    checkpoint.phase = Phase::Cdc;
+    let specs = vec![indexes::mirror_spec(&doc_vector_index()).unwrap()];
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        migrate::submit_builds(
+            &sink_at(&proxy.url),
+            &lease.fence(),
+            &mut checkpoint,
+            specs.clone(),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        ),
+    )
+    .await
+    .expect("bounded create")
+    .unwrap_err();
+    assert!(proxy.refused.load(Ordering::SeqCst) > 0);
+    assert!(
+        matches!(err.downcast_ref(), Some(indexes::BuildError::Timeout(_))),
+        "{err:#}"
+    );
+    assert!(err.to_string().contains("embedding"));
+    assert_eq!(
+        stored(&sink).await.0.unwrap().indexes,
+        IndexMirror::Starting { specs }
+    );
+    assert!(migrate::cutover_state(&sink, KEY)
+        .await
+        .unwrap_err()
+        .is::<indexes::BuildError>());
 }
 
 /// Only a deliberate, post-catch-up opt-out can bypass index finalization.
@@ -1598,7 +1805,13 @@ async fn finalize_retries_a_blocked_unique_build_after_data_repair() {
         property: "key".into(),
     }];
     let mut builds = indexes::Builds::new(&IndexMirror::Started {
-        builds: indexes::mirror(&sink, &schema).await.unwrap(),
+        builds: indexes::start_builds(
+            &sink,
+            schema.iter().filter_map(indexes::mirror_spec),
+            index_deadline(),
+        )
+        .await
+        .unwrap(),
     });
     let budget = Duration::from_secs(60);
     builds

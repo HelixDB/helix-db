@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
+use tokio::time::Instant;
 
 use crate::cdc::{self, ReplayConfig};
 use crate::indexes::{self, BuildError, Ensurer};
@@ -26,6 +27,32 @@ pub enum IndexMode {
     Retry,
 }
 
+/// The only index transitions allowed once the cursor has caught up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexAction {
+    Watch,
+    Disable,
+    Start,
+    Reconcile,
+}
+
+impl IndexMode {
+    fn after_catch_up(self, mirror: &IndexMirror) -> IndexAction {
+        match (self, mirror) {
+            (Self::Skip, IndexMirror::Pending | IndexMirror::Starting { .. }) => {
+                IndexAction::Disable
+            }
+            (Self::Skip, IndexMirror::Disabled | IndexMirror::Started { .. })
+            | (Self::Mirror, IndexMirror::Started { .. }) => IndexAction::Watch,
+            (Self::Mirror | Self::Retry, IndexMirror::Pending | IndexMirror::Disabled) => {
+                IndexAction::Start
+            }
+            (Self::Mirror | Self::Retry, IndexMirror::Starting { .. })
+            | (Self::Retry, IndexMirror::Started { .. }) => IndexAction::Reconcile,
+        }
+    }
+}
+
 /// Options of one `run`.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -37,7 +64,7 @@ pub struct Options {
     pub tuning: Tuning,
     pub replay: ReplayConfig,
     pub index_mode: IndexMode,
-    /// Total time spent waiting for mirrored builds, excluding CDC replay.
+    /// Budget for mirrored index creation and build waits, excluding CDC replay.
     pub index_wait_timeout: Duration,
     /// Start a new checkpoint even though Helix already holds migrated data:
     /// every range then runs in reconcile mode (writes only missing rows).
@@ -122,26 +149,26 @@ async fn save(
     Ok(())
 }
 
-/// Complete a saved creation plan *before* replay can encounter a
-/// replacement with an unknown ID. Create-if-absent returns any existing
-/// operation, including one accepted just before a crash.
-pub(crate) async fn resume_builds(
+/// Persist the new plan before issuing DDL. Only replace it with receipts
+/// once all creates have succeeded, without touching the last CDC cursor.
+pub(crate) async fn submit_builds(
     sink: &Sink,
     fence: &Fence,
     state: &mut MigrationState,
-    retry_source: Option<&[SourceIndex]>,
+    specs: Vec<helix_ast::prelude::IndexSpec>,
+    deadline: Instant,
 ) -> anyhow::Result<()> {
-    let IndexMirror::Starting { specs } = &state.indexes else {
-        return Ok(());
+    state.indexes = IndexMirror::Starting {
+        specs: specs.clone(),
     };
-    let builds = indexes::start_builds(sink, specs.iter().cloned(), retry_source).await?;
+    tokio::time::timeout_at(deadline, save(sink, fence, state, None))
+        .await
+        .map_err(|_| BuildError::Timeout("saving the index creation plan".into()))??;
+    let builds = indexes::start_builds(sink, specs, deadline).await?;
     state.indexes = IndexMirror::Started { builds };
-    // During an explicit retry these are the previous plan's receipts.
-    // Keep cutover gated until the fresh plan is checkpointed after replay.
-    if retry_source.is_some() {
-        return Ok(());
-    }
-    save(sink, fence, state, None).await
+    tokio::time::timeout_at(deadline, save(sink, fence, state, None))
+        .await
+        .map_err(|_| BuildError::Timeout("saving index build receipts".into()))?
 }
 
 pub async fn run(
@@ -153,10 +180,20 @@ pub async fn run(
     phase: Arc<std::sync::Mutex<&'static str>>,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<Outcome> {
-    wait_ready(&sink).await?;
     let mut ensurer = Ensurer::default();
-    ensurer.ensure_state_index(&sink).await?;
-    let lease = Arc::new(Lease::acquire(&sink, &options.state_key).await?);
+    let mut stopping = stop.clone();
+    tokio::select! {
+        biased;
+        Ok(_) = stopping.wait_for(|stop| *stop) => return Ok(Outcome::Stopped),
+        result = async {
+            wait_ready(&sink).await?;
+            ensurer.ensure_state_index(&sink).await
+        } => result?,
+    }
+    let Some(lease) = Lease::acquire(&sink, &options.state_key, stop.clone()).await? else {
+        return Ok(Outcome::Stopped);
+    };
+    let lease = Arc::new(lease);
     sink.set_lease(lease.clone());
     let renewer = lease.clone().spawn_renewer(sink.clone());
     let fence = lease.fence();
@@ -165,17 +202,17 @@ pub async fn run(
     )
     .await;
     renewer.abort();
-    // A timeout while polling leaves no data writes in flight. Let a
-    // restart take over promptly, but don't spend a full retry budget
-    // releasing the lease if the target is down.
+    // Don't spend a full network retry budget releasing the lease after
+    // an interrupted index request or stop. Uncertain data writes still
+    // require the ordinary lease expiry and reconciliation path.
     let released = match &result {
-        Ok(_) => lease.release(&sink).await,
-        Err(err) if err.is::<indexes::BuildError>() => {
+        Ok(Outcome::Finished) => lease.release(&sink).await,
+        Err(err) if !err.is::<BuildError>() => return result,
+        Ok(Outcome::Stopped) | Err(_) => {
             tokio::time::timeout(Duration::from_secs(1), lease.release(&sink))
                 .await
                 .unwrap_or_else(|err| Err(err.into()))
         }
-        Err(_) => return result,
     };
     let _ = released.inspect_err(|err| {
         tracing::warn!(%err, "lease not released; the next run waits for it to expire");
@@ -198,7 +235,12 @@ async fn run_leased(
     let set_phase =
         |name: &'static str| *phase.lock().expect("phase lock is never poisoned") = name;
 
-    let schema = source.discover().await?;
+    let mut stopping = stop.clone();
+    let mut schema = tokio::select! {
+        biased;
+        Ok(_) = stopping.wait_for(|stop| *stop) => return Ok(Outcome::Stopped),
+        result = source.discover() => result?,
+    };
     tracing::info!(
         edition = %schema.edition, version = %schema.version, cdc = ?schema.cdc_mode,
         labels = schema.labels.len(), rel_types = schema.rel_types.len(),
@@ -349,8 +391,6 @@ async fn run_leased(
     // Frees the node id table before replay, which may tail for days.
     drop(ctx);
 
-    let retry = options.index_mode == IndexMode::Retry;
-    resume_builds(sink, fence, &mut state, retry.then_some(&schema.indexes)).await?;
     let mut builds = indexes::Builds::new(&state.indexes);
     let mut budget = options.index_wait_timeout;
     let catch_up = ReplayConfig {
@@ -365,14 +405,19 @@ async fn run_leased(
         config,
         stats: &stats,
     };
-    // Abort blocked builds before catch-up so they cannot stall writes.
-    if matches!(state.capture, ChangeCapture::Cdc { .. }) {
+    // Recover existing receipts and unblock replay, but never submit
+    // creates here. A definition conflict must not starve the CDC cursor.
+    if matches!(state.indexes, IndexMirror::Starting { .. })
+        || matches!(state.capture, ChangeCapture::Cdc { .. })
+    {
         let mut stopping = stop.clone();
         budget = tokio::select! {
             biased;
             Ok(_) = stopping.wait_for(|stop| *stop) => return Ok(Outcome::Stopped),
             remaining = builds.reattach(sink, budget) => remaining?,
         };
+    }
+    if matches!(state.capture, ChangeCapture::Cdc { .. }) {
         set_phase("cdc-catch-up");
         let from = cursor.take().context("checkpoint has no cdc cursor")?;
         cursor = Some(
@@ -391,38 +436,78 @@ async fn run_leased(
         tracing::info!("stopped before the migration finished");
         return Ok(Outcome::Stopped);
     }
-    if state.indexes == IndexMirror::Pending && options.index_mode == IndexMode::Skip {
-        state.indexes = IndexMirror::Disabled;
-        save(sink, fence, &state, None).await?;
-    } else if state.indexes == IndexMirror::Pending || retry {
-        set_phase("mirror-indexes");
-        let specs = match &state.indexes {
-            IndexMirror::Started { .. } => {
-                // A previous abort can still look queued or running. Settle
-                // the old operations before deciding which to replace.
-                let started = tokio::time::Instant::now();
-                let mut stopping = stop.clone();
-                let specs = tokio::select! {
-                    biased;
-                    Ok(_) = stopping.wait_for(|stop| *stop) => return Ok(Outcome::Stopped),
-                    result = builds.retry(sink, &schema.indexes, budget, indexes::WATCH_EVERY) => result?,
+    let action = options.index_mode.after_catch_up(&state.indexes);
+    match action {
+        IndexAction::Watch => {}
+        IndexAction::Disable => {
+            state.indexes = IndexMirror::Disabled;
+            save(sink, fence, &state, None).await?;
+            tracing::warn!(
+                "skipping index creation and uniqueness conversion. A plain `run` enables them again."
+            );
+        }
+        IndexAction::Start | IndexAction::Reconcile => {
+            set_phase("mirror-indexes");
+            if action == IndexAction::Reconcile {
+                // A queued/running operation might still be abort cleanup.
+                // Continue tailing while it settles. Charge only the wait itself.
+                let settle = async {
+                    let started = Instant::now();
+                    let mut stopping = stop.clone();
+                    tokio::select! {
+                        biased;
+                        Ok(_) = stopping.wait_for(|stop| *stop) => None,
+                        result = builds.wait(sink, budget, indexes::WATCH_EVERY) => {
+                            Some(result.map(|()| budget.saturating_sub(started.elapsed())))
+                        }
+                    }
                 };
-                budget = budget.saturating_sub(started.elapsed());
-                specs
+                let remaining = match (&state.capture, options.replay.follow) {
+                    (ChangeCapture::Cdc { .. }, true) => {
+                        let from = cursor.take().context("no cdc cursor")?;
+                        let tail = replayer(&options.replay);
+                        let (applied, result) =
+                            cdc::follow_during(|stop| tail.run(&mut ensurer, from, stop), settle)
+                                .await?;
+                        cursor = Some(applied);
+                        result
+                    }
+                    _ => settle.await,
+                };
+                let Some(remaining) = remaining else {
+                    return Ok(Outcome::Stopped);
+                };
+                budget = remaining?;
             }
-            IndexMirror::Pending | IndexMirror::Disabled => schema
-                .indexes
-                .iter()
-                .filter_map(indexes::mirror_spec)
-                .collect(),
-            IndexMirror::Starting { .. } => unreachable!("creation plan resumed before catch-up"),
-        };
-        // Record the definitions before the first create can retire an old
-        // operation ID. One durable intent covers the entire batch.
-        state.indexes = IndexMirror::Starting { specs };
-        save(sink, fence, &state, None).await?;
-        resume_builds(sink, fence, &mut state, None).await?;
-        builds = indexes::Builds::new(&state.indexes);
+            let mut stopping = stop.clone();
+            let deadline = Instant::now() + budget;
+            let submit = async {
+                // Discovery may be hours old. Never issue creates from a stale
+                // schema or the interrupted checkpoint's intent log.
+                schema.indexes = tokio::time::timeout_at(deadline, source.indexes())
+                    .await
+                    .map_err(|_| {
+                        BuildError::Timeout("refreshing Neo4j index definitions".into())
+                    })??;
+                let specs = if action == IndexAction::Reconcile {
+                    builds.retry_specs(&schema.indexes)
+                } else {
+                    schema
+                        .indexes
+                        .iter()
+                        .filter_map(indexes::mirror_spec)
+                        .collect()
+                };
+                submit_builds(sink, fence, &mut state, specs, deadline).await
+            };
+            tokio::select! {
+                biased;
+                Ok(_) = stopping.wait_for(|stop| *stop) => return Ok(Outcome::Stopped),
+                result = submit => result?,
+            }
+            budget = deadline.saturating_duration_since(Instant::now());
+            builds = indexes::Builds::new(&state.indexes);
+        }
     }
     let outcome = match (&state.capture, options.replay.follow) {
         (ChangeCapture::Cdc { .. }, true) => {
@@ -465,7 +550,7 @@ async fn run_leased(
                 }
                 result = builds.wait(sink, budget, indexes::WATCH_EVERY) => {
                     result?;
-                    if retry {
+                    if options.index_mode == IndexMode::Retry {
                         builds.ensure_complete(&schema.indexes)?;
                     }
                     Outcome::Finished
@@ -475,4 +560,40 @@ async fn run_leased(
     };
     set_phase("done");
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opt_out_can_stop_an_interrupted_plan_and_a_plain_run_opts_back_in() {
+        use IndexMode::{Mirror, Retry, Skip};
+
+        let interrupted = IndexMirror::Starting { specs: Vec::new() };
+        let tracked = IndexMirror::Started { builds: Vec::new() };
+        for mode in [Mirror, Retry] {
+            assert_eq!(
+                mode.after_catch_up(&IndexMirror::Pending),
+                IndexAction::Start
+            );
+            assert_eq!(
+                mode.after_catch_up(&IndexMirror::Disabled),
+                IndexAction::Start
+            );
+            assert_eq!(mode.after_catch_up(&interrupted), IndexAction::Reconcile);
+        }
+        assert_eq!(
+            Skip.after_catch_up(&IndexMirror::Pending),
+            IndexAction::Disable
+        );
+        assert_eq!(Skip.after_catch_up(&interrupted), IndexAction::Disable);
+        assert_eq!(
+            Skip.after_catch_up(&IndexMirror::Disabled),
+            IndexAction::Watch
+        );
+        assert_eq!(Skip.after_catch_up(&tracked), IndexAction::Watch);
+        assert_eq!(Mirror.after_catch_up(&tracked), IndexAction::Watch);
+        assert_eq!(Retry.after_catch_up(&tracked), IndexAction::Reconcile);
+    }
 }

@@ -132,8 +132,8 @@ pub enum IndexMirror {
     Pending,
     /// Catch-up finished with an explicit --no-mirror-indexes.
     Disabled,
-    /// Durable intent written before creating any replacement. Reissue
-    /// these exact specs on restart, before interpreting missing old IDs.
+    /// Durable intent written before any create. Recover existing receipts
+    /// by exact definition, then reconcile with Neo4j after catch-up.
     Starting { specs: Vec<IndexSpec> },
     /// Mirroring was requested. `builds` records operations for indexes
     /// that were not already active. Each run checks those IDs again,

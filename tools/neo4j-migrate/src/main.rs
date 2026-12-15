@@ -96,7 +96,7 @@ struct Conn {
     /// size x 56 B x concurrency.
     #[arg(long, env = "NEO4J_FETCH_SIZE", default_value = "200", global = true)]
     fetch_size: NonZeroUsize,
-    /// Seconds to wait for mirrored index builds in run and finalize (excludes CDC replay).
+    /// Seconds for mirrored index creation and waits per run or finalize (excludes CDC replay).
     #[arg(
         long,
         env = "INDEX_WAIT_TIMEOUT_SECS",
@@ -159,7 +159,7 @@ struct RunArgs {
     /// migrated data (every range is reconciled instead of blindly written).
     #[arg(long, env = "ALLOW_EXISTING_DATA")]
     allow_existing_data: bool,
-    /// Do not create Helix counterparts of Neo4j's indexes and constraints.
+    /// Skip mirroring new or interrupted indexes for this run. A plain run opts back in.
     #[arg(long, env = "NO_MIRROR_INDEXES")]
     no_mirror_indexes: bool,
     /// Retry failed builds using the current Neo4j index definitions.
@@ -293,8 +293,14 @@ async fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                 allow_existing_data: args.allow_existing_data,
             };
             let started = std::time::Instant::now();
+            let mut stopping = stop_rx.clone();
+            let source = tokio::select! {
+                biased;
+                Ok(_) = stopping.wait_for(|stop| *stop) => return Ok(ExitCode::from(EXIT_STOPPED)),
+                result = source() => result?,
+            };
             let result = migrate::run(
-                source().await?,
+                source,
                 sink,
                 policy,
                 options,
