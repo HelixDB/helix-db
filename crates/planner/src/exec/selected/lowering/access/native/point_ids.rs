@@ -143,7 +143,7 @@ mod tests {
         ));
         assert_eq!(
             lowering.steps[0].delivered.cardinality,
-            properties::CardinalityBounds::exact(1)
+            properties::CardinalityBounds::zero_to(Some(1))
         );
     }
 

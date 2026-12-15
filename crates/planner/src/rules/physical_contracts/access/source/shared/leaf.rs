@@ -36,9 +36,10 @@ where
     let rows = cost::EstimatedRows::rows(ids.as_ref().len() as u64);
     AccessPhysicalContract::new(
         access,
+        // A listed ID may name no element, so no row is guaranteed.
         access_delivered_with(
             F::element(),
-            properties::CardinalityBounds::exact(ids.as_ref().len()),
+            properties::CardinalityBounds::zero_to(Some(ids.as_ref().len())),
         ),
         cost,
         rows,
