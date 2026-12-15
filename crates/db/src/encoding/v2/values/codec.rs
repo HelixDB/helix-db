@@ -13,17 +13,19 @@ use crate::encoding::error::EncodingError;
 use crate::encoding::indexes::range::RangeIndexDirection as StorageRangeIndexDirection;
 use crate::encoding::v2::keys::scope::{DataScope, TenantId};
 use crate::encoding::v2::keys::{CanonicalSecondaryValue, SecondaryEntryLane};
+use crate::encoding::v2::values::indexes::vector::{
+    ActiveScoreSemantic, ActiveVectorCodec, CosineNormPolicyId,
+};
 use crate::index_lifecycle::work::{BlobRef, SplitPruning, SplitRef, SPLIT_PRUNING_BLOOM_WORDS};
 use crate::index_lifecycle::{
-    ActiveVectorCodecV2, ClaimSequence, CosineNormPolicyV2, IndexComponent, IndexCursor,
-    IndexElementKind, IndexEntityId, IndexGenerationId, IndexId, IndexIdentity,
-    IndexIdentityFamily, IndexOperationBlocker, IndexOperationId, IndexOperationRevision,
-    IndexRevision, OperationClaim, OperationCounters, PhysicalGeneration, SubstringSource,
-    TextLogicalVersion, TextManifestRevision, TextPartition, ValidatedDynamicIndexDefinition,
-    ValidatedSecondaryIndexDefinition, ValidatedSubstringIndexDefinition,
-    ValidatedTextIndexDefinition, ValidatedVectorIndexDefinition, VectorGenerationDescriptor,
-    VectorPhysicalIndexId, VectorPhysicalLayout, VectorRoutingLayoutV2, VectorScoreSemanticV2,
-    WriterEpoch,
+    ClaimSequence, IndexComponent, IndexCursor, IndexElementKind, IndexEntityId, IndexGenerationId,
+    IndexId, IndexIdentity, IndexIdentityFamily, IndexOperationBlocker, IndexOperationId,
+    IndexOperationRevision, IndexRevision, OperationClaim, OperationCounters, PhysicalGeneration,
+    SubstringSource, TextLogicalVersion, TextManifestRevision, TextPartition,
+    ValidatedDynamicIndexDefinition, ValidatedSecondaryIndexDefinition,
+    ValidatedSubstringIndexDefinition, ValidatedTextIndexDefinition,
+    ValidatedVectorIndexDefinition, VectorGenerationDescriptor, VectorPhysicalIndexId,
+    VectorPhysicalLayout, VectorRoutingLayoutV2, WriterEpoch,
 };
 use crate::search::vector::VectorDistanceMetric;
 
@@ -480,8 +482,7 @@ pub(super) fn take_definition(
             let dimension = decoder.take_u32()?;
             let metric = take_metric(decoder)?;
             // The definition constructor builds this codec only.
-            let Some(ActiveVectorCodecV2::F32V1) = vector_codec_from_byte(decoder.take_u8()?)
-            else {
+            let Some(ActiveVectorCodec::F32V1) = vector_codec_from_byte(decoder.take_u8()?) else {
                 return Err(EncodingError::Custom(
                     "unsupported V2 production vector codec".to_string(),
                 ));
@@ -618,15 +619,15 @@ pub(super) fn take_physical_generation(
 
 /// Stored vector codec byte, in definitions and generation descriptors: 0x01
 /// is the `f32` payload codec.
-const fn vector_codec_byte(codec: ActiveVectorCodecV2) -> u8 {
+const fn vector_codec_byte(codec: ActiveVectorCodec) -> u8 {
     match codec {
-        ActiveVectorCodecV2::F32V1 => 0x01,
+        ActiveVectorCodec::F32V1 => 0x01,
     }
 }
 
-const fn vector_codec_from_byte(byte: u8) -> Option<ActiveVectorCodecV2> {
+const fn vector_codec_from_byte(byte: u8) -> Option<ActiveVectorCodec> {
     match byte {
-        0x01 => Some(ActiveVectorCodecV2::F32V1),
+        0x01 => Some(ActiveVectorCodec::F32V1),
         _ => None,
     }
 }
@@ -641,13 +642,13 @@ fn put_vector_descriptor_semantics(
     put_metric(encoder, descriptor.metric());
     encoder.put_u8(vector_codec_byte(descriptor.codec()));
     encoder.put_u8(match descriptor.score_semantic() {
-        VectorScoreSemanticV2::CosineHalfF32V1 => 0x01,
-        VectorScoreSemanticV2::SquaredEuclideanF32V1 => 0x02,
-        VectorScoreSemanticV2::ManhattanF32V1 => 0x03,
+        ActiveScoreSemantic::CosineHalfF32V1 => 0x01,
+        ActiveScoreSemantic::SquaredEuclideanF32V1 => 0x02,
+        ActiveScoreSemantic::ManhattanF32V1 => 0x03,
     });
     encoder.put_u8(match descriptor.cosine_norm_policy() {
-        CosineNormPolicyV2::NotApplicable => 0x00,
-        CosineNormPolicyV2::RejectZeroScaledL2V1 => 0x01,
+        CosineNormPolicyId::NotApplicable => 0x00,
+        CosineNormPolicyId::RejectZeroScaledL2V1 => 0x01,
     });
 }
 
@@ -662,14 +663,14 @@ fn take_vector_descriptor(
         return Err(unknown_discriminant("active vector codec", codec));
     };
     let score = match decoder.take_u8()? {
-        0x01 => VectorScoreSemanticV2::CosineHalfF32V1,
-        0x02 => VectorScoreSemanticV2::SquaredEuclideanF32V1,
-        0x03 => VectorScoreSemanticV2::ManhattanF32V1,
+        0x01 => ActiveScoreSemantic::CosineHalfF32V1,
+        0x02 => ActiveScoreSemantic::SquaredEuclideanF32V1,
+        0x03 => ActiveScoreSemantic::ManhattanF32V1,
         unknown => return Err(unknown_discriminant("vector score semantic", unknown)),
     };
     let norm = match decoder.take_u8()? {
-        0x00 => CosineNormPolicyV2::NotApplicable,
-        0x01 => CosineNormPolicyV2::RejectZeroScaledL2V1,
+        0x00 => CosineNormPolicyId::NotApplicable,
+        0x01 => CosineNormPolicyId::RejectZeroScaledL2V1,
         unknown => return Err(unknown_discriminant("cosine norm policy", unknown)),
     };
     VectorGenerationDescriptor::try_new_with_routing(
@@ -1300,9 +1301,9 @@ mod tests {
             VectorGenerationDescriptor::try_new(
                 1,
                 VectorDistanceMetric::Manhattan,
-                ActiveVectorCodecV2::F32V1,
-                VectorScoreSemanticV2::ManhattanF32V1,
-                CosineNormPolicyV2::NotApplicable,
+                ActiveVectorCodec::F32V1,
+                ActiveScoreSemantic::ManhattanF32V1,
+                CosineNormPolicyId::NotApplicable,
             )
             .unwrap()
         );
@@ -1402,7 +1403,7 @@ mod tests {
             VectorGenerationDescriptor::try_new_with_routing(
                 3,
                 metric,
-                ActiveVectorCodecV2::F32V1,
+                ActiveVectorCodec::F32V1,
                 score,
                 norm,
                 routing,
@@ -1414,8 +1415,8 @@ mod tests {
                 unpartitioned,
                 descriptor(
                     VectorDistanceMetric::Cosine,
-                    VectorScoreSemanticV2::CosineHalfF32V1,
-                    CosineNormPolicyV2::RejectZeroScaledL2V1,
+                    ActiveScoreSemantic::CosineHalfF32V1,
+                    CosineNormPolicyId::RejectZeroScaledL2V1,
                     VectorRoutingLayoutV2::LegacyHnsw,
                 ),
                 [
@@ -1428,8 +1429,8 @@ mod tests {
                 VectorPhysicalLayout::Partitioned,
                 descriptor(
                     VectorDistanceMetric::Euclidean,
-                    VectorScoreSemanticV2::SquaredEuclideanF32V1,
-                    CosineNormPolicyV2::NotApplicable,
+                    ActiveScoreSemantic::SquaredEuclideanF32V1,
+                    CosineNormPolicyId::NotApplicable,
                     VectorRoutingLayoutV2::SimHashDirectoryV1,
                 ),
                 [
@@ -1441,8 +1442,8 @@ mod tests {
                 unpartitioned,
                 descriptor(
                     VectorDistanceMetric::Manhattan,
-                    VectorScoreSemanticV2::ManhattanF32V1,
-                    CosineNormPolicyV2::NotApplicable,
+                    ActiveScoreSemantic::ManhattanF32V1,
+                    CosineNormPolicyId::NotApplicable,
                     VectorRoutingLayoutV2::SimHashDirectoryV1,
                 ),
                 [
@@ -1503,7 +1504,7 @@ mod tests {
                 VectorDistanceMetric::Manhattan => 0x03,
             };
             let codec_byte = match definition.codec() {
-                ActiveVectorCodecV2::F32V1 => 0x01,
+                ActiveVectorCodec::F32V1 => 0x01,
             };
             let mut encoder = ValueEncoder { bytes: Vec::new() };
             put_definition(
@@ -1523,16 +1524,16 @@ mod tests {
                     VectorRoutingLayoutV2::SimHashDirectoryV1 => 0x04,
                 };
                 let codec_byte = match descriptor.codec() {
-                    ActiveVectorCodecV2::F32V1 => 0x01,
+                    ActiveVectorCodec::F32V1 => 0x01,
                 };
                 let score_byte = match descriptor.score_semantic() {
-                    VectorScoreSemanticV2::CosineHalfF32V1 => 0x01,
-                    VectorScoreSemanticV2::SquaredEuclideanF32V1 => 0x02,
-                    VectorScoreSemanticV2::ManhattanF32V1 => 0x03,
+                    ActiveScoreSemantic::CosineHalfF32V1 => 0x01,
+                    ActiveScoreSemantic::SquaredEuclideanF32V1 => 0x02,
+                    ActiveScoreSemantic::ManhattanF32V1 => 0x03,
                 };
                 let norm_byte = match descriptor.cosine_norm_policy() {
-                    CosineNormPolicyV2::NotApplicable => 0x00,
-                    CosineNormPolicyV2::RejectZeroScaledL2V1 => 0x01,
+                    CosineNormPolicyId::NotApplicable => 0x00,
+                    CosineNormPolicyId::RejectZeroScaledL2V1 => 0x01,
                 };
                 for layout in [
                     VectorPhysicalLayout::Unpartitioned {
