@@ -55,6 +55,18 @@ pub async fn create(sink: &Sink, spec: IndexSpec) -> anyhow::Result<Option<Strin
 
 /// Wait until an index build succeeds; fails if it blocks or aborts.
 pub async fn wait(sink: &Sink, operation_id: &str) -> anyhow::Result<()> {
+    wait_for(sink, operation_id, None).await
+}
+
+/// A uniqueness conversion has no mirrored operation ID in the checkpoint.
+/// Requeue a blocked build once per finalize invocation, at its durable
+/// position. Persistent bad data must return control to the operator.
+async fn wait_for(
+    sink: &Sink,
+    operation_id: &str,
+    unique: Option<&IndexSpec>,
+) -> anyhow::Result<()> {
+    let mut retried = false;
     let mut delay = Duration::from_millis(50);
     loop {
         let response = sink
@@ -62,8 +74,28 @@ pub async fn wait(sink: &Sink, operation_id: &str) -> anyhow::Result<()> {
             .await?;
         match find_str(&response, "status") {
             Some("succeeded") => return Ok(()),
-            Some("blocked" | "aborted") => {
-                bail!("index operation {operation_id} stopped: {response}")
+            Some(status @ ("blocked" | "aborted")) => {
+                let Some(index) = unique else {
+                    bail!("index operation {operation_id} stopped: {response}")
+                };
+                let problem = |reason: &str| {
+                    BuildError::Incomplete(format!(
+                        "{index:?} (operation {operation_id}): {status}. {reason} \
+                         Check constraint values, repeat verification and rerun `finalize`."
+                    ))
+                };
+                if status == "aborted" || retried {
+                    return Err(problem(
+                        find_str(&response, "message")
+                            .or_else(|| find_str(&response, "blocker_code"))
+                            .unwrap_or("Uniqueness could not be enforced."),
+                    )
+                    .into());
+                }
+                retried = true;
+                sink.send(&requests::retry_index_operation(operation_id), true)
+                    .await
+                    .map_err(|err| problem(&format!("retry failed: {err}")))?;
             }
             _ => {}
         }
@@ -180,7 +212,7 @@ pub const WATCH_EVERY: Duration = Duration::from_secs(10);
 pub enum BuildError {
     #[error("index wait timed out. Retry with the same checkpoint. Outstanding operations: {0}")]
     Timeout(String),
-    #[error("mirrored indexes incomplete. Inspect the data, use `run --retry-indexes`, then repeat verification and `finalize`. {0}")]
+    #[error("index finalization incomplete. {0}")]
     Incomplete(String),
 }
 
@@ -239,10 +271,11 @@ impl Tracked {
                     "mirrored index blocked by source data; aborting"
                 );
                 *last = "blocked, abort requested".into();
-                if let Err(err) = sink.send(&requests::abort_index_operation(id), true).await {
+                let abort = requests::abort_index_operation(id);
+                let _ = sink.send(&abort, true).await.inspect_err(|err| {
                     tracing::error!(%err, operation = id, "aborting blocked index build failed");
                     *last = format!("abort failed: {err}");
-                }
+                });
             }
             other => *last = other.unwrap_or("missing status").to_owned(),
         }
@@ -386,24 +419,31 @@ impl Builds {
         })
     }
 
-    /// Retry only failed or unverified definitions. Preserve the operation
-    /// IDs of pending builds so they remain resumable without a second create.
+    /// Retry from the current Neo4j definitions after old operations have
+    /// settled. Removed definitions fall out of the checkpoint. Changed or
+    /// newly discovered ones use create-if-absent. A plain index backing a
+    /// constraint may already have been upgraded by a previous finalize.
     pub(crate) async fn retry(
-        &self,
+        &mut self,
         sink: &Sink,
         indexes: &[SourceIndex],
-    ) -> anyhow::Result<Vec<MirroredBuild>> {
-        let mut pending = Vec::new();
-        let mut retry = Vec::new();
-        for tracked in self.required(indexes) {
-            match tracked.status {
-                Status::Active => {}
-                Status::Pending(_) => pending.push(tracked.build.clone()),
-                Status::Aborted | Status::Unverified => retry.push(tracked.build.index.clone()),
-            }
-        }
-        pending.extend(start_builds(sink, retry).await?);
-        Ok(pending)
+        budget: Duration,
+        every: Duration,
+    ) -> Result<Vec<IndexSpec>, BuildError> {
+        self.wait(sink, budget, every).await?;
+        Ok(indexes
+            .iter()
+            .filter_map(|source| {
+                let spec = mirror_spec(source)?;
+                let previous = self.tracked.iter().find(|t| t.build.index == spec);
+                match previous.map(|t| &t.status) {
+                    Some(Status::Active) => None,
+                    Some(Status::Aborted) => Some(spec),
+                    _ if matches!(source, SourceIndex::Unique { .. }) => None,
+                    _ => Some(spec),
+                }
+            })
+            .collect())
     }
 
     /// Replay can continue after an abort. Cutover cannot.
@@ -415,7 +455,10 @@ impl Builds {
         if issues.is_empty() {
             return Ok(());
         }
-        Err(BuildError::Incomplete(issues.join(", ")))
+        Err(BuildError::Incomplete(format!(
+            "Inspect the data and Neo4j definitions, use `run --retry-indexes`, then repeat verification and `finalize`. {}",
+            issues.join(", ")
+        )))
     }
 }
 
@@ -460,11 +503,10 @@ pub async fn finalize(
         )
         .await?
         {
-            Ok(response) => {
-                if let Some(op) = find_str(&response, "operation_id") {
-                    bounded(deadline, &op, wait(sink, op)).await??;
-                }
-            }
+            Ok(response) => match find_str(&response, "operation_id") {
+                Some(op) => bounded(deadline, &op, wait(sink, op)).await??,
+                None => tracing::debug!(?index, "no drop operation to wait for"),
+            },
             Err(err) if err.code() == Some("index_not_found") => {}
             Err(err) => return Err(err.into()),
         }
@@ -474,11 +516,13 @@ pub async fn finalize(
             property,
             unique: true,
         };
-        if let Some(op) = bounded(deadline, &unique, create(sink, unique.clone())).await?? {
-            bounded(deadline, &op, wait(sink, &op))
-                .await?
-                .with_context(|| format!("building {unique:?}"))?;
-        }
+        let Some(op) = bounded(deadline, &unique, create(sink, unique.clone())).await?? else {
+            tracing::info!(?unique, "uniqueness constraint already active");
+            continue;
+        };
+        bounded(deadline, &op, wait_for(sink, &op, Some(&unique)))
+            .await?
+            .with_context(|| format!("building {unique:?}"))?;
         tracing::info!(?unique, "uniqueness constraint active");
     }
     Ok(())
@@ -492,9 +536,9 @@ pub async fn mirror(sink: &Sink, indexes: &[SourceIndex]) -> anyhow::Result<Vec<
     start_builds(sink, indexes.iter().filter_map(mirror_spec)).await
 }
 
-/// Also used to retry the exact specifications in a previous checkpoint.
-/// Already active indexes need no further monitoring.
-async fn start_builds(
+/// Reissuing a saved creation plan reattaches to any builds already
+/// accepted, even if their first response was lost.
+pub(crate) async fn start_builds(
     sink: &Sink,
     specs: impl IntoIterator<Item = IndexSpec>,
 ) -> anyhow::Result<Vec<MirroredBuild>> {

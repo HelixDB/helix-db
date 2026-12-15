@@ -8,12 +8,11 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use helix_neo4j_migrate::cdc::ReplayConfig;
 use helix_neo4j_migrate::indexes;
-use helix_neo4j_migrate::migrate::{self, Options, Outcome};
+use helix_neo4j_migrate::migrate::{self, IndexMode, Options, Outcome};
 use helix_neo4j_migrate::model::LabelPolicy;
 use helix_neo4j_migrate::sink::{Sink, SinkConfig};
 use helix_neo4j_migrate::snapshot::Tuning;
 use helix_neo4j_migrate::source::{Source, SourceConfig};
-use helix_neo4j_migrate::state::IndexMirror;
 use helix_neo4j_migrate::stats::{self, Stats};
 use helix_neo4j_migrate::value::VectorPolicy;
 use helix_neo4j_migrate::verify;
@@ -163,9 +162,25 @@ struct RunArgs {
     /// Do not create Helix counterparts of Neo4j's indexes and constraints.
     #[arg(long, env = "NO_MIRROR_INDEXES")]
     no_mirror_indexes: bool,
-    /// Retry checkpointed index builds after correcting the data.
-    #[arg(long, conflicts_with = "no_mirror_indexes")]
+    /// Retry failed builds using the current Neo4j index definitions.
+    #[arg(long)]
     retry_indexes: bool,
+}
+
+impl RunArgs {
+    // Clap also considers NO_MIRROR_INDEXES=false present. Validate the
+    // parsed values so only a real opt-out conflicts with a retry.
+    fn index_mode(&self) -> Result<IndexMode, clap::Error> {
+        match (self.no_mirror_indexes, self.retry_indexes) {
+            (false, false) => Ok(IndexMode::Mirror),
+            (true, false) => Ok(IndexMode::Skip),
+            (false, true) => Ok(IndexMode::Retry),
+            (true, true) => Err(<Cli as clap::CommandFactory>::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--retry-indexes cannot be used with --no-mirror-indexes",
+            )),
+        }
+    }
 }
 
 /// Exit status of a `run` stopped before the migration finished, so a
@@ -273,8 +288,7 @@ async fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                     poll_interval: Duration::from_millis(200),
                     follow: args.follow,
                 },
-                mirror_indexes: !args.no_mirror_indexes,
-                retry_indexes: args.retry_indexes,
+                index_mode: args.index_mode().unwrap_or_else(|err| err.exit()),
                 index_wait_timeout,
                 allow_existing_data: args.allow_existing_data,
             };
@@ -330,16 +344,21 @@ async fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
             // Mirrored builds still running at cutover finish first (one
             // blocked by source data is aborted): a building index cannot
             // be dropped, and the app should not meet a blocked build.
-            let mirror = migrate::load_state(&sink, &conn.state_key)
-                .await?
-                .map_or(IndexMirror::Pending, |(state, _)| state.indexes);
+            let Some(state) = migrate::cutover_state(&sink, &conn.state_key).await? else {
+                tracing::info!("mirroring was deliberately disabled; skipping index finalization");
+                return Ok(ExitCode::SUCCESS);
+            };
+            let schema = source().await?.discover().await?;
+            anyhow::ensure!(
+                state.source_database_id == schema.database_id,
+                "checkpoint belongs to a different Neo4j database; check --state-key"
+            );
             let deadline = tokio::time::Instant::now() + index_wait_timeout;
-            let mut builds = indexes::Builds::new(&mirror);
+            let mut builds = indexes::Builds::new(&state.indexes);
             builds
                 .wait(&sink, index_wait_timeout, indexes::WATCH_EVERY)
                 .await?;
-            let source = source().await?;
-            indexes::finalize(&sink, &builds, &source.discover().await?.indexes, deadline).await?;
+            indexes::finalize(&sink, &builds, &schema.indexes, deadline).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Status => {
@@ -411,10 +430,19 @@ mod tests {
         let cli = Cli::try_parse_from(["migrate", "finalize", "--index-wait-timeout-secs", "12"])
             .unwrap();
         assert_eq!(cli.conn.index_wait_timeout_secs.get(), 12);
-        assert!(
+        let Command::Run(mut args) =
             Cli::try_parse_from(["migrate", "run", "--retry-indexes", "--no-mirror-indexes"])
-                .is_err()
+                .unwrap()
+                .command
+        else {
+            panic!("expected run")
+        };
+        assert_eq!(
+            args.index_mode().unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
         );
+        args.no_mirror_indexes = false;
+        assert_eq!(args.index_mode().unwrap(), IndexMode::Retry);
         let timeout = indexes::BuildError::Timeout("op1".into());
         let incomplete = indexes::BuildError::Incomplete("op2".into());
         assert_eq!(exit_status(Err(timeout.into())).unwrap(), ExitCode::from(3));

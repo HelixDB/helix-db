@@ -130,6 +130,11 @@ pub struct MirroredBuild {
 pub enum IndexMirror {
     /// Not yet: mirroring starts once replay first catches up.
     Pending,
+    /// Catch-up finished with an explicit --no-mirror-indexes.
+    Disabled,
+    /// Durable intent written before creating any replacement. Reissue
+    /// these exact specs on restart, before interpreting missing old IDs.
+    Starting { specs: Vec<IndexSpec> },
     /// Mirroring was requested. `builds` records operations for indexes
     /// that were not already active. Each run checks those IDs again,
     /// including builds that may have been aborted before a restart.

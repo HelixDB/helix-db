@@ -96,18 +96,37 @@ owner, dead letters and pending events.
 
 ### Recovering from index build failures
 
-The migrator aborts a build blocked by invalid data so replay can continue.
-A successful `run` alone does not confirm that all mirrored indexes are active.
-Keep Neo4j read-only during recovery and use the same `--state-key`.
+Keep application writes paused and use the original `--state-key`. A normal
+`run` can finish after aborting a blocked mirror so CDC can continue.
+Switch over only after `verify --full` and `finalize` both succeed.
 
-| Exit code | Meaning and recovery |
-|---|---|
-| `3` | The index wait timed out. Check connectivity and the listed operation IDs. Retry the same command, increasing `--index-wait-timeout-secs` for slow builds. A timeout leaves running builds intact. |
-| `4` | `finalize` found aborted builds or could not verify them because their operation history expired. Inspect the listed indexes, correct incompatible data, then run `helix-neo4j-migrate run --retry-indexes` before repeating verification and `finalize`. |
+- **Exit 3** means the index wait timed out. Check connectivity and the
+  listed operations. Retry the same command, increasing
+  `--index-wait-timeout-secs` if needed. The timeout leaves running builds intact.
+- **Exit 4** means index work is incomplete. If the checkpoint is missing,
+  check the key and target database. If the snapshot, initial catch-up or
+  index creation stopped early, resume `run`. Only use `run --no-mirror-indexes`
+  if you intend to skip indexes and constraints. Repeat that flag once for
+  an older checkpoint that recorded a deliberate opt-out as pending.
 
-`--retry-indexes` reissues only aborted or unverified index definitions
-with create-if-absent and saves the replacement operation IDs. It keeps
-pending builds and active indexes and leaves previously copied rows intact.
+For an aborted, unverified or blocked index, inspect the reported definition
+and operation ID. Keep Neo4j read-only except for controlled repairs.
+
+1. **With CDC**, briefly allow writes to Neo4j to correct the source data
+   or change the index definition. Restore read-only access immediately.
+   **With `--no-cdc`**, make the same data correction in both Neo4j and Helix
+   and restore Neo4j to read-only. Resuming skips rows already copied.
+   If only Helix has incorrect data, repair it to match Neo4j.
+2. Run `helix-neo4j-migrate run --retry-indexes` (add `--no-cdc` for an
+   offline migration). This replays any outstanding CDC changes, waits for
+   abort cleanup and uses the current Neo4j definitions. You can drop or
+   redefine an unwanted index in Neo4j during the repair. The migrator
+   leaves active Helix indexes in place. With CDC, confirm that `status`
+   shows zero pending events.
+3. Run `helix-neo4j-migrate verify --full`, then `helix-neo4j-migrate finalize`.
+   If only the final uniqueness conversion blocked and Helix now matches
+   the unchanged source, go straight to this step. Each `finalize` can
+   retry a blocked unique build once.
 
 ## How Neo4j maps to Helix
 

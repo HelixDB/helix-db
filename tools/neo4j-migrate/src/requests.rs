@@ -743,6 +743,16 @@ pub fn drop_index(spec: IndexSpec) -> QueryRequest {
     .with_query_name("neo4j_migrate_drop_index")
 }
 
+/// Requeue a blocked unique build at its existing durable position.
+pub fn retry_index_operation(operation_id: &str) -> QueryRequest {
+    QueryRequest::write(
+        write_batch()
+            .var_as("op", g().retry_index_operation(operation_id))
+            .returning(["op"]),
+    )
+    .with_query_name("neo4j_migrate_retry_index")
+}
+
 /// Abort an index build. Response variable `op`.
 pub fn abort_index_operation(operation_id: &str) -> QueryRequest {
     QueryRequest::write(
