@@ -16,11 +16,42 @@ use crate::search::vector::distance::Distance;
 use crate::search::vector::hnsw::mutation::{FreshVectorBuildProof, VectorInsertContract};
 use crate::search::vector::{
     generation, MeasuredVectorTransaction, VectorBuildSession, VectorDimension,
-    VectorGenerationIdentity, VectorIndex,
+    VectorGenerationIdentity, VectorIndex, VectorIndexConfig,
 };
 
 /// Retained bytes no test graph reaches, so a session never evicts.
 const SESSION_BYTES: NonZeroU64 = NonZeroU64::new(1 << 34).unwrap();
+
+/// A stored configuration field and one change to it.
+pub(crate) type ContractFieldChange = (&'static str, fn(&mut VectorIndexConfig));
+
+/// One change to each stored configuration field other than the index name.
+///
+/// Applied to a configuration with the default parameters, each change
+/// leaves it valid and makes it another physical contract, so a site that
+/// compares stored metadata with its definition must refuse every one. The
+/// index name is left out because a metadata read refuses a foreign name
+/// before any comparison.
+pub(crate) const CONTRACT_FIELD_CHANGES: [ContractFieldChange; 10] = [
+    ("property_name", |config| {
+        config.property_name.push_str("_other")
+    }),
+    ("dimension", |config| config.dimension += 1),
+    ("m", |config| config.m -= 1),
+    ("m0", |config| config.m0 += 1),
+    ("ef_construction", |config| config.ef_construction += 1),
+    ("ml", |config| {
+        config.ml = f32::from_bits(config.ml.to_bits() + 1)
+    }),
+    ("simhash_threshold", |config| config.simhash_threshold -= 1),
+    ("sampling_ratio", |config| config.sampling_ratio /= 2.0),
+    ("adaptive_enabled", |config| {
+        config.adaptive_enabled = !config.adaptive_enabled
+    }),
+    ("adaptive_failure_prob", |config| {
+        config.adaptive_failure_prob /= 2.0
+    }),
+];
 
 /// Opens the namespace `name` hashes to as an adopted generation of
 /// `dimension` components, which keeps no SimHash directory.

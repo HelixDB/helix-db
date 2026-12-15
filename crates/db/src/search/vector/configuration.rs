@@ -184,6 +184,30 @@ mod tests {
     }
 
     #[test]
+    fn physical_contract_compares_every_stored_field() {
+        let expected = valid_config();
+        assert!(expected.clone().has_same_physical_contract(&expected));
+
+        let mut renamed = expected.clone();
+        renamed.index_name.push_str("-other");
+        assert!(!renamed.has_same_physical_contract(&expected));
+        for (field, change) in super::super::test_support::CONTRACT_FIELD_CHANGES {
+            let mut changed = expected.clone();
+            change(&mut changed);
+            assert_eq!(changed.validate(), Ok(()), "{field}");
+            assert!(!changed.has_same_physical_contract(&expected), "{field}");
+            assert!(!expected.has_same_physical_contract(&changed), "{field}");
+        }
+
+        // Floating-point fields are compared by their stored bits.
+        let mut zero = expected.clone();
+        zero.sampling_ratio = 0.0;
+        let mut negative_zero = expected;
+        negative_zero.sampling_ratio = -0.0;
+        assert!(!zero.has_same_physical_contract(&negative_zero));
+    }
+
+    #[test]
     fn valid_current_defaults_cross_the_boundary_unchanged() {
         assert_eq!(valid_config().validate(), Ok(()));
         assert_eq!(

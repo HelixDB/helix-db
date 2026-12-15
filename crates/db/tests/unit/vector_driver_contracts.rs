@@ -310,6 +310,513 @@ async fn plan_new_partition(
     .await
 }
 
+/// Plans `entity_id` out of its `previous` partitions and, with a `tenant`,
+/// into that tenant's partition of the build `operation`. Rows are read
+/// through `planning` and the watermark through `transaction`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one entity transition binds both transactions, its build, and both ends"
+)]
+async fn plan_transition(
+    planning: &DbTransaction,
+    transaction: &DbTransaction,
+    operation: &IndexOperationRecord,
+    record: &IndexRecordV2,
+    definition: &ValidatedVectorIndexDefinition,
+    entity_id: u64,
+    previous: &[TextPartition],
+    next: Option<Option<i64>>,
+) -> Result<EntityPlanOutcome> {
+    let document = next.map(|tenant| {
+        vector_document(definition, &properties([1.0, 2.0, 3.0], tenant))
+            .unwrap()
+            .unwrap()
+    });
+    plan_and_apply::<vector::distance::Euclidean>(
+        planning,
+        &VectorWriteRecorder::new(),
+        transaction,
+        &VectorPlanTarget::build(DataScope::LegacyUnscoped, operation, record)?,
+        definition,
+        Arc::new(SimHasherRegistry::default()),
+        crate::batch_reads::BatchReads::Single,
+        IndexEntityId::new(entity_id),
+        previous,
+        document.as_ref(),
+        &VectorBatchAccounting::new(
+            OperationCounters::default(),
+            SearchIndexBackfillLimits::default().batch(),
+        ),
+        &mut driver().build_cache.checkout_fresh().await,
+    )
+    .await
+}
+
+const NAMESPACE_WITHOUT_METADATA: &str = "vector physical namespace has no metadata";
+const PARTITION_WITHOUT_METADATA: &str = "vector partition has no physical metadata";
+const METADATA_OF_ANOTHER_CONTRACT: &str =
+    "physical vector metadata disagrees with canonical descriptor";
+
+/// Whether `result` is the catalog corruption `reason`.
+fn is_corruption<T>(result: &Result<T>, reason: &str) -> bool {
+    matches!(result, Err(HelixDbError::IndexCatalogCorruption(message)) if message == reason)
+}
+
+/// Proves planning an entity into or out of a tenant partition that exists
+/// refuses metadata of another contract and a partition without metadata,
+/// each with its own error, and writes nothing.
+#[tokio::test]
+async fn planning_refuses_a_partition_whose_metadata_is_not_its_contract() {
+    let db = test_db("vector-driver-planning-contract").await;
+    let scope = DataScope::LegacyUnscoped;
+    let definition = definition(Some("account_id"));
+    let ValidatedDynamicIndexDefinition::Vector(vector_definition) = &definition else {
+        unreachable!("fixture definition is vector");
+    };
+    put_source(&db, scope, 1, &properties([1.0, 2.0, 3.0], Some(7))).await;
+    let (operation_id, index_id, generation) = create_build(&db, scope, &definition, 1).await;
+    let record = read_index(&db, scope, &definition).await;
+    let operation = read_operation(&db, scope, operation_id).await;
+
+    // A partition's first entity allocates its namespace without reading it.
+    let planning = db.begin(IsolationLevel::Snapshot).unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+    assert!(matches!(
+        plan_transition(
+            &planning,
+            &transaction,
+            &operation,
+            &record,
+            vector_definition,
+            1,
+            &[],
+            Some(Some(7)),
+        )
+        .await,
+        Ok(EntityPlanOutcome::Admitted { .. })
+    ));
+    drop(planning);
+    transaction.commit().await.unwrap();
+    let [mapping] = &mapping_values(&db, scope, index_id, generation).await[..] else {
+        panic!("one tenant partition is mapped");
+    };
+    let key = metadata_key(scope, mapping.physical_index_id);
+    let partition = vector_document(vector_definition, &properties([1.0, 2.0, 3.0], Some(7)))
+        .unwrap()
+        .unwrap()
+        .partition()
+        .clone();
+    let stored = db
+        .get(&key)
+        .await
+        .unwrap()
+        .expect("the partition has metadata");
+    let metadata = || {
+        crate::encoding::v2::values::indexes::vector::metadata::decode_metadata(&stored).unwrap()
+    };
+
+    // Plans entity 2 into the partition and entity 1 out of it over
+    // `metadata`, or over no metadata row.
+    let plan_both = |metadata: Option<vector::VectorIndexMetadata>| {
+        let (db, key, operation, record, partition) = (&db, &key, &operation, &record, &partition);
+        async move {
+            let mut results = Vec::new();
+            for (entity_id, previous, next) in [
+                (2, &[][..], Some(Some(7))),
+                (1, std::slice::from_ref(partition), None),
+            ] {
+                let planning = db.begin(IsolationLevel::Snapshot).unwrap();
+                match &metadata {
+                    Some(metadata) => planning
+                        .put(
+                            key,
+                            crate::encoding::v2::values::indexes::vector::metadata::encode_metadata(
+                                metadata,
+                            )
+                            .as_slice(),
+                        )
+                        .unwrap(),
+                    None => planning.delete(key).unwrap(),
+                }
+                let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+                results.push(
+                    plan_transition(
+                        &planning,
+                        &transaction,
+                        operation,
+                        record,
+                        vector_definition,
+                        entity_id,
+                        previous,
+                        next,
+                    )
+                    .await,
+                );
+            }
+            results
+        }
+    };
+
+    for result in plan_both(Some(metadata())).await {
+        assert!(matches!(result, Ok(EntityPlanOutcome::Admitted { .. })));
+    }
+    for (field, change) in vector::test_support::CONTRACT_FIELD_CHANGES {
+        let mut changed = metadata();
+        change(&mut changed.config);
+        for result in plan_both(Some(changed)).await {
+            assert!(
+                is_corruption(&result, METADATA_OF_ANOTHER_CONTRACT),
+                "{field}: {:?}",
+                result.err()
+            );
+        }
+    }
+    let mut renamed = metadata();
+    renamed.config.index_name = "another-physical-name".to_string();
+    for result in plan_both(Some(renamed)).await {
+        assert!(matches!(
+            result,
+            Err(HelixDbError::Config(reason)) if reason.starts_with("Vector index id collision")
+        ));
+    }
+    for result in plan_both(None).await {
+        assert!(
+            is_corruption(&result, NAMESPACE_WITHOUT_METADATA),
+            "{:?}",
+            result.err()
+        );
+    }
+    db.close().await.expect("vector test database closes");
+}
+
+/// Proves a build plans into its unpartitioned namespace by creating the
+/// metadata when there is none, and refuses metadata of another contract.
+#[tokio::test]
+async fn planning_creates_or_checks_the_unpartitioned_namespace() {
+    let db = test_db("vector-driver-planning-unpartitioned").await;
+    let scope = DataScope::LegacyUnscoped;
+    let definition = definition(None);
+    let ValidatedDynamicIndexDefinition::Vector(vector_definition) = &definition else {
+        unreachable!("fixture definition is vector");
+    };
+    put_source(&db, scope, 1, &properties([1.0, 2.0, 3.0], None)).await;
+    let (operation_id, _, _) = create_build(&db, scope, &definition, 1).await;
+    let record = read_index(&db, scope, &definition).await;
+    let operation = read_operation(&db, scope, operation_id).await;
+    let IndexStateV2::Building {
+        physical:
+            PhysicalGeneration::Vector {
+                layout: VectorPhysicalLayout::Unpartitioned { physical_index_id },
+                ..
+            },
+        ..
+    } = record.state()
+    else {
+        panic!("the fixture build is unpartitioned");
+    };
+    let key = metadata_key(scope, *physical_index_id);
+    assert!(db.get(&key).await.unwrap().is_none());
+
+    let planning = db.begin(IsolationLevel::Snapshot).unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+    assert!(matches!(
+        plan_transition(
+            &planning,
+            &transaction,
+            &operation,
+            &record,
+            vector_definition,
+            1,
+            &[],
+            Some(None),
+        )
+        .await,
+        Ok(EntityPlanOutcome::Admitted { .. })
+    ));
+    drop(planning);
+    transaction.commit().await.unwrap();
+    let stored = db
+        .get(&key)
+        .await
+        .unwrap()
+        .expect("the build created metadata");
+    let metadata =
+        crate::encoding::v2::values::indexes::vector::metadata::decode_metadata(&stored).unwrap();
+    assert_eq!(metadata.count, 1);
+
+    for (field, change) in vector::test_support::CONTRACT_FIELD_CHANGES {
+        let mut changed = metadata.clone();
+        change(&mut changed.config);
+        let planning = db.begin(IsolationLevel::Snapshot).unwrap();
+        planning
+            .put(
+                &key,
+                crate::encoding::v2::values::indexes::vector::metadata::encode_metadata(&changed)
+                    .as_slice(),
+            )
+            .unwrap();
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+        let result = plan_transition(
+            &planning,
+            &transaction,
+            &operation,
+            &record,
+            vector_definition,
+            2,
+            &[],
+            Some(None),
+        )
+        .await;
+        assert!(
+            is_corruption(&result, METADATA_OF_ANOTHER_CONTRACT),
+            "{field}: {:?}",
+            result.err()
+        );
+    }
+
+    // A build whose unpartitioned metadata is gone creates it again.
+    let planning = db.begin(IsolationLevel::Snapshot).unwrap();
+    planning.delete(&key).unwrap();
+    let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+    assert!(matches!(
+        plan_transition(
+            &planning,
+            &transaction,
+            &operation,
+            &record,
+            vector_definition,
+            2,
+            &[],
+            Some(None),
+        )
+        .await,
+        Ok(EntityPlanOutcome::Admitted { .. })
+    ));
+    let recreated = crate::encoding::v2::values::indexes::vector::metadata::decode_metadata(
+        &transaction
+            .get(&key)
+            .await
+            .unwrap()
+            .expect("metadata is staged again"),
+    )
+    .unwrap();
+    assert_eq!((recreated.count, recreated.entry_point), (1, Some(2)));
+    db.close().await.expect("vector test database closes");
+}
+
+/// Proves descriptor validation opens every namespace it meets: a mapped
+/// partition must hold metadata of the build's contract, and the
+/// unpartitioned namespace is created when no entity created it.
+#[tokio::test]
+async fn descriptor_validation_proves_each_namespace_contract() {
+    let scope = DataScope::LegacyUnscoped;
+    let limits = SearchIndexBackfillLimits::default().batch();
+
+    // A tenant partition the scan created.
+    let db = test_db("vector-driver-validation-contract").await;
+    let definition = definition(Some("account_id"));
+    put_source(&db, scope, 0, &properties([1.0, 2.0, 3.0], Some(10))).await;
+    let (build_id, index_id, generation) = create_build(&db, scope, &definition, 0).await;
+    let driver = driver();
+    let mut claim_sequence = 1;
+    assert_eq!(
+        drive_one(&db, &driver, build_id, &mut claim_sequence, limits).await,
+        CommittedOperationStep::Progressed
+    );
+    let operation = read_operation(&db, scope, build_id).await;
+    let record = read_index(&db, scope, &definition).await;
+    let [mapping] = &mapping_values(&db, scope, index_id, generation).await[..] else {
+        panic!("one tenant partition is mapped");
+    };
+    let key = metadata_key(scope, mapping.physical_index_id);
+    let stored = db
+        .get(&key)
+        .await
+        .unwrap()
+        .expect("the partition has metadata");
+    let metadata = || {
+        crate::encoding::v2::values::indexes::vector::metadata::decode_metadata(&stored).unwrap()
+    };
+    let validate = |metadata: Option<vector::VectorIndexMetadata>| {
+        let (db, key, operation, record, definition) =
+            (&db, &key, &operation, &record, &definition);
+        async move {
+            let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+            match &metadata {
+                Some(metadata) => transaction
+                    .put(
+                        key,
+                        crate::encoding::v2::values::indexes::vector::metadata::encode_metadata(
+                            metadata,
+                        )
+                        .as_slice(),
+                    )
+                    .unwrap(),
+                None => transaction.delete(key).unwrap(),
+            }
+            validation_result(
+                db,
+                &transaction,
+                operation,
+                record,
+                definition,
+                None,
+                limits,
+            )
+            .await
+        }
+    };
+    assert!(validate(Some(metadata())).await.is_ok());
+    for (field, change) in vector::test_support::CONTRACT_FIELD_CHANGES {
+        let mut changed = metadata();
+        change(&mut changed.config);
+        let result = validate(Some(changed)).await;
+        assert!(
+            is_corruption(&result, METADATA_OF_ANOTHER_CONTRACT),
+            "{field}: {:?}",
+            result.err()
+        );
+    }
+    let mut renamed = metadata();
+    renamed.config.index_name = "another-physical-name".to_string();
+    assert!(matches!(
+        validate(Some(renamed)).await,
+        Err(HelixDbError::Config(reason)) if reason.starts_with("Vector index id collision")
+    ));
+    let result = validate(None).await;
+    assert!(
+        is_corruption(&result, PARTITION_WITHOUT_METADATA),
+        "{:?}",
+        result.err()
+    );
+    db.close().await.expect("vector test database closes");
+
+    // An unpartitioned build that scanned no entity.
+    let db = test_db("vector-driver-validation-unpartitioned-contract").await;
+    let definition = self::definition(None);
+    let ValidatedDynamicIndexDefinition::Vector(vector_definition) = &definition else {
+        unreachable!("fixture definition is vector");
+    };
+    let (build_id, _, _) = create_build(&db, scope, &definition, 0).await;
+    let operation = read_operation(&db, scope, build_id).await;
+    let record = read_index(&db, scope, &definition).await;
+    let IndexStateV2::Building {
+        physical:
+            PhysicalGeneration::Vector {
+                layout: VectorPhysicalLayout::Unpartitioned { physical_index_id },
+                ..
+            },
+        ..
+    } = record.state()
+    else {
+        panic!("the fixture build is unpartitioned");
+    };
+    let key = metadata_key(scope, *physical_index_id);
+    let handle = ValidatedVectorBuildGenerationHandle::try_from_building::<
+        vector::distance::Euclidean,
+    >(scope, &record, build_id, *physical_index_id)
+    .unwrap();
+    let expected = VectorIndexConfig::from_v2_definition(
+        vector_definition,
+        handle.generation().physical_name(),
+    );
+    let activates = |result: &Result<IndexOperationStepResult>, output_operations: u64| {
+        matches!(
+            result,
+            Ok(IndexOperationStepResult::Progressed(
+                IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(
+                    VectorBuildStage::Activate(NoCursorProgress { counters })
+                ))
+            )) if counters.output_operations == output_operations
+        )
+    };
+
+    // No metadata: the step creates it, as an empty graph of the contract.
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    let result = validation_result(
+        &db,
+        &transaction,
+        &operation,
+        &record,
+        &definition,
+        None,
+        limits,
+    )
+    .await;
+    assert!(activates(&result, 1), "{:?}", result.err());
+    let created = crate::encoding::v2::values::indexes::vector::metadata::decode_metadata(
+        &transaction
+            .get(&key)
+            .await
+            .unwrap()
+            .expect("metadata is staged"),
+    )
+    .unwrap();
+    assert_eq!(
+        (created.count, created.entry_point, created.max_layer),
+        (0, None, 0)
+    );
+    assert_eq!(
+        crate::encoding::v2::values::indexes::vector::metadata::encode_metadata(&created)
+            .as_slice(),
+        crate::encoding::v2::values::indexes::vector::metadata::encode_metadata(
+            &vector::VectorIndexMetadata::new(expected.clone())
+        )
+        .as_slice()
+    );
+    drop(transaction);
+
+    // Metadata of the contract: the step writes nothing.
+    let stage = |config: VectorIndexConfig| {
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+        transaction
+            .put(
+                &key,
+                crate::encoding::v2::values::indexes::vector::metadata::encode_metadata(
+                    &vector::VectorIndexMetadata::new(config),
+                )
+                .as_slice(),
+            )
+            .unwrap();
+        transaction
+    };
+    let transaction = stage(expected.clone());
+    let result = validation_result(
+        &db,
+        &transaction,
+        &operation,
+        &record,
+        &definition,
+        None,
+        limits,
+    )
+    .await;
+    assert!(activates(&result, 0), "{:?}", result.err());
+    drop(transaction);
+
+    for (field, change) in vector::test_support::CONTRACT_FIELD_CHANGES {
+        let mut changed = expected.clone();
+        change(&mut changed);
+        let transaction = stage(changed);
+        let result = validation_result(
+            &db,
+            &transaction,
+            &operation,
+            &record,
+            &definition,
+            None,
+            limits,
+        )
+        .await;
+        assert!(
+            is_corruption(&result, METADATA_OF_ANOTHER_CONTRACT),
+            "{field}: {:?}",
+            result.err()
+        );
+    }
+    db.close().await.expect("vector test database closes");
+}
+
 /// Proves partition mappings remain the cleanup cursor until their entire
 /// physical namespace is gone, including one-row batch restarts.
 #[tokio::test]

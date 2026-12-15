@@ -1128,6 +1128,319 @@ mod tests {
         ));
     }
 
+    /// Commits a two-component Cosine namespace under `physical_name` that
+    /// holds entity 7, and returns its generation and metadata key.
+    async fn stored_vector_generation(
+        writer: &HelixDB,
+        physical_name: &str,
+        index_id: u64,
+    ) -> (ValidatedVectorGenerationHandle, Bytes) {
+        let identity = VectorGenerationIdentity::try_new(
+            DataScope::LegacyUnscoped,
+            index_id,
+            physical_name.to_string(),
+            crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(physical_name),
+            NonZeroU64::MIN,
+            1,
+            crate::index_lifecycle::IndexElementKind::Node,
+            VectorDimension::try_new(2).unwrap(),
+        )
+        .unwrap();
+        let generation = ValidatedVectorGenerationHandle::create_current::<
+            crate::search::vector::distance::Cosine,
+        >(identity)
+        .unwrap();
+        let index = crate::search::vector::test_support::index::<
+            crate::search::vector::distance::Cosine,
+        >(physical_name, 2);
+        let transaction = writer
+            .inner_db()
+            .begin(slatedb::IsolationLevel::Snapshot)
+            .unwrap();
+        let write = crate::search::vector::MeasuredVectorTransaction::new(&transaction);
+        index
+            .stage_create(
+                &write,
+                crate::search::vector::VectorIndexConfig::from_v2_definition(
+                    generation.definition(),
+                    physical_name,
+                ),
+            )
+            .await
+            .unwrap();
+        crate::search::vector::test_support::upsert(&index, &write, 7, &[1.0, 0.0], None)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        let metadata_key = crate::encoding::v2::keys::DataKey::Data {
+            scope: DataScope::LegacyUnscoped,
+            kind: crate::encoding::v2::keys::DataKeyKind::Vector(
+                crate::encoding::v2::keys::indexes::vector::VectorKey::IndexMetadata(
+                    crate::encoding::v2::keys::indexes::vector::VectorIndexMetadataKey::new(
+                        generation.physical_index_id(),
+                    ),
+                ),
+            ),
+        }
+        .to_bytes();
+        (generation, metadata_key)
+    }
+
+    /// Runs the unrestricted search and the search restricted to `candidates`.
+    async fn search_both_ways(
+        writer: &HelixDB,
+        generation: &ValidatedVectorGenerationHandle,
+        query: &[f32],
+        k: usize,
+        candidates: &RestrictedVectorCandidates,
+    ) -> [Result<Vec<search::vector::SearchResult>>; 2] {
+        let context = ExecutionContext::new(writer, ParamBindings::default());
+        let resolved = resolved_vector_generation(generation.clone());
+        [
+            context
+                .search_vector_index::<crate::search::vector::distance::Cosine>(
+                    query,
+                    k,
+                    VectorSearchAuthority::Managed(&resolved),
+                )
+                .await,
+            context
+                .search_vector_index_restricted::<crate::search::vector::distance::Cosine>(
+                    query,
+                    k,
+                    VectorSearchAuthority::Managed(&resolved),
+                    candidates,
+                )
+                .await,
+        ]
+    }
+
+    const MISSING_METADATA: &str = "managed vector ownership references missing physical metadata";
+    const CONTRACT_MISMATCH: &str =
+        "managed vector descriptor and physical metadata contract mismatch";
+
+    #[tokio::test]
+    async fn managed_vector_search_rejects_each_changed_contract_field() {
+        let object_store: Arc<dyn slatedb::object_store::ObjectStore> = Arc::new(InMemory::new());
+        let writer = HelixDB::open_with_object_store_for_tests(
+            "search-storage-contract-fields",
+            object_store,
+        )
+        .await
+        .unwrap();
+        let physical_name = "contract-fields-physical";
+        let (generation, metadata_key) =
+            stored_vector_generation(&writer, physical_name, 0x61).await;
+        let stored = writer.inner_db().get(&metadata_key).await.unwrap().unwrap();
+        let metadata = || {
+            crate::encoding::v2::values::indexes::vector::metadata::decode_metadata(&stored)
+                .unwrap()
+        };
+        let candidates = RestrictedVectorCandidates::from_ids([7]).unwrap();
+        for result in search_both_ways(&writer, &generation, &[1.0, 0.0], 1, &candidates).await {
+            assert_eq!(result.unwrap()[0].entity_id(), 7);
+        }
+
+        for (field, change) in crate::search::vector::test_support::CONTRACT_FIELD_CHANGES {
+            let mut changed = metadata();
+            change(&mut changed.config);
+            writer
+                .inner_db()
+                .put(
+                    &metadata_key,
+                    crate::encoding::v2::values::indexes::vector::metadata::encode_metadata(
+                        &changed,
+                    )
+                    .as_slice(),
+                )
+                .await
+                .unwrap();
+            for result in search_both_ways(&writer, &generation, &[1.0, 0.0], 1, &candidates).await
+            {
+                assert!(
+                    matches!(
+                        &result,
+                        Err(HelixDbError::InvariantViolation(message))
+                            if message == CONTRACT_MISMATCH
+                    ),
+                    "{field}: {result:?}"
+                );
+            }
+        }
+
+        // A row that names another index is refused by the metadata read,
+        // before its contract is compared.
+        let mut renamed = metadata();
+        renamed.config.index_name = "another-physical-name".to_string();
+        writer
+            .inner_db()
+            .put(
+                &metadata_key,
+                crate::encoding::v2::values::indexes::vector::metadata::encode_metadata(&renamed)
+                    .as_slice(),
+            )
+            .await
+            .unwrap();
+        for result in search_both_ways(&writer, &generation, &[1.0, 0.0], 1, &candidates).await {
+            assert!(
+                matches!(
+                    &result,
+                    Err(HelixDbError::Config(message))
+                        if message == "Vector index id collision: requested \
+                            'contract-fields-physical', stored 'another-physical-name'"
+                ),
+                "{result:?}"
+            );
+        }
+
+        // A row whose graph state contradicts itself is refused the same way.
+        let mut contradictory = metadata();
+        contradictory.entry_point = None;
+        contradictory.max_layer = 1;
+        writer
+            .inner_db()
+            .put(
+                &metadata_key,
+                crate::encoding::v2::values::indexes::vector::metadata::encode_metadata(
+                    &contradictory,
+                )
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        for result in search_both_ways(&writer, &generation, &[1.0, 0.0], 1, &candidates).await {
+            assert!(
+                matches!(
+                    &result,
+                    Err(HelixDbError::InvalidVectorConfig(
+                        crate::search::vector::VectorConfigError::MissingEntryPointForPopulatedLayer {
+                            max_layer: 1
+                        }
+                    ))
+                ),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_vector_search_checks_metadata_before_its_arguments() {
+        let object_store: Arc<dyn slatedb::object_store::ObjectStore> = Arc::new(InMemory::new());
+        let writer = HelixDB::open_with_object_store_for_tests(
+            "search-storage-metadata-precedence",
+            object_store,
+        )
+        .await
+        .unwrap();
+        let (generation, metadata_key) =
+            stored_vector_generation(&writer, "metadata-precedence-physical", 0x62).await;
+        let stored = writer.inner_db().get(&metadata_key).await.unwrap().unwrap();
+        let present = RestrictedVectorCandidates::from_ids([7]).unwrap();
+        let none = RestrictedVectorCandidates::from_ids([]).unwrap();
+
+        // With sound metadata each argument is refused for its own reason,
+        // and an empty candidate set finds nothing.
+        for result in search_both_ways(&writer, &generation, &[1.0, 0.0], 0, &present).await {
+            assert!(
+                matches!(&result, Err(HelixDbError::InvalidVectorConfig(_))),
+                "{result:?}"
+            );
+        }
+        for result in search_both_ways(&writer, &generation, &[1.0], 1, &present).await {
+            assert!(
+                matches!(
+                    &result,
+                    Err(HelixDbError::InvalidVector(
+                        crate::search::vector::VectorValidationError::DimensionMismatch(
+                            crate::search::vector::VectorDimensionMismatch {
+                                expected: 2,
+                                actual: 1
+                            }
+                        )
+                    ))
+                ),
+                "{result:?}"
+            );
+        }
+        let [unrestricted, restricted] =
+            search_both_ways(&writer, &generation, &[1.0], 1, &none).await;
+        assert!(matches!(unrestricted, Err(HelixDbError::InvalidVector(_))));
+        assert!(restricted.unwrap().is_empty());
+
+        // Metadata of another contract wins over every argument error and
+        // over the empty candidate set.
+        let mut changed =
+            crate::encoding::v2::values::indexes::vector::metadata::decode_metadata(&stored)
+                .unwrap();
+        changed.config.m0 += 1;
+        writer
+            .inner_db()
+            .put(
+                &metadata_key,
+                crate::encoding::v2::values::indexes::vector::metadata::encode_metadata(&changed)
+                    .as_slice(),
+            )
+            .await
+            .unwrap();
+        for (query, k, candidates) in [
+            (&[1.0, 0.0][..], 0, &present),
+            (&[1.0][..], 1, &present),
+            (&[1.0, 0.0][..], 1, &none),
+        ] {
+            for result in search_both_ways(&writer, &generation, query, k, candidates).await {
+                assert!(
+                    matches!(
+                        &result,
+                        Err(HelixDbError::InvariantViolation(message))
+                            if message == CONTRACT_MISMATCH
+                    ),
+                    "{result:?}"
+                );
+            }
+        }
+
+        // So does missing metadata.
+        writer.inner_db().delete(&metadata_key).await.unwrap();
+        for (query, k, candidates) in [
+            (&[1.0, 0.0][..], 1, &present),
+            (&[1.0, 0.0][..], 0, &present),
+            (&[1.0][..], 1, &present),
+            (&[1.0, 0.0][..], 1, &none),
+        ] {
+            for result in search_both_ways(&writer, &generation, query, k, candidates).await {
+                assert!(
+                    matches!(
+                        &result,
+                        Err(HelixDbError::InvariantViolation(message))
+                            if message == MISSING_METADATA
+                    ),
+                    "{result:?}"
+                );
+            }
+        }
+
+        // An index that holds nothing answers every well-formed search with
+        // no result.
+        let empty = crate::search::vector::VectorIndexMetadata::new(
+            crate::search::vector::VectorIndexConfig::from_v2_definition(
+                generation.definition(),
+                generation.physical_name(),
+            ),
+        );
+        writer
+            .inner_db()
+            .put(
+                &metadata_key,
+                crate::encoding::v2::values::indexes::vector::metadata::encode_metadata(&empty)
+                    .as_slice(),
+            )
+            .await
+            .unwrap();
+        for result in search_both_ways(&writer, &generation, &[1.0, 0.0], 1, &present).await {
+            assert!(result.unwrap().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn managed_vector_search_covers_direct_writer_and_reader_views() {
         let token = crate::ProcessLocalDatabaseToken::new("search-storage-direct-vector-views")
