@@ -2741,10 +2741,7 @@ async fn step_scan<D: Distance>(
     scan: &bulk::ScanStep<'_>,
     build_cache: &VectorBuildCache,
     bulk: &bulk::BulkBuilds,
-) -> Result<VectorStepResult>
-where
-    bulk::LinkedGraph: From<Box<vector::BulkGraph<D>>>,
-{
+) -> Result<VectorStepResult> {
     let (progress, counters) = match bulk.scan_step::<D>(scan).await? {
         bulk::ScanOutcome::Bulk(step) => return Ok(*step),
         bulk::ScanOutcome::Serial { progress, counters } => (progress, counters),
@@ -2820,10 +2817,7 @@ async fn step_build<D: Distance>(
     batch_reads: crate::batch_reads::BatchReads,
     build_cache: &VectorBuildCache,
     bulk: &bulk::BulkBuilds,
-) -> Result<VectorStepResult>
-where
-    bulk::LinkedGraph: From<Box<vector::BulkGraph<D>>>,
-{
+) -> Result<VectorStepResult> {
     let scan_step = |stored| bulk::ScanStep {
         db,
         transaction,

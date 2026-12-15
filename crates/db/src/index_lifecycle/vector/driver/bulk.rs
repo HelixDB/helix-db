@@ -1279,12 +1279,15 @@ fn scan_from_start(progress: &SourceScanProgress) -> SourceScanProgress {
     }
 }
 
-/// A linked graph of any metric an index is built for.
-pub(super) enum LinkedGraph {
-    Cosine(Box<BulkGraph<distance::Cosine>>),
-    Euclidean(Box<BulkGraph<distance::Euclidean>>),
-    Manhattan(Box<BulkGraph<distance::Manhattan>>),
+/// Names the boxed linked graph of each distance kernel.
+struct BoxedBulkGraph;
+
+impl distance::DistanceFamily for BoxedBulkGraph {
+    type Of<D: Distance> = Box<BulkGraph<D>>;
 }
+
+/// A linked graph of whichever distance kernel its index is built for.
+type LinkedGraph = distance::AnyDistance<BoxedBulkGraph>;
 
 impl LinkedGraph {
     /// Nodes the graph was linked with.
@@ -1294,24 +1297,6 @@ impl LinkedGraph {
             Self::Euclidean(graph) => graph.len(),
             Self::Manhattan(graph) => graph.len(),
         }
-    }
-}
-
-impl From<Box<BulkGraph<distance::Cosine>>> for LinkedGraph {
-    fn from(graph: Box<BulkGraph<distance::Cosine>>) -> Self {
-        Self::Cosine(graph)
-    }
-}
-
-impl From<Box<BulkGraph<distance::Euclidean>>> for LinkedGraph {
-    fn from(graph: Box<BulkGraph<distance::Euclidean>>) -> Self {
-        Self::Euclidean(graph)
-    }
-}
-
-impl From<Box<BulkGraph<distance::Manhattan>>> for LinkedGraph {
-    fn from(graph: Box<BulkGraph<distance::Manhattan>>) -> Self {
-        Self::Manhattan(graph)
     }
 }
 
@@ -1785,10 +1770,7 @@ impl BulkBuilds {
     /// reports a transient failure, the build deletes what is stored and
     /// returns to the serial stage, and the failure is returned from there
     /// (see "Blocked builds" in the module documentation).
-    pub(super) async fn scan_step<D: Distance>(&self, step: &ScanStep<'_>) -> Result<ScanOutcome>
-    where
-        LinkedGraph: From<Box<BulkGraph<D>>>,
-    {
+    pub(super) async fn scan_step<D: Distance>(&self, step: &ScanStep<'_>) -> Result<ScanOutcome> {
         let operation_id = step.operation.operation_id();
         // A step is when builds hold most: the ledger looks at the process.
         self.memory.observe();
@@ -1822,10 +1804,7 @@ impl BulkBuilds {
         &self,
         step: &ScanStep<'_>,
         state: &mut BuildState,
-    ) -> Result<Stepped>
-    where
-        LinkedGraph: From<Box<BulkGraph<D>>>,
-    {
+    ) -> Result<Stepped> {
         let operation_id = step.operation.operation_id();
         let ran = |result: VectorStepResult| Ok(Stepped::Ran(ScanOutcome::Bulk(Box::new(result))));
         'steps: loop {
@@ -2137,28 +2116,19 @@ impl BulkBuilds {
                         break 'writing self
                             .give_up(step, VectorSerialBuildReason::TooManyRowsChanged);
                     }
-                    let GraphSlot::Whole(graph) =
+                    let GraphSlot::Whole(mut graph) =
                         std::mem::replace(&mut writing.graph, GraphSlot::Taken)
                     else {
                         // An unlink stopped part-way: the stored rows are
                         // discarded.
                         break 'writing Ok(BuildState::Undecided);
                     };
-                    // The graph's own metric picks the distance, so no step
+                    // The graph's own kernel picks the distance, so no step
                     // can read it as another's.
-                    let (graph, stepped) = match graph {
-                        LinkedGraph::Cosine(mut graph) => {
-                            let stepped = self.write(step, &mut graph, writing).await;
-                            (LinkedGraph::Cosine(graph), stepped)
-                        }
-                        LinkedGraph::Euclidean(mut graph) => {
-                            let stepped = self.write(step, &mut graph, writing).await;
-                            (LinkedGraph::Euclidean(graph), stepped)
-                        }
-                        LinkedGraph::Manhattan(mut graph) => {
-                            let stepped = self.write(step, &mut graph, writing).await;
-                            (LinkedGraph::Manhattan(graph), stepped)
-                        }
+                    let stepped = match &mut graph {
+                        LinkedGraph::Cosine(graph) => self.write(step, graph, writing).await,
+                        LinkedGraph::Euclidean(graph) => self.write(step, graph, writing).await,
+                        LinkedGraph::Manhattan(graph) => self.write(step, graph, writing).await,
                     };
                     match stepped {
                         // The graph is gone with the failure.
@@ -2635,10 +2605,7 @@ impl BulkBuilds {
         physical_index_id: VectorPhysicalIndexId,
         probed: &mut bool,
         held: &mut Held,
-    ) -> Result<Begun>
-    where
-        LinkedGraph: From<Box<BulkGraph<D>>>,
-    {
+    ) -> Result<Begun> {
         let operation_id = step.operation.operation_id();
         if self.tuning.memory() == VectorBulkBuildMemory::Off {
             return Ok(match step.stored {
@@ -3443,10 +3410,7 @@ async fn prepare<D: Distance>(
     turn: Turn,
     cancelled: Arc<AtomicBool>,
     progress: Arc<PreparationProgress>,
-) -> Result<Prepared>
-where
-    LinkedGraph: From<Box<BulkGraph<D>>>,
-{
+) -> Result<Prepared> {
     let started = Instant::now();
     let Reserved {
         mut reservation,
@@ -3577,7 +3541,7 @@ where
                 "bulk vector build linked its graph"
             );
             Ok(Prepared::Linked {
-                graph: LinkedGraph::from(graph),
+                graph: LinkedGraph::new::<D>(graph),
                 reservation,
                 write_ahead,
             })
