@@ -111,7 +111,7 @@ use crate::encoding::v2::values::indexes::vector as vector_values;
 use crate::encoding::NodeId;
 
 pub use crate::vector_model::parameters;
-pub use crate::vector_model::VectorDistanceMetric;
+pub use crate::vector_model::{VectorDistanceMetric, VectorItemDecodeError};
 pub(crate) use access::read::{ValidatedVectorReadIndex, VectorReadVisibility};
 #[cfg(feature = "bench-internals")]
 pub(crate) use benchmarks::{
@@ -783,72 +783,6 @@ pub(crate) fn decode_item<D: Distance>(
         header: item.header,
         vector: std::borrow::Cow::Owned(item.vector.into_owned()),
     })
-}
-
-/// Why current-format vector item bytes could not be bound to an index.
-///
-/// These errors describe corruption or a semantic mismatch between stored row
-/// bytes and validated index metadata. They are separate from the rkyv metadata
-/// codec because vector item rows use their existing header-plus-payload layout.
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-pub enum VectorItemDecodeError {
-    /// The row ended before its metric-specific header was complete.
-    #[error("vector item header too short: expected {expected} bytes, got {actual}")]
-    HeaderTooShort {
-        /// Header size required by the bound metric.
-        expected: usize,
-        /// Bytes available in the row.
-        actual: usize,
-    },
-    /// The payload bytes do not hold whole `f32` components.
-    #[error("invalid vector item payload: {0}")]
-    InvalidPayload(String),
-    /// The decoded vector is outside its index's metric and dimension domain.
-    #[error(fmt = fmt_stored_vector_rejection)]
-    InvalidVector(#[from] VectorValidationError),
-    /// The stored header was not the canonical header for the payload and metric.
-    #[error("vector item header does not match its payload and bound metric semantic")]
-    HeaderMismatch,
-}
-
-/// Words a validation failure the way a stored row reports it.
-///
-/// Stored rows had these messages before they shared
-/// [`VectorValidationError`] with requests, and clients read them after
-/// `Invalid vector item: `, so they stay apart from the request wording.
-fn fmt_stored_vector_rejection(
-    rejection: &VectorValidationError,
-    formatter: &mut std::fmt::Formatter<'_>,
-) -> std::fmt::Result {
-    match rejection {
-        VectorValidationError::DimensionMismatch(VectorDimensionMismatch { expected, actual }) => {
-            write!(
-                formatter,
-                "vector item dimension mismatch: expected {expected}, got {actual}"
-            )
-        }
-        VectorValidationError::NonFiniteComponent { index } => {
-            write!(formatter, "vector item component {index} is not finite")
-        }
-        VectorValidationError::ZeroNormCosineVector => {
-            formatter.write_str("cosine vector item norm must be non-zero")
-        }
-        VectorValidationError::ComponentMagnitudeExceeded {
-            metric,
-            dimension,
-            component_index,
-            observed_magnitude,
-            inclusive_maximum,
-        } => write!(
-            formatter,
-            "{metric:?} vector item dimension {dimension} component {component_index} magnitude {observed_magnitude} exceeds inclusive maximum {inclusive_maximum}"
-        ),
-        // Differs from a request, which reports a storage invariant failure
-        // and keeps the cause.
-        VectorValidationError::MagnitudeDomain(_) => {
-            formatter.write_str("vector item dimension arithmetic overflow")
-        }
-    }
 }
 
 #[cfg(test)]

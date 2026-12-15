@@ -10,10 +10,10 @@ use std::num::NonZeroUsize;
 
 use super::{
     CollisionThreshold, Connections, ConstructionBeamWidth, FailureProbability, Layer0Connections,
-    LayerMultiplier, UnitInterval, VectorDimension, VectorDimensionError, VectorIndexConfig,
-    VectorIndexMetadata, VectorParameterError,
+    LayerMultiplier, UnitInterval, VectorDimension, VectorIndexConfig, VectorIndexMetadata,
 };
 use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS;
+pub use crate::vector_model::VectorConfigError;
 
 impl VectorIndexConfig {
     /// Projects a validated V2 definition without legacy runtime clamping.
@@ -124,31 +124,9 @@ impl VectorIndexMetadata {
     }
 }
 
-/// Invalid vector index configuration decoded from or destined for the current DTO.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum VectorConfigError {
-    /// Index identity is empty or whitespace-only.
-    #[error("vector index name must not be empty")]
-    EmptyIndexName,
-    /// Indexed property identity is empty or whitespace-only.
-    #[error("vector property name must not be empty")]
-    EmptyPropertyName,
-    /// Dimension validation failed.
-    #[error(transparent)]
-    Dimension(#[from] VectorDimensionError),
-    /// Numeric parameter validation failed.
-    #[error(transparent)]
-    Parameter(#[from] VectorParameterError),
-    /// Metadata claims populated upper layers without an entry point.
-    #[error("vector metadata has max layer {max_layer} but no entry point")]
-    MissingEntryPointForPopulatedLayer {
-        /// Contradictory maximum layer decoded from metadata.
-        max_layer: u16,
-    },
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::{VectorDimensionError, VectorParameterError};
     use super::*;
 
     fn valid_config() -> VectorIndexConfig {

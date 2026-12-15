@@ -6,8 +6,12 @@
 //! under its public path.
 
 mod dimension;
+mod error;
 mod metric;
 pub mod parameters;
 
 pub use dimension::{VectorDimension, VectorDimensionError, VectorDimensionMismatch};
+pub use error::{
+    VectorConfigError, VectorItemDecodeError, VectorMagnitudeDomainError, VectorValidationError,
+};
 pub use metric::VectorDistanceMetric;
