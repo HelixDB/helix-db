@@ -234,11 +234,10 @@ async fn try_run(
         .finish(plan.root(), &exec::ExecutableReturns::None)?
         .last
         .expect("root result");
-    // Every depth-first chain was dropped with its region, freeing its levels.
-    assert_eq!(
-        ctx.depth_first_levels
-            .load(std::sync::atomic::Ordering::Relaxed),
-        0
+    // Every repeat was dropped with its region, freeing the stream.
+    assert!(
+        !ctx.streaming_repeat
+            .load(std::sync::atomic::Ordering::Relaxed)
     );
     Ok((value, ctx.pull_work.snapshot().expansion_parents))
 }
@@ -1033,18 +1032,21 @@ async fn repeat_chains_depth_first_up_to_64_levels() {
     db.close().await.unwrap();
 }
 
-/// Pulled repeats compose: a chain fed by another keeps that chain's levels
-/// live, and its rows carry that chain's paths, so the live chains of a
-/// request share 64 levels. In order, each repeat chains depth first when
-/// its levels still fit, and runs level by level otherwise. On two nodes
-/// that each link to both, with a first-per-element frontier, under
-/// `limit(1)` or `exists()`, a chain of `k` levels expands `k` parents.
-/// Level by level, a repeat drains its input, so each chain before it runs
-/// whole: `2k - 1` parents from the one input row, `2k` from a chain's two
-/// rows, and a level-by-level repeat last stops after its last level's
-/// first parent, `2k - 1` from two rows.
+/// Pulled repeats compose: a repeat that pulls its input in batches keeps
+/// the repeats before it live, so one live repeat of a request at a time
+/// streams its input, the last of a chain, as it is pulled first. On two
+/// nodes that each link to both, with a first-per-element frontier, under
+/// `limit(1)` or `exists()`: the last repeat, chained depth first over `k`
+/// levels, expands `k` parents. Each repeat before it runs level by level
+/// and drains its input, so the repeats before that one run whole: `2k - 1`
+/// parents from the one input row, `2k` from a repeat's two rows. The one
+/// just before the last streams its last level to it, so it stops after
+/// that level's first parent: `2k - 2` from one row, `2k - 1` from two. A
+/// last repeat of more than 64 levels runs level by level and streams its
+/// input over its first level, which it reads whole: the repeat before it
+/// runs whole, and the last stops after its last level's first parent.
 #[tokio::test]
-async fn chained_repeats_share_64_depth_first_levels() {
+async fn one_repeat_at_a_time_streams_its_input() {
     let graph = Graph {
         name: "chained-depth-first",
         names: vec!["other"; 2],
@@ -1058,21 +1060,18 @@ async fn chained_repeats_share_64_depth_first_levels() {
         projection: ir::ProjectionPlan::Exists,
     };
     let eager = exec::ExecProgram::default();
-    let cases: [(&[usize], usize); 6] = [
-        // Both chain: 32 + 32 levels fit.
-        (&[32, 32], 64),
-        (&[20, 20, 20], 60),
-        // The first takes all 64 levels: it runs whole, 127, and the
-        // second level by level, 3.
-        (&[64, 2], 127 + 3),
-        // 2 + 64 levels do not fit: 3, then 127.
-        (&[2, 64], 3 + 127),
-        // The third does not fit: 59, 60, then 59.
-        (&[30, 30, 30], 59 + 60 + 59),
-        // Twenty 64-level repeats: one chain, then level by level, 127,
-        // 18 * 128, then 127, where twenty chains would hold 1280 live
-        // levels with paths up to 1280 elements long.
-        (&[64; 20], 127 + 18 * 128 + 127),
+    let cases: [(&[usize], usize); 8] = [
+        (&[32], 32),
+        (&[32, 32], 62 + 32),
+        (&[20, 20, 20], 39 + 39 + 20),
+        (&[64, 2], 126 + 2),
+        (&[2, 64], 2 + 64),
+        (&[65, 2], 128 + 2),
+        (&[2, 65], 3 + 129),
+        // Twenty 64-level repeats: 127, 17 * 128, 127 then 64, where twenty
+        // chains would hold 1280 live levels with paths up to 1280
+        // elements long.
+        (&[64; 20], 127 + 17 * 128 + 127 + 64),
     ];
     for (chain, expected_parents) in cases {
         for consumer in [limit(1), exists.clone()] {
@@ -1094,10 +1093,83 @@ async fn chained_repeats_share_64_depth_first_levels() {
             );
             let (expected, _) = run(&db, &plan, &eager, &input).await;
             let (value, parents) = run(&db, &plan, plan.execution_program(), &input).await;
-            assert_eq!(value, expected, "{} {consumer:?}", chain.len());
-            assert_eq!(parents, expected_parents, "{} {consumer:?}", chain.len());
+            assert_eq!(value, expected, "{chain:?} {consumer:?}");
+            assert_eq!(parents, expected_parents, "{chain:?} {consumer:?}");
         }
     }
+    db.close().await.unwrap();
+}
+
+/// Chained single-level repeats over a ring stream one at a time: each
+/// `times(1)` is its own last level, so each would stream its input, and
+/// all of them would stay live, each holding a batch whose rows carry the
+/// paths of the repeats before it. A `limit` past the ring reads every node
+/// once, one hop per repeat on; under `limit(1)` the last repeat
+/// streams, the one before it streams its level to it, and every repeat
+/// before those runs whole: `(N - 2) * R + 2` parents, where streaming all
+/// would expand one parent per repeat.
+#[tokio::test]
+async fn chained_single_level_repeats_stream_one_at_a_time() {
+    const RING: usize = 256;
+    const REPEATS: usize = 300;
+    let graph = Graph {
+        name: "chained-single-levels",
+        names: vec!["other"; RING],
+        edges: (0..RING).map(|node| (node, (node + 1) % RING)).collect(),
+        input: (0..RING).collect(),
+    };
+    let (db, nodes) = open(&graph).await;
+    let body = child(vec![context_source(), expand()]);
+    let eager = exec::ExecProgram::default();
+    let chained = |consumer: exec::ExecOp| {
+        linear(
+            std::iter::once(source())
+                .chain((0..REPEATS).map(|_| {
+                    repeat(
+                        &body,
+                        &ir::RepeatEmitPlan::None,
+                        &ir::RepeatStopPlan::Times {
+                            count: NonZeroUsize::MIN,
+                        },
+                        1,
+                        exec::ExecRepeatFrontier::Walks,
+                    )
+                }))
+                .chain([consumer])
+                .collect(),
+        )
+    };
+
+    let first = chained(limit(1));
+    let (expected, _) = run(&db, &first, &eager, &nodes).await;
+    let (value, parents) = run(&db, &first, first.execution_program(), &nodes).await;
+    assert_eq!(value, expected);
+    let ExecutionValue::Stream(rows) = value else {
+        panic!("expected a row stream");
+    };
+    assert_eq!(rows.len(), 1);
+    // The first source, then one hop per repeat around the ring.
+    assert_eq!(
+        rows[0].path.elements(),
+        (0..=REPEATS)
+            .map(|hop| ElementRef::Node(nodes[hop % RING]))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(parents, (REPEATS - 2) * RING + 2);
+
+    let all = chained(limit(2 * RING));
+    let (expected, eager_parents) = run(&db, &all, &eager, &nodes).await;
+    let (value, parents) = run(&db, &all, all.execution_program(), &nodes).await;
+    assert_eq!(value, expected);
+    // Each node once, `REPEATS` hops on from where it started.
+    assert_eq!(
+        elements(value),
+        (0..RING)
+            .map(|node| ElementRef::Node(nodes[(node + REPEATS) % RING]))
+            .collect()
+    );
+    assert_eq!(parents, REPEATS * RING);
+    assert_eq!(eager_parents, REPEATS * RING);
     db.close().await.unwrap();
 }
 

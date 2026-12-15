@@ -24,32 +24,40 @@
 //!   plan can reach and nothing is emitted. A level is kept whole only when a
 //!   later level or the `until` check needs it. With `emit` none or after, no
 //!   `until` or emit predicate and a row-wise body, the input is pulled in
-//!   batches too instead of being read whole first.
-//! - Depth first: with `emit` none, no `until` and a row-wise body, the
-//!   result is the last level, `min(times, max_depth)`, and a level's rows
-//!   are the frontier rule over the concatenation of the body's output over
-//!   the previous level's rows. So the levels are chained instead: each pulls
-//!   its parents in batches from the level before it, the first from the
-//!   input, and a consumer that wants `n` rows reads about `8n` parents per
-//!   level instead of every level whole. The rows and their order are those
-//!   of the level by level run. A chain's levels share [`BATCH_ROWS`]
-//!   between them, `BATCH_ROWS / levels` parents each, at least
-//!   [`access::expand::EXPANSION_BATCH_ROWS`]. Every level of a live chain
-//!   keeps its body cursor, which holds its batch, and pulled repeats
-//!   compose: a chain fed by another chain keeps that chain's levels live
-//!   too, and its rows carry that chain's paths. So the live chains of a
-//!   request hold at most [`DEPTH_FIRST_LEVELS`] levels together, each
-//!   claiming its levels when it is built and freeing them when it is
-//!   dropped ([`Claim`]): a repeat that finds too few left, a deeper one
-//!   among them, runs level by level, holding one level at a time as eager
-//!   execution does, and draining its input over its first level. Without
-//!   that bound, live levels and the paths their rows carry would both grow
-//!   with the total depth, and the elements held with its square. A
-//!   first-per-element frontier keeps a seen set per level, dropped once the
-//!   level is done: at most one key per element of each level, where eager
-//!   execution holds a level's rows.
+//!   batches too instead of being read whole first, when the repeat holds
+//!   the request's stream (below).
+//! - Depth first: with `emit` none, no `until`, a row-wise body and at most
+//!   [`DEPTH_FIRST_LEVELS`] levels, `min(times, max_depth)`, the result is
+//!   the last level, and a level's rows are the frontier rule over the
+//!   concatenation of the body's output over the previous level's rows. So
+//!   the levels are chained instead, when the repeat holds the request's
+//!   stream: each pulls its parents in batches from the level before it, the
+//!   first from the input, and a consumer that wants `n` rows reads about
+//!   `8n` parents per level instead of every level whole. The rows and their
+//!   order are those of the level by level run. A chain's levels share
+//!   [`BATCH_ROWS`] between them, `BATCH_ROWS / levels` parents each, at
+//!   least [`access::expand::EXPANSION_BATCH_ROWS`]. Every level of a chain
+//!   keeps its body cursor, which holds its batch, and a row at level `i`
+//!   carries an `i`-element path, so a deeper chain would hold live levels
+//!   and path lengths that both grow with its depth, and elements that grow
+//!   with its square.
+//! - One stream per request: a repeat that pulls its input in batches keeps
+//!   its input live and buffers up to [`BATCH_ROWS`] parents, and pulled
+//!   repeats compose, so chained ones would all stay live, each holding its
+//!   batches with the paths of the repeats before it: live rows would grow
+//!   with the number of repeats, and path elements with its square. So a
+//!   request's live repeats pull their input in batches one at a time: a
+//!   repeat claims the request's stream ([`Claim`]) when it is first pulled,
+//!   which of chained repeats is the one nearest the consumer, where an early
+//!   stop saves the most, and frees it when dropped. A repeat that finds the
+//!   stream held runs level by level and drains its input over its first
+//!   level, as eager execution does: the repeats before it are done and
+//!   dropped before its first level runs, as eager execution's are. A
+//!   first-per-element frontier keeps a seen set per level,
+//!   dropped once the level is done: at most one key per element of each
+//!   level, where eager execution holds a level's rows.
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::*;
@@ -69,43 +77,34 @@ const BATCH_ROWS: usize = 64 * access::expand::EXPANSION_BATCH_ROWS;
 /// parents.
 const BATCH_GROWTH: usize = 8;
 
-/// The most levels a request's live depth-first chains hold together: each
-/// level's batches then grow to at least a full expansion batch, and the
-/// chains hold at most this many body batches, whose rows' paths grow by at
-/// most this many elements across them.
+/// The most levels a chain holds: each level's batches then grow to at
+/// least a full expansion batch, and the chain holds at most this many body
+/// batches, whose rows' paths grow by at most this many elements across
+/// them.
 const DEPTH_FIRST_LEVELS: usize = BATCH_ROWS / access::expand::EXPANSION_BATCH_ROWS;
 
-/// The levels of a live depth-first chain, counted in its request's
-/// [`ExecutionContext::depth_first_levels`] until the chain is dropped.
-struct Claim {
-    levels: usize,
-    live: Arc<AtomicUsize>,
-}
+/// A request's stream, held by the one live repeat that pulls its input in
+/// batches ([`ExecutionContext::streaming_repeat`]) until it is dropped.
+struct Claim(Arc<AtomicBool>);
 
 impl Claim {
-    /// Claims `levels` levels, or none when the request's live chains would
-    /// then hold more than [`DEPTH_FIRST_LEVELS`].
-    fn new(live: &Arc<AtomicUsize>, levels: usize) -> Option<Self> {
-        live.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-            held.checked_add(levels)
-                .filter(|&total| total <= DEPTH_FIRST_LEVELS)
-        })
-        .ok()?;
-        Some(Self {
-            levels,
-            live: Arc::clone(live),
-        })
+    /// Claims the stream, or nothing when a live repeat holds it.
+    fn new(held: &Arc<AtomicBool>) -> Option<Self> {
+        held.compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .ok()?;
+        Some(Self(Arc::clone(held)))
     }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        self.live.fetch_sub(self.levels, Ordering::Relaxed);
+        self.0.store(false, Ordering::Relaxed);
     }
 }
 
-/// A pulled repeat: depth first or level by level. A level-by-level repeat
-/// is boxed, as its frontier state is several times a depth-first one's.
+/// A pulled repeat: level by level until its first pull, then depth first
+/// or still level by level. A level-by-level repeat is boxed, as its
+/// frontier state is several times a depth-first one's.
 pub(super) enum Repeat<'a> {
     Levels(Box<Levels<'a>>),
     DepthFirst(DepthFirst<'a>),
@@ -124,37 +123,20 @@ impl<'a> Repeat<'a> {
         } else {
             Batches::Whole
         };
-        let maximum = plan.stop.max_iterations(plan.max_depth).get();
-        let claim = match (&plan.emit, &plan.stop, batches) {
-            (
-                ir::RepeatEmitPlan::None,
-                ir::RepeatStopPlan::Times { .. } | ir::RepeatStopPlan::MaxDepthOnly,
-                Batches::Growing { .. },
-            ) => Claim::new(&ctx.depth_first_levels, maximum),
-            _ => None,
-        };
-        let Some(claim) = claim else {
-            return Self::Levels(Box::new(Levels::new(plan, input, batches, maximum)));
-        };
-        let ceiling = BATCH_ROWS / maximum;
-        assert!(ceiling >= access::expand::EXPANSION_BATCH_ROWS);
-        Self::DepthFirst(DepthFirst {
-            plan,
-            input,
-            levels: vec![Level::new(Batches::growing(ceiling))],
-            kept: vec![Frontier::new(plan)],
-            ceiling,
-            last: maximum - 1,
-            at: 0,
-            pending: Vec::new().into_iter(),
-            _claim: claim,
-        })
+        Self::Levels(Box::new(Levels::new(plan, input, batches)))
     }
 
     pub(super) async fn next(
         &mut self,
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<Option<ExecutionValue>> {
+        // Chained repeats are first pulled from the consumer back, so the
+        // nearest one claims the stream.
+        if let Self::Levels(levels) = self
+            && let Some(chain) = levels.depth_first(ctx)
+        {
+            *self = Self::DepthFirst(chain);
+        }
         match self {
             Self::Levels(levels) => levels.next(ctx).await,
             Self::DepthFirst(chain) => chain.next(ctx).await,
@@ -285,8 +267,7 @@ impl<'a> Level<'a> {
     }
 }
 
-/// Levels chained depth first: `levels[i]` runs the body over level `i`,
-/// for the levels its [`Claim`] holds.
+/// Levels chained depth first: `levels[i]` runs the body over level `i`.
 pub(super) struct DepthFirst<'a> {
     plan: &'a exec::ExecRepeatPlan,
     input: Box<Cursor<'a>>,
@@ -304,7 +285,7 @@ pub(super) struct DepthFirst<'a> {
     at: usize,
     /// Rows of the last level not yet returned.
     pending: std::vec::IntoIter<ExecutionRow>,
-    /// This chain's levels, freed when it is dropped.
+    /// The request's stream, freed when the chain is dropped.
     _claim: Claim,
 }
 
@@ -376,6 +357,10 @@ pub(super) struct Levels<'a> {
     plan: &'a exec::ExecRepeatPlan,
     /// The input, until the first level has every parent.
     input: Option<Box<Cursor<'a>>>,
+    /// The request's stream, held from the first pull when the first level
+    /// pulls its parents from the input in batches, until the repeat is
+    /// dropped.
+    stream: Option<Claim>,
     /// How each level gives its parents to the body; growing batches when
     /// the body maps rows one at a time.
     batches: Batches,
@@ -395,15 +380,11 @@ pub(super) struct Levels<'a> {
 }
 
 impl<'a> Levels<'a> {
-    fn new(
-        plan: &'a exec::ExecRepeatPlan,
-        input: Box<Cursor<'a>>,
-        batches: Batches,
-        maximum: usize,
-    ) -> Self {
+    fn new(plan: &'a exec::ExecRepeatPlan, input: Box<Cursor<'a>>, batches: Batches) -> Self {
         Self {
             plan,
             input: Some(input),
+            stream: None,
             batches,
             frontier: Vec::new(),
             next: Vec::new(),
@@ -411,9 +392,41 @@ impl<'a> Levels<'a> {
             pending: Vec::new().into_iter(),
             phase: Phase::Initialize,
             depth: 0,
-            maximum,
+            maximum: plan.stop.max_iterations(plan.max_depth).get(),
             frame_context: ExecutionValue::Stream(Vec::new()),
         }
+    }
+
+    /// At the first pull, the repeat's levels chained depth first, when the
+    /// plan's result is its last level of at most [`DEPTH_FIRST_LEVELS`],
+    /// its body is row-wise and it claims the request's stream.
+    fn depth_first(&mut self, ctx: &ExecutionContext<'_>) -> Option<DepthFirst<'a>> {
+        let (
+            Phase::Initialize,
+            ir::RepeatEmitPlan::None,
+            ir::RepeatStopPlan::Times { .. } | ir::RepeatStopPlan::MaxDepthOnly,
+            Batches::Growing { .. },
+        ) = (&self.phase, &self.plan.emit, &self.plan.stop, self.batches)
+        else {
+            return None;
+        };
+        if self.maximum > DEPTH_FIRST_LEVELS {
+            return None;
+        }
+        let claim = Claim::new(&ctx.streaming_repeat)?;
+        let ceiling = BATCH_ROWS / self.maximum;
+        assert!(ceiling >= access::expand::EXPANSION_BATCH_ROWS);
+        Some(DepthFirst {
+            plan: self.plan,
+            input: self.input.take().expect("repeat opens once"),
+            levels: vec![Level::new(Batches::growing(ceiling))],
+            kept: vec![Frontier::new(self.plan)],
+            ceiling,
+            last: self.maximum - 1,
+            at: 0,
+            pending: Vec::new().into_iter(),
+            _claim: claim,
+        })
     }
 
     /// Whether `until` or an emit predicate reads the levels.
@@ -453,10 +466,14 @@ impl<'a> Levels<'a> {
                     | ir::RepeatEmitPlan::After
                     | ir::RepeatEmitPlan::AfterIf { .. } => {
                         // The first level pulls its parents itself when it
-                        // reads them in batches and nothing reads the input
-                        // as a whole.
-                        if !matches!(self.batches, Batches::Growing { .. }) || self.has_predicates()
+                        // reads them in batches, nothing reads the input as
+                        // a whole and it claims the request's stream.
+                        if matches!(self.batches, Batches::Growing { .. })
+                            && !self.has_predicates()
                         {
+                            self.stream = Claim::new(&ctx.streaming_repeat);
+                        }
+                        if self.stream.is_none() {
                             let value = self
                                 .input
                                 .take()
@@ -580,29 +597,21 @@ impl<'a> Levels<'a> {
 mod tests {
     use super::*;
 
-    /// A request's live chains hold at most [`DEPTH_FIRST_LEVELS`] levels
-    /// together, and a dropped chain frees its levels for the next.
+    /// One live repeat at a time holds a request's stream, and a dropped
+    /// one frees it for the next.
     #[test]
-    fn claims_share_the_request_levels() {
-        let live = Arc::new(AtomicUsize::new(0));
-        assert!(Claim::new(&live, DEPTH_FIRST_LEVELS + 1).is_none());
-        assert!(Claim::new(&live, usize::MAX).is_none());
-        assert_eq!(live.load(Ordering::Relaxed), 0);
-        let first = Claim::new(&live, DEPTH_FIRST_LEVELS - 1).unwrap();
-        let second = Claim::new(&live, 1).unwrap();
-        assert_eq!(live.load(Ordering::Relaxed), DEPTH_FIRST_LEVELS);
-        assert!(Claim::new(&live, 1).is_none());
-        // A sum past `usize::MAX` claims nothing.
-        assert!(Claim::new(&live, usize::MAX).is_none());
-        assert_eq!(live.load(Ordering::Relaxed), DEPTH_FIRST_LEVELS);
+    fn one_repeat_holds_the_request_stream() {
+        let held = Arc::new(AtomicBool::new(false));
+        let first = Claim::new(&held).unwrap();
+        assert!(held.load(Ordering::Relaxed));
+        assert!(Claim::new(&held).is_none());
+        // A failed claim leaves the stream held.
+        assert!(held.load(Ordering::Relaxed));
         drop(first);
-        assert_eq!(live.load(Ordering::Relaxed), 1);
-        let third = Claim::new(&live, DEPTH_FIRST_LEVELS - 1).unwrap();
+        assert!(!held.load(Ordering::Relaxed));
+        let second = Claim::new(&held).unwrap();
+        assert!(Claim::new(&held).is_none());
         drop(second);
-        drop(third);
-        assert_eq!(live.load(Ordering::Relaxed), 0);
-        let whole = Claim::new(&live, DEPTH_FIRST_LEVELS).unwrap();
-        drop(whole);
-        assert_eq!(live.load(Ordering::Relaxed), 0);
+        assert!(!held.load(Ordering::Relaxed));
     }
 }
