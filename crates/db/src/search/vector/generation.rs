@@ -389,17 +389,7 @@ impl ValidatedVectorGenerationHandle {
             return Err(VectorGenerationValidationError::DescriptorMismatch);
         }
         let semantics = D::SEMANTICS;
-        let metric = match semantics.metric() {
-            crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Cosine => {
-                VectorDistanceMetric::Cosine
-            }
-            crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Euclidean => {
-                VectorDistanceMetric::Euclidean
-            }
-            crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Manhattan => {
-                VectorDistanceMetric::Manhattan
-            }
-        };
+        let metric = semantics.metric();
         let codec = match semantics.codec() {
             crate::encoding::v2::values::indexes::vector::ActiveVectorCodec::F32V1 => {
                 crate::index_lifecycle::ActiveVectorCodecV2::F32V1
@@ -457,17 +447,7 @@ impl ValidatedVectorGenerationHandle {
     pub(crate) fn create_current<D: Distance>(
         identity: VectorGenerationIdentity,
     ) -> Result<Self, VectorGenerationValidationError> {
-        let metric = match D::SEMANTICS.metric() {
-            crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Cosine => {
-                VectorDistanceMetric::Cosine
-            }
-            crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Euclidean => {
-                VectorDistanceMetric::Euclidean
-            }
-            crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Manhattan => {
-                VectorDistanceMetric::Manhattan
-            }
-        };
+        let metric = D::SEMANTICS.metric();
         let definition = match identity.entity_kind() {
             IndexElementKind::Node => crate::config::VectorIndexDefinition::new_node(
                 "TestVector",
@@ -497,18 +477,7 @@ impl ValidatedVectorGenerationHandle {
     pub(crate) fn validate_distance<D: Distance>(
         &self,
     ) -> Result<(), VectorGenerationValidationError> {
-        let metric = match D::SEMANTICS.metric() {
-            crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Cosine => {
-                VectorDistanceMetric::Cosine
-            }
-            crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Euclidean => {
-                VectorDistanceMetric::Euclidean
-            }
-            crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Manhattan => {
-                VectorDistanceMetric::Manhattan
-            }
-        };
-        if metric != self.metric {
+        if D::SEMANTICS.metric() != self.metric {
             return Err(VectorGenerationValidationError::MetricMismatch);
         }
         Ok(())

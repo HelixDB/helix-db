@@ -161,10 +161,7 @@ mod tests {
         ] {
             let name = with_distance!(metric, D => D::name());
             assert_eq!(name, metric.as_str());
-            assert_eq!(
-                with_distance!(metric, D => D::SEMANTICS.distance_metric()),
-                metric
-            );
+            assert_eq!(with_distance!(metric, D => D::SEMANTICS.metric()), metric);
         }
     }
 

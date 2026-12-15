@@ -9,7 +9,7 @@
 use super::hnsw::{model, neighbor_set};
 use super::*;
 use crate::encoding::v2::values::indexes::vector::{
-    ActiveMetricKind, ActiveScoreSemantic, ActiveVectorCodec, CosineNormPolicyId,
+    ActiveScoreSemantic, ActiveVectorCodec, CosineNormPolicyId,
 };
 
 /// Exercises active f32 semantics and every valid bounded-neighbor transition.
@@ -19,7 +19,7 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
     assert!(spaces::simple::is_forced_scalar_kernel());
 
     let cosine = distance::Cosine::SEMANTICS;
-    assert_eq!(cosine.metric(), ActiveMetricKind::Cosine);
+    assert_eq!(cosine.metric(), VectorDistanceMetric::Cosine);
     assert_eq!(cosine.codec(), ActiveVectorCodec::F32V1);
     assert_eq!(cosine.score(), ActiveScoreSemantic::CosineHalfF32V1);
     assert_eq!(
@@ -27,7 +27,7 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
         Some(CosineNormPolicyId::RejectZeroScaledL2V1)
     );
     let euclidean = distance::Euclidean::SEMANTICS;
-    assert_eq!(euclidean.metric(), ActiveMetricKind::Euclidean);
+    assert_eq!(euclidean.metric(), VectorDistanceMetric::Euclidean);
     assert_eq!(euclidean.codec(), ActiveVectorCodec::F32V1);
     assert_eq!(
         euclidean.score(),
@@ -35,7 +35,7 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
     );
     assert_eq!(euclidean.cosine_norm(), None);
     let manhattan = distance::Manhattan::SEMANTICS;
-    assert_eq!(manhattan.metric(), ActiveMetricKind::Manhattan);
+    assert_eq!(manhattan.metric(), VectorDistanceMetric::Manhattan);
     assert_eq!(manhattan.codec(), ActiveVectorCodec::F32V1);
     assert_eq!(manhattan.score(), ActiveScoreSemantic::ManhattanF32V1);
     assert_eq!(manhattan.cosine_norm(), None);
