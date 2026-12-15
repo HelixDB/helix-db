@@ -1376,11 +1376,14 @@ fn id_conjunctions_read_the_ids_every_test_admits() {
     for (name, value) in [
         ("wide", P::Array((0..wide).map(P::I64).collect())),
         // Overlaps `$wide` in 100 IDs.
-        ("shifted", P::I64Array((wide - 100..3 * wide).collect())),
+        (
+            "shifted",
+            P::Array((wide - 100..3 * wide).map(P::I64).collect()),
+        ),
         // Overlaps `$wide` in more IDs than point reads serve.
         (
             "overlapping",
-            P::I64Array((wide - served - 1..3 * wide).collect()),
+            P::Array((wide - served - 1..3 * wide).map(P::I64).collect()),
         ),
         ("target", P::I64(7)),
         ("outside", P::I64(5_000)),
