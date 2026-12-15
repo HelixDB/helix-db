@@ -5,15 +5,16 @@
 use bytes::Bytes;
 
 use crate::encoding::error::EncodingError;
+use crate::encoding::v2::keys::indexes::vector::VectorStorageLane;
 use crate::index_lifecycle::{
     BuildOperationOutcome, BulkBuildAttempts, BulkBuildProgress, IndexOperationExecutionState,
     IndexOperationFamily, IndexOperationKind, IndexOperationOutcome, IndexOperationProgress,
     IndexOperationQueueSchedule, IndexOperationRecord, LegacyVectorDirectoryValidationProgress,
-    LegacyVectorValidationLane, LegacyVectorValidationProgress, NoCursorProgress,
-    PrefixScanProgress, SecondaryBuildProgress, SecondaryBuildStage, SecondaryCleanupProgress,
-    SourceScanProgress, TextBuildProgress, TextBuildStage, TextCleanupProgress,
-    TextManifestPageValidationProgress, TextManifestPartitionValidation,
-    TextManifestValidationProgress, VectorBuildProgress, VectorBuildStage, VectorCleanupProgress,
+    LegacyVectorValidationProgress, NoCursorProgress, PrefixScanProgress, SecondaryBuildProgress,
+    SecondaryBuildStage, SecondaryCleanupProgress, SourceScanProgress, TextBuildProgress,
+    TextBuildStage, TextCleanupProgress, TextManifestPageValidationProgress,
+    TextManifestPartitionValidation, TextManifestValidationProgress, VectorBuildProgress,
+    VectorBuildStage, VectorCleanupProgress,
 };
 
 #[cfg(test)]
@@ -448,14 +449,17 @@ fn take_prefix_scan(decoder: &mut ValueDecoder<'_>) -> Result<PrefixScanProgress
     })
 }
 
+/// Writes `lane cursor counters`. The lane tag is 0x01 core, 0x02 hot, 0x03
+/// layer 0: numbers of this record alone, read back in
+/// [`take_legacy_vector_validation`]. Keys store a lane as its prefix.
 fn put_legacy_vector_validation(
     encoder: &mut ValueEncoder,
     progress: &LegacyVectorValidationProgress,
 ) {
     encoder.put_u8(match progress.lane {
-        LegacyVectorValidationLane::Core => 0x01,
-        LegacyVectorValidationLane::Hot => 0x02,
-        LegacyVectorValidationLane::Layer0 => 0x03,
+        VectorStorageLane::Core => 0x01,
+        VectorStorageLane::Hot => 0x02,
+        VectorStorageLane::Layer0 => 0x03,
     });
     put_cursor(encoder, progress.cursor.as_ref());
     put_counters(encoder, progress.counters);
@@ -465,9 +469,9 @@ fn take_legacy_vector_validation(
     decoder: &mut ValueDecoder<'_>,
 ) -> Result<LegacyVectorValidationProgress, EncodingError> {
     let lane = match decoder.take_u8()? {
-        0x01 => LegacyVectorValidationLane::Core,
-        0x02 => LegacyVectorValidationLane::Hot,
-        0x03 => LegacyVectorValidationLane::Layer0,
+        0x01 => VectorStorageLane::Core,
+        0x02 => VectorStorageLane::Hot,
+        0x03 => VectorStorageLane::Layer0,
         unknown => {
             return Err(unknown_discriminant(
                 "legacy vector validation lane",
@@ -1034,25 +1038,25 @@ bulk_build_stage=070000000575707065720100000006637572736f72000000000000000500000
     fn legacy_vector_validation_lane_bytes_are_frozen() {
         for (lane, frozen) in [
             (
-                LegacyVectorValidationLane::Core,
+                VectorStorageLane::Core,
                 "01021111111111111111111111111111111100000000000000010301000000014c00000001700000000000000002000000000000000300000000000000040102010501\
                  0100000006637572736f720000000000000005000000000000000600000000000000070000000000000008000000090101",
             ),
             (
-                LegacyVectorValidationLane::Hot,
+                VectorStorageLane::Hot,
                 "01021111111111111111111111111111111100000000000000010301000000014c00000001700000000000000002000000000000000300000000000000040102010502\
                  0100000006637572736f720000000000000005000000000000000600000000000000070000000000000008000000090101",
             ),
             (
-                LegacyVectorValidationLane::Layer0,
+                VectorStorageLane::Layer0,
                 "01021111111111111111111111111111111100000000000000010301000000014c00000001700000000000000002000000000000000300000000000000040102010503\
                  0100000006637572736f720000000000000005000000000000000600000000000000070000000000000008000000090101",
             ),
         ] {
             let lane_byte = match lane {
-                LegacyVectorValidationLane::Core => 0x01,
-                LegacyVectorValidationLane::Hot => 0x02,
-                LegacyVectorValidationLane::Layer0 => 0x03,
+                VectorStorageLane::Core => 0x01,
+                VectorStorageLane::Hot => 0x02,
+                VectorStorageLane::Layer0 => 0x03,
             };
             let record = vector_build(VectorBuildStage::AdoptLegacy(
                 LegacyVectorValidationProgress {

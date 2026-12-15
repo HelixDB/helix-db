@@ -419,7 +419,7 @@ fn valid_stage_cases(scope: DataScope) -> Vec<CursorStageCase> {
                 node,
                 IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(
                     VectorBuildStage::AdoptLegacy(LegacyVectorValidationProgress {
-                        lane: LegacyVectorValidationLane::Core,
+                        lane: VectorStorageLane::Core,
                         cursor: Some(legacy_core),
                         counters: OperationCounters::default(),
                     }),
@@ -435,7 +435,7 @@ fn valid_stage_cases(scope: DataScope) -> Vec<CursorStageCase> {
                 node,
                 IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(
                     VectorBuildStage::AdoptLegacy(LegacyVectorValidationProgress {
-                        lane: LegacyVectorValidationLane::Hot,
+                        lane: VectorStorageLane::Hot,
                         cursor: Some(legacy_hot),
                         counters: OperationCounters::default(),
                     }),
@@ -451,7 +451,7 @@ fn valid_stage_cases(scope: DataScope) -> Vec<CursorStageCase> {
                 node,
                 IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(
                     VectorBuildStage::AdoptLegacy(LegacyVectorValidationProgress {
-                        lane: LegacyVectorValidationLane::Layer0,
+                        lane: VectorStorageLane::Layer0,
                         cursor: Some(legacy_layer_zero),
                         counters: OperationCounters::default(),
                     }),

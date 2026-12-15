@@ -3,9 +3,16 @@
 use super::*;
 use crate::encoding::v2::legacy::vector::transaction_guard::LegacyVectorTxnGuardKey;
 
+/// Exhaustive physical keyspace lanes owned by one vector index ID.
+///
+/// Collision checks and cleanup must inspect all three lanes because metadata
 /// can be absent while hot or layer-0 residue remains.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VectorStorageLane {
+///
+/// Keys store a lane as its prefix (`scan_prefix`). A legacy adoption record
+/// stores the lane it is validating as a tag of its own, written and read in
+/// `values::lifecycle::operation_record`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VectorStorageLane {
     /// Default index keyspace containing metadata and the transaction guard.
     Core,
     /// Vector-hot keyspace containing upper rows, layer-0 neighbors, and SimHash.
@@ -83,6 +90,16 @@ impl VectorMetadataScanPrefix {
 impl VectorStorageLane {
     /// Every current physical vector storage lane, in stable probe order.
     pub(crate) const ALL: [Self; 3] = [Self::Core, Self::Hot, Self::Layer0];
+
+    /// Returns the lane after this one in [`Self::ALL`], or `None` after
+    /// layer zero. Legacy adoption validates the lanes in this order.
+    pub(crate) const fn next(self) -> Option<Self> {
+        match self {
+            Self::Core => Some(Self::Hot),
+            Self::Hot => Some(Self::Layer0),
+            Self::Layer0 => None,
+        }
+    }
 
     /// Encodes the complete deployed prefix shared by every row in this lane.
     ///

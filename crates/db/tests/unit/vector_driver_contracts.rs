@@ -14,6 +14,7 @@ use super::*;
 use crate::config::{SearchIndexBackfillLimits, VectorIndexDefinition};
 use crate::encoding::property::property_value::PropertyValue;
 use crate::encoding::property::Property;
+use crate::encoding::v2::keys::indexes::vector::VectorStorageLane;
 use crate::encoding::v2::keys::NodePropertyKey;
 use crate::encoding::v2::values::encode_build_delta;
 use crate::index_lifecycle::failpoints::{self, IndexOutboxFailpoint};
@@ -3668,7 +3669,7 @@ async fn adoption_and_activation_guards_fail_closed() {
     let limits = SearchIndexBackfillLimits::default().batch();
     let counters = OperationCounters::default();
     let adopt = LegacyVectorValidationProgress {
-        lane: LegacyVectorValidationLane::Core,
+        lane: VectorStorageLane::Core,
         cursor: None,
         counters,
     };
