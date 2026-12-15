@@ -1,8 +1,8 @@
 use super::support::{
     diagnostics_for_ops, executable_plan, missing_index_insights, missing_indexes, name, plan,
-    plan_batch, search_context, step,
+    plan_batch, search_context, step, unbounded_scans,
 };
-use crate::{catalog, context, diagnostics, exec, ir, properties};
+use crate::{catalog, context, diagnostics, exec, ir, planning, properties};
 use helix_ast::batch::read_batch;
 use helix_ast::expr::{CompareOp, Expr, Predicate};
 use helix_ast::index::RangeIndexDirection;
@@ -129,6 +129,71 @@ fn reversed_comparisons_and_predicate_derived_labels_remain_actionable() {
     assert_eq!(actual.len(), 1);
     assert_eq!(actual[0].label.as_ref(), "User");
     assert_eq!(actual[0].property.as_ref(), "username");
+}
+
+#[test]
+fn filtered_counts_report_what_the_same_filtered_stream_reports() {
+    let ctx = context::PlannerContext::default();
+    let node_filter = || g().n_with_label_where("User", Predicate::eq("username", "ada"));
+    let edge_filter = || g().e_with_label_where("FOLLOWS", Predicate::gt("weight", 5));
+    let summary = |output: &planning::PlanningOutput| {
+        (
+            missing_indexes(output)
+                .iter()
+                .map(|insight| {
+                    (
+                        insight.element,
+                        insight.label.to_string(),
+                        insight.property.to_string(),
+                        insight.index_kind,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            unbounded_scans(output.diagnostics())
+                .iter()
+                .map(|insight| {
+                    (
+                        insight.element,
+                        insight.label.clone(),
+                        insight.predicate_properties.clone(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    // A count evaluates its filter inside its cursor, which reports the same
+    // recommendation and filtered scan as the streamed form.
+    let node_count = summary(&plan(node_filter().count(), &ctx));
+    assert_eq!(node_count, summary(&plan(node_filter().id(), &ctx)));
+    assert_eq!(
+        node_count.0,
+        [(
+            catalog::ElementKind::Node,
+            "User".to_owned(),
+            "username".to_owned(),
+            diagnostics::SecondaryIndexKind::Equality,
+        )]
+    );
+    assert_eq!(node_count.1.len(), 1);
+    let edge_count = summary(&plan(edge_filter().count(), &ctx));
+    assert_eq!(edge_count, summary(&plan(edge_filter().id(), &ctx)));
+    assert_eq!(edge_count.0[0].3, diagnostics::SecondaryIndexKind::Range);
+
+    // Unfiltered and index-served counts recommend nothing.
+    assert_eq!(
+        summary(&plan(g().n_with_label("User").count(), &ctx)),
+        (vec![], vec![])
+    );
+    let indexed = context::PlannerContext {
+        indexes: catalog::IndexCatalogSnapshot::default()
+            .with_node_eq(catalog::ScopedPropertyKey::try_new("User", "username").unwrap()),
+        ..context::PlannerContext::default()
+    };
+    assert_eq!(
+        summary(&plan(node_filter().count(), &indexed)),
+        (vec![], vec![])
+    );
 }
 
 #[test]
