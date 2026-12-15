@@ -105,13 +105,13 @@ use std::num::NonZeroUsize;
 
 use bytes::Bytes;
 use rand::RngExt;
-use serde::{Deserialize, Serialize};
 
 use crate::error::HelixDbError;
 
 use crate::encoding::v2::values::indexes::vector as vector_values;
 use crate::encoding::NodeId;
 
+pub use crate::vector_model::VectorDistanceMetric;
 pub(crate) use access::read::{ValidatedVectorReadIndex, VectorReadVisibility};
 #[cfg(feature = "bench-internals")]
 pub(crate) use benchmarks::{
@@ -197,28 +197,6 @@ pub(crate) use storage::{
     SimHashDirectoryValidationOutcome, VectorCleanupFrom, VectorCleanupRow,
 };
 pub(crate) use vector_values::metadata::{VectorIndexConfig, VectorIndexMetadata};
-
-/// Supported vector distance metrics
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum VectorDistanceMetric {
-    /// Cosine similarity
-    Cosine,
-    /// Euclidean (L2) distance
-    Euclidean,
-    /// Manhattan (L1) distance
-    Manhattan,
-}
-
-impl VectorDistanceMetric {
-    /// Human-readable metric name
-    pub fn as_str(self) -> &'static str {
-        match self {
-            VectorDistanceMetric::Cosine => "cosine",
-            VectorDistanceMetric::Euclidean => "euclidean",
-            VectorDistanceMetric::Manhattan => "manhattan",
-        }
-    }
-}
 
 #[cfg(any(test, feature = "bench-internals"))]
 impl VectorIndexConfig {
