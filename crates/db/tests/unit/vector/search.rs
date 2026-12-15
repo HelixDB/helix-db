@@ -98,7 +98,8 @@ async fn session_contracts() {
     )
     .await
     .unwrap();
-    let missing = VectorIndex::<Cosine>::new("production-vector-search-missing");
+    let missing =
+        crate::search::vector::test_support::index::<Cosine>("production-vector-search-missing", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let mut session = SearchSession::new(&missing, &txn, SearchObserver::disabled());
     assert!(matches!(
@@ -718,7 +719,10 @@ async fn run_recovery_contracts(db: &Db, index: &VectorIndex<Cosine>) {
         .is_err());
     txn.rollback();
 
-    let empty = VectorIndex::<Cosine>::new("production-vector-search-unrecoverable-entry");
+    let empty = crate::search::vector::test_support::index::<Cosine>(
+        "production-vector-search-unrecoverable-entry",
+        3,
+    );
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     empty
         .stage_create(

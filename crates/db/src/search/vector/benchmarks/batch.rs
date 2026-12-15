@@ -241,7 +241,7 @@ impl VectorBatchBenchmarkFixture {
             .with_ef_construction(200);
         with_distance!(
             case.metric,
-            D => VectorIndex::<D>::from_generation(&generation)
+            D => VectorIndex::<D>::from_generation(&generation, Arc::default())
                 .stage_create(&MeasuredVectorTransaction::new(&create), config)
                 .await?
         );
@@ -339,7 +339,7 @@ impl VectorBatchBenchmarkFixture {
     /// through one build session at its scripted layer, flushed and bounded
     /// after each entity.
     async fn stage<D: Distance>(&self, transaction: &DbTransaction) -> Result<()> {
-        let index = VectorIndex::<D>::from_generation(&self.generation);
+        let index = VectorIndex::<D>::from_generation(&self.generation, Arc::default());
         let recorder = VectorWriteRecorder::new();
         let write = recorder.bind(transaction);
         let mut session = VectorBuildSession::<D>::with_test_limits(
@@ -437,7 +437,7 @@ impl VectorBatchBenchmarkFixture {
         let (approximate, exact) = with_distance!(
             self.case.metric,
             D => (
-                VectorIndex::<D>::from_generation(&self.generation)
+                VectorIndex::<D>::from_generation(&self.generation, Arc::default())
                     .search(&transaction, query, &parameters)
                     .await?,
                 exact_ids::<D>(&self.final_vectors, query, k),
@@ -468,7 +468,7 @@ async fn seed<D: Distance>(
     ordinals: std::ops::Range<usize>,
     dimension: usize,
 ) -> Result<()> {
-    let index = VectorIndex::<D>::from_generation(generation);
+    let index = VectorIndex::<D>::from_generation(generation, Arc::default());
     let write = MeasuredVectorTransaction::new(transaction);
     let mut session = VectorBuildSession::<D>::new(
         NonZeroU64::new(DEFAULT_MAX_PAYLOAD_BYTES).expect("default payload limit is non-zero"),

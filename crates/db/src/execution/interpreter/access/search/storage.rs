@@ -522,7 +522,7 @@ mod tests {
         ValidatedDynamicIndexDefinition, ValidatedTextIndexDefinition,
     };
     use crate::search::text::TextDocumentInput;
-    use crate::search::vector::{VectorDimension, VectorGenerationIdentity, VectorIndex};
+    use crate::search::vector::{VectorDimension, VectorGenerationIdentity};
 
     fn resolved_vector_generation(
         generation: ValidatedVectorGenerationHandle,
@@ -1084,7 +1084,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let index = VectorIndex::<crate::search::vector::distance::Cosine>::new("managed-vector");
+        let index = crate::search::vector::test_support::index::<
+            crate::search::vector::distance::Cosine,
+        >("managed-vector", 2);
         let txn = writer
             .inner_db()
             .begin(slatedb::IsolationLevel::Snapshot)

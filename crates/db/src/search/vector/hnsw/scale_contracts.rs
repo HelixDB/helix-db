@@ -102,7 +102,7 @@ async fn seed_scale_index(entity_count: u64) -> (std::sync::Arc<slatedb::Db>, Ve
             .await
             .expect("scale database opens"),
     );
-    let index = VectorIndex::<Cosine>::new(&physical_name);
+    let index = crate::search::vector::test_support::index::<Cosine>(&physical_name, DIMENSION);
     let config = VectorIndexConfig::new(&physical_name, "embedding", DIMENSION)
         .with_m(32)
         .with_m0(64)

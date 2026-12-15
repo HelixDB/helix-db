@@ -163,7 +163,8 @@ async fn seed_index_on_store(
     object_store: Arc<dyn ObjectStore>,
 ) -> (Arc<slatedb::Db>, VectorIndex<Cosine>) {
     let db = Arc::new(slatedb::Db::open(name, object_store).await.unwrap());
-    let index = VectorIndex::<Cosine>::new(name).with_simhash_directory();
+    let index = crate::search::vector::test_support::index::<Cosine>(name, dimension)
+        .with_simhash_directory();
     let simhash = SimHashCache::try_new_scoped_in(
         index.id(),
         dimension,
@@ -238,7 +239,8 @@ async fn seed_empty_graph_directory(
             .await
             .unwrap(),
     );
-    let index = VectorIndex::<Cosine>::new(name).with_simhash_directory();
+    let index = crate::search::vector::test_support::index::<Cosine>(name, dimension)
+        .with_simhash_directory();
     let simhash = SimHashCache::try_new_scoped_in(
         index.id(),
         dimension,
@@ -313,7 +315,7 @@ async fn seed_filtered_graph<D: Distance>(
             .await
             .unwrap(),
     );
-    let index = VectorIndex::<D>::new(name);
+    let index = crate::search::vector::test_support::index::<D>(name, 2);
     let simhash = SimHashCache::try_new_scoped_in(
         index.id(),
         2,
@@ -699,7 +701,7 @@ async fn oversized_result_count_rejects_before_index_metadata_io() {
         .unwrap(),
     );
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let index = VectorIndex::<Cosine>::new("missing-index");
+    let index = crate::search::vector::test_support::index::<Cosine>("missing-index", 2);
     let candidates =
         RestrictedVectorCandidates::from_ids(1..=MAX_RESTRICTED_RESULT_COUNT as u64 + 1).unwrap();
     let error = index
@@ -726,7 +728,7 @@ async fn empty_candidates_short_circuit_before_index_metadata_io() {
             .unwrap(),
     );
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let index = VectorIndex::<Cosine>::new("missing-index");
+    let index = crate::search::vector::test_support::index::<Cosine>("missing-index", 2);
     let candidates = RestrictedVectorCandidates::from_ids([]).unwrap();
     let (results, stats) = index
         .search_restricted_with_stats(
@@ -760,7 +762,7 @@ async fn assert_exact_metric<D: Distance>(name: &str) {
             .await
             .unwrap(),
     );
-    let index = VectorIndex::<D>::new(name);
+    let index = crate::search::vector::test_support::index::<D>(name, 2);
     let simhash = SimHashCache::try_new_scoped_in(
         index.id(),
         2,
@@ -1019,7 +1021,7 @@ async fn wide_payload_sized_exact_scans_fetch_within_the_byte_budget() {
             .await
             .unwrap(),
     );
-    let index = VectorIndex::<Cosine>::new(NAME);
+    let index = crate::search::vector::test_support::index::<Cosine>(NAME, DIMENSION);
     for first in (1..=entity_count).step_by(64) {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         for entity_id in first..=entity_count.min(first + 63) {
@@ -2379,7 +2381,7 @@ async fn full_batch_exact_scan_and_entry_point_validation() {
         .unwrap(),
     );
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let index = VectorIndex::<Cosine>::new("missing-index");
+    let index = crate::search::vector::test_support::index::<Cosine>("missing-index", 2);
     let present_candidates = RestrictedVectorCandidates::from_ids([1]).unwrap();
     assert!(matches!(
         index
@@ -2392,7 +2394,10 @@ async fn full_batch_exact_scan_and_entry_point_validation() {
             .await,
         Err(HelixDbError::IndexNotFound(_))
     ));
-    let empty_index = VectorIndex::<Cosine>::new("restricted-production-empty-index");
+    let empty_index = crate::search::vector::test_support::index::<Cosine>(
+        "restricted-production-empty-index",
+        2,
+    );
     let empty_txn = db.begin(IsolationLevel::Snapshot).unwrap();
     empty_index
         .stage_create(
@@ -2857,7 +2862,10 @@ async fn simhash_directory_keeps_unfiltered_search_regression_below_three_percen
     const DIMENSION: usize = 128;
     let (db, directory_index) =
         seed_index("restricted-unfiltered-regression", entity_count, DIMENSION).await;
-    let legacy_index = VectorIndex::<Cosine>::new("restricted-unfiltered-regression");
+    let legacy_index = crate::search::vector::test_support::index::<Cosine>(
+        "restricted-unfiltered-regression",
+        DIMENSION,
+    );
     let params = SearchParams::new(10).unwrap().with_ef(96).unwrap();
     let warm_query = vector_for(1, entity_count, DIMENSION);
     let warm_txn = db.begin(IsolationLevel::Snapshot).unwrap();

@@ -15,8 +15,8 @@ use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::distance::Distance;
 use crate::search::vector::hnsw::mutation::{FreshVectorBuildProof, VectorInsertContract};
 use crate::search::vector::{
-    generation, MeasuredVectorTransaction, VectorBuildSession, VectorDimension,
-    VectorGenerationIdentity, VectorIndex, VectorIndexConfig,
+    generation, MeasuredVectorTransaction, ValidatedVectorGenerationHandle, VectorBuildSession,
+    VectorDimension, VectorGenerationIdentity, VectorIndex, VectorIndexConfig,
 };
 
 /// Retained bytes no test graph reaches, so a session never evicts.
@@ -53,16 +53,17 @@ pub(crate) const CONTRACT_FIELD_CHANGES: [ContractFieldChange; 10] = [
     }),
 ];
 
-/// Opens the namespace `name` hashes to as an adopted generation of
-/// `dimension` components, which keeps no SimHash directory.
-///
-/// A build session plans only in a generation's namespace. The handle
-/// addresses the rows `VectorIndex::new(name)` addresses, so handles made
-/// there read what this one writes.
-pub(crate) fn index<D: Distance>(name: impl Into<String>, dimension: usize) -> VectorIndex<D> {
+/// Makes the capability of an adopted generation of `dimension` components
+/// in the namespace `name` hashes to within `scope`. It keeps no SimHash
+/// directory.
+pub(crate) fn handle<D: Distance>(
+    name: impl Into<String>,
+    scope: DataScope,
+    dimension: usize,
+) -> ValidatedVectorGenerationHandle {
     let name = name.into();
     let identity = VectorGenerationIdentity::try_new(
-        DataScope::LegacyUnscoped,
+        scope,
         1,
         name.clone(),
         index_id_from_name(&name),
@@ -72,7 +73,19 @@ pub(crate) fn index<D: Distance>(name: impl Into<String>, dimension: usize) -> V
         VectorDimension::try_new(dimension).expect("test index dimension is valid"),
     )
     .expect("test generation identity is valid");
-    VectorIndex::from_generation(&generation::test_support::adopted::<D>(identity))
+    generation::test_support::adopted::<D>(identity)
+}
+
+/// Opens the unscoped namespace `name` hashes to as an adopted generation of
+/// `dimension` components, with a projection registry of its own.
+///
+/// A build session plans only in a generation's namespace. Every handle made
+/// for one name addresses the same rows, so each reads what another writes.
+pub(crate) fn index<D: Distance>(name: impl Into<String>, dimension: usize) -> VectorIndex<D> {
+    VectorIndex::from_generation(
+        &handle::<D>(name, DataScope::LegacyUnscoped, dimension),
+        Default::default(),
+    )
 }
 
 /// Plans one upsert of `node_id` as one entity. Without a `layer` the index

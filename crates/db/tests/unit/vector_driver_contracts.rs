@@ -850,7 +850,12 @@ async fn partitioned_drop_resumes_each_mapping_and_removes_every_namespace() {
         .collect::<Vec<_>>();
     let indexes = generations
         .iter()
-        .map(VectorIndex::<vector::distance::Euclidean>::from_generation)
+        .map(|generation| {
+            VectorIndex::<vector::distance::Euclidean>::from_generation(
+                generation,
+                Default::default(),
+            )
+        })
         .collect::<Vec<_>>();
 
     // A position in the first partition's namespace is no position in the
@@ -2315,7 +2320,10 @@ async fn a_physical_id_allocated_before_planning_conflicts_and_a_stale_watermark
             unreachable!("fixture definition is vector");
         };
         (
-            VectorIndex::<vector::distance::Euclidean>::from_generation(handle.generation()),
+            VectorIndex::<vector::distance::Euclidean>::from_generation(
+                handle.generation(),
+                Default::default(),
+            ),
             VectorIndexConfig::from_v2_definition(
                 other_vector,
                 handle.generation().physical_name(),
@@ -3217,8 +3225,10 @@ async fn partitioned_drop_resumes_within_each_namespace() {
         vector::distance::Euclidean,
     >(&active_handle, mappings[0].physical_index_id)
     .expect("partition mapping validates against the Active handle");
-    let first_index =
-        VectorIndex::<vector::distance::Euclidean>::from_generation(&first_generation);
+    let first_index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+        &first_generation,
+        Default::default(),
+    );
     let first_position = VectorCleanupResume::Physical(
         vector::VectorRows::new(&db, first_index.row_keyspace())
             .cleanup_scan(VectorCleanupFrom::Start)

@@ -390,7 +390,7 @@ async fn prepare_with(
                 done,
                 cancelled: Arc::clone(&cancelled),
                 attempt,
-                progress: Arc::default(),
+                progress: Default::default(),
             },
         ))),
     );
@@ -734,7 +734,7 @@ async fn building_index(
         physical_index_id,
     )
     .expect("building generation validates");
-    VectorIndex::from_generation(handle.generation())
+    VectorIndex::from_generation(handle.generation(), Default::default())
 }
 
 async fn active_index(
@@ -758,6 +758,7 @@ async fn active_index(
     VectorIndex::from_generation(
         &ValidatedVectorGenerationHandle::try_from_active::<Euclidean>(&handle, *physical_index_id)
             .expect("active physical generation validates"),
+        Default::default(),
     )
 }
 
@@ -3152,7 +3153,7 @@ async fn forgetting_a_preparing_build_frees_its_turn_and_memory() {
                 done,
                 cancelled: Arc::clone(&cancelled),
                 attempt,
-                progress: Arc::default(),
+                progress: Default::default(),
             },
         ))),
     );
@@ -3220,7 +3221,7 @@ async fn releasing_the_builds_forgets_every_one() {
         .publish(build_id, Some(Activity::Preparing(progress)));
     // A second build that waits for the turn holds nothing but its slot.
     let waiting = IndexOperationId::from_bytes([0x77; 16]).unwrap();
-    builds.builds.lock().insert(waiting, Arc::default());
+    builds.builds.lock().insert(waiting, Default::default());
     builds.parking.park(waiting);
     assert!(builds.reports.phase(build_id).is_some());
 
@@ -7833,7 +7834,7 @@ async fn a_read_run_takes_no_more_ids_than_its_bound() {
             bytes: READ_RUN_BYTES,
             retry_delay: READ_RUN_RETRY_DELAY,
         },
-        faults: Arc::default(),
+        faults: Default::default(),
     };
     let mut rows = SourceRows::new(&source, source.members.clone(), usize::MAX, u64::MAX, 0);
     // The rows of the first run: the second is not read before they are

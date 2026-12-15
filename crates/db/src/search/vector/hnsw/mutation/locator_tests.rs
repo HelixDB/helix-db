@@ -205,6 +205,7 @@ async fn create<D: Distance>(name: &str) -> (slatedb::Db, VectorIndex<D>) {
     .unwrap();
     let index = VectorIndex::<D>::from_generation(
         &ValidatedVectorGenerationHandle::create_current::<D>(identity).unwrap(),
+        Arc::default(),
     );
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index

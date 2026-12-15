@@ -109,23 +109,30 @@ impl VectorFetchReadStats {
 /// This struct manages a HNSW-based vector index stored in the database.
 /// Each index is independent and can have its own configuration.
 /// The generic parameter D specifies the distance metric.
+///
+/// A handle is made from one validated generation and nothing else, so its
+/// namespace, dimension, projection identity and routing layout are fixed
+/// when it is made and cannot disagree with each other.
 pub(crate) struct VectorIndex<D: Distance> {
     /// Complete physical identity and tenant namespace for every persisted row.
     rows: VectorRowKeyspace,
-    /// Complete managed-generation identity used only by build-session caches.
-    generation_identity: Option<crate::search::vector::VectorGenerationIdentity>,
-    /// Bounded owner for deterministic projection tables used by this handle.
+    /// The generation this handle serves. It keys reusable build sessions and
+    /// carries the dimension every row of the generation is decoded under.
+    generation: crate::search::vector::VectorGenerationIdentity,
+    /// The database's bounded owner of projection tables. The registry holds
+    /// no handle, so sharing it cannot keep a handle or the database alive.
     simhasher_registry: Arc<crate::search::vector::SimHasherRegistry>,
-    /// Descriptor-proven projection identity for managed generations.
-    simhash_identity: Option<crate::search::vector::SimHashIdentity>,
-    /// Complete-generation proof that every vector has a directory row.
+    /// The projection identity the generation's descriptor fixes.
+    simhash: crate::search::vector::SimHashIdentity,
+    /// Whether the generation keeps a directory row for every vector.
     simhash_directory_enabled: bool,
-    /// Identity-bound row helper retained after the registry's first admission.
+    /// The row helper for `simhash`, kept after the registry first admits it.
     ///
-    /// The handle's write-once dimension and immutable descriptor identity make
-    /// a second cache state unrepresentable. Retaining the helper here avoids a
-    /// registry mutex acquisition on every search while the registry continues
-    /// to own bounded projection-table admission across handles.
+    /// This is a memo, not state: there is one value it can ever hold. It is
+    /// filled on first use because admission takes the registry's lock, may
+    /// build a projection table and can be refused, which a handle that never
+    /// hashes a vector must not pay for or fail on. Keeping it spares that
+    /// lock on every later search or staged vector of the same handle.
     simhash_cache: OnceLock<SimHashCache>,
     /// Complete shared-cache capability for this handle.
     memory_access: VectorMemoryAccess,
@@ -133,90 +140,32 @@ pub(crate) struct VectorIndex<D: Distance> {
     layer_selector: LayerSelector,
     /// Factory for query-local sampling state.
     search_randomness: SearchRandomness,
-    /// Authoritative dimension loaded from validated metadata for this handle.
-    ///
-    /// This is write-once because a handle must never decode rows under two
-    /// incompatible schemas. Generation publication will supply the same proof
-    /// through its validated generation handle without changing item row bytes.
-    dimension: OnceLock<crate::search::vector::VectorDimension>,
     /// Phantom data to hold the distance type
     _phantom: PhantomData<D>,
 }
 
 impl<D: Distance> VectorIndex<D> {
-    /// Create a new vector index handle
+    /// Makes the handle of one validated generation.
     ///
-    /// This does not create the index in the database. Use `stage_create` for that.
-    #[cfg(test)]
-    pub fn new(name: impl Into<String>) -> Self {
-        Self::new_scoped(name, DataScope::LegacyUnscoped)
-    }
-
-    /// Create a new tenant-scoped vector index handle.
-    ///
-    /// This does not create the index in the database. Use `stage_create` for that.
-    #[cfg(test)]
-    pub(crate) fn new_scoped(name: impl Into<String>, tenant_scope: DataScope) -> Self {
-        let name = name.into();
-        Self {
-            rows: VectorRowKeyspace::new(name, tenant_scope),
-            generation_identity: None,
-            simhasher_registry: Arc::new(crate::search::vector::SimHasherRegistry::default()),
-            simhash_identity: None,
-            simhash_directory_enabled: false,
-            simhash_cache: OnceLock::new(),
-            memory_access: VectorMemoryAccess::uncached(),
-            layer_selector: LayerSelector::random(),
-            search_randomness: SearchRandomness::QueryDerived,
-            dimension: OnceLock::new(),
-            _phantom: PhantomData,
-        }
-    }
-
-    /// Creates a descriptor-bound handle using its allocated physical ID.
+    /// `simhasher_registry` is the registry of the database the generation
+    /// lives in. Nothing is read: the generation's metadata row is opened
+    /// separately, by whoever needs it proven.
     pub(crate) fn from_generation(
         handle: &crate::search::vector::ValidatedVectorGenerationHandle,
+        simhasher_registry: Arc<crate::search::vector::SimHasherRegistry>,
     ) -> Self {
         Self {
-            rows: VectorRowKeyspace::from_allocated(
-                handle.physical_name().to_string(),
-                handle.identity().physical_index_id(),
-                handle.scope(),
-            ),
-            generation_identity: Some(handle.identity().clone()),
-            simhasher_registry: Arc::new(crate::search::vector::SimHasherRegistry::default()),
-            simhash_identity: Some(handle.simhash_identity()),
+            rows: handle.row_keyspace(),
+            generation: handle.identity().clone(),
+            simhasher_registry,
+            simhash: handle.simhash_identity(),
             simhash_directory_enabled: handle.has_simhash_directory(),
             simhash_cache: OnceLock::new(),
             memory_access: VectorMemoryAccess::uncached(),
             layer_selector: LayerSelector::random(),
             search_randomness: SearchRandomness::QueryDerived,
-            dimension: OnceLock::new(),
             _phantom: PhantomData,
         }
-    }
-
-    /// Rebinds projection retention to the registry owned by the database runtime.
-    ///
-    /// Production factories use this before any vector operation. Standalone
-    /// public handles retain a private bounded owner for API compatibility.
-    pub(crate) fn with_simhasher_registry(
-        mut self,
-        registry: Arc<crate::search::vector::SimHasherRegistry>,
-    ) -> Self {
-        self.simhasher_registry = registry;
-        self.simhash_cache = OnceLock::new();
-        self
-    }
-
-    /// Binds managed projection semantics to an already validated descriptor.
-    pub(in crate::search::vector) fn with_simhash_identity(
-        mut self,
-        identity: crate::search::vector::SimHashIdentity,
-    ) -> Self {
-        self.simhash_identity = Some(identity);
-        self.simhash_cache = OnceLock::new();
-        self
     }
 
     /// Selects how this handle's row batches are fetched from storage.
@@ -232,50 +181,33 @@ impl<D: Distance> VectorIndex<D> {
         self
     }
 
-    /// Returns the handle-retained SimHash row helper for validated metadata.
+    /// Returns the SimHash row helper of this handle's generation.
     ///
-    /// The first call binds the write-once handle dimension and admits the
-    /// descriptor identity through the bounded registry. Later calls borrow the
-    /// same helper without reacquiring the registry mutex. Legacy handles derive
-    /// the deployed current identity from metadata, preserving existing rows.
+    /// `dimension` is the dimension the caller read from stored metadata; one
+    /// that is not the generation's is refused before anything is hashed. The
+    /// first call admits the projection identity through the bounded
+    /// registry, and later calls borrow the same helper without its lock.
     pub(in crate::search::vector) fn simhash_cache(
         &self,
         dimension: usize,
     ) -> Result<&SimHashCache, HelixDbError> {
-        match self.simhash_identity {
-            Some(identity) if identity.dimension().get() != dimension => {
-                return Err(HelixDbError::InvariantViolation(format!(
-                    "descriptor SimHash dimension {} disagrees with metadata dimension {dimension}",
-                    identity.dimension().get()
-                )));
-            }
-            Some(_) | None => {}
+        if self.simhash.dimension().get() != dimension {
+            return Err(HelixDbError::InvariantViolation(format!(
+                "descriptor SimHash dimension {} disagrees with metadata dimension {dimension}",
+                self.simhash.dimension().get()
+            )));
         }
-        self.remember_dimension(dimension)?;
         if let Some(cache) = self.simhash_cache.get() {
             return Ok(cache);
         }
-
-        let cache = match self.simhash_identity {
-            Some(identity) => SimHashCache::try_new_scoped_with_identity(
-                self.id(),
-                self.scope(),
-                identity,
-                &self.simhasher_registry,
-            ),
-            None => SimHashCache::try_new_scoped_in(
-                self.id(),
-                dimension,
-                self.scope(),
-                &self.simhasher_registry,
-            ),
-        }
+        let cache = SimHashCache::try_new_scoped_with_identity(
+            self.id(),
+            self.scope(),
+            self.simhash,
+            &self.simhasher_registry,
+        )
         .map_err(|error| HelixDbError::Config(error.to_string()))?;
-        let _ = self.simhash_cache.set(cache);
-        Ok(self
-            .simhash_cache
-            .get()
-            .expect("this call or a concurrent call initialized the SimHash cache"))
+        Ok(self.simhash_cache.get_or_init(|| cache))
     }
 
     /// Selects the HNSW layer for one mutation when no replay layer was supplied.
@@ -333,15 +265,18 @@ impl<D: Distance> VectorIndex<D> {
         &self.rows
     }
 
-    /// Returns the complete managed identity required by a reusable build session.
-    pub(in crate::search::vector) fn build_session_identity(
+    /// Returns the generation identity a reusable build session is keyed by.
+    pub(in crate::search::vector) const fn build_session_identity(
         &self,
-    ) -> Result<&crate::search::vector::VectorGenerationIdentity, HelixDbError> {
-        self.generation_identity.as_ref().ok_or_else(|| {
-            HelixDbError::InvariantViolation(
-                "vector build session requires a validated managed generation".to_string(),
-            )
-        })
+    ) -> &crate::search::vector::VectorGenerationIdentity {
+        &self.generation
+    }
+
+    /// Returns the dimension every row of this handle's generation has.
+    pub(in crate::search::vector) const fn dimension(
+        &self,
+    ) -> crate::search::vector::VectorDimension {
+        self.generation.dimension()
     }
 
     /// Returns the tenant namespace bound to every persisted row for this handle.
@@ -404,58 +339,23 @@ impl<D: Distance> VectorIndex<D> {
         self.rows.physical_name()
     }
 
-    /// Binds this handle to the dimension of validated index metadata.
+    /// Refuses metadata of another dimension than this handle's generation.
     ///
-    /// Repeating the same binding is idempotent. Observing another dimension on
-    /// the same handle is an invariant violation rather than a mutable schema
-    /// transition, so no row can be decoded under ambiguous dimensions.
-    pub(in crate::search::vector) fn remember_dimension(
+    /// A handle never writes metadata it could not decode rows under, so no
+    /// row can be read under two dimensions.
+    pub(in crate::search::vector) fn require_dimension(
         &self,
         dimension: usize,
-    ) -> Result<crate::search::vector::VectorDimension, HelixDbError> {
-        let dimension =
-            crate::search::vector::VectorDimension::try_new(dimension).map_err(|error| {
-                HelixDbError::InvalidVectorConfig(
-                    crate::search::vector::VectorConfigError::Dimension(error),
-                )
-            })?;
-        if let Some(remembered) = self.dimension.get() {
-            if *remembered != dimension {
-                return Err(HelixDbError::InvariantViolation(format!(
-                    "vector index '{}' dimension changed within one handle: {} -> {}",
-                    self.name(),
-                    remembered.get(),
-                    dimension.get()
-                )));
-            }
-            return Ok(*remembered);
+    ) -> Result<(), HelixDbError> {
+        if dimension != self.dimension().get() {
+            return Err(HelixDbError::InvariantViolation(format!(
+                "vector index '{}' dimension changed within one handle: {} -> {}",
+                self.name(),
+                self.dimension().get(),
+                dimension
+            )));
         }
-        let _ = self.dimension.set(dimension);
-        Ok(*self
-            .dimension
-            .get()
-            .expect("dimension is initialized by this method"))
-    }
-
-    /// Returns the dimension proof required by the item decoder.
-    ///
-    /// The first call validates and loads metadata; later calls are lock-free
-    /// reads from the write-once binding. Callers processing multiple rows should
-    /// obtain this once per operation and reuse it throughout the loop.
-    pub(in crate::search::vector) async fn expected_dimension(
-        &self,
-        txn: &(impl DbReadOps + Send + Sync),
-    ) -> Result<crate::search::vector::VectorDimension, HelixDbError> {
-        if let Some(dimension) = self.dimension.get() {
-            return Ok(*dimension);
-        }
-        self.get_metadata(txn)
-            .await?
-            .ok_or_else(|| HelixDbError::IndexNotFound(self.name().to_string()))?;
-        Ok(*self
-            .dimension
-            .get()
-            .expect("validated metadata initializes the dimension"))
+        Ok(())
     }
 
     // =========================================================================
@@ -489,7 +389,7 @@ impl<D: Distance> VectorIndex<D> {
             return Err(HelixDbError::IndexAlreadyExists(self.name().to_string()));
         }
 
-        self.remember_dimension(config.dimension)?;
+        self.require_dimension(config.dimension)?;
         // Create metadata
         let metadata = VectorIndexMetadata::new(config);
         // Store metadata
@@ -518,11 +418,7 @@ impl<D: Distance> VectorIndex<D> {
         &self,
         txn: &(impl DbReadOps + Send + Sync),
     ) -> Result<Option<VectorIndexMetadata>, HelixDbError> {
-        let metadata = VectorRows::new(txn, &self.rows).metadata().await?;
-        if let Some(metadata) = &metadata {
-            self.remember_dimension(metadata.config.dimension)?;
-        }
-        Ok(metadata)
+        VectorRows::new(txn, &self.rows).metadata().await
     }
 
     /// Measures the exact current metadata point-read key/value bytes.
@@ -688,7 +584,7 @@ impl<D: Distance> VectorIndex<D> {
         if missing.is_empty() {
             return Ok(());
         }
-        let expected_dimension = self.expected_dimension(txn).await?;
+        let expected_dimension = self.dimension();
 
         let mut layer_zero_fallback = Vec::new();
         let missing = if layer > 0 {
@@ -1063,7 +959,7 @@ impl<D: Distance> VectorIndex<D> {
             .await?
         {
             Some(data) => {
-                let item = decode_item::<D>(&data, self.expected_dimension(txn).await?)?;
+                let item = decode_item::<D>(&data, self.dimension())?;
                 Ok(Some(item))
             }
             None => Ok(None),
@@ -1114,7 +1010,7 @@ impl<D: Distance> VectorIndex<D> {
         else {
             return Ok(None);
         };
-        let item = decode_item::<D>(&data, self.expected_dimension(txn).await?)?;
+        let item = decode_item::<D>(&data, self.dimension())?;
         Ok(Some(item))
     }
 
@@ -1309,7 +1205,7 @@ mod tests {
 
     #[test]
     fn simhash_cache_is_bound_once_to_the_handle_dimension() {
-        let index = VectorIndex::<Cosine>::new("cached-simhasher");
+        let index = test_support::index::<Cosine>("cached-simhasher", 32);
         let first = index.simhash_cache(32).unwrap();
         let second = index.simhash_cache(32).unwrap();
 
@@ -1318,14 +1214,15 @@ mod tests {
         assert!(matches!(
             index.simhash_cache(64),
             Err(HelixDbError::InvariantViolation(message))
-                if message.contains("dimension changed within one handle")
+                if message
+                    == "descriptor SimHash dimension 32 disagrees with metadata dimension 64"
         ));
     }
 
     #[tokio::test]
     async fn create_and_reopen_reject_invalid_physical_config_before_index_work() {
         let db = test_inner_db("invalid_physical_vector_config").await;
-        let index = VectorIndex::<Cosine>::new("invalid-config");
+        let index = test_support::index::<Cosine>("invalid-config", 2);
 
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let error = index
@@ -1361,7 +1258,7 @@ mod tests {
         ));
         drop(read_txn);
 
-        let contradictory_index = VectorIndex::<Cosine>::new("contradictory-metadata");
+        let contradictory_index = test_support::index::<Cosine>("contradictory-metadata", 2);
         let mut contradictory_metadata = VectorIndexMetadata::new(VectorIndexConfig::new(
             contradictory_index.name(),
             "embedding",
@@ -1623,7 +1520,10 @@ mod tests {
             crate::encoding::keys::scope::TenantId::from_ulid_str("0000000000000000000000000A")
                 .unwrap(),
         );
-        let scoped = VectorIndex::<Cosine>::new_scoped("scoped", scope);
+        let scoped = VectorIndex::<Cosine>::from_generation(
+            &test_support::handle::<Cosine>("scoped", scope, 2),
+            Arc::default(),
+        );
         let physical = scoped.vector_key(VectorKey::TxnGuard(VectorTxnGuardKey::new(scoped.id())));
         assert!(scoped.strip_physical_key(&physical).is_ok());
         assert!(scoped.strip_physical_key(b"outside-tenant").is_err());
@@ -1633,7 +1533,7 @@ mod tests {
             index_id_from_name("modes"),
             u64::MAX,
         ));
-        let managed_read = VectorIndex::<Cosine>::new("modes")
+        let managed_read = test_support::index::<Cosine>("modes", 2)
             .with_managed_read_cache(
                 Arc::clone(&store),
                 Arc::new(VectorMemoryPendingDirtyRows::default()),
@@ -1647,7 +1547,7 @@ mod tests {
             u64::MAX,
         ));
         assert!(matches!(
-            VectorIndex::<Cosine>::new("modes").with_managed_read_cache(
+            test_support::index::<Cosine>("modes", 2).with_managed_read_cache(
                 wrong_store,
                 Arc::new(VectorMemoryPendingDirtyRows::default()),
             ),
@@ -2237,7 +2137,6 @@ mod tests {
         let measured = MeasuredVectorTransaction::new(&txn);
         let identity = test_support::index::<Cosine>("embeddings", 3)
             .build_session_identity()
-            .unwrap()
             .clone();
         let key = (0, 99);
         let neighbors = canonical_neighbor_set(key.1, vec![2, 4, 8]);
@@ -2267,7 +2166,6 @@ mod tests {
         let measured = MeasuredVectorTransaction::new(&txn);
         let identity = test_support::index::<Cosine>("embeddings", 3)
             .build_session_identity()
-            .unwrap()
             .clone();
         let row = MutationOpCache::<Cosine>::node_row_id(0, 99);
         let mut session = VectorBuildSession::<Cosine>::new(NonZeroU64::new(1 << 20).unwrap());
@@ -2304,7 +2202,7 @@ mod tests {
 
     #[test]
     fn test_stage_neighbors_preserves_first_original_snapshot() {
-        let index = VectorIndex::<Cosine>::new("embeddings");
+        let index = test_support::index::<Cosine>("embeddings", 2);
         let key = (0, 42);
         let mut mutation_cache = MutationOpCache::<Cosine>::default();
         install_clean_test_neighbors(&mut mutation_cache, key.0, key.1, vec![1, 2]);
@@ -2331,7 +2229,7 @@ mod tests {
         let db = test_inner_db("stage_neighbors_validates_canonical_set").await;
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
-        let index = VectorIndex::<Cosine>::new("embeddings");
+        let index = test_support::index::<Cosine>("embeddings", 2);
         let mut mutation_cache = MutationOpCache::<Cosine>::with_degree_limits(2, 1).unwrap();
 
         let unloaded = index
@@ -2363,7 +2261,7 @@ mod tests {
 
     #[test]
     fn test_fixed_search_seed_replays_independently_of_query_inputs() {
-        let index = VectorIndex::<Cosine>::new("fixed_search_seed").with_search_seed(7);
+        let index = test_support::index::<Cosine>("fixed_search_seed", 2).with_search_seed(7);
         let mut first = index.search_randomness.start(&SimHash::from_bits(1), 2, 3);
         let mut second =
             index
@@ -2450,7 +2348,7 @@ mod tests {
     #[tokio::test]
     async fn test_resolve_canonical_key_missing_simhash_is_invariant_violation() {
         let db = test_inner_db("resolve_missing_simhash_invariant").await;
-        let index = VectorIndex::<Cosine>::new("resolve_missing_simhash_invariant_idx");
+        let index = test_support::index::<Cosine>("resolve_missing_simhash_invariant_idx", 2);
         let node_id = 91u64;
         let layer0_key =
             VectorKey::Layer0Neighbors(VectorLayer0NeighborsKey::new(index.id(), node_id))
@@ -2868,7 +2766,7 @@ mod tests {
     #[tokio::test]
     async fn test_batch_item_fetch_matches_single_fetch_for_upper_cache_db_and_missing() {
         let db = test_inner_db("batch_fetch_upper_parity").await;
-        let base_index = VectorIndex::<Cosine>::new("batch_fetch_upper_parity_idx");
+        let base_index = test_support::index::<Cosine>("batch_fetch_upper_parity_idx", 2);
         let store = Arc::new(VectorMemoryStore::new(
             DataScope::LegacyUnscoped,
             base_index.id(),
@@ -2880,7 +2778,6 @@ mod tests {
                 Arc::new(VectorMemoryPendingDirtyRows::default()),
             )
             .unwrap();
-        index.remember_dimension(2).unwrap();
 
         let cached_item = cosine_test_item(&[1.0, 0.0]);
         let pending_item = cosine_test_item(&[0.0, 1.0]);
@@ -2942,7 +2839,7 @@ mod tests {
 
     #[test]
     fn managed_read_attachment_validates_identity() {
-        let base_index = VectorIndex::<Cosine>::new("snapshot_lookup_only_idx");
+        let base_index = test_support::index::<Cosine>("snapshot_lookup_only_idx", 2);
         let store = Arc::new(VectorMemoryStore::new(
             DataScope::LegacyUnscoped,
             base_index.id(),
@@ -2959,7 +2856,7 @@ mod tests {
     async fn test_pending_dirty_rows_bypass_stale_upper_vector_cache() {
         let db = test_inner_db("pending_dirty_bypasses_upper_vector_cache").await;
         let base_index =
-            VectorIndex::<Cosine>::new("pending_dirty_bypasses_upper_vector_cache_idx");
+            test_support::index::<Cosine>("pending_dirty_bypasses_upper_vector_cache_idx", 2);
         let store = Arc::new(VectorMemoryStore::new(
             DataScope::LegacyUnscoped,
             base_index.id(),
@@ -2969,7 +2866,6 @@ mod tests {
         let index = base_index
             .with_managed_read_cache(Arc::clone(&store), Arc::clone(&pending_rows))
             .unwrap();
-        index.remember_dimension(2).unwrap();
 
         let node_id = 42;
         let stale_item = cosine_test_item(&[1.0, 0.0]);

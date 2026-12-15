@@ -49,9 +49,7 @@ impl<D: Distance> ValidatedVectorReadIndex<D> {
         visibility: VectorReadVisibility,
     ) -> Result<Self, VectorGenerationValidationError> {
         handle.validate_distance::<D>()?;
-        let mut index = VectorIndex::from_generation(handle)
-            .with_simhasher_registry(simhasher_registry)
-            .with_simhash_identity(handle.simhash_identity());
+        let mut index = VectorIndex::from_generation(handle, simhasher_registry);
         let cache_read_guard = match visibility {
             VectorReadVisibility::Comparable(sequence) => {
                 registry.read_guard_for(handle, sequence).ok()

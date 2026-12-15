@@ -746,14 +746,15 @@ async fn assert_vector_search<D: crate::search::vector::Distance>(
         physical_id,
     )
     .expect("active vector generation validates");
-    let hits = crate::search::vector::VectorIndex::<D>::from_generation(&generation)
-        .search(
-            db.inner_db().as_ref(),
-            query,
-            &crate::search::vector::SearchParams::new(1).expect("one result is valid"),
-        )
-        .await
-        .expect("adopted vector searches");
+    let hits =
+        crate::search::vector::VectorIndex::<D>::from_generation(&generation, Arc::default())
+            .search(
+                db.inner_db().as_ref(),
+                query,
+                &crate::search::vector::SearchParams::new(1).expect("one result is valid"),
+            )
+            .await
+            .expect("adopted vector searches");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].entity_id(), expected_entity_id);
 }
@@ -2994,7 +2995,7 @@ async fn prepare_vector_recovery(recovery_stage: VectorRecoveryStage) -> Prepare
             crate::search::vector::test_support::upsert(
                 &crate::search::vector::VectorIndex::<
                     crate::search::vector::distance::Cosine,
-                >::from_generation(&current_generation),
+                >::from_generation(&current_generation, Arc::default()),
                 &crate::search::vector::MeasuredVectorTransaction::new(&transaction),
                 77,
                 &[1.0, 0.0, 0.0],

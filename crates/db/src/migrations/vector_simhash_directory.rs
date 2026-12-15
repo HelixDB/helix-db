@@ -1418,7 +1418,7 @@ mod tests {
         let validated =
             ValidatedVectorGenerationHandle::try_from_active::<D>(&active, physical_index_id)
                 .expect("active legacy generation validates");
-        let index = VectorIndex::<D>::from_generation(&validated);
+        let index = VectorIndex::<D>::from_generation(&validated, Arc::default());
         let create = db
             .begin(IsolationLevel::SerializableSnapshot)
             .expect("create transaction opens");
@@ -1745,14 +1745,15 @@ mod tests {
                 ..
             }
         ));
-        let hits = VectorIndex::<vector::distance::Cosine>::from_generation(&generation)
-            .search(
-                &db,
-                &[1.0, 0.0, 0.0],
-                &SearchParams::new(3).expect("search limit validates"),
-            )
-            .await
-            .expect("unfiltered search remains available");
+        let hits =
+            VectorIndex::<vector::distance::Cosine>::from_generation(&generation, Arc::default())
+                .search(
+                    &db,
+                    &[1.0, 0.0, 0.0],
+                    &SearchParams::new(3).expect("search limit validates"),
+                )
+                .await
+                .expect("unfiltered search remains available");
         assert_eq!(hits.len(), 3);
     }
 

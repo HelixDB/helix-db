@@ -163,6 +163,7 @@ fn identity(dimension: usize) -> VectorGenerationIdentity {
 fn index<D: Distance>(dimension: usize) -> VectorIndex<D> {
     VectorIndex::from_generation(
         &ValidatedVectorGenerationHandle::create_current::<D>(identity(dimension)).unwrap(),
+        Arc::default(),
     )
 }
 

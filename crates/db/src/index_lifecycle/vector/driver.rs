@@ -3833,9 +3833,9 @@ async fn try_start_presearch<D: Distance + 'static>(
         ));
     }
     let handle = target.physical::<D>(physical_index_id)?;
-    let index = VectorIndex::<D>::from_generation(&handle)
-        .with_simhasher_registry(Arc::clone(&resources.simhasher_registry))
-        .with_batch_reads(resources.batch_reads);
+    let index =
+        VectorIndex::<D>::from_generation(&handle, Arc::clone(&resources.simhasher_registry))
+            .with_batch_reads(resources.batch_reads);
     let jobs = effects
         .iter()
         .map(|effect| {
@@ -4106,8 +4106,7 @@ async fn apply_planned_change<D: Distance>(
                 return Err(corruption(METADATA_OF_ANOTHER_CONTRACT));
             }
         }
-        VectorIndex::<D>::from_generation(handle)
-            .with_simhasher_registry(Arc::clone(&simhasher_registry))
+        VectorIndex::<D>::from_generation(handle, Arc::clone(&simhasher_registry))
             .with_batch_reads(batch_reads)
             .stage_delete_with_build_session(write, entity_id.get(), build_session)
             .await?;
@@ -4116,9 +4115,8 @@ async fn apply_planned_change<D: Distance>(
     else {
         return Ok(());
     };
-    let index = VectorIndex::<D>::from_generation(handle)
-        .with_simhasher_registry(simhasher_registry)
-        .with_batch_reads(batch_reads);
+    let index =
+        VectorIndex::<D>::from_generation(handle, simhasher_registry).with_batch_reads(batch_reads);
     // A newly allocated namespace was proven absent before planning. Only a
     // build creates an existing namespace, its unpartitioned one, with its
     // first scanned entity: an Active generation's metadata was written before
@@ -4551,8 +4549,7 @@ async fn validate_mappings_or_finish<D: Distance>(
                 let planning = db.begin(IsolationLevel::Snapshot)?;
                 let planning_write = MeasuredVectorTransaction::new(&planning);
                 let checkpoint = planning_write.checkpoint();
-                VectorIndex::<D>::from_generation(handle.generation())
-                    .with_simhasher_registry(simhasher_registry)
+                VectorIndex::<D>::from_generation(handle.generation(), simhasher_registry)
                     .stage_create(
                         &planning_write,
                         VectorIndexConfig::from_v2_definition(
@@ -5411,7 +5408,10 @@ mod tests {
                 vector::distance::Euclidean,
             >(&active_handle, *physical_index_id)
             .expect("active physical generation validates");
-            let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
+            let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+                &generation,
+                Arc::default(),
+            );
             for id in 0..3_000_u64 {
                 assert_eq!(
                     index.get_item(&db, id).await.unwrap().is_some(),
@@ -5517,7 +5517,10 @@ mod tests {
                 vector::distance::Euclidean,
             >(&active_handle, *physical_index_id)
             .expect("active physical generation validates");
-            let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
+            let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+                &generation,
+                Arc::default(),
+            );
             for id in 0..192_u64 {
                 assert_eq!(
                     index.get_item(&db, id).await.unwrap().is_some(),
@@ -5634,7 +5637,10 @@ mod tests {
                 vector::distance::Euclidean,
             >(&active_handle, *physical_index_id)
             .expect("active physical generation validates");
-            let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
+            let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+                &generation,
+                Arc::default(),
+            );
             for id in 0..80_u64 {
                 assert_eq!(
                     index.get_item(&db, id).await.unwrap().is_some(),
@@ -5690,7 +5696,10 @@ mod tests {
             vector::distance::Euclidean,
         >(&active_handle, *physical_index_id)
         .expect("active physical generation validates");
-        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
+        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+            &generation,
+            Arc::default(),
+        );
         assert!(index.get_item(&db, 0).await.unwrap().is_some());
         assert!(index.get_item(&db, 1).await.unwrap().is_some());
 
@@ -5925,7 +5934,10 @@ mod tests {
             vector::distance::Euclidean,
         >(&active_handle, *physical_index_id)
         .expect("active physical generation validates");
-        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
+        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+            &generation,
+            Arc::default(),
+        );
         for (entity_id, vector) in [(1, [1.0, 1.0, 2.0]), (6, [9.0, 9.0, 9.0])] {
             let item = index
                 .get_item(&db, entity_id)
@@ -6054,11 +6066,14 @@ mod tests {
             vector::distance::Euclidean,
         >(&active_handle, *physical_index_id)
         .expect("active physical generation validates");
-        let item = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation)
-            .get_item(&db, 0)
-            .await
-            .unwrap()
-            .expect("the repaired entity is indexed");
+        let item = VectorIndex::<vector::distance::Euclidean>::from_generation(
+            &generation,
+            Arc::default(),
+        )
+        .get_item(&db, 0)
+        .await
+        .unwrap()
+        .expect("the repaired entity is indexed");
         assert_eq!(item.vector.to_vec(), repaired);
         db.close().await.expect("vector test database closes");
     }
@@ -6146,7 +6161,10 @@ mod tests {
             vector::distance::Euclidean,
         >(&active_handle, *physical_index_id)
         .expect("active physical generation validates");
-        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
+        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+            &generation,
+            Arc::default(),
+        );
         let params = SearchParams::new(VECTORS.len())
             .unwrap()
             .with_ef(VECTORS.len())

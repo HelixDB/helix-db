@@ -645,6 +645,7 @@ async fn direct_run<D: Distance>(seed: u64, applied: &mut BTreeMap<String, u64>)
         .unwrap();
         VectorIndex::<D>::from_generation(
             &vector::ValidatedVectorGenerationHandle::create_current::<D>(identity).unwrap(),
+            Arc::default(),
         )
     });
     let create = db.begin(IsolationLevel::Snapshot).unwrap();

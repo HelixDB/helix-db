@@ -4193,8 +4193,7 @@ async fn write_step<D: Distance>(
     let recorder = VectorWriteRecorder::new();
     let mut batch = WriteBatch {
         step,
-        index: VectorIndex::<D>::from_generation(&handle)
-            .with_simhasher_registry(Arc::clone(step.simhasher_registry))
+        index: VectorIndex::<D>::from_generation(&handle, Arc::clone(step.simhasher_registry))
             .with_batch_reads(step.batch_reads),
         config: VectorIndexConfig::from_v2_definition(step.definition, handle.physical_name()),
         target,
