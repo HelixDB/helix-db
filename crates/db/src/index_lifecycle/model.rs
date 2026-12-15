@@ -1852,6 +1852,525 @@ mod tests {
         );
     }
 
+    /// The numbers of a stored vector definition, as the record decoder
+    /// hands them to [`ValidatedVectorIndexDefinition::try_new`].
+    #[derive(Debug, Clone, Copy)]
+    struct StoredVectorSettings {
+        dimension: u32,
+        m: u32,
+        m0: u32,
+        ef_construction: u32,
+        ml: f32,
+        simhash_threshold: u32,
+        sampling_ratio: f32,
+        adaptive_failure_probability: f32,
+    }
+
+    impl StoredVectorSettings {
+        const VALID: Self = Self {
+            dimension: 3,
+            m: 16,
+            m0: 32,
+            ef_construction: 200,
+            ml: 0.36,
+            simhash_threshold: 43,
+            sampling_ratio: 0.8,
+            adaptive_failure_probability: 0.1,
+        };
+
+        fn definition(self) -> Result<ValidatedVectorIndexDefinition, IndexV2ModelError> {
+            ValidatedVectorIndexDefinition::try_new(
+                IndexElementKind::Node,
+                "Doc",
+                "embedding",
+                None::<String>,
+                self.dimension,
+                VectorDistanceMetric::Cosine,
+                self.m,
+                self.m0,
+                self.ef_construction,
+                self.ml,
+                self.simhash_threshold,
+                self.sampling_ratio,
+                true,
+                self.adaptive_failure_probability,
+            )
+        }
+    }
+
+    #[test]
+    fn stored_vector_settings_are_accepted_up_to_each_boundary() {
+        let valid = StoredVectorSettings::VALID;
+        for settings in [
+            valid,
+            StoredVectorSettings {
+                dimension: 1,
+                ..valid
+            },
+            StoredVectorSettings {
+                dimension: u32::MAX,
+                ..valid
+            },
+            StoredVectorSettings {
+                m: 1,
+                m0: 1,
+                ef_construction: 1,
+                ..valid
+            },
+            StoredVectorSettings {
+                m: u32::MAX,
+                m0: u32::MAX,
+                ef_construction: u32::MAX,
+                ..valid
+            },
+            StoredVectorSettings {
+                m0: valid.m,
+                ef_construction: valid.m,
+                ..valid
+            },
+            StoredVectorSettings {
+                ml: f32::from_bits(1),
+                ..valid
+            },
+            StoredVectorSettings {
+                ml: f32::MAX,
+                ..valid
+            },
+            StoredVectorSettings {
+                simhash_threshold: 0,
+                ..valid
+            },
+            StoredVectorSettings {
+                simhash_threshold: SIMHASH_BITS as u32,
+                ..valid
+            },
+            StoredVectorSettings {
+                sampling_ratio: 0.0,
+                ..valid
+            },
+            StoredVectorSettings {
+                sampling_ratio: 1.0,
+                ..valid
+            },
+            StoredVectorSettings {
+                adaptive_failure_probability: 1e-6,
+                ..valid
+            },
+            StoredVectorSettings {
+                adaptive_failure_probability: 0.999_999,
+                ..valid
+            },
+        ] {
+            let definition = settings.definition().unwrap();
+            assert_eq!(definition.dimension(), settings.dimension);
+            assert_eq!(definition.m(), settings.m);
+            assert_eq!(definition.m0(), settings.m0);
+            assert_eq!(definition.ef_construction(), settings.ef_construction);
+            assert_eq!(definition.ml().to_bits(), settings.ml.to_bits());
+            assert_eq!(definition.simhash_threshold(), settings.simhash_threshold);
+            assert_eq!(
+                definition.sampling_ratio().to_bits(),
+                settings.sampling_ratio.to_bits()
+            );
+            assert_eq!(
+                definition.adaptive_failure_probability().to_bits(),
+                settings.adaptive_failure_probability.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn stored_vector_settings_are_rejected_past_each_boundary() {
+        let valid = StoredVectorSettings::VALID;
+        let non_zero = "must be non-zero";
+        let layer_multiplier = "must be finite and positive";
+        let sampling_ratio = "must be finite and within [0, 1]";
+        let failure_probability = "must be finite and within [1e-6, 0.999999]";
+        for (settings, field, reason) in [
+            (
+                StoredVectorSettings {
+                    dimension: 0,
+                    ..valid
+                },
+                "dimension",
+                non_zero,
+            ),
+            (StoredVectorSettings { m: 0, ..valid }, "m", non_zero),
+            (StoredVectorSettings { m0: 0, ..valid }, "m0", non_zero),
+            (
+                StoredVectorSettings {
+                    ef_construction: 0,
+                    ..valid
+                },
+                "ef_construction",
+                non_zero,
+            ),
+        ]
+        .into_iter()
+        .chain(
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, -0.36]
+                .map(|ml| (StoredVectorSettings { ml, ..valid }, "ml", layer_multiplier)),
+        )
+        .chain(
+            [SIMHASH_BITS as u32 + 1, u32::MAX].map(|simhash_threshold| {
+                (
+                    StoredVectorSettings {
+                        simhash_threshold,
+                        ..valid
+                    },
+                    "simhash_threshold",
+                    "exceeds SimHash bit width",
+                )
+            }),
+        )
+        .chain(
+            [
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                -f32::from_bits(1),
+                f32::from_bits(1.0_f32.to_bits() + 1),
+            ]
+            .map(|ratio| {
+                (
+                    StoredVectorSettings {
+                        sampling_ratio: ratio,
+                        ..valid
+                    },
+                    "sampling_ratio",
+                    sampling_ratio,
+                )
+            }),
+        )
+        .chain(
+            [
+                f32::NAN,
+                f32::INFINITY,
+                0.0,
+                1.0,
+                -0.1,
+                f32::from_bits(1e-6_f32.to_bits() - 1),
+                f32::from_bits(0.999_999_f32.to_bits() + 1),
+            ]
+            .map(|probability| {
+                (
+                    StoredVectorSettings {
+                        adaptive_failure_probability: probability,
+                        ..valid
+                    },
+                    "adaptive_failure_probability",
+                    failure_probability,
+                )
+            }),
+        ) {
+            assert_eq!(
+                settings.definition(),
+                Err(IndexV2ModelError::InvalidVectorSetting { field, reason }),
+                "{settings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_vector_components_are_bounded_like_every_index_component() {
+        let definition = |label: String, property: String, tenant_property: Option<String>| {
+            ValidatedVectorIndexDefinition::try_new(
+                IndexElementKind::Node,
+                label,
+                property,
+                tenant_property,
+                3,
+                VectorDistanceMetric::Cosine,
+                16,
+                32,
+                200,
+                0.36,
+                43,
+                0.8,
+                true,
+                0.1,
+            )
+        };
+        let longest = "x".repeat(INDEX_COMPONENT_MAX_LEN);
+        let too_long = "x".repeat(INDEX_COMPONENT_MAX_LEN + 1);
+        assert!(definition(longest.clone(), longest.clone(), Some(longest.clone())).is_ok());
+        for (label, property, tenant_property, kind) in [
+            (&too_long, &longest, None, "label"),
+            (&longest, &too_long, None, "property"),
+            (&longest, &longest, Some(&too_long), "tenant property"),
+        ] {
+            assert_eq!(
+                definition(label.clone(), property.clone(), tenant_property.cloned()),
+                Err(IndexV2ModelError::OversizedComponent {
+                    kind,
+                    actual: INDEX_COMPONENT_MAX_LEN + 1,
+                    maximum: INDEX_COMPONENT_MAX_LEN,
+                })
+            );
+        }
+        for (label, property, tenant_property, kind) in [
+            ("", "embedding", None, "label"),
+            ("Doc", "", None, "property"),
+            ("Doc", "embedding", Some(""), "tenant property"),
+        ] {
+            assert_eq!(
+                definition(
+                    label.to_string(),
+                    property.to_string(),
+                    tenant_property.map(str::to_string)
+                ),
+                Err(IndexV2ModelError::EmptyComponent { kind })
+            );
+        }
+    }
+
+    /// When several settings are invalid the first one in stored order is
+    /// reported, and a setting is reported before a component.
+    #[test]
+    fn stored_vector_settings_report_the_first_invalid_field() {
+        let invalid = ValidatedVectorIndexDefinition::try_new(
+            IndexElementKind::Node,
+            "",
+            "",
+            Some(""),
+            3,
+            VectorDistanceMetric::Cosine,
+            16,
+            32,
+            200,
+            f32::NAN,
+            u32::MAX,
+            f32::NAN,
+            true,
+            f32::NAN,
+        );
+        assert_eq!(
+            invalid,
+            Err(IndexV2ModelError::InvalidVectorSetting {
+                field: "ml",
+                reason: "must be finite and positive",
+            })
+        );
+        let invalid = ValidatedVectorIndexDefinition::try_new(
+            IndexElementKind::Node,
+            "",
+            "",
+            Some(""),
+            3,
+            VectorDistanceMetric::Cosine,
+            16,
+            32,
+            200,
+            0.36,
+            43,
+            0.8,
+            true,
+            f32::NAN,
+        );
+        assert_eq!(
+            invalid,
+            Err(IndexV2ModelError::InvalidVectorSetting {
+                field: "adaptive_failure_probability",
+                reason: "must be finite and within [1e-6, 0.999999]",
+            })
+        );
+    }
+
+    /// The stored definition accepts layer-0 connections and a construction
+    /// beam below `m`, which no runtime definition can hold.
+    #[test]
+    fn stored_vector_settings_accept_dependent_limits_below_m() {
+        let valid = StoredVectorSettings::VALID;
+        for settings in [
+            StoredVectorSettings {
+                m0: valid.m - 1,
+                ..valid
+            },
+            StoredVectorSettings {
+                ef_construction: valid.m - 1,
+                ..valid
+            },
+        ] {
+            let definition = settings.definition().unwrap();
+            assert_eq!(definition.m0(), settings.m0);
+            assert_eq!(definition.ef_construction(), settings.ef_construction);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "V2 layer-0 connections satisfy runtime validation")]
+    fn stored_layer_zero_connections_below_m_panic_when_read_as_a_runtime_definition() {
+        let valid = StoredVectorSettings::VALID;
+        StoredVectorSettings {
+            m0: valid.m - 1,
+            ..valid
+        }
+        .definition()
+        .unwrap()
+        .to_runtime();
+    }
+
+    #[test]
+    #[should_panic(expected = "V2 construction beam satisfies runtime validation")]
+    fn a_stored_construction_beam_below_m_panics_when_read_as_a_runtime_definition() {
+        let valid = StoredVectorSettings::VALID;
+        StoredVectorSettings {
+            ef_construction: valid.m - 1,
+            ..valid
+        }
+        .definition()
+        .unwrap()
+        .to_runtime();
+    }
+
+    /// A stored negative-zero sampling ratio reads as the runtime's zero.
+    #[test]
+    fn a_stored_negative_zero_sampling_ratio_is_zero_at_runtime() {
+        let definition = StoredVectorSettings {
+            sampling_ratio: -0.0,
+            ..StoredVectorSettings::VALID
+        }
+        .definition()
+        .unwrap();
+        assert_eq!(
+            definition.to_runtime().sampling_ratio().to_bits(),
+            0.0_f32.to_bits()
+        );
+    }
+
+    #[test]
+    fn runtime_vector_definitions_survive_the_stored_definition_unchanged() {
+        let node = || {
+            VectorIndexDefinition::new_node("Doc", "embedding", 3, VectorDistanceMetric::Cosine)
+                .unwrap()
+        };
+        for runtime in [
+            node(),
+            VectorIndexDefinition::new_edge(
+                "MENTIONS",
+                "vector",
+                1536,
+                VectorDistanceMetric::Manhattan,
+            )
+            .unwrap()
+            .with_tenant_property("org")
+            .unwrap()
+            .with_m(18)
+            .unwrap()
+            .with_m0(30)
+            .unwrap()
+            .with_ef_construction(150)
+            .unwrap()
+            .with_ml(0.25)
+            .unwrap()
+            .with_simhash_threshold(31)
+            .unwrap()
+            .with_sampling_ratio(0.5)
+            .unwrap()
+            .with_adaptive_enabled(false)
+            .with_adaptive_failure_prob(0.2)
+            .unwrap(),
+            VectorIndexDefinition::new_node("Doc", "embedding", 1, VectorDistanceMetric::Euclidean)
+                .unwrap()
+                .with_m0(128)
+                .unwrap()
+                .with_m(64)
+                .unwrap()
+                .with_ef_construction(64)
+                .unwrap()
+                .with_simhash_threshold(0)
+                .unwrap()
+                .with_sampling_ratio(0.0)
+                .unwrap()
+                .with_adaptive_failure_prob(1e-6)
+                .unwrap(),
+            node()
+                .with_m(16)
+                .unwrap()
+                .with_m0(16)
+                .unwrap()
+                .with_ef_construction(16)
+                .unwrap()
+                .with_simhash_threshold(SIMHASH_BITS)
+                .unwrap()
+                .with_sampling_ratio(1.0)
+                .unwrap()
+                .with_adaptive_failure_prob(0.999_999)
+                .unwrap(),
+        ] {
+            let stored = ValidatedVectorIndexDefinition::try_from_runtime(&runtime).unwrap();
+            assert_eq!(stored.to_runtime(), runtime);
+            assert_eq!(
+                ValidatedVectorIndexDefinition::try_from_runtime(&stored.to_runtime()),
+                Ok(stored)
+            );
+        }
+    }
+
+    /// The runtime builders accept `m = 4` with `m0 = 8` or a beam of 12, and
+    /// the stored definition holds them, but reading it back checks both
+    /// against the default `m = 16` first.
+    #[test]
+    #[should_panic(expected = "V2 layer-0 connections satisfy runtime validation")]
+    fn runtime_layer_zero_connections_below_sixteen_panic_when_read_back() {
+        let runtime =
+            VectorIndexDefinition::new_node("Doc", "embedding", 3, VectorDistanceMetric::Cosine)
+                .unwrap()
+                .with_m(4)
+                .unwrap()
+                .with_m0(8)
+                .unwrap();
+        ValidatedVectorIndexDefinition::try_from_runtime(&runtime)
+            .unwrap()
+            .to_runtime();
+    }
+
+    #[test]
+    #[should_panic(expected = "V2 construction beam satisfies runtime validation")]
+    fn a_runtime_construction_beam_below_sixteen_panics_when_read_back() {
+        let runtime =
+            VectorIndexDefinition::new_node("Doc", "embedding", 3, VectorDistanceMetric::Cosine)
+                .unwrap()
+                .with_m(4)
+                .unwrap()
+                .with_ef_construction(12)
+                .unwrap();
+        ValidatedVectorIndexDefinition::try_from_runtime(&runtime)
+            .unwrap()
+            .to_runtime();
+    }
+
+    /// A runtime failure probability outside the stored range is refused when
+    /// the definition is stored, with the message a client sees.
+    #[test]
+    fn runtime_failure_probabilities_outside_the_stored_range_are_refused() {
+        for probability in [
+            f32::from_bits(1e-6_f32.to_bits() - 1),
+            f32::from_bits(0.999_999_f32.to_bits() + 1),
+        ] {
+            let runtime = VectorIndexDefinition::new_node(
+                "Doc",
+                "embedding",
+                3,
+                VectorDistanceMetric::Cosine,
+            )
+            .unwrap()
+            .with_adaptive_failure_prob(probability)
+            .unwrap();
+            let error = ValidatedVectorIndexDefinition::try_from_runtime(&runtime).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "invalid V2 vector setting adaptive_failure_probability: \
+                 must be finite and within [1e-6, 0.999999]"
+            );
+            assert_eq!(
+                crate::error::HelixDbError::from(error).to_string(),
+                "Invalid V2 index model: invalid V2 vector setting \
+                 adaptive_failure_probability: must be finite and within [1e-6, 0.999999]"
+            );
+        }
+    }
+
     #[test]
     fn vector_descriptor_only_accepts_metric_specific_score_and_norm_tuple() {
         assert!(VectorGenerationDescriptor::try_new(

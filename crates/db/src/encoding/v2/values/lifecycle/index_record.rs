@@ -111,11 +111,15 @@ fn take_index_state(decoder: &mut ValueDecoder<'_>) -> Result<IndexStateV2, Enco
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::VectorIndexDefinition;
     use crate::index_lifecycle::{
         IndexElementKind, IndexGenerationId, IndexId, IndexIdentityFamily, IndexOperationId,
         IndexRevision, IndexStateTransition, PhysicalGeneration, SubstringSource,
         ValidatedDynamicIndexDefinition, ValidatedSubstringIndexDefinition,
+        ValidatedVectorIndexDefinition, VectorGenerationDescriptor, VectorPhysicalIndexId,
+        VectorPhysicalLayout,
     };
+    use crate::vector_model::VectorDistanceMetric;
 
     fn substring_record(source: SubstringSource) -> IndexRecordV2 {
         IndexRecordV2::building(
@@ -151,6 +155,171 @@ mod tests {
                 let decoded = decode_index_record(&encode_index_record(&record)).unwrap();
                 assert_eq!(decoded, record);
             }
+        }
+    }
+
+    /// The whole stored value of a vector index record: header, index id,
+    /// identity, definition (every setting), revision, state and physical
+    /// generation. The three records cover the settings a new index gets, a
+    /// record with every setting changed, and small connection limits.
+    #[test]
+    fn vector_index_records_have_frozen_bytes_and_round_trip() {
+        let record = |definition: ValidatedVectorIndexDefinition| {
+            let layout = match definition.tenant_property() {
+                Some(_) => VectorPhysicalLayout::Partitioned,
+                None => VectorPhysicalLayout::Unpartitioned {
+                    physical_index_id: VectorPhysicalIndexId::new(9).unwrap(),
+                },
+            };
+            let descriptor = VectorGenerationDescriptor::for_definition(&definition);
+            IndexRecordV2::building(
+                IndexId::new(7).unwrap(),
+                ValidatedDynamicIndexDefinition::Vector(definition),
+                IndexRevision::new(3).unwrap(),
+                PhysicalGeneration::Vector {
+                    generation: IndexGenerationId::new(5).unwrap(),
+                    layout,
+                    descriptor,
+                },
+                IndexOperationId::from_bytes([3; 16]).unwrap(),
+            )
+            .unwrap()
+        };
+        let new_index = record(
+            ValidatedVectorIndexDefinition::try_from_runtime(
+                &VectorIndexDefinition::new_node(
+                    "Doc",
+                    "embedding",
+                    3,
+                    VectorDistanceMetric::Cosine,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        let every_setting_changed = record(
+            ValidatedVectorIndexDefinition::try_new(
+                IndexElementKind::Edge,
+                "MENTIONS",
+                "vector",
+                Some("org"),
+                1536,
+                VectorDistanceMetric::Manhattan,
+                12,
+                30,
+                150,
+                0.25,
+                31,
+                0.5,
+                false,
+                0.2,
+            )
+            .unwrap(),
+        )
+        .transition(IndexStateTransition::Activate)
+        .unwrap();
+        let small_connection_limits = record(
+            ValidatedVectorIndexDefinition::try_from_runtime(
+                &VectorIndexDefinition::new_node(
+                    "Doc",
+                    "embedding",
+                    3,
+                    VectorDistanceMetric::Euclidean,
+                )
+                .unwrap()
+                .with_m(4)
+                .unwrap()
+                .with_m0(8)
+                .unwrap()
+                .with_ef_construction(12)
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+
+        let hex = |record: &IndexRecordV2| {
+            let encoded = encode_index_record(record);
+            assert_eq!(&decode_index_record(&encoded).unwrap(), record);
+            encoded
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        insta::assert_snapshot!(
+            format!(
+                "new_index={}\nevery_setting_changed={}\nsmall_connection_limits={}\n",
+                hex(&new_index),
+                hex(&every_setting_changed),
+                hex(&small_connection_limits),
+            ),
+            @"
+new_index=01010000000000000007030100000003446f6300000009656d62656464696e67020100000003446f6300000009656d62656464696e67000000000301010000001000000020000000c83eb8aa3b0000002b3f4ccccd013dcccccd000000000000000301040000000000000005010000000000000009000000030101010103030303030303030303030303030303
+every_setting_changed=010100000000000000070302000000084d454e54494f4e5300000006766563746f720202000000084d454e54494f4e5300000006766563746f7201000000036f72670000060003010000000c0000001e000000963e8000000000001f3f000000003e4ccccd00000000000000040204000000000000000502000006000301030003030303030303030303030303030303
+small_connection_limits=01010000000000000007030100000003446f6300000009656d62656464696e67020100000003446f6300000009656d62656464696e670000000003020100000004000000080000000c3f38aa3b0000002b3f4ccccd013dcccccd000000000000000301040000000000000005010000000000000009000000030201020003030303030303030303030303030303
+"
+        );
+    }
+
+    /// A stored record whose layer-0 connections or construction beam are
+    /// below `m` still decodes.
+    #[test]
+    fn vector_records_with_dependent_limits_below_m_decode() {
+        let definition = ValidatedVectorIndexDefinition::try_new(
+            IndexElementKind::Node,
+            "Doc",
+            "embedding",
+            None::<&str>,
+            3,
+            VectorDistanceMetric::Cosine,
+            12,
+            30,
+            150,
+            0.25,
+            31,
+            0.5,
+            false,
+            0.2,
+        )
+        .unwrap();
+        let descriptor = VectorGenerationDescriptor::for_definition(&definition);
+        let encoded = encode_index_record(
+            &IndexRecordV2::building(
+                IndexId::new(7).unwrap(),
+                ValidatedDynamicIndexDefinition::Vector(definition),
+                IndexRevision::initial(),
+                PhysicalGeneration::Vector {
+                    generation: IndexGenerationId::initial(),
+                    layout: VectorPhysicalLayout::Unpartitioned {
+                        physical_index_id: VectorPhysicalIndexId::initial(),
+                    },
+                    descriptor,
+                },
+                IndexOperationId::from_bytes([3; 16]).unwrap(),
+            )
+            .unwrap(),
+        );
+        // `m m0 ef_construction`, each a big-endian `u32`.
+        let limits = [0, 0, 0, 12, 0, 0, 0, 30, 0, 0, 0, 150];
+        let offset = encoded
+            .windows(limits.len())
+            .position(|window| window == limits)
+            .unwrap();
+        for (m0, ef_construction) in [(11_u8, 150_u8), (30, 11), (1, 1)] {
+            let mut stored = encoded.to_vec();
+            stored[offset + 7] = m0;
+            stored[offset + 11] = ef_construction;
+            let record = decode_index_record(&stored).unwrap();
+            let ValidatedDynamicIndexDefinition::Vector(definition) = record.definition() else {
+                panic!("a vector record decodes to a vector definition");
+            };
+            assert_eq!(
+                (
+                    definition.m(),
+                    definition.m0(),
+                    definition.ef_construction()
+                ),
+                (12, u32::from(m0), u32::from(ef_construction))
+            );
         }
     }
 
