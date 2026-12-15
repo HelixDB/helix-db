@@ -7,6 +7,10 @@
 //! capacity failures before a projection table becomes visible.
 use std::sync::Arc;
 
+use crate::encoding::v2::values::indexes::vector::simhash::{
+    extend_with_hyperplanes, seeded_hyperplane_components, CURRENT_SIMHASH_SEED,
+};
+
 /// 64-bit SimHash code for locality-sensitive hashing
 ///
 /// SimHash uses random hyperplanes to project high-dimensional vectors into
@@ -75,10 +79,7 @@ impl SimHasher {
     /// Uses a fixed seed for reproducibility - all instances will generate
     /// the same hyperplanes for a given dimension.
     pub fn new(dimension: usize) -> Self {
-        Self::new_with_seed(
-            dimension,
-            crate::encoding::v2::values::indexes::vector::simhash::CURRENT_SIMHASH_SEED,
-        )
+        Self::new_with_seed(dimension, CURRENT_SIMHASH_SEED)
     }
 
     /// Create a new SimHasher with a specific seed
@@ -108,14 +109,7 @@ impl SimHasher {
         dimension: usize,
         seed: u64,
     ) -> Result<Self, SimHasherConstructionError> {
-        use rand::RngExt;
-        use rand::SeedableRng;
-
-        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        Self::try_new_with_projection_source(dimension, || {
-            let value: f32 = rng.random();
-            value * 2.0 - 1.0
-        })
+        Self::try_new_with_projection_source(dimension, seeded_hyperplane_components(seed))
     }
 
     /// Builds and normalizes all projections from an injected component source.
@@ -126,31 +120,16 @@ impl SimHasher {
     /// without changing the versioned projection algorithm or persisted rows.
     pub(crate) fn try_new_with_projection_source(
         dimension: usize,
-        mut next_component: impl FnMut() -> f32,
+        next_component: impl FnMut() -> f32,
     ) -> Result<Self, SimHasherConstructionError> {
         let allocation_bytes = Self::allocation_bytes(dimension)?;
         let element_count = allocation_bytes / core::mem::size_of::<f32>();
 
-        // Generate 64 random hyperplanes
-        // Each hyperplane is a random unit vector in D-dimensional space
         let mut hyperplanes = Vec::new();
         hyperplanes
             .try_reserve_exact(element_count)
             .map_err(|_| SimHasherConstructionError::AllocationFailed { allocation_bytes })?;
-
-        for _ in 0..64 {
-            let plane_start = hyperplanes.len();
-            hyperplanes.extend((0..dimension).map(|_| next_component()));
-            let plane = &mut hyperplanes[plane_start..plane_start + dimension];
-
-            // Normalize to unit vector for better numerical stability
-            let norm: f32 = plane.iter().map(|x| x * x).sum::<f32>().sqrt();
-            if norm > 1e-10 {
-                for x in plane {
-                    *x /= norm;
-                }
-            }
-        }
+        extend_with_hyperplanes(&mut hyperplanes, dimension, next_component);
 
         Ok(Self {
             hyperplanes: Arc::new(hyperplanes),
