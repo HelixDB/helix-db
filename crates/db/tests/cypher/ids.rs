@@ -228,11 +228,12 @@ async fn id_membership_reads_do_not_grow_with_the_graph() {
     assert_eq!(per_size[0], per_size[1]);
 }
 
-/// A list of up to one record batch reads by point reads, never the label or
-/// the graph: every listed ID once. A wider list over a small label reads
-/// the label instead of every listed ID, with the same result.
+/// A list of up to one record batch, or any list the statement writes,
+/// reads by point reads, never the label or the graph: every listed ID once.
+/// A wider list parameter reads the label (or the graph) instead of every
+/// listed ID, with the same result.
 #[tokio::test]
-async fn id_lists_point_read_up_to_one_record_batch() {
+async fn id_lists_point_read_up_to_one_record_batch_or_when_written() {
     let served = helix_planner::ir::ElementIds::MAX_FILTER_POINT_READS;
     let db = database().await;
     run(
@@ -272,6 +273,34 @@ async fn id_lists_point_read_up_to_one_record_batch() {
         // A few keys per listed node (its row, its label check and its
         // properties): never the other 5,744 nodes.
         assert!(keys <= 3 * served + 8, "{text}: {keys}");
+    }
+
+    // All 1,500 items written in the statement: more IDs than one batch, and
+    // more than a scan of an unknown label is estimated to read.
+    let written = items
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    for (text, expected) in [
+        (
+            format!("MATCH (n) WHERE id(n) IN [{written}] RETURN count(n.k) AS c"),
+            1_500,
+        ),
+        (
+            format!("MATCH (n:Item) WHERE id(n) IN [{written}] RETURN count(n.k) AS c"),
+            1_500,
+        ),
+        (
+            format!("MATCH (n:Other) WHERE id(n) IN [{written}] RETURN count(n.k) AS c"),
+            0,
+        ),
+    ] {
+        let response = db.cypher(request(&text, json!({}))).await.unwrap();
+        assert_eq!(response.rows, vec![vec![json!(expected)]], "{text}");
+        let (keys, scanned_rows) = reads(&response);
+        assert_eq!(scanned_rows, 0, "{text}");
+        assert!(keys <= 3 * 1_500 + 8, "{text}: {keys}");
     }
 
     // Every item and every tag: far more IDs than tags.

@@ -41,9 +41,8 @@ impl ElementIds {
     ///
     /// A longer list could read far more than a small label or a selective
     /// index holds, so it keeps the scan or index plan, with the ID test as
-    /// its residual. Cypher, which estimates each candidate's rows while
-    /// planning, still offers the point reads to cost when they name fewer
-    /// nodes than every other candidate reads.
+    /// its residual. A longer Cypher list the statement writes, rather than
+    /// a list parameter, stays one candidate that cost weighs against them.
     ///
     /// ```
     /// use helix_planner::{cost, ir::ElementIds};
