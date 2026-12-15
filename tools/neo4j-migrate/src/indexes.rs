@@ -23,7 +23,7 @@ use tokio::time::Instant;
 
 use crate::model::NEO4J_ID;
 use crate::requests::{self, HEARTBEAT_LABEL, LEASE_LABEL, STATE_KEY, STATE_LABEL};
-use crate::sink::Sink;
+use crate::sink::{SendError, Sink};
 use crate::source::SourceIndex;
 use crate::state::{IndexMirror, MirroredBuild};
 
@@ -533,7 +533,7 @@ pub async fn finalize(
 /// Rerunnable: an index still building converges on its running build, whose
 /// operation id is returned again.
 pub async fn mirror(sink: &Sink, indexes: &[SourceIndex]) -> anyhow::Result<Vec<MirroredBuild>> {
-    start_builds(sink, indexes.iter().filter_map(mirror_spec)).await
+    start_builds(sink, indexes.iter().filter_map(mirror_spec), None).await
 }
 
 /// Reissuing a saved creation plan reattaches to any builds already
@@ -541,10 +541,38 @@ pub async fn mirror(sink: &Sink, indexes: &[SourceIndex]) -> anyhow::Result<Vec<
 pub(crate) async fn start_builds(
     sink: &Sink,
     specs: impl IntoIterator<Item = IndexSpec>,
+    retry_source: Option<&[SourceIndex]>,
 ) -> anyhow::Result<Vec<MirroredBuild>> {
     let mut builds = Vec::new();
     for index in specs {
-        let operation = create(sink, index.clone()).await?;
+        let operation = match create(sink, index.clone()).await {
+            Err(err)
+                if err.downcast_ref::<SendError>().and_then(SendError::code)
+                    == Some("index_definition_conflict") =>
+            {
+                // Recover accepted IDs even when the source changed. A
+                // conflicting definition has no matching build to recover
+                // and can be skipped if the operator removed it.
+                if retry_source.is_some_and(|source| {
+                    !source
+                        .iter()
+                        .filter_map(mirror_spec)
+                        .any(|spec| spec == index)
+                }) {
+                    tracing::info!(
+                        ?index,
+                        "skipping superseded index after a definition conflict"
+                    );
+                    continue;
+                }
+                return Err(BuildError::Incomplete(format!(
+                    "{index:?} conflicts with an existing Helix index. Compare the definitions, \
+                     reconcile the conflict and use `run --retry-indexes`. {err:#}"
+                ))
+                .into());
+            }
+            result => result?,
+        };
         tracing::info!(?index, ?operation, "mirrored index created");
         let Some(operation_id) = operation else {
             continue;

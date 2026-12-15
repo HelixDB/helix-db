@@ -129,12 +129,18 @@ pub(crate) async fn resume_builds(
     sink: &Sink,
     fence: &Fence,
     state: &mut MigrationState,
+    retry_source: Option<&[SourceIndex]>,
 ) -> anyhow::Result<()> {
     let IndexMirror::Starting { specs } = &state.indexes else {
         return Ok(());
     };
-    let builds = indexes::start_builds(sink, specs.iter().cloned()).await?;
+    let builds = indexes::start_builds(sink, specs.iter().cloned(), retry_source).await?;
     state.indexes = IndexMirror::Started { builds };
+    // During an explicit retry these are the previous plan's receipts.
+    // Keep cutover gated until the fresh plan is checkpointed after replay.
+    if retry_source.is_some() {
+        return Ok(());
+    }
     save(sink, fence, state, None).await
 }
 
@@ -344,7 +350,7 @@ async fn run_leased(
     drop(ctx);
 
     let retry = options.index_mode == IndexMode::Retry;
-    resume_builds(sink, fence, &mut state).await?;
+    resume_builds(sink, fence, &mut state, retry.then_some(&schema.indexes)).await?;
     let mut builds = indexes::Builds::new(&state.indexes);
     let mut budget = options.index_wait_timeout;
     let catch_up = ReplayConfig {
@@ -415,7 +421,7 @@ async fn run_leased(
         // operation ID. One durable intent covers the entire batch.
         state.indexes = IndexMirror::Starting { specs };
         save(sink, fence, &state, None).await?;
-        resume_builds(sink, fence, &mut state).await?;
+        resume_builds(sink, fence, &mut state, None).await?;
         builds = indexes::Builds::new(&state.indexes);
     }
     let outcome = match (&state.capture, options.replay.follow) {

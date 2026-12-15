@@ -1273,7 +1273,7 @@ async fn a_restart_reattaches_to_a_blocked_mirrored_build_and_aborts_it() {
         .is_err());
     assert!(proxy.refused.load(Ordering::SeqCst) > 0);
     proxy.hold.store(false, Ordering::SeqCst);
-    let replacement = indexes::start_builds(&sink, plan.await.unwrap())
+    let replacement = indexes::start_builds(&sink, plan.await.unwrap(), None)
         .await
         .unwrap();
     assert_eq!(replacement.len(), 1);
@@ -1459,7 +1459,7 @@ async fn interrupted_constraint_retry_recovers_its_replacement_and_cursor() {
         .unwrap();
     let (stored_state, _) = stored(&sink).await;
     let mut resumed = stored_state.unwrap();
-    migrate::resume_builds(&sink, &lease.fence(), &mut resumed)
+    migrate::resume_builds(&sink, &lease.fence(), &mut resumed, None)
         .await
         .unwrap();
     let (after, cursor) = stored(&sink).await;
@@ -1479,6 +1479,53 @@ async fn interrupted_constraint_retry_recovers_its_replacement_and_cursor() {
             }]
         );
     }
+}
+
+/// A definition rejected by Helix can be removed in Neo4j without
+/// discarding a different, active index on the target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_can_retire_a_rejected_definition_without_dropping_the_active_index() {
+    let (_helix, sink, lease) = replay_target("index-conflict").await;
+    let proposed = SourceIndex::Vector {
+        label: "Doc".into(),
+        property: "embedding".into(),
+        dimensions: 3,
+        similarity: "cosine".into(),
+    };
+    let mut checkpoint = state(1);
+    checkpoint.phase = Phase::Cdc;
+    checkpoint.indexes = IndexMirror::Starting {
+        specs: vec![indexes::mirror_spec(&proposed).unwrap()],
+    };
+    let fence = lease.fence();
+    sink.send(
+        &requests::write_state(&fence, &checkpoint.to_json(), None),
+        true,
+    )
+    .await
+    .unwrap();
+    for source in [None, Some(std::slice::from_ref(&proposed))] {
+        let err = migrate::resume_builds(&sink, &fence, &mut checkpoint, source)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.downcast_ref(), Some(indexes::BuildError::Incomplete(_))),
+            "{err:#}"
+        );
+    }
+    migrate::resume_builds(&sink, &fence, &mut checkpoint, Some(&[]))
+        .await
+        .unwrap();
+    assert_eq!(checkpoint.indexes, IndexMirror::Started { builds: vec![] });
+    // A crash before the new plan is durably saved still blocks cutover.
+    assert!(migrate::cutover_state(&sink, KEY)
+        .await
+        .unwrap_err()
+        .is::<indexes::BuildError>());
+    assert!(indexes::mirror(&sink, &[doc_vector_index()])
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 /// Only a deliberate, post-catch-up opt-out can bypass index finalization.

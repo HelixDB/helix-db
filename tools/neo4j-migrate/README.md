@@ -121,8 +121,9 @@ and operation ID. Keep Neo4j read-only except for controlled repairs.
    offline migration). This replays any outstanding CDC changes, waits for
    abort cleanup and uses the current Neo4j definitions. You can drop or
    redefine an unwanted index in Neo4j during the repair. The migrator
-   leaves active Helix indexes in place. With CDC, confirm that `status`
-   shows zero pending events.
+   leaves active Helix indexes in place. If a definition conflicts with an
+   active Helix index, reconcile the definitions before retrying. With CDC,
+   confirm that `status` shows zero pending events.
 3. Run `helix-neo4j-migrate verify --full`, then `helix-neo4j-migrate finalize`.
    If only the final uniqueness conversion blocked and Helix now matches
    the unchanged source, go straight to this step. Each `finalize` can
