@@ -594,7 +594,7 @@ mod tests {
         PhysicalGeneration, VectorGenerationDescriptor, VectorPhysicalIndexId,
         VectorPhysicalLayout,
     };
-    use crate::search::vector::VectorDistanceMetric;
+    use crate::vector_model::VectorDistanceMetric;
 
     struct CountingCatalogRead<'a> {
         transaction: &'a slatedb::DbTransaction,

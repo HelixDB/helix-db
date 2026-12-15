@@ -29,7 +29,7 @@ use crate::index_lifecycle::work::TextPartition;
 use crate::index_lifecycle::{
     outbox, IndexOperationBlocker, IndexOperationExecutionState, IndexOperationId, IndexRecordV2,
 };
-use crate::search::vector::VectorValidationError;
+use crate::vector_model::VectorValidationError;
 
 use super::backlog::{
     BacklogReservation, BlockedBuild, BlockerRepair, IndexOperationBacklog, OperationCharge,

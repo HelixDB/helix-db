@@ -927,7 +927,7 @@ operation_record=010211111111111111111111111111111111000000000000000101010000000
                 "L",
                 "p",
                 2,
-                crate::search::vector::VectorDistanceMetric::Euclidean,
+                crate::vector_model::VectorDistanceMetric::Euclidean,
             )
             .unwrap(),
         )

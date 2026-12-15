@@ -806,7 +806,7 @@ mod tests {
     use crate::index_lifecycle::{
         BuildOperationOutcome, ClaimSequence, IndexOperationId, IndexOperationOutcome, WriterEpoch,
     };
-    use crate::search::vector::VectorDistanceMetric;
+    use crate::vector_model::VectorDistanceMetric;
 
     struct CompleteDriver {
         family: IndexOperationFamily,
