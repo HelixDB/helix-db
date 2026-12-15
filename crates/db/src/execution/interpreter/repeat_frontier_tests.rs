@@ -1031,6 +1031,9 @@ async fn repeat_chains_depth_first_up_to_64_levels() {
 /// time: one node with a self-loop walked 20000 times, by `times` or only
 /// `max_depth`, holds one row per level, where a depth-first chain would
 /// hold every level's row and its path, about 2 * 10^8 path elements.
+/// Eager execution is not run: like it, each level copies its rows' paths,
+/// so a run takes quadratic time, and the chain bound test compares deep
+/// levels against it.
 #[tokio::test]
 async fn deep_repeat_runs_level_by_level_over_a_self_loop() {
     const HOPS: usize = 20_000;
@@ -1043,7 +1046,6 @@ async fn deep_repeat_runs_level_by_level_over_a_self_loop() {
     let (db, nodes) = open(&graph).await;
     let input = [nodes[0]];
     let body = child(vec![context_source(), expand()]);
-    let eager = exec::ExecProgram::default();
     for stop in [
         ir::RepeatStopPlan::Times {
             count: NonZeroUsize::new(HOPS).unwrap(),
@@ -1061,9 +1063,7 @@ async fn deep_repeat_runs_level_by_level_over_a_self_loop() {
             ),
             limit(1),
         ]);
-        let (expected, all) = run(&db, &plan, &eager, &input).await;
         let (value, parents) = run(&db, &plan, plan.execution_program(), &input).await;
-        assert_eq!(value, expected, "{stop:?}");
         let ExecutionValue::Stream(rows) = value else {
             panic!("expected a row stream");
         };
@@ -1073,7 +1073,12 @@ async fn deep_repeat_runs_level_by_level_over_a_self_loop() {
             Some(ElementRef::Node(nodes[0])),
             "{stop:?}"
         );
-        assert_eq!(all, HOPS, "{stop:?}");
+        // The source, then one hop per level.
+        assert_eq!(
+            rows[0].path.elements(),
+            vec![ElementRef::Node(nodes[0]); HOPS + 1],
+            "{stop:?}"
+        );
         assert_eq!(parents, HOPS, "{stop:?}");
     }
     db.close().await.unwrap();
