@@ -302,6 +302,44 @@ impl Tracked {
     }
 }
 
+/// An expired operation can still have a matching, active index.
+enum BuildLookup {
+    Missing,
+    Retained(String),
+    Expired,
+    Unsupported,
+}
+
+async fn lookup_build(
+    sink: &Sink,
+    index: &IndexSpec,
+    deadline: Instant,
+) -> anyhow::Result<BuildLookup> {
+    let request = requests::index_build(index.clone());
+    let response = tokio::time::timeout_at(deadline, sink.send(&request, false))
+        .await
+        .map_err(|_| BuildError::Timeout(format!("looking up index build {index:?}")))?;
+    match response {
+        Ok(value) => {
+            let id = find_str(&value, "operation_id")
+                .with_context(|| format!("missing build ID for {index:?}"))?;
+            Ok(BuildLookup::Retained(id.to_owned()))
+        }
+        Err(err) if err.code() == Some("index_not_found") => Ok(BuildLookup::Missing),
+        Err(err) if err.code() == Some("index_operation_not_found") => Ok(BuildLookup::Expired),
+        Err(SendError::Rejected {
+            status: 400,
+            code,
+            message,
+        }) if code == "invalid_query_json"
+            && message.contains("unknown variant `get_index_build`") =>
+        {
+            Ok(BuildLookup::Unsupported)
+        }
+        Err(err) => Err(err).with_context(|| format!("looking up index build {index:?}")),
+    }
+}
+
 /// Keep progress in place across awaits so a timeout mid-request can report
 /// every outstanding operation. A restart reads the same IDs from Helix.
 #[derive(Default)]
@@ -331,45 +369,63 @@ impl Builds {
     /// now occupy the same label and property as a superseded one.
     async fn recover_receipts(&mut self, sink: &Sink, deadline: Instant) -> anyhow::Result<()> {
         for index in &self.planned {
-            let request = requests::index_build(index.clone());
-            let response = match tokio::time::timeout_at(deadline, sink.send(&request, false))
-                .await
-                .map_err(|_| BuildError::Timeout(format!("looking up index build {index:?}")))?
-            {
-                Ok(value) => value,
-                Err(err)
-                    if matches!(
-                        err.code(),
-                        Some("index_not_found" | "index_operation_not_found")
-                    ) =>
-                {
-                    continue
+            match lookup_build(sink, index, deadline).await? {
+                BuildLookup::Retained(operation_id) => {
+                    self.tracked.push(Tracked::new(MirroredBuild {
+                        index: index.clone(),
+                        operation_id,
+                    }))
                 }
-                // Older servers cannot look up a lost operation ID. They
-                // can still return it on a current create after catch-up.
-                Err(SendError::Rejected {
-                    status: 400,
-                    code,
-                    message,
-                }) if code == "invalid_query_json"
-                    && message.contains("unknown variant `get_index_build`") =>
-                {
+                BuildLookup::Missing | BuildLookup::Expired => {}
+                BuildLookup::Unsupported => {
                     tracing::warn!(
                         "upgrade Helix to recover interrupted builds by definition. \
                          Resuming with current Neo4j definitions only."
                     );
                     break;
                 }
-                Err(err) => {
-                    return Err(err).with_context(|| format!("looking up index build {index:?}"))
-                }
+            }
+        }
+        Ok(())
+    }
+
+    /// An opt-out can discard receipts after a partial finalize. Never
+    /// replace an already unique index with its temporary plain form.
+    /// A genuine range index conflict must still reach the operator.
+    pub(crate) async fn preserve_conversions(
+        &self,
+        sink: &Sink,
+        indexes: &[SourceIndex],
+        specs: &mut Vec<IndexSpec>,
+        deadline: Instant,
+    ) -> anyhow::Result<()> {
+        for source in indexes {
+            let SourceIndex::Unique { label, property } = source else {
+                continue;
             };
-            let id = find_str(&response, "operation_id")
-                .with_context(|| format!("missing build ID for {index:?}"))?;
-            self.tracked.push(Tracked::new(MirroredBuild {
-                index: index.clone(),
-                operation_id: id.to_owned(),
-            }));
+            let property = crate::model::helix_property_name(property);
+            let plain = IndexSpec::node_equality(label, &property);
+            if !specs.contains(&plain) {
+                continue;
+            }
+            let unique = IndexSpec::node_unique_equality(label, property);
+            match lookup_build(sink, &unique, deadline).await? {
+                BuildLookup::Missing => continue,
+                BuildLookup::Retained(_) | BuildLookup::Expired => {
+                    tracing::info!(?unique, "preserving uniqueness conversion for finalize");
+                }
+                BuildLookup::Unsupported => {
+                    // Interrupted creates need an idempotent resubmission
+                    // for their receipts. An opt-out has no saved plan, so
+                    // apply the same uniqueness rule as a normal retry.
+                    if self.planned.is_empty() {
+                        tracing::warn!("Helix cannot check converted constraints. Deferring uniqueness to finalize");
+                        *specs = self.retry_specs(indexes);
+                    }
+                    break;
+                }
+            }
+            specs.retain(|spec| spec != &plain);
         }
         Ok(())
     }

@@ -166,7 +166,7 @@ For an aborted, unverified or blocked index, inspect the reported definition and
 2. Run `helix-neo4j-migrate run --retry-indexes` (add `--no-cdc` for an offline migration). After catch-up and any pending builds or aborts, the migrator reads the current Neo4j definitions. It checks for existing builds from an interrupted plan without recreating removed definitions. If an active Helix index conflicts with the new definition, reconcile it before retrying. With `--follow`, replay continues while previous builds settle. Before cutover, confirm that `status` shows zero pending CDC events.
 3. Run `helix-neo4j-migrate verify --full`, then `helix-neo4j-migrate finalize`. If only the final uniqueness conversion blocked and Helix now matches the unchanged source, go straight to this step. Each `finalize` can retry a blocked unique build once.
 
-If Helix predates `get_index_build`, the migrator warns when it cannot recover a lost operation ID. It still submits only current definitions after catch-up. Upgrade Helix to inspect interrupted builds for removed or changed definitions.
+If Helix predates `get_index_build`, the migrator warns when it cannot recover a lost operation ID. It still submits only current definitions after catch-up. When you re-enable mirroring on an older server, the migrator leaves uniqueness to `finalize` to preserve any constraints already converted. Upgrade Helix to inspect interrupted builds for removed or changed definitions.
 
 ## Configuration
 

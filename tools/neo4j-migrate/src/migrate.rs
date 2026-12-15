@@ -489,7 +489,7 @@ async fn run_leased(
                     .map_err(|_| {
                         BuildError::Timeout("refreshing Neo4j index definitions".into())
                     })??;
-                let specs = if action == IndexAction::Reconcile {
+                let mut specs = if action == IndexAction::Reconcile {
                     builds.retry_specs(&schema.indexes)
                 } else {
                     schema
@@ -498,6 +498,14 @@ async fn run_leased(
                         .filter_map(indexes::mirror_spec)
                         .collect()
                 };
+                if matches!(
+                    state.indexes,
+                    IndexMirror::Disabled | IndexMirror::Starting { .. }
+                ) {
+                    builds
+                        .preserve_conversions(sink, &schema.indexes, &mut specs, deadline)
+                        .await?;
+                }
                 submit_builds(sink, fence, &mut state, specs, deadline).await
             };
             tokio::select! {

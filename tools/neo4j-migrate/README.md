@@ -157,8 +157,10 @@ and operation ID. Keep Neo4j read-only except for controlled repairs.
 
 If Helix predates `get_index_build`, the migrator warns when it cannot
 recover a lost operation ID. It still submits only current definitions after
-catch-up. Upgrade Helix to inspect interrupted builds for removed or changed
-definitions.
+catch-up. When you re-enable mirroring on an older server, the migrator
+leaves uniqueness to `finalize` to preserve any constraints already
+converted. Upgrade Helix to inspect interrupted builds for removed or
+changed definitions.
 
 ## How Neo4j maps to Helix
 

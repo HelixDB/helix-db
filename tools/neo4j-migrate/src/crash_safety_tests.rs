@@ -1456,6 +1456,48 @@ async fn finalize_twice_rechecks_the_replacement_unique_index() {
     }
 }
 
+/// A retry for a different index can conflict after a partial finalize.
+/// Opting out then back in must not downgrade the converted constraint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn re_enabling_mirroring_preserves_converted_constraints_only() {
+    let helix = Helix::start("resume-unique").await;
+    let (sink, _lease) = leased(&helix, &["Doc"], &[]).await;
+    let schema = ["key", "other"].map(|property| SourceIndex::Unique {
+        label: "Doc".into(),
+        property: property.into(),
+    });
+    let plain = indexes::mirror_spec(&schema[0]).unwrap();
+    let other = indexes::mirror_spec(&schema[1]).unwrap();
+    let unique = IndexSpec::node_unique_equality("Doc", "key");
+    let id = indexes::create(&sink, unique).await.unwrap().unwrap();
+    indexes::wait(&sink, &id).await.unwrap();
+    for mirror in [
+        IndexMirror::Disabled,
+        IndexMirror::Starting {
+            specs: vec![plain.clone()],
+        },
+    ] {
+        let builds = indexes::Builds::new(&mirror);
+        let mut plan = vec![plain.clone(), other.clone()];
+        builds
+            .preserve_conversions(&sink, &schema, &mut plan, index_deadline())
+            .await
+            .unwrap();
+        assert_eq!(plan, std::slice::from_ref(&other));
+    }
+    let range = SourceIndex::Range {
+        label: "Doc".into(),
+        property: "key".into(),
+    };
+    let mut plan = vec![plain.clone()];
+    indexes::Builds::new(&IndexMirror::Disabled)
+        .preserve_conversions(&sink, &[range], &mut plan, index_deadline())
+        .await
+        .unwrap();
+    assert_eq!(plan, [plain]);
+    assert_eq!(operation_status(&sink, &id).await, "succeeded");
+}
+
 /// A crash after a create retires a failed plain operation but happens
 /// before the replacement ID is saved. The durable plan must reattach to
 /// the replacement before deciding whether the unique conversion ran.
@@ -1676,6 +1718,28 @@ async fn an_older_target_can_resume_without_creating_a_removed_index() {
     assert_eq!(proxy.refused.load(Ordering::SeqCst), 1);
     assert!(builds.retry_specs(&[]).is_empty());
     assert_eq!(builds.retry_specs(&[doc_vector_index()]), [spec]);
+
+    let constraints = [
+        SourceIndex::Unique {
+            label: "Doc".into(),
+            property: "key".into(),
+        },
+        doc_vector_index(),
+    ];
+    let mut plan = constraints
+        .iter()
+        .filter_map(indexes::mirror_spec)
+        .collect();
+    indexes::Builds::new(&IndexMirror::Disabled)
+        .preserve_conversions(
+            &sink_at(&proxy.url),
+            &constraints,
+            &mut plan,
+            index_deadline(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan, [indexes::mirror_spec(&doc_vector_index()).unwrap()]);
 
     // A different decoding error must not silently discard receipts.
     let invalid = Proxy::with_reply(
