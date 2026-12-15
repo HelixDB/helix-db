@@ -454,8 +454,8 @@ const MAX_INLINED_STEPS: usize = helix_ast::query::MAX_REQUEST_JSON_DEPTH / 2;
 /// Every consumer but the last plans its own copy of the definition, so one
 /// large definition (a long label list, say) read by many probes would
 /// otherwise be copied and planned once per probe. Past the cap a variable
-/// stays materialized, so planning a batch never holds more than this much
-/// beyond the batch itself.
+/// stays materialized, so the copies planning a batch makes never come to
+/// more than this much JSON, however many probes a request carries.
 const MAX_COPIED_BYTES: usize = 1 << 20;
 
 /// A plain element stream: a non-variable source, or the source an earlier
