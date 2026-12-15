@@ -228,23 +228,34 @@ async fn id_membership_reads_do_not_grow_with_the_graph() {
     assert_eq!(per_size[0], per_size[1]);
 }
 
-/// A list wider than any union reads by point reads, not the label or the
-/// graph: every listed ID once.
+/// A list of up to one record batch reads by point reads, never the label or
+/// the graph: every listed ID once. A wider list over a small label reads
+/// the label instead of every listed ID, with the same result.
 #[tokio::test]
-async fn long_id_lists_read_each_listed_node_once() {
+async fn id_lists_point_read_up_to_one_record_batch() {
+    let served = helix_planner::ir::ElementIds::MAX_FILTER_POINT_READS;
     let db = database().await;
     run(
         &db,
         "UNWIND range(0, 2999) AS i CREATE (:Item {k: i}), (:Other {k: i})",
     )
     .await;
-    let listed = run(&db, "MATCH (n:Item) WHERE n.k % 2 = 0 RETURN id(n) AS id")
-        .await
-        .rows
-        .iter()
-        .map(|row| row[0].clone())
-        .collect::<Vec<_>>();
-    assert_eq!(listed.len(), 1_500);
+    run(&db, "UNWIND range(0, 49) AS i CREATE (:Tag {k: i})").await;
+    let ids = |text: &'static str| {
+        let db = &db;
+        async move {
+            run(db, text)
+                .await
+                .rows
+                .iter()
+                .map(|row| row[0].clone())
+                .collect::<Vec<_>>()
+        }
+    };
+    let items = ids("MATCH (n:Item) WHERE n.k % 2 = 0 RETURN id(n) AS id").await;
+    let tags = ids("MATCH (n:Tag) RETURN id(n) AS id").await;
+    assert_eq!((items.len(), tags.len()), (1_500, 50));
+    let listed = &items[..served];
     for text in [
         "MATCH (n) WHERE id(n) IN $ids RETURN count(n.k) AS c",
         "MATCH (n:Item) WHERE id(n) IN $ids RETURN count(n.k) AS c",
@@ -254,13 +265,33 @@ async fn long_id_lists_read_each_listed_node_once() {
             .cypher(request(text, json!({"ids": listed})))
             .await
             .unwrap();
-        let expected = if text.contains(":Other") { 0 } else { 1_500 };
+        let expected = if text.contains(":Other") { 0 } else { served };
         assert_eq!(response.rows, vec![vec![json!(expected)]], "{text}");
         let (keys, scanned_rows) = reads(&response);
         assert_eq!(scanned_rows, 0, "{text}");
         // A few keys per listed node (its row, its label check and its
-        // properties): never the other 4,500 nodes.
-        assert!(keys <= 3 * 1_500 + 8, "{text}: {keys}");
+        // properties): never the other 5,744 nodes.
+        assert!(keys <= 3 * served + 8, "{text}: {keys}");
     }
+
+    // Every item and every tag: far more IDs than tags.
+    let wide = items.iter().chain(&tags).cloned().collect::<Vec<_>>();
+    let text = "MATCH (n:Tag) WHERE id(n) IN $ids RETURN count(n.k) AS c";
+    let response = db
+        .cypher(request(text, json!({"ids": wide})))
+        .await
+        .unwrap();
+    assert_eq!(response.rows, vec![vec![json!(50)]]);
+    let scanned = db
+        .cypher(request(
+            &text.replace("id(n)", "(id(n) + 0)"),
+            json!({"ids": wide}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.rows, scanned.rows);
+    // The 50 tags and their properties, not the 1,550 listed IDs.
+    let (keys, _) = reads(&response);
+    assert!(keys <= 3 * 50 + 8, "{keys}");
     db.close().await.unwrap();
 }

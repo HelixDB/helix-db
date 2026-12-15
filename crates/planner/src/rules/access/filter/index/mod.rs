@@ -63,7 +63,9 @@ pub(in crate::rules) fn index_access_filter(
 /// label the source or predicate requires, its residual (see `point_ids`):
 /// the read is bounded by the listed IDs, never by the graph or the label. A
 /// test admitting at most one ID drives before any key; a longer list drives
-/// only when no unique key applies.
+/// only when no unique key applies. A list of more than
+/// [`ir::ElementIds::MAX_FILTER_POINT_READS`] IDs never drives: the index
+/// plans below, or the scan, serve the filter with the ID test as residual.
 ///
 /// A unique key otherwise drives. Over a broad source, a top-level conjunct that
 /// equates a unique-indexed property with non-null values (a literal, a

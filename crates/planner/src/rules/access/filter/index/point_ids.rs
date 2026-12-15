@@ -11,6 +11,11 @@
 //! predicate requires stays in the residual as `$label == L`, evaluated on
 //! the record each point read returns; an ID of another label, a deleted
 //! element or an ID that never existed is not returned.
+//!
+//! Only a list of at most [`ir::ElementIds::MAX_FILTER_POINT_READS`] IDs
+//! drives. A longer one may read far more than the label holds or an index
+//! on another conjunct names, so the filter keeps its scan or index plan,
+//! with the ID test in the residual.
 
 use std::collections::BTreeSet;
 
@@ -25,7 +30,9 @@ use crate::{analysis, ir, logical};
 /// The broad source `access` driven by the element IDs a top-level conjunct
 /// of `predicate` admits, with every other conjunct, and the label check,
 /// as its residual; `None` when `access` is not broad, no conjunct is an ID
-/// test with integer values, or the source and predicate labels differ.
+/// test with integer values, the narrowest one admits more than
+/// [`ir::ElementIds::MAX_FILTER_POINT_READS`] IDs, or the source and
+/// predicate labels differ.
 ///
 /// When several conjuncts test the ID, the one admitting the fewest IDs
 /// drives and the rest stay residual. A conjunct admitting no ID (an empty
@@ -55,7 +62,8 @@ pub(super) fn point_id_filter(
     let (driver, ids) = terms
         .iter()
         .filter_map(|term| admitted_ids(term).map(|ids| (*term, ids)))
-        .min_by_key(|(_, ids)| ids.len())?;
+        .min_by_key(|(_, ids)| ids.len())
+        .filter(|(_, ids)| ids.len() <= ir::ElementIds::MAX_FILTER_POINT_READS)?;
     let mut residual = terms
         .iter()
         .filter(|term| **term != driver)

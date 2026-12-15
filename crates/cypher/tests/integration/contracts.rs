@@ -1251,6 +1251,75 @@ fn bound_parameter_properties_and_elements_read_indexes() {
     }
 }
 
+/// `id(n) IN` lists of up to one record batch replace the scan with point
+/// reads; a wider list stays one costed candidate beside the scan and any
+/// index, so a small label or a selective index still serves it.
+#[test]
+fn wide_id_lists_are_costed_against_scans_and_indexes() {
+    use helix_ast::value::PropertyValue as P;
+    let label = |name: &str| ir::NonEmptyString::new(name).unwrap();
+    let mut context = context::PlannerContext {
+        indexes: catalog::IndexCatalogSnapshot::default()
+            .with_node_eq(catalog::ScopedPropertyKey::try_new("User", "city").unwrap()),
+        stats: context::StatsSnapshot::default()
+            .with_node_label_cardinality(label("Tag"), 50)
+            .with_node_label_cardinality(label("User"), 10_000_000)
+            .with_node_label_cardinality(label("Big"), 10_000_000),
+        ..context::PlannerContext::default()
+    };
+    let served = i64::try_from(ir::ElementIds::MAX_FILTER_POINT_READS).unwrap();
+    for (name, ids) in [("served", 0..served), ("wide", 0..served + 1)] {
+        context
+            .params
+            .make_mut()
+            .values
+            .insert(label(name), P::Array(ids.map(P::I64).collect()));
+    }
+    let sources = |text: &str| {
+        let plan = r::plan(helix_cypher::compile(text).unwrap(), &context).unwrap();
+        plan.matches()[&0].sources[0]
+            .access
+            .steps()
+            .iter()
+            .map(|step| {
+                format!("{:?}", step.op)
+                    .trim_start_matches("Access { plan: Node(")
+                    .split(|c: char| !c.is_alphanumeric())
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let only = |op: &str| BTreeSet::from([op.to_owned()]);
+    for (text, expected) in [
+        // Served lists read their nodes, however few the label holds.
+        (
+            "MATCH (n:Tag) WHERE id(n) IN $served RETURN n",
+            only("KvRead"),
+        ),
+        ("MATCH (n) WHERE id(n) IN $served RETURN n", only("KvRead")),
+        // A wider list reads the 50 tags instead of 257 IDs ...
+        (
+            "MATCH (n:Tag) WHERE id(n) IN $wide RETURN n",
+            only("LabelScan"),
+        ),
+        // ... or the selective index, testing each candidate's ID ...
+        (
+            "MATCH (n:User) WHERE id(n) IN $wide AND n.city = 'X' RETURN n",
+            only("Bitmap"),
+        ),
+        // ... and its IDs, in two merged batches, only when they name fewer
+        // nodes than the label holds.
+        (
+            "MATCH (n:Big) WHERE id(n) IN $wide RETURN n",
+            BTreeSet::from(["KvRead".to_owned(), "Merge".to_owned()]),
+        ),
+    ] {
+        assert_eq!(sources(text), expected, "{text}");
+    }
+}
+
 #[test]
 fn later_matches_constrain_the_sources_of_earlier_ones() {
     let mut indexes = catalog::IndexCatalogSnapshot::default()

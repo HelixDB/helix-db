@@ -33,6 +33,28 @@ pub struct ElementIds {
 }
 
 impl ElementIds {
+    /// Most IDs an element-ID filter (`$id == v`, `$id IN [...]`, Cypher
+    /// `id(n) IN ...`) may list and still be served by point reads in place
+    /// of the scan or index plan it filters: one record batch
+    /// ([`crate::cost::RECORD_BATCH_ROWS`]), so the read is one multi-get
+    /// whatever the size of the graph.
+    ///
+    /// A longer list could read far more than a small label or a selective
+    /// index holds, so it keeps the scan or index plan, with the ID test as
+    /// its residual. Cypher, which estimates each candidate's rows while
+    /// planning, still offers the point reads to cost when they name fewer
+    /// nodes than every other candidate reads.
+    ///
+    /// ```
+    /// use helix_planner::{cost, ir::ElementIds};
+    ///
+    /// assert_eq!(
+    ///     ElementIds::MAX_FILTER_POINT_READS as u64,
+    ///     cost::RECORD_BATCH_ROWS
+    /// );
+    /// ```
+    pub const MAX_FILTER_POINT_READS: usize = crate::cost::RECORD_BATCH_ROWS as usize;
+
     /// Build concrete element IDs, returning an error for duplicate IDs.
     pub fn new(ids: AtLeast<u64, 1>) -> Result<Self, ElementIdsError> {
         let mut seen = BTreeSet::new();

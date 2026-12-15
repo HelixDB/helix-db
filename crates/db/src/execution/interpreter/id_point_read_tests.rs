@@ -215,3 +215,57 @@ async fn id_filters_read_only_named_elements_whatever_the_graph_size() {
     // The same requests read the same keys whatever the size of the graph.
     assert_eq!(per_size[0], per_size[1]);
 }
+
+/// A list wider than one record batch could read far more than a small label
+/// holds, so it keeps the label scan: each shape returns what the scan
+/// returns and reads the label's nodes, not every listed ID.
+#[tokio::test]
+async fn wide_id_lists_over_a_small_label_scan_the_label() {
+    let db = test_support::open_db("id-point-reads-wide").await;
+    for text in [
+        "UNWIND range(0, 599) AS i CREATE (:Item {k: i})",
+        "UNWIND range(0, 19) AS i CREATE (:Tag {k: i})",
+    ] {
+        db.cypher(crate::cypher::Request::new(text)).await.unwrap();
+    }
+    let all = db
+        .cypher(crate::cypher::Request::new("MATCH (n) RETURN id(n) AS id"))
+        .await
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| row[0].as_i64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(all.len(), 620);
+    assert!(all.len() > helix_planner::ir::ElementIds::MAX_FILTER_POINT_READS);
+    let params = context::ParamBindings::default().with_value(
+        test_support::name("ids"),
+        PropertyValue::I64Array(all.clone()),
+    );
+    for predicate in [
+        Predicate::is_in("$id", PropertyValue::I64Array(all.clone())),
+        Predicate::is_in_param("$id", "ids"),
+    ] {
+        for (direct, reference) in shapes("node", Some("Tag"), &predicate)
+            .into_iter()
+            .zip(shapes("node", Some("Tag"), &scanned(&predicate)))
+        {
+            let outcome = run(&db, &direct, &params).await;
+            let expected = run(&db, &reference, &params).await;
+            assert_eq!(outcome.result, expected.result, "{predicate:?}");
+            // The 20 tags and their records, never the 620 listed IDs.
+            assert!(outcome.reads.0 <= 2 * 20 + 8, "{predicate:?}: {outcome:?}");
+        }
+    }
+    let tags = run(
+        &db,
+        &batch(g().n_where(Predicate::and(vec![
+            Predicate::eq("$label", "Tag"),
+            Predicate::is_in("$id", PropertyValue::I64Array(all)),
+        ]))),
+        &params,
+    )
+    .await;
+    assert_eq!(tags.result.len(), 20);
+    db.close().await.unwrap();
+}

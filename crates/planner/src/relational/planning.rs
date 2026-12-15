@@ -349,21 +349,26 @@ fn plan_accesses(
             }];
             // Point reads of the admitted IDs, labelled or not; pattern
             // validation still checks each node's label and existence.
+            // Up to one record batch of IDs, they replace the scan whatever
+            // the size of the graph or the label: cost alone would keep the
+            // scan, whose source cost omits reading each scanned node.
+            let mut wide_ids = None;
             if constraints_total
                 && let Some(ids) =
                     total_predicate.and_then(|predicate| conjunct_ids(predicate, node.slot, ctx))
             {
-                // The listed IDs bound the read, never the graph or the
-                // label, so point reads replace the scan however many IDs the
-                // request names. Cost alone would keep the scan: a scan's
-                // source cost omits reading each scanned node.
-                candidates.clear();
-                candidates.push(match ir::AtLeast::try_from_vec(ids.into_iter().collect()) {
+                let candidate = match ir::AtLeast::try_from_vec(ids.into_iter().collect()) {
                     Some(ids) => ir::NodeAccessPlan::PointIds {
                         ids: ir::ElementIds::new(ids).expect("a set holds distinct IDs"),
                     },
                     None => ir::NodeAccessPlan::Empty,
-                });
+                };
+                if access_rows(&candidate, &config) <= ir::ElementIds::MAX_FILTER_POINT_READS as u64
+                {
+                    candidates = vec![candidate];
+                } else {
+                    wide_ids = Some(candidate);
+                }
             }
             if let Some(label) = label
                 && constraints_total
@@ -580,6 +585,19 @@ fn plan_accesses(
                     })
                 {
                     candidates = vec![ordered];
+                }
+            }
+            // A wider list is priced as one round of parallel batches, below
+            // a small label or a selective index however many IDs it lists,
+            // so it is offered only when it names fewer nodes than every
+            // other candidate is estimated to read.
+            if let Some(wide_ids) = wide_ids {
+                let listed = access_rows(&wide_ids, &config);
+                if candidates
+                    .iter()
+                    .all(|candidate| access_rows(candidate, &config) > listed)
+                {
+                    candidates.push(wide_ids);
                 }
             }
             let node_roots = candidates
