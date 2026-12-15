@@ -122,15 +122,70 @@ impl ResolvedTextGenerationHandle {
 }
 
 impl<'db> ExecutionContext<'db> {
-    /// Resolves one vector generation from active canonical state.
+    /// Loads the Active record of `identity` through the request's view.
     ///
-    /// The active record and optional tenant mapping are read through the same
-    /// request view used by the physical search. Missing partition mappings are
+    /// One vector search loads it once and hands it to both the pending
+    /// selection ([`Self::pending_selection_of`]) and
+    /// [`Self::managed_vector_generation`], so both read the same record.
+    /// `None` when the record is missing or not Active.
+    pub(super) async fn active_vector_handle(
+        &self,
+        identity: &crate::index_lifecycle::IndexIdentity,
+    ) -> Result<Option<ActiveIndexHandle>> {
+        if let Some(active_write) = self.active_write_tx() {
+            return crate::index_lifecycle::repository::load_active_handle(
+                &active_write.txn,
+                self.tenant_scope,
+                identity,
+            )
+            .await;
+        }
+        if let Some(view) = self.request_read_view() {
+            return crate::index_lifecycle::repository::load_active_handle(
+                view,
+                self.tenant_scope,
+                identity,
+            )
+            .await;
+        }
+        outside_request_view!(
+            relaxed: {
+                match self.db.storage() {
+                    HelixStorage::Reader(reader) => {
+                        crate::index_lifecycle::repository::load_active_handle(
+                            reader.as_ref(),
+                            self.tenant_scope,
+                            identity,
+                        )
+                        .await
+                    }
+                    HelixStorage::Writer(writer) => {
+                        crate::index_lifecycle::repository::load_active_handle(
+                            writer.db(),
+                            self.tenant_scope,
+                            identity,
+                        )
+                        .await
+                    }
+                }
+            },
+            closed: Err(HelixDbError::InvariantViolation(
+                "vector generation resolution escaped its request read view".to_string(),
+            )),
+        )
+    }
+
+    /// Resolves one vector generation from the Active record `active` that
+    /// [`Self::active_vector_handle`] loaded for `requested`.
+    ///
+    /// The optional tenant mapping is read through the same request view as
+    /// the record and the physical search. Missing partition mappings are
     /// empty results; reads never allocate a mapping.
     pub(super) async fn managed_vector_generation<D: Distance>(
         &self,
         requested: &ValidatedVectorIndexDefinition,
         tenant_value: Option<&DbPropertyValue>,
+        active: Option<&ActiveIndexHandle>,
     ) -> Result<VectorSearchAuthority<ResolvedVectorGenerationHandle>> {
         let partition = match (requested.tenant_property(), tenant_value) {
             (None, None) => RequestedVectorPartition::Unpartitioned,
@@ -153,19 +208,15 @@ impl<'db> ExecutionContext<'db> {
             return resolve_vector_generation_in_view::<D>(
                 self,
                 &active_write.txn,
-                self.tenant_scope,
                 requested,
                 partition,
+                active,
             )
             .await;
         }
         if let Some(view) = self.request_read_view() {
             return resolve_vector_generation_in_view::<D>(
-                self,
-                view,
-                self.tenant_scope,
-                requested,
-                partition,
+                self, view, requested, partition, active,
             )
             .await;
         }
@@ -176,9 +227,9 @@ impl<'db> ExecutionContext<'db> {
                         resolve_vector_generation_in_view::<D>(
                             self,
                             reader.as_ref(),
-                            self.tenant_scope,
                             requested,
                             partition,
+                            active,
                         )
                         .await
                     }
@@ -186,9 +237,9 @@ impl<'db> ExecutionContext<'db> {
                         resolve_vector_generation_in_view::<D>(
                             self,
                             writer.db(),
-                            self.tenant_scope,
                             requested,
                             partition,
+                            active,
                         )
                         .await
                     }
@@ -331,21 +382,16 @@ async fn resolve_text_generation_in_view(
     }))
 }
 
-/// Revalidates one active record and resolves its exact physical namespace.
+/// Checks the Active record `active` against `requested` and resolves its
+/// exact physical namespace, reading a tenant mapping through `reader`.
 async fn resolve_vector_generation_in_view<D: Distance>(
     _context: &ExecutionContext<'_>,
     reader: &(impl slatedb::DbReadOps + Sync),
-    scope: crate::encoding::v2::keys::scope::DataScope,
     requested: &ValidatedVectorIndexDefinition,
     partition: RequestedVectorPartition,
+    active: Option<&ActiveIndexHandle>,
 ) -> Result<VectorSearchAuthority<ResolvedVectorGenerationHandle>> {
-    let Some(active) = crate::index_lifecycle::repository::load_active_handle(
-        reader,
-        scope,
-        &requested.identity(),
-    )
-    .await?
-    else {
+    let Some(active) = active else {
         return Err(HelixDbError::IndexLifecycleUnavailable {
             family: IndexFamily::Vector,
             reason: IndexLifecycleUnavailableReason::CanonicalStateUnavailable,
@@ -358,7 +404,7 @@ async fn resolve_vector_generation_in_view<D: Distance>(
         definition,
         layout,
         ..
-    } = &active
+    } = active
     else {
         return Err(HelixDbError::IndexCatalogCorruption(
             "vector generation resolver received another active index family".to_string(),
@@ -399,9 +445,8 @@ async fn resolve_vector_generation_in_view<D: Distance>(
     let Some(physical_index_id) = physical_index_id else {
         return Ok(VectorSearchAuthority::AbsentManagedPartition);
     };
-    let physical =
-        ValidatedVectorGenerationHandle::try_from_active::<D>(&active, physical_index_id)
-            .map_err(|error| HelixDbError::IndexCatalogCorruption(error.to_string()))?;
+    let physical = ValidatedVectorGenerationHandle::try_from_active::<D>(active, physical_index_id)
+        .map_err(|error| HelixDbError::IndexCatalogCorruption(error.to_string()))?;
     Ok(VectorSearchAuthority::Managed(
         ResolvedVectorGenerationHandle { physical },
     ))
@@ -423,6 +468,19 @@ mod tests {
         PhysicalGeneration, ValidatedDynamicIndexDefinition, VectorGenerationDescriptor,
     };
     use crate::search::vector::VectorDistanceMetric;
+
+    /// Loads the Active record through `context` and resolves `requested`
+    /// from it, as one vector search does.
+    async fn resolve_vector_generation<D: Distance>(
+        context: &ExecutionContext<'_>,
+        requested: &ValidatedVectorIndexDefinition,
+        tenant_value: Option<&DbPropertyValue>,
+    ) -> Result<VectorSearchAuthority<ResolvedVectorGenerationHandle>> {
+        let active = context.active_vector_handle(&requested.identity()).await?;
+        context
+            .managed_vector_generation::<D>(requested, tenant_value, active.as_ref())
+            .await
+    }
 
     /// Persists one active vector record and its optional tenant mapping.
     async fn seed_active_vector(
@@ -585,13 +643,13 @@ mod tests {
 
         let direct_writer = ExecutionContext::new(&writer, ParamBindings::default());
         assert!(matches!(
-            direct_writer
-                .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &validated_vector,
-                    None,
-                )
-                .await
-                .unwrap(),
+            resolve_vector_generation::<crate::search::vector::distance::Cosine>(
+                &direct_writer,
+                &validated_vector,
+                None,
+            )
+            .await
+            .unwrap(),
             VectorSearchAuthority::Managed(_)
         ));
         assert!(matches!(
@@ -604,13 +662,13 @@ mod tests {
         let mut transaction = ExecutionContext::new(&writer, ParamBindings::default());
         transaction.enable_request_write_scope().await.unwrap();
         assert!(matches!(
-            transaction
-                .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &validated_vector,
-                    None,
-                )
-                .await
-                .unwrap(),
+            resolve_vector_generation::<crate::search::vector::distance::Cosine>(
+                &transaction,
+                &validated_vector,
+                None,
+            )
+            .await
+            .unwrap(),
             VectorSearchAuthority::Managed(_)
         ));
         assert!(matches!(
@@ -624,12 +682,12 @@ mod tests {
 
         let unexpected_tenant = DbPropertyValue::String("unexpected".to_string());
         assert!(matches!(
-            direct_writer
-                .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &validated_vector,
-                    Some(&unexpected_tenant),
-                )
-                .await,
+            resolve_vector_generation::<crate::search::vector::distance::Cosine>(
+                &direct_writer,
+                &validated_vector,
+                Some(&unexpected_tenant),
+            )
+            .await,
             Err(HelixDbError::IndexCatalogCorruption(message))
                 if message.contains("tenant shape disagrees")
         ));
@@ -647,13 +705,13 @@ mod tests {
             .unwrap();
         let direct_reader = ExecutionContext::new(&reader, ParamBindings::default());
         assert!(matches!(
-            direct_reader
-                .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &validated_vector,
-                    None,
-                )
-                .await
-                .unwrap(),
+            resolve_vector_generation::<crate::search::vector::distance::Cosine>(
+                &direct_reader,
+                &validated_vector,
+                None,
+            )
+            .await
+            .unwrap(),
             VectorSearchAuthority::Managed(_)
         ));
         assert!(matches!(
@@ -697,25 +755,25 @@ mod tests {
 
         let mut context = ExecutionContext::new(&db, ParamBindings::default());
         context.enable_request_read_view().await.unwrap();
-        let resolved = context
-            .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                &canonical,
-                Some(&tenant_value),
-            )
-            .await
-            .unwrap();
+        let resolved = resolve_vector_generation::<crate::search::vector::distance::Cosine>(
+            &context,
+            &canonical,
+            Some(&tenant_value),
+        )
+        .await
+        .unwrap();
         let VectorSearchAuthority::Managed(resolved) = resolved else {
             panic!("existing tenant mapping must resolve");
         };
         assert_eq!(resolved.physical_index_id(), physical_index_id.get());
 
-        let absent = context
-            .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                &canonical,
-                Some(&DbPropertyValue::String("missing".to_string())),
-            )
-            .await
-            .unwrap();
+        let absent = resolve_vector_generation::<crate::search::vector::distance::Cosine>(
+            &context,
+            &canonical,
+            Some(&DbPropertyValue::String("missing".to_string())),
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             absent,
             VectorSearchAuthority::AbsentManagedPartition
@@ -728,23 +786,23 @@ mod tests {
         );
 
         assert!(matches!(
-            context
-                .managed_vector_generation::<crate::search::vector::distance::Euclidean>(
-                    &canonical,
-                    Some(&tenant_value),
-                )
-                .await,
+            resolve_vector_generation::<crate::search::vector::distance::Euclidean>(
+                &context,
+                &canonical,
+                Some(&tenant_value),
+            )
+            .await,
             Err(HelixDbError::IndexCatalogCorruption(message))
                 if message.contains("semantics")
         ));
         let conflicting = runtime.clone().with_m(8).unwrap();
         assert!(matches!(
-            context
-                .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &ValidatedVectorIndexDefinition::try_from_runtime(&conflicting).unwrap(),
-                    Some(&tenant_value),
-                )
-                .await,
+            resolve_vector_generation::<crate::search::vector::distance::Cosine>(
+                &context,
+                &ValidatedVectorIndexDefinition::try_from_runtime(&conflicting).unwrap(),
+                Some(&tenant_value),
+            )
+            .await,
             Err(HelixDbError::IndexCatalogCorruption(message))
                 if message.contains("definition disagrees")
         ));
@@ -771,12 +829,11 @@ mod tests {
         let mut stable = ExecutionContext::new(&db, ParamBindings::default());
         stable.enable_request_read_view().await.unwrap();
         assert!(matches!(
-            stable
-                .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &canonical, None,
-                )
-                .await
-                .unwrap(),
+            resolve_vector_generation::<crate::search::vector::distance::Cosine>(
+                &stable, &canonical, None,
+            )
+            .await
+            .unwrap(),
             VectorSearchAuthority::Managed(_)
         ));
 
@@ -798,21 +855,19 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            stable
-                .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &canonical, None,
-                )
-                .await
-                .unwrap(),
+            resolve_vector_generation::<crate::search::vector::distance::Cosine>(
+                &stable, &canonical, None,
+            )
+            .await
+            .unwrap(),
             VectorSearchAuthority::Managed(_)
         ));
         let current = ExecutionContext::new(&db, ParamBindings::default());
         assert!(matches!(
-            current
-                .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &canonical, None,
-                )
-                .await,
+            resolve_vector_generation::<crate::search::vector::distance::Cosine>(
+                &current, &canonical, None,
+            )
+            .await,
             Err(HelixDbError::IndexLifecycleUnavailable {
                 family: IndexFamily::Vector,
                 reason: IndexLifecycleUnavailableReason::CanonicalStateUnavailable,
@@ -1009,12 +1064,12 @@ mod tests {
         let mut missing_context = ExecutionContext::new(&missing, ParamBindings::default());
         missing_context.enable_request_read_view().await.unwrap();
         assert!(matches!(
-            missing_context
-                .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &canonical,
-                    Some(&DbPropertyValue::Null),
-                )
-                .await,
+            resolve_vector_generation::<crate::search::vector::distance::Cosine>(
+                &missing_context,
+                &canonical,
+                Some(&DbPropertyValue::Null),
+            )
+            .await,
             Err(HelixDbError::IndexLifecycleUnavailable {
                 family: IndexFamily::Vector,
                 reason: IndexLifecycleUnavailableReason::CanonicalStateUnavailable,
@@ -1036,13 +1091,13 @@ mod tests {
         let mut context = ExecutionContext::new(&db, ParamBindings::default());
         context.enable_request_read_view().await.unwrap();
         assert!(matches!(
-            context
-                .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &canonical,
-                    Some(&DbPropertyValue::Null),
-                )
-                .await
-                .unwrap(),
+            resolve_vector_generation::<crate::search::vector::distance::Cosine>(
+                &context,
+                &canonical,
+                Some(&DbPropertyValue::Null),
+            )
+            .await
+            .unwrap(),
             VectorSearchAuthority::AbsentManagedPartition
         ));
     }
