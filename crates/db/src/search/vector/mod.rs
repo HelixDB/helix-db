@@ -83,7 +83,6 @@ pub(crate) mod magnitude_oracle;
 #[cfg(test)]
 #[path = "../../../tests/unit/vector/magnitude_regressions.rs"]
 mod magnitude_tests;
-pub mod parameters;
 #[cfg(test)]
 #[path = "../../../tests/unit/vector/primitives.rs"]
 mod primitive_tests;
@@ -111,6 +110,7 @@ use crate::error::HelixDbError;
 use crate::encoding::v2::values::indexes::vector as vector_values;
 use crate::encoding::NodeId;
 
+pub use crate::vector_model::parameters;
 pub use crate::vector_model::VectorDistanceMetric;
 pub(crate) use access::read::{ValidatedVectorReadIndex, VectorReadVisibility};
 #[cfg(feature = "bench-internals")]

@@ -7,6 +7,7 @@
 
 mod dimension;
 mod metric;
+pub mod parameters;
 
 pub use dimension::{VectorDimension, VectorDimensionError, VectorDimensionMismatch};
 pub use metric::VectorDistanceMetric;
