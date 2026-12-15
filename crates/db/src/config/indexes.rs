@@ -10,7 +10,7 @@ use helix_planner::{catalog, ir};
 use serde::{Deserialize, Serialize};
 
 use super::utils::{ConfigError, ConfigResult};
-use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS;
+use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BIT_WIDTH;
 use crate::index_lifecycle::{
     SubstringSource, ValidatedDynamicIndexDefinition, ValidatedSubstringIndexDefinition,
 };
@@ -378,7 +378,7 @@ impl VectorIndexDefinition {
                 .map_err(|error| ConfigError::new(error.to_string()))?,
             simhash_threshold: parameters::CollisionThreshold::try_new(
                 parameters::DEFAULT_SIMHASH_COLLISION_THRESHOLD,
-                NonZeroUsize::new(SIMHASH_BITS).expect("SimHash width is nonzero"),
+                SIMHASH_BIT_WIDTH,
             )
             .map_err(|error| ConfigError::new(error.to_string()))?,
             sampling_ratio: parameters::UnitInterval::try_new(0.8)
@@ -451,11 +451,9 @@ impl VectorIndexDefinition {
 
     /// Set SimHash threshold (number of matching bits required)
     pub fn with_simhash_threshold(mut self, threshold: usize) -> ConfigResult<Self> {
-        self.simhash_threshold = parameters::CollisionThreshold::try_new(
-            threshold,
-            NonZeroUsize::new(SIMHASH_BITS).expect("SimHash width is nonzero"),
-        )
-        .map_err(|error| ConfigError::new(error.to_string()))?;
+        self.simhash_threshold =
+            parameters::CollisionThreshold::try_new(threshold, SIMHASH_BIT_WIDTH)
+                .map_err(|error| ConfigError::new(error.to_string()))?;
         Ok(self)
     }
 
