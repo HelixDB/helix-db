@@ -5,8 +5,6 @@
 
 use std::fmt;
 
-use bytemuck::{Pod, Zeroable};
-
 use crate::search::vector::{item::Item, unaligned_vector::UnalignedVector};
 
 mod any_distance;
@@ -88,14 +86,19 @@ impl sealed::Sealed for Manhattan {
 /// and numeric-safety contracts inside this crate.
 #[allow(private_bounds)]
 pub trait Distance: sealed::Sealed + Send + Sync + Sized + Clone + fmt::Debug + 'static {
-    /// A header structure with informations related to the
-    type Header: Pod + Zeroable + fmt::Debug + Send + Sync;
+    /// What this kernel keeps in memory beside a vector: the norm for cosine,
+    /// a zero bias the other kernels never read.
+    type Header: Copy + fmt::Debug + Send + Sync;
 
     /// The durable metric, payload codec, score semantic, and cosine norm
     /// policy this kernel is persisted under.
     const SEMANTICS: ActiveVectorSemantics;
 
     fn new_header(vector: &UnalignedVector) -> Self::Header;
+
+    /// The value an item row stores in its header for `header`. Where and how
+    /// it is stored is defined by the item row in `encoding`, not here.
+    fn stored_header(header: &Self::Header) -> f32;
 
     /// Returns a non-normalized distance.
     fn distance(p: &Item<Self>, q: &Item<Self>) -> f32;

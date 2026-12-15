@@ -32,7 +32,7 @@ fn item_decoder_contracts() {
         decode_item_borrowed::<distance::Cosine>(&[], dimension),
         Err(VectorItemDecodeError::HeaderTooShort { .. })
     ));
-    const COSINE_HEADER_LEN: usize = core::mem::size_of::<<distance::Cosine as Distance>::Header>();
+    const COSINE_HEADER_LEN: usize = vector_values::item::HEADER_LEN;
     let invalid_payload = vec![0_u8; COSINE_HEADER_LEN + 1];
     assert!(matches!(
         decode_item_borrowed::<distance::Cosine>(&invalid_payload, dimension),
@@ -49,7 +49,7 @@ fn item_decoder_contracts() {
     ));
 
     let mut non_finite = encoded.to_vec();
-    const COMPONENT_LEN: usize = core::mem::size_of::<f32>();
+    const COMPONENT_LEN: usize = vector_values::item::COMPONENT_LEN;
     non_finite[COSINE_HEADER_LEN..COSINE_HEADER_LEN + COMPONENT_LEN]
         .copy_from_slice(&f32::NAN.to_ne_bytes());
     assert!(matches!(

@@ -21,7 +21,7 @@ use crate::encoding::v2::keys::indexes::vector::{
     VectorKey, VectorLayer0NeighborsKey, VectorSimHashKey, VectorUpperNeighborsKey,
     VectorUpperVectorKey,
 };
-use crate::encoding::v2::values::indexes::vector::item::encode_item_parts;
+use crate::encoding::v2::values::indexes::vector::item::encode_item_row;
 use crate::encoding::v2::values::indexes::vector::layer0::encode_layer0_neighbors;
 use crate::encoding::v2::values::indexes::vector::neighbors::encode_upper_neighbors;
 use crate::encoding::v2::values::indexes::vector::simhash::encode_simhash;
@@ -133,7 +133,7 @@ impl VectorMemoryBenchmarkFixture {
                     key(VectorKey::UpperVector(VectorUpperVectorKey::new(
                         index_id, node_id,
                     ))),
-                    encode_item_parts(&1.0f32.to_le_bytes(), &payload),
+                    encode_item_row(1.0, &payload),
                 ));
                 upper_nodes.push(node_id);
                 upper_rows += 1;

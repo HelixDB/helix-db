@@ -2,8 +2,6 @@
 
 use std::fmt;
 
-use bytemuck::{Pod, Zeroable};
-
 use crate::encoding::v2::values::indexes::vector as vector_values;
 use crate::search::vector::{
     distance::{ActiveVectorSemantics, Distance},
@@ -127,8 +125,7 @@ fn stable_half_cosine(p: &UnalignedVector, q: &UnalignedVector) -> f32 {
 pub enum Cosine {}
 
 /// The header of Cosine item nodes.
-#[repr(C)]
-#[derive(Pod, Zeroable, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct NodeHeaderCosine {
     norm: f32,
 }
@@ -154,6 +151,10 @@ impl Distance for Cosine {
         NodeHeaderCosine {
             norm: Self::norm_no_header(vector),
         }
+    }
+
+    fn stored_header(header: &Self::Header) -> f32 {
+        header.norm
     }
 
     #[inline(always)]
