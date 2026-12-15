@@ -15,8 +15,8 @@
 //!   each of those sources. The consumers then plan the source directly (a
 //!   label count, a limited scan, an index walk) instead of reading a fully
 //!   materialized list. This is only done when it returns exactly what the
-//!   variable returned and costs no more than materializing it; see
-//!   [`Inlining`].
+//!   variable returned, path history included, and reads the source in
+//!   full at most once, as materializing it does; see [`Inlinings`].
 //!
 //! # Examples
 //!
@@ -58,43 +58,48 @@ use helix_ast::batch::{BatchCondition, BatchEntry, NamedQuery};
 use helix_ast::graph::{EdgeRef, NodeRef};
 use helix_ast::traversal::AstNode;
 
+use crate::{analysis, context, error};
+
 /// Rewrites `entries` so unread captures and inlinable variables stream.
 ///
 /// Returns the entries unchanged, without copying them, when neither
-/// rewrite applies, which is the common case.
+/// rewrite applies, which is the common case. The work is linear in the
+/// size of the batch, and `control` is polled once per entry of each pass,
+/// so a caller can stop it with [`error::PlannerError::PlanningStopped`].
 pub(super) fn streaming_entries<'a>(
     entries: &'a [BatchEntry],
     returns: &[String],
-) -> Cow<'a, [BatchEntry]> {
-    let usage = Usage::of(entries, returns);
-    let unread = usage.unread_captures();
-    let mut rewritten = if unread.is_empty() {
-        let inlinings = Inlining::find(entries, &usage);
-        if inlinings.is_empty() {
-            return Cow::Borrowed(entries);
-        }
-        Inlining::apply(entries.to_vec(), inlinings)
-    } else {
-        entries
-            .iter()
-            .cloned()
-            .map(|mut entry| {
-                without_captures(&mut entry, &unread);
-                entry
-            })
-            .collect()
+    control: &dyn context::PlanningControl,
+) -> Result<Cow<'a, [BatchEntry]>, error::PlannerError> {
+    let keep_planning = || match control.should_stop() {
+        true => Err(error::PlannerError::PlanningStopped),
+        false => Ok(()),
     };
-    // Inlining one variable can make the entry it was inlined into inlinable
-    // in turn (`a` read by `b` read by `r`), so repeat until nothing changes.
-    // Each round removes at least one entry, so this ends.
-    loop {
-        let usage = Usage::of(&rewritten, returns);
-        let inlinings = Inlining::find(&rewritten, &usage);
-        if inlinings.is_empty() {
-            return Cow::Owned(rewritten);
-        }
-        rewritten = Inlining::apply(rewritten, inlinings);
+    keep_planning()?;
+    let unread = Usage::of(entries, returns).unread_captures();
+    let entries = match unread.is_empty() {
+        true => Cow::Borrowed(entries),
+        false => Cow::Owned(
+            entries
+                .iter()
+                .map(|entry| {
+                    keep_planning()?;
+                    let mut entry = entry.clone();
+                    without_captures(&mut entry, &unread);
+                    Ok(entry)
+                })
+                .collect::<Result<Vec<_>, error::PlannerError>>()?,
+        ),
+    };
+    // Removing a capture only removes a write, so the usage of the rewritten
+    // entries holds every read the inlining rules need.
+    let inlinings = Inlinings::find(&entries, &Usage::of(&entries, returns), &keep_planning)?;
+    if inlinings.definitions.is_empty() {
+        return Ok(entries);
     }
+    inlinings
+        .apply(entries.into_owned(), &keep_planning)
+        .map(Cow::Owned)
 }
 
 /// Whether a stream holds nodes or edges.
@@ -411,10 +416,9 @@ fn without_ast_captures(node: &mut AstNode, unread: &BTreeSet<String>) {
 
 /// The step at the bottom of `node`'s input chain: where its stream starts.
 fn source(node: &AstNode) -> &AstNode {
-    match step(node).0 {
-        Some(input) => source(input),
-        None => node,
-    }
+    std::iter::successors(Some(node), |node| step(node).0)
+        .last()
+        .unwrap_or(node)
 }
 
 fn source_mut(node: &mut AstNode) -> &mut AstNode {
@@ -427,51 +431,174 @@ fn source_mut(node: &mut AstNode) -> &mut AstNode {
     source_mut(input)
 }
 
-/// The element kind `node` streams when it is a plain element stream: a
-/// non-variable source followed only by filters, expansions, dedup, windows
+/// The most steps an inlined entry may have.
+///
+/// Each step nests its input two JSON levels deeper (the variant tag and its
+/// fields), so an entry within [`helix_ast::query::MAX_REQUEST_JSON_DEPTH`]
+/// has at most this many. Inlining stops at the cap, so it never builds an
+/// entry deeper than one a client could send, however long a chain of
+/// variables is.
+const MAX_INLINED_STEPS: usize = helix_ast::query::MAX_REQUEST_JSON_DEPTH / 2;
+
+/// A plain element stream: a non-variable source, or the source an earlier
+/// inlining spliced in, followed only by filters, expansions, dedup, windows
 /// and orderings.
 ///
 /// Such a stream carries no row annotations (`$distance`, `$score`,
-/// bindings) and reads no variable, so `n(var)` over its result yields
-/// exactly its rows: the same elements, in the same order, with the same
-/// repeats. Any other step (searches, bindings, captures, variable reads,
-/// mutations, branches, terminals) is not inlined.
-fn element_stream(node: &AstNode) -> Option<Element> {
-    let follows = |input: &AstNode, from: Element, to: Element| {
-        (element_stream(input)? == from).then_some(to)
-    };
-    match node {
-        AstNode::Nodes {
-            reference: NodeRef::All | NodeRef::Ids(_) | NodeRef::Param(_),
-        }
-        | AstNode::NodesWhere { .. } => Some(Element::Node),
-        AstNode::Edges {
-            reference: EdgeRef::All | EdgeRef::Ids(_) | EdgeRef::Param(_),
-        }
-        | AstNode::EdgesWhere { .. } => Some(Element::Edge),
-        AstNode::Out { input, .. } | AstNode::In { input, .. } | AstNode::Both { input, .. } => {
-            follows(input, Element::Node, Element::Node)
-        }
-        AstNode::OutE { input, .. } | AstNode::InE { input, .. } | AstNode::BothE { input, .. } => {
-            follows(input, Element::Node, Element::Edge)
-        }
-        AstNode::OutN { input } | AstNode::InN { input } | AstNode::OtherN { input } => {
-            follows(input, Element::Edge, Element::Node)
-        }
-        AstNode::Has { input, .. }
-        | AstNode::HasLabel { input, .. }
-        | AstNode::HasKey { input, .. }
-        | AstNode::Where { input, .. }
-        | AstNode::Dedup { input }
-        | AstNode::EdgeHas { input, .. }
-        | AstNode::EdgeHasLabel { input, .. }
-        | AstNode::Limit { input, .. }
-        | AstNode::Skip { input, .. }
-        | AstNode::Range { input, .. }
-        | AstNode::OrderBy { input, .. }
-        | AstNode::OrderByMultiple { input, .. } => element_stream(input),
-        _ => None,
+/// bindings, sacks) and reads no variable, so `n(var)` over its result
+/// yields exactly its rows: the same elements, in the same order, with the
+/// same repeats. Only the row path differs: `n(var)` starts each row's path
+/// afresh while the inlined traversal keeps its history, which only a
+/// [`history_blind`] consumer is sure not to see. Searches, bindings,
+/// captures, variable reads, mutations, branches and terminals are not
+/// plain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stream {
+    element: Element,
+    /// Steps in the traversal once every inlined source is spliced in.
+    steps: usize,
+    /// Whether its rows depend on the order its plan yields them in: a
+    /// window, or a sort whose ties the plan breaks.
+    ordered: bool,
+    /// Whether every element its plan reads is one of its rows: an
+    /// unfiltered scan of every element or of whole labels. A probe or a
+    /// page of a dense stream reads only rows it returns; of any other
+    /// stream (a filter, an expansion, IDs that may be missing) it may read
+    /// the whole source looking for them.
+    dense: bool,
+}
+
+impl Stream {
+    /// The stream `root` yields, with `inlined` the stream spliced in for
+    /// its `n(var)`/`e(var)` source, if one is.
+    fn of(root: &AstNode, inlined: Option<Self>) -> Option<Self> {
+        let chain = std::iter::successors(Some(root), |node| step(node).0).collect::<Vec<_>>();
+        let (source, steps) = chain.split_last()?;
+        let scan = |element, dense| Self {
+            element,
+            steps: 1,
+            ordered: false,
+            dense,
+        };
+        let labels_only = |predicate| {
+            matches!(
+                analysis::conjunctive_label_domain(predicate),
+                Some((_, None))
+            )
+        };
+        let start = match source {
+            AstNode::Nodes {
+                reference: NodeRef::All,
+            } => scan(Element::Node, true),
+            AstNode::Edges {
+                reference: EdgeRef::All,
+            } => scan(Element::Edge, true),
+            AstNode::Nodes {
+                reference: NodeRef::Ids(_) | NodeRef::Param(_),
+            } => scan(Element::Node, false),
+            AstNode::Edges {
+                reference: EdgeRef::Ids(_) | EdgeRef::Param(_),
+            } => scan(Element::Edge, false),
+            AstNode::NodesWhere { predicate } => scan(Element::Node, labels_only(predicate)),
+            AstNode::EdgesWhere { predicate } => scan(Element::Edge, labels_only(predicate)),
+            AstNode::Nodes {
+                reference: NodeRef::Var(_),
+            }
+            | AstNode::Edges {
+                reference: EdgeRef::Var(_),
+            } => inlined?,
+            _ => return None,
+        };
+        steps.iter().rev().try_fold(start, |stream, node| {
+            let element = match (node, stream.element) {
+                (
+                    AstNode::Out { .. } | AstNode::In { .. } | AstNode::Both { .. },
+                    Element::Node,
+                ) => Element::Node,
+                (
+                    AstNode::OutE { .. } | AstNode::InE { .. } | AstNode::BothE { .. },
+                    Element::Node,
+                ) => Element::Edge,
+                (
+                    AstNode::OutN { .. } | AstNode::InN { .. } | AstNode::OtherN { .. },
+                    Element::Edge,
+                ) => Element::Node,
+                (
+                    AstNode::Has { .. }
+                    | AstNode::HasLabel { .. }
+                    | AstNode::HasKey { .. }
+                    | AstNode::Where { .. }
+                    | AstNode::Dedup { .. }
+                    | AstNode::EdgeHas { .. }
+                    | AstNode::EdgeHasLabel { .. }
+                    | AstNode::Limit { .. }
+                    | AstNode::Skip { .. }
+                    | AstNode::Range { .. }
+                    | AstNode::OrderBy { .. }
+                    | AstNode::OrderByMultiple { .. },
+                    element,
+                ) => element,
+                _ => return None,
+            };
+            let windowed_or_sorted = matches!(
+                node,
+                AstNode::Limit { .. }
+                    | AstNode::Skip { .. }
+                    | AstNode::Range { .. }
+                    | AstNode::OrderBy { .. }
+                    | AstNode::OrderByMultiple { .. }
+            );
+            Some(Self {
+                element,
+                steps: stream.steps + 1,
+                ordered: stream.ordered || windowed_or_sorted,
+                dense: false,
+            })
+        })
     }
+}
+
+/// Whether `node` never reads its input row's history: the path, and what
+/// earlier steps attached to the row.
+///
+/// `n(var)`/`e(var)` rebuild each row from its ID with a fresh path, while
+/// an inlined traversal keeps the path of every step before it, so only a
+/// consumer made of these steps returns the same rows either way. `path`,
+/// `simple_path`, `other_n` (which picks the endpoint the path did not
+/// arrive from), labels, sacks, branch bodies and every step not listed
+/// here may see the difference; a new step is not inlined into until it is
+/// listed.
+const fn history_blind(node: &AstNode) -> bool {
+    matches!(
+        node,
+        AstNode::Out { .. }
+            | AstNode::In { .. }
+            | AstNode::Both { .. }
+            | AstNode::OutE { .. }
+            | AstNode::InE { .. }
+            | AstNode::BothE { .. }
+            | AstNode::OutN { .. }
+            | AstNode::InN { .. }
+            | AstNode::Has { .. }
+            | AstNode::HasLabel { .. }
+            | AstNode::HasKey { .. }
+            | AstNode::Where { .. }
+            | AstNode::Dedup { .. }
+            | AstNode::EdgeHas { .. }
+            | AstNode::EdgeHasLabel { .. }
+            | AstNode::Limit { .. }
+            | AstNode::Skip { .. }
+            | AstNode::Range { .. }
+            | AstNode::OrderBy { .. }
+            | AstNode::OrderByMultiple { .. }
+            | AstNode::Count { .. }
+            | AstNode::Exists { .. }
+            | AstNode::Id { .. }
+            | AstNode::Label { .. }
+            | AstNode::Values { .. }
+            | AstNode::ValueMap { .. }
+            | AstNode::EdgeProperties { .. }
+    )
 }
 
 /// How a consumer reads the source it would inline.
@@ -505,50 +632,49 @@ impl Consumption {
     }
 }
 
-/// Whether `root`'s rows depend on the order its plan yields them in: a
-/// window, or a sort whose ties the plan breaks.
-fn order_dependent(root: &AstNode) -> bool {
-    std::iter::successors(Some(root), |node| step(node).0).any(|node| {
-        matches!(
-            node,
-            AstNode::Limit { .. }
-                | AstNode::Skip { .. }
-                | AstNode::Range { .. }
-                | AstNode::OrderBy { .. }
-                | AstNode::OrderByMultiple { .. }
-        )
-    })
-}
-
-/// One variable to inline: the named entry at `definition` and the entries
-/// whose source reads it.
+/// The variables to inline, found in one pass over the batch in entry
+/// order, so a chain of variables resolves in linear time.
 ///
-/// The rewrite is exact and no slower when:
+/// A named entry is replaced by its traversal at each of its consumers, the
+/// `n(var)`/`e(var)` sources of later entries, only when that returns
+/// exactly what the consumers returned:
 ///
 /// - the entry is top level, unconditional and not returned, its name is
-///   non-empty and written nowhere else, and its traversal is a plain
-///   [`element_stream`];
-/// - every read of the name is the `n(var)`/`e(var)` source of a later,
-///   unconditional, read-only top-level entry of the same element kind;
+///   non-empty and written nowhere else, and its traversal, with its own
+///   inlined source spliced in, is a plain [`Stream`];
+/// - every read of the name is the source of a later, unconditional
+///   top-level entry of the same element kind whose steps above that source
+///   are all [`history_blind`];
 /// - every entry from the definition to the last consumer is read-only, so
 ///   each consumer sees the graph the definition saw;
 /// - no entry depends on whether the entry before it returned rows; and
-/// - there is one consumer, or several that neither repeat a full read nor
-///   disagree on rows: the definition has no window or sort, at most one
-///   consumer is a [`Consumption::Full`] read and at most one a
-///   [`Consumption::Page`]. Each consumer plans its copy on its own, so two
-///   full reads would read the source twice, and two pages could each see
-///   the rows in a different order and overlap or miss rows.
-#[derive(Debug)]
-struct Inlining {
-    definition: usize,
-    consumers: Vec<usize>,
+/// - several consumers agree on rows: the definition has no window or sort
+///   and at most one consumer is a [`Consumption::Page`]. Each consumer
+///   plans its copy on its own, so two pages could each see the rows in a
+///   different order and overlap or miss rows.
+///
+/// It also never reads the source in full more than once, as materializing
+/// it does: at most one consumer may read the whole source. That is a
+/// [`Consumption::Full`] consumer, or any consumer of a stream that is not
+/// [`Stream::dense`]. And every consumer stays within
+/// [`MAX_INLINED_STEPS`] once spliced.
+#[derive(Debug, Default)]
+struct Inlinings {
+    /// The last consumer of each inlined definition, by definition.
+    definitions: BTreeMap<usize, usize>,
+    /// The definition spliced into each consumer's source, by consumer.
+    sources: BTreeMap<usize, usize>,
 }
 
-impl Inlining {
-    fn find(entries: &[BatchEntry], usage: &Usage<'_>) -> Vec<Self> {
+impl Inlinings {
+    fn find(
+        entries: &[BatchEntry],
+        usage: &Usage<'_>,
+        keep_planning: &dyn Fn() -> Result<(), error::PlannerError>,
+    ) -> Result<Self, error::PlannerError> {
+        let mut found = Self::default();
         if usage.reads_previous_entry {
-            return Vec::new();
+            return Ok(found);
         }
         let top_level = |index: usize| match entries.get(index) {
             Some(BatchEntry::Query(query)) => Some(query.as_ref()),
@@ -563,8 +689,16 @@ impl Inlining {
                 BatchEntry::ForEach { .. } => false,
             }),
         };
+        // `writers[i]` counts the entries before `i` that may write, so a
+        // range of entries is checked read-only in constant time.
+        let writers = std::iter::once(0)
+            .chain(entries.iter().scan(0, |writers, entry| {
+                *writers += usize::from(!read_only(entry));
+                Some(*writers)
+            }))
+            .collect::<Vec<_>>();
         // Every top-level entry whose source is a variable, by that variable,
-        // in one pass so each definition looks its consumers up.
+        // in index order, so each definition looks its consumers up.
         let sources = (0..entries.len())
             .filter_map(|index| match step(source(&top_level(index)?.root)).2[0]? {
                 Read::Source(element, name) => Some(((element, name), index)),
@@ -577,82 +711,112 @@ impl Inlining {
                     sources
                 },
             );
-        (0..entries.len())
-            .filter_map(|definition| {
+        // The stream of each entry once its own inlined source is spliced
+        // in. A definition comes before its consumers, so its stream is known
+        // when they are reached.
+        let mut streams = Vec::<Option<Stream>>::with_capacity(entries.len());
+        for definition in 0..entries.len() {
+            keep_planning()?;
+            let inlined = found
+                .sources
+                .get(&definition)
+                .and_then(|&source| streams[source]);
+            let stream = top_level(definition).and_then(|query| Stream::of(&query.root, inlined));
+            streams.push(stream);
+            let inlining = (|| {
+                let stream = stream?;
                 let query = top_level(definition)?;
                 // An empty name stays so lowering still rejects it.
                 let name = query.name.as_deref().filter(|name| !name.is_empty())?;
-                let element = element_stream(&query.root)?;
-                let only_writer = usage.writes.get(name) == Some(&1);
-                if query.condition.is_some() || !only_writer {
+                if query.condition.is_some() || usage.writes.get(name) != Some(&1) {
                     return None;
                 }
-                let consumers = sources
-                    .get(&(element, name))?
+                let consumers = sources.get(&(stream.element, name))?;
+                let consumers =
+                    &consumers[consumers.partition_point(|&index| index <= definition)..];
+                let &last = consumers.last()?;
+                let roots = consumers
                     .iter()
-                    .copied()
-                    .filter(|&index| index > definition)
-                    .collect::<Vec<_>>();
-                let last = *consumers.last()?;
-                let exact = Some(&consumers.len()) == usage.reads.get(name)
-                    && consumers.iter().all(|&index| {
-                        top_level(index).is_some_and(|consumer| consumer.condition.is_none())
+                    .map(|&index| {
+                        top_level(index)
+                            .filter(|consumer| consumer.condition.is_none())
+                            .map(|consumer| &consumer.root)
                     })
-                    && entries[definition..=last].iter().all(read_only);
-                let consumptions = consumers
+                    .collect::<Option<Vec<_>>>()?;
+                let exact = Some(&consumers.len()) == usage.reads.get(name)
+                    && writers[last + 1] == writers[definition]
+                    && roots.iter().all(|root| {
+                        let above = std::iter::successors(Some(*root), |node| step(node).0)
+                            .take_while(|node| step(node).0.is_some())
+                            .collect::<Vec<_>>();
+                        above.iter().all(|node| history_blind(node))
+                            && stream.steps + above.len() <= MAX_INLINED_STEPS
+                    });
+                let consumptions = roots
                     .iter()
-                    .filter_map(|&index| top_level(index))
-                    .map(|consumer| Consumption::of(&consumer.root))
+                    .map(|root| Consumption::of(root))
                     .collect::<Vec<_>>();
-                let count = |kind| consumptions.iter().filter(|&&read| read == kind).count();
-                let cheap = consumers.len() == 1
-                    || (!order_dependent(&query.root)
-                        && count(Consumption::Full) <= 1
-                        && count(Consumption::Page) <= 1);
-                (exact && cheap).then_some(Self {
-                    definition,
-                    consumers,
-                })
-            })
-            .collect()
+                let whole_reads = consumptions
+                    .iter()
+                    .filter(|&&read| read == Consumption::Full || !stream.dense)
+                    .count();
+                let pages = consumptions
+                    .iter()
+                    .filter(|&&read| read == Consumption::Page)
+                    .count();
+                let agree = consumers.len() == 1 || (!stream.ordered && pages <= 1);
+                (exact && agree && whole_reads <= 1).then_some((last, consumers))
+            })();
+            let Some((last, consumers)) = inlining else {
+                continue;
+            };
+            found.definitions.insert(definition, last);
+            found
+                .sources
+                .extend(consumers.iter().map(|&consumer| (consumer, definition)));
+        }
+        Ok(found)
     }
 
-    /// Applies independent inlinings: a definition reads no variable, so it
-    /// is never another inlining's consumer, and a consumer has one source,
-    /// so it belongs to one inlining.
-    fn apply(entries: Vec<BatchEntry>, inlinings: Vec<Self>) -> Vec<BatchEntry> {
-        let definitions = inlinings
-            .iter()
-            .map(|inlining| inlining.definition)
-            .collect::<BTreeSet<_>>();
-        let mut sources = inlinings
-            .into_iter()
-            .flat_map(|inlining| {
-                let BatchEntry::Query(query) = &entries[inlining.definition] else {
-                    unreachable!("an inlined definition is a top-level query");
+    /// Splices each inlined definition into its consumers' sources and drops
+    /// it, in one pass: a definition comes before its consumers, so its own
+    /// source is already spliced when they copy it, and its last consumer
+    /// moves it instead of copying.
+    fn apply(
+        self,
+        entries: Vec<BatchEntry>,
+        keep_planning: &dyn Fn() -> Result<(), error::PlannerError>,
+    ) -> Result<Vec<BatchEntry>, error::PlannerError> {
+        let mut resolved = BTreeMap::<usize, AstNode>::new();
+        let mut kept = Vec::with_capacity(entries.len() - self.definitions.len());
+        for (index, mut entry) in entries.into_iter().enumerate() {
+            keep_planning()?;
+            let BatchEntry::Query(query) = &mut entry else {
+                kept.push(entry);
+                continue;
+            };
+            if let Some(&definition) = self.sources.get(&index) {
+                let inlined = match self.definitions[&definition] == index {
+                    true => resolved.remove(&definition),
+                    false => resolved.get(&definition).cloned(),
                 };
-                let root = query.root.clone();
-                inlining
-                    .consumers
-                    .into_iter()
-                    .map(move |consumer| (consumer, root.clone()))
-            })
-            .collect::<BTreeMap<_, _>>();
-        entries
-            .into_iter()
-            .enumerate()
-            .filter(|(index, _)| !definitions.contains(index))
-            .map(|(index, mut entry)| {
-                let Some(root) = sources.remove(&index) else {
-                    return entry;
+                let Some(inlined) = inlined else {
+                    unreachable!("a definition is resolved before its consumers");
                 };
-                let BatchEntry::Query(query) = &mut entry else {
-                    unreachable!("an inlining consumer is a top-level query");
-                };
-                *source_mut(&mut query.root) = root;
-                entry
-            })
-            .collect()
+                *source_mut(&mut query.root) = inlined;
+            }
+            match self.definitions.contains_key(&index) {
+                true => {
+                    resolved.insert(index, std::mem::replace(&mut query.root, AstNode::Context));
+                }
+                false => kept.push(entry),
+            }
+        }
+        debug_assert!(
+            resolved.is_empty(),
+            "every definition reaches its last consumer"
+        );
+        Ok(kept)
     }
 }
 

@@ -3,12 +3,14 @@ use std::borrow::Cow;
 use helix_ast::batch::{read_batch, write_batch, BatchCondition, ReadBatch, WriteBatch};
 use helix_ast::expr::Predicate;
 use helix_ast::graph::{EdgeRef, NodeRef};
-use helix_ast::traversal::{g, sub, Order};
+use helix_ast::traversal::{g, sub, Order, RepeatConfig};
 
 use super::*;
 
 fn rewritten(batch: &ReadBatch) -> Vec<BatchEntry> {
-    streaming_entries(batch.entries(), batch.returns()).into_owned()
+    streaming_entries(batch.entries(), batch.returns(), &context::Unstoppable)
+        .unwrap()
+        .into_owned()
 }
 
 fn assert_rewrites_to(batch: ReadBatch, expected: ReadBatch) {
@@ -18,8 +20,8 @@ fn assert_rewrites_to(batch: ReadBatch, expected: ReadBatch) {
 fn assert_unchanged(batch: &ReadBatch) {
     assert!(
         matches!(
-            streaming_entries(batch.entries(), batch.returns()),
-            Cow::Borrowed(_)
+            streaming_entries(batch.entries(), batch.returns(), &context::Unstoppable),
+            Ok(Cow::Borrowed(_))
         ),
         "{batch:#?}"
     );
@@ -28,8 +30,8 @@ fn assert_unchanged(batch: &ReadBatch) {
 fn assert_write_unchanged(batch: &WriteBatch) {
     assert!(
         matches!(
-            streaming_entries(&batch.entries, &batch.returns),
-            Cow::Borrowed(_)
+            streaming_entries(&batch.entries, &batch.returns, &context::Unstoppable),
+            Ok(Cow::Borrowed(_))
         ),
         "{batch:#?}"
     );
@@ -432,6 +434,291 @@ fn writes_between_a_definition_and_its_consumer_keep_it_materialized() {
         .var_as("v", users())
         .var_as("r", g().n(NodeRef::var("v")).count())
         .returning(["r"]);
-    let entries = streaming_entries(&batch.entries, &batch.returns).into_owned();
+    let entries = streaming_entries(&batch.entries, &batch.returns, &context::Unstoppable)
+        .unwrap()
+        .into_owned();
     assert_eq!(entries.len(), 2, "{entries:#?}");
+}
+
+#[test]
+fn consumers_that_can_see_path_history_keep_the_variable_materialized() {
+    // `n(v)` starts each row's path afresh, while the inlined traversal
+    // keeps the definition's hops, so any consumer that may look at the path
+    // keeps `v` materialized.
+    fn reading_v<S: helix_ast::traversal::TraversalState>(
+        consumer: helix_ast::traversal::Traversal<S>,
+    ) -> ReadBatch {
+        read_batch()
+            .var_as("v", g().n(0_u64).out(Some("L")).out(Some("L")))
+            .var_as("r", consumer)
+            .returning(["r"])
+    }
+    let two_hops = || g().n(0_u64).out(Some("L")).out(Some("L"));
+    let var = || g().n(NodeRef::var("v"));
+    for batch in [
+        reading_v(var().simple_path().count()),
+        reading_v(var().path()),
+        reading_v(var().out(Some("L")).path()),
+        reading_v(var().dedup().simple_path().id()),
+        reading_v(
+            var()
+                .repeat(RepeatConfig::new(sub().out(Some("L")).simple_path()).times(1))
+                .count(),
+        ),
+        reading_v(var().union(vec![sub().path()])),
+        reading_v(var().coalesce(vec![sub().simple_path()])),
+        reading_v(var().optional(sub().out(Some("L")).path())),
+        reading_v(var().choose(Predicate::eq("x", 1), sub().path(), None)),
+        reading_v(var().choose(Predicate::eq("x", 1), sub(), Some(sub().simple_path()))),
+    ] {
+        assert_unchanged(&batch);
+    }
+    // `other_n` picks the endpoint the path did not arrive from.
+    assert_unchanged(
+        &read_batch()
+            .var_as("es", g().n(1_u64).out_e(Some("L")))
+            .var_as("r", g().e(EdgeRef::var("es")).other_n().id())
+            .returning(["r"]),
+    );
+    // A chain stops at the first consumer that can see the path; the links
+    // before it still inline.
+    assert_rewrites_to(
+        read_batch()
+            .var_as("a", g().n(0_u64).out(Some("L")))
+            .var_as("v", g().n(NodeRef::var("a")).out(Some("L")))
+            .var_as("r", g().n(NodeRef::var("v")).path())
+            .returning(["r"]),
+        read_batch()
+            .var_as("v", two_hops())
+            .var_as("r", g().n(NodeRef::var("v")).path())
+            .returning(["r"]),
+    );
+}
+
+#[test]
+fn history_blind_consumers_inline_expanded_definitions() {
+    let two_hops = || g().n(0_u64).out(Some("L")).out(Some("L"));
+    assert_rewrites_to(
+        read_batch()
+            .var_as("v", two_hops())
+            .var_as(
+                "r",
+                g().n(NodeRef::var("v"))
+                    .both(Some("L"))
+                    .dedup()
+                    .order_by("x", Order::Asc)
+                    .values(vec!["x"]),
+            )
+            .returning(["r"]),
+        read_batch()
+            .var_as(
+                "r",
+                two_hops()
+                    .both(Some("L"))
+                    .dedup()
+                    .order_by("x", Order::Asc)
+                    .values(vec!["x"]),
+            )
+            .returning(["r"]),
+    );
+    // `in_n`/`out_n` read the edge itself, not the path.
+    assert_rewrites_to(
+        read_batch()
+            .var_as("es", g().n(1_u64).out_e(Some("L")))
+            .var_as("r", g().e(EdgeRef::var("es")).in_n().id())
+            .returning(["r"]),
+        read_batch()
+            .var_as("r", g().n(1_u64).out_e(Some("L")).in_n().id())
+            .returning(["r"]),
+    );
+}
+
+#[test]
+fn several_probes_of_a_filtered_source_keep_it_materialized() {
+    // Each `exists` of a filtered source may scan the whole label finding
+    // nothing, so inlining would read it three times instead of once.
+    let nobody = || users().where_(Predicate::eq("email", "nobody"));
+    let var = || g().n(NodeRef::var("v"));
+    for definition in [
+        nobody(),
+        g().n_with_label_where("User", Predicate::eq("email", "nobody")),
+        g().n(NodeRef::param("ids")),
+        users().out(Some("FOLLOWS")),
+    ] {
+        assert_unchanged(
+            &read_batch()
+                .var_as("v", definition.clone())
+                .var_as("a", var().exists())
+                .var_as("b", var().exists())
+                .var_as("c", var().count())
+                .returning(["a", "b", "c"]),
+        );
+        assert_unchanged(
+            &read_batch()
+                .var_as("v", definition.clone())
+                .var_as("a", var().exists())
+                .var_as("c", var().count())
+                .returning(["a", "c"]),
+        );
+        assert_unchanged(
+            &read_batch()
+                .var_as("v", definition.clone())
+                .var_as("a", var().exists())
+                .var_as("p", var().limit(1_usize).id())
+                .returning(["a", "p"]),
+        );
+        // One consumer reads it once either way.
+        assert_eq!(
+            rewritten(
+                &read_batch()
+                    .var_as("v", definition)
+                    .var_as("a", var().exists())
+                    .returning(["a"]),
+            )
+            .len(),
+            1
+        );
+    }
+    // Probes and a page of a whole label read only the rows they return.
+    assert_rewrites_to(
+        read_batch()
+            .var_as("v", users())
+            .var_as("a", var().exists())
+            .var_as("b", var().exists())
+            .var_as("p", var().limit(2_usize).id())
+            .var_as("c", var().count())
+            .returning(["a", "b", "p", "c"]),
+        read_batch()
+            .var_as("a", users().exists())
+            .var_as("b", users().exists())
+            .var_as("p", users().limit(2_usize).id())
+            .var_as("c", users().count())
+            .returning(["a", "b", "p", "c"]),
+    );
+    assert_rewrites_to(
+        read_batch()
+            .var_as("v", g().n(NodeRef::All))
+            .var_as("a", var().exists())
+            .var_as("c", var().count())
+            .returning(["a", "c"]),
+        read_batch()
+            .var_as("a", g().n(NodeRef::All).exists())
+            .var_as("c", g().n(NodeRef::All).count())
+            .returning(["a", "c"]),
+    );
+}
+
+/// `a0 = N<User>`, then `a{i} = n(a{i-1})` followed by `step`, then a count
+/// of the last link.
+fn chain(
+    links: usize,
+    step: fn(helix_ast::traversal::Traversal) -> helix_ast::traversal::Traversal,
+) -> ReadBatch {
+    (1..links)
+        .fold(read_batch().var_as("a0", users()), |batch, link| {
+            batch.var_as(
+                &format!("a{link}"),
+                step(g().n(NodeRef::var(format!("a{}", link - 1)))),
+            )
+        })
+        .var_as("r", g().n(NodeRef::var(format!("a{}", links - 1))).count())
+        .returning(["r"])
+}
+
+fn steps(entry: &BatchEntry) -> usize {
+    let BatchEntry::Query(query) = entry else {
+        unreachable!("chains are top level");
+    };
+    std::iter::successors(Some(&query.root), |node| step(node).0).count()
+}
+
+#[test]
+fn a_long_chain_resolves_in_one_pass() {
+    let links = 20_000;
+    let batch = chain(links, |link| link);
+    let polls = std::cell::Cell::new(0_usize);
+    let control = || {
+        polls.set(polls.get() + 1);
+        false
+    };
+    let started = std::time::Instant::now();
+    let entries = streaming_entries(batch.entries(), batch.returns(), &control)
+        .unwrap()
+        .into_owned();
+    // Rescanning the batch once per link took minutes; one pass takes
+    // milliseconds.
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(
+        entries,
+        read_batch()
+            .var_as("r", users().count())
+            .returning(["r"])
+            .entries()
+    );
+    // One poll up front and one per entry of the find and apply passes.
+    assert_eq!(polls.get(), 1 + 2 * (links + 1));
+}
+
+#[test]
+fn inlining_stops_at_the_step_cap() {
+    let links = 3 * MAX_INLINED_STEPS;
+    let batch = chain(links, |link| link.out(Some("L")));
+    let entries = rewritten(&batch);
+    assert!(entries
+        .iter()
+        .all(|entry| steps(entry) <= MAX_INLINED_STEPS));
+    // `a0` to `a125` inline into `a126`, which reaches the cap and stays
+    // materialized; every later link reads a materialized variable, so it
+    // is not a plain stream and stays too.
+    assert_eq!(entries.len(), links - (MAX_INLINED_STEPS - 1) + 1);
+    let BatchEntry::Query(first) = &entries[0] else {
+        unreachable!("chains are top level");
+    };
+    assert_eq!(
+        first.name.as_deref(),
+        Some(format!("a{}", MAX_INLINED_STEPS - 1).as_str())
+    );
+    assert_eq!(steps(&entries[0]), MAX_INLINED_STEPS);
+    // A consumer already at the cap is not inlined into.
+    let deep = (0..MAX_INLINED_STEPS).fold(g().n(NodeRef::var("v")), |traversal, _| {
+        traversal.out(Some("L"))
+    });
+    assert_unchanged(
+        &read_batch()
+            .var_as("v", users())
+            .var_as("r", deep.count())
+            .returning(["r"]),
+    );
+}
+
+#[test]
+fn a_stopped_control_stops_the_rewrite() {
+    let batch = chain(1_000, |link| link);
+    let polls = std::cell::Cell::new(0_usize);
+    let control = || {
+        polls.set(polls.get() + 1);
+        polls.get() > 100
+    };
+    assert!(matches!(
+        streaming_entries(batch.entries(), batch.returns(), &control),
+        Err(error::PlannerError::PlanningStopped)
+    ));
+    assert_eq!(polls.get(), 101);
+    // Stopped before anything else, too, and while removing captures.
+    assert!(matches!(
+        streaming_entries(batch.entries(), batch.returns(), &|| true),
+        Err(error::PlannerError::PlanningStopped)
+    ));
+    let captured = read_batch()
+        .var_as("r", users().as_("u").count())
+        .returning(["r"]);
+    let polls = std::cell::Cell::new(0_usize);
+    let control = || {
+        polls.set(polls.get() + 1);
+        polls.get() > 1
+    };
+    assert!(matches!(
+        streaming_entries(captured.entries(), captured.returns(), &control),
+        Err(error::PlannerError::PlanningStopped)
+    ));
 }
