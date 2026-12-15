@@ -524,8 +524,9 @@ depth, candidate, and response limits. A response `limit` does not necessarily b
 all work performed before that operation: `orderBy` reads its whole input. A `repeat`
 whose body is a chain of hops, filters and path steps can stop early: with `times` (or
 only `maxDepth`) and no emit mode, a later `limit` or `exists()` reads only as many
-rows per pass as it needs for up to 64 passes; past 64, every pass but the last runs
-whole, as a deeper chain of partial passes would hold too much. Rows an emit mode
+rows per pass as it needs, for up to 64 passes across the query's repeats; a repeat
+past that runs every pass but the last whole, as a deeper chain of partial passes
+would hold too much. Rows an emit mode
 returns can satisfy it partway through a pass. With `until`, every pass runs whole
 except one that `times` or `maxDepth` ends, because `until` checks the whole pass.
 

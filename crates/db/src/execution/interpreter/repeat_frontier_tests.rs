@@ -234,6 +234,12 @@ async fn try_run(
         .finish(plan.root(), &exec::ExecutableReturns::None)?
         .last
         .expect("root result");
+    // Every depth-first chain was dropped with its region, freeing its levels.
+    assert_eq!(
+        ctx.depth_first_levels
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
     Ok((value, ctx.pull_work.snapshot().expansion_parents))
 }
 
@@ -1022,6 +1028,74 @@ async fn repeat_chains_depth_first_up_to_64_levels() {
                 let expected_parents = if depth_first { levels } else { 2 * levels - 2 };
                 assert_eq!(parents, expected_parents, "{levels} {stop:?} {consumer:?}");
             }
+        }
+    }
+    db.close().await.unwrap();
+}
+
+/// Pulled repeats compose: a chain fed by another keeps that chain's levels
+/// live, and its rows carry that chain's paths, so the live chains of a
+/// request share 64 levels. In order, each repeat chains depth first when
+/// its levels still fit, and runs level by level otherwise. On two nodes
+/// that each link to both, with a first-per-element frontier, under
+/// `limit(1)` or `exists()`, a chain of `k` levels expands `k` parents.
+/// Level by level, a repeat drains its input, so each chain before it runs
+/// whole: `2k - 1` parents from the one input row, `2k` from a chain's two
+/// rows, and a level-by-level repeat last stops after its last level's
+/// first parent, `2k - 1` from two rows.
+#[tokio::test]
+async fn chained_repeats_share_64_depth_first_levels() {
+    let graph = Graph {
+        name: "chained-depth-first",
+        names: vec!["other"; 2],
+        edges: vec![(0, 0), (0, 1), (1, 0), (1, 1)],
+        input: vec![0],
+    };
+    let (db, nodes) = open(&graph).await;
+    let input = [nodes[0]];
+    let body = child(vec![context_source(), expand()]);
+    let exists = exec::ExecOp::Project {
+        projection: ir::ProjectionPlan::Exists,
+    };
+    let eager = exec::ExecProgram::default();
+    let cases: [(&[usize], usize); 6] = [
+        // Both chain: 32 + 32 levels fit.
+        (&[32, 32], 64),
+        (&[20, 20, 20], 60),
+        // The first takes all 64 levels: it runs whole, 127, and the
+        // second level by level, 3.
+        (&[64, 2], 127 + 3),
+        // 2 + 64 levels do not fit: 3, then 127.
+        (&[2, 64], 3 + 127),
+        // The third does not fit: 59, 60, then 59.
+        (&[30, 30, 30], 59 + 60 + 59),
+        // Twenty 64-level repeats: one chain, then level by level, 127,
+        // 18 * 128, then 127, where twenty chains would hold 1280 live
+        // levels with paths up to 1280 elements long.
+        (&[64; 20], 127 + 18 * 128 + 127),
+    ];
+    for (chain, expected_parents) in cases {
+        for consumer in [limit(1), exists.clone()] {
+            let plan = linear(
+                std::iter::once(source())
+                    .chain(chain.iter().map(|&levels| {
+                        repeat(
+                            &body,
+                            &ir::RepeatEmitPlan::None,
+                            &ir::RepeatStopPlan::Times {
+                                count: NonZeroUsize::new(levels).unwrap(),
+                            },
+                            levels,
+                            exec::ExecRepeatFrontier::FirstPerElement,
+                        )
+                    }))
+                    .chain([consumer.clone()])
+                    .collect(),
+            );
+            let (expected, _) = run(&db, &plan, &eager, &input).await;
+            let (value, parents) = run(&db, &plan, plan.execution_program(), &input).await;
+            assert_eq!(value, expected, "{} {consumer:?}", chain.len());
+            assert_eq!(parents, expected_parents, "{} {consumer:?}", chain.len());
         }
     }
     db.close().await.unwrap();
