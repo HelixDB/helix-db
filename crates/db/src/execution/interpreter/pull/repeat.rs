@@ -468,8 +468,7 @@ impl<'a> Levels<'a> {
                         // The first level pulls its parents itself when it
                         // reads them in batches, nothing reads the input as
                         // a whole and it claims the request's stream.
-                        if matches!(self.batches, Batches::Growing { .. })
-                            && !self.has_predicates()
+                        if matches!(self.batches, Batches::Growing { .. }) && !self.has_predicates()
                         {
                             self.stream = Claim::new(&ctx.streaming_repeat);
                         }

@@ -235,10 +235,9 @@ async fn try_run(
         .last
         .expect("root result");
     // Every repeat was dropped with its region, freeing the stream.
-    assert!(
-        !ctx.streaming_repeat
-            .load(std::sync::atomic::Ordering::Relaxed)
-    );
+    assert!(!ctx
+        .streaming_repeat
+        .load(std::sync::atomic::Ordering::Relaxed));
     Ok((value, ctx.pull_work.snapshot().expansion_parents))
 }
 
