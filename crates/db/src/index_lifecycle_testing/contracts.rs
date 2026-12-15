@@ -30,6 +30,7 @@ use crate::encoding::v2::keys::indexes::vector::VectorStorageLane;
 use crate::encoding::v2::keys::scope::{DataScope, TenantId};
 use crate::encoding::v2::keys::{DataKey, DataKeyKind, EdgePropertyByIdKey, NodePropertyKey};
 use crate::encoding::v2::keys::{RecordKind, ScopedKey};
+use crate::encoding::v2::legacy::vector::names::vector_index_name;
 use crate::error::HelixDbError;
 use crate::execution::interpreter::{
     ElementRef, ExecutionResult, ExecutionRow, ExecutionScalar, ExecutionValue,
@@ -40,9 +41,9 @@ use crate::index_lifecycle::{
     ValidatedDynamicIndexDefinition, ValidatedSecondaryIndexDefinition,
     ValidatedVectorIndexDefinition, VectorPhysicalLayout,
 };
+use crate::search::text_index_name;
 use crate::search::vector::distance::Cosine;
 use crate::search::vector::{ValidatedVectorGenerationHandle, VectorDistanceMetric, VectorIndex};
-use crate::search::{text_index_name, vector_index_name};
 use crate::{DbConfig, HelixDB, HelixDbSource};
 
 use super::{

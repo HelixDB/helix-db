@@ -3,8 +3,8 @@
 //! - [`vector`]: ANN (Approximate Nearest Neighbor) search on vector properties
 //! - [`text`]: BM25 full-text search on string properties
 //! - this module: readers of the label, edge-pair and edge-endpoint rows, the
-//!   persisted vector and text index names, and the writers and bulk deletes
-//!   that only migrations of older stores call
+//!   persisted text index names, and the writers and bulk deletes that only
+//!   migrations of older stores call
 //!
 //! Secondary equality and range indexes are not served from here:
 //! `crate::index_lifecycle::secondary` owns their generations and the
@@ -25,14 +25,17 @@ pub mod vector;
 #[cfg(test)]
 pub(crate) use test_support::*;
 
+// The name an executable plan carries for a vector index. Defined with the
+// other stored names of a legacy vector index; code in this crate imports it
+// from there.
+pub use crate::encoding::v2::legacy::vector::names::vector_index_name;
+
 use bytes::Bytes;
 use roaring::RoaringTreemap;
 use slatedb::DbTransaction;
 
-use crate::config::{TextElementType, VectorElementType};
-use crate::encoding::indexes::component_hash::{
-    hash_index_component, hash_property_value_component,
-};
+use crate::config::TextElementType;
+use crate::encoding::indexes::component_hash::hash_index_component;
 #[cfg(any(
     test,
     feature = "index-lifecycle-testing",
@@ -59,7 +62,6 @@ use crate::encoding::keys::scope::DataScope;
 use crate::encoding::keys::{EdgeEndpointsKey, EdgePropertyByIdKey};
 use crate::encoding::property::encode_properties;
 use crate::encoding::property::property::Property;
-use crate::encoding::property::property_value::PropertyValue;
 use crate::encoding::v2::keys::indexes::PropertyIndexKey;
 use crate::encoding::v2::keys::{DataKey, DataKeyKind};
 use crate::encoding::v2::legacy::label_hash;
@@ -75,19 +77,6 @@ use crate::query_resources::{self, bitmap};
 use crate::transaction::Mutation;
 use slatedb::DbReadOps;
 
-/// Build a deterministic vector index name from element type, label, and property.
-///
-/// This keeps index names compact by hashing label and property values.
-pub fn vector_index_name(element_type: VectorElementType, label: &str, property: &str) -> String {
-    let label_hash = hash_index_component(label);
-    let prop_hash = hash_index_component(property);
-    let prefix = match element_type {
-        VectorElementType::Node => 'n',
-        VectorElementType::Edge => 'e',
-    };
-    format!("vec:{}:{:016x}:{:016x}", prefix, label_hash, prop_hash)
-}
-
 /// Build a deterministic text index name from element type, label, and property.
 pub fn text_index_name(element_type: TextElementType, label: &str, property: &str) -> String {
     let label_hash = hash_index_component(label);
@@ -97,48 +86,6 @@ pub fn text_index_name(element_type: TextElementType, label: &str, property: &st
         TextElementType::Edge => 'e',
     };
     format!("fts:{}:{:016x}:{:016x}", prefix, label_hash, prop_hash)
-}
-
-/// Build a deterministic multitenant vector index name.
-pub fn vector_tenant_index_name(
-    element_type: VectorElementType,
-    label: &str,
-    property: &str,
-    tenant_property: &str,
-    tenant_value: &PropertyValue,
-) -> String {
-    let label_hash = hash_index_component(label);
-    let prop_hash = hash_index_component(property);
-    let tenant_prop_hash = hash_index_component(tenant_property);
-    let tenant_value_hash = hash_property_value_component(tenant_value);
-    let prefix = match element_type {
-        VectorElementType::Node => 'n',
-        VectorElementType::Edge => 'e',
-    };
-    format!(
-        "vecmt:{}:{:016x}:{:016x}:{:016x}:{:016x}",
-        prefix, label_hash, prop_hash, tenant_prop_hash, tenant_value_hash
-    )
-}
-
-/// Build the deterministic prefix shared by all tenant partitions for a vector definition.
-pub fn vector_tenant_index_name_prefix(
-    element_type: VectorElementType,
-    label: &str,
-    property: &str,
-    tenant_property: &str,
-) -> String {
-    let label_hash = hash_index_component(label);
-    let prop_hash = hash_index_component(property);
-    let tenant_prop_hash = hash_index_component(tenant_property);
-    let prefix = match element_type {
-        VectorElementType::Node => 'n',
-        VectorElementType::Edge => 'e',
-    };
-    format!(
-        "vecmt:{}:{:016x}:{:016x}:{:016x}:",
-        prefix, label_hash, prop_hash, tenant_prop_hash
-    )
 }
 
 /// Prefix of every retired JSON text manifest row in `scope`, for backups
@@ -901,52 +848,9 @@ pub async fn store_edge_properties_by_id_scoped(
 mod tests {
     use super::*;
     use crate::config::scoped_secondary_index_property;
+    use crate::encoding::property::property_value::PropertyValue;
     use proptest::prelude::*;
     use slatedb::IsolationLevel;
-
-    /// A physical vector index name is stored in the index's metadata row,
-    /// and its xxh3-64 is the index id in every key of a legacy vector index.
-    #[test]
-    fn vector_physical_names_and_index_ids_are_frozen() {
-        let node = vector_index_name(VectorElementType::Node, "Document", "embedding");
-        let edge = vector_index_name(VectorElementType::Edge, "Document", "embedding");
-        let tenant = vector_tenant_index_name(
-            VectorElementType::Node,
-            "Document",
-            "embedding",
-            "tenant",
-            &PropertyValue::String("acme".to_string()),
-        );
-        let prefix = vector_tenant_index_name_prefix(
-            VectorElementType::Node,
-            "Document",
-            "embedding",
-            "tenant",
-        );
-        assert_eq!(
-            [
-                node.as_str(),
-                edge.as_str(),
-                tenant.as_str(),
-                prefix.as_str()
-            ],
-            [
-                "vec:n:6eed39d58ed1b9e7:b37be1bb84a85e61",
-                "vec:e:6eed39d58ed1b9e7:b37be1bb84a85e61",
-                "vecmt:n:6eed39d58ed1b9e7:b37be1bb84a85e61:b20d60a585b67697:2501cdcfce0da113",
-                "vecmt:n:6eed39d58ed1b9e7:b37be1bb84a85e61:b20d60a585b67697:",
-            ]
-        );
-        assert_eq!(
-            [&node, &edge, &tenant]
-                .map(|name| format!("{:#018x}", vector::index_id_from_name(name))),
-            [
-                "0x3fd3f312701d8ca1",
-                "0xc36b5f2e1b089cbd",
-                "0xf9e1e4dc07f8aff1"
-            ]
-        );
-    }
 
     fn current_range_bytes(direction: RangeIndexDirection, value: &PropertyValue) -> Vec<u8> {
         let crate::encoding::v2::values::property::range_index_value::RangeValueProjection::Indexed(

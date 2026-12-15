@@ -659,12 +659,6 @@ pub(crate) fn default_ml_for_m(m: usize) -> f32 {
     1.0 / effective_m.ln()
 }
 
-/// Compute a stable 64-bit index identifier from index name.
-#[inline]
-pub fn index_id_from_name(name: &str) -> u64 {
-    xxhash_rust::xxh3::xxh3_64(name.as_bytes())
-}
-
 // =============================================================================
 // Layer Selection
 // =============================================================================
@@ -1146,16 +1140,6 @@ mod tests {
             decode_item::<distance::Cosine>(&wrong_header, dimension),
             Err(VectorItemDecodeError::HeaderMismatch)
         ));
-    }
-
-    #[test]
-    fn test_index_id_deterministic() {
-        let id_a = index_id_from_name("idx");
-        let id_b = index_id_from_name("idx");
-        let id_c = index_id_from_name("other_idx");
-
-        assert_eq!(id_a, id_b);
-        assert_ne!(id_a, id_c);
     }
 
     #[test]

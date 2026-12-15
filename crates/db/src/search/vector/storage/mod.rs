@@ -29,7 +29,8 @@ use crate::encoding::v2::keys::indexes::vector::{
     VectorSimHashKey, VectorStorageLane, VectorUpperNeighborsKey, VectorUpperVectorKey,
 };
 use crate::encoding::v2::legacy::vector::{
-    metadata::decode_legacy_metadata, transaction_guard::decode_active_txn_guard,
+    metadata::decode_legacy_metadata, names::index_id_from_name,
+    transaction_guard::decode_active_txn_guard,
 };
 use crate::encoding::v2::values::indexes::vector::{
     decode_layer0_neighbors, encode_layer0_neighbors,
@@ -48,8 +49,6 @@ use crate::index_lifecycle::dropped::ownership::RowOwner;
 use crate::index_lifecycle::{ValidatedVectorIndexDefinition, VectorPhysicalIndexId};
 
 // Legacy item validation delegates metric semantics to the central decoder.
-#[cfg(test)]
-use super::index_id_from_name;
 use super::{
     decode_item_borrowed, Distance, MeasuredVectorTransaction, SimHash, VectorDimension,
     VectorIndexConfig, VectorIndexMetadata, VectorWriteMeasurement,
@@ -187,7 +186,7 @@ impl VectorRowKeyspace {
 
     /// Binds the hash-derived namespace used by a persisted pre-V2 definition.
     pub(crate) fn from_legacy_name(physical_name: String, scope: DataScope) -> Self {
-        let index_id = super::index_id_from_name(&physical_name);
+        let index_id = index_id_from_name(&physical_name);
         Self {
             physical_name,
             index_id,

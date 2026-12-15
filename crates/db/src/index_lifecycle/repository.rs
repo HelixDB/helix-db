@@ -791,12 +791,12 @@ fn legacy_vector_physical_id(operation: &IndexOperationRecord) -> u64 {
         IndexElementKind::Node => crate::config::VectorElementType::Node,
         IndexElementKind::Edge => crate::config::VectorElementType::Edge,
     };
-    let physical_name = crate::search::vector_index_name(
+    let physical_name = crate::encoding::v2::legacy::vector::names::vector_index_name(
         element_type,
         operation.identity().label().as_str(),
         operation.identity().property().as_str(),
     );
-    crate::search::vector::index_id_from_name(&physical_name)
+    crate::encoding::v2::legacy::vector::names::index_id_from_name(&physical_name)
 }
 
 fn legacy_vector_cursor_is_valid(

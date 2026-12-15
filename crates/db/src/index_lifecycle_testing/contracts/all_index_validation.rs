@@ -18,6 +18,7 @@ use crate::encoding::v2::keys::{
     DataKey, DataKeyKind, EdgeEndpointsKey, IndexEntity, IndexEntityStateKey, ManagedIndexKey,
     RecordKind, ScopedKey,
 };
+use crate::encoding::v2::legacy::vector::names::vector_index_name;
 use crate::encoding::v2::values::edge_endpoints::EdgeEndpointsValue;
 use crate::execution::interpreter::{ExecutionScalar, ExecutionValue};
 use crate::index_lifecycle::{
@@ -29,7 +30,7 @@ use crate::index_lifecycle_testing::{
     LifecycleCheckpoint, LifecycleStage, LifecycleTestController, LifecycleWorkTarget,
     TextManifestValidationLane,
 };
-use crate::search::{text_index_name, vector_index_name};
+use crate::search::text_index_name;
 use crate::HelixDB;
 
 use super::{
