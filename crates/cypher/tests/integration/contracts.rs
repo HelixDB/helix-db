@@ -1292,17 +1292,22 @@ fn wide_id_lists_by_where_the_list_comes_from() {
             .access
             .steps()
             .iter()
-            .map(|step| match &step.op {
+            .map(|step| {
                 // A scan of every node is a key scan; point reads are gets.
-                exec::ExecOp::KvRead(
-                    exec::KvReadPlan::RangeScan { .. } | exec::KvReadPlan::PrefixScan { .. },
-                ) => "KvScan".to_owned(),
-                op => format!("{op:?}")
+                if matches!(
+                    &step.op,
+                    exec::ExecOp::KvRead(
+                        exec::KvReadPlan::RangeScan { .. } | exec::KvReadPlan::PrefixScan { .. },
+                    )
+                ) {
+                    return "KvScan".to_owned();
+                }
+                format!("{:?}", step.op)
                     .trim_start_matches("Access { plan: Node(")
                     .split(|c: char| !c.is_alphanumeric())
                     .next()
                     .unwrap()
-                    .to_owned(),
+                    .to_owned()
             })
             .collect::<BTreeSet<_>>()
     };
