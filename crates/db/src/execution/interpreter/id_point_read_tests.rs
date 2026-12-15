@@ -62,7 +62,11 @@ async fn run(db: &HelixDB, batch: &ReadBatch, params: &context::ParamBindings) -
             .map(|row| row.current.expect("an element row").id())
             .collect(),
         ExecutionValue::Count(count) => vec![u64::try_from(count).unwrap()],
-        other => panic!("unexpected result {other:?}"),
+        other @ (ExecutionValue::FoldedStream(_)
+        | ExecutionValue::Bool(_)
+        | ExecutionValue::Scalars(_)
+        | ExecutionValue::IndexDdlReceipt(_)
+        | ExecutionValue::IndexOperationStatus(_)) => panic!("unexpected result {other:?}"),
     };
     result.sort_unstable();
     let reads = ctx.row_budget().reads();
