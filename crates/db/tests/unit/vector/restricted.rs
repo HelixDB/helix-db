@@ -33,6 +33,7 @@ use crate::encoding::v2::values::indexes::vector::simhash::encode_simhash;
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
 use crate::search::vector::simhash::SimHashCache;
 use crate::search::vector::test_support;
+use crate::search::vector::unaligned_vector::UnalignedVector;
 use crate::search::vector::{
     self, encode_item, MeasuredVectorTransaction, SimHasherRegistry, VectorIndexConfig,
     VectorIndexMetadata,

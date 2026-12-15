@@ -61,8 +61,11 @@ async fn managed_reads_guard_generations() {
         handle.open(read).await.unwrap(),
         crate::search::vector::VectorMetadataOpen::Missing
     ));
+    // The facade searches only a proven row, so a missing row is reachable
+    // through the index's own metadata-reading entry alone.
     assert!(matches!(
         exact
+            .index
             .search(read, &[1.0, 0.0, 0.0], &SearchParams::new(1).unwrap())
             .await,
         Err(HelixDbError::IndexNotFound(_))

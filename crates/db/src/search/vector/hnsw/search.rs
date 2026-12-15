@@ -33,7 +33,9 @@ use crate::search::vector::{
     decode_item_borrowed, CollisionThreshold, DistanceScore, FailureProbability, SearchParams,
     SearchResult, SearchStats, SimHash, UnitInterval, ValidatedMetricVector,
 };
-use crate::search::vector::{VectorDimension, VectorIndexState};
+use crate::search::vector::{
+    ProvenVectorMetadata, VectorDimension, VectorIndexConfig, VectorIndexState,
+};
 
 const LAYER0_NEIGHBOR_PREFETCH_MAX_PER_STEP: usize = 2;
 const LAYER0_NEIGHBOR_PREFETCH_MIN_TARGETS: usize = 2;
@@ -1073,6 +1075,22 @@ pub(crate) fn score_exact_in_memory<'a, D: Distance>(
     Ok(results)
 }
 
+/// Checks one query against the metric `D` ranks by and the dimension its
+/// index stores.
+pub(super) fn validated_query<D: Distance>(
+    query: &[f32],
+    stored_dimension: usize,
+) -> Result<ValidatedMetricVector<'_>, HelixDbError> {
+    let dimension = VectorDimension::try_new(stored_dimension)
+        .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
+    ValidatedMetricVector::try_new(
+        UnalignedVector::from_slice(query),
+        D::SEMANTICS.metric(),
+        dimension,
+    )
+    .map_err(HelixDbError::from)
+}
+
 /// One vector-search invocation bound to a stable read view and observer.
 ///
 /// Public result-only and diagnostic APIs both construct this contract, so
@@ -1103,7 +1121,12 @@ where
         }
     }
 
-    /// Runs the single search implementation for this bound invocation.
+    /// Searches after reading the metadata row itself.
+    ///
+    /// Only the row's own state is checked, so this serves tests and benches
+    /// that have no descriptor to prove the row against. Request execution
+    /// uses [`Self::run_proven`].
+    #[cfg(any(test, feature = "bench-internals"))]
     pub(crate) async fn run(
         &mut self,
         query: &[f32],
@@ -1114,17 +1137,36 @@ where
             .get_metadata(self.read)
             .await?
             .ok_or_else(|| HelixDbError::IndexNotFound(self.index.name().to_string()))?;
+        let query_vector = validated_query::<D>(query, metadata.config.dimension)?;
+        let state = metadata.validated_state()?;
+        self.traverse(&metadata.config, state, &query_vector, query, params)
+            .await
+    }
 
-        let expected_dimension = VectorDimension::try_new(metadata.config.dimension)
-            .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
-        let query_vector = ValidatedMetricVector::try_new(
-            UnalignedVector::from_slice(query),
-            D::SEMANTICS.metric(),
-            expected_dimension,
-        )
-        .map_err(HelixDbError::from)?;
+    /// Searches an index whose metadata the caller opened through this
+    /// session's read view, so the row is not read a second time.
+    pub(crate) async fn run_proven(
+        &mut self,
+        metadata: &ProvenVectorMetadata,
+        query: &[f32],
+        params: &SearchParams,
+    ) -> Result<Vec<SearchResult>, HelixDbError> {
+        let config = &metadata.metadata().config;
+        let query_vector = validated_query::<D>(query, config.dimension)?;
+        self.traverse(config, metadata.state(), &query_vector, query, params)
+            .await
+    }
 
-        let (entry_point, max_layer) = match metadata.validated_state()? {
+    /// Runs the single search implementation over one checked query and state.
+    async fn traverse(
+        &mut self,
+        config: &VectorIndexConfig,
+        state: VectorIndexState,
+        query_vector: &ValidatedMetricVector<'_>,
+        query: &[f32],
+        params: &SearchParams,
+    ) -> Result<Vec<SearchResult>, HelixDbError> {
+        let (entry_point, max_layer) = match state {
             VectorIndexState::Empty => return Ok(Vec::new()),
             VectorIndexState::Populated {
                 entry_point,
@@ -1139,7 +1181,7 @@ where
         let index = self.index;
         let query_simhash = || {
             index
-                .simhash_cache(metadata.config.dimension)?
+                .simhash_cache(config.dimension)?
                 .simhasher()
                 .hash_from_slice(query)
                 .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))
@@ -1157,13 +1199,13 @@ where
                     self.read,
                     &item,
                     query_simhash,
-                    expected_dimension,
+                    query_vector.dimension(),
                     entry,
                     params,
-                    metadata.config.simhash_threshold,
-                    metadata.config.sampling_ratio,
-                    metadata.config.adaptive_enabled,
-                    metadata.config.adaptive_failure_prob,
+                    config.simhash_threshold,
+                    config.sampling_ratio,
+                    config.adaptive_enabled,
+                    config.adaptive_failure_prob,
                 )
                 .await?
         } else {
@@ -1172,13 +1214,13 @@ where
                     self.read,
                     &item,
                     query_simhash,
-                    expected_dimension,
+                    query_vector.dimension(),
                     entry,
                     params,
-                    metadata.config.simhash_threshold,
-                    metadata.config.sampling_ratio,
-                    metadata.config.adaptive_enabled,
-                    metadata.config.adaptive_failure_prob,
+                    config.simhash_threshold,
+                    config.sampling_ratio,
+                    config.adaptive_enabled,
+                    config.adaptive_failure_prob,
                 )
                 .await?
         };

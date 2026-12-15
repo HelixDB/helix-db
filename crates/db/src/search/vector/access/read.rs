@@ -14,8 +14,9 @@ use slatedb::DbReadOps;
 use crate::error::HelixDbError;
 use crate::search::vector::cache::registry::{VectorCacheReadGuard, VectorCacheRegistry};
 use crate::search::vector::{
-    Distance, RestrictedVectorCandidates, SearchParams, SearchResult, SimHasherRegistry,
-    ValidatedVectorGenerationHandle, VectorGenerationValidationError, VectorIndex,
+    Distance, ProvenVectorMetadata, RestrictedVectorCandidates, SearchParams, SearchResult,
+    SimHasherRegistry, ValidatedVectorGenerationHandle, VectorGenerationValidationError,
+    VectorIndex,
 };
 
 /// Storage visibility evidence available to a vector read factory.
@@ -79,25 +80,34 @@ impl<D: Distance> ValidatedVectorReadIndex<D> {
     }
 
     /// Runs HNSW search while retaining any exact-generation cache guard.
+    ///
+    /// `metadata` is this generation's metadata row as opened through `read`;
+    /// the search runs against it and does not read the row again.
     pub(crate) async fn search(
         &self,
         read: &(impl DbReadOps + Send + Sync),
+        metadata: &ProvenVectorMetadata,
         query: &[f32],
         params: &SearchParams,
     ) -> Result<Vec<SearchResult>, HelixDbError> {
-        self.index.search(read, query, params).await
+        self.index
+            .search_proven(read, metadata, query, params)
+            .await
     }
 
     /// Ranks only IDs produced by an upstream graph traversal.
+    ///
+    /// `metadata` is this generation's metadata row as opened through `read`.
     pub(crate) async fn search_restricted(
         &self,
         read: &(impl DbReadOps + Send + Sync),
+        metadata: &ProvenVectorMetadata,
         query: &[f32],
         params: &SearchParams,
         candidates: &RestrictedVectorCandidates,
     ) -> Result<Vec<SearchResult>, HelixDbError> {
         self.index
-            .search_restricted(read, query, params, candidates)
+            .search_restricted_proven(read, metadata, query, params, candidates)
             .await
     }
 

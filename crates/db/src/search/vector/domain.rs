@@ -162,8 +162,7 @@ impl<'a> ValidatedMetricVector<'a> {
         self.metric
     }
 
-    /// Return the bound dimension for contract assertions.
-    #[cfg(test)]
+    /// Returns the dimension this vector was checked against.
     pub(crate) const fn dimension(&self) -> VectorDimension {
         self.dimension
     }

@@ -27,15 +27,15 @@ use crate::error::HelixDbError;
 
 use super::index::VectorIndex;
 use super::model::Candidate;
+use super::search;
 use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS;
 use crate::search::vector::configuration::VectorIndexState;
 use crate::search::vector::distance::Distance;
 use crate::search::vector::item::Item;
 use crate::search::vector::storage::{CanonicalVectorRowKey, SimHashDirectoryEntry, VectorRows};
-use crate::search::vector::unaligned_vector::UnalignedVector;
 use crate::search::vector::{
-    decode_item_borrowed, ResultCount, SearchParams, SearchResult, ValidatedMetricVector,
-    VectorDimension, VectorParameterError,
+    decode_item_borrowed, ProvenVectorMetadata, ResultCount, SearchParams, SearchResult,
+    ValidatedMetricVector, VectorDimension, VectorParameterError,
 };
 
 const MAX_RESTRICTED_CANDIDATES: u64 = 1_000_000;
@@ -680,6 +680,7 @@ fn restricted_execution_plan_with_beam_percent<'a>(
     k: RestrictedResultCount,
     beam_percent: usize,
 ) -> RestrictedExecutionPlan<'a> {
+    assert!(beam_percent > 0, "filtered beam percent is nonzero");
     let estimated_vector_bytes = candidates
         .len()
         .saturating_mul(dimension as u64)
@@ -714,17 +715,38 @@ fn directory_prefix_offsets() -> &'static [u16] {
 
 impl<D: Distance> VectorIndex<D> {
     /// Ranks only `allowed` entities, selecting exact or filter-aware execution.
-    pub(crate) async fn search_restricted(
+    ///
+    /// `metadata` is this index's metadata row as opened through `read`: the
+    /// search runs against that proven row and does not read it again. An
+    /// empty candidate set or an oversized result count is answered before
+    /// the query is checked, and nothing is read for either.
+    pub(crate) async fn search_restricted_proven(
         &self,
         read: &(impl DbReadOps + Send + Sync),
+        metadata: &ProvenVectorMetadata,
         query: &[f32],
         params: &SearchParams,
         allowed: &RestrictedVectorCandidates,
     ) -> Result<Vec<SearchResult>, HelixDbError> {
         let started = std::time::Instant::now();
-        let (results, stats) = self
-            .search_restricted_observed(read, query, params, allowed)
-            .await?;
+        let (results, stats) = match allowed {
+            RestrictedVectorCandidates::Empty => Default::default(),
+            RestrictedVectorCandidates::NonEmpty(allowed) => {
+                let k = RestrictedResultCount::try_new(params.k(), allowed.len())
+                    .map_err(|error| HelixDbError::Query(error.to_string()))?;
+                let dimension = metadata.metadata().config.dimension;
+                let query_vector = search::validated_query::<D>(query, dimension)?;
+                let plan = restricted_execution_plan_with_beam_percent(
+                    allowed,
+                    dimension,
+                    params,
+                    k,
+                    effective_filtered_beam_percent(),
+                );
+                self.run_restricted_plan(read, query, &query_vector, metadata.state(), plan)
+                    .await?
+            }
+        };
         tracing::debug!(
             target: "helix::vector::restricted",
             index = self.id(),
@@ -747,98 +769,28 @@ impl<D: Distance> VectorIndex<D> {
         Ok(results)
     }
 
-    #[cfg(test)]
-    pub(crate) async fn search_restricted_with_stats(
+    /// Executes one chosen plan against a known index state.
+    ///
+    /// An empty index answers with no results before any row is read.
+    async fn run_restricted_plan(
         &self,
         read: &(impl DbReadOps + Send + Sync),
         query: &[f32],
-        params: &SearchParams,
-        allowed: &RestrictedVectorCandidates,
+        query_vector: &ValidatedMetricVector<'_>,
+        state: VectorIndexState,
+        plan: RestrictedExecutionPlan<'_>,
     ) -> Result<(Vec<SearchResult>, RestrictedSearchStats), HelixDbError> {
-        self.search_restricted_observed(read, query, params, allowed)
-            .await
-    }
-
-    async fn search_restricted_observed(
-        &self,
-        read: &(impl DbReadOps + Send + Sync),
-        query: &[f32],
-        params: &SearchParams,
-        allowed: &RestrictedVectorCandidates,
-    ) -> Result<(Vec<SearchResult>, RestrictedSearchStats), HelixDbError> {
-        self.search_restricted_observed_with_beam_percent(
-            read,
-            query,
-            params,
-            allowed,
-            effective_filtered_beam_percent(),
-        )
-        .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn search_restricted_with_beam_multiplier(
-        &self,
-        read: &(impl DbReadOps + Send + Sync),
-        query: &[f32],
-        params: &SearchParams,
-        allowed: &RestrictedVectorCandidates,
-        beam_multiplier: usize,
-    ) -> Result<(Vec<SearchResult>, RestrictedSearchStats), HelixDbError> {
-        self.search_restricted_observed_with_beam_percent(
-            read,
-            query,
-            params,
-            allowed,
-            beam_multiplier.saturating_mul(FILTERED_BEAM_PERCENT_DENOMINATOR),
-        )
-        .await
-    }
-
-    async fn search_restricted_observed_with_beam_percent(
-        &self,
-        read: &(impl DbReadOps + Send + Sync),
-        query: &[f32],
-        params: &SearchParams,
-        allowed: &RestrictedVectorCandidates,
-        beam_percent: usize,
-    ) -> Result<(Vec<SearchResult>, RestrictedSearchStats), HelixDbError> {
-        assert!(beam_percent > 0, "filtered beam percent is nonzero");
         let mut stats = RestrictedSearchStats::default();
-        let RestrictedVectorCandidates::NonEmpty(allowed) = allowed else {
-            return Ok((Vec::new(), stats));
-        };
-        let k = RestrictedResultCount::try_new(params.k(), allowed.len())
-            .map_err(|error| HelixDbError::Query(error.to_string()))?;
-        let metadata = self
-            .get_metadata(read)
-            .await?
-            .ok_or_else(|| HelixDbError::IndexNotFound(self.name().to_string()))?;
-        let dimension = VectorDimension::try_new(metadata.config.dimension)
-            .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
-        let query_vector = ValidatedMetricVector::try_new(
-            UnalignedVector::from_slice(query),
-            D::SEMANTICS.metric(),
-            dimension,
-        )
-        .map_err(HelixDbError::from)?;
-        let state = metadata.validated_state()?;
         if state == VectorIndexState::Empty {
             return Ok((Vec::new(), stats));
         }
-
+        let dimension = query_vector.dimension();
         let query_item = Item::<D> {
             header: D::new_header(query_vector.values()),
             vector: std::borrow::Cow::Borrowed(query_vector.values()),
         };
 
-        match restricted_execution_plan_with_beam_percent(
-            allowed,
-            metadata.config.dimension,
-            params,
-            k,
-            beam_percent,
-        ) {
+        match plan {
             RestrictedExecutionPlan::Exact { candidates, k } => {
                 stats.strategy = Some(RestrictedSearchStrategy::Exact);
                 let results = self
@@ -1459,6 +1411,95 @@ impl<D: Distance> VectorIndex<D> {
             .iter()
             .all(|result| allowed.contains(result.entity_id())));
         Ok(results)
+    }
+}
+
+/// Restricted searches that read the metadata row themselves.
+///
+/// Tests use these where there is no descriptor to prove the row against.
+/// Only the row's own state is checked, a missing row is `IndexNotFound`, and
+/// the row is read only for a request that names candidates and a result
+/// count within the payload budget.
+#[cfg(test)]
+impl<D: Distance> VectorIndex<D> {
+    pub(crate) async fn search_restricted(
+        &self,
+        read: &(impl DbReadOps + Send + Sync),
+        query: &[f32],
+        params: &SearchParams,
+        allowed: &RestrictedVectorCandidates,
+    ) -> Result<Vec<SearchResult>, HelixDbError> {
+        let (results, stats) = self
+            .search_restricted_with_stats(read, query, params, allowed)
+            .await?;
+        record_restricted_search(&stats);
+        Ok(results)
+    }
+
+    pub(crate) async fn search_restricted_with_stats(
+        &self,
+        read: &(impl DbReadOps + Send + Sync),
+        query: &[f32],
+        params: &SearchParams,
+        allowed: &RestrictedVectorCandidates,
+    ) -> Result<(Vec<SearchResult>, RestrictedSearchStats), HelixDbError> {
+        self.search_restricted_with_beam_percent(
+            read,
+            query,
+            params,
+            allowed,
+            effective_filtered_beam_percent(),
+        )
+        .await
+    }
+
+    pub(crate) async fn search_restricted_with_beam_multiplier(
+        &self,
+        read: &(impl DbReadOps + Send + Sync),
+        query: &[f32],
+        params: &SearchParams,
+        allowed: &RestrictedVectorCandidates,
+        beam_multiplier: usize,
+    ) -> Result<(Vec<SearchResult>, RestrictedSearchStats), HelixDbError> {
+        self.search_restricted_with_beam_percent(
+            read,
+            query,
+            params,
+            allowed,
+            beam_multiplier.saturating_mul(FILTERED_BEAM_PERCENT_DENOMINATOR),
+        )
+        .await
+    }
+
+    async fn search_restricted_with_beam_percent(
+        &self,
+        read: &(impl DbReadOps + Send + Sync),
+        query: &[f32],
+        params: &SearchParams,
+        allowed: &RestrictedVectorCandidates,
+        beam_percent: usize,
+    ) -> Result<(Vec<SearchResult>, RestrictedSearchStats), HelixDbError> {
+        let RestrictedVectorCandidates::NonEmpty(allowed) = allowed else {
+            return Ok(Default::default());
+        };
+        let k = RestrictedResultCount::try_new(params.k(), allowed.len())
+            .map_err(|error| HelixDbError::Query(error.to_string()))?;
+        let metadata = self
+            .get_metadata(read)
+            .await?
+            .ok_or_else(|| HelixDbError::IndexNotFound(self.name().to_string()))?;
+        let dimension = metadata.config.dimension;
+        let query_vector = search::validated_query::<D>(query, dimension)?;
+        let state = metadata.validated_state()?;
+        let plan = restricted_execution_plan_with_beam_percent(
+            allowed,
+            dimension,
+            params,
+            k,
+            beam_percent,
+        );
+        self.run_restricted_plan(read, query, &query_vector, state, plan)
+            .await
     }
 }
 

@@ -13,11 +13,9 @@ use super::generation::{
 };
 use super::*;
 use crate::search;
-#[cfg(test)]
-use crate::search::vector::ValidatedVectorGenerationHandle;
 use crate::search::vector::{
-    Distance, RestrictedVectorCandidates, SearchParams, ValidatedVectorReadIndex,
-    VectorReadVisibility,
+    Distance, RestrictedVectorCandidates, SearchParams, ValidatedVectorGenerationHandle,
+    ValidatedVectorReadIndex, VectorReadVisibility,
 };
 #[cfg(test)]
 use crate::HelixStorage;
@@ -99,95 +97,37 @@ impl<'db> ExecutionContext<'db> {
             ))
         })?
         .with_batch_reads(self.db.batch_reads());
-        let opened = if let Some(active) = self.active_write_tx() {
+        if let Some(active) = self.active_write_tx() {
             let view = crate::transaction::Mutation::mutation_view(&active.txn);
-            generation.open(&view).await
-        } else if let Some(view) = self.request_read_view() {
-            generation.open(view).await
-        } else {
-            outside_request_view!(
-                relaxed: {
-                    match self.db.storage() {
-                        HelixStorage::Reader(reader) => generation.open(reader.as_ref()).await,
-                        HelixStorage::Writer(writer) => generation.open(writer.db()).await,
-                    }
-                },
-                closed: Err(HelixDbError::InvariantViolation(
-                    "vector metadata read escaped its request read view".to_string(),
-                )),
-            )
-        }?;
-        match opened {
-            search::vector::VectorMetadataOpen::Proven(_) => {}
-            search::vector::VectorMetadataOpen::Missing => {
-                return Err(HelixDbError::InvariantViolation(
-                    "managed vector ownership references missing physical metadata".to_string(),
-                ));
-            }
-            search::vector::VectorMetadataOpen::AnotherContract { .. } => {
-                return Err(HelixDbError::InvariantViolation(
-                    "managed vector descriptor and physical metadata contract mismatch".to_string(),
-                ));
-            }
+            return search_vector_in_view(&view, generation, &index, query, k, candidates).await;
         }
-        let params = SearchParams::new(k)
-            .map_err(|error| HelixDbError::InvalidVectorConfig(error.into()))?;
-        let results = if let Some(active) = self.active_write_tx() {
-            let view = crate::transaction::Mutation::mutation_view(&active.txn);
-            match candidates {
-                Some(candidates) => {
-                    index
-                        .search_restricted(&view, query, &params, candidates)
+        if let Some(view) = self.request_read_view() {
+            return search_vector_in_view(view, generation, &index, query, k, candidates).await;
+        }
+        outside_request_view!(
+            relaxed: {
+                match self.db.storage() {
+                    HelixStorage::Reader(reader) => {
+                        search_vector_in_view(
+                            reader.as_ref(),
+                            generation,
+                            &index,
+                            query,
+                            k,
+                            candidates,
+                        )
                         .await
-                }
-                None => index.search(&view, query, &params).await,
-            }
-        } else if let Some(view) = self.request_read_view() {
-            match candidates {
-                Some(candidates) => {
-                    index
-                        .search_restricted(view, query, &params, candidates)
-                        .await
-                }
-                None => index.search(view, query, &params).await,
-            }
-        } else {
-            outside_request_view!(
-                relaxed: {
-                    match self.db.storage() {
-                        HelixStorage::Reader(reader) => match candidates {
-                            Some(candidates) => {
-                                index
-                                    .search_restricted(reader.as_ref(), query, &params, candidates)
-                                    .await
-                            }
-                            None => index.search(reader.as_ref(), query, &params).await,
-                        },
-                        HelixStorage::Writer(writer) => match candidates {
-                            Some(candidates) => {
-                                index
-                                    .search_restricted(writer.db(), query, &params, candidates)
-                                    .await
-                            }
-                            None => index.search(writer.db(), query, &params).await,
-                        },
                     }
-                },
-                closed: Err(HelixDbError::InvariantViolation(
-                    "vector traversal escaped its request read view".to_string(),
-                )),
-            )
-        };
-        let results = match results {
-            Ok(results) => results,
-            Err(HelixDbError::IndexNotFound(_)) => {
-                return Err(HelixDbError::InvariantViolation(
-                    "managed vector ownership references missing physical rows".to_string(),
-                ));
-            }
-            Err(err) => return Err(err),
-        };
-        Ok(results)
+                    HelixStorage::Writer(writer) => {
+                        search_vector_in_view(writer.db(), generation, &index, query, k, candidates)
+                            .await
+                    }
+                }
+            },
+            closed: Err(HelixDbError::InvariantViolation(
+                "vector metadata read escaped its request read view".to_string(),
+            )),
+        )
     }
 
     /// Loads one text manifest root only after managed ownership is resolved.
@@ -322,6 +262,44 @@ impl<'db> ExecutionContext<'db> {
                 "text manifest search escaped its request read view".to_string(),
             )),
         )
+    }
+}
+
+/// Opens one managed vector generation through `read` and searches it there.
+///
+/// The metadata row is read once. It is proven against the generation's
+/// descriptor before the result count is checked or any vector row is read,
+/// and the search then runs against that same row.
+async fn search_vector_in_view<D: Distance>(
+    read: &(impl DbReadOps + Send + Sync),
+    generation: &ValidatedVectorGenerationHandle,
+    index: &ValidatedVectorReadIndex<D>,
+    query: &[f32],
+    k: usize,
+    candidates: Option<&RestrictedVectorCandidates>,
+) -> Result<Vec<search::vector::SearchResult>> {
+    let metadata = match generation.open(read).await? {
+        search::vector::VectorMetadataOpen::Proven(metadata) => metadata,
+        search::vector::VectorMetadataOpen::Missing => {
+            return Err(HelixDbError::InvariantViolation(
+                "managed vector ownership references missing physical metadata".to_string(),
+            ));
+        }
+        search::vector::VectorMetadataOpen::AnotherContract { .. } => {
+            return Err(HelixDbError::InvariantViolation(
+                "managed vector descriptor and physical metadata contract mismatch".to_string(),
+            ));
+        }
+    };
+    let params =
+        SearchParams::new(k).map_err(|error| HelixDbError::InvalidVectorConfig(error.into()))?;
+    match candidates {
+        Some(candidates) => {
+            index
+                .search_restricted(read, &metadata, query, &params, candidates)
+                .await
+        }
+        None => index.search(read, &metadata, query, &params).await,
     }
 }
 

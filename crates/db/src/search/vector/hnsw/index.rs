@@ -77,8 +77,8 @@ use crate::search::vector::storage::{
     CanonicalVectorRowKey, VectorRowKeyspace, VectorRows, VectorWriteRows,
 };
 use crate::search::vector::{
-    decode_item, MeasuredVectorTransaction, SearchParams, SearchResult, VectorIndexConfig,
-    VectorIndexMetadata,
+    decode_item, MeasuredVectorTransaction, ProvenVectorMetadata, SearchParams, SearchResult,
+    VectorIndexConfig, VectorIndexMetadata,
 };
 #[cfg(test)]
 use crate::search::vector::{encode_item, SimHashMode};
@@ -1036,21 +1036,32 @@ impl<D: Distance> VectorIndex<D> {
     // Search Operations
     // =========================================================================
 
-    /// Search for k nearest neighbors
+    /// Returns the `k` nearest neighbors, nearest first.
     ///
-    /// # Arguments
-    /// * `txn` - Read backend snapshot/transaction
-    /// * `query` - Query vector (must match index dimension)
-    /// * `params` - Search parameters (k, ef)
-    ///
-    /// # Returns
-    /// Vector of search results ordered by distance (nearest first)
+    /// `metadata` is this index's metadata row as opened through `read`: the
+    /// search runs against that proven row and does not read it again. An
+    /// empty index yields no results.
     ///
     /// # Errors
-    /// Returns error if:
-    /// - Index does not exist
-    /// - Query dimension doesn't match index dimension
-    /// - Index is empty
+    /// Fails when the query has another dimension or a value its metric
+    /// refuses, and when a row the graph references is missing or malformed.
+    pub(crate) async fn search_proven(
+        &self,
+        read: &(impl DbReadOps + Send + Sync),
+        metadata: &ProvenVectorMetadata,
+        query: &[f32],
+        params: &SearchParams,
+    ) -> Result<Vec<SearchResult>, HelixDbError> {
+        SearchSession::new(self, read, SearchObserver::disabled())
+            .run_proven(metadata, query, params)
+            .await
+    }
+
+    /// Searches after reading the metadata row itself.
+    ///
+    /// Tests and benches use this where there is no descriptor to prove the
+    /// row against; a missing row is `IndexNotFound`.
+    #[cfg(any(test, feature = "bench-internals"))]
     pub async fn search(
         &self,
         txn: &(impl DbReadOps + Send + Sync),

@@ -144,7 +144,9 @@ pub(crate) use cache::registry::{VectorCacheRegistry, VectorCacheVisibility};
 #[cfg(test)]
 pub(crate) use cache::store::VectorMemoryStore;
 pub use configuration::VectorConfigError;
-pub(crate) use configuration::{VectorIndexState, VectorMetadataContractError};
+pub(crate) use configuration::{
+    ProvenVectorMetadata, VectorIndexState, VectorMetadataContractError,
+};
 pub use dimension::{
     SameDimensionPair, VectorDimension, VectorDimensionError, VectorDimensionMismatch, VectorRef,
 };
