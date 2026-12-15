@@ -4351,7 +4351,9 @@ fn deterministic_layer(
     digest.update(index_id.get().to_be_bytes());
     digest.update(generation.get().to_be_bytes());
     digest.update(entity_id.get().to_be_bytes());
-    digest.update(document.partition().canonical_bytes());
+    crate::encoding::v2::values::partition_canonical_parts(document.partition(), |part| {
+        digest.update(part)
+    });
     let bytes: [u8; 32] = digest.finalize().into();
     let seed = u64::from_be_bytes(
         bytes[..core::mem::size_of::<u64>()]

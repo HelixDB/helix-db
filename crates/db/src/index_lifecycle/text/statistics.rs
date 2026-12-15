@@ -273,7 +273,7 @@ pub(crate) fn present_contribution_from_analysis(
     let mut fingerprint = Sha256::new();
     fingerprint.update(b"helix-text-statistics-contribution-v1");
     fingerprint.update(analyzer.as_str().as_bytes());
-    let partition_bytes = partition.canonical_bytes();
+    let partition_bytes = crate::encoding::v2::values::partition_canonical_bytes(&partition);
     fingerprint.update(
         u64::try_from(partition_bytes.len())
             .expect("bounded partition length fits u64")

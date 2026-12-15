@@ -657,14 +657,35 @@ fn take_vector_descriptor(
     .map_err(model_error)
 }
 
-pub(super) fn put_partition(encoder: &mut ValueEncoder, partition: &TextPartition) {
+/// Passes `put` a partition's canonical bytes in order: `0x01` when
+/// unpartitioned, else `0x02`, the tenant value's length as a big-endian
+/// `u32`, and the value.
+///
+/// Stored values embed these bytes and their SHA-256 is the partition
+/// fingerprint in keys, so this is their only definition.
+/// `partition_bytes_in_values_and_fingerprints_are_frozen` pins them.
+pub(crate) fn partition_canonical_parts(partition: &TextPartition, mut put: impl FnMut(&[u8])) {
     match partition {
-        TextPartition::Unpartitioned => encoder.put_u8(0x01),
+        TextPartition::Unpartitioned => put(&[0x01]),
         TextPartition::TenantValue(value) => {
-            encoder.put_u8(0x02);
-            encoder.put_bytes(value);
+            put(&[0x02]);
+            put(&u32::try_from(value.len())
+                .expect("bounded V2 field fits u32")
+                .to_be_bytes());
+            put(value);
         }
     }
+}
+
+/// Collects [`partition_canonical_parts`] into one buffer.
+pub(crate) fn partition_canonical_bytes(partition: &TextPartition) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    partition_canonical_parts(partition, |part| bytes.extend_from_slice(part));
+    bytes
+}
+
+pub(super) fn put_partition(encoder: &mut ValueEncoder, partition: &TextPartition) {
+    partition_canonical_parts(partition, |part| encoder.put_raw(part));
 }
 
 pub(super) fn take_partition(
@@ -1125,7 +1146,7 @@ mod tests {
             let mut encoder = ValueEncoder { bytes: Vec::new() };
             put_partition(&mut encoder, &partition);
             assert_eq!(encoder.finish().as_ref(), expected);
-            assert_eq!(partition.canonical_bytes().as_ref(), expected);
+            assert_eq!(partition_canonical_bytes(&partition), expected);
             let hex = partition
                 .fingerprint()
                 .as_bytes()
