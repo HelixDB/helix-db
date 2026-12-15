@@ -25,9 +25,10 @@ use crate::index_lifecycle::{
     ValidatedDynamicIndexDefinition, ValidatedVectorIndexDefinition, VectorPhysicalIndexId,
     VectorPhysicalLayout, VectorRoutingLayoutV2,
 };
+#[cfg(test)]
+use crate::search::vector::VectorIndex;
 use crate::search::vector::{
-    self, Distance, ValidatedVectorGenerationHandle, VectorIndex, VectorWriteMeasurement,
-    VectorWriteRecorder,
+    self, Distance, ValidatedVectorGenerationHandle, VectorWriteMeasurement, VectorWriteRecorder,
 };
 use crate::transaction::Mutation;
 
@@ -524,11 +525,10 @@ async fn preflight<D: Distance>(
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
-    let (record, definition, index) = target_index::<D>(&transaction, scope, &target).await?;
+    let (record, definition, keyspace) = target_index::<D>(&transaction, scope, &target).await?;
     validate_reservation(&transaction, &record, &target).await?;
-    let outcome = index
-        .validate_simhash_directory(
-            &transaction,
+    let outcome = vector::VectorRows::new(&transaction, &keyspace)
+        .validate_simhash_directory::<D>(
             cursor.as_ref().map(MigrationResumeKey::as_bytes),
             &definition,
             vector::SimHashDirectoryValidationMode::PreflightCanonicalCorrespondence,
@@ -613,14 +613,16 @@ async fn backfill<D: Distance>(
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
-    let (record, definition, index) = target_index::<D>(&transaction, scope, &target).await?;
+    let (record, definition, keyspace) = target_index::<D>(&transaction, scope, &target).await?;
     validate_reservation(&transaction, &record, &target).await?;
-    let outcome = index
-        .backfill_missing_simhash_directory(
-            &transaction,
+    let outcome = vector::VectorRows::new(&transaction, &keyspace)
+        .backfill_missing_simhash_directory::<D>(
             cursor.as_ref().map(MigrationResumeKey::as_bytes),
             &definition,
-            limits,
+            limits.max_entities().get(),
+            limits.max_input_bytes().get(),
+            limits.max_output_operations(),
+            limits.max_output_bytes(),
         )
         .await?;
     let vector::CanonicalVectorDirectoryBackfillOutcome::Valid {
@@ -638,7 +640,8 @@ async fn backfill<D: Distance>(
     let recorder = VectorWriteRecorder::new();
     let measured_transaction = recorder.bind(&transaction);
     for entry in &directory_entries {
-        index.stage_simhash_directory_entry(&measured_transaction, entry)?;
+        vector::VectorWriteRows::new(&measured_transaction, &keyspace)
+            .put_simhash_directory_entry(entry)?;
     }
     let actual_writes = measured_transaction.measurement().map_err(|error| {
         HelixDbError::InvariantViolation(format!(
@@ -729,11 +732,10 @@ async fn verify<D: Distance>(
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
-    let (record, definition, index) = target_index::<D>(&transaction, scope, &target).await?;
+    let (record, definition, keyspace) = target_index::<D>(&transaction, scope, &target).await?;
     validate_reservation(&transaction, &record, &target).await?;
-    let outcome = index
-        .validate_simhash_directory(
-            &transaction,
+    let outcome = vector::VectorRows::new(&transaction, &keyspace)
+        .validate_simhash_directory::<D>(
             cursor.as_ref().map(MigrationResumeKey::as_bytes),
             &definition,
             vector::SimHashDirectoryValidationMode::FinalCurrentWithEntryPoint,
@@ -1003,7 +1005,7 @@ async fn target_index<D: Distance>(
 ) -> Result<(
     IndexRecordV2,
     ValidatedVectorIndexDefinition,
-    VectorIndex<D>,
+    vector::VectorRowKeyspace,
 )> {
     let record = load_target_record(transaction, scope, target).await?;
     let ValidatedDynamicIndexDefinition::Vector(definition) = record.definition() else {
@@ -1023,8 +1025,7 @@ async fn target_index<D: Distance>(
     let generation =
         ValidatedVectorGenerationHandle::try_from_active::<D>(&active, physical_index_id)
             .map_err(|error| corruption(error.to_string()))?;
-    let index = VectorIndex::<D>::from_generation(&generation);
-    Ok((record, definition, index))
+    Ok((record, definition, generation.row_keyspace()))
 }
 
 async fn validate_reservation(
@@ -1539,9 +1540,17 @@ mod tests {
     }
 
     async fn stage_one_existing_marker<D: Distance>(db: &Db, fixture: &LegacyFixture<D>) {
-        let outcome = fixture
-            .index
-            .backfill_missing_simhash_directory(db, None, &fixture.definition, one_row_limits())
+        let limits = one_row_limits();
+        let keyspace = fixture.index.row_keyspace();
+        let outcome = vector::VectorRows::new(db, keyspace)
+            .backfill_missing_simhash_directory::<D>(
+                None,
+                &fixture.definition,
+                limits.max_entities().get(),
+                limits.max_input_bytes().get(),
+                limits.max_output_operations(),
+                limits.max_output_bytes(),
+            )
             .await
             .expect("canonical backfill plans");
         let CanonicalVectorDirectoryBackfillOutcome::Valid {
@@ -1557,9 +1566,8 @@ mod tests {
             .begin(IsolationLevel::SerializableSnapshot)
             .expect("marker transaction opens");
         let recorder = VectorWriteRecorder::new();
-        fixture
-            .index
-            .stage_simhash_directory_entry(&recorder.bind(&transaction), entry)
+        vector::VectorWriteRows::new(&recorder.bind(&transaction), keyspace)
+            .put_simhash_directory_entry(entry)
             .expect("existing marker stages");
         transaction.commit().await.expect("existing marker commits");
     }
@@ -1719,10 +1727,8 @@ mod tests {
                 fixture.physical_index_id,
             )
             .expect("published generation validates");
-        let current = VectorIndex::<vector::distance::Cosine>::from_generation(&generation);
-        let verification = current
-            .validate_simhash_directory(
-                &db,
+        let verification = vector::VectorRows::new(&db, &generation.row_keyspace())
+            .validate_simhash_directory::<vector::distance::Cosine>(
                 None,
                 &fixture.definition,
                 SimHashDirectoryValidationMode::FinalCurrentWithEntryPoint,
@@ -1739,7 +1745,7 @@ mod tests {
                 ..
             }
         ));
-        let hits = current
+        let hits = VectorIndex::<vector::distance::Cosine>::from_generation(&generation)
             .search(
                 &db,
                 &[1.0, 0.0, 0.0],

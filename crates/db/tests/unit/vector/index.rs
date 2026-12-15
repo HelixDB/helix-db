@@ -27,8 +27,11 @@ use crate::search::vector::distance::{self, Cosine};
 use crate::search::vector::read_fault::{FaultingRead, ReadFault};
 use crate::search::vector::test_support;
 use crate::search::vector::{
-    encode_item, Item, LegacyVectorValidationMode, SimHashIdentity, SimHashMode, SimHasherRegistry,
+    encode_item, CanonicalVectorDirectoryBackfillOutcome, Item, LegacyVectorValidationMode,
+    LegacyVectorValidationOutcome, SimHashDirectoryValidationMode,
+    SimHashDirectoryValidationOutcome, SimHashIdentity, SimHashMode, SimHasherRegistry,
     SimHasherRegistryLimits, VectorConfigError, VectorDimensionError, VectorDistanceMetric,
+    VectorMetadataEncoding, VectorMetadataOpen,
 };
 
 /// Verifies handle identity, managed projection binding, and dimension proof.
@@ -177,10 +180,11 @@ async fn run_ddl_contracts(db: &Db) {
         VectorIndexDefinition::new_node("Document", "embedding", 3, VectorDistanceMetric::Cosine)
             .unwrap();
     let definition = ValidatedVectorIndexDefinition::try_from_runtime(&runtime_definition).unwrap();
-    let legacy = VectorIndex::<Cosine>::for_legacy_migration(
-        "production-vector-index-legacy",
-        DataScope::LegacyUnscoped,
-    );
+    // The handle writes the fixture; the legacy checks read the same rows
+    // through the namespace the name hashes to.
+    let legacy = test_support::index::<Cosine>("production-vector-index-legacy", 3);
+    let legacy_keyspace =
+        VectorRowKeyspace::from_legacy_name(legacy.name().to_string(), DataScope::LegacyUnscoped);
     let legacy_metadata = VectorIndexMetadata {
         config: VectorIndexConfig::from_v2_definition(&definition, legacy.name()),
         entry_point: Some(1),
@@ -222,23 +226,26 @@ async fn run_ddl_contracts(db: &Db) {
         )
         .unwrap();
     txn.commit().await.unwrap();
-    let migrated = legacy
-        .legacy_vector_for_migration(db, 1, &definition)
+    let migrated = VectorRows::new(db, &legacy_keyspace)
+        .legacy_vector_for_migration::<Cosine>(1, &definition)
         .await
         .unwrap();
     assert!(migrated.input_bytes() > 0);
     assert_eq!(migrated.into_vector(), Some(vector.to_vec()));
 
-    let pass = LegacyVectorValidationPass::new(
-        VectorStorageLane::Layer0,
-        LegacyVectorValidationMode::BackfillSimHashDirectory {
-            max_output_operations: NonZeroU64::new(u64::MAX).unwrap(),
-            max_output_bytes: NonZeroU64::new(u64::MAX).unwrap(),
-        },
-    );
     assert!(matches!(
-        legacy
-            .validate_legacy_physical(db, pass, None, &definition, usize::MAX, u64::MAX)
+        VectorRows::new(db, &legacy_keyspace)
+            .validate_legacy_physical::<Cosine>(
+                VectorStorageLane::Layer0,
+                None,
+                &definition,
+                LegacyVectorValidationMode::BackfillSimHashDirectory {
+                    max_output_operations: NonZeroU64::new(u64::MAX).unwrap(),
+                    max_output_bytes: NonZeroU64::new(u64::MAX).unwrap(),
+                },
+                usize::MAX,
+                u64::MAX,
+            )
             .await
             .unwrap(),
         LegacyVectorValidationOutcome::Valid {
@@ -259,8 +266,15 @@ async fn run_ddl_contracts(db: &Db) {
         directory_entries,
         predicted_directory_writes,
         ..
-    } = legacy
-        .backfill_missing_simhash_directory(db, None, &definition, limits)
+    } = VectorRows::new(db, &legacy_keyspace)
+        .backfill_missing_simhash_directory::<Cosine>(
+            None,
+            &definition,
+            limits.max_entities().get(),
+            limits.max_input_bytes().get(),
+            limits.max_output_operations(),
+            limits.max_output_bytes(),
+        )
         .await
         .unwrap()
     else {
@@ -269,15 +283,14 @@ async fn run_ddl_contracts(db: &Db) {
     assert_eq!(directory_entries.len(), 1);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
-    legacy
-        .stage_simhash_directory_entry(&measured, &directory_entries[0])
+    VectorWriteRows::new(&measured, &legacy_keyspace)
+        .put_simhash_directory_entry(&directory_entries[0])
         .unwrap();
     assert_eq!(measured.measurement().unwrap(), predicted_directory_writes);
     txn.commit().await.unwrap();
     assert!(matches!(
-        legacy
-            .validate_simhash_directory(
-                db,
+        VectorRows::new(db, &legacy_keyspace)
+            .validate_simhash_directory::<Cosine>(
                 None,
                 &definition,
                 SimHashDirectoryValidationMode::FinalLegacyWithEntryPoint,
@@ -292,16 +305,19 @@ async fn run_ddl_contracts(db: &Db) {
             ..
         }
     ));
-    let mut cleanup = legacy.simhash_directory_cleanup_scan(db).await.unwrap();
+    let mut cleanup = VectorRows::new(db, &legacy_keyspace)
+        .simhash_directory_cleanup_scan()
+        .await
+        .unwrap();
     assert!(cleanup.next().await.unwrap().is_some());
     assert!(cleanup.next().await.unwrap().is_none());
 
-    let absent = VectorIndex::<Cosine>::for_legacy_migration(
-        "production-vector-index-legacy-absent",
+    let absent_keyspace = VectorRowKeyspace::from_legacy_name(
+        "production-vector-index-legacy-absent".to_string(),
         DataScope::LegacyUnscoped,
     );
-    assert!(absent
-        .legacy_vector_for_migration(db, 1, &definition)
+    assert!(VectorRows::new(db, &absent_keyspace)
+        .legacy_vector_for_migration::<Cosine>(1, &definition)
         .await
         .unwrap()
         .into_vector()
@@ -312,35 +328,38 @@ async fn run_ddl_contracts(db: &Db) {
     let conflicting =
         ValidatedVectorIndexDefinition::try_from_runtime(&conflicting_runtime).unwrap();
     assert!(matches!(
-        legacy
-            .legacy_vector_for_migration(db, 1, &conflicting)
+        VectorRows::new(db, &legacy_keyspace)
+            .legacy_vector_for_migration::<Cosine>(1, &conflicting)
             .await,
         Err(HelixDbError::IndexCatalogCorruption(message))
             if message.contains("conflicts with its persisted definition")
     ));
-    legacy
-        .validate_legacy_metadata_contract(db, &definition)
-        .await
-        .unwrap();
     assert!(matches!(
-        absent
-            .validate_legacy_metadata_contract(db, &definition)
-            .await,
-        Err(HelixDbError::IndexCatalogCorruption(message))
-            if message.contains("no physical metadata")
+        VectorRows::new(db, &legacy_keyspace)
+            .open(&definition, VectorMetadataEncoding::Legacy)
+            .await
+            .unwrap(),
+        VectorMetadataOpen::Proven(_)
     ));
     assert!(matches!(
-        legacy
-            .validate_legacy_metadata_contract(db, &conflicting)
-            .await,
-        Err(HelixDbError::IndexCatalogCorruption(message))
-            if message.contains("conflicts with its persisted definition")
+        VectorRows::new(db, &absent_keyspace)
+            .open(&definition, VectorMetadataEncoding::Legacy)
+            .await
+            .unwrap(),
+        VectorMetadataOpen::Missing
+    ));
+    assert!(matches!(
+        VectorRows::new(db, &legacy_keyspace)
+            .open(&conflicting, VectorMetadataEncoding::Legacy)
+            .await
+            .unwrap(),
+        VectorMetadataOpen::AnotherContract { .. }
     ));
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
-        absent
-            .transcode_legacy_metadata(&txn, &definition, absent.name())
+        VectorRows::new(&txn, &absent_keyspace)
+            .transcode_legacy_metadata(&definition, absent_keyspace.physical_name())
             .await,
         Err(HelixDbError::InvariantViolation(message))
             if message.contains("disappeared before adoption activation")
@@ -348,8 +367,8 @@ async fn run_ddl_contracts(db: &Db) {
     txn.rollback();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
-        legacy
-            .transcode_legacy_metadata(&txn, &conflicting, legacy.name())
+        VectorRows::new(&txn, &legacy_keyspace)
+            .transcode_legacy_metadata(&conflicting, legacy.name())
             .await,
         Err(HelixDbError::InvariantViolation(message))
             if message.contains("changed before adoption activation")

@@ -2993,7 +2993,7 @@ async fn discard<D: Distance>(
         }
     }
     let handle = step.generation::<D>(physical_index_id)?;
-    match delete_physical_namespace::<D>(
+    match delete_physical_namespace(
         step.transaction,
         handle.generation(),
         None,

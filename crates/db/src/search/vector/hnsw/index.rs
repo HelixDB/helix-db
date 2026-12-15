@@ -25,6 +25,7 @@ use std::sync::{Arc, OnceLock};
 
 #[cfg(test)]
 use bytes::Bytes;
+#[cfg(test)]
 use slatedb::DbTransaction;
 #[cfg(test)]
 use slatedb::IsolationLevel;
@@ -73,15 +74,11 @@ use crate::search::vector::distance::Distance;
 use crate::search::vector::item::Item;
 use crate::search::vector::simhash::SimHashCache;
 use crate::search::vector::storage::{
-    CanonicalVectorDirectoryBackfillOutcome, CanonicalVectorRowKey, LegacyVectorMigrationRead,
-    LegacyVectorValidationOutcome, LegacyVectorValidationPass, SimHashDirectoryValidationMode,
-    SimHashDirectoryValidationOutcome, VectorCleanupFrom, VectorCleanupRow, VectorCleanupScan,
-    VectorMetadataEncoding, VectorMetadataOpen, VectorRowKeyspace, VectorRows,
-    VectorSimHashDirectoryCleanupScan, VectorWriteRows,
+    CanonicalVectorRowKey, VectorRowKeyspace, VectorRows, VectorWriteRows,
 };
 use crate::search::vector::{
     decode_item, MeasuredVectorTransaction, SearchParams, SearchResult, VectorIndexConfig,
-    VectorIndexMetadata, VectorMetadataContractError, VectorWriteMeasurement,
+    VectorIndexMetadata,
 };
 #[cfg(test)]
 use crate::search::vector::{encode_item, SimHashMode};
@@ -176,26 +173,6 @@ impl<D: Distance> VectorIndex<D> {
         }
     }
 
-    /// Opens a persisted pre-V2 physical namespace only while its exact legacy
-    /// catalog row is still present. Callers must establish that catalog proof
-    /// before constructing this handle.
-    pub(crate) fn for_legacy_migration(name: impl Into<String>, tenant_scope: DataScope) -> Self {
-        let name = name.into();
-        Self {
-            rows: VectorRowKeyspace::from_legacy_name(name, tenant_scope),
-            generation_identity: None,
-            simhasher_registry: Arc::new(crate::search::vector::SimHasherRegistry::default()),
-            simhash_identity: None,
-            simhash_directory_enabled: false,
-            simhash_cache: OnceLock::new(),
-            memory_access: VectorMemoryAccess::uncached(),
-            layer_selector: LayerSelector::random(),
-            search_randomness: SearchRandomness::QueryDerived,
-            dimension: OnceLock::new(),
-            _phantom: PhantomData,
-        }
-    }
-
     /// Creates a descriptor-bound handle using its allocated physical ID.
     pub(crate) fn from_generation(
         handle: &crate::search::vector::ValidatedVectorGenerationHandle,
@@ -230,181 +207,6 @@ impl<D: Distance> VectorIndex<D> {
         self.simhasher_registry = registry;
         self.simhash_cache = OnceLock::new();
         self
-    }
-
-    /// Opens a typed scan for bounded lifecycle cleanup from `from`.
-    pub(crate) async fn cleanup_scan(
-        &self,
-        reader: &(impl DbReadOps + Send + Sync),
-        from: VectorCleanupFrom<'_>,
-    ) -> Result<VectorCleanupScan, HelixDbError> {
-        VectorRows::new(reader, &self.rows).cleanup_scan(from).await
-    }
-
-    /// Returns whether `row` is a cleanup token of this physical namespace.
-    pub(crate) fn owns_cleanup_row(&self, row: &VectorCleanupRow) -> bool {
-        row.belongs_to(&self.rows)
-    }
-
-    /// Opens cleanup over only this generation's typed SimHash-directory prefix.
-    pub(crate) async fn simhash_directory_cleanup_scan(
-        &self,
-        reader: &(impl DbReadOps + Send + Sync),
-    ) -> Result<VectorSimHashDirectoryCleanupScan, HelixDbError> {
-        VectorRows::new(reader, &self.rows)
-            .simhash_directory_cleanup_scan()
-            .await
-    }
-
-    /// Validates one bounded page of this proven legacy namespace without writes.
-    pub(crate) async fn validate_legacy_physical(
-        &self,
-        reader: &(impl DbReadOps + Send + Sync),
-        pass: LegacyVectorValidationPass,
-        cursor: Option<&[u8]>,
-        definition: &crate::index_lifecycle::ValidatedVectorIndexDefinition,
-        max_entities: usize,
-        max_input_bytes: u64,
-    ) -> Result<LegacyVectorValidationOutcome, HelixDbError> {
-        VectorRows::new(reader, &self.rows)
-            .validate_legacy_physical::<D>(
-                pass.lane(),
-                cursor,
-                definition,
-                pass.mode(),
-                max_entities,
-                max_input_bytes,
-            )
-            .await
-    }
-
-    /// Validates one bounded page of only this generation's compact directory.
-    pub(crate) async fn validate_simhash_directory(
-        &self,
-        reader: &(impl DbReadOps + Send + Sync),
-        cursor: Option<&[u8]>,
-        definition: &crate::index_lifecycle::ValidatedVectorIndexDefinition,
-        mode: SimHashDirectoryValidationMode,
-        max_entities: usize,
-        max_input_bytes: u64,
-    ) -> Result<SimHashDirectoryValidationOutcome, HelixDbError> {
-        VectorRows::new(reader, &self.rows)
-            .validate_simhash_directory::<D>(
-                cursor,
-                definition,
-                mode,
-                max_entities,
-                max_input_bytes,
-            )
-            .await
-    }
-
-    /// Scans canonical payloads exactly once and emits only missing marker tokens.
-    pub(crate) async fn backfill_missing_simhash_directory(
-        &self,
-        reader: &(impl DbReadOps + Send + Sync),
-        cursor: Option<&[u8]>,
-        definition: &crate::index_lifecycle::ValidatedVectorIndexDefinition,
-        limits: crate::config::SearchIndexBatchLimits,
-    ) -> Result<CanonicalVectorDirectoryBackfillOutcome, HelixDbError> {
-        VectorRows::new(reader, &self.rows)
-            .backfill_missing_simhash_directory::<D>(
-                cursor,
-                definition,
-                limits.max_entities().get(),
-                limits.max_input_bytes().get(),
-                limits.max_output_operations(),
-                limits.max_output_bytes(),
-            )
-            .await
-    }
-
-    /// Stages one opaque canonical-row token as a measured directory marker.
-    pub(crate) fn stage_simhash_directory_entry(
-        &self,
-        transaction: &MeasuredVectorTransaction<'_>,
-        entry: &CanonicalVectorRowKey,
-    ) -> Result<(), HelixDbError> {
-        VectorWriteRows::new(transaction, &self.rows).put_simhash_directory_entry(entry)
-    }
-
-    /// Revalidates and rewrites only the legacy metadata row into current form.
-    pub(crate) async fn transcode_legacy_metadata(
-        &self,
-        transaction: &DbTransaction,
-        definition: &crate::index_lifecycle::ValidatedVectorIndexDefinition,
-        canonical_physical_name: &str,
-    ) -> Result<VectorWriteMeasurement, HelixDbError> {
-        let rows = VectorRows::new(transaction, &self.rows);
-        let mut metadata = match rows
-            .open(definition, VectorMetadataEncoding::Legacy)
-            .await?
-        {
-            VectorMetadataOpen::Proven(metadata) => metadata.into_metadata(),
-            VectorMetadataOpen::Missing => {
-                return Err(HelixDbError::InvariantViolation(
-                    "legacy vector metadata disappeared before adoption activation".to_string(),
-                ));
-            }
-            VectorMetadataOpen::AnotherContract { .. } => {
-                return Err(HelixDbError::InvariantViolation(
-                    "legacy vector metadata changed before adoption activation".to_string(),
-                ));
-            }
-        };
-        metadata.config.index_name = canonical_physical_name.to_string();
-        // Only the name changed, so the renamed row is the canonical
-        // namespace's by construction; proving it keeps unproven metadata
-        // from ever being written.
-        let metadata = match metadata.prove_contract(definition, canonical_physical_name) {
-            Ok(metadata) => metadata,
-            Err(VectorMetadataContractError::InvalidState(error)) => return Err(error.into()),
-            Err(VectorMetadataContractError::AnotherContract { .. }) => {
-                return Err(HelixDbError::InvariantViolation(
-                    "transcoded vector metadata differs from the canonical descriptor".to_string(),
-                ));
-            }
-        };
-        let recorder = crate::search::vector::VectorWriteRecorder::new();
-        let write = recorder.bind(transaction);
-        VectorWriteRows::new(&write, &self.rows).put_metadata(metadata.metadata())?;
-        match write.measurement() {
-            Ok(measurement) => Ok(measurement),
-            Err(error) => Err(HelixDbError::InvariantViolation(format!(
-                "vector metadata transcode measurement failed: {error}"
-            ))),
-        }
-    }
-
-    /// Validates the frozen legacy metadata against one persisted definition.
-    pub(crate) async fn validate_legacy_metadata_contract(
-        &self,
-        reader: &(impl DbReadOps + Send + Sync),
-        definition: &crate::index_lifecycle::ValidatedVectorIndexDefinition,
-    ) -> Result<(), HelixDbError> {
-        match VectorRows::new(reader, &self.rows)
-            .open(definition, VectorMetadataEncoding::Legacy)
-            .await?
-        {
-            VectorMetadataOpen::Proven(_) => Ok(()),
-            VectorMetadataOpen::Missing => Err(HelixDbError::IndexCatalogCorruption(
-                "persisted legacy vector definition has no physical metadata".to_string(),
-            )),
-            VectorMetadataOpen::AnotherContract { .. } => {
-                Err(HelixDbError::IndexCatalogCorruption(
-                    "legacy vector metadata conflicts with its persisted definition".to_string(),
-                ))
-            }
-        }
-    }
-
-    /// Stages one keyspace-checked cleanup token in the measured transaction.
-    pub(crate) fn stage_cleanup_row(
-        &self,
-        transaction: &MeasuredVectorTransaction<'_>,
-        row: &VectorCleanupRow,
-    ) -> Result<(), HelixDbError> {
-        VectorWriteRows::new(transaction, &self.rows).delete_cleanup_row(row)
     }
 
     /// Binds managed projection semantics to an already validated descriptor.
@@ -527,7 +329,7 @@ impl<D: Distance> VectorIndex<D> {
     }
 
     /// Returns the descriptor-bound typed row namespace used by session owners.
-    pub(in crate::search::vector) const fn row_keyspace(&self) -> &VectorRowKeyspace {
+    pub(crate) const fn row_keyspace(&self) -> &VectorRowKeyspace {
         &self.rows
     }
 
@@ -721,20 +523,6 @@ impl<D: Distance> VectorIndex<D> {
             self.remember_dimension(metadata.config.dimension)?;
         }
         Ok(metadata)
-    }
-
-    /// Loads one exact legacy vector plus all physical input bytes.
-    pub(crate) async fn legacy_vector_for_migration(
-        &self,
-        transaction: &(impl DbReadOps + Send + Sync),
-        entity_id: NodeId,
-        definition: &crate::index_lifecycle::ValidatedVectorIndexDefinition,
-    ) -> Result<LegacyVectorMigrationRead, HelixDbError> {
-        let read = VectorRows::new(transaction, &self.rows)
-            .legacy_vector_for_migration::<D>(entity_id, definition)
-            .await?;
-        self.remember_dimension(definition.dimension() as usize)?;
-        Ok(read)
     }
 
     /// Measures the exact current metadata point-read key/value bytes.

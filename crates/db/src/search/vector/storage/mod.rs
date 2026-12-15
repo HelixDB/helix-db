@@ -15,7 +15,7 @@ use std::ops::Bound;
 
 use bytes::Bytes;
 use slatedb::config::ScanOptions;
-use slatedb::DbReadOps;
+use slatedb::{DbReadOps, DbTransaction};
 
 use crate::batch_reads::BatchReads;
 
@@ -452,30 +452,6 @@ pub(crate) enum LegacyVectorValidationMode {
     },
 }
 
-/// Complete policy for one bounded legacy-vector validation pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LegacyVectorValidationPass {
-    lane: VectorStorageLane,
-    mode: LegacyVectorValidationMode,
-}
-
-impl LegacyVectorValidationPass {
-    /// Binds a physical lane to its validation and output policy.
-    pub(crate) const fn new(lane: VectorStorageLane, mode: LegacyVectorValidationMode) -> Self {
-        Self { lane, mode }
-    }
-
-    /// Returns the only physical lane admitted by this pass.
-    pub(crate) const fn lane(self) -> VectorStorageLane {
-        self.lane
-    }
-
-    /// Returns the validation and output policy for the admitted lane.
-    pub(crate) const fn mode(self) -> LegacyVectorValidationMode {
-        self.mode
-    }
-}
-
 /// One bounded result from validating only compact SimHash-directory rows.
 pub(crate) enum SimHashDirectoryValidationOutcome {
     /// Every admitted marker decoded and remained inside the typed prefix.
@@ -859,6 +835,59 @@ impl<'a, R: ?Sized> VectorRows<'a, R> {
     /// Binds a read backend to one already complete physical row namespace.
     pub(crate) const fn new(read: &'a R, keyspace: &'a VectorRowKeyspace) -> Self {
         Self { read, keyspace }
+    }
+}
+
+impl VectorRows<'_, DbTransaction> {
+    /// Rewrites this legacy namespace's metadata row in the current encoding
+    /// under `canonical_physical_name`, and measures the write.
+    ///
+    /// The row is opened under `definition` first, so only metadata proven to
+    /// be the definition's is carried over. Nothing but the encoding and the
+    /// name changes.
+    pub(crate) async fn transcode_legacy_metadata(
+        &self,
+        definition: &ValidatedVectorIndexDefinition,
+        canonical_physical_name: &str,
+    ) -> Result<VectorWriteMeasurement, HelixDbError> {
+        let mut metadata = match self
+            .open(definition, VectorMetadataEncoding::Legacy)
+            .await?
+        {
+            VectorMetadataOpen::Proven(metadata) => metadata.into_metadata(),
+            VectorMetadataOpen::Missing => {
+                return Err(HelixDbError::InvariantViolation(
+                    "legacy vector metadata disappeared before adoption activation".to_string(),
+                ));
+            }
+            VectorMetadataOpen::AnotherContract { .. } => {
+                return Err(HelixDbError::InvariantViolation(
+                    "legacy vector metadata changed before adoption activation".to_string(),
+                ));
+            }
+        };
+        metadata.config.index_name = canonical_physical_name.to_string();
+        // Only the name changed, so the renamed row is the canonical
+        // namespace's by construction; proving it keeps unproven metadata
+        // from ever being written.
+        let metadata = match metadata.prove_contract(definition, canonical_physical_name) {
+            Ok(metadata) => metadata,
+            Err(VectorMetadataContractError::InvalidState(error)) => return Err(error.into()),
+            Err(VectorMetadataContractError::AnotherContract { .. }) => {
+                return Err(HelixDbError::InvariantViolation(
+                    "transcoded vector metadata differs from the canonical descriptor".to_string(),
+                ));
+            }
+        };
+        let recorder = super::VectorWriteRecorder::new();
+        let write = recorder.bind(self.read);
+        VectorWriteRows::new(&write, self.keyspace).put_metadata(metadata.metadata())?;
+        match write.measurement() {
+            Ok(measurement) => Ok(measurement),
+            Err(error) => Err(HelixDbError::InvariantViolation(format!(
+                "vector metadata transcode measurement failed: {error}"
+            ))),
+        }
     }
 }
 

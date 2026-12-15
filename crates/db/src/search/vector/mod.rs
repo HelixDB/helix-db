@@ -193,8 +193,9 @@ pub(crate) use storage::transaction::{
 };
 pub(crate) use storage::{
     CanonicalVectorDirectoryBackfillOutcome, LegacyVectorValidationMode,
-    LegacyVectorValidationOutcome, LegacyVectorValidationPass, SimHashDirectoryValidationMode,
-    SimHashDirectoryValidationOutcome, VectorCleanupFrom, VectorCleanupRow, VectorMetadataOpen,
+    LegacyVectorValidationOutcome, SimHashDirectoryValidationMode,
+    SimHashDirectoryValidationOutcome, VectorCleanupFrom, VectorCleanupRow, VectorMetadataEncoding,
+    VectorMetadataOpen, VectorRowKeyspace, VectorRows, VectorWriteRows,
 };
 pub(crate) use vector_values::metadata::{VectorIndexConfig, VectorIndexMetadata};
 

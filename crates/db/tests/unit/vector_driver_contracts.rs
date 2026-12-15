@@ -867,7 +867,7 @@ async fn partitioned_drop_resumes_each_mapping_and_removes_every_namespace() {
     let Ok(PhysicalCleanupOutcome::Progress {
         resume: Some(first_partition_row),
         ..
-    }) = delete_physical_namespace::<vector::distance::Euclidean>(
+    }) = delete_physical_namespace(
         &transaction,
         &generations[0],
         None,
@@ -887,7 +887,7 @@ async fn partitioned_drop_resumes_each_mapping_and_removes_every_namespace() {
         namespace_empty: true,
         resume: None,
         ..
-    }) = delete_physical_namespace::<vector::distance::Euclidean>(
+    }) = delete_physical_namespace(
         &transaction,
         &generations[1],
         None,
@@ -935,8 +935,8 @@ async fn partitioned_drop_resumes_each_mapping_and_removes_every_namespace() {
         .await
         .is_empty());
     for index in indexes {
-        assert!(index
-            .cleanup_scan(&db, VectorCleanupFrom::Start)
+        assert!(vector::VectorRows::new(&db, index.row_keyspace())
+            .cleanup_scan(VectorCleanupFrom::Start)
             .await
             .unwrap()
             .next()
@@ -3220,8 +3220,8 @@ async fn partitioned_drop_resumes_within_each_namespace() {
     let first_index =
         VectorIndex::<vector::distance::Euclidean>::from_generation(&first_generation);
     let first_position = VectorCleanupResume::Physical(
-        first_index
-            .cleanup_scan(&db, VectorCleanupFrom::Start)
+        vector::VectorRows::new(&db, first_index.row_keyspace())
+            .cleanup_scan(VectorCleanupFrom::Start)
             .await
             .unwrap()
             .next()
@@ -3304,7 +3304,7 @@ async fn partitioned_drop_resumes_within_each_namespace() {
         assert!(
             match &stepped.committed {
                 Some(CommittedStepState::VectorCleanup(VectorCleanupResume::Physical(row))) =>
-                    !first_index.owns_cleanup_row(row),
+                    !row.belongs_to(first_index.row_keyspace()),
                 Some(
                     CommittedStepState::VectorCleanup(
                         VectorCleanupResume::Work(_)

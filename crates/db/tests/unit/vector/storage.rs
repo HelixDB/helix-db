@@ -192,7 +192,6 @@ fn legacy_validation_codec_contracts() {
 #[tokio::test]
 async fn legacy_namespace_checks_refuse_missing_and_foreign_metadata() {
     const DIFFERS: &str = "legacy vector metadata differs from its persisted definition";
-    const CONFLICTS: &str = "legacy vector metadata conflicts with its persisted definition";
 
     enum Stored {
         Missing,
@@ -211,10 +210,6 @@ async fn legacy_namespace_checks_refuse_missing_and_foreign_metadata() {
     let physical_name = "production-legacy-namespace-contract";
     let keyspace =
         VectorRowKeyspace::from_legacy_name(physical_name.into(), DataScope::LegacyUnscoped);
-    let index = crate::search::vector::VectorIndex::<distance::Cosine>::for_legacy_migration(
-        physical_name,
-        DataScope::LegacyUnscoped,
-    );
     let metadata_key = keyspace.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
         keyspace.index_id(),
     )));
@@ -333,12 +328,10 @@ async fn legacy_namespace_checks_refuse_missing_and_foreign_metadata() {
             let migration_read = rows
                 .legacy_vector_for_migration::<distance::Cosine>(1, &definition)
                 .await;
-            let contract = index
-                .validate_legacy_metadata_contract(&db, &definition)
-                .await;
+            let opened = rows.open(&definition, VectorMetadataEncoding::Legacy).await;
             let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-            let transcoded = index
-                .transcode_legacy_metadata(&transaction, &definition, "canonical-namespace")
+            let transcoded = VectorRows::new(&transaction, &keyspace)
+                .transcode_legacy_metadata(&definition, "canonical-namespace")
                 .await;
             transaction.rollback();
             match stored {
@@ -352,12 +345,8 @@ async fn legacy_namespace_checks_refuse_missing_and_foreign_metadata() {
                         "{label}"
                     );
                     assert!(
-                        matches!(
-                            &contract,
-                            Err(HelixDbError::IndexCatalogCorruption(message))
-                                if message == "persisted legacy vector definition has no physical metadata"
-                        ),
-                        "{label}: {contract:?}"
+                        matches!(&opened, Ok(VectorMetadataOpen::Missing)),
+                        "{label}: {opened:?}"
                     );
                     assert!(
                         matches!(
@@ -380,12 +369,8 @@ async fn legacy_namespace_checks_refuse_missing_and_foreign_metadata() {
                         "{label}: {migration_read:?}"
                     );
                     assert!(
-                        matches!(
-                            &contract,
-                            Err(HelixDbError::IndexCatalogCorruption(message))
-                                if message == CONFLICTS
-                        ),
-                        "{label}: {contract:?}"
+                        matches!(&opened, Ok(VectorMetadataOpen::AnotherContract { .. })),
+                        "{label}: {opened:?}"
                     );
                     assert!(
                         matches!(
@@ -405,10 +390,7 @@ async fn legacy_namespace_checks_refuse_missing_and_foreign_metadata() {
                         ),
                         "{label}: {migration_read:?}"
                     );
-                    for (site, error) in [
-                        ("contract", contract.err()),
-                        ("transcode", transcoded.err()),
-                    ] {
+                    for (site, error) in [("open", opened.err()), ("transcode", transcoded.err())] {
                         assert!(
                             matches!(
                                 &error,
@@ -424,10 +406,7 @@ async fn legacy_namespace_checks_refuse_missing_and_foreign_metadata() {
                         matches!(migration_read, Err(HelixDbError::InvalidVectorConfig(_))),
                         "{label}"
                     );
-                    for (site, error) in [
-                        ("contract", contract.err()),
-                        ("transcode", transcoded.err()),
-                    ] {
+                    for (site, error) in [("open", opened.err()), ("transcode", transcoded.err())] {
                         assert!(
                             matches!(&error, Some(HelixDbError::InvalidVectorConfig(_))),
                             "{label} {site}: {error:?}"
@@ -448,13 +427,16 @@ async fn legacy_namespace_checks_refuse_missing_and_foreign_metadata() {
     )
     .await
     .unwrap();
-    index
-        .validate_legacy_metadata_contract(&db, &definition)
-        .await
-        .unwrap();
+    assert!(matches!(
+        VectorRows::new(&db, &keyspace)
+            .open(&definition, VectorMetadataEncoding::Legacy)
+            .await
+            .unwrap(),
+        VectorMetadataOpen::Proven(_)
+    ));
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-    let measurement = index
-        .transcode_legacy_metadata(&transaction, &definition, "canonical-namespace")
+    let measurement = VectorRows::new(&transaction, &keyspace)
+        .transcode_legacy_metadata(&definition, "canonical-namespace")
         .await
         .unwrap();
     own.config.index_name = "canonical-namespace".to_string();
