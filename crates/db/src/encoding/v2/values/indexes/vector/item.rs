@@ -114,6 +114,65 @@ mod tests {
         assert_frozen::<Manhattan>([3.0, -4.0], [ZERO, THREE, MINUS_FOUR]);
     }
 
+    /// A row is read only when its 4-byte header is complete, its payload
+    /// holds whole 4-byte components, and the header is bit for bit the one
+    /// its metric derives from the payload.
+    #[test]
+    fn malformed_item_rows_are_rejected_for_every_metric() {
+        use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
+        use crate::search::vector::{
+            decode_item, Distance, VectorDimension, VectorItemDecodeError,
+        };
+
+        const THREE: [u8; 4] = [0x00, 0x00, 0x40, 0x40];
+        const FOUR: [u8; 4] = [0x00, 0x00, 0x80, 0x40];
+        const FIVE: [u8; 4] = [0x00, 0x00, 0xA0, 0x40];
+        const FIVE_PLUS_ONE_ULP: [u8; 4] = [0x01, 0x00, 0xA0, 0x40];
+        const MINUS_FIVE: [u8; 4] = [0x00, 0x00, 0xA0, 0xC0];
+        const ZERO: [u8; 4] = [0x00; 4];
+        const MINUS_ZERO: [u8; 4] = [0x00, 0x00, 0x00, 0x80];
+        const NAN: [u8; 4] = [0x00, 0x00, 0xC0, 0x7F];
+
+        fn assert_rejected<D: Distance>(canonical: [u8; 4], wrong_headers: &[[u8; 4]]) {
+            let metric = D::SEMANTICS.metric().as_str();
+            let dimension = VectorDimension::try_new(2).unwrap();
+            let row = [canonical, THREE, FOUR].concat();
+            assert!(decode_item::<D>(&row, dimension).is_ok(), "{metric}");
+
+            for actual in 0..4 {
+                assert_eq!(
+                    decode_item::<D>(&row[..actual], dimension).unwrap_err(),
+                    VectorItemDecodeError::HeaderTooShort {
+                        expected: 4,
+                        actual
+                    },
+                    "{metric}"
+                );
+            }
+            for rem in 1..4 {
+                assert_eq!(
+                    decode_item::<D>(&row[..8 + rem], dimension).unwrap_err(),
+                    VectorItemDecodeError::InvalidPayload(format!(
+                        "Slice of bytes contains {rem} too many bytes to be decoded with the \
+                         f32 codec."
+                    )),
+                    "{metric}"
+                );
+            }
+            for wrong in wrong_headers {
+                assert_eq!(
+                    decode_item::<D>(&[*wrong, THREE, FOUR].concat(), dimension).unwrap_err(),
+                    VectorItemDecodeError::HeaderMismatch,
+                    "{metric} {wrong:02x?}"
+                );
+            }
+        }
+
+        assert_rejected::<Cosine>(FIVE, &[FIVE_PLUS_ONE_ULP, MINUS_FIVE, ZERO, NAN]);
+        assert_rejected::<Euclidean>(ZERO, &[MINUS_ZERO, FIVE, NAN]);
+        assert_rejected::<Manhattan>(ZERO, &[MINUS_ZERO, FIVE, NAN]);
+    }
+
     #[test]
     fn item_parts_reject_a_truncated_header() {
         assert!(matches!(
