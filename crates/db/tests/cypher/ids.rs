@@ -231,7 +231,8 @@ async fn id_membership_reads_do_not_grow_with_the_graph() {
 /// A list of up to one record batch, or any list the statement writes,
 /// reads by point reads, never the label or the graph: every listed ID once.
 /// A wider list parameter reads the label (or the graph) instead of every
-/// listed ID, with the same result.
+/// listed ID, with the same result, unless a narrower ID test beside it
+/// drives the point reads.
 #[tokio::test]
 async fn id_lists_point_read_up_to_one_record_batch_or_when_written() {
     let served = helix_planner::ir::ElementIds::MAX_FILTER_POINT_READS;
@@ -322,5 +323,54 @@ async fn id_lists_point_read_up_to_one_record_batch_or_when_written() {
     // The 50 tags and their properties, not the 1,550 listed IDs.
     let (keys, _) = reads(&response);
     assert!(keys <= 3 * 50 + 8, "{keys}");
+
+    // Beside that wide list, a narrower ID test reads only the IDs both
+    // admit, in either order, never the label or the graph.
+    let missing = 10_000_000;
+    for (text, parameters, expected) in [
+        (
+            "MATCH (n:Item) WHERE id(n) IN $ids AND id(n) = $id RETURN count(n.k) AS c",
+            json!({"ids": wide, "id": items[3]}),
+            1,
+        ),
+        (
+            "MATCH (n:Item) WHERE id(n) = $id AND id(n) IN $ids RETURN count(n.k) AS c",
+            json!({"ids": wide, "id": items[3]}),
+            1,
+        ),
+        (
+            "MATCH (n) WHERE id(n) IN $ids AND id(n) IN $few RETURN count(n.k) AS c",
+            json!({"ids": wide, "few": [items[0], items[1], tags[0], missing]}),
+            3,
+        ),
+        (
+            "MATCH (n:Tag) WHERE id(n) IN $ids AND id(n) IN $few RETURN count(n.k) AS c",
+            json!({"ids": wide, "few": [items[0], items[1], tags[0], missing]}),
+            1,
+        ),
+        // No ID passes both tests, so nothing is read.
+        (
+            "MATCH (n) WHERE id(n) IN $ids AND id(n) = $id RETURN count(n.k) AS c",
+            json!({"ids": wide, "id": missing}),
+            0,
+        ),
+    ] {
+        let response = db
+            .cypher(request(text, parameters.clone()))
+            .await
+            .unwrap_or_else(|error| panic!("{text}: {error}"));
+        assert_eq!(response.rows, vec![vec![json!(expected)]], "{text}");
+        let scanned = db
+            .cypher(request(
+                &text.replace("id(n)", "(id(n) + 0)"),
+                parameters.clone(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.rows, scanned.rows, "{text}");
+        let (keys, scanned_rows) = reads(&response);
+        assert_eq!(scanned_rows, 0, "{text}");
+        assert!(keys <= 3 * 4 + 8, "{text}: {keys}");
+    }
     db.close().await.unwrap();
 }
