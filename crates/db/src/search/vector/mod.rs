@@ -157,7 +157,7 @@ pub(crate) use benchmarks::{
 #[doc(hidden)]
 pub use benchmarks::{
     VectorBatchBenchmarkCacheLimits, VectorBatchBenchmarkCase, VectorBatchBenchmarkFixture,
-    VectorBatchBenchmarkMetric, VectorBatchBenchmarkSample, VectorBatchBenchmarkWorkload,
+    VectorBatchBenchmarkSample, VectorBatchBenchmarkWorkload,
 };
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
