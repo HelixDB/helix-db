@@ -8,9 +8,14 @@ use helix_ast::traversal::{g, sub, Order, RepeatConfig};
 use super::*;
 
 fn rewritten(batch: &ReadBatch) -> Vec<BatchEntry> {
-    streaming_entries(batch.entries(), batch.returns(), &context::Unstoppable)
-        .unwrap()
-        .into_owned()
+    streaming_entries(
+        batch.entries(),
+        batch.returns(),
+        &context::PlannerLimits::default(),
+        &context::Unstoppable,
+    )
+    .unwrap()
+    .into_owned()
 }
 
 fn assert_rewrites_to(batch: ReadBatch, expected: ReadBatch) {
@@ -20,7 +25,12 @@ fn assert_rewrites_to(batch: ReadBatch, expected: ReadBatch) {
 fn assert_unchanged(batch: &ReadBatch) {
     assert!(
         matches!(
-            streaming_entries(batch.entries(), batch.returns(), &context::Unstoppable),
+            streaming_entries(
+                batch.entries(),
+                batch.returns(),
+                &context::PlannerLimits::default(),
+                &context::Unstoppable
+            ),
             Ok(Cow::Borrowed(_))
         ),
         "{batch:#?}"
@@ -30,7 +40,12 @@ fn assert_unchanged(batch: &ReadBatch) {
 fn assert_write_unchanged(batch: &WriteBatch) {
     assert!(
         matches!(
-            streaming_entries(&batch.entries, &batch.returns, &context::Unstoppable),
+            streaming_entries(
+                &batch.entries,
+                &batch.returns,
+                &context::PlannerLimits::default(),
+                &context::Unstoppable
+            ),
             Ok(Cow::Borrowed(_))
         ),
         "{batch:#?}"
@@ -434,9 +449,14 @@ fn writes_between_a_definition_and_its_consumer_keep_it_materialized() {
         .var_as("v", users())
         .var_as("r", g().n(NodeRef::var("v")).count())
         .returning(["r"]);
-    let entries = streaming_entries(&batch.entries, &batch.returns, &context::Unstoppable)
-        .unwrap()
-        .into_owned();
+    let entries = streaming_entries(
+        &batch.entries,
+        &batch.returns,
+        &context::PlannerLimits::default(),
+        &context::Unstoppable,
+    )
+    .unwrap()
+    .into_owned();
     assert_eq!(entries.len(), 2, "{entries:#?}");
 }
 
@@ -530,6 +550,223 @@ fn history_blind_consumers_inline_expanded_definitions() {
         read_batch()
             .var_as("r", g().n(1_u64).out_e(Some("L")).in_n().id())
             .returning(["r"]),
+    );
+}
+
+/// A read batch of raw `(name, root)` entries, for roots the typed builder
+/// does not offer.
+fn raw(entries: Vec<(&str, AstNode)>, returns: &[&str]) -> ReadBatch {
+    ReadBatch::try_from_parts(
+        entries
+            .into_iter()
+            .map(|(name, root)| {
+                BatchEntry::Query(Box::new(NamedQuery {
+                    name: Some(name.to_owned()),
+                    root,
+                    condition: None,
+                }))
+            })
+            .collect(),
+        returns.iter().map(|name| (*name).to_owned()).collect(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn both_on_an_edge_keeps_the_variable_materialized() {
+    // On an edge `both` plans as `other_n`: it picks the endpoint the path
+    // did not arrive from. The typed builder only offers `both` on nodes,
+    // but the AST and the untyped SDKs accept it after `e(var)`.
+    let both = |input: AstNode, label: Option<&str>| AstNode::Both {
+        input: Box::new(input),
+        label: label.map(str::to_owned),
+    };
+    let id = |input: AstNode| AstNode::Id {
+        input: Box::new(input),
+    };
+    let out_edges = || g().n(1_u64).out_e(Some("L"));
+    let es = || g().e(EdgeRef::var("es"));
+    for consumer in [
+        id(both(es().into_ast(), None)),
+        id(both(es().into_ast(), Some("L"))),
+        id(both(es().has_label("L").into_ast(), None)),
+        id(both(es().edge_has_label("L").dedup().into_ast(), None)),
+        id(both(both(es().into_ast(), None), None)),
+    ] {
+        assert_unchanged(&raw(
+            vec![("es", out_edges().into_ast()), ("r", consumer)],
+            &["r"],
+        ));
+    }
+    // `es` would inline into `v = e(es).both()`, which may then not be
+    // inlined itself.
+    assert_unchanged(&raw(
+        vec![
+            ("es", out_edges().into_ast()),
+            ("v", both(es().into_ast(), None)),
+            ("r", g().n(NodeRef::var("v")).id().into_ast()),
+        ],
+        &["r"],
+    ));
+    // On the nodes an edge leads to, `both` reads no history.
+    assert_eq!(
+        rewritten(&raw(
+            vec![
+                ("es", out_edges().into_ast()),
+                ("r", id(both(es().out_n().into_ast(), None))),
+            ],
+            &["r"],
+        )),
+        raw(
+            vec![("r", id(both(out_edges().out_n().into_ast(), None)))],
+            &["r"],
+        )
+        .entries()
+    );
+}
+
+#[test]
+fn probes_of_more_labels_than_an_index_union_reads_keep_the_variable_materialized() {
+    let labels = |count: usize| {
+        g().n_where(Predicate::is_in(
+            "$label",
+            helix_ast::value::PropertyValue::StringArray(
+                (0..count).map(|label| format!("L{label}")).collect(),
+            ),
+        ))
+    };
+    // Two probes and a count: inlined only if every probe reads just the
+    // rows it returns.
+    let inlined = |definition: helix_ast::traversal::Traversal, limits: context::PlannerLimits| {
+        let batch = read_batch()
+            .var_as("v", definition)
+            .var_as("a", g().n(NodeRef::var("v")).exists())
+            .var_as("b", g().n(NodeRef::var("v")).exists())
+            .var_as("c", g().n(NodeRef::var("v")).count())
+            .returning(["a", "b", "c"]);
+        match streaming_entries(
+            batch.entries(),
+            batch.returns(),
+            &limits,
+            &context::Unstoppable,
+        )
+        .unwrap()
+        {
+            Cow::Owned(entries) => {
+                assert_eq!(entries.len(), 3, "{entries:#?}");
+                true
+            }
+            Cow::Borrowed(_) => false,
+        }
+    };
+    let limited = |branches| context::PlannerLimits {
+        max_index_union_branches: context::IndexUnionBranchLimit::from_usize(branches),
+    };
+    // Up to the union limit the labels are read as bitmaps; past it, or with
+    // unions disabled, the source is a full scan plus a filter.
+    assert!(inlined(labels(64), context::PlannerLimits::default()));
+    assert!(!inlined(labels(65), context::PlannerLimits::default()));
+    assert!(inlined(labels(3), limited(3)));
+    assert!(!inlined(labels(4), limited(3)));
+    assert!(!inlined(labels(2), limited(0)));
+    // One label, or none, needs no union.
+    assert!(inlined(labels(1), limited(0)));
+    assert!(inlined(users(), limited(0)));
+    assert!(inlined(labels(0), limited(0)));
+}
+
+/// `v = definition` read by `probes` probes, each returned.
+fn probed(definition: helix_ast::traversal::Traversal, probes: usize) -> ReadBatch {
+    (0..probes)
+        .fold(read_batch().var_as("v", definition), |batch, probe| {
+            batch.var_as(&format!("p{probe}"), g().n(NodeRef::var("v")).exists())
+        })
+        .returning((0..probes).map(|probe| format!("p{probe}")))
+}
+
+#[test]
+fn copies_of_definitions_stay_within_the_byte_cap() {
+    // Every probe but the last copies the definition, so a long label read
+    // by many probes is only inlined while the copies fit the cap.
+    let long = || g().n_with_label("x".repeat(64 * 1024));
+    let fitting = MAX_COPIED_BYTES / serde_json::to_vec(&long().into_ast()).unwrap().len() + 1;
+    assert_eq!(rewritten(&probed(long(), fitting)).len(), fitting);
+    assert_unchanged(&probed(long(), fitting + 1));
+    // The cap is batch-wide: of two definitions that each fit alone, the
+    // second stays materialized.
+    let half = || g().n_with_label("x".repeat(MAX_COPIED_BYTES * 3 / 5));
+    let batch = read_batch()
+        .var_as("v", half())
+        .var_as("a", g().n(NodeRef::var("v")).exists())
+        .var_as("b", g().n(NodeRef::var("v")).exists())
+        .var_as("w", half())
+        .var_as("c", g().n(NodeRef::var("w")).exists())
+        .var_as("d", g().n(NodeRef::var("w")).exists())
+        .returning(["a", "b", "c", "d"]);
+    assert_rewrites_to(
+        batch,
+        read_batch()
+            .var_as("a", half().exists())
+            .var_as("b", half().exists())
+            .var_as("w", half())
+            .var_as("c", g().n(NodeRef::var("w")).exists())
+            .var_as("d", g().n(NodeRef::var("w")).exists())
+            .returning(["a", "b", "c", "d"]),
+    );
+    // A definition counts the sources inlined into it: `a` moves into `b`,
+    // whose copies would then each hold the long label.
+    let chained = (0..fitting + 1)
+        .fold(
+            read_batch()
+                .var_as("a", long())
+                .var_as("v", g().n(NodeRef::var("a"))),
+            |batch, probe| batch.var_as(&format!("p{probe}"), g().n(NodeRef::var("v")).exists()),
+        )
+        .returning((0..fitting + 1).map(|probe| format!("p{probe}")));
+    let entries = rewritten(&chained);
+    assert_eq!(entries, probed(long(), fitting + 1).entries());
+}
+
+#[test]
+fn a_huge_label_list_read_by_many_probes_is_not_copied() {
+    // 100k labels within a raised union limit are dense, so only the byte
+    // cap stops 999 copies of them being made and planned.
+    let limits = context::PlannerLimits {
+        max_index_union_branches: context::IndexUnionBranchLimit::from_usize(1_000_000),
+    };
+    let batch = probed(
+        g().n_where(Predicate::is_in(
+            "$label",
+            helix_ast::value::PropertyValue::StringArray(
+                (0..100_000).map(|label| format!("Label{label}")).collect(),
+            ),
+        )),
+        1_000,
+    );
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        streaming_entries(
+            batch.entries(),
+            batch.returns(),
+            &limits,
+            &context::Unstoppable,
+        ),
+        Ok(Cow::Borrowed(_))
+    ));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    // A few probes of a short list still inline.
+    let few = probed(
+        g().n_where(Predicate::is_in(
+            "$label",
+            helix_ast::value::PropertyValue::StringArray(vec!["A".to_owned(), "B".to_owned()]),
+        )),
+        3,
+    );
+    assert_eq!(
+        streaming_entries(few.entries(), few.returns(), &limits, &context::Unstoppable)
+            .unwrap()
+            .len(),
+        3
     );
 }
 
@@ -642,9 +879,14 @@ fn a_long_chain_resolves_in_one_pass() {
         false
     };
     let started = std::time::Instant::now();
-    let entries = streaming_entries(batch.entries(), batch.returns(), &control)
-        .unwrap()
-        .into_owned();
+    let entries = streaming_entries(
+        batch.entries(),
+        batch.returns(),
+        &context::PlannerLimits::default(),
+        &control,
+    )
+    .unwrap()
+    .into_owned();
     // Rescanning the batch once per link took minutes; one pass takes
     // milliseconds.
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
@@ -700,13 +942,23 @@ fn a_stopped_control_stops_the_rewrite() {
         polls.get() > 100
     };
     assert!(matches!(
-        streaming_entries(batch.entries(), batch.returns(), &control),
+        streaming_entries(
+            batch.entries(),
+            batch.returns(),
+            &context::PlannerLimits::default(),
+            &control
+        ),
         Err(error::PlannerError::PlanningStopped)
     ));
     assert_eq!(polls.get(), 101);
     // Stopped before anything else, too, and while removing captures.
     assert!(matches!(
-        streaming_entries(batch.entries(), batch.returns(), &|| true),
+        streaming_entries(
+            batch.entries(),
+            batch.returns(),
+            &context::PlannerLimits::default(),
+            &|| true
+        ),
         Err(error::PlannerError::PlanningStopped)
     ));
     let captured = read_batch()
@@ -718,7 +970,12 @@ fn a_stopped_control_stops_the_rewrite() {
         polls.get() > 1
     };
     assert!(matches!(
-        streaming_entries(captured.entries(), captured.returns(), &control),
+        streaming_entries(
+            captured.entries(),
+            captured.returns(),
+            &context::PlannerLimits::default(),
+            &control
+        ),
         Err(error::PlannerError::PlanningStopped)
     ));
 }

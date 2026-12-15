@@ -66,9 +66,12 @@ use crate::{analysis, context, error};
 /// rewrite applies, which is the common case. The work is linear in the
 /// size of the batch, and `control` is polled once per entry of each pass,
 /// so a caller can stop it with [`error::PlannerError::PlanningStopped`].
+/// `limits` are the limits the entries are planned under, which decide
+/// which label scans read only whole labels.
 pub(super) fn streaming_entries<'a>(
     entries: &'a [BatchEntry],
     returns: &[String],
+    limits: &context::PlannerLimits,
     control: &dyn context::PlanningControl,
 ) -> Result<Cow<'a, [BatchEntry]>, error::PlannerError> {
     let keep_planning = || match control.should_stop() {
@@ -93,7 +96,12 @@ pub(super) fn streaming_entries<'a>(
     };
     // Removing a capture only removes a write, so the usage of the rewritten
     // entries holds every read the inlining rules need.
-    let inlinings = Inlinings::find(&entries, &Usage::of(&entries, returns), &keep_planning)?;
+    let inlinings = Inlinings::find(
+        &entries,
+        &Usage::of(&entries, returns),
+        limits,
+        &keep_planning,
+    )?;
     if inlinings.definitions.is_empty() {
         return Ok(entries);
     }
@@ -440,6 +448,16 @@ fn source_mut(node: &mut AstNode) -> &mut AstNode {
 /// variables is.
 const MAX_INLINED_STEPS: usize = helix_ast::query::MAX_REQUEST_JSON_DEPTH / 2;
 
+/// The most bytes of definitions, as compact JSON, inlining may copy across
+/// a batch.
+///
+/// Every consumer but the last plans its own copy of the definition, so one
+/// large definition (a long label list, say) read by many probes would
+/// otherwise be copied and planned once per probe. Past the cap a variable
+/// stays materialized, so planning a batch never holds more than this much
+/// beyond the batch itself.
+const MAX_COPIED_BYTES: usize = 1 << 20;
+
 /// A plain element stream: a non-variable source, or the source an earlier
 /// inlining spliced in, followed only by filters, expansions, dedup, windows
 /// and orderings.
@@ -461,17 +479,19 @@ struct Stream {
     /// window, or a sort whose ties the plan breaks.
     ordered: bool,
     /// Whether every element its plan reads is one of its rows: an
-    /// unfiltered scan of every element or of whole labels. A probe or a
-    /// page of a dense stream reads only rows it returns; of any other
-    /// stream (a filter, an expansion, IDs that may be missing) it may read
-    /// the whole source looking for them.
+    /// unfiltered scan of every element, or of whole labels that `limits`
+    /// let the planner read as label bitmaps. A probe or a page of a dense
+    /// stream reads only rows it returns; of any other stream (a filter, an
+    /// expansion, IDs that may be missing, more labels than an index union
+    /// may read, which is planned as a filtered full scan) it may read the
+    /// whole source looking for them.
     dense: bool,
 }
 
 impl Stream {
     /// The stream `root` yields, with `inlined` the stream spliced in for
     /// its `n(var)`/`e(var)` source, if one is.
-    fn of(root: &AstNode, inlined: Option<Self>) -> Option<Self> {
+    fn of(root: &AstNode, inlined: Option<Self>, limits: &context::PlannerLimits) -> Option<Self> {
         let chain = std::iter::successors(Some(root), |node| step(node).0).collect::<Vec<_>>();
         let (source, steps) = chain.split_last()?;
         let scan = |element, dense| Self {
@@ -480,11 +500,18 @@ impl Stream {
             ordered: false,
             dense,
         };
-        let labels_only = |predicate| {
-            matches!(
-                analysis::conjunctive_label_domain(predicate),
-                Some((_, None))
-            )
+        // Mirrors the label-domain access rule, which reads at most
+        // `max_index_union_branches` labels as bitmaps.
+        let labels_only = |predicate| match analysis::conjunctive_label_domain(predicate) {
+            Some((
+                analysis::FiniteLabelDomain::Empty | analysis::FiniteLabelDomain::One(_),
+                None,
+            )) => true,
+            Some((analysis::FiniteLabelDomain::Many(labels), None)) => matches!(
+                limits.max_index_union_branches,
+                context::IndexUnionBranchLimit::Limited(limit) if labels.len() <= limit.get()
+            ),
+            Some((_, Some(_))) | None => false,
         };
         let start = match source {
             AstNode::Nodes {
@@ -558,28 +585,33 @@ impl Stream {
     }
 }
 
-/// Whether `node` never reads its input row's history: the path, and what
-/// earlier steps attached to the row.
+/// The element of the rows `node` yields from rows holding `element`, when
+/// it never reads its input row's history: the path, and what earlier
+/// steps attached to the row.
 ///
 /// `n(var)`/`e(var)` rebuild each row from its ID with a fresh path, while
 /// an inlined traversal keeps the path of every step before it, so only a
 /// consumer made of these steps returns the same rows either way. `path`,
-/// `simple_path`, `other_n` (which picks the endpoint the path did not
-/// arrive from), labels, sacks, branch bodies and every step not listed
-/// here may see the difference; a new step is not inlined into until it is
-/// listed.
-const fn history_blind(node: &AstNode) -> bool {
-    matches!(
-        node,
-        AstNode::Out { .. }
+/// `simple_path`, `other_n` and `both` on an edge (which pick the endpoint
+/// the path did not arrive from), labels, sacks, branch bodies and every
+/// step not listed here may see the difference; a new step is not inlined
+/// into until it is listed.
+const fn history_blind(node: &AstNode, element: Element) -> Option<Element> {
+    match (node, element) {
+        (AstNode::Both { .. }, Element::Edge) => None,
+        (
+            AstNode::Out { .. }
             | AstNode::In { .. }
             | AstNode::Both { .. }
-            | AstNode::OutE { .. }
-            | AstNode::InE { .. }
-            | AstNode::BothE { .. }
             | AstNode::OutN { .. }
-            | AstNode::InN { .. }
-            | AstNode::Has { .. }
+            | AstNode::InN { .. },
+            _,
+        ) => Some(Element::Node),
+        (AstNode::OutE { .. } | AstNode::InE { .. } | AstNode::BothE { .. }, _) => {
+            Some(Element::Edge)
+        }
+        (
+            AstNode::Has { .. }
             | AstNode::HasLabel { .. }
             | AstNode::HasKey { .. }
             | AstNode::Where { .. }
@@ -597,8 +629,11 @@ const fn history_blind(node: &AstNode) -> bool {
             | AstNode::Label { .. }
             | AstNode::Values { .. }
             | AstNode::ValueMap { .. }
-            | AstNode::EdgeProperties { .. }
-    )
+            | AstNode::EdgeProperties { .. },
+            element,
+        ) => Some(element),
+        _ => None,
+    }
 }
 
 /// How a consumer reads the source it would inline.
@@ -644,7 +679,7 @@ impl Consumption {
 ///   inlined source spliced in, is a plain [`Stream`];
 /// - every read of the name is the source of a later, unconditional
 ///   top-level entry of the same element kind whose steps above that source
-///   are all [`history_blind`];
+///   are all [`history_blind`] for the rows they see;
 /// - every entry from the definition to the last consumer is read-only, so
 ///   each consumer sees the graph the definition saw;
 /// - no entry depends on whether the entry before it returned rows; and
@@ -656,8 +691,9 @@ impl Consumption {
 /// It also never reads the source in full more than once, as materializing
 /// it does: at most one consumer may read the whole source. That is a
 /// [`Consumption::Full`] consumer, or any consumer of a stream that is not
-/// [`Stream::dense`]. And every consumer stays within
-/// [`MAX_INLINED_STEPS`] once spliced.
+/// [`Stream::dense`]. Every consumer stays within [`MAX_INLINED_STEPS`] once
+/// spliced, and the copies of all definitions together within
+/// [`MAX_COPIED_BYTES`].
 #[derive(Debug, Default)]
 struct Inlinings {
     /// The last consumer of each inlined definition, by definition.
@@ -670,6 +706,7 @@ impl Inlinings {
     fn find(
         entries: &[BatchEntry],
         usage: &Usage<'_>,
+        limits: &context::PlannerLimits,
         keep_planning: &dyn Fn() -> Result<(), error::PlannerError>,
     ) -> Result<Self, error::PlannerError> {
         let mut found = Self::default();
@@ -715,13 +752,18 @@ impl Inlinings {
         // in. A definition comes before its consumers, so its stream is known
         // when they are reached.
         let mut streams = Vec::<Option<Stream>>::with_capacity(entries.len());
+        // The JSON size of each inlined definition once its own inlined
+        // source is spliced in, and the bytes the copies take so far.
+        let mut sizes = BTreeMap::<usize, usize>::new();
+        let mut copied = 0_usize;
         for definition in 0..entries.len() {
             keep_planning()?;
             let inlined = found
                 .sources
                 .get(&definition)
                 .and_then(|&source| streams[source]);
-            let stream = top_level(definition).and_then(|query| Stream::of(&query.root, inlined));
+            let stream =
+                top_level(definition).and_then(|query| Stream::of(&query.root, inlined, limits));
             streams.push(stream);
             let inlining = (|| {
                 let stream = stream?;
@@ -749,7 +791,11 @@ impl Inlinings {
                         let above = std::iter::successors(Some(*root), |node| step(node).0)
                             .take_while(|node| step(node).0.is_some())
                             .collect::<Vec<_>>();
-                        above.iter().all(|node| history_blind(node))
+                        above
+                            .iter()
+                            .rev()
+                            .try_fold(stream.element, |element, node| history_blind(node, element))
+                            .is_some()
                             && stream.steps + above.len() <= MAX_INLINED_STEPS
                     });
                 let consumptions = roots
@@ -765,11 +811,28 @@ impl Inlinings {
                     .filter(|&&read| read == Consumption::Page)
                     .count();
                 let agree = consumers.len() == 1 || (!stream.ordered && pages <= 1);
-                (exact && agree && whole_reads <= 1).then_some((last, consumers))
+                if !(exact && agree && whole_reads <= 1) {
+                    return None;
+                }
+                // Measured only for definitions that pass every other rule,
+                // so each entry is serialized at most once.
+                let size = serde_json::to_vec(&query.root)
+                    .map_or(usize::MAX, |json| json.len())
+                    .saturating_add(
+                        found
+                            .sources
+                            .get(&definition)
+                            .map_or(0, |source| sizes[source]),
+                    );
+                let copies = (consumers.len() - 1).saturating_mul(size);
+                (copied.saturating_add(copies) <= MAX_COPIED_BYTES)
+                    .then_some((last, consumers, size, copies))
             })();
-            let Some((last, consumers)) = inlining else {
+            let Some((last, consumers, size, copies)) = inlining else {
                 continue;
             };
+            sizes.insert(definition, size);
+            copied += copies;
             found.definitions.insert(definition, last);
             found
                 .sources

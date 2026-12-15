@@ -362,6 +362,70 @@ async fn inlining_never_leaks_the_definition_path_into_a_consumer() {
         assert_eq!(inlinable["r"], materialized["r"], "{label}");
         assert_eq!(inlinable["r"], expected, "{label}");
     }
+    // On an edge `both` is `other_n`. The typed builder only offers it on
+    // nodes, but the AST and the untyped SDKs accept it after `e(var)`.
+    let both = |input: traversal::AstNode| traversal::AstNode::Both {
+        input: Box::new(input),
+        label: None,
+    };
+    let labelled_both = |input: traversal::AstNode| traversal::AstNode::Both {
+        input: Box::new(input),
+        label: Some("L".to_owned()),
+    };
+    let id = |input: traversal::AstNode| traversal::AstNode::Id {
+        input: Box::new(input),
+    };
+    let read = |entries: Vec<(&str, traversal::AstNode)>, returns: &[&str]| {
+        ReadBatch::try_from_parts(
+            entries
+                .into_iter()
+                .map(|(name, root)| {
+                    batch::BatchEntry::Query(Box::new(batch::NamedQuery {
+                        name: Some(name.to_owned()),
+                        root,
+                        condition: None,
+                    }))
+                })
+                .collect(),
+            returns.iter().map(|name| (*name).to_owned()).collect(),
+        )
+        .expect("the batch is read-only")
+    };
+    let es = || traversal::g().e(helix_ast::graph::EdgeRef::var("es"));
+    for (entries, expected) in [
+        (
+            vec![("r", id(both(es().into_ast())))],
+            serde_json::json!([1, 0, 1, 2]),
+        ),
+        (
+            vec![("r", id(labelled_both(es().into_ast())))],
+            serde_json::json!([1, 0, 1, 2]),
+        ),
+        (
+            vec![("r", id(both(es().has_label("L").into_ast())))],
+            serde_json::json!([1, 0, 1, 2]),
+        ),
+        // `es` would inline into `v`, which reads the path.
+        (
+            vec![("v", both(es().into_ast())), ("r", nodes().id().into_ast())],
+            serde_json::json!([1, 0, 1, 2]),
+        ),
+        // On the nodes an edge leads to, `both` reads no history and inlines.
+        (
+            vec![("r", id(both(es().out_n().into_ast())))],
+            serde_json::json!([1, 1]),
+        ),
+    ] {
+        let entries = std::iter::once(("es", out_edges().into_ast()))
+            .chain(entries)
+            .collect::<Vec<_>>();
+        let label = format!("{:?}", entries.last());
+        let names = entries.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+        let inlinable = run(&db, read(entries.clone(), &["r"])).await;
+        let materialized = run(&db, read(entries, &names)).await;
+        assert_eq!(inlinable["r"], materialized["r"], "{label}");
+        assert_eq!(inlinable["r"], expected, "{label}");
+    }
     db.close().await.expect("fixture closes");
 }
 

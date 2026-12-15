@@ -16,7 +16,7 @@ pub(crate) fn executable_from_query(
         BatchQuery::Read(batch) => (batch.entries(), batch.returns()),
         BatchQuery::Write(batch) => (batch.entries.as_slice(), batch.returns.as_slice()),
     };
-    let planned = unread_variables::streaming_entries(entries, returns, control)?;
+    let planned = unread_variables::streaming_entries(entries, returns, &ctx.limits, control)?;
     let envelope = envelope::PlanEnvelope::from_query(query, &planned)?;
     let entries = selected::cascades_batch_entries_from_ast_entries(
         &planned,
@@ -35,6 +35,7 @@ pub(crate) fn executable_from_read_batch(
     let planned = unread_variables::streaming_entries(
         batch.entries(),
         batch.returns(),
+        &ctx.limits,
         &context::Unstoppable,
     )?;
     let envelope = envelope::PlanEnvelope::read(batch, &planned)?;
@@ -52,8 +53,12 @@ pub(crate) fn executable_from_write_batch(
     ctx: &context::PlannerContext,
     started: Instant,
 ) -> Result<exec::ExecutablePlan, error::PlannerError> {
-    let planned =
-        unread_variables::streaming_entries(&batch.entries, &batch.returns, &context::Unstoppable)?;
+    let planned = unread_variables::streaming_entries(
+        &batch.entries,
+        &batch.returns,
+        &ctx.limits,
+        &context::Unstoppable,
+    )?;
     let envelope = envelope::PlanEnvelope::write(batch, &planned)?;
     let entries = selected::cascades_batch_entries_from_ast_entries(
         &planned,
