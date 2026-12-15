@@ -1027,6 +1027,49 @@ bulk_build_stage=070000000575707065720100000006637572736f72000000000000000500000
         );
     }
 
+    /// A legacy adoption stage is byte `0x05`, the lane byte, the cursor and
+    /// the counters. The lane match is exhaustive, so a new lane does not
+    /// compile until its byte is pinned here.
+    #[test]
+    fn legacy_vector_validation_lane_bytes_are_frozen() {
+        for (lane, frozen) in [
+            (
+                LegacyVectorValidationLane::Core,
+                "01021111111111111111111111111111111100000000000000010301000000014c00000001700000000000000002000000000000000300000000000000040102010501\
+                 0100000006637572736f720000000000000005000000000000000600000000000000070000000000000008000000090101",
+            ),
+            (
+                LegacyVectorValidationLane::Hot,
+                "01021111111111111111111111111111111100000000000000010301000000014c00000001700000000000000002000000000000000300000000000000040102010502\
+                 0100000006637572736f720000000000000005000000000000000600000000000000070000000000000008000000090101",
+            ),
+            (
+                LegacyVectorValidationLane::Layer0,
+                "01021111111111111111111111111111111100000000000000010301000000014c00000001700000000000000002000000000000000300000000000000040102010503\
+                 0100000006637572736f720000000000000005000000000000000600000000000000070000000000000008000000090101",
+            ),
+        ] {
+            let lane_byte = match lane {
+                LegacyVectorValidationLane::Core => 0x01,
+                LegacyVectorValidationLane::Hot => 0x02,
+                LegacyVectorValidationLane::Layer0 => 0x03,
+            };
+            let record = vector_build(VectorBuildStage::AdoptLegacy(
+                LegacyVectorValidationProgress {
+                    lane,
+                    cursor: source_scan().cursor,
+                    counters: source_scan().counters,
+                },
+            ));
+            let encoded = encode_operation_record(&record);
+            assert_eq!(decode_operation_record(&encoded).unwrap(), record);
+            assert_eq!(hex(&encoded), frozen);
+            // Header, operation id, index id, identity, generation, two
+            // revisions, kind, family, mode and the stage byte come first.
+            assert_eq!(encoded[65..67], [0x05, lane_byte]);
+        }
+    }
+
     /// A stage `0x07` record decodes only with exactly its payload: a source
     /// scan and one non-zero attempt byte.
     #[test]

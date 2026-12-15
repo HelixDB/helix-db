@@ -1441,6 +1441,130 @@ mod tests {
         }
     }
 
+    /// The stored number of every vector identity variant: metric, codec,
+    /// score semantic, cosine norm policy, routing layout (the generation
+    /// tag) and physical layout. Each match is exhaustive, so a new variant
+    /// does not compile until its number is pinned here.
+    #[test]
+    fn vector_identity_bytes_are_pinned_for_every_variant() {
+        let generation = IndexGenerationId::new(5).unwrap();
+        let mut stored = Vec::new();
+        for metric in [
+            VectorDistanceMetric::Cosine,
+            VectorDistanceMetric::Euclidean,
+            VectorDistanceMetric::Manhattan,
+        ] {
+            let definition = ValidatedVectorIndexDefinition::try_new(
+                IndexElementKind::Node,
+                "L",
+                "p",
+                None::<&str>,
+                3,
+                metric,
+                16,
+                32,
+                64,
+                0.5,
+                4,
+                0.75,
+                false,
+                0.25,
+            )
+            .unwrap();
+            let metric_byte = match metric {
+                VectorDistanceMetric::Cosine => 0x01,
+                VectorDistanceMetric::Euclidean => 0x02,
+                VectorDistanceMetric::Manhattan => 0x03,
+            };
+            let codec_byte = match definition.codec() {
+                ActiveVectorCodecV2::F32V1 => 0x01,
+            };
+            let mut encoder = ValueEncoder { bytes: Vec::new() };
+            put_definition(
+                &mut encoder,
+                &ValidatedDynamicIndexDefinition::Vector(definition.clone()),
+            );
+            // Tag, element kind, label, property, no tenant and the dimension
+            // come first.
+            assert_eq!(encoder.finish()[17..19], [metric_byte, codec_byte]);
+
+            for descriptor in [
+                VectorGenerationDescriptor::for_definition(&definition),
+                VectorGenerationDescriptor::legacy_for_definition(&definition),
+            ] {
+                let generation_tag = match descriptor.routing_layout() {
+                    VectorRoutingLayoutV2::LegacyHnsw => 0x02,
+                    VectorRoutingLayoutV2::SimHashDirectoryV1 => 0x04,
+                };
+                let codec_byte = match descriptor.codec() {
+                    ActiveVectorCodecV2::F32V1 => 0x01,
+                };
+                let score_byte = match descriptor.score_semantic() {
+                    VectorScoreSemanticV2::CosineHalfF32V1 => 0x01,
+                    VectorScoreSemanticV2::SquaredEuclideanF32V1 => 0x02,
+                    VectorScoreSemanticV2::ManhattanF32V1 => 0x03,
+                };
+                let norm_byte = match descriptor.cosine_norm_policy() {
+                    CosineNormPolicyV2::NotApplicable => 0x00,
+                    CosineNormPolicyV2::RejectZeroScaledL2V1 => 0x01,
+                };
+                for layout in [
+                    VectorPhysicalLayout::Unpartitioned {
+                        physical_index_id: VectorPhysicalIndexId::new(7).unwrap(),
+                    },
+                    VectorPhysicalLayout::Partitioned,
+                ] {
+                    let layout_bytes = match layout {
+                        VectorPhysicalLayout::Unpartitioned { .. } => {
+                            [0x01, 0, 0, 0, 0, 0, 0, 0, 7].as_slice()
+                        }
+                        VectorPhysicalLayout::Partitioned => [0x02].as_slice(),
+                    };
+                    let physical = PhysicalGeneration::Vector {
+                        generation,
+                        layout,
+                        descriptor,
+                    };
+                    let mut encoder = ValueEncoder { bytes: Vec::new() };
+                    put_physical_generation(&mut encoder, &physical);
+                    let encoded = encoder.finish();
+                    assert_eq!(
+                        encoded.as_ref(),
+                        [
+                            [generation_tag, 0, 0, 0, 0, 0, 0, 0, 5].as_slice(),
+                            layout_bytes,
+                            [0, 0, 0, 3, metric_byte, codec_byte, score_byte, norm_byte].as_slice(),
+                        ]
+                        .concat()
+                    );
+                    let mut decoded = decoder(&encoded);
+                    assert_eq!(take_physical_generation(&mut decoded).unwrap(), physical);
+                    decoded.finish().unwrap();
+                }
+                stored.push([
+                    generation_tag,
+                    metric_byte,
+                    codec_byte,
+                    score_byte,
+                    norm_byte,
+                ]);
+            }
+        }
+        // Generation tag, metric, codec, score, norm: every variant above is
+        // reached.
+        assert_eq!(
+            stored,
+            [
+                [0x04, 0x01, 0x01, 0x01, 0x01],
+                [0x02, 0x01, 0x01, 0x01, 0x01],
+                [0x04, 0x02, 0x01, 0x02, 0x00],
+                [0x02, 0x02, 0x01, 0x02, 0x00],
+                [0x04, 0x03, 0x01, 0x03, 0x00],
+                [0x02, 0x03, 0x01, 0x03, 0x00],
+            ]
+        );
+    }
+
     #[test]
     fn identity_decoder_accepts_every_persisted_family() {
         let identity = |family| {
