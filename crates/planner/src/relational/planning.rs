@@ -1558,7 +1558,8 @@ enum AdmittedIds {
 /// `list` is a literal list, a list of literals and parameters
 /// ([`AdmittedIds::Written`]), or a bound parameter holding a list
 /// ([`AdmittedIds::Parameter`]). Null and negative values admit nothing;
-/// other values are not handled.
+/// other values are not handled. A conjunction admits the intersection of
+/// its ID conjuncts.
 fn conjunct_ids(
     expression: &Expression,
     slot: Slot,
@@ -1588,9 +1589,22 @@ fn conjunct_ids(
         ids.map(|ids| ids.into_iter().flatten().collect::<BTreeSet<_>>())
     };
     match expression {
+        // A conjunction admits only the IDs every ID conjunct admits, so a
+        // wide list beside a narrow one reads no more than the narrow one
+        // lists. The statement bounds the intersection once one of its lists
+        // is written; the WHERE still re-checks every conjunct.
         Expression::Connective(Connective::And, operands) => operands
             .iter()
-            .find_map(|operand| conjunct_ids(operand, slot, ctx)),
+            .filter_map(|operand| conjunct_ids(operand, slot, ctx))
+            .reduce(|left, right| match (left, right) {
+                (AdmittedIds::Parameter(left), AdmittedIds::Parameter(right)) => {
+                    AdmittedIds::Parameter(&left & &right)
+                }
+                (
+                    AdmittedIds::Written(left) | AdmittedIds::Parameter(left),
+                    AdmittedIds::Written(right) | AdmittedIds::Parameter(right),
+                ) => AdmittedIds::Written(&left & &right),
+            }),
         Expression::Binary(Binary::Equal, a, b) => [(a, b), (b, a)]
             .into_iter()
             .filter(|(target, _)| is_id(target))

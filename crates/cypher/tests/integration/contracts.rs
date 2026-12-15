@@ -1357,6 +1357,108 @@ fn wide_id_lists_by_where_the_list_comes_from() {
     }
 }
 
+/// A conjunction of `id(n)` tests reads only the IDs every test admits, so
+/// a list parameter too wide to drive does not stop a narrower test beside
+/// it, in either order, from driving point reads.
+#[test]
+fn id_conjunctions_read_the_ids_every_test_admits() {
+    use helix_ast::value::PropertyValue as P;
+    let label = |name: &str| ir::NonEmptyString::new(name).unwrap();
+    let mut context = context::PlannerContext {
+        stats: context::StatsSnapshot::default()
+            .with_node_label_cardinality(label("Tag"), 50)
+            .with_node_label_cardinality(label("User"), 10_000_000),
+        ..context::PlannerContext::default()
+    };
+    let wide = 1_000_i64;
+    let served = i64::try_from(ir::ElementIds::MAX_FILTER_POINT_READS).unwrap();
+    assert!(wide > served);
+    for (name, value) in [
+        ("wide", P::Array((0..wide).map(P::I64).collect())),
+        // Overlaps `$wide` in 100 IDs.
+        ("shifted", P::I64Array((wide - 100..3 * wide).collect())),
+        // Overlaps `$wide` in more IDs than point reads serve.
+        ("overlapping", P::I64Array((wide - served - 1..3 * wide).collect())),
+        ("target", P::I64(7)),
+        ("outside", P::I64(5_000)),
+    ] {
+        context.params.make_mut().values.insert(label(name), value);
+    }
+    // The operations of the first source's access, and the IDs it gets.
+    let source = |text: &str| {
+        let plan = r::plan(helix_cypher::compile(text).unwrap(), &context).unwrap();
+        let steps = plan.matches()[&0].sources[0].access.steps();
+        let ops = steps
+            .iter()
+            .map(|step| {
+                format!("{:?}", step.op)
+                    .trim_start_matches("Access { plan: Node(")
+                    .split(|c: char| !c.is_alphanumeric())
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<BTreeSet<_>>();
+        let mut ids = steps
+            .iter()
+            .flat_map(|step| match &step.op {
+                exec::ExecOp::KvRead(exec::KvReadPlan::Get { key }) => vec![key.id()],
+                exec::ExecOp::KvRead(exec::KvReadPlan::MultiGet(batch)) => {
+                    batch.keys().iter().map(|key| key.id()).collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        (ops, ids)
+    };
+    let reads = |ids: Vec<u64>| (BTreeSet::from(["KvRead".to_owned()]), ids);
+    let only = |op: &str| (BTreeSet::from([op.to_owned()]), Vec::new());
+    for (text, expected) in [
+        // One ID beside a wide list reads that one node, in either order,
+        // labelled or not.
+        (
+            "MATCH (n:User) WHERE id(n) IN $wide AND id(n) = $target RETURN n",
+            reads(vec![7]),
+        ),
+        (
+            "MATCH (n:User) WHERE id(n) = $target AND id(n) IN $wide RETURN n",
+            reads(vec![7]),
+        ),
+        (
+            "MATCH (n) WHERE id(n) IN $wide AND id(n) = $target RETURN n",
+            reads(vec![7]),
+        ),
+        // A written list beside a wide one reads the IDs both hold.
+        (
+            "MATCH (n:User) WHERE id(n) IN $wide AND id(n) IN [1, 2, 3, 5000] RETURN n",
+            reads(vec![1, 2, 3]),
+        ),
+        // So does a test nested in a further conjunction.
+        (
+            "MATCH (n:User) WHERE id(n) IN $wide AND (n.x = 1 AND id(n) = $target) RETURN n",
+            reads(vec![7]),
+        ),
+        // Disjoint tests admit no node, so nothing is read.
+        (
+            "MATCH (n:User) WHERE id(n) IN $wide AND id(n) = $outside RETURN n",
+            only("Empty"),
+        ),
+        // Two wide parameters drive when the IDs they share fit one batch ...
+        (
+            "MATCH (n:User) WHERE id(n) IN $wide AND id(n) IN $shifted RETURN n",
+            reads((900..1_000).collect()),
+        ),
+        // ... and otherwise leave the scan to serve them.
+        (
+            "MATCH (n:Tag) WHERE id(n) IN $wide AND id(n) IN $overlapping RETURN n",
+            only("LabelScan"),
+        ),
+    ] {
+        assert_eq!(source(text), expected, "{text}");
+    }
+}
+
 #[test]
 fn later_matches_constrain_the_sources_of_earlier_ones() {
     let mut indexes = catalog::IndexCatalogSnapshot::default()
