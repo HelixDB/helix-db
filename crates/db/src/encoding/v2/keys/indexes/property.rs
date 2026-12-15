@@ -341,6 +341,30 @@ mod tests {
         assert_ne!(hash_property_value("value"), hash_property_value("other"));
     }
 
+    /// Property-name and value hashes are stored in every equality and range
+    /// index key.
+    #[test]
+    fn property_hashes_are_frozen() {
+        assert_eq!(
+            ["Document", "embedding", "tenant", ""].map(hash_property_name),
+            [
+                [0x8e, 0xd1, 0xb9, 0xe7],
+                [0x84, 0xa8, 0x5e, 0x61],
+                [0x85, 0xb6, 0x76, 0x97],
+                [0x23, 0xc5, 0x3d, 0xef],
+            ]
+        );
+        assert_eq!(
+            ["Document", "embedding", "tenant", ""].map(hash_property_value),
+            [
+                [0x6e, 0xed, 0x39, 0xd5, 0x8e, 0xd1, 0xb9, 0xe7],
+                [0xb3, 0x7b, 0xe1, 0xbb, 0x84, 0xa8, 0x5e, 0x61],
+                [0xb2, 0x0d, 0x60, 0xa5, 0x85, 0xb6, 0x76, 0x97],
+                [0x30, 0x40, 0x6e, 0xa5, 0x23, 0xc5, 0x3d, 0xef],
+            ]
+        );
+    }
+
     #[test]
     fn index_prefix_wire_mappings_are_stable() {
         assert_eq!(IndexPrefix::Equality.as_slice(), &[0x00]);

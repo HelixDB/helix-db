@@ -294,6 +294,76 @@ async fn simhash_directory_contracts() {
     db.close().await.unwrap();
 }
 
+/// A window covers every directory row from its lowest order code with node
+/// id 0 through its highest order code with node id `u64::MAX`, and no row
+/// on either side.
+#[tokio::test]
+async fn simhash_directory_window_bounds_are_pinned() {
+    let name = "production-vector-storage-directory-window-bounds";
+    let db = Db::open(name, Arc::new(InMemory::new())).await.unwrap();
+    let keyspace = VectorRowKeyspace::new(name.to_string(), DataScope::LegacyUnscoped);
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    for (order_code, node_id) in [
+        (0x00ff, u64::MAX),
+        (0x0100, 0),
+        (0x0100, u64::MAX),
+        (0x0101, 5),
+        (0x0001_0000_0000, 0),
+        (0x0001_0000_0000, u64::MAX),
+        (0x0001_0000_0001, 0),
+    ] {
+        transaction
+            .put(
+                keyspace.key(VectorKey::SimHashDirectory(VectorSimHashDirectoryKey::new(
+                    keyspace.index_id(),
+                    order_code,
+                    node_id,
+                ))),
+                encode_simhash_directory_marker_v1(),
+            )
+            .unwrap();
+    }
+    transaction.commit().await.unwrap();
+
+    let rows = VectorRows::new(&db, &keyspace);
+    for (min_order_code, max_order_code, expected) in [
+        (
+            0x0100,
+            0x0001_0000_0000,
+            [
+                (0x0100, 0),
+                (0x0100, u64::MAX),
+                (0x0101, 5),
+                (0x0001_0000_0000, 0),
+                (0x0001_0000_0000, u64::MAX),
+            ]
+            .as_slice(),
+        ),
+        (0x0100, 0x0100, [(0x0100, 0), (0x0100, u64::MAX)].as_slice()),
+        (0, 0x00ff, [(0x00ff, u64::MAX)].as_slice()),
+        (
+            0x0001_0000_0001,
+            u64::MAX,
+            [(0x0001_0000_0001, 0)].as_slice(),
+        ),
+        (0x0102, 0xffff_ffff, [].as_slice()),
+        (0x0001_0000_0000, 0x0100, [].as_slice()),
+    ] {
+        let window = rows
+            .simhash_directory_window(min_order_code, max_order_code, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.order_code(), entry.node_id()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            window, expected,
+            "window {min_order_code:#x}..={max_order_code:#x}"
+        );
+    }
+    db.close().await.unwrap();
+}
+
 /// Exercises directory publication inputs, validation modes, backfill, and cleanup.
 #[tokio::test]
 async fn simhash_directory_migration_contracts() {

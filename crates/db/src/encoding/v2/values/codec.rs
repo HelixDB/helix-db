@@ -1071,6 +1071,71 @@ mod tests {
         }
     }
 
+    /// A stored value embeds a partition as the same bytes whose SHA-256 is
+    /// the partition fingerprint in keys. Covers no tenant value, an empty
+    /// one, a short one, a non-ASCII one, and lengths that need the second
+    /// and third length byte.
+    #[test]
+    fn partition_bytes_in_values_and_fingerprints_are_frozen() {
+        let patterned = |len: usize| {
+            Bytes::from(
+                (0..len)
+                    .map(|index| (index % 251) as u8)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for (partition, header, fingerprint) in [
+            (
+                TextPartition::Unpartitioned,
+                [0x01].as_slice(),
+                "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
+            ),
+            (
+                TextPartition::TenantValue(Bytes::new()),
+                [0x02, 0, 0, 0, 0].as_slice(),
+                "395c2f5598a1643a205154c6f4c46ce36895b28e6c35660a95e5c6fd5ef9aeab",
+            ),
+            (
+                TextPartition::TenantValue(Bytes::from_static(b"acme")),
+                [0x02, 0, 0, 0, 4].as_slice(),
+                "471528df1d0afd18a73b1a51f91ed66638720b31aa3307cf5126a7ebcef79299",
+            ),
+            (
+                TextPartition::TenantValue(Bytes::from_static(
+                    "t\u{e9}nant-\u{65e5}\u{672c}".as_bytes(),
+                )),
+                [0x02, 0, 0, 0, 14].as_slice(),
+                "79a6a12107fe764f00a844102e2be251e2b3344985dc60890f3cdb6bbb60b7f5",
+            ),
+            (
+                TextPartition::TenantValue(patterned(300)),
+                [0x02, 0, 0, 0x01, 0x2c].as_slice(),
+                "dc6b17a4bd329125c56417c7c572f42c1480005ef15fbc77d66fd56297b63494",
+            ),
+            (
+                TextPartition::TenantValue(patterned(70_000)),
+                [0x02, 0, 0x01, 0x11, 0x70].as_slice(),
+                "167052fb09e9e113111529181a3b743f9b8a8a16704b77b1348f2155db35dee3",
+            ),
+        ] {
+            let expected = match &partition {
+                TextPartition::Unpartitioned => header.to_vec(),
+                TextPartition::TenantValue(value) => [header, value.as_ref()].concat(),
+            };
+            let mut encoder = ValueEncoder { bytes: Vec::new() };
+            put_partition(&mut encoder, &partition);
+            assert_eq!(encoder.finish().as_ref(), expected);
+            assert_eq!(partition.canonical_bytes().as_ref(), expected);
+            let hex = partition
+                .fingerprint()
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            assert_eq!(hex, fingerprint);
+        }
+    }
+
     #[test]
     fn bounded_primitives_reject_noncanonical_or_unbounded_frames_before_allocation() {
         let mut boolean = ValueDecoder::new(&[INDEX_V2_VALUE_VERSION, 0x01, 0x02]).unwrap();

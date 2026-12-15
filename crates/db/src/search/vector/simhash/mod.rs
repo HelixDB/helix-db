@@ -283,6 +283,37 @@ mod tests {
         assert_eq!(order_code_from_simhash_bits(only_b3_msb), 1u64 << 60);
     }
 
+    /// The order code is the `order_code` field of every item key and
+    /// SimHash directory key, so the code of a given SimHash is stored.
+    #[test]
+    fn order_codes_are_frozen() {
+        for (bits, order_code) in [
+            (0x0123_4567_89ab_cdef_u64, 0x3500_350f_35f0_35ff_u64),
+            (0x1492_4e01_e54f_7a49, 0x2739_5e52_8308_32a7),
+            (0xcb7d_a194_a7f7_1049, 0xe861_82ae_6bae_9e2b),
+            (0xffff_0000_0000_0000, 0x8888_8888_8888_8888),
+            (0x0000_0000_0000_ffff, 0x1111_1111_1111_1111),
+            (0x0000_0000_0000_0011, 0x0000_0000_0001_0001),
+            (0x8000_0000_0000_0001, 0x8000_0000_0000_0001),
+        ] {
+            assert_eq!(order_code_from_simhash_bits(bits), order_code);
+        }
+    }
+
+    /// The seed and width decide every stored SimHash bit, and the version
+    /// names the algorithm that produced them.
+    #[test]
+    fn simhash_seed_version_and_width_are_frozen() {
+        assert_eq!(
+            (
+                CURRENT_SIMHASH_SEED,
+                CURRENT_SIMHASH_ALGORITHM_VERSION,
+                SIMHASH_BITS
+            ),
+            (42, 1, 64)
+        );
+    }
+
     #[test]
     fn simhash_cache_reuses_shared_hasher_per_dimension() {
         let registry = SimHasherRegistry::default();
