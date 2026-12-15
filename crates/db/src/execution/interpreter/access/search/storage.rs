@@ -239,6 +239,11 @@ impl<'db> ExecutionContext<'db> {
     /// The page, split, and batched V2 candidate-state reads all use the same
     /// admitted request view. Query-level overfetch retains only live global
     /// candidates while opening and searching independent splits concurrently.
+    ///
+    /// Searches record one use of their splits per logical search through
+    /// [`Self::search_text_manifest_with_statistics`]; tests call this to
+    /// search a manifest once.
+    #[cfg(test)]
     pub(in crate::execution::interpreter::access::search) async fn search_text_manifest_with_scope(
         &self,
         manifest: &ResolvedTextManifestRoot<'_>,

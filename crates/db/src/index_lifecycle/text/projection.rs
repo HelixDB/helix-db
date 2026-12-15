@@ -75,6 +75,28 @@ pub(super) fn project(
     Ok(TextSourceProjection::Indexed { partition, text })
 }
 
+/// Whether the stored source row `value` of one entity holds a document of
+/// `definition` in `partition`: its label and indexed property match, its
+/// text and tenant are valid, and its tenant selects `partition`.
+///
+/// This is the membership the index converges to once every queued write of
+/// the entity is published, so a search serving published documents keeps
+/// exactly the hits whose entity still belongs to the searched partition. A
+/// row that cannot be decoded is corruption and fails; a decoded row that
+/// fails projection holds no document.
+pub(crate) fn holds_document_in(
+    definition: &ValidatedTextIndexDefinition,
+    value: &[u8],
+    partition: &work::TextPartition,
+    scratch: &mut crate::encoding::v2::values::property::view::Scratch,
+) -> Result<bool, crate::encoding::error::EncodingError> {
+    let properties = super::driver::decode_source(definition, value, scratch)?;
+    Ok(matches!(
+        project(definition, &properties),
+        Ok(TextSourceProjection::Indexed { partition: current, .. }) if current == *partition
+    ))
+}
+
 /// Classifies only definite index absence without validating candidate data.
 pub(super) fn source_candidate<'a>(
     definition: &ValidatedTextIndexDefinition,
@@ -148,5 +170,49 @@ mod tests {
             project(&definition(), &null),
             Err(TextSourceProjectionError::NullTenant)
         );
+    }
+    /// A stored row holds a document in exactly the partition its current
+    /// label, indexed text and tenant select, and a corrupt row fails.
+    #[test]
+    fn stored_rows_hold_a_document_only_in_their_current_partition() {
+        let tenant = |value: &str| {
+            work::TextPartition::try_tenant_value(
+                crate::encoding::v2::values::property::encode_index_partition_value(
+                    &PropertyValue::String(value.to_string()),
+                ),
+            )
+            .unwrap()
+        };
+        let row = |label: &str, tenant: Option<PropertyValue>| {
+            let mut row = vec![
+                Property::string("$label", label),
+                Property::string("body", "alpha"),
+            ];
+            row.extend(tenant.map(|tenant| Property::new("tenant", tenant)));
+            crate::encoding::v2::values::property::encode_properties(&row)
+        };
+        let t0 = || Some(PropertyValue::String("t0".to_string()));
+        let mut scratch = crate::encoding::v2::values::property::view::Scratch::new();
+        let mut holds = |value: &[u8], partition: &work::TextPartition| {
+            holds_document_in(&definition(), value, partition, &mut scratch)
+        };
+        assert!(holds(&row("Document", t0()), &tenant("t0")).unwrap());
+        // Another tenant, label or a tenant that projects to no partition.
+        assert!(!holds(&row("Document", t0()), &tenant("t1")).unwrap());
+        assert!(!holds(&row("Another", t0()), &tenant("t0")).unwrap());
+        assert!(!holds(&row("Document", None), &tenant("t0")).unwrap());
+        assert!(!holds(&row("Document", Some(PropertyValue::Null)), &tenant("t0")).unwrap());
+        assert!(!holds(
+            &crate::encoding::v2::values::property::encode_properties(&[
+                Property::string("$label", "Document"),
+                Property::string("tenant", "t0"),
+            ]),
+            &tenant("t0")
+        )
+        .unwrap());
+        assert!(matches!(
+            holds(b"corrupt", &tenant("t0")),
+            Err(crate::encoding::error::EncodingError::Rkyv(_))
+        ));
     }
 }

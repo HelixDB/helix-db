@@ -36,15 +36,29 @@
 //! cannot match for recall, and the planner cannot tell a small scope from a
 //! large one.
 //!
-//! The rewritten search is the restricted search's answer for a strong read
-//! (the default), and behaves as the index-wide search where the two differ:
+//! The rewritten search is the restricted search's answer at either search
+//! consistency, because the index-wide search returns only elements that
+//! currently belong to the searched partition, which every covering source
+//! contains:
 //!
-//! - a strong read whose top rows are mostly superseded by queued writes can
-//!   return retryable backpressure;
-//! - an eventual read serves entities the index worker has not published as
-//!   last published (see `SearchConsistency::Eventual`), so it can return an
-//!   element that has since left the scope, or fewer than `k` rows when
-//!   published top rows were deleted;
+//! - a strong read (the default) overlays every queued write of the index,
+//!   so the partition it ranks is the current one;
+//! - an eventual read serves the entities the index worker has not
+//!   published, beyond its overlay budget, as last published (see
+//!   `SearchConsistency::Eventual`). The executor drops each hit whose
+//!   element's current record is deleted or holds no document in the
+//!   partition (its label, indexed text or tenant moved it out) and widens
+//!   the search past the dropped hits, so it still returns `k` rows whenever
+//!   `k` current matches rank, in the restricted search's order: score, then
+//!   element ID. Past its suppression limit an eventual index-wide search
+//!   overlays fewer queued writes than the restricted one, so an element
+//!   still in the scope can rank by its published text where the restricted
+//!   search ranks its queued text.
+//!
+//! The two differ only where the restricted search never ranks:
+//!
+//! - a strong read whose top rows are mostly superseded by committed queued
+//!   writes returns retryable backpressure, as the direct search does;
 //! - an empty scope no longer short-circuits to no rows: a query text, `k`
 //!   or tenant value that fails to evaluate, or an index that is not
 //!   searchable, fails as the direct search does.
