@@ -258,3 +258,121 @@ async fn a_write_between_a_variable_and_its_reader_keeps_the_earlier_rows() {
     assert_eq!(response, serde_json::json!({ "r": 6 }));
     db.close().await.expect("fixture closes");
 }
+
+/// `n(var)`/`e(var)` rebuild rows with a fresh path, so a consumer that can
+/// see path history must get what the materialized variable gives it, never
+/// the hops of the traversal that wrote the variable.
+#[tokio::test]
+async fn inlining_never_leaks_the_definition_path_into_a_consumer() {
+    let db = HelixDB::open(HelixDbSource::InMemory {
+        database: "inlined-path-history".to_owned(),
+    })
+    .await
+    .expect("fixture opens");
+    // Nodes 0-2, all with `x = 1`; `L` edges 0→1, 1→0, 1→2.
+    let write = (0..3).fold(batch::write_batch(), |write, id| {
+        write.var_as(
+            &format!("n{id}"),
+            traversal::g().add_n("Node", vec![("x", PropertyInput::from(1_i64))]),
+        )
+    });
+    let write = [(0_u64, 1_u64), (1, 0), (1, 2)]
+        .into_iter()
+        .enumerate()
+        .fold(write, |write, (index, (from, to))| {
+            write.var_as(
+                &format!("e{index}"),
+                traversal::g()
+                    .n(from)
+                    .add_e("L", to, Vec::<(&str, PropertyInput)>::new()),
+            )
+        });
+    db.query(QueryRequest::write(write.returning(Vec::<String>::new())))
+        .await
+        .expect("graph fixture is committed");
+    let two_hops = || traversal::g().n(0_u64).out(Some("L")).out(Some("L"));
+    let out_edges = || traversal::g().n(1_u64).out_e(Some("L"));
+    let nodes = || traversal::g().n(NodeRef::var("v"));
+    let edges = || traversal::g().e(helix_ast::graph::EdgeRef::var("v"));
+    let l = || Some("L");
+    // What `path()` gives a row `n(v)` rebuilt: the node alone.
+    let row = |id: u64| serde_json::json!({ "bindings": {}, "current": { "node": id }, "path": [{ "node": id }] });
+    let fresh_paths = serde_json::json!([row(0), row(2)]);
+    for ([inlinable, materialized], expected) in [
+        (
+            batches(two_hops(), nodes().simple_path().count()),
+            serde_json::json!(2),
+        ),
+        (batches(two_hops(), nodes().path()), fresh_paths.clone()),
+        (
+            batches(out_edges(), edges().other_n().id()),
+            serde_json::json!([1, 0, 1, 2]),
+        ),
+        (
+            batches(
+                two_hops(),
+                nodes()
+                    .repeat(
+                        traversal::RepeatConfig::new(traversal::sub().out(l()).simple_path())
+                            .times(1),
+                    )
+                    .count(),
+            ),
+            serde_json::json!(1),
+        ),
+        (
+            batches(
+                two_hops(),
+                nodes().union(vec![
+                    traversal::sub().path(),
+                    traversal::sub().out(l()).simple_path(),
+                ]),
+            ),
+            serde_json::json!([row(0), { "$id": 1 }, row(2)]),
+        ),
+        (
+            batches(two_hops(), nodes().optional(traversal::sub().path())),
+            fresh_paths.clone(),
+        ),
+        (
+            batches(
+                two_hops(),
+                nodes().choose(
+                    Predicate::eq("x", 1_i64),
+                    traversal::sub().simple_path().path(),
+                    None,
+                ),
+            ),
+            fresh_paths.clone(),
+        ),
+        // History-blind consumers inline and still match.
+        (
+            batches(two_hops(), nodes().out(l()).id()),
+            serde_json::json!([1]),
+        ),
+        (batches(two_hops(), nodes().count()), serde_json::json!(2)),
+        (
+            batches(out_edges(), edges().in_n().id()),
+            serde_json::json!([1, 1]),
+        ),
+    ] {
+        let label = format!("{:?}", inlinable.entries()[1]);
+        let inlinable = run(&db, inlinable).await;
+        let materialized = run(&db, materialized).await;
+        assert_eq!(inlinable["r"], materialized["r"], "{label}");
+        assert_eq!(inlinable["r"], expected, "{label}");
+    }
+    db.close().await.expect("fixture closes");
+}
+
+/// `v = definition; r = consumer` returning `r`, which may inline `v`, and
+/// the same batch also returning `v`, which keeps it materialized.
+fn batches<D: traversal::TraversalState, C: traversal::TraversalState>(
+    definition: traversal::Traversal<D>,
+    consumer: traversal::Traversal<C>,
+) -> [ReadBatch; 2] {
+    let read = batch::read_batch()
+        .var_as("v", definition)
+        .var_as("r", consumer);
+    [read.clone().returning(["r"]), read.returning(["r", "v"])]
+}
