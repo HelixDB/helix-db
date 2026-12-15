@@ -141,12 +141,11 @@ impl<'db> ExecutionContext<'db> {
             }
         };
 
+        let requested =
+            crate::index_lifecycle::ValidatedVectorIndexDefinition::try_from_runtime(&definition)?;
         let pending = self
             .pending_selection(
-                &crate::index_lifecycle::ValidatedVectorIndexDefinition::try_from_runtime(
-                    &definition,
-                )?
-                .identity(),
+                &requested.identity(),
                 crate::encoding::v2::values::indexes::operation_queue::QueueFamily::Vector,
             )
             .await?;
@@ -155,6 +154,7 @@ impl<'db> ExecutionContext<'db> {
             D => (
                 self.overlaid_vector_results::<D>(
                     &definition,
+                    &requested,
                     tenant_value.as_ref(),
                     &query,
                     k,
@@ -201,6 +201,7 @@ impl<'db> ExecutionContext<'db> {
     async fn overlaid_vector_results<D: crate::search::vector::Distance>(
         &self,
         definition: &crate::config::VectorIndexDefinition,
+        requested: &crate::index_lifecycle::ValidatedVectorIndexDefinition,
         tenant_value: Option<&crate::encoding::property::property_value::PropertyValue>,
         query: &[f32],
         k: usize,
@@ -208,7 +209,7 @@ impl<'db> ExecutionContext<'db> {
         pending: Option<super::pending::PendingSelection>,
     ) -> Result<Vec<crate::search::vector::SearchResult>> {
         let generation = self
-            .managed_vector_generation::<D>(definition, tenant_value)
+            .managed_vector_generation::<D>(requested, tenant_value)
             .await?;
         let Some(mut pending) = pending else {
             return match candidates {

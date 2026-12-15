@@ -6,7 +6,7 @@
 //! ownership while the replacement repository is being installed.
 
 use super::*;
-use crate::config::{TextIndexDefinition, VectorIndexDefinition};
+use crate::config::TextIndexDefinition;
 use crate::encoding::v2::values::property::encode_index_partition_value;
 use crate::error::{IndexFamily, IndexLifecycleUnavailableReason};
 use crate::index_lifecycle::work::{TextPartition, VectorTenantPartition};
@@ -129,10 +129,9 @@ impl<'db> ExecutionContext<'db> {
     /// empty results; reads never allocate a mapping.
     pub(super) async fn managed_vector_generation<D: Distance>(
         &self,
-        definition: &VectorIndexDefinition,
+        requested: &ValidatedVectorIndexDefinition,
         tenant_value: Option<&DbPropertyValue>,
     ) -> Result<VectorSearchAuthority<ResolvedVectorGenerationHandle>> {
-        let requested = ValidatedVectorIndexDefinition::try_from_runtime(definition)?;
         let partition = match (requested.tenant_property(), tenant_value) {
             (None, None) => RequestedVectorPartition::Unpartitioned,
             (Some(_), Some(value)) => match crate::search::text::normalize_tenant_value(value) {
@@ -155,7 +154,7 @@ impl<'db> ExecutionContext<'db> {
                 self,
                 &active_write.txn,
                 self.tenant_scope,
-                &requested,
+                requested,
                 partition,
             )
             .await;
@@ -165,7 +164,7 @@ impl<'db> ExecutionContext<'db> {
                 self,
                 view,
                 self.tenant_scope,
-                &requested,
+                requested,
                 partition,
             )
             .await;
@@ -178,7 +177,7 @@ impl<'db> ExecutionContext<'db> {
                             self,
                             reader.as_ref(),
                             self.tenant_scope,
-                            &requested,
+                            requested,
                             partition,
                         )
                         .await
@@ -188,7 +187,7 @@ impl<'db> ExecutionContext<'db> {
                             self,
                             writer.db(),
                             self.tenant_scope,
-                            &requested,
+                            requested,
                             partition,
                         )
                         .await
@@ -414,7 +413,7 @@ mod tests {
     use slatedb::IsolationLevel;
 
     use super::*;
-    use crate::config::TextAnalyzerKind;
+    use crate::config::{TextAnalyzerKind, VectorIndexDefinition};
     use crate::encoding::v2::keys::scope::DataScope;
     use crate::encoding::v2::keys::ManagedIndexKey;
     use crate::encoding::v2::keys::ScopedKey;
@@ -588,7 +587,8 @@ mod tests {
         assert!(matches!(
             direct_writer
                 .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &vector, None,
+                    &validated_vector,
+                    None,
                 )
                 .await
                 .unwrap(),
@@ -606,7 +606,8 @@ mod tests {
         assert!(matches!(
             transaction
                 .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &vector, None,
+                    &validated_vector,
+                    None,
                 )
                 .await
                 .unwrap(),
@@ -625,7 +626,7 @@ mod tests {
         assert!(matches!(
             direct_writer
                 .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &vector,
+                    &validated_vector,
                     Some(&unexpected_tenant),
                 )
                 .await,
@@ -648,7 +649,8 @@ mod tests {
         assert!(matches!(
             direct_reader
                 .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &vector, None,
+                    &validated_vector,
+                    None,
                 )
                 .await
                 .unwrap(),
@@ -697,7 +699,7 @@ mod tests {
         context.enable_request_read_view().await.unwrap();
         let resolved = context
             .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                &runtime,
+                &canonical,
                 Some(&tenant_value),
             )
             .await
@@ -709,7 +711,7 @@ mod tests {
 
         let absent = context
             .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                &runtime,
+                &canonical,
                 Some(&DbPropertyValue::String("missing".to_string())),
             )
             .await
@@ -728,7 +730,7 @@ mod tests {
         assert!(matches!(
             context
                 .managed_vector_generation::<crate::search::vector::distance::Euclidean>(
-                    &runtime,
+                    &canonical,
                     Some(&tenant_value),
                 )
                 .await,
@@ -739,7 +741,7 @@ mod tests {
         assert!(matches!(
             context
                 .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &conflicting,
+                    &ValidatedVectorIndexDefinition::try_from_runtime(&conflicting).unwrap(),
                     Some(&tenant_value),
                 )
                 .await,
@@ -771,7 +773,7 @@ mod tests {
         assert!(matches!(
             stable
                 .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &runtime, None,
+                    &canonical, None,
                 )
                 .await
                 .unwrap(),
@@ -798,7 +800,7 @@ mod tests {
         assert!(matches!(
             stable
                 .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &runtime, None,
+                    &canonical, None,
                 )
                 .await
                 .unwrap(),
@@ -808,7 +810,7 @@ mod tests {
         assert!(matches!(
             current
                 .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &runtime, None,
+                    &canonical, None,
                 )
                 .await,
             Err(HelixDbError::IndexLifecycleUnavailable {
@@ -919,7 +921,7 @@ mod tests {
         assert!(matches!(
             missing_context
                 .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &runtime,
+                    &canonical,
                     Some(&DbPropertyValue::Null),
                 )
                 .await,
@@ -946,7 +948,7 @@ mod tests {
         assert!(matches!(
             context
                 .managed_vector_generation::<crate::search::vector::distance::Cosine>(
-                    &runtime,
+                    &canonical,
                     Some(&DbPropertyValue::Null),
                 )
                 .await
