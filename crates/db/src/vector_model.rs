@@ -5,6 +5,8 @@
 //! depending on `search`. `crate::search::vector` re-exports each of them
 //! under its public path.
 
+mod dimension;
 mod metric;
 
+pub use dimension::{VectorDimension, VectorDimensionError, VectorDimensionMismatch};
 pub use metric::VectorDistanceMetric;
