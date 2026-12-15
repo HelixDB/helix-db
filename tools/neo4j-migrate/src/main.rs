@@ -218,13 +218,20 @@ async fn main() -> anyhow::Result<ExitCode> {
                 stats::spawn_reporter(stats.clone(), phase.clone(), Duration::from_secs(10));
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
             tokio::spawn(async move {
-                let mut term =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                        .expect("installing the SIGTERM handler");
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = term.recv() => {}
+                #[cfg(unix)]
+                {
+                    use tokio::signal::unix::{signal, SignalKind};
+
+                    let mut term =
+                        signal(SignalKind::terminate()).expect("installing the SIGTERM handler");
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = term.recv() => {}
+                    }
                 }
+                #[cfg(not(unix))]
+                let _ = tokio::signal::ctrl_c().await;
+
                 tracing::info!("stop requested; finishing the current batch");
                 let _ = stop_tx.send(true);
             });
