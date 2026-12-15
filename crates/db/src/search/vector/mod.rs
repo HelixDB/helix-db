@@ -218,7 +218,7 @@ impl VectorIndexConfig {
             m,
             m0: m * 2,
             ef_construction: 200,
-            ml: default_ml_for_m(m),
+            ml: parameters::default_ml_for_m(m),
             simhash_threshold,
             // Paper uses ρ=0.8 for NVMe. Lower default (0.3) reduces S3 GETs;
             // adaptive_sampling_ratio() dynamically boosts when frontier is promising.
@@ -231,7 +231,7 @@ impl VectorIndexConfig {
     /// Set HNSW M parameter
     pub(crate) fn with_m(mut self, m: usize) -> Self {
         self.m = m;
-        self.ml = default_ml_for_m(m);
+        self.ml = parameters::default_ml_for_m(m);
         self
     }
 
@@ -595,12 +595,6 @@ pub(crate) struct SearchStats {
 
 const DEFAULT_HNSW_M: usize = 16;
 
-#[inline]
-pub(crate) fn default_ml_for_m(m: usize) -> f32 {
-    let effective_m = m.max(2) as f32;
-    1.0 / effective_m.ln()
-}
-
 // =============================================================================
 // Layer Selection
 // =============================================================================
@@ -631,7 +625,7 @@ fn select_layer_from_uniform(ml: f32, uniform: f32) -> u16 {
     let ml = if ml.is_finite() && ml > 0.0 {
         ml
     } else {
-        default_ml_for_m(DEFAULT_HNSW_M)
+        parameters::default_ml_for_m(DEFAULT_HNSW_M)
     };
 
     let uniform = if uniform.is_finite() {
@@ -795,7 +789,7 @@ mod tests {
     #[test]
     fn test_config_builder_with_m_rederives_ml() {
         let config = VectorIndexConfig::new("test_idx", "embedding", 128).with_m(32);
-        assert!((config.ml - default_ml_for_m(32)).abs() < 1e-6);
+        assert!((config.ml - parameters::default_ml_for_m(32)).abs() < 1e-6);
     }
 
     #[test]
@@ -1022,7 +1016,7 @@ mod tests {
     fn test_layer_selection() {
         use rand::rngs::StdRng;
 
-        let ml = default_ml_for_m(16);
+        let ml = parameters::default_ml_for_m(16);
         let mut rng = StdRng::seed_from_u64(42);
 
         // Generate 1000 layers and check distribution
@@ -1138,7 +1132,7 @@ mod tests {
 
     #[test]
     fn test_layer_selection_handles_zero_uniform() {
-        let ml = default_ml_for_m(16);
+        let ml = parameters::default_ml_for_m(16);
         let layer = select_layer_from_uniform(ml, 0.0);
         assert!(layer <= MAX_SELECTED_LAYER);
         assert_ne!(layer, u16::MAX);

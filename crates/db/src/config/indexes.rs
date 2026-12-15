@@ -73,12 +73,6 @@ fn scoped_property_key_from_storage(property: &str) -> Option<catalog::ScopedPro
     catalog::ScopedPropertyKey::try_new(label, property)
 }
 
-#[inline]
-fn default_ml_for_m(m: usize) -> f32 {
-    let effective_m = m.max(2) as f32;
-    1.0 / effective_m.ln()
-}
-
 /// Vector index element type
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VectorElementType {
@@ -380,7 +374,7 @@ impl VectorIndexDefinition {
                 .map_err(|error| ConfigError::new(error.to_string()))?,
             ef_construction: parameters::ConstructionBeamWidth::try_new(200, m)
                 .map_err(|error| ConfigError::new(error.to_string()))?,
-            ml: parameters::LayerMultiplier::try_new(default_ml_for_m(m.get()))
+            ml: parameters::LayerMultiplier::try_new(parameters::default_ml_for_m(m.get()))
                 .map_err(|error| ConfigError::new(error.to_string()))?,
             simhash_threshold: parameters::CollisionThreshold::try_new(
                 parameters::DEFAULT_SIMHASH_COLLISION_THRESHOLD,
@@ -407,7 +401,7 @@ impl VectorIndexDefinition {
         self.m = m;
         self.m0 = m0;
         self.ef_construction = ef_construction;
-        self.ml = parameters::LayerMultiplier::try_new(default_ml_for_m(m.get()))
+        self.ml = parameters::LayerMultiplier::try_new(parameters::default_ml_for_m(m.get()))
             .map_err(|error| ConfigError::new(error.to_string()))?;
         Ok(self)
     }

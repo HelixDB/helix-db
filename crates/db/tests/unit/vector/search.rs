@@ -1088,7 +1088,8 @@ async fn policy_fixture_index<D: Distance + 'static>(db: &Db, name: &str) -> Vec
         .await
         .unwrap();
     txn.commit().await.unwrap();
-    let ml = crate::search::vector::default_ml_for_m(crate::search::vector::DEFAULT_HNSW_M);
+    let ml =
+        crate::vector_model::parameters::default_ml_for_m(crate::search::vector::DEFAULT_HNSW_M);
     let node_ids = (1..=POLICY_FIXTURE_NODES).collect::<Vec<_>>();
     for chunk in node_ids.chunks(50) {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
