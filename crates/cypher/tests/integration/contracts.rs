@@ -1404,12 +1404,19 @@ fn id_conjunctions_read_the_ids_every_test_admits() {
             .collect::<BTreeSet<_>>();
         let mut ids = steps
             .iter()
-            .flat_map(|step| match &step.op {
-                exec::ExecOp::KvRead(exec::KvReadPlan::Get { key }) => vec![key.id()],
-                exec::ExecOp::KvRead(exec::KvReadPlan::MultiGet(batch)) => {
-                    batch.keys().iter().map(|key| key.id()).collect()
+            .flat_map(|step| {
+                let exec::ExecOp::KvRead(read) = &step.op else {
+                    return Vec::new();
+                };
+                match read {
+                    exec::KvReadPlan::Get { key } => vec![key.id()],
+                    exec::KvReadPlan::MultiGet(batch) => {
+                        batch.keys().iter().map(|key| key.id()).collect()
+                    }
+                    exec::KvReadPlan::RangeScan { .. } | exec::KvReadPlan::PrefixScan { .. } => {
+                        Vec::new()
+                    }
                 }
-                _ => Vec::new(),
             })
             .collect::<Vec<_>>();
         ids.sort_unstable();
