@@ -30,6 +30,9 @@ use roaring::RoaringTreemap;
 use slatedb::DbTransaction;
 
 use crate::config::{TextElementType, VectorElementType};
+use crate::encoding::indexes::component_hash::{
+    hash_index_component, hash_property_value_component,
+};
 #[cfg(any(
     test,
     feature = "index-lifecycle-testing",
@@ -167,101 +170,6 @@ const fn text_metadata_element(element_type: TextElementType) -> TextMetadataEle
         TextElementType::Node => TextMetadataElement::Node,
         TextElementType::Edge => TextMetadataElement::Edge,
     }
-}
-
-pub(crate) fn hash_index_component(value: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    // Persisted index names are a storage-format contract. `DefaultHasher`
-    // currently delegates to SipHash-1-3 with zero keys, but the standard
-    // library does not promise that implementation forever. Pin the algorithm
-    // and keys explicitly so compiler upgrades cannot silently rename indexes.
-    let mut hasher = siphasher::sip::SipHasher13::new_with_keys(0, 0);
-    value.hash(&mut hasher);
-    hasher.finish()
-}
-
-pub(crate) fn hash_property_value_component(value: &PropertyValue) -> u64 {
-    use std::hash::{Hash, Hasher};
-
-    // This value is embedded in persisted tenant-scoped text/vector index
-    // names. Keep it byte-for-byte compatible with the legacy DefaultHasher
-    // output while making the algorithm an explicit storage-format contract.
-    let mut hasher = siphasher::sip::SipHasher13::new_with_keys(0, 0);
-    match value {
-        PropertyValue::Null => {
-            0u8.hash(&mut hasher);
-        }
-        PropertyValue::Bool(v) => {
-            1u8.hash(&mut hasher);
-            v.hash(&mut hasher);
-        }
-        PropertyValue::I64(v) => {
-            2u8.hash(&mut hasher);
-            v.hash(&mut hasher);
-        }
-        PropertyValue::DateTime(v) => {
-            11u8.hash(&mut hasher);
-            v.hash(&mut hasher);
-        }
-        PropertyValue::F64(v) => {
-            3u8.hash(&mut hasher);
-            v.to_bits().hash(&mut hasher);
-        }
-        PropertyValue::F32(v) => {
-            4u8.hash(&mut hasher);
-            v.to_bits().hash(&mut hasher);
-        }
-        PropertyValue::String(v) => {
-            5u8.hash(&mut hasher);
-            v.hash(&mut hasher);
-        }
-        PropertyValue::Bytes(v) => {
-            6u8.hash(&mut hasher);
-            v.hash(&mut hasher);
-        }
-        PropertyValue::I64Array(v) => {
-            7u8.hash(&mut hasher);
-            v.hash(&mut hasher);
-        }
-        PropertyValue::F64Array(v) => {
-            8u8.hash(&mut hasher);
-            for item in v {
-                item.to_bits().hash(&mut hasher);
-            }
-        }
-        PropertyValue::F32Array(v) => {
-            9u8.hash(&mut hasher);
-            for item in v {
-                item.to_bits().hash(&mut hasher);
-            }
-        }
-        PropertyValue::StringArray(v) => {
-            10u8.hash(&mut hasher);
-            v.hash(&mut hasher);
-        }
-        PropertyValue::Array(v) => {
-            12u8.hash(&mut hasher);
-            for item in v {
-                hash_property_value_component(item).hash(&mut hasher);
-            }
-        }
-        // Exactly the generic array of the same datetimes, the form such a
-        // list had before it had its own variant, so its index names stay.
-        PropertyValue::DateTimeArray(v) => {
-            12u8.hash(&mut hasher);
-            for item in v {
-                hash_property_value_component(&PropertyValue::DateTime(*item)).hash(&mut hasher);
-            }
-        }
-        PropertyValue::Object(v) => {
-            13u8.hash(&mut hasher);
-            for (key, item) in v {
-                key.hash(&mut hasher);
-                hash_property_value_component(item).hash(&mut hasher);
-            }
-        }
-    }
-    hasher.finish()
 }
 
 /// Decode a RoaringTreemap from bytes
@@ -1379,97 +1287,6 @@ mod tests {
         assert!(decode_roaring_treemap(b"not a bitmap").is_err());
     }
 
-    /// A tenant-scoped index name embeds the hash of its tenant value, so the
-    /// hash of every value variant is stored. Also pins the hash of a label
-    /// or property name inside those names.
-    #[test]
-    fn index_name_component_hashes_are_frozen() {
-        assert_eq!(
-            ["Document", "embedding", "tenant", ""].map(hash_index_component),
-            [
-                0x6eed_39d5_8ed1_b9e7,
-                0xb37b_e1bb_84a8_5e61,
-                0xb20d_60a5_85b6_7697,
-                0x3040_6ea5_23c5_3def,
-            ]
-        );
-        let values = [
-            PropertyValue::Null,
-            PropertyValue::Bool(true),
-            PropertyValue::I64(-7),
-            PropertyValue::DateTime(-7),
-            PropertyValue::F64(1.5),
-            PropertyValue::F32(1.5),
-            PropertyValue::String("acme".to_string()),
-            PropertyValue::Bytes(vec![0, 1, 255]),
-            PropertyValue::I64Array(vec![-1, 7]),
-            PropertyValue::F64Array(vec![-0.0, 1.5]),
-            PropertyValue::F32Array(vec![-0.0, 1.5]),
-            PropertyValue::StringArray(vec!["a".to_string(), "bc".to_string()]),
-            PropertyValue::Array(vec![PropertyValue::Null, PropertyValue::I64(1)]),
-            PropertyValue::DateTimeArray(vec![-1, 7]),
-            PropertyValue::Object(
-                [
-                    ("a".to_string(), PropertyValue::Bool(false)),
-                    ("b".to_string(), PropertyValue::String("x".to_string())),
-                ]
-                .into_iter()
-                .collect(),
-            ),
-        ];
-        assert_eq!(
-            values
-                .iter()
-                .map(|value| format!("{:#018x}", hash_property_value_component(value)))
-                .collect::<Vec<_>>(),
-            [
-                "0x68a914128e01e473",
-                "0x4bf43d25556ce9c0",
-                "0x06878f6ecb54071a",
-                "0x15e8bdb344a6381a",
-                "0xa113a0edeac85136",
-                "0x3c7afadc0bb6fdd2",
-                "0x2501cdcfce0da113",
-                "0xb599ea15f0ec7159",
-                "0x0bd976b47d93a1a6",
-                "0xb1960e16d9ed781f",
-                "0x53bf9ff5fb31a404",
-                "0x85a298763dc73c2c",
-                "0x233102745542f343",
-                "0xf3c8965d0e9d4a35",
-                "0x06213ebc90656e9f",
-            ]
-        );
-    }
-
-    #[test]
-    fn property_value_hash_distinguishes_variant_types() {
-        assert_ne!(
-            hash_property_value_component(&PropertyValue::Bool(true)),
-            hash_property_value_component(&PropertyValue::I64(1))
-        );
-        assert_ne!(
-            hash_property_value_component(&PropertyValue::F64(1.0)),
-            hash_property_value_component(&PropertyValue::F32(1.0))
-        );
-    }
-
-    /// Tenant-scoped index names embed this hash. A typed datetime list names
-    /// the same index as the generic array of datetimes it used to be stored as.
-    #[test]
-    fn property_value_hash_of_a_datetime_list_is_its_generic_array_hash() {
-        assert_eq!(
-            hash_property_value_component(&PropertyValue::DateTimeArray(vec![-1, 7])),
-            hash_property_value_component(&PropertyValue::Array(vec![
-                PropertyValue::DateTime(-1),
-                PropertyValue::DateTime(7),
-            ]))
-        );
-        assert_ne!(
-            hash_property_value_component(&PropertyValue::DateTimeArray(vec![-1, 7])),
-            hash_property_value_component(&PropertyValue::I64Array(vec![-1, 7]))
-        );
-    }
     #[tokio::test]
     async fn node_equality_index_is_tenant_scoped_and_reports_malformed_bitmaps() {
         let db = crate::HelixDB::open(crate::HelixDbSource::InMemory {

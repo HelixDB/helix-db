@@ -18,6 +18,7 @@ use bytes::BufMut;
 #[cfg(test)]
 use crate::encoding::keys::KeyPrefix;
 
+use super::component_hash::hash_index_component;
 use super::prefix::IndexPrefix;
 
 pub type PropertyHash = [u8; 4];
@@ -28,22 +29,16 @@ pub(crate) const NODE_ID_MAX_LEN: usize = core::mem::size_of::<NodeId>();
 pub(crate) const PROPERTY_HASH_MAX_LEN: usize = core::mem::size_of::<PropertyHash>();
 pub(crate) const VALUE_HASH_MAX_LEN: usize = core::mem::size_of::<ValueHash>();
 
+/// Hash a property name to the low four bytes of its component hash
 #[inline]
 pub(crate) fn hash_property_name(name: &str) -> [u8; 4] {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = siphasher::sip::SipHasher13::new_with_keys(0, 0);
-    name.hash(&mut hasher);
-    let hash = hasher.finish();
-    (hash as u32).to_be_bytes()
+    (hash_index_component(name) as u32).to_be_bytes()
 }
 
 /// Hash a property value to an 8-byte value
 #[inline]
 pub(crate) fn hash_property_value(value: &str) -> [u8; 8] {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = siphasher::sip::SipHasher13::new_with_keys(0, 0);
-    value.hash(&mut hasher);
-    hasher.finish().to_be_bytes()
+    hash_index_component(value).to_be_bytes()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

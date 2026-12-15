@@ -11,6 +11,9 @@ use roaring::RoaringTreemap;
 use slatedb::{DbReadOps, DbTransaction};
 
 use crate::config::TextElementType;
+use crate::encoding::indexes::component_hash::{
+    hash_index_component, hash_property_value_component,
+};
 use crate::encoding::indexes::equality::{
     EdgeDirection as EdgeEqualityDirection, EdgeEqualityIndexKey, EqualityIndexKey,
 };
@@ -43,10 +46,10 @@ pub(crate) fn text_tenant_index_name(
     tenant_property: &str,
     tenant_value: &PropertyValue,
 ) -> String {
-    let label_hash = super::hash_index_component(label);
-    let prop_hash = super::hash_index_component(property);
-    let tenant_prop_hash = super::hash_index_component(tenant_property);
-    let tenant_value_hash = super::hash_property_value_component(tenant_value);
+    let label_hash = hash_index_component(label);
+    let prop_hash = hash_index_component(property);
+    let tenant_prop_hash = hash_index_component(tenant_property);
+    let tenant_value_hash = hash_property_value_component(tenant_value);
     let prefix = match element_type {
         TextElementType::Node => 'n',
         TextElementType::Edge => 'e',
