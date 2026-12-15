@@ -261,9 +261,11 @@ small_connection_limits=01010000000000000007030100000003446f6300000009656d626564
     }
 
     /// A stored record whose layer-0 connections or construction beam are
-    /// below `m` still decodes.
+    /// below `m` is refused with the name of the setting. No release wrote
+    /// one: records are written from runtime definitions, whose builders
+    /// refuse the same values.
     #[test]
-    fn vector_records_with_dependent_limits_below_m_decode() {
+    fn vector_records_with_dependent_limits_below_m_are_rejected() {
         let definition = ValidatedVectorIndexDefinition::try_new(
             IndexElementKind::Node,
             "Doc",
@@ -304,23 +306,45 @@ small_connection_limits=01010000000000000007030100000003446f6300000009656d626564
             .windows(limits.len())
             .position(|window| window == limits)
             .unwrap();
-        for (m0, ef_construction) in [(11_u8, 150_u8), (30, 11), (1, 1)] {
+        let patched = |m0: u8, ef_construction: u8| {
             let mut stored = encoded.to_vec();
             stored[offset + 7] = m0;
             stored[offset + 11] = ef_construction;
-            let record = decode_index_record(&stored).unwrap();
-            let ValidatedDynamicIndexDefinition::Vector(definition) = record.definition() else {
-                panic!("a vector record decodes to a vector definition");
-            };
+            decode_index_record(&stored)
+        };
+        for (m0, ef_construction, message) in [
+            (11, 150, "invalid V2 vector setting m0: must be at least m"),
+            (
+                30,
+                11,
+                "invalid V2 vector setting ef_construction: must be at least m",
+            ),
+            (1, 1, "invalid V2 vector setting m0: must be at least m"),
+            (0, 150, "invalid V2 vector setting m0: must be non-zero"),
+            (
+                30,
+                0,
+                "invalid V2 vector setting ef_construction: must be non-zero",
+            ),
+        ] {
             assert_eq!(
-                (
-                    definition.m(),
-                    definition.m0(),
-                    definition.ef_construction()
-                ),
-                (12, u32::from(m0), u32::from(ef_construction))
+                patched(m0, ef_construction).unwrap_err().to_string(),
+                message
             );
         }
+
+        let record = patched(12, 12).unwrap();
+        let ValidatedDynamicIndexDefinition::Vector(definition) = record.definition() else {
+            panic!("a vector record decodes to a vector definition");
+        };
+        assert_eq!(
+            (
+                definition.m(),
+                definition.m0(),
+                definition.ef_construction()
+            ),
+            (12, 12, 12)
+        );
     }
 
     #[test]

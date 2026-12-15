@@ -1,7 +1,7 @@
 //! Valid-by-construction logical records for the V2 index namespace.
 
 use std::fmt;
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::NonZeroU64;
 
 use helix_grep::gram;
 use uuid::Uuid;
@@ -11,9 +11,9 @@ use crate::config::{
     TextIndexDefinition, VectorElementType, VectorIndexDefinition,
 };
 use crate::encoding::v2::values::indexes::vector as vector_values;
-use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS;
+use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BIT_WIDTH;
 use crate::search::vector::distance::{self, Distance};
-use crate::vector_model::VectorDistanceMetric;
+use crate::vector_model::{parameters, VectorDimension, VectorDistanceMetric};
 
 /// Maximum UTF-8 byte length of an index label, property, or tenant property.
 pub const INDEX_COMPONENT_MAX_LEN: usize = u16::MAX as usize;
@@ -574,23 +574,64 @@ pub enum VectorRoutingLayoutV2 {
 }
 
 /// Strict canonical V2 vector-index definition.
+///
+/// The settings are held in the parameter types of the runtime
+/// [`VectorIndexDefinition`], so the settings of every stored definition are
+/// settings the runtime accepts: `m0` and `ef_construction` are at least
+/// `m`, and each number is inside its parameter's range.
+///
+/// [`Self::try_new`] is the only constructor and takes each count as a
+/// `u32`, the width the record stores, so the accessors return that width
+/// without loss.
+///
+/// ```
+/// use db::index_lifecycle::{IndexElementKind, ValidatedVectorIndexDefinition};
+/// use db::search::vector::VectorDistanceMetric;
+///
+/// let definition = |m, m0, ef_construction| {
+///     ValidatedVectorIndexDefinition::try_new(
+///         IndexElementKind::Node,
+///         "Doc",
+///         "embedding",
+///         None::<&str>,
+///         3,
+///         VectorDistanceMetric::Cosine,
+///         m,
+///         m0,
+///         ef_construction,
+///         0.5,
+///         43,
+///         0.8,
+///         true,
+///         0.1,
+///     )
+/// };
+/// let stored = definition(4, 8, 12)?;
+/// let runtime = stored.to_runtime();
+/// assert_eq!((runtime.m(), runtime.m0(), runtime.ef_construction()), (4, 8, 12));
+/// assert_eq!(ValidatedVectorIndexDefinition::try_from_runtime(&runtime)?, stored);
+///
+/// assert!(definition(16, 15, 200).is_err());
+/// assert!(definition(16, 32, 15).is_err());
+/// # Ok::<(), db::index_lifecycle::IndexV2ModelError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidatedVectorIndexDefinition {
     element_kind: IndexElementKind,
     label: IndexComponent,
     property: IndexComponent,
     tenant_property: Option<IndexComponent>,
-    dimension: NonZeroU32,
+    dimension: VectorDimension,
     metric: VectorDistanceMetric,
     codec: vector_values::ActiveVectorCodec,
-    m: NonZeroU32,
-    m0: NonZeroU32,
-    ef_construction: NonZeroU32,
-    ml: f32,
-    simhash_threshold: u32,
-    sampling_ratio: f32,
+    m: parameters::Connections,
+    m0: parameters::Layer0Connections,
+    ef_construction: parameters::ConstructionBeamWidth,
+    ml: parameters::LayerMultiplier,
+    simhash_threshold: parameters::CollisionThreshold,
+    sampling_ratio: parameters::UnitInterval,
     adaptive_enabled: bool,
-    adaptive_failure_probability: f32,
+    adaptive_failure_probability: parameters::FailureProbability,
 }
 
 // Every floating-point field is finite by construction, so structural equality
@@ -637,7 +678,14 @@ impl ValidatedVectorIndexDefinition {
         )
     }
 
-    /// Constructs a strict f32 V2 vector definition.
+    /// Constructs a strict f32 V2 vector definition from the numbers a record
+    /// stores.
+    ///
+    /// Every setting must satisfy its runtime parameter type: counts are
+    /// non-zero, `m0` and `ef_construction` are at least `m`, `ml` is finite
+    /// and positive, the SimHash threshold is at most the SimHash width and
+    /// the sampling ratio is within `[0, 1]`. The failure probability is
+    /// further limited to `[1e-6, 0.999999]`.
     #[allow(clippy::too_many_arguments)]
     pub fn try_new(
         element_kind: IndexElementKind,
@@ -655,50 +703,68 @@ impl ValidatedVectorIndexDefinition {
         adaptive_enabled: bool,
         adaptive_failure_probability: f32,
     ) -> Result<Self, IndexV2ModelError> {
-        let dimension =
-            NonZeroU32::new(dimension).ok_or(IndexV2ModelError::InvalidVectorSetting {
+        let dimension = VectorDimension::try_new(dimension as usize).map_err(|_| {
+            IndexV2ModelError::InvalidVectorSetting {
                 field: "dimension",
                 reason: "must be non-zero",
-            })?;
-        let m = NonZeroU32::new(m).ok_or(IndexV2ModelError::InvalidVectorSetting {
-            field: "m",
-            reason: "must be non-zero",
+            }
         })?;
-        let m0 = NonZeroU32::new(m0).ok_or(IndexV2ModelError::InvalidVectorSetting {
-            field: "m0",
-            reason: "must be non-zero",
+        let m = parameters::Connections::try_new(m as usize).map_err(|_| {
+            IndexV2ModelError::InvalidVectorSetting {
+                field: "m",
+                reason: "must be non-zero",
+            }
+        })?;
+        let m0 = parameters::Layer0Connections::try_new(m0 as usize, m).map_err(|error| {
+            IndexV2ModelError::InvalidVectorSetting {
+                field: "m0",
+                reason: if matches!(error, parameters::VectorParameterError::Zero { .. }) {
+                    "must be non-zero"
+                } else {
+                    "must be at least m"
+                },
+            }
         })?;
         let ef_construction =
-            NonZeroU32::new(ef_construction).ok_or(IndexV2ModelError::InvalidVectorSetting {
-                field: "ef_construction",
-                reason: "must be non-zero",
-            })?;
-        if !ml.is_finite() || ml <= 0.0 {
-            return Err(IndexV2ModelError::InvalidVectorSetting {
+            parameters::ConstructionBeamWidth::try_new(ef_construction as usize, m).map_err(
+                |error| IndexV2ModelError::InvalidVectorSetting {
+                    field: "ef_construction",
+                    reason: if matches!(error, parameters::VectorParameterError::Zero { .. }) {
+                        "must be non-zero"
+                    } else {
+                        "must be at least m"
+                    },
+                },
+            )?;
+        let ml = parameters::LayerMultiplier::try_new(ml).map_err(|_| {
+            IndexV2ModelError::InvalidVectorSetting {
                 field: "ml",
                 reason: "must be finite and positive",
-            });
-        }
-        if simhash_threshold as usize > SIMHASH_BITS {
-            return Err(IndexV2ModelError::InvalidVectorSetting {
-                field: "simhash_threshold",
-                reason: "exceeds SimHash bit width",
-            });
-        }
-        if !sampling_ratio.is_finite() || !(0.0..=1.0).contains(&sampling_ratio) {
-            return Err(IndexV2ModelError::InvalidVectorSetting {
+            }
+        })?;
+        let simhash_threshold =
+            parameters::CollisionThreshold::try_new(simhash_threshold as usize, SIMHASH_BIT_WIDTH)
+                .map_err(|_| IndexV2ModelError::InvalidVectorSetting {
+                    field: "simhash_threshold",
+                    reason: "exceeds SimHash bit width",
+                })?;
+        let sampling_ratio = parameters::UnitInterval::try_new(sampling_ratio).map_err(|_| {
+            IndexV2ModelError::InvalidVectorSetting {
                 field: "sampling_ratio",
                 reason: "must be finite and within [0, 1]",
-            });
-        }
-        if !adaptive_failure_probability.is_finite()
-            || !(1e-6..=0.999_999).contains(&adaptive_failure_probability)
-        {
-            return Err(IndexV2ModelError::InvalidVectorSetting {
-                field: "adaptive_failure_probability",
-                reason: "must be finite and within [1e-6, 0.999999]",
-            });
-        }
+            }
+        })?;
+        // The stored range is narrower than the open interval the parameter
+        // type allows, and stays that way so that no record holds a value an
+        // earlier release refuses to decode.
+        let adaptive_failure_probability =
+            parameters::FailureProbability::try_new(adaptive_failure_probability)
+                .ok()
+                .filter(|probability| (1e-6..=0.999_999).contains(&probability.get()))
+                .ok_or(IndexV2ModelError::InvalidVectorSetting {
+                    field: "adaptive_failure_probability",
+                    reason: "must be finite and within [1e-6, 0.999999]",
+                })?;
         Ok(Self {
             element_kind,
             label: IndexComponent::try_new("label", label)?,
@@ -752,7 +818,7 @@ impl ValidatedVectorIndexDefinition {
 
     /// Returns the non-zero dimension.
     pub const fn dimension(&self) -> u32 {
-        self.dimension.get()
+        self.dimension.get() as u32
     }
 
     /// Returns the distance metric.
@@ -767,32 +833,32 @@ impl ValidatedVectorIndexDefinition {
 
     /// Returns HNSW M.
     pub const fn m(&self) -> u32 {
-        self.m.get()
+        self.m.get() as u32
     }
 
-    /// Returns HNSW M0.
+    /// Returns HNSW M0, which is at least M.
     pub const fn m0(&self) -> u32 {
-        self.m0.get()
+        self.m0.get() as u32
     }
 
-    /// Returns the construction beam width.
+    /// Returns the construction beam width, which is at least M.
     pub const fn ef_construction(&self) -> u32 {
-        self.ef_construction.get()
+        self.ef_construction.get() as u32
     }
 
     /// Returns the level multiplier.
     pub const fn ml(&self) -> f32 {
-        self.ml
+        self.ml.get()
     }
 
     /// Returns the SimHash collision threshold.
     pub const fn simhash_threshold(&self) -> u32 {
-        self.simhash_threshold
+        self.simhash_threshold.get() as u32
     }
 
     /// Returns the layer-zero sampling ratio.
     pub const fn sampling_ratio(&self) -> f32 {
-        self.sampling_ratio
+        self.sampling_ratio.get()
     }
 
     /// Returns whether adaptive traversal is active.
@@ -802,55 +868,36 @@ impl ValidatedVectorIndexDefinition {
 
     /// Returns the adaptive failure probability.
     pub const fn adaptive_failure_probability(&self) -> f32 {
-        self.adaptive_failure_probability
+        self.adaptive_failure_probability.get()
     }
 
     /// Converts the durable semantic value into the non-persisted runtime adapter.
+    ///
+    /// The settings are already the runtime's parameter types and are handed
+    /// over as they are. Only the label, property and tenant property are
+    /// checked again, because the runtime also refuses a blank name and the
+    /// internal scope separator.
     pub fn to_runtime(&self) -> VectorIndexDefinition {
-        let definition = match self.element_kind {
-            IndexElementKind::Node => VectorIndexDefinition::new_node(
-                self.label.as_str(),
-                self.property.as_str(),
-                self.dimension.get() as usize,
-                self.metric,
-            ),
-            IndexElementKind::Edge => VectorIndexDefinition::new_edge(
-                self.label.as_str(),
-                self.property.as_str(),
-                self.dimension.get() as usize,
-                self.metric,
-            ),
-        }
-        .expect("V2 vector components satisfy runtime validation");
-        let definition = definition
-            .with_m0(self.m0.get() as usize)
-            .expect("V2 layer-0 connections satisfy runtime validation");
-        let definition = definition
-            .with_ef_construction(self.ef_construction.get() as usize)
-            .expect("V2 construction beam satisfies runtime validation");
-        let definition = definition
-            .with_m(self.m.get() as usize)
-            .expect("V2 connections satisfy runtime validation");
-        let definition = definition
-            .with_ml(self.ml)
-            .expect("V2 layer multiplier satisfies runtime validation");
-        let definition = definition
-            .with_simhash_threshold(self.simhash_threshold as usize)
-            .expect("V2 SimHash threshold satisfies runtime validation");
-        let definition = definition
-            .with_sampling_ratio(self.sampling_ratio)
-            .expect("V2 sampling ratio satisfies runtime validation")
-            .with_adaptive_enabled(self.adaptive_enabled);
-        let definition = definition
-            .with_adaptive_failure_prob(self.adaptive_failure_probability)
-            .expect("V2 failure probability satisfies runtime validation");
-        definition
-            .with_tenant_property_option(
-                self.tenant_property
-                    .as_ref()
-                    .map(|property| property.as_str()),
-            )
-            .expect("V2 tenant property satisfies runtime validation")
+        VectorIndexDefinition::from_validated_settings(
+            match self.element_kind {
+                IndexElementKind::Node => VectorElementType::Node,
+                IndexElementKind::Edge => VectorElementType::Edge,
+            },
+            self.label.as_str(),
+            self.property.as_str(),
+            self.tenant_property.as_ref().map(IndexComponent::as_str),
+            self.dimension,
+            self.metric,
+            self.m,
+            self.m0,
+            self.ef_construction,
+            self.ml,
+            self.simhash_threshold,
+            self.sampling_ratio,
+            self.adaptive_enabled,
+            self.adaptive_failure_probability,
+        )
+        .expect("V2 vector components satisfy runtime validation")
     }
 }
 
@@ -1170,7 +1217,7 @@ pub enum IndexDefinitionFamily {
 /// Exact metric/codec/score contract of one vector physical generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VectorGenerationDescriptor {
-    dimension: NonZeroU32,
+    dimension: VectorDimension,
     metric: VectorDistanceMetric,
     codec: vector_values::ActiveVectorCodec,
     score_semantic: vector_values::ActiveScoreSemantic,
@@ -1230,11 +1277,12 @@ impl VectorGenerationDescriptor {
         cosine_norm_policy: vector_values::CosineNormPolicyId,
         routing_layout: VectorRoutingLayoutV2,
     ) -> Result<Self, IndexV2ModelError> {
-        let dimension =
-            NonZeroU32::new(dimension).ok_or(IndexV2ModelError::InvalidVectorSetting {
+        let dimension = VectorDimension::try_new(dimension as usize).map_err(|_| {
+            IndexV2ModelError::InvalidVectorSetting {
                 field: "descriptor dimension",
                 reason: "must be non-zero",
-            })?;
+            }
+        })?;
         let semantics = distance::with_distance!(metric, D => D::SEMANTICS);
         if score_semantic != semantics.score() || cosine_norm_policy != semantics.cosine_norm() {
             return Err(IndexV2ModelError::VectorDescriptorMismatch);
@@ -1249,9 +1297,9 @@ impl VectorGenerationDescriptor {
         })
     }
 
-    /// Returns the dimension.
+    /// Returns the dimension, which was read from a `u32`.
     pub const fn dimension(self) -> u32 {
-        self.dimension.get()
+        self.dimension.get() as u32
     }
 
     /// Returns the metric.
@@ -1719,6 +1767,7 @@ impl IndexRecordV2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS;
 
     fn secondary_definition() -> ValidatedDynamicIndexDefinition {
         SecondaryIndexDefinition::node_equality("User", "email")
@@ -2176,54 +2225,56 @@ mod tests {
         );
     }
 
-    /// The stored definition accepts layer-0 connections and a construction
-    /// beam below `m`, which no runtime definition can hold.
+    /// Layer-0 connections and a construction beam below `m` are refused, as
+    /// the runtime builders refuse them, so every stored definition has a
+    /// runtime form.
     #[test]
-    fn stored_vector_settings_accept_dependent_limits_below_m() {
+    fn stored_vector_settings_refuse_dependent_limits_below_m() {
         let valid = StoredVectorSettings::VALID;
-        for settings in [
-            StoredVectorSettings {
-                m0: valid.m - 1,
-                ..valid
-            },
-            StoredVectorSettings {
-                ef_construction: valid.m - 1,
-                ..valid
-            },
+        for (settings, field) in [
+            (
+                StoredVectorSettings {
+                    m0: valid.m - 1,
+                    ..valid
+                },
+                "m0",
+            ),
+            (
+                StoredVectorSettings {
+                    m: valid.m0 + 1,
+                    ..valid
+                },
+                "m0",
+            ),
+            (
+                StoredVectorSettings {
+                    ef_construction: valid.m - 1,
+                    ..valid
+                },
+                "ef_construction",
+            ),
+            (
+                StoredVectorSettings {
+                    m: valid.ef_construction + 1,
+                    m0: valid.ef_construction + 1,
+                    ..valid
+                },
+                "ef_construction",
+            ),
         ] {
-            let definition = settings.definition().unwrap();
-            assert_eq!(definition.m0(), settings.m0);
-            assert_eq!(definition.ef_construction(), settings.ef_construction);
+            assert_eq!(
+                settings.definition(),
+                Err(IndexV2ModelError::InvalidVectorSetting {
+                    field,
+                    reason: "must be at least m",
+                }),
+                "{settings:?}"
+            );
         }
     }
 
-    #[test]
-    #[should_panic(expected = "V2 layer-0 connections satisfy runtime validation")]
-    fn stored_layer_zero_connections_below_m_panic_when_read_as_a_runtime_definition() {
-        let valid = StoredVectorSettings::VALID;
-        StoredVectorSettings {
-            m0: valid.m - 1,
-            ..valid
-        }
-        .definition()
-        .unwrap()
-        .to_runtime();
-    }
-
-    #[test]
-    #[should_panic(expected = "V2 construction beam satisfies runtime validation")]
-    fn a_stored_construction_beam_below_m_panics_when_read_as_a_runtime_definition() {
-        let valid = StoredVectorSettings::VALID;
-        StoredVectorSettings {
-            ef_construction: valid.m - 1,
-            ..valid
-        }
-        .definition()
-        .unwrap()
-        .to_runtime();
-    }
-
-    /// A stored negative-zero sampling ratio reads as the runtime's zero.
+    /// A stored negative-zero sampling ratio reads as zero, the one zero the
+    /// runtime's ratio type holds.
     #[test]
     fn a_stored_negative_zero_sampling_ratio_is_zero_at_runtime() {
         let definition = StoredVectorSettings {
@@ -2232,6 +2283,7 @@ mod tests {
         }
         .definition()
         .unwrap();
+        assert_eq!(definition.sampling_ratio().to_bits(), 0.0_f32.to_bits());
         assert_eq!(
             definition.to_runtime().sampling_ratio().to_bits(),
             0.0_f32.to_bits()
@@ -2284,6 +2336,16 @@ mod tests {
                 .unwrap()
                 .with_adaptive_failure_prob(1e-6)
                 .unwrap(),
+            // Limits below the default `m` of 16.
+            node().with_m(4).unwrap().with_m0(8).unwrap(),
+            node().with_m(4).unwrap().with_ef_construction(12).unwrap(),
+            node()
+                .with_m(1)
+                .unwrap()
+                .with_m0(1)
+                .unwrap()
+                .with_ef_construction(1)
+                .unwrap(),
             node()
                 .with_m(16)
                 .unwrap()
@@ -2305,39 +2367,6 @@ mod tests {
                 Ok(stored)
             );
         }
-    }
-
-    /// The runtime builders accept `m = 4` with `m0 = 8` or a beam of 12, and
-    /// the stored definition holds them, but reading it back checks both
-    /// against the default `m = 16` first.
-    #[test]
-    #[should_panic(expected = "V2 layer-0 connections satisfy runtime validation")]
-    fn runtime_layer_zero_connections_below_sixteen_panic_when_read_back() {
-        let runtime =
-            VectorIndexDefinition::new_node("Doc", "embedding", 3, VectorDistanceMetric::Cosine)
-                .unwrap()
-                .with_m(4)
-                .unwrap()
-                .with_m0(8)
-                .unwrap();
-        ValidatedVectorIndexDefinition::try_from_runtime(&runtime)
-            .unwrap()
-            .to_runtime();
-    }
-
-    #[test]
-    #[should_panic(expected = "V2 construction beam satisfies runtime validation")]
-    fn a_runtime_construction_beam_below_sixteen_panics_when_read_back() {
-        let runtime =
-            VectorIndexDefinition::new_node("Doc", "embedding", 3, VectorDistanceMetric::Cosine)
-                .unwrap()
-                .with_m(4)
-                .unwrap()
-                .with_ef_construction(12)
-                .unwrap();
-        ValidatedVectorIndexDefinition::try_from_runtime(&runtime)
-            .unwrap()
-            .to_runtime();
     }
 
     /// A runtime failure probability outside the stored range is refused when

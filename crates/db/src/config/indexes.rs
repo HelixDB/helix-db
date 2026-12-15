@@ -3,7 +3,6 @@
 #![deny(missing_docs)]
 
 use std::collections::{HashMap, HashSet};
-use std::num::NonZeroUsize;
 
 use helix_ast::index::RangeIndexDirection as PlannerRangeIndexDirection;
 use helix_planner::{catalog, ir};
@@ -14,7 +13,7 @@ use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BIT_WIDTH;
 use crate::index_lifecycle::{
     SubstringSource, ValidatedDynamicIndexDefinition, ValidatedSubstringIndexDefinition,
 };
-use crate::vector_model::{parameters, VectorDistanceMetric};
+use crate::vector_model::{parameters, VectorDimension, VectorDistanceMetric};
 
 const SECONDARY_INDEX_SCOPE_SEPARATOR: char = '\x1f';
 
@@ -225,7 +224,7 @@ pub struct VectorIndexDefinition {
     label: String,
     property: String,
     tenant_property: Option<String>,
-    dimension: NonZeroUsize,
+    dimension: VectorDimension,
     /// Distance metric (must be explicit)
     metric: VectorDistanceMetric,
     /// HNSW parameter: max connections per node per layer
@@ -365,8 +364,10 @@ impl VectorIndexDefinition {
             label: parse_index_component("vector index label", label)?,
             property: parse_index_component("vector index property", property)?,
             tenant_property: None,
-            dimension: NonZeroUsize::new(dimension)
-                .ok_or_else(|| ConfigError::new("vector index dimension must be positive"))?,
+            // The dimension type words a zero differently, so this message is
+            // written here.
+            dimension: VectorDimension::try_new(dimension)
+                .map_err(|_| ConfigError::new("vector index dimension must be positive"))?,
             metric,
             m,
             m0: m.checked_double()?,
@@ -379,6 +380,49 @@ impl VectorIndexDefinition {
             sampling_ratio: parameters::UnitInterval::try_new(0.8)?,
             adaptive_enabled: true,
             adaptive_failure_prob: parameters::FailureProbability::try_new(0.1)?,
+        })
+    }
+
+    /// Builds the runtime definition of a stored one from settings that were
+    /// validated together.
+    ///
+    /// The parameter types carry every numeric rule, and the caller passes an
+    /// `m0` and `ef_construction` that were validated against this `m`. Only
+    /// the label, property and tenant property are checked here.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_validated_settings(
+        element_type: VectorElementType,
+        label: &str,
+        property: &str,
+        tenant_property: Option<&str>,
+        dimension: VectorDimension,
+        metric: VectorDistanceMetric,
+        m: parameters::Connections,
+        m0: parameters::Layer0Connections,
+        ef_construction: parameters::ConstructionBeamWidth,
+        ml: parameters::LayerMultiplier,
+        simhash_threshold: parameters::CollisionThreshold,
+        sampling_ratio: parameters::UnitInterval,
+        adaptive_enabled: bool,
+        adaptive_failure_prob: parameters::FailureProbability,
+    ) -> ConfigResult<Self> {
+        Ok(Self {
+            element_type,
+            label: parse_index_component("vector index label", label)?,
+            property: parse_index_component("vector index property", property)?,
+            tenant_property: tenant_property
+                .map(parse_index_tenant_property)
+                .transpose()?,
+            dimension,
+            metric,
+            m,
+            m0,
+            ef_construction,
+            ml,
+            simhash_threshold,
+            sampling_ratio,
+            adaptive_enabled,
+            adaptive_failure_prob,
         })
     }
 
