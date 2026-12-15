@@ -1443,6 +1443,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_vector_search_orders_its_argument_checks() {
+        let object_store: Arc<dyn slatedb::object_store::ObjectStore> = Arc::new(InMemory::new());
+        let writer = HelixDB::open_with_object_store_for_tests(
+            "search-storage-argument-order",
+            object_store,
+        )
+        .await
+        .unwrap();
+        let (generation, metadata_key) =
+            stored_vector_generation(&writer, "argument-order-physical", 0x63).await;
+        let oversized = 801;
+        let many = RestrictedVectorCandidates::from_ids(1..=oversized as u64).unwrap();
+        let too_many_results = "restricted vector search result count must be at most 800, got 801";
+        let wrong_dimension = |result: &Result<Vec<search::vector::SearchResult>>| {
+            matches!(
+                result,
+                Err(HelixDbError::InvalidVector(
+                    crate::search::vector::VectorValidationError::DimensionMismatch(
+                        crate::search::vector::VectorDimensionMismatch {
+                            expected: 2,
+                            actual: 1
+                        }
+                    )
+                ))
+            )
+        };
+
+        // A restricted search refuses an oversized result count before it
+        // looks at the query; an unrestricted one has no such limit.
+        let [unrestricted, restricted] =
+            search_both_ways(&writer, &generation, &[1.0], oversized, &many).await;
+        assert!(wrong_dimension(&unrestricted), "{unrestricted:?}");
+        assert!(
+            matches!(&restricted, Err(HelixDbError::Query(message)) if message == too_many_results),
+            "{restricted:?}"
+        );
+        let [unrestricted, restricted] =
+            search_both_ways(&writer, &generation, &[1.0, 0.0], oversized, &many).await;
+        assert_eq!(unrestricted.unwrap()[0].entity_id(), 7);
+        assert!(
+            matches!(&restricted, Err(HelixDbError::Query(message)) if message == too_many_results),
+            "{restricted:?}"
+        );
+
+        // An index that holds nothing still refuses each bad argument.
+        let empty = crate::search::vector::VectorIndexMetadata::new(
+            crate::search::vector::VectorIndexConfig::from_v2_definition(
+                generation.definition(),
+                generation.physical_name(),
+            ),
+        );
+        writer
+            .inner_db()
+            .put(
+                &metadata_key,
+                crate::encoding::v2::values::indexes::vector::metadata::encode_metadata(&empty)
+                    .as_slice(),
+            )
+            .await
+            .unwrap();
+        let present = RestrictedVectorCandidates::from_ids([7]).unwrap();
+        for result in search_both_ways(&writer, &generation, &[1.0], 1, &present).await {
+            assert!(wrong_dimension(&result), "{result:?}");
+        }
+        for result in search_both_ways(&writer, &generation, &[1.0, 0.0], 0, &present).await {
+            assert!(
+                matches!(&result, Err(HelixDbError::InvalidVectorConfig(_))),
+                "{result:?}"
+            );
+        }
+        let [unrestricted, restricted] =
+            search_both_ways(&writer, &generation, &[1.0, 0.0], oversized, &many).await;
+        assert!(unrestricted.unwrap().is_empty());
+        assert!(
+            matches!(&restricted, Err(HelixDbError::Query(message)) if message == too_many_results),
+            "{restricted:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn managed_vector_search_covers_direct_writer_and_reader_views() {
         let token = crate::ProcessLocalDatabaseToken::new("search-storage-direct-vector-views")
             .expect("process-local token validates");
