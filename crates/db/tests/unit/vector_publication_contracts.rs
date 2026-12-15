@@ -153,8 +153,7 @@ async fn empty_tenant_reclamation_fails_closed() {
                     .expect("fixture guard stages");
             }
             let write = MeasuredVectorTransaction::new(&transaction);
-            super::super::publication::stage_empty_tenant_reclamation::<Euclidean>(&write, handle)
-                .await
+            super::super::publication::stage_empty_tenant_reclamation(&write, handle).await
         }
     };
 
@@ -234,7 +233,7 @@ async fn empty_tenant_reclamation_fails_closed() {
     transaction
         .delete(&metadata_key)
         .expect("fixture metadata delete stages");
-    let missing = super::super::publication::stage_empty_tenant_reclamation::<Euclidean>(
+    let missing = super::super::publication::stage_empty_tenant_reclamation(
         &MeasuredVectorTransaction::new(&transaction),
         &handle,
     )

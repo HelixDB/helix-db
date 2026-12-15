@@ -32,7 +32,7 @@ use crate::index_lifecycle::{
     LegacyVectorPhysicalReservation, ValidatedDynamicIndexDefinition,
     ValidatedVectorIndexDefinition, VectorPhysicalIndexId,
 };
-use crate::search::vector::VectorIndexConfig;
+use crate::search::vector::VectorMetadataContractError;
 use crate::transaction::Mutation;
 
 use super::{
@@ -318,16 +318,19 @@ pub(super) async fn fence_sources_batch(
                         "legacy vector source name hashes to another reservation".to_string(),
                     ));
                 }
-                let source = catalog.source_for_name(&metadata.config.index_name)?;
-                let expected = VectorIndexConfig::from_v2_definition(
-                    &source.owner.definition,
-                    &metadata.config.index_name,
-                );
-                if !metadata.config.has_same_physical_contract(&expected) {
-                    return Err(HelixDbError::IndexCatalogCorruption(
-                        "legacy vector source metadata conflicts with its active definition"
-                            .to_string(),
-                    ));
+                let physical_name = metadata.config.index_name.clone();
+                let source = catalog.source_for_name(&physical_name)?;
+                match metadata.prove_contract(&source.owner.definition, &physical_name) {
+                    Ok(_) => {}
+                    Err(VectorMetadataContractError::InvalidState(error)) => {
+                        return Err(error.into());
+                    }
+                    Err(VectorMetadataContractError::AnotherContract { .. }) => {
+                        return Err(HelixDbError::IndexCatalogCorruption(
+                            "legacy vector source metadata conflicts with its active definition"
+                                .to_string(),
+                        ));
+                    }
                 }
                 let Some(retiring) =
                     reservation.begin_retirement(source.owner.index_id, source.owner.generation)
@@ -1344,7 +1347,7 @@ mod tests {
     /// another contract, of another name, or of a contradictory state.
     #[tokio::test]
     async fn fencing_proves_the_metadata_contract_of_each_source() {
-        use crate::search::vector::VectorIndexMetadata;
+        use crate::search::vector::{VectorIndexConfig, VectorIndexMetadata};
 
         let db = database("fence-contract").await;
         let scope = DataScope::LegacyUnscoped;

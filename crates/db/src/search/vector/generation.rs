@@ -10,10 +10,13 @@
 use std::num::NonZeroU64;
 use std::num::{NonZeroU16, NonZeroUsize};
 
+use slatedb::DbReadOps;
+
 use crate::encoding::keys::scope::DataScope;
 use crate::encoding::v2::values::indexes::vector::simhash::{
     CURRENT_SIMHASH_ALGORITHM_VERSION, CURRENT_SIMHASH_SEED,
 };
+use crate::error::HelixDbError;
 use crate::index_lifecycle::{
     ActiveIndexHandle, IndexElementKind, IndexGenerationId, IndexId, IndexOperationId,
     IndexRecordV2, IndexRevision, IndexStateV2, PhysicalGeneration,
@@ -22,6 +25,9 @@ use crate::index_lifecycle::{
 };
 use crate::search::vector::distance::{with_distance, Distance};
 use crate::search::vector::simhash::SimHashIdentity;
+use crate::search::vector::storage::{
+    VectorMetadataEncoding, VectorMetadataOpen, VectorRowKeyspace, VectorRows,
+};
 use crate::search::vector::{VectorDimension, VectorDimensionError, VectorDistanceMetric};
 
 /// Complete expected identity supplied by a canonical lifecycle record.
@@ -495,6 +501,28 @@ impl ValidatedVectorGenerationHandle {
     /// Returns the compact physical namespace.
     pub(crate) const fn physical_index_id(&self) -> u64 {
         self.identity.physical_index_id().get()
+    }
+
+    /// Returns the namespace every row of this generation is stored in.
+    pub(crate) fn row_keyspace(&self) -> VectorRowKeyspace {
+        VectorRowKeyspace::from_allocated(
+            self.identity.physical_name().to_string(),
+            self.identity.physical_index_id(),
+            self.identity.scope(),
+        )
+    }
+
+    /// Opens this generation's metadata row as `read` sees it.
+    ///
+    /// The generation supplies both the namespace and the definition, so the
+    /// row cannot be proven against a definition of another generation.
+    pub(crate) async fn open(
+        &self,
+        read: &(impl DbReadOps + Send + Sync),
+    ) -> Result<VectorMetadataOpen, HelixDbError> {
+        VectorRows::new(read, &self.row_keyspace())
+            .open(self.definition(), VectorMetadataEncoding::Current)
+            .await
     }
 
     /// Returns the deterministic SimHash projection identity.

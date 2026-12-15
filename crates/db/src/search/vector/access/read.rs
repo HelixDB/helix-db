@@ -16,7 +16,6 @@ use crate::search::vector::cache::registry::{VectorCacheReadGuard, VectorCacheRe
 use crate::search::vector::{
     Distance, RestrictedVectorCandidates, SearchParams, SearchResult, SimHasherRegistry,
     ValidatedVectorGenerationHandle, VectorGenerationValidationError, VectorIndex,
-    VectorIndexMetadata,
 };
 
 /// Storage visibility evidence available to a vector read factory.
@@ -79,14 +78,6 @@ impl<D: Distance> ValidatedVectorReadIndex<D> {
     pub(crate) fn with_batch_reads(mut self, batch_reads: crate::batch_reads::BatchReads) -> Self {
         self.index = self.index.with_batch_reads(batch_reads);
         self
-    }
-
-    /// Reads current physical metadata through the caller's request view.
-    pub(crate) async fn get_metadata(
-        &self,
-        read: &(impl DbReadOps + Send + Sync),
-    ) -> Result<Option<VectorIndexMetadata>, HelixDbError> {
-        self.index.get_metadata(read).await
     }
 
     /// Runs HNSW search while retaining any exact-generation cache guard.

@@ -144,7 +144,7 @@ pub(crate) use cache::registry::{VectorCacheRegistry, VectorCacheVisibility};
 #[cfg(test)]
 pub(crate) use cache::store::VectorMemoryStore;
 pub use configuration::VectorConfigError;
-pub(crate) use configuration::VectorIndexState;
+pub(crate) use configuration::{VectorIndexState, VectorMetadataContractError};
 pub use dimension::{
     SameDimensionPair, VectorDimension, VectorDimensionError, VectorDimensionMismatch, VectorRef,
 };
@@ -194,7 +194,7 @@ pub(crate) use storage::transaction::{
 pub(crate) use storage::{
     CanonicalVectorDirectoryBackfillOutcome, LegacyVectorValidationMode,
     LegacyVectorValidationOutcome, LegacyVectorValidationPass, SimHashDirectoryValidationMode,
-    SimHashDirectoryValidationOutcome, VectorCleanupFrom, VectorCleanupRow,
+    SimHashDirectoryValidationOutcome, VectorCleanupFrom, VectorCleanupRow, VectorMetadataOpen,
 };
 pub(crate) use vector_values::metadata::{VectorIndexConfig, VectorIndexMetadata};
 

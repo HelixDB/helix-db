@@ -54,7 +54,7 @@ use crate::encoding::v2::values::indexes::operation_queue::QueuedVectorReplaceme
 use crate::error::{HelixDbError, Result};
 use crate::search::vector::{
     self, Distance, MeasuredVectorTransaction, ValidatedVectorGenerationHandle,
-    VectorCacheWriteSet, VectorIndexConfig, VectorWriteRecorder,
+    VectorCacheWriteSet, VectorWriteRecorder,
 };
 
 use super::super::queue::publication::VectorPublicationResources;
@@ -293,29 +293,35 @@ async fn stage_with_distance<D: Distance + 'static>(
 /// exact fast-path signal for newly allocated generations; every lane is still
 /// probed. The planner deletes the mapping and retires the partition's cache
 /// only once the entity is admitted.
-pub(super) async fn stage_empty_tenant_reclamation<D: Distance>(
+pub(super) async fn stage_empty_tenant_reclamation(
     write: &MeasuredVectorTransaction<'_>,
     generation: &ValidatedVectorGenerationHandle,
 ) -> Result<bool> {
-    let metadata = vector::VectorIndex::<D>::from_generation(generation)
-        .get_metadata(write)
-        .await?
-        .ok_or_else(|| corruption("tenant vector partition lost metadata during deletion"))?;
-    if metadata.count != 0 {
+    let opened = generation.open(write).await?;
+    let (count, state) = match &opened {
+        vector::VectorMetadataOpen::Missing => {
+            return Err(corruption(
+                "tenant vector partition lost metadata during deletion",
+            ));
+        }
+        vector::VectorMetadataOpen::Proven(proven) => (proven.metadata().count, proven.state()),
+        vector::VectorMetadataOpen::AnotherContract { metadata, state } => (metadata.count, *state),
+    };
+    // A partition that still counts entities is left alone whatever else its
+    // metadata says; only an emptied one is held to its state and contract.
+    if count != 0 {
         return Ok(false);
     }
-    if metadata.validated_state()? != vector::VectorIndexState::Empty {
+    if state != vector::VectorIndexState::Empty {
         return Err(HelixDbError::InvariantViolation(
             "zero-count tenant vector partition retains populated metadata state".to_string(),
         ));
     }
-    let expected =
-        VectorIndexConfig::from_v2_definition(generation.definition(), generation.physical_name());
-    if !metadata.config.has_same_physical_contract(&expected) {
+    let vector::VectorMetadataOpen::Proven(_) = opened else {
         return Err(corruption(
             "empty tenant vector metadata conflicts with its active generation",
         ));
-    }
+    };
     let scope = generation.scope();
     let physical_index_id = generation.physical_index_id();
     let metadata_key = DataKey::Data {

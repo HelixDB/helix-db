@@ -93,12 +93,25 @@ fn legacy_validation_codec_contracts() {
 
     for (key, value) in rows {
         assert!(
-            validate_legacy_row::<distance::Cosine>(&key, &value, &config, dimension).is_ok(),
+            validate_legacy_row::<distance::Cosine>(
+                &key,
+                &value,
+                &definition,
+                physical_name,
+                dimension
+            )
+            .is_ok(),
             "valid {key:?} value must decode"
         );
         assert!(
-            validate_legacy_row::<distance::Cosine>(&key, b"malformed", &config, dimension,)
-                .is_err(),
+            validate_legacy_row::<distance::Cosine>(
+                &key,
+                b"malformed",
+                &definition,
+                physical_name,
+                dimension,
+            )
+            .is_err(),
             "malformed {key:?} value must fail closed"
         );
     }
@@ -106,13 +119,25 @@ fn legacy_validation_codec_contracts() {
     let zero_key = VectorKey::Vector(VectorItemKey::new(index_id, 0, 2));
     let zero_cosine = encode_item(&Item::<distance::Cosine>::new(vec![0.0, 0.0, 0.0]));
     assert_eq!(
-        validate_legacy_row::<distance::Cosine>(&zero_key, &zero_cosine, &config, dimension,),
+        validate_legacy_row::<distance::Cosine>(
+            &zero_key,
+            &zero_cosine,
+            &definition,
+            physical_name,
+            dimension,
+        ),
         Err("legacy cosine vector payload has zero norm".to_string())
     );
     let zero_euclidean = encode_item(&Item::<distance::Euclidean>::new(vec![0.0, 0.0, 0.0]));
     assert!(
-        validate_legacy_row::<distance::Euclidean>(&zero_key, &zero_euclidean, &config, dimension,)
-            .is_ok(),
+        validate_legacy_row::<distance::Euclidean>(
+            &zero_key,
+            &zero_euclidean,
+            &definition,
+            physical_name,
+            dimension,
+        )
+        .is_ok(),
         "zero norm remains valid for non-cosine metrics"
     );
 
@@ -123,7 +148,8 @@ fn legacy_validation_codec_contracts() {
         &crate::encoding::v2::legacy::vector::metadata::encode_legacy_metadata_for_contract(
             &mismatched,
         ),
-        &config,
+        &definition,
+        physical_name,
         dimension,
     )
     .is_err());
@@ -134,7 +160,8 @@ fn legacy_validation_codec_contracts() {
         &crate::encoding::v2::legacy::vector::metadata::encode_legacy_metadata_for_contract(
             &invalid_state,
         ),
-        &config,
+        &definition,
+        physical_name,
         dimension,
     )
     .is_err());
@@ -147,7 +174,14 @@ fn legacy_validation_codec_contracts() {
         VectorKey::ReverseEdgePrefix(VectorReverseEdgePrefixKey::new(index_id, 1)),
     ] {
         assert!(
-            validate_legacy_row::<distance::Cosine>(&prefix, &[], &config, dimension).is_err(),
+            validate_legacy_row::<distance::Cosine>(
+                &prefix,
+                &[],
+                &definition,
+                physical_name,
+                dimension
+            )
+            .is_err(),
             "persisted prefix {prefix:?} must fail closed"
         );
     }

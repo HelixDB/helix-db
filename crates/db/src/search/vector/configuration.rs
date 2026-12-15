@@ -41,21 +41,34 @@ impl VectorIndexConfig {
 
     /// Compares every persisted field in the unchanged physical metadata contract.
     ///
-    /// Lifecycle activation and serving both use this comparison so a physical
-    /// namespace cannot be opened under a definition that merely shares its
-    /// dimension or display name.
-    pub(crate) fn has_same_physical_contract(&self, expected: &Self) -> bool {
-        self.index_name == expected.index_name
-            && self.property_name == expected.property_name
-            && self.dimension == expected.dimension
-            && self.m == expected.m
-            && self.m0 == expected.m0
-            && self.ef_construction == expected.ef_construction
-            && self.ml.to_bits() == expected.ml.to_bits()
-            && self.simhash_threshold == expected.simhash_threshold
-            && self.sampling_ratio.to_bits() == expected.sampling_ratio.to_bits()
-            && self.adaptive_enabled == expected.adaptive_enabled
-            && self.adaptive_failure_prob.to_bits() == expected.adaptive_failure_prob.to_bits()
+    /// Floating-point fields compare by bits, so `0.0` and `-0.0` are two
+    /// contracts. Both sides are taken apart field by field, so a field added
+    /// to the stored configuration cannot be left out of the comparison.
+    fn has_same_physical_contract(&self, expected: &Self) -> bool {
+        let Self {
+            index_name,
+            property_name,
+            dimension,
+            m,
+            m0,
+            ef_construction,
+            ml,
+            simhash_threshold,
+            sampling_ratio,
+            adaptive_enabled,
+            adaptive_failure_prob,
+        } = self;
+        *index_name == expected.index_name
+            && *property_name == expected.property_name
+            && *dimension == expected.dimension
+            && *m == expected.m
+            && *m0 == expected.m0
+            && *ef_construction == expected.ef_construction
+            && ml.to_bits() == expected.ml.to_bits()
+            && *simhash_threshold == expected.simhash_threshold
+            && sampling_ratio.to_bits() == expected.sampling_ratio.to_bits()
+            && *adaptive_enabled == expected.adaptive_enabled
+            && adaptive_failure_prob.to_bits() == expected.adaptive_failure_prob.to_bits()
     }
 
     /// Validate every field before this byte-compatible DTO crosses into the vector core.
@@ -116,6 +129,78 @@ impl VectorIndexMetadata {
                 Err(VectorConfigError::MissingEntryPointForPopulatedLayer { max_layer })
             }
         }
+    }
+}
+
+/// Stored metadata proven to be the row of one definition's namespace.
+///
+/// The only way to make one is [`VectorIndexMetadata::prove_contract`], so
+/// holding it means the stored state is not contradictory and every stored
+/// configuration field is the one the definition gives the namespace.
+#[derive(Debug, Clone)]
+pub(crate) struct ProvenVectorMetadata {
+    metadata: VectorIndexMetadata,
+    state: VectorIndexState,
+}
+
+impl ProvenVectorMetadata {
+    /// The stored row.
+    pub(crate) fn metadata(&self) -> &VectorIndexMetadata {
+        &self.metadata
+    }
+
+    /// The graph state the stored row describes.
+    pub(crate) fn state(&self) -> VectorIndexState {
+        self.state
+    }
+
+    /// Gives the stored row back to a caller that rewrites it.
+    pub(crate) fn into_metadata(self) -> VectorIndexMetadata {
+        self.metadata
+    }
+}
+
+/// Why a stored metadata row is not the row of a definition's namespace.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum VectorMetadataContractError {
+    /// The row's own fields contradict each other.
+    #[error(transparent)]
+    InvalidState(#[from] VectorConfigError),
+    /// The row is valid but stores another name or configuration. It is
+    /// handed back with its state because callers word this refusal from
+    /// what it holds.
+    #[error("vector metadata stores another physical contract")]
+    AnotherContract {
+        /// The stored row.
+        metadata: Box<VectorIndexMetadata>,
+        /// The graph state the stored row describes.
+        state: VectorIndexState,
+    },
+}
+
+impl VectorIndexMetadata {
+    /// Proves this stored row is the metadata `definition` gives the
+    /// namespace named `physical_name`.
+    ///
+    /// The state is validated first, so a contradictory row is reported as
+    /// invalid whatever configuration it stores.
+    pub(crate) fn prove_contract(
+        self,
+        definition: &crate::index_lifecycle::ValidatedVectorIndexDefinition,
+        physical_name: &str,
+    ) -> Result<ProvenVectorMetadata, VectorMetadataContractError> {
+        let state = self.validated_state()?;
+        let expected = VectorIndexConfig::from_v2_definition(definition, physical_name);
+        if !self.config.has_same_physical_contract(&expected) {
+            return Err(VectorMetadataContractError::AnotherContract {
+                metadata: Box::new(self),
+                state,
+            });
+        }
+        Ok(ProvenVectorMetadata {
+            metadata: self,
+            state,
+        })
     }
 }
 

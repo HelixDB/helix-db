@@ -99,17 +99,17 @@ impl<'db> ExecutionContext<'db> {
             ))
         })?
         .with_batch_reads(self.db.batch_reads());
-        let metadata = if let Some(active) = self.active_write_tx() {
+        let opened = if let Some(active) = self.active_write_tx() {
             let view = crate::transaction::Mutation::mutation_view(&active.txn);
-            index.get_metadata(&view).await
+            generation.open(&view).await
         } else if let Some(view) = self.request_read_view() {
-            index.get_metadata(view).await
+            generation.open(view).await
         } else {
             outside_request_view!(
                 relaxed: {
                     match self.db.storage() {
-                        HelixStorage::Reader(reader) => index.get_metadata(reader.as_ref()).await,
-                        HelixStorage::Writer(writer) => index.get_metadata(writer.db()).await,
+                        HelixStorage::Reader(reader) => generation.open(reader.as_ref()).await,
+                        HelixStorage::Writer(writer) => generation.open(writer.db()).await,
                     }
                 },
                 closed: Err(HelixDbError::InvariantViolation(
@@ -117,19 +117,18 @@ impl<'db> ExecutionContext<'db> {
                 )),
             )
         }?;
-        let Some(metadata) = metadata else {
-            return Err(HelixDbError::InvariantViolation(
-                "managed vector ownership references missing physical metadata".to_string(),
-            ));
-        };
-        let expected = search::vector::VectorIndexConfig::from_v2_definition(
-            generation.definition(),
-            generation.physical_name(),
-        );
-        if !metadata.config.has_same_physical_contract(&expected) {
-            return Err(HelixDbError::InvariantViolation(
-                "managed vector descriptor and physical metadata contract mismatch".to_string(),
-            ));
+        match opened {
+            search::vector::VectorMetadataOpen::Proven(_) => {}
+            search::vector::VectorMetadataOpen::Missing => {
+                return Err(HelixDbError::InvariantViolation(
+                    "managed vector ownership references missing physical metadata".to_string(),
+                ));
+            }
+            search::vector::VectorMetadataOpen::AnotherContract { .. } => {
+                return Err(HelixDbError::InvariantViolation(
+                    "managed vector descriptor and physical metadata contract mismatch".to_string(),
+                ));
+            }
         }
         let params = SearchParams::new(k)
             .map_err(|error| HelixDbError::InvalidVectorConfig(error.into()))?;

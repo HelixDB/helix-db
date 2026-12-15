@@ -3959,7 +3959,7 @@ pub(super) async fn plan_and_apply<D: Distance>(
                 let TextPartition::TenantValue(_) = partition else {
                     continue;
                 };
-                if super::publication::stage_empty_tenant_reclamation::<D>(&planning_write, handle)
+                if super::publication::stage_empty_tenant_reclamation(&planning_write, handle)
                     .await?
                 {
                     let tenant = VectorTenantPartition::try_from_partition((*partition).clone())
@@ -4100,17 +4100,18 @@ async fn apply_planned_change<D: Distance>(
     // before planning reads its degree limits or entry point, so corrupt
     // metadata fails closed instead of being planned under.
     for (_, handle) in removals {
-        let index = VectorIndex::<D>::from_generation(handle)
+        match handle.open(write).await? {
+            vector::VectorMetadataOpen::Proven(_) => {}
+            vector::VectorMetadataOpen::Missing => {
+                return Err(corruption(NAMESPACE_WITHOUT_METADATA));
+            }
+            vector::VectorMetadataOpen::AnotherContract { .. } => {
+                return Err(corruption(METADATA_OF_ANOTHER_CONTRACT));
+            }
+        }
+        VectorIndex::<D>::from_generation(handle)
             .with_simhasher_registry(Arc::clone(&simhasher_registry))
-            .with_batch_reads(batch_reads);
-        let Some(metadata) = index.get_metadata(write).await? else {
-            return Err(corruption("vector physical namespace has no metadata"));
-        };
-        validate_metadata_config(
-            &metadata.config,
-            &VectorIndexConfig::from_v2_definition(definition, handle.physical_name()),
-        )?;
-        index
+            .with_batch_reads(batch_reads)
             .stage_delete_with_build_session(write, entity_id.get(), build_session)
             .await?;
     }
@@ -4126,23 +4127,18 @@ async fn apply_planned_change<D: Distance>(
     // first scanned entity: an Active generation's metadata was written before
     // activation, and a tenant mapping commits with its namespace's metadata.
     let create = resolution.mapping_is_new
-        || match (
-            index.get_metadata(write).await?,
-            target.owner,
-            target.layout,
-        ) {
-            (Some(metadata), ..) => {
-                validate_metadata_config(
-                    &metadata.config,
-                    &VectorIndexConfig::from_v2_definition(definition, handle.physical_name()),
-                )?;
-                false
+        || match (handle.open(write).await?, target.owner, target.layout) {
+            (vector::VectorMetadataOpen::Proven(_), ..) => false,
+            (vector::VectorMetadataOpen::AnotherContract { .. }, ..) => {
+                return Err(corruption(METADATA_OF_ANOTHER_CONTRACT));
             }
-            (None, VectorPlanOwner::Build { .. }, VectorPhysicalLayout::Unpartitioned { .. }) => {
-                true
-            }
-            (None, ..) => {
-                return Err(corruption("vector physical namespace has no metadata"));
+            (
+                vector::VectorMetadataOpen::Missing,
+                VectorPlanOwner::Build { .. },
+                VectorPhysicalLayout::Unpartitioned { .. },
+            ) => true,
+            (vector::VectorMetadataOpen::Missing, ..) => {
+                return Err(corruption(NAMESPACE_WITHOUT_METADATA));
             }
         };
     if create {
@@ -4450,16 +4446,8 @@ async fn validate_descriptor<D: Distance>(
                     break;
                 }
                 partition_checks += 1;
-                validate_partition_metadata::<D>(
-                    transaction,
-                    scope,
-                    operation,
-                    record,
-                    definition,
-                    &partition,
-                    Arc::clone(&simhasher_registry),
-                )
-                .await?;
+                validate_partition_metadata::<D>(transaction, scope, operation, record, &partition)
+                    .await?;
                 validated = Some(partition);
             }
             let output_bytes = row.key.len() as u64;
@@ -4557,17 +4545,25 @@ async fn validate_mappings_or_finish<D: Distance>(
             physical_index_id,
         )
         .map_err(|error| corruption(error.to_string()))?;
-        let index = VectorIndex::<D>::from_generation(handle.generation())
-            .with_simhasher_registry(simhasher_registry);
-        let expected =
-            VectorIndexConfig::from_v2_definition(definition, handle.generation().physical_name());
-        match index.get_metadata(transaction).await? {
-            Some(metadata) => validate_metadata_config(&metadata.config, &expected)?,
-            None => {
+        match handle.generation().open(transaction).await? {
+            vector::VectorMetadataOpen::Proven(_) => {}
+            vector::VectorMetadataOpen::AnotherContract { .. } => {
+                return Err(corruption(METADATA_OF_ANOTHER_CONTRACT));
+            }
+            vector::VectorMetadataOpen::Missing => {
                 let planning = db.begin(IsolationLevel::Snapshot)?;
                 let planning_write = MeasuredVectorTransaction::new(&planning);
                 let checkpoint = planning_write.checkpoint();
-                index.stage_create(&planning_write, expected).await?;
+                VectorIndex::<D>::from_generation(handle.generation())
+                    .with_simhasher_registry(simhasher_registry)
+                    .stage_create(
+                        &planning_write,
+                        VectorIndexConfig::from_v2_definition(
+                            definition,
+                            handle.generation().physical_name(),
+                        ),
+                    )
+                    .await?;
                 let plan: PlannedVectorMutation = planning_write
                     .plan_since(checkpoint)
                     .map_err(measurement_error)?;
@@ -4646,9 +4642,7 @@ async fn validate_mappings_or_finish<D: Distance>(
             scope,
             operation,
             record,
-            definition,
             mapping.partition.as_partition(),
-            Arc::clone(&simhasher_registry),
         )
         .await?;
         accounting.admit(input_bytes, VectorWriteMeasurement::zero(), 0, 0, 0)?;
@@ -4672,18 +4666,12 @@ async fn validate_mappings_or_finish<D: Distance>(
     }))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "metadata validation binds every canonical ownership component"
-)]
 async fn validate_partition_metadata<D: Distance>(
     transaction: &DbTransaction,
     scope: DataScope,
     operation: &IndexOperationRecord,
     record: &IndexRecordV2,
-    definition: &ValidatedVectorIndexDefinition,
     partition: &TextPartition,
-    simhasher_registry: Arc<vector::SimHasherRegistry>,
 ) -> Result<()> {
     let resolution = resolve_build_physical(
         transaction,
@@ -4699,27 +4687,24 @@ async fn validate_partition_metadata<D: Distance>(
         resolution.physical_index_id,
     )
     .map_err(|error| corruption(error.to_string()))?;
-    let index = VectorIndex::<D>::from_generation(handle.generation())
-        .with_simhasher_registry(simhasher_registry);
-    let Some(metadata) = index.get_metadata(transaction).await? else {
-        return Err(corruption("vector partition has no physical metadata"));
-    };
-    let expected =
-        VectorIndexConfig::from_v2_definition(definition, handle.generation().physical_name());
-    validate_metadata_config(&metadata.config, &expected)
+    match handle.generation().open(transaction).await? {
+        vector::VectorMetadataOpen::Proven(_) => Ok(()),
+        vector::VectorMetadataOpen::Missing => {
+            Err(corruption("vector partition has no physical metadata"))
+        }
+        vector::VectorMetadataOpen::AnotherContract { .. } => {
+            Err(corruption(METADATA_OF_ANOTHER_CONTRACT))
+        }
+    }
 }
 
-fn validate_metadata_config(
-    actual: &VectorIndexConfig,
-    expected: &VectorIndexConfig,
-) -> Result<()> {
-    if !actual.has_same_physical_contract(expected) {
-        return Err(corruption(
-            "physical vector metadata disagrees with canonical descriptor",
-        ));
-    }
-    Ok(())
-}
+/// What planning answers for a namespace that should hold metadata and does not.
+const NAMESPACE_WITHOUT_METADATA: &str = "vector physical namespace has no metadata";
+
+/// What the driver answers for a namespace whose metadata row is valid but is
+/// not the row its definition gives it.
+const METADATA_OF_ANOTHER_CONTRACT: &str =
+    "physical vector metadata disagrees with canonical descriptor";
 
 /// Closed applied-state write selected by one authoritative entity transition.
 ///

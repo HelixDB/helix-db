@@ -76,11 +76,12 @@ use crate::search::vector::storage::{
     CanonicalVectorDirectoryBackfillOutcome, CanonicalVectorRowKey, LegacyVectorMigrationRead,
     LegacyVectorValidationOutcome, LegacyVectorValidationPass, SimHashDirectoryValidationMode,
     SimHashDirectoryValidationOutcome, VectorCleanupFrom, VectorCleanupRow, VectorCleanupScan,
-    VectorRowKeyspace, VectorRows, VectorSimHashDirectoryCleanupScan, VectorWriteRows,
+    VectorMetadataEncoding, VectorMetadataOpen, VectorRowKeyspace, VectorRows,
+    VectorSimHashDirectoryCleanupScan, VectorWriteRows,
 };
 use crate::search::vector::{
     decode_item, MeasuredVectorTransaction, SearchParams, SearchResult, VectorIndexConfig,
-    VectorIndexMetadata, VectorWriteMeasurement,
+    VectorIndexMetadata, VectorMetadataContractError, VectorWriteMeasurement,
 };
 #[cfg(test)]
 use crate::search::vector::{encode_item, SimHashMode};
@@ -334,35 +335,39 @@ impl<D: Distance> VectorIndex<D> {
         definition: &crate::index_lifecycle::ValidatedVectorIndexDefinition,
         canonical_physical_name: &str,
     ) -> Result<VectorWriteMeasurement, HelixDbError> {
-        let Some(mut metadata) = VectorRows::new(transaction, &self.rows)
-            .legacy_metadata()
+        let rows = VectorRows::new(transaction, &self.rows);
+        let mut metadata = match rows
+            .open(definition, VectorMetadataEncoding::Legacy)
             .await?
-        else {
-            return Err(HelixDbError::InvariantViolation(
-                "legacy vector metadata disappeared before adoption activation".to_string(),
-            ));
-        };
-        let expected_legacy =
-            VectorIndexConfig::from_v2_definition(definition, self.rows.physical_name());
-        if !metadata.config.has_same_physical_contract(&expected_legacy) {
-            return Err(HelixDbError::InvariantViolation(
-                "legacy vector metadata changed before adoption activation".to_string(),
-            ));
-        }
-        metadata.config.index_name = canonical_physical_name.to_string();
-        let expected_current =
-            VectorIndexConfig::from_v2_definition(definition, canonical_physical_name);
-        if !metadata
-            .config
-            .has_same_physical_contract(&expected_current)
         {
-            return Err(HelixDbError::InvariantViolation(
-                "transcoded vector metadata differs from the canonical descriptor".to_string(),
-            ));
-        }
+            VectorMetadataOpen::Proven(metadata) => metadata.into_metadata(),
+            VectorMetadataOpen::Missing => {
+                return Err(HelixDbError::InvariantViolation(
+                    "legacy vector metadata disappeared before adoption activation".to_string(),
+                ));
+            }
+            VectorMetadataOpen::AnotherContract { .. } => {
+                return Err(HelixDbError::InvariantViolation(
+                    "legacy vector metadata changed before adoption activation".to_string(),
+                ));
+            }
+        };
+        metadata.config.index_name = canonical_physical_name.to_string();
+        // Only the name changed, so the renamed row is the canonical
+        // namespace's by construction; proving it keeps unproven metadata
+        // from ever being written.
+        let metadata = match metadata.prove_contract(definition, canonical_physical_name) {
+            Ok(metadata) => metadata,
+            Err(VectorMetadataContractError::InvalidState(error)) => return Err(error.into()),
+            Err(VectorMetadataContractError::AnotherContract { .. }) => {
+                return Err(HelixDbError::InvariantViolation(
+                    "transcoded vector metadata differs from the canonical descriptor".to_string(),
+                ));
+            }
+        };
         let recorder = crate::search::vector::VectorWriteRecorder::new();
         let write = recorder.bind(transaction);
-        VectorWriteRows::new(&write, &self.rows).put_metadata(&metadata)?;
+        VectorWriteRows::new(&write, &self.rows).put_metadata(metadata.metadata())?;
         match write.measurement() {
             Ok(measurement) => Ok(measurement),
             Err(error) => Err(HelixDbError::InvariantViolation(format!(
@@ -377,21 +382,20 @@ impl<D: Distance> VectorIndex<D> {
         reader: &(impl DbReadOps + Send + Sync),
         definition: &crate::index_lifecycle::ValidatedVectorIndexDefinition,
     ) -> Result<(), HelixDbError> {
-        let Some(metadata) = VectorRows::new(reader, &self.rows)
-            .legacy_metadata()
+        match VectorRows::new(reader, &self.rows)
+            .open(definition, VectorMetadataEncoding::Legacy)
             .await?
-        else {
-            return Err(HelixDbError::IndexCatalogCorruption(
+        {
+            VectorMetadataOpen::Proven(_) => Ok(()),
+            VectorMetadataOpen::Missing => Err(HelixDbError::IndexCatalogCorruption(
                 "persisted legacy vector definition has no physical metadata".to_string(),
-            ));
-        };
-        let expected = VectorIndexConfig::from_v2_definition(definition, self.rows.physical_name());
-        if !metadata.config.has_same_physical_contract(&expected) {
-            return Err(HelixDbError::IndexCatalogCorruption(
-                "legacy vector metadata conflicts with its persisted definition".to_string(),
-            ));
+            )),
+            VectorMetadataOpen::AnotherContract { .. } => {
+                Err(HelixDbError::IndexCatalogCorruption(
+                    "legacy vector metadata conflicts with its persisted definition".to_string(),
+                ))
+            }
         }
-        Ok(())
     }
 
     /// Stages one keyspace-checked cleanup token in the measured transaction.
