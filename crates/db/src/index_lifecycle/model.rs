@@ -558,24 +558,26 @@ impl TryFrom<SecondaryIndexDefinition> for ValidatedSecondaryIndexDefinition {
     }
 }
 
-/// Only vector payload codec assigned a V2 production discriminant.
-#[repr(u8)]
+/// Only vector payload codec a V2 record can store.
+///
+/// The stored byte is written and read in `encoding::v2::values::codec`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActiveVectorCodecV2 {
     /// Current byte-compatible f32 payload codec.
-    F32V1 = 0x01,
+    F32V1,
 }
 
 /// Exact stable score meaning of an active V2 vector generation.
-#[repr(u8)]
+///
+/// The stored byte is written and read in `encoding::v2::values::codec`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VectorScoreSemanticV2 {
     /// `(1 - cosine) / 2` over f32 vectors.
-    CosineHalfF32V1 = 0x01,
+    CosineHalfF32V1,
     /// Squared Euclidean distance over f32 vectors.
-    SquaredEuclideanF32V1 = 0x02,
+    SquaredEuclideanF32V1,
     /// Manhattan distance over f32 vectors.
-    ManhattanF32V1 = 0x03,
+    ManhattanF32V1,
 }
 
 impl From<vector_values::ActiveScoreSemantic> for VectorScoreSemanticV2 {
@@ -591,13 +593,14 @@ impl From<vector_values::ActiveScoreSemantic> for VectorScoreSemanticV2 {
 }
 
 /// Metric-specific zero-norm handling contract.
-#[repr(u8)]
+///
+/// The stored byte is written and read in `encoding::v2::values::codec`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CosineNormPolicyV2 {
     /// The metric does not consume a cosine norm.
-    NotApplicable = 0x00,
+    NotApplicable,
     /// Reject a zero scaled-L2 norm at the public boundary.
-    RejectZeroScaledL2V1 = 0x01,
+    RejectZeroScaledL2V1,
 }
 
 impl From<Option<vector_values::CosineNormPolicyId>> for CosineNormPolicyV2 {

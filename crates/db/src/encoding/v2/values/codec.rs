@@ -397,7 +397,7 @@ pub(super) fn put_definition(
             );
             encoder.put_u32(definition.dimension());
             put_metric(encoder, definition.metric());
-            encoder.put_u8(definition.codec() as u8);
+            encoder.put_u8(vector_codec_byte(definition.codec()));
             encoder.put_u32(definition.m());
             encoder.put_u32(definition.m0());
             encoder.put_u32(definition.ef_construction());
@@ -479,11 +479,13 @@ pub(super) fn take_definition(
             })?;
             let dimension = decoder.take_u32()?;
             let metric = take_metric(decoder)?;
-            if decoder.take_u8()? != ActiveVectorCodecV2::F32V1 as u8 {
+            // The definition constructor builds this codec only.
+            let Some(ActiveVectorCodecV2::F32V1) = vector_codec_from_byte(decoder.take_u8()?)
+            else {
                 return Err(EncodingError::Custom(
                     "unsupported V2 production vector codec".to_string(),
                 ));
-            }
+            };
             let definition = ValidatedVectorIndexDefinition::try_new(
                 element_kind,
                 label,
@@ -614,15 +616,39 @@ pub(super) fn take_physical_generation(
     }
 }
 
+/// Stored vector codec byte, in definitions and generation descriptors: 0x01
+/// is the `f32` payload codec.
+const fn vector_codec_byte(codec: ActiveVectorCodecV2) -> u8 {
+    match codec {
+        ActiveVectorCodecV2::F32V1 => 0x01,
+    }
+}
+
+const fn vector_codec_from_byte(byte: u8) -> Option<ActiveVectorCodecV2> {
+    match byte {
+        0x01 => Some(ActiveVectorCodecV2::F32V1),
+        _ => None,
+    }
+}
+
+/// Writes `dimension metric codec score cosine_norm`. The score and norm
+/// bytes are written here and read back in [`take_vector_descriptor`].
 fn put_vector_descriptor_semantics(
     encoder: &mut ValueEncoder,
     descriptor: VectorGenerationDescriptor,
 ) {
     encoder.put_u32(descriptor.dimension());
     put_metric(encoder, descriptor.metric());
-    encoder.put_u8(descriptor.codec() as u8);
-    encoder.put_u8(descriptor.score_semantic() as u8);
-    encoder.put_u8(descriptor.cosine_norm_policy() as u8);
+    encoder.put_u8(vector_codec_byte(descriptor.codec()));
+    encoder.put_u8(match descriptor.score_semantic() {
+        VectorScoreSemanticV2::CosineHalfF32V1 => 0x01,
+        VectorScoreSemanticV2::SquaredEuclideanF32V1 => 0x02,
+        VectorScoreSemanticV2::ManhattanF32V1 => 0x03,
+    });
+    encoder.put_u8(match descriptor.cosine_norm_policy() {
+        CosineNormPolicyV2::NotApplicable => 0x00,
+        CosineNormPolicyV2::RejectZeroScaledL2V1 => 0x01,
+    });
 }
 
 fn take_vector_descriptor(
@@ -631,9 +657,9 @@ fn take_vector_descriptor(
 ) -> Result<VectorGenerationDescriptor, EncodingError> {
     let dimension = decoder.take_u32()?;
     let metric = take_metric(decoder)?;
-    let codec = match decoder.take_u8()? {
-        0x01 => ActiveVectorCodecV2::F32V1,
-        unknown => return Err(unknown_discriminant("active vector codec", unknown)),
+    let codec = decoder.take_u8()?;
+    let Some(codec) = vector_codec_from_byte(codec) else {
+        return Err(unknown_discriminant("active vector codec", codec));
     };
     let score = match decoder.take_u8()? {
         0x01 => VectorScoreSemanticV2::CosineHalfF32V1,
