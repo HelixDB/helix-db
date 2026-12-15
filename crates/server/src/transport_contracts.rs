@@ -20,7 +20,7 @@ use db::query_service::{
 use db::{HelixDB, HelixDbSource, ProcessLocalDatabaseToken};
 use helix_ast::batch;
 use helix_ast::index::IndexSpec;
-use helix_ast::query::{QueryRequest, QueryRequestType};
+use helix_ast::query::{QueryRequest, QueryRequestType, QueryValue};
 use helix_ast::traversal;
 use helix_db_testkit::fixtures::QueryCorpusAdapter;
 use helix_db_testkit::transport_corpus::{
@@ -371,6 +371,219 @@ fn vector_input_errors_are_client_failures_but_physical_errors_are_internal() {
             tonic::Code::Internal
         );
     }
+}
+
+/// A query vector or a written vector property that an Active vector index
+/// rejects reaches the client with a fixed HTTP status and body and a fixed
+/// gRPC status, code metadata and message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_vectors_reach_clients_with_a_fixed_status_code_and_message() {
+    use helix_ast::index::VectorDistanceMetric;
+    use helix_ast::value::PropertyInput;
+
+    const LABEL: &str = "PinnedVector";
+    let db = fresh_database("transport-vector-validation-errors").await;
+    for (property, metric) in [
+        ("euclidean", VectorDistanceMetric::Euclidean),
+        ("cosine", VectorDistanceMetric::Cosine),
+        ("manhattan", VectorDistanceMetric::Manhattan),
+    ] {
+        let receipt = db
+            .query(QueryRequest::write(
+                batch::write_batch()
+                    .var_as(
+                        "operation",
+                        traversal::g().create_index_if_not_exists(IndexSpec::node_vector(
+                            LABEL,
+                            property,
+                            std::num::NonZeroUsize::new(3).unwrap(),
+                            metric,
+                            None::<String>,
+                        )),
+                    )
+                    .returning(["operation"]),
+            ))
+            .await
+            .unwrap();
+        let operation_id = receipt["operation"]["operation_id"]
+            .as_str()
+            .expect("an accepted build names its operation")
+            .to_owned();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let status = db
+                    .query(QueryRequest::read(
+                        batch::read_batch()
+                            .var_as(
+                                "status",
+                                traversal::g().get_index_operation(operation_id.as_str()),
+                            )
+                            .returning(["status"]),
+                    ))
+                    .await
+                    .unwrap();
+                match status["status"]["status"].as_str() {
+                    Some("succeeded") => break,
+                    Some("queued" | "running") => tokio::task::yield_now().await,
+                    state => panic!("{property} build reached {state:?}"),
+                }
+            }
+        })
+        .await
+        .expect("an empty vector index activates within thirty seconds");
+    }
+
+    let search = |property: &str, vector: &[f32]| {
+        QueryRequest::read(
+            batch::read_batch()
+                .var_as(
+                    "ids",
+                    traversal::g()
+                        .vector_search_nodes_with(
+                            LABEL,
+                            property,
+                            PropertyInput::from(vector.to_vec()),
+                            1_usize,
+                            None,
+                        )
+                        .id(),
+                )
+                .returning(["ids"]),
+        )
+    };
+    let search_by_parameter = |property: &str, vector: &[f32]| {
+        QueryRequest::read(
+            batch::read_batch()
+                .var_as(
+                    "ids",
+                    traversal::g()
+                        .vector_search_nodes_with(
+                            LABEL,
+                            property,
+                            PropertyInput::param("query"),
+                            1_usize,
+                            None,
+                        )
+                        .id(),
+                )
+                .returning(["ids"]),
+        )
+        .with_parameter_value(
+            "query",
+            QueryValue::Array(vector.iter().copied().map(QueryValue::F32).collect()),
+        )
+    };
+    let insert = |property: &str, vector: &[f32]| {
+        QueryRequest::write(
+            batch::write_batch()
+                .var_as(
+                    "id",
+                    traversal::g()
+                        .add_n(
+                            LABEL,
+                            vec![(property, PropertyInput::from(vector.to_vec()))],
+                        )
+                        .id(),
+                )
+                .returning(["id"]),
+        )
+    };
+    let vectors: [(&str, &str, &[f32], &str, &str); 6] = [
+        (
+            "dimension mismatch",
+            "euclidean",
+            &[1.0, 2.0],
+            "invalid_vector_dimension",
+            "Invalid vector dimension: expected 3, got 2",
+        ),
+        (
+            "not a number",
+            "euclidean",
+            &[1.0, f32::NAN, 3.0],
+            "invalid_vector_component",
+            "Invalid vector component at index 1: value must be finite",
+        ),
+        (
+            "infinite",
+            "cosine",
+            &[1.0, 2.0, f32::NEG_INFINITY],
+            "invalid_vector_component",
+            "Invalid vector component at index 2: value must be finite",
+        ),
+        (
+            "zero-norm cosine",
+            "cosine",
+            &[0.0, -0.0, 0.0],
+            "zero_norm_cosine_vector",
+            "Invalid cosine vector: norm must be non-zero",
+        ),
+        (
+            "Euclidean magnitude",
+            "euclidean",
+            &[1.0, -1e19, 0.0],
+            "vector_component_magnitude_exceeded",
+            "Euclidean vector dimension 3 component 1 magnitude 10000000000000000000 exceeds \
+             inclusive maximum 3765425700000000000",
+        ),
+        (
+            "Manhattan magnitude",
+            "manhattan",
+            &[3e37, 0.0, 0.0],
+            "vector_component_magnitude_exceeded",
+            "Manhattan vector dimension 3 component 0 magnitude \
+             30000000000000000000000000000000000000 exceeds inclusive maximum \
+             28356862000000000000000000000000000000",
+        ),
+    ];
+
+    let service = HelixQueryService::new(Arc::clone(&db));
+    for (path, request) in [
+        ("search", &search as &dyn Fn(&str, &[f32]) -> QueryRequest),
+        ("search by parameter", &search_by_parameter),
+        ("insert", &insert),
+    ] {
+        for (case, property, vector, code, message) in vectors {
+            // No request carries a non-finite query vector this far: the
+            // planner rejects the literal and a parameter cannot be bound.
+            if path != "insert" && !vector.iter().all(|value| value.is_finite()) {
+                continue;
+            }
+            let name = format!("{path}: {case}");
+            let embedded = db.query(request(property, vector)).await.expect_err(&name);
+            assert_eq!(embedded.to_string(), message, "{name}");
+            // The transports name the database as the failure's source.
+            let message = format!("db error: {message}");
+
+            let error = service
+                .execute_query(request(property, vector))
+                .await
+                .expect_err(&name);
+            let response = http::service_error_response(error);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name}");
+            let body = to_bytes(response.into_body(), MAX_QUERY_BODY_BYTES)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({"error": code, "msg": message}),
+                "{name}"
+            );
+
+            let error = service
+                .execute_query(request(property, vector))
+                .await
+                .expect_err(&name);
+            let status = grpc::status_from_service_error(error);
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{name}");
+            assert_eq!(
+                status.metadata().get("helix-error-code").unwrap(),
+                code,
+                "{name}"
+            );
+            assert_eq!(status.message(), message, "{name}");
+        }
+    }
+    db.close().await.unwrap();
 }
 
 #[tokio::test]
