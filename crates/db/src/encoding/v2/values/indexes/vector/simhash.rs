@@ -1,4 +1,5 @@
-//! Current-format persisted SimHash values.
+//! Current-format persisted SimHash values, and the constants that decide
+//! which bits they hold.
 //!
 //! Dedicated vector-hot SimHash rows contain exactly one little-endian `u64`.
 //! The algorithm seed/version belongs in the additive generation descriptor,
@@ -7,6 +8,13 @@
 use crate::encoding::error::EncodingError;
 
 const SIMHASH_LEN: usize = core::mem::size_of::<u64>();
+
+/// Number of bits in a SimHash code
+pub(crate) const SIMHASH_BITS: usize = 64;
+/// Seed used by every currently supported persisted SimHash row.
+pub(crate) const CURRENT_SIMHASH_SEED: u64 = 42;
+/// Algorithm identity used by every currently supported persisted SimHash row.
+pub(crate) const CURRENT_SIMHASH_ALGORITHM_VERSION: u16 = 1;
 
 /// Encodes SimHash bits in the deployed eight-byte little-endian format.
 #[must_use]
@@ -33,6 +41,20 @@ pub(crate) fn decode_simhash(data: &[u8]) -> Result<u64, EncodingError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The seed and width decide every stored SimHash bit, and the version
+    /// names the algorithm that produced them.
+    #[test]
+    fn simhash_seed_version_and_width_are_frozen() {
+        assert_eq!(
+            (
+                CURRENT_SIMHASH_SEED,
+                CURRENT_SIMHASH_ALGORITHM_VERSION,
+                SIMHASH_BITS
+            ),
+            (42, 1, 64)
+        );
+    }
 
     #[test]
     fn simhash_bytes_are_frozen() {

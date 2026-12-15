@@ -75,7 +75,10 @@ impl SimHasher {
     /// Uses a fixed seed for reproducibility - all instances will generate
     /// the same hyperplanes for a given dimension.
     pub fn new(dimension: usize) -> Self {
-        Self::new_with_seed(dimension, 42)
+        Self::new_with_seed(
+            dimension,
+            crate::encoding::v2::values::indexes::vector::simhash::CURRENT_SIMHASH_SEED,
+        )
     }
 
     /// Create a new SimHasher with a specific seed

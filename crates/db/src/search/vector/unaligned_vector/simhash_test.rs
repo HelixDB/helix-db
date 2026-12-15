@@ -38,7 +38,7 @@ mod tests {
     fn seeded_projections_and_hash_bits_are_frozen() {
         use sha2::{Digest, Sha256};
 
-        use crate::search::vector::generation::CURRENT_SIMHASH_SEED;
+        use crate::encoding::v2::values::indexes::vector::simhash::CURRENT_SIMHASH_SEED;
 
         let frozen = [3, 128, 768, 1536].map(|dimension| {
             let hasher = SimHasher::new_with_seed(dimension, CURRENT_SIMHASH_SEED);

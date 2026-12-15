@@ -290,8 +290,10 @@ impl<D: Distance> VectorIndex<D> {
             params.simhash_mode,
             CollisionThreshold::try_new(
                 simhash_threshold,
-                NonZeroUsize::new(crate::search::vector::SIMHASH_BITS)
-                    .expect("SimHash bit width is nonzero"),
+                NonZeroUsize::new(
+                    crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS,
+                )
+                .expect("SimHash bit width is nonzero"),
             )
             .map_err(|error| HelixDbError::InvalidVectorConfig(error.into()))?,
             base_sampling_ratio,

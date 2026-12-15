@@ -11,8 +11,9 @@ use crate::config::{
     TextIndexDefinition, VectorElementType, VectorIndexDefinition,
 };
 use crate::encoding::v2::values::indexes::vector as vector_values;
+use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS;
 use crate::search::vector::distance::{self, Distance};
-use crate::search::vector::{VectorDistanceMetric, SIMHASH_BITS};
+use crate::search::vector::VectorDistanceMetric;
 
 /// Maximum UTF-8 byte length of an index label, property, or tenant property.
 pub const INDEX_COMPONENT_MAX_LEN: usize = u16::MAX as usize;

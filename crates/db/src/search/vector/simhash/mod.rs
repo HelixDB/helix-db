@@ -9,10 +9,11 @@ use std::sync::Arc;
 
 use crate::encoding::keys::{scope::DataScope, DataKey, DataKeyKind};
 use crate::encoding::v2::keys::indexes::vector::{VectorKey, VectorSimHashKey};
-use crate::encoding::v2::values::indexes::vector::simhash::{decode_simhash, encode_simhash};
+use crate::encoding::v2::values::indexes::vector::simhash::{
+    decode_simhash, encode_simhash, CURRENT_SIMHASH_ALGORITHM_VERSION, CURRENT_SIMHASH_SEED,
+};
 use crate::encoding::NodeId;
 use crate::error::HelixDbError;
-use crate::search::vector::generation::{CURRENT_SIMHASH_ALGORITHM_VERSION, CURRENT_SIMHASH_SEED};
 use crate::search::vector::storage::transaction::MeasuredVectorTransaction;
 use crate::transaction::Mutation;
 
@@ -25,9 +26,6 @@ pub(crate) use registry::{SimHashIdentity, SimHasherRegistry, SimHasherRegistryL
 pub use super::unaligned_vector::{SimHash, SimHashError, SimHasher};
 
 pub(crate) mod registry;
-
-/// Number of bits in a SimHash code
-pub const SIMHASH_BITS: usize = 64;
 
 /// Frozen deployed default for the 64-bit SimHash collision threshold.
 ///
@@ -238,20 +236,6 @@ mod tests {
                 .await
                 .expect("test db should open"),
         )
-    }
-
-    /// The seed and width decide every stored SimHash bit, and the version
-    /// names the algorithm that produced them.
-    #[test]
-    fn simhash_seed_version_and_width_are_frozen() {
-        assert_eq!(
-            (
-                CURRENT_SIMHASH_SEED,
-                CURRENT_SIMHASH_ALGORITHM_VERSION,
-                SIMHASH_BITS
-            ),
-            (42, 1, 64)
-        );
     }
 
     #[test]

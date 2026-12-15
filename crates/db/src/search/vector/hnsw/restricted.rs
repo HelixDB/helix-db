@@ -27,6 +27,7 @@ use crate::error::HelixDbError;
 
 use super::index::VectorIndex;
 use super::model::Candidate;
+use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS;
 use crate::search::vector::configuration::VectorIndexState;
 use crate::search::vector::distance::Distance;
 use crate::search::vector::item::Item;
@@ -34,7 +35,7 @@ use crate::search::vector::storage::{CanonicalVectorRowKey, SimHashDirectoryEntr
 use crate::search::vector::unaligned_vector::UnalignedVector;
 use crate::search::vector::{
     decode_item_borrowed, ResultCount, SearchParams, SearchResult, ValidatedMetricVector,
-    VectorDimension, VectorParameterError, SIMHASH_BITS,
+    VectorDimension, VectorParameterError,
 };
 
 const MAX_RESTRICTED_CANDIDATES: u64 = 1_000_000;

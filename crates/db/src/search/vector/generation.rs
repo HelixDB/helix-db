@@ -11,6 +11,9 @@ use std::num::NonZeroU64;
 use std::num::{NonZeroU16, NonZeroUsize};
 
 use crate::encoding::keys::scope::DataScope;
+use crate::encoding::v2::values::indexes::vector::simhash::{
+    CURRENT_SIMHASH_ALGORITHM_VERSION, CURRENT_SIMHASH_SEED,
+};
 use crate::index_lifecycle::{
     ActiveIndexHandle, IndexElementKind, IndexGenerationId, IndexId, IndexOperationId,
     IndexRecordV2, IndexRevision, IndexStateV2, PhysicalGeneration,
@@ -20,11 +23,6 @@ use crate::index_lifecycle::{
 use crate::search::vector::distance::{with_distance, Distance};
 use crate::search::vector::simhash::SimHashIdentity;
 use crate::search::vector::{VectorDimension, VectorDimensionError, VectorDistanceMetric};
-
-/// Seed used by every currently supported persisted SimHash row.
-pub(crate) const CURRENT_SIMHASH_SEED: u64 = 42;
-/// Algorithm identity used by every currently supported persisted SimHash row.
-pub(crate) const CURRENT_SIMHASH_ALGORITHM_VERSION: u16 = 1;
 
 /// Complete expected identity supplied by a canonical lifecycle record.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
