@@ -5,8 +5,9 @@
 //!         [header: f32]  [component 0: f32] [component 1: f32] ...
 //! ```
 //!
-//! Every `f32` is IEEE 754 binary32, little-endian. The metric of the row's
-//! index fixes what the header value is:
+//! Every `f32` is IEEE 754 binary32, little-endian; the crate does not build
+//! for a big-endian target. The metric of the row's index fixes what the
+//! header value is:
 //!
 //! | metric    | header value                                      |
 //! |-----------|---------------------------------------------------|
@@ -39,6 +40,16 @@ pub(crate) const HEADER_LEN: usize = 4;
 pub(crate) const COMPONENT_LEN: usize = 4;
 
 const _: () = assert!(HEADER_LEN == size_of::<f32>() && COMPONENT_LEN == size_of::<f32>());
+
+// The header is written and read little-endian here, while the vector runtime
+// builds the payload from native `f32`s and its kernels read a stored payload
+// in place. Those agree, and match the rows already stored, only where native
+// order is little-endian.
+#[cfg(not(target_endian = "little"))]
+compile_error!(
+    "vector item rows are little-endian and their payload is read in place as native f32; \
+     a big-endian target would write a different format"
+);
 
 /// Why bytes are not an item row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
