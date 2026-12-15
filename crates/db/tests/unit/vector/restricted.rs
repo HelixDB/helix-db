@@ -23,15 +23,15 @@ use slatedb::IsolationLevel;
 use super::*;
 use crate::encoding::keys::scope::DataScope;
 use crate::encoding::v2::keys::indexes::vector::{
-    VectorIndexMetadataKey, VectorItemKey, VectorKey, VectorLayer0NeighborsKey,
-    VectorSimHashDirectoryKey, VectorSimHashKey,
+    order_code_from_simhash_bits, VectorIndexMetadataKey, VectorItemKey, VectorKey,
+    VectorLayer0NeighborsKey, VectorSimHashDirectoryKey, VectorSimHashKey,
 };
 use crate::encoding::v2::values::indexes::vector::encode_layer0_neighbors;
 use crate::encoding::v2::values::indexes::vector::markers::encode_simhash_directory_marker_v1;
 use crate::encoding::v2::values::indexes::vector::metadata::encode_metadata;
 use crate::encoding::v2::values::indexes::vector::simhash::encode_simhash;
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
-use crate::search::vector::simhash::{order_code_from_simhash_bits, SimHashCache};
+use crate::search::vector::simhash::SimHashCache;
 use crate::search::vector::test_support;
 use crate::search::vector::{
     self, encode_item, MeasuredVectorTransaction, SimHasherRegistry, VectorIndexConfig,

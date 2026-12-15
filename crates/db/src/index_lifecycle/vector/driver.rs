@@ -6289,7 +6289,7 @@ mod tests {
                         crate::encoding::v2::keys::indexes::vector::VectorKey::Vector(
                             crate::encoding::v2::keys::indexes::vector::VectorItemKey::new(
                                 physical_index_id.get(),
-                                crate::search::vector::simhash::order_code_from_simhash_bits(
+                                crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(
                                     simhash_bits,
                                 ),
                                 1,

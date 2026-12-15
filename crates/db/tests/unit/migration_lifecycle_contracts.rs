@@ -1590,7 +1590,7 @@ pub(crate) async fn run_vector_corruption_contracts() {
                     kind: crate::encoding::v1::keys::DataKeyKind::Vector(VectorKey::Vector(
                         crate::encoding::v1::keys::vectors::VectorItemKey::new(
                             physical_id,
-                            crate::search::vector::simhash::order_code_from_simhash_bits(simhash),
+                            crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(simhash),
                             77,
                         ),
                     )),
@@ -3296,7 +3296,9 @@ pub(crate) async fn run_vector_zero_cosine_recovery_contract() {
         kind: crate::encoding::v1::keys::DataKeyKind::Vector(VectorKey::Vector(
             VectorItemKey::new(
                 physical_id,
-                crate::search::vector::simhash::order_code_from_simhash_bits(simhash_bits),
+                crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(
+                    simhash_bits,
+                ),
                 zero_entity_id,
             ),
         )),

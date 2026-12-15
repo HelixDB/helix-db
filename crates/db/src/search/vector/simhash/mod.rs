@@ -36,30 +36,6 @@ pub const SIMHASH_BITS: usize = 64;
 /// floating-point formula change from silently changing persisted defaults.
 pub const DEFAULT_SIMHASH_COLLISION_THRESHOLD: usize = 43;
 
-/// Derive a locality ordering code from a 64-bit SimHash.
-///
-/// The mapping uses 4 bands of 16 bits and interleaves bit-planes
-/// high-to-low: `b0[15], b1[15], b2[15], b3[15], b0[14], ...`.
-///
-/// The returned value is encoded with `to_be_bytes()` in ordered keys.
-#[inline]
-pub(crate) fn order_code_from_simhash_bits(bits: u64) -> u64 {
-    let b0 = ((bits >> 48) & 0xFFFF) as u16;
-    let b1 = ((bits >> 32) & 0xFFFF) as u16;
-    let b2 = ((bits >> 16) & 0xFFFF) as u16;
-    let b3 = (bits & 0xFFFF) as u16;
-
-    let mut code = 0u64;
-    for bit in (0..16).rev() {
-        code = (code << 1) | (((b0 >> bit) & 1) as u64);
-        code = (code << 1) | (((b1 >> bit) & 1) as u64);
-        code = (code << 1) | (((b2 >> bit) & 1) as u64);
-        code = (code << 1) | (((b3 >> bit) & 1) as u64);
-    }
-
-    code
-}
-
 /// Transactional cache for dedicated SimHash rows.
 ///
 /// SimHash codes are stored in vector-hot keyspace (`0xF0`) which provides:
@@ -262,42 +238,6 @@ mod tests {
                 .await
                 .expect("test db should open"),
         )
-    }
-
-    #[test]
-    fn test_order_code_from_simhash_bits_basic_extremes() {
-        assert_eq!(order_code_from_simhash_bits(0), 0);
-        assert_eq!(order_code_from_simhash_bits(u64::MAX), u64::MAX);
-    }
-
-    #[test]
-    fn test_order_code_from_simhash_bits_interleaves_band_msb() {
-        let only_b0_msb = 1u64 << 63;
-        let only_b1_msb = 1u64 << 47;
-        let only_b2_msb = 1u64 << 31;
-        let only_b3_msb = 1u64 << 15;
-
-        assert_eq!(order_code_from_simhash_bits(only_b0_msb), 1u64 << 63);
-        assert_eq!(order_code_from_simhash_bits(only_b1_msb), 1u64 << 62);
-        assert_eq!(order_code_from_simhash_bits(only_b2_msb), 1u64 << 61);
-        assert_eq!(order_code_from_simhash_bits(only_b3_msb), 1u64 << 60);
-    }
-
-    /// The order code is the `order_code` field of every item key and
-    /// SimHash directory key, so the code of a given SimHash is stored.
-    #[test]
-    fn order_codes_are_frozen() {
-        for (bits, order_code) in [
-            (0x0123_4567_89ab_cdef_u64, 0x3500_350f_35f0_35ff_u64),
-            (0x1492_4e01_e54f_7a49, 0x2739_5e52_8308_32a7),
-            (0xcb7d_a194_a7f7_1049, 0xe861_82ae_6bae_9e2b),
-            (0xffff_0000_0000_0000, 0x8888_8888_8888_8888),
-            (0x0000_0000_0000_ffff, 0x1111_1111_1111_1111),
-            (0x0000_0000_0000_0011, 0x0000_0000_0001_0001),
-            (0x8000_0000_0000_0001, 0x8000_0000_0000_0001),
-        ] {
-            assert_eq!(order_code_from_simhash_bits(bits), order_code);
-        }
     }
 
     /// The seed and width decide every stored SimHash bit, and the version

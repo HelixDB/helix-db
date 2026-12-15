@@ -22,9 +22,9 @@ use crate::batch_reads::BatchReads;
 use crate::encoding::error::EncodingError;
 use crate::encoding::keys::{scope::DataScope, DataKey, DataKeyKind};
 use crate::encoding::v2::keys::indexes::vector::{
-    VectorEntryCandidateKey, VectorEntryCandidateNodeKey, VectorEntryCandidatePrefixKey,
-    VectorIndexMetadataKey, VectorItemKey, VectorItemPrefixKey, VectorKey,
-    VectorLayer0NeighborsKey, VectorMemoryPrefixKey, VectorReverseEdgeKey,
+    order_code_from_simhash_bits, VectorEntryCandidateKey, VectorEntryCandidateNodeKey,
+    VectorEntryCandidatePrefixKey, VectorIndexMetadataKey, VectorItemKey, VectorItemPrefixKey,
+    VectorKey, VectorLayer0NeighborsKey, VectorMemoryPrefixKey, VectorReverseEdgeKey,
     VectorReverseEdgePrefixKey, VectorSimHashDirectoryKey, VectorSimHashDirectoryPrefixKey,
     VectorSimHashKey, VectorStorageLane, VectorUpperNeighborsKey, VectorUpperVectorKey,
 };
@@ -999,7 +999,7 @@ where
         let simhash_bits = decode_simhash(&simhash_value)?;
         let vector_key = self.keyspace.key(VectorKey::Vector(VectorItemKey::new(
             self.keyspace.index_id(),
-            super::simhash::order_code_from_simhash_bits(simhash_bits),
+            order_code_from_simhash_bits(simhash_bits),
             entity_id,
         )));
         let vector_value = self.read.get(&vector_key).await?;
@@ -1256,7 +1256,7 @@ where
                 };
                 let item_key = self.keyspace.key(VectorKey::Vector(VectorItemKey::new(
                     self.keyspace.index_id(),
-                    super::simhash::order_code_from_simhash_bits(bits),
+                    order_code_from_simhash_bits(bits),
                     entry_point,
                 )));
                 let Some(item_value) = self.read.get(item_key).await? else {
@@ -1571,7 +1571,7 @@ where
                     self.keyspace
                         .key(VectorKey::SimHashDirectory(VectorSimHashDirectoryKey::new(
                             self.keyspace.index_id(),
-                            super::simhash::order_code_from_simhash_bits(bits),
+                            order_code_from_simhash_bits(bits),
                             entry_point,
                         )));
                 let marker_value = self.read.get(&marker_key).await?;
@@ -3576,7 +3576,9 @@ mod tests {
         db.put(
             keyspace.key(VectorKey::Vector(VectorItemKey::new(
                 keyspace.index_id(),
-                super::super::simhash::order_code_from_simhash_bits(simhash_bits),
+                crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(
+                    simhash_bits,
+                ),
                 4,
             ))),
             crate::search::vector::encode_item(&Item::<distance::Cosine>::new(vector.clone())),
@@ -3636,7 +3638,8 @@ mod tests {
         let rows = VectorRows::new(&db, &keyspace);
         let entity_id = 7;
         let simhash_bits = 17;
-        let order_code = super::super::simhash::order_code_from_simhash_bits(simhash_bits);
+        let order_code =
+            crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(simhash_bits);
         let marker_key = keyspace.key(VectorKey::SimHashDirectory(VectorSimHashDirectoryKey::new(
             keyspace.index_id(),
             order_code,

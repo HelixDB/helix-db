@@ -1168,8 +1168,9 @@ impl<D: Distance> VectorIndex<D> {
             .simhasher()
             .hash_from_slice(query.vector)
             .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
-        let query_order =
-            crate::search::vector::simhash::order_code_from_simhash_bits(query_hash.bits());
+        let query_order = crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(
+            query_hash.bits(),
+        );
         let rows = VectorRows::new(read, self.row_keyspace());
         let mut directory_seeds = Vec::<(u32, NodeId, SimHashDirectoryEntry)>::new();
 

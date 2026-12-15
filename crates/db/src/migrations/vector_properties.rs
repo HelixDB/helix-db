@@ -893,7 +893,9 @@ mod tests {
                     scope: DataScope::LegacyUnscoped,
                     kind: DataKeyKind::Vector(VectorKey::Vector(VectorItemKey::new(
                         physical_id,
-                        vector::simhash::order_code_from_simhash_bits(bits),
+                        crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(
+                            bits,
+                        ),
                         entity_id,
                     ))),
                 }

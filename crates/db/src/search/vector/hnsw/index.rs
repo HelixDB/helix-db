@@ -30,6 +30,7 @@ use slatedb::DbTransaction;
 use slatedb::IsolationLevel;
 
 use crate::encoding::keys::scope::DataScope;
+use crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits;
 #[cfg(test)]
 use crate::encoding::v2::keys::indexes::vector::VectorKey;
 #[cfg(test)]
@@ -68,7 +69,7 @@ use crate::search::vector::cache::store::{
 };
 use crate::search::vector::distance::Distance;
 use crate::search::vector::item::Item;
-use crate::search::vector::simhash::{order_code_from_simhash_bits, SimHashCache};
+use crate::search::vector::simhash::SimHashCache;
 use crate::search::vector::storage::{
     CanonicalVectorDirectoryBackfillOutcome, CanonicalVectorRowKey, LegacyVectorMigrationRead,
     LegacyVectorValidationOutcome, LegacyVectorValidationPass, SimHashDirectoryValidationMode,

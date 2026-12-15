@@ -207,7 +207,7 @@ async fn legacy_migration_read_contracts() {
         .put(
             keyspace.key(VectorKey::Vector(VectorItemKey::new(
                 keyspace.index_id(),
-                crate::search::vector::simhash::order_code_from_simhash_bits(17),
+                crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(17),
                 4,
             ))),
             encode_item(&Item::<distance::Cosine>::new(vec![1.0, 0.0, 0.0])),
@@ -379,7 +379,7 @@ async fn simhash_directory_migration_contracts() {
         VectorRowKeyspace::from_legacy_name(physical_name.into(), DataScope::LegacyUnscoped);
     let simhash_bits = 17;
     let first_order_code =
-        crate::search::vector::simhash::order_code_from_simhash_bits(simhash_bits);
+        crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(simhash_bits);
     let first_node_id = 1;
     let second_order_code = first_order_code.saturating_add(1);
     let second_node_id = 2;
@@ -834,7 +834,9 @@ async fn simhash_directory_migration_contracts() {
     let missing_entry_marker =
         keyspace.key(VectorKey::SimHashDirectory(VectorSimHashDirectoryKey::new(
             keyspace.index_id(),
-            crate::search::vector::simhash::order_code_from_simhash_bits(missing_entry_bits),
+            crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(
+                missing_entry_bits,
+            ),
             99,
         )));
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -1546,7 +1548,7 @@ async fn legacy_validation_entry_point_contracts() {
         }
         let item_key = keyspace.key(VectorKey::Vector(VectorItemKey::new(
             keyspace.index_id(),
-            crate::search::vector::simhash::order_code_from_simhash_bits(17),
+            crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(17),
             1,
         )));
         if matches!(fixture, Fixture::MalformedPayload | Fixture::Valid) {

@@ -17,13 +17,14 @@ use slatedb::IsolationLevel;
 
 use super::{scale_result_id, VectorIndex};
 use crate::encoding::v2::keys::indexes::vector::{
-    VectorIndexMetadataKey, VectorItemKey, VectorKey, VectorLayer0NeighborsKey,
+    order_code_from_simhash_bits, VectorIndexMetadataKey, VectorItemKey, VectorKey,
+    VectorLayer0NeighborsKey,
 };
 use crate::encoding::v2::values::indexes::vector::encode_layer0_neighbors;
 use crate::encoding::v2::values::indexes::vector::metadata::encode_metadata;
 use crate::search::vector::distance::{Cosine, Distance};
 use crate::search::vector::item::Item;
-use crate::search::vector::simhash::{order_code_from_simhash_bits, SimHashCache};
+use crate::search::vector::simhash::SimHashCache;
 use crate::search::vector::{
     encode_item, SearchParams, SimHashMode, VectorIndexConfig, VectorIndexMetadata,
 };

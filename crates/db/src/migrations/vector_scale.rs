@@ -35,6 +35,7 @@ use crate::encoding::v1::keys::vectors::{
 };
 use crate::encoding::v1::keys::{DataKeyKind, Key, NodePropertyKey};
 use crate::encoding::v1::values::vectors::simhash;
+use crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits;
 use crate::encoding::v2::keys::{GlobalKey, ManagedIndexKey as IndexKey, ScopedKey};
 use crate::encoding::v2::legacy::vector::metadata as legacy_metadata;
 use crate::encoding::v2::values::indexes::vector::metadata;
@@ -53,7 +54,6 @@ use crate::index_lifecycle::{
 };
 use crate::search::vector::distance::Cosine;
 use crate::search::vector::item::Item;
-use crate::search::vector::simhash::order_code_from_simhash_bits;
 use crate::search::vector::{self, VectorDistanceMetric, VectorIndexConfig, VectorIndexMetadata};
 
 use super::{
