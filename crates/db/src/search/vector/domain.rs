@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 
 use super::unaligned_vector::UnalignedVector;
-use super::{VectorDimension, VectorDistanceMetric};
+use super::{VectorDimension, VectorDimensionMismatch, VectorDistanceMetric, VectorRef};
 
 /// Inclusive component magnitude limit for a bounded active metric.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -109,12 +109,7 @@ impl<'a> ValidatedMetricVector<'a> {
         metric: VectorDistanceMetric,
         dimension: VectorDimension,
     ) -> Result<Self, VectorValidationError> {
-        if values.len() != dimension.get() {
-            return Err(VectorValidationError::DimensionMismatch {
-                expected: dimension.get(),
-                actual: values.len(),
-            });
-        }
+        VectorRef::try_new(&values, dimension)?;
         for (index, component) in values.iter().enumerate() {
             if !component.is_finite() {
                 return Err(VectorValidationError::NonFiniteComponent { index });
@@ -215,13 +210,8 @@ pub(crate) enum VectorMagnitudeDomainError {
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub(crate) enum VectorValidationError {
     /// The vector length did not match authoritative metadata.
-    #[error("vector dimension mismatch: expected {expected}, got {actual}")]
-    DimensionMismatch {
-        /// Authoritative component count.
-        expected: usize,
-        /// Observed component count.
-        actual: usize,
-    },
+    #[error(transparent)]
+    DimensionMismatch(#[from] VectorDimensionMismatch),
     /// One component was NaN or infinite.
     #[error("vector component {index} is not finite")]
     NonFiniteComponent {
@@ -344,7 +334,7 @@ mod tests {
                 VectorDistanceMetric::Euclidean,
                 dimension
             ),
-            Err(VectorValidationError::DimensionMismatch { .. })
+            Err(VectorValidationError::DimensionMismatch(_))
         ));
         assert!(matches!(
             ValidatedMetricVector::try_from_slice(

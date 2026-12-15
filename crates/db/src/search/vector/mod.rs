@@ -179,7 +179,9 @@ pub(crate) use cache::registry::{VectorCacheRegistry, VectorCacheVisibility};
 pub(crate) use cache::store::VectorMemoryStore;
 pub use configuration::VectorConfigError;
 pub(crate) use configuration::VectorIndexState;
-pub use dimension::{SameDimensionPair, VectorDimension, VectorDimensionError, VectorRef};
+pub use dimension::{
+    SameDimensionPair, VectorDimension, VectorDimensionError, VectorDimensionMismatch, VectorRef,
+};
 pub use distance::Distance;
 pub(crate) use domain::{ValidatedMetricVector, VectorValidationError};
 pub(crate) use generation::ValidatedVectorCleanupAuthority;
@@ -905,9 +907,10 @@ pub enum VectorItemDecodeError {
 impl From<VectorValidationError> for VectorItemDecodeError {
     fn from(error: VectorValidationError) -> Self {
         match error {
-            VectorValidationError::DimensionMismatch { expected, actual } => {
-                Self::DimensionMismatch { expected, actual }
-            }
+            VectorValidationError::DimensionMismatch(VectorDimensionMismatch {
+                expected,
+                actual,
+            }) => Self::DimensionMismatch { expected, actual },
             VectorValidationError::NonFiniteComponent { index } => {
                 Self::NonFiniteComponent { index }
             }

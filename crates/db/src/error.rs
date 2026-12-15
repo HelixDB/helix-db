@@ -3,7 +3,8 @@
 use crate::config::ConfigError;
 use crate::encoding::error::EncodingError;
 use crate::search::vector::{
-    VectorConfigError, VectorDistanceMetric, VectorItemDecodeError, VectorValidationError,
+    VectorConfigError, VectorDimensionMismatch, VectorDistanceMetric, VectorItemDecodeError,
+    VectorValidationError,
 };
 use helix_ast::error_code;
 /// Whether a unique-index error names a node or an edge.
@@ -1135,12 +1136,13 @@ impl HelixDbError {
 impl From<VectorValidationError> for HelixDbError {
     fn from(error: VectorValidationError) -> Self {
         match error {
-            VectorValidationError::DimensionMismatch { expected, actual } => {
-                Self::InvalidDimension {
-                    expected,
-                    got: actual,
-                }
-            }
+            VectorValidationError::DimensionMismatch(VectorDimensionMismatch {
+                expected,
+                actual,
+            }) => Self::InvalidDimension {
+                expected,
+                got: actual,
+            },
             VectorValidationError::NonFiniteComponent { index } => {
                 Self::InvalidVectorComponent { index }
             }

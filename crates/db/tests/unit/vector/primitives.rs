@@ -66,10 +66,12 @@ fn item_decoder_contracts() {
     ));
 
     assert_eq!(
-        VectorItemDecodeError::from(VectorValidationError::DimensionMismatch {
-            expected: 3,
-            actual: 2,
-        }),
+        VectorItemDecodeError::from(VectorValidationError::DimensionMismatch(
+            VectorDimensionMismatch {
+                expected: 3,
+                actual: 2,
+            }
+        )),
         VectorItemDecodeError::DimensionMismatch {
             expected: 3,
             actual: 2,
