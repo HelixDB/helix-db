@@ -85,6 +85,26 @@ impl VectorSimHashDirectoryPrefixKey {
         buf.put_u64(self.index_id);
         buf.put_u8(KEY_KIND_SIMHASH_DIRECTORY);
     }
+
+    /// Inclusive lower and upper scan bounds, relative to a directory prefix,
+    /// of the rows whose order code lies in `min_order_code..=max_order_code`.
+    ///
+    /// Each bound is the `[order_code:8][node_id:8]` suffix of a
+    /// [`VectorSimHashDirectoryKey`]: the lowest order code with the smallest
+    /// node id, and the highest order code with the largest node id.
+    pub(crate) fn order_code_window_bounds(
+        min_order_code: u64,
+        max_order_code: u64,
+    ) -> [[u8; ORDER_CODE_LEN + NODE_ID_LEN]; 2] {
+        [(min_order_code, NodeId::MIN), (max_order_code, NodeId::MAX)].map(
+            |(order_code, node_id)| {
+                let mut bound = [0; ORDER_CODE_LEN + NODE_ID_LEN];
+                bound[..ORDER_CODE_LEN].copy_from_slice(&order_code.to_be_bytes());
+                bound[ORDER_CODE_LEN..].copy_from_slice(&node_id.to_be_bytes());
+                bound
+            },
+        )
+    }
 }
 
 /// `[0xF1][index_id:8][kind=simhash_directory][order_code:8][node_id:8]`
@@ -250,6 +270,35 @@ impl VectorSimHashKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bounds are the suffixes, after the directory prefix, of the first
+    /// and the last directory key a window can hold.
+    #[test]
+    fn directory_window_bounds_are_frozen() {
+        let [lower, upper] = VectorSimHashDirectoryPrefixKey::order_code_window_bounds(
+            0x0102_0304_0506_0708,
+            0x1112_1314_1516_1718,
+        );
+        assert_eq!(lower, [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            upper,
+            [
+                0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff
+            ]
+        );
+
+        let mut prefix = Vec::new();
+        VectorSimHashDirectoryPrefixKey::new(7).encode_into(&mut prefix);
+        for (bound, order_code, node_id) in [
+            (lower, 0x0102_0304_0506_0708, NodeId::MIN),
+            (upper, 0x1112_1314_1516_1718, NodeId::MAX),
+        ] {
+            let mut key = Vec::new();
+            VectorSimHashDirectoryKey::new(7, order_code, node_id).encode_into(&mut key);
+            assert_eq!(key, [prefix.as_slice(), bound.as_slice()].concat());
+        }
+    }
 
     #[test]
     fn test_order_code_from_simhash_bits_basic_extremes() {

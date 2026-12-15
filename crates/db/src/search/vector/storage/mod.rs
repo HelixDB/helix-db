@@ -2200,12 +2200,10 @@ where
         let prefix = self.keyspace.key(VectorKey::SimHashDirectoryPrefix(
             VectorSimHashDirectoryPrefixKey::new(self.keyspace.index_id()),
         ));
-        let mut lower = Vec::with_capacity(core::mem::size_of::<u64>() * 2);
-        lower.extend_from_slice(&min_order_code.to_be_bytes());
-        lower.extend_from_slice(&NodeId::MIN.to_be_bytes());
-        let mut upper = Vec::with_capacity(core::mem::size_of::<u64>() * 2);
-        upper.extend_from_slice(&max_order_code.to_be_bytes());
-        upper.extend_from_slice(&NodeId::MAX.to_be_bytes());
+        let [lower, upper] = VectorSimHashDirectoryPrefixKey::order_code_window_bounds(
+            min_order_code,
+            max_order_code,
+        );
         // Restricted search probes up to 64 of these windows per query. SlateDB
         // scans default to `cache_blocks: false`, which would refetch every
         // directory block from object storage on every query.
@@ -2218,8 +2216,8 @@ where
             .scan_prefix_with_options(
                 &prefix,
                 (
-                    Bound::Included(Bytes::from(lower)),
-                    Bound::Included(Bytes::from(upper)),
+                    Bound::Included(Bytes::copy_from_slice(&lower)),
+                    Bound::Included(Bytes::copy_from_slice(&upper)),
                 ),
                 &options,
             )
