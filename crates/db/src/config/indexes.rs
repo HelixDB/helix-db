@@ -369,40 +369,29 @@ impl VectorIndexDefinition {
                 .ok_or_else(|| ConfigError::new("vector index dimension must be positive"))?,
             metric,
             m,
-            m0: m
-                .checked_double()
-                .map_err(|error| ConfigError::new(error.to_string()))?,
-            ef_construction: parameters::ConstructionBeamWidth::try_new(200, m)
-                .map_err(|error| ConfigError::new(error.to_string()))?,
-            ml: parameters::LayerMultiplier::try_new(parameters::default_ml_for_m(m.get()))
-                .map_err(|error| ConfigError::new(error.to_string()))?,
+            m0: m.checked_double()?,
+            ef_construction: parameters::ConstructionBeamWidth::try_new(200, m)?,
+            ml: parameters::LayerMultiplier::try_new(parameters::default_ml_for_m(m.get()))?,
             simhash_threshold: parameters::CollisionThreshold::try_new(
                 parameters::DEFAULT_SIMHASH_COLLISION_THRESHOLD,
                 SIMHASH_BIT_WIDTH,
-            )
-            .map_err(|error| ConfigError::new(error.to_string()))?,
-            sampling_ratio: parameters::UnitInterval::try_new(0.8)
-                .map_err(|error| ConfigError::new(error.to_string()))?,
+            )?,
+            sampling_ratio: parameters::UnitInterval::try_new(0.8)?,
             adaptive_enabled: true,
-            adaptive_failure_prob: parameters::FailureProbability::try_new(0.1)
-                .map_err(|error| ConfigError::new(error.to_string()))?,
+            adaptive_failure_prob: parameters::FailureProbability::try_new(0.1)?,
         })
     }
 
     /// Set HNSW M and reject values that contradict dependent tuning.
     pub fn with_m(mut self, m: usize) -> ConfigResult<Self> {
-        let m = parameters::Connections::try_new(m)
-            .map_err(|error| ConfigError::new(error.to_string()))?;
-        let m0 = parameters::Layer0Connections::try_new(self.m0.get(), m)
-            .map_err(|error| ConfigError::new(error.to_string()))?;
+        let m = parameters::Connections::try_new(m)?;
+        let m0 = parameters::Layer0Connections::try_new(self.m0.get(), m)?;
         let ef_construction =
-            parameters::ConstructionBeamWidth::try_new(self.ef_construction.get(), m)
-                .map_err(|error| ConfigError::new(error.to_string()))?;
+            parameters::ConstructionBeamWidth::try_new(self.ef_construction.get(), m)?;
         self.m = m;
         self.m0 = m0;
         self.ef_construction = ef_construction;
-        self.ml = parameters::LayerMultiplier::try_new(parameters::default_ml_for_m(m.get()))
-            .map_err(|error| ConfigError::new(error.to_string()))?;
+        self.ml = parameters::LayerMultiplier::try_new(parameters::default_ml_for_m(m.get()))?;
         Ok(self)
     }
 
@@ -430,37 +419,32 @@ impl VectorIndexDefinition {
     ///
     /// Values must be finite and greater than zero.
     pub fn with_ml(mut self, ml: f32) -> ConfigResult<Self> {
-        self.ml = parameters::LayerMultiplier::try_new(ml)
-            .map_err(|error| ConfigError::new(error.to_string()))?;
+        self.ml = parameters::LayerMultiplier::try_new(ml)?;
         Ok(self)
     }
 
     /// Set HNSW M0 parameter (layer 0 max connections)
     pub fn with_m0(mut self, m0: usize) -> ConfigResult<Self> {
-        self.m0 = parameters::Layer0Connections::try_new(m0, self.m)
-            .map_err(|error| ConfigError::new(error.to_string()))?;
+        self.m0 = parameters::Layer0Connections::try_new(m0, self.m)?;
         Ok(self)
     }
 
     /// Set HNSW ef_construction parameter
     pub fn with_ef_construction(mut self, ef_construction: usize) -> ConfigResult<Self> {
-        self.ef_construction = parameters::ConstructionBeamWidth::try_new(ef_construction, self.m)
-            .map_err(|error| ConfigError::new(error.to_string()))?;
+        self.ef_construction = parameters::ConstructionBeamWidth::try_new(ef_construction, self.m)?;
         Ok(self)
     }
 
     /// Set SimHash threshold (number of matching bits required)
     pub fn with_simhash_threshold(mut self, threshold: usize) -> ConfigResult<Self> {
         self.simhash_threshold =
-            parameters::CollisionThreshold::try_new(threshold, SIMHASH_BIT_WIDTH)
-                .map_err(|error| ConfigError::new(error.to_string()))?;
+            parameters::CollisionThreshold::try_new(threshold, SIMHASH_BIT_WIDTH)?;
         Ok(self)
     }
 
     /// Set sampling ratio for layer 0 neighbors
     pub fn with_sampling_ratio(mut self, ratio: f32) -> ConfigResult<Self> {
-        self.sampling_ratio = parameters::UnitInterval::try_new(ratio)
-            .map_err(|error| ConfigError::new(error.to_string()))?;
+        self.sampling_ratio = parameters::UnitInterval::try_new(ratio)?;
         Ok(self)
     }
 
@@ -477,8 +461,7 @@ impl VectorIndexDefinition {
     ///
     /// Values must be finite and strictly between zero and one.
     pub fn with_adaptive_failure_prob(mut self, failure_prob: f32) -> ConfigResult<Self> {
-        self.adaptive_failure_prob = parameters::FailureProbability::try_new(failure_prob)
-            .map_err(|error| ConfigError::new(error.to_string()))?;
+        self.adaptive_failure_prob = parameters::FailureProbability::try_new(failure_prob)?;
         Ok(self)
     }
 }
