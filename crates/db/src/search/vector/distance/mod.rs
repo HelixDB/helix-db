@@ -95,9 +95,6 @@ pub trait Distance: sealed::Sealed + Send + Sync + Sized + Clone + fmt::Debug + 
     /// policy this kernel is persisted under.
     const SEMANTICS: ActiveVectorSemantics;
 
-    /// The name of the distance.
-    fn name() -> &'static str;
-
     fn new_header(vector: &UnalignedVector) -> Self::Header;
 
     /// Returns a non-normalized distance.
@@ -120,7 +117,7 @@ pub trait Distance: sealed::Sealed + Send + Sync + Sized + Clone + fmt::Debug + 
 /// `.await`, `?`, and `return` act on the enclosing function.
 ///
 /// ```text
-/// let name = with_distance!(definition.metric(), D => D::name());
+/// let metric = with_distance!(definition.metric(), D => D::SEMANTICS.metric());
 /// ```
 ///
 /// `with_distance_names_the_kernel_of_each_metric` compiles and runs that
@@ -159,8 +156,6 @@ mod tests {
             VectorDistanceMetric::Euclidean,
             VectorDistanceMetric::Manhattan,
         ] {
-            let name = with_distance!(metric, D => D::name());
-            assert_eq!(name, metric.as_str());
             assert_eq!(with_distance!(metric, D => D::SEMANTICS.metric()), metric);
         }
     }
@@ -173,8 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn float_distances_cover_headers_names_norms_and_invalid_zero_cosine() {
-        assert_eq!(Cosine::name(), "cosine");
+    fn float_distances_cover_headers_norms_and_invalid_zero_cosine() {
         let cosine_left = Item::<Cosine>::new(vec![1.0, 0.0]);
         let cosine_right = Item::<Cosine>::new(vec![0.0, 1.0]);
         let cosine_zero = Item::<Cosine>::new(vec![0.0, 0.0]);
@@ -183,7 +177,6 @@ mod tests {
         assert!(Cosine::distance(&cosine_left, &cosine_zero).is_nan());
         assert_f32_eq(Cosine::norm(&cosine_left), 1.0);
 
-        assert_eq!(Euclidean::name(), "euclidean");
         let euclidean_left = Item::<Euclidean>::new(vec![1.0, 2.0]);
         let euclidean_right = Item::<Euclidean>::new(vec![4.0, 6.0]);
         let euclidean_norm = Item::<Euclidean>::new(vec![3.0, 4.0]);
@@ -191,7 +184,6 @@ mod tests {
         assert_f32_eq(Euclidean::distance(&euclidean_left, &euclidean_right), 25.0);
         assert_f32_eq(Euclidean::norm(&euclidean_norm), 5.0);
 
-        assert_eq!(Manhattan::name(), "manhattan");
         let manhattan_left = Item::<Manhattan>::new(vec![1.0, -2.0, 3.0]);
         let manhattan_right = Item::<Manhattan>::new(vec![-1.0, 2.0, 1.0]);
         let manhattan_norm = Item::<Manhattan>::new(vec![3.0, 4.0]);

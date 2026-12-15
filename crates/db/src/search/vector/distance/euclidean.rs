@@ -43,10 +43,6 @@ impl Distance for Euclidean {
         cosine_norm: None,
     };
 
-    fn name() -> &'static str {
-        "euclidean"
-    }
-
     fn new_header(_vector: &UnalignedVector) -> Self::Header {
         NodeHeaderEuclidean { bias: 0.0 }
     }

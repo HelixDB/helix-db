@@ -23,7 +23,7 @@ pub trait DistanceFamily {
 /// impl DistanceFamily for Names {
 ///     type Of<D: Distance> = &'static str;
 /// }
-/// let held = AnyDistance::<Names>::new::<Cosine>(Cosine::name());
+/// let held = AnyDistance::<Names>::new::<Cosine>(Cosine::SEMANTICS.metric().as_str());
 /// assert_eq!(held.into_kernel::<Cosine>(), Some("cosine"));
 /// ```
 ///
@@ -58,7 +58,7 @@ mod tests {
             type Of<D: Distance> = &'static str;
         }
         fn held<D: Distance>() -> AnyDistance<Names> {
-            AnyDistance::new::<D>(D::name())
+            AnyDistance::new::<D>(D::SEMANTICS.metric().as_str())
         }
         fn kernels(held: fn() -> AnyDistance<Names>) -> [Option<&'static str>; 3] {
             [

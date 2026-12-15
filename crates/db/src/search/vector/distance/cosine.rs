@@ -150,10 +150,6 @@ impl Distance for Cosine {
         cosine_norm: Some(vector_values::CosineNormPolicyId::RejectZeroScaledL2V1),
     };
 
-    fn name() -> &'static str {
-        "cosine"
-    }
-
     fn new_header(vector: &UnalignedVector) -> Self::Header {
         NodeHeaderCosine {
             norm: Self::norm_no_header(vector),

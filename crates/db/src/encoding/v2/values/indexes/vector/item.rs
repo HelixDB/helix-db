@@ -93,10 +93,20 @@ mod tests {
 
         fn assert_frozen<D: Distance>(vector: [f32; 2], frozen: [[u8; 4]; 3]) {
             let encoded = encode_item(&Item::<D>::new(vector.to_vec()));
-            assert_eq!(encoded.as_ref(), frozen.concat(), "{}", D::name());
+            assert_eq!(
+                encoded.as_ref(),
+                frozen.concat(),
+                "{}",
+                D::SEMANTICS.metric().as_str()
+            );
             let decoded =
                 decode_item::<D>(&frozen.concat(), VectorDimension::try_new(2).unwrap()).unwrap();
-            assert_eq!(decoded.vector.to_vec(), vector, "{}", D::name());
+            assert_eq!(
+                decoded.vector.to_vec(),
+                vector,
+                "{}",
+                D::SEMANTICS.metric().as_str()
+            );
         }
 
         assert_frozen::<Cosine>([3.0, 4.0], [FIVE, THREE, FOUR]);

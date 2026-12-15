@@ -42,10 +42,6 @@ impl Distance for Manhattan {
         cosine_norm: None,
     };
 
-    fn name() -> &'static str {
-        "manhattan"
-    }
-
     fn new_header(_vector: &UnalignedVector) -> Self::Header {
         NodeHeaderManhattan { bias: 0.0 }
     }

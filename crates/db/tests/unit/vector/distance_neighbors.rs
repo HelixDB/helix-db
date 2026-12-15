@@ -43,7 +43,6 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
     let cosine_left = item::Item::<distance::Cosine>::new(vec![1.0, 0.0]);
     let cosine_right = item::Item::<distance::Cosine>::new(vec![0.0, 1.0]);
     let cosine_zero = item::Item::<distance::Cosine>::new(vec![0.0, 0.0]);
-    assert_eq!(distance::Cosine::name(), "cosine");
     assert_eq!(distance::Cosine::distance(&cosine_left, &cosine_right), 0.5);
     assert!(distance::Cosine::distance(&cosine_left, &cosine_zero).is_nan());
     assert_eq!(distance::Cosine::norm(&cosine_left), 1.0);
@@ -58,7 +57,6 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
 
     let euclidean_left = item::Item::<distance::Euclidean>::new(vec![1.0, 2.0]);
     let euclidean_right = item::Item::<distance::Euclidean>::new(vec![4.0, 6.0]);
-    assert_eq!(distance::Euclidean::name(), "euclidean");
     assert_eq!(
         distance::Euclidean::distance(&euclidean_left, &euclidean_right),
         25.0
@@ -67,7 +65,6 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
 
     let manhattan_left = item::Item::<distance::Manhattan>::new(vec![1.0, -2.0, 3.0]);
     let manhattan_right = item::Item::<distance::Manhattan>::new(vec![-1.0, 2.0, 1.0]);
-    assert_eq!(distance::Manhattan::name(), "manhattan");
     assert_eq!(
         distance::Manhattan::distance(&manhattan_left, &manhattan_right),
         8.0
