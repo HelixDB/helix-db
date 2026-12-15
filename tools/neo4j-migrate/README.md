@@ -43,12 +43,15 @@ docker run --rm \
 ```
 
 On Kubernetes (or a Helix Cloud cluster), run it as a Job next to the database.
-One migrator per `--state-key` writes at a time (see "Guarantees"); a second
-one waits. `run` exits 0 only when the migration is finished: without
-`--follow`, caught up with every mirrored index build finished; with
-`--follow`, stopped after cutover (builds still running are left to
-`finalize`). Any earlier stop, such as a SIGTERM from a node drain, exits 75
-so the Job restarts it.
+One migrator per `--state-key` writes at a time. A second one waits. Without
+`--follow`, `run` exits 0 after catch-up and completion of the mirrored
+builds. With `--follow`, it exits 0 on a stop after cutover and leaves
+outstanding builds to `finalize`.
+
+The Job retries exit `3` (index timeout) and `75` (early stop) from the
+checkpoint. Exit `4` requires operator intervention. The [Pod failure
+policy](https://kubernetes.io/docs/tasks/job/pod-failure-policy/) fails the
+Job immediately for that code and requires `restartPolicy: Never`.
 
 ```yaml
 apiVersion: batch/v1
@@ -56,10 +59,17 @@ kind: Job
 metadata: {name: neo4j-migration}
 spec:
   parallelism: 1
-  backoffLimit: 100          # every restart resumes from the checkpoint
+  backoffLimit: 100
+  podFailurePolicy:
+    rules:
+      - action: FailJob
+        onExitCodes:
+          containerName: migrate
+          operator: In
+          values: [4]
   template:
     spec:
-      restartPolicy: OnFailure
+      restartPolicy: Never
       containers:
         - name: migrate
           image: helix-neo4j-migrate
@@ -104,10 +114,25 @@ Switch over only after `verify --full` and `finalize` both succeed.
   listed operations. Retry the same command, increasing
   `--index-wait-timeout-secs` if needed. The timeout leaves running builds intact.
 - **Exit 4** means index work is incomplete. If the checkpoint is missing,
-  check the key and target database. If the snapshot, initial catch-up or
-  index creation stopped early, resume `run`. Only use `run --no-mirror-indexes`
-  if you intend to skip indexes and constraints. Repeat that flag once for
-  an older checkpoint that recorded a deliberate opt-out as pending.
+  check the key and target database. If the snapshot, catch-up or index
+  creation stopped early, resume `run`. A restart catches up on CDC before
+  reporting a definition conflict. For older checkpoints that recorded an
+  opt-out as pending, repeat `run --no-mirror-indexes` to confirm it.
+
+`run --no-mirror-indexes` skips pending or interrupted index creation after
+catch-up. It preserves existing Helix indexes. While the checkpoint says
+`disabled`, `finalize` skips uniqueness conversion too. A later plain `run`
+enables mirroring again. A checkpoint that already recorded its builds
+continues to track them.
+
+**After a partial `finalize`**, check which constraints Helix already
+enforces before repairing Neo4j. Moving a unique value between nodes in one
+transaction can stop replay with `unique_constraint_violation`. Each restart
+retries that event. If the schema permits, commit the removal first and let
+CDC apply it before assigning the value in a separate transaction. If replay
+is already stuck, keep writes paused and restore a consistent checkpoint and
+data or migrate into a clean target. Never skip the event by advancing the
+cursor.
 
 For an aborted, unverified or blocked index, inspect the reported definition
 and operation ID. Keep Neo4j read-only except for controlled repairs.
@@ -118,16 +143,22 @@ and operation ID. Keep Neo4j read-only except for controlled repairs.
    and restore Neo4j to read-only. Resuming skips rows already copied.
    If only Helix has incorrect data, repair it to match Neo4j.
 2. Run `helix-neo4j-migrate run --retry-indexes` (add `--no-cdc` for an
-   offline migration). This replays any outstanding CDC changes, waits for
-   abort cleanup and uses the current Neo4j definitions. You can drop or
-   redefine an unwanted index in Neo4j during the repair. The migrator
-   leaves active Helix indexes in place. If a definition conflicts with an
-   active Helix index, reconcile the definitions before retrying. With CDC,
-   confirm that `status` shows zero pending events.
+   offline migration). After catch-up and any pending builds or aborts, the
+   migrator reads the current Neo4j definitions. It checks for existing
+   builds from an interrupted plan without recreating removed definitions.
+   If an active Helix index conflicts with the new definition, reconcile it
+   before retrying. With `--follow`, replay continues while previous builds
+   settle. Before cutover, confirm that `status` shows zero pending CDC
+   events.
 3. Run `helix-neo4j-migrate verify --full`, then `helix-neo4j-migrate finalize`.
    If only the final uniqueness conversion blocked and Helix now matches
    the unchanged source, go straight to this step. Each `finalize` can
    retry a blocked unique build once.
+
+If Helix predates `get_index_build`, the migrator warns when it cannot
+recover a lost operation ID. It still submits only current definitions after
+catch-up. Upgrade Helix to inspect interrupted builds for removed or changed
+definitions.
 
 ## How Neo4j maps to Helix
 
@@ -175,15 +206,14 @@ immutable).
   then reads back one row per batch. A range whose rows were lost to a Helix
   restart is re-run.
 
-If Helix refuses a CDC event outright, the event is stored as a
-`_HelixMigrationRejected` node (cursor, steps, error) and replay moves on
-instead of wedging. An event too large for one transaction is applied in
-chunks; if any chunk is refused, the whole event is dead-lettered. This happens when a value breaks a mirrored index, such as
-a vector of the wrong length; the `cdc_rejected` counter counts these events.
-Mirrored index builds are recorded in the checkpoint, and every run (and
-`finalize`) watches the unfinished ones from its start. A build that blocks
-on such data is aborted with an error log, after a restart before replay
-resumes.
+For invalid index values such as a vector of the wrong length, replay
+records the event in a `_HelixMigrationRejected` node and advances the
+cursor. The `cdc_rejected` counter counts these events. Other errors,
+including `unique_constraint_violation`, stop replay at the failing event.
+
+Mirrored index builds are recorded in the checkpoint. Each `run` watches
+unfinished builds and aborts those blocked by source data so replay can
+continue. `finalize` checks the results again before cutover.
 
 ## Failure modes (tested)
 
@@ -236,7 +266,7 @@ Every value must be at least 1; zero is refused before the run starts.
 | `--batch-bytes` | 8 MiB | Use about 1.5 MB for Helix Cloud. |
 | `--batch-rows` | 2000 | Maximum rows per request. |
 | `--cdc-batch-events` | 5000 | Maximum events per replay transaction; `--batch-bytes` also bounds it. |
-| `--index-wait-timeout-secs` | 21600 (6 hours) | Time to wait for mirrored builds per `run` or `finalize`, including status retries and aborts. Also settable with `INDEX_WAIT_TIMEOUT_SECS`. CDC replay and live tailing do not consume this budget. |
+| `--index-wait-timeout-secs` | 21600 (6 hours) | Budget for index creation, retries, aborts and build waits per `run` or `finalize`. Also settable with `INDEX_WAIT_TIMEOUT_SECS`. CDC replay alone does not consume it. |
 | `--fetch-size` | 200 | Neo4j rows per round trip. Memory is about fetch size × vector length × 56 B × concurrency. |
 
 The node snapshot also keeps each created node's Helix id, 8 bytes per Neo4j
