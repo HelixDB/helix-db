@@ -32,12 +32,17 @@
 //!   its parents in batches from the level before it, the first from the
 //!   input, and a consumer that wants `n` rows reads about `8n` parents per
 //!   level instead of every level whole. The rows and their order are those
-//!   of the level by level run. The levels share [`BATCH_ROWS`] between
-//!   them, at least [`access::expand::EXPANSION_BATCH_ROWS`] each, so the
-//!   parents they buffer stay bounded however deep the chain. A
-//!   first-per-element frontier keeps a seen set per level, dropped once the
-//!   level is done: at most one key per element of each level, where eager
-//!   execution holds a level's rows.
+//!   of the level by level run. Only a repeat of at most
+//!   [`DEPTH_FIRST_LEVELS`] levels chains: its levels share [`BATCH_ROWS`]
+//!   between them, `BATCH_ROWS / levels` parents each, at least
+//!   [`access::expand::EXPANSION_BATCH_ROWS`]. Every level of a chain keeps
+//!   its body cursor, which holds its batch, and a row at level `i` carries
+//!   an `i`-element path, so a chain's rows and path elements grow with the
+//!   square of its depth; a deeper repeat runs level by level, holding one
+//!   level at a time as eager execution does. A first-per-element frontier
+//!   keeps a seen set per level, dropped once the level is done: at most one
+//!   key per element of each level, where eager execution holds a level's
+//!   rows.
 use std::collections::VecDeque;
 
 use super::*;
@@ -56,6 +61,12 @@ const BATCH_ROWS: usize = 64 * access::expand::EXPANSION_BATCH_ROWS;
 /// that wants `n` rows from a level runs its body over at most about `8n`
 /// parents.
 const BATCH_GROWTH: usize = 8;
+
+/// The most levels a repeat chains depth first: each level's batches then
+/// grow to at least a full expansion batch, and the chain buffers about
+/// [`BATCH_ROWS`] parents, of paths at most this long, however its levels
+/// split them.
+const DEPTH_FIRST_LEVELS: usize = BATCH_ROWS / access::expand::EXPANSION_BATCH_ROWS;
 
 /// A pulled repeat: depth first or level by level. A level-by-level repeat
 /// is boxed, as its frontier state is several times a depth-first one's.
@@ -83,8 +94,9 @@ impl<'a> Repeat<'a> {
                 ir::RepeatEmitPlan::None,
                 ir::RepeatStopPlan::Times { .. } | ir::RepeatStopPlan::MaxDepthOnly,
                 Batches::Growing { .. },
-            ) => {
-                let ceiling = (BATCH_ROWS / maximum).max(access::expand::EXPANSION_BATCH_ROWS);
+            ) if maximum <= DEPTH_FIRST_LEVELS => {
+                let ceiling = BATCH_ROWS / maximum;
+                assert!(ceiling >= access::expand::EXPANSION_BATCH_ROWS);
                 Self::DepthFirst(DepthFirst {
                     plan,
                     input,
@@ -234,7 +246,8 @@ impl<'a> Level<'a> {
     }
 }
 
-/// Levels chained depth first: `levels[i]` runs the body over level `i`.
+/// Levels chained depth first: `levels[i]` runs the body over level `i`,
+/// for at most [`DEPTH_FIRST_LEVELS`] levels.
 pub(super) struct DepthFirst<'a> {
     plan: &'a exec::ExecRepeatPlan,
     input: Box<Cursor<'a>>,

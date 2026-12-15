@@ -972,50 +972,119 @@ async fn level_by_level_repeat_streams_its_emitted_rows() {
     db.close().await.unwrap();
 }
 
-/// Depth-first levels are iterative: a ring walked 2000 times keeps one
-/// cursor per level without recursing through them.
+/// A repeat chains its levels depth first only up to 64 levels: every level
+/// of a chain keeps its batch, and a row at level `i` carries an `i`-element
+/// path, so a deeper chain would hold rows and path elements growing with
+/// the square of its depth. On two nodes that each link to both, a
+/// first-per-element level holds both nodes, so `limit(1)` or `exists()`
+/// expands one parent per level of a chain, and `2k - 2` parents over `k`
+/// levels run one at a time: the first level reads the one input row, the
+/// last stops after its first parent, and each level between runs whole.
 #[tokio::test]
-async fn depth_first_repeat_walks_thousands_of_levels() {
-    const NODES: usize = 7;
-    const HOPS: usize = 2000;
+async fn repeat_chains_depth_first_up_to_64_levels() {
     let graph = Graph {
-        name: "depth-first-ring",
-        names: vec!["other"; NODES],
-        edges: (0..NODES).map(|i| (i, (i + 1) % NODES)).collect(),
+        name: "depth-first-bound",
+        names: vec!["other"; 2],
+        edges: vec![(0, 0), (0, 1), (1, 0), (1, 1)],
         input: vec![0],
     };
     let (db, nodes) = open(&graph).await;
     let input = [nodes[0]];
     let body = child(vec![context_source(), expand()]);
-    let plan = linear(vec![
-        source(),
-        repeat(
-            &body,
-            &ir::RepeatEmitPlan::None,
-            &ir::RepeatStopPlan::Times {
-                count: NonZeroUsize::new(HOPS).unwrap(),
+    let exists = exec::ExecOp::Project {
+        projection: ir::ProjectionPlan::Exists,
+    };
+    let eager = exec::ExecProgram::default();
+    for (levels, depth_first) in [(63, true), (64, true), (65, false), (1000, false)] {
+        let stops = [
+            ir::RepeatStopPlan::Times {
+                count: NonZeroUsize::new(levels).unwrap(),
             },
-            HOPS,
-            exec::ExecRepeatFrontier::Walks,
-        ),
-        limit(1),
-    ]);
-    let (value, parents) = run(&db, &plan, plan.execution_program(), &input).await;
-    assert_eq!(
-        elements(value),
-        BTreeSet::from([ElementRef::Node(nodes[HOPS % NODES])])
-    );
-    assert_eq!(parents, HOPS);
+            ir::RepeatStopPlan::MaxDepthOnly,
+        ];
+        for stop in &stops {
+            for consumer in [limit(1), exists.clone()] {
+                let plan = linear(vec![
+                    source(),
+                    repeat(
+                        &body,
+                        &ir::RepeatEmitPlan::None,
+                        stop,
+                        levels,
+                        exec::ExecRepeatFrontier::FirstPerElement,
+                    ),
+                    consumer.clone(),
+                ]);
+                let (expected, all) = run(&db, &plan, &eager, &input).await;
+                let (value, parents) = run(&db, &plan, plan.execution_program(), &input).await;
+                assert_eq!(value, expected, "{levels} {stop:?} {consumer:?}");
+                assert_eq!(all, 2 * levels - 1, "{levels} {stop:?} {consumer:?}");
+                let expected_parents = if depth_first { levels } else { 2 * levels - 2 };
+                assert_eq!(parents, expected_parents, "{levels} {stop:?} {consumer:?}");
+            }
+        }
+    }
     db.close().await.unwrap();
 }
 
-/// A depth-first repeat starts a level only when a row reaches it, so a
-/// `max_depth` far past the graph's depth allocates nothing for the levels no
-/// row reaches, and the repeat ends as soon as a level runs dry.
+/// A repeat deeper than a chain runs level by level, holding one level at a
+/// time: one node with a self-loop walked 20000 times, by `times` or only
+/// `max_depth`, holds one row per level, where a depth-first chain would
+/// hold every level's row and its path, about 2 * 10^8 path elements.
 #[tokio::test]
-async fn depth_first_repeat_ends_at_the_first_empty_level() {
+async fn deep_repeat_runs_level_by_level_over_a_self_loop() {
+    const HOPS: usize = 20_000;
+    let graph = Graph {
+        name: "deep-self-loop",
+        names: vec!["other"],
+        edges: vec![(0, 0)],
+        input: vec![0],
+    };
+    let (db, nodes) = open(&graph).await;
+    let input = [nodes[0]];
+    let body = child(vec![context_source(), expand()]);
+    let eager = exec::ExecProgram::default();
+    for stop in [
+        ir::RepeatStopPlan::Times {
+            count: NonZeroUsize::new(HOPS).unwrap(),
+        },
+        ir::RepeatStopPlan::MaxDepthOnly,
+    ] {
+        let plan = linear(vec![
+            source(),
+            repeat(
+                &body,
+                &ir::RepeatEmitPlan::None,
+                &stop,
+                HOPS,
+                exec::ExecRepeatFrontier::Walks,
+            ),
+            limit(1),
+        ]);
+        let (expected, all) = run(&db, &plan, &eager, &input).await;
+        let (value, parents) = run(&db, &plan, plan.execution_program(), &input).await;
+        assert_eq!(value, expected, "{stop:?}");
+        let ExecutionValue::Stream(rows) = value else {
+            panic!("expected a row stream");
+        };
+        assert_eq!(rows.len(), 1, "{stop:?}");
+        assert_eq!(
+            rows[0].current,
+            Some(ElementRef::Node(nodes[0])),
+            "{stop:?}"
+        );
+        assert_eq!(all, HOPS, "{stop:?}");
+        assert_eq!(parents, HOPS, "{stop:?}");
+    }
+    db.close().await.unwrap();
+}
+
+/// A `max_depth` far past the graph's depth allocates nothing for the levels
+/// no row reaches: the repeat ends as soon as a level runs dry, chained
+/// depth first or level by level.
+#[tokio::test]
+async fn repeat_ends_at_the_first_empty_level() {
     const NODES: usize = 5;
-    const MAX_DEPTH: usize = 100_000_000;
     let graph = Graph {
         name: "depth-first-chain",
         names: vec!["other"; NODES],
@@ -1025,22 +1094,25 @@ async fn depth_first_repeat_ends_at_the_first_empty_level() {
     let (db, nodes) = open(&graph).await;
     let input = [nodes[0]];
     let body = child(vec![context_source(), expand()]);
-    let plan = linear(vec![
-        source(),
-        repeat(
-            &body,
-            &ir::RepeatEmitPlan::None,
-            &ir::RepeatStopPlan::MaxDepthOnly,
-            MAX_DEPTH,
-            exec::ExecRepeatFrontier::Walks,
-        ),
-        limit(1),
-    ]);
-    let (value, parents) = run(&db, &plan, plan.execution_program(), &input).await;
-    assert_eq!(elements(value), BTreeSet::new());
-    assert_eq!(parents, NODES);
-    let (eager, _) = run(&db, &plan, &exec::ExecProgram::default(), &input).await;
-    assert_eq!(elements(eager), BTreeSet::new());
+    // 64 levels chain depth first; more run level by level.
+    for max_depth in [64, 100_000_000] {
+        let plan = linear(vec![
+            source(),
+            repeat(
+                &body,
+                &ir::RepeatEmitPlan::None,
+                &ir::RepeatStopPlan::MaxDepthOnly,
+                max_depth,
+                exec::ExecRepeatFrontier::Walks,
+            ),
+            limit(1),
+        ]);
+        let (value, parents) = run(&db, &plan, plan.execution_program(), &input).await;
+        assert_eq!(elements(value), BTreeSet::new(), "{max_depth}");
+        assert_eq!(parents, NODES, "{max_depth}");
+        let (eager, _) = run(&db, &plan, &exec::ExecProgram::default(), &input).await;
+        assert_eq!(elements(eager), BTreeSet::new(), "{max_depth}");
+    }
     db.close().await.unwrap();
 }
 
