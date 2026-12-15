@@ -1,10 +1,8 @@
 //! Resident snapshot of HNSW upper-layer and SimHash rows.
 //!
 //! This cache is scoped to a single vector index (`index_id`) and stores only
-//! upper-layer traversal data:
-//! - upper neighbors (`kind=0x11`)
-//! - simhash (`kind=0x12`)
-//! - upper vectors (`kind=0x13`)
+//! upper-layer traversal data: upper neighbors, SimHash rows and upper
+//! vectors. `crate::encoding::v2::keys::indexes::vector` defines their keys.
 //!
 //! Layer-0 neighbor rows intentionally remain on the normal DB/foyer path.
 //! Upper rows are grouped node-first so deleting one entity never scans

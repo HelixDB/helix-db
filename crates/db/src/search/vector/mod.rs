@@ -12,43 +12,9 @@
 //!
 //! # Storage Layout
 //!
-//! Vector indexes use the following key-value layout:
-//!
-//! ## Index Metadata (default keyspace / persisted)
-//! Key: `[0x03][0x03][index_id:8][kind:meta]`
-//! Value: Serialized `VectorIndexMetadata`
-//!
-//! ## Layer 0 Neighbors (vector-hot keyspace / memory-hot)
-//! Key: `[0xF0][index_id:8][kind:l0_vec_ks][node_id:8]`
-//! Value: Compact packed neighbor snapshot (`count + NodeId list`, outgoing only)
-//!
-//! ## Vector Storage (vector-l0 keyspace / persisted)
-//! Key: `[0xF1][index_id:8][kind:vec][order_code:8][node_id:8]`
-//! Value: Serialized vector payload
-//!
-//! ## SimHash Routing Directory (vector-l0 keyspace / persisted)
-//! Key: `[0xF1][index_id:8][kind:directory][order_code:8][node_id:8]`
-//! Value: Versioned presence marker. Directory-capable generations contain
-//! exactly one marker per canonical vector row.
-//!
-//! ## Entry Candidate Index (vector-l0 keyspace / persisted)
-//! Sorted key: `[0xF1][index_id:8][kind:cand_sorted][inv_layer:2][node_id:8]`
-//! Value: empty
-//!
-//! Node lookup key: `[0xF1][index_id:8][kind:cand_node][node_id:8]`
-//! Value: `[layer:2]`
-//!
-//! ## Upper Layers (vector-hot keyspace / memory-hot)
-//! Key: `[0xF0][index_id:8][kind:upper][layer:2][node_id:8]`
-//! Value: Serialized upper-layer neighbor list
-//!
-//! ## Upper-Layer Vector Hot Cache (vector-hot keyspace / memory-hot)
-//! Key: `[0xF0][index_id:8][kind:upper_vec][node_id:8]`
-//! Value: Serialized vector payload (`Item`)
-//!
-//! ## SimHash Cache (vector-hot keyspace / memory-hot)
-//! Key: `[0xF0][index_id:8][kind:simhash][node_id:8]`
-//! Value: 8-byte SimHash
+//! The key and value layout of every vector row is defined in
+//! `crate::encoding::v2::keys::indexes::vector` and
+//! `crate::encoding::v2::values::indexes::vector`.
 //!
 //! ## Metadata Consistency Notes
 //! - `entry_point` and `max_layer` in metadata are authoritative for online search behavior.

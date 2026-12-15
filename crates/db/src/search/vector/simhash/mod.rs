@@ -1,7 +1,7 @@
 //! SimHash cache for LSM-Vec HNSW implementation
 //!
-//! SimHash values are persisted as dedicated vector-hot key rows:
-//! `[0xF0][index_id:8][kind=0x12][node_id:8]`.
+//! SimHash values are persisted as dedicated vector-hot key rows
+//! (`VectorSimHashKey` in `crate::encoding::v2::keys::indexes::vector`).
 //! This keeps lookup and refresh paths independent from layer-0 edge rows.
 use slatedb::DbTransaction;
 use std::num::{NonZeroU16, NonZeroUsize};
