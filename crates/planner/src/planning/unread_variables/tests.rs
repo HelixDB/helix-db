@@ -901,34 +901,133 @@ fn a_long_chain_resolves_in_one_pass() {
     assert_eq!(polls.get(), 1 + 2 * (links + 1));
 }
 
+/// Levels `entry` nests, itself the first, as `check_nesting` counts them.
+fn depth(entry: &BatchEntry) -> usize {
+    let BatchEntry::Query(query) = entry else {
+        unreachable!("these batches are top level");
+    };
+    1 + query.root.nesting_depth()
+}
+
 #[test]
-fn inlining_stops_at_the_step_cap() {
-    let links = 3 * MAX_INLINED_STEPS;
+fn inlining_stops_at_the_depth_cap() {
+    let links = 3 * MAX_INLINED_DEPTH;
     let batch = chain(links, |link| link.out(Some("L")));
+    assert!(helix_ast::query::QueryRequest::read(batch.clone())
+        .check_nesting()
+        .is_ok());
     let entries = rewritten(&batch);
     assert!(entries
         .iter()
-        .all(|entry| steps(entry) <= MAX_INLINED_STEPS));
-    // `a0` to `a125` inline into `a126`, which reaches the cap and stays
-    // materialized; every later link reads a materialized variable, so it
-    // is not a plain stream and stays too.
-    assert_eq!(entries.len(), links - (MAX_INLINED_STEPS - 1) + 1);
+        .all(|entry| depth(entry) <= MAX_INLINED_DEPTH));
+    // `a{k}` spliced nests the label scan's levels plus `k`, so links up to
+    // the one that would push its consumer past the cap inline into that
+    // consumer, which then nests exactly the cap and stays materialized.
+    // Every later link reads a materialized variable, so it is not a plain
+    // stream and stays too.
+    let scan = users().into_ast().nesting_depth();
+    let capped = MAX_INLINED_DEPTH - 1 - scan;
+    assert_eq!(entries.len(), links - capped + 1);
     let BatchEntry::Query(first) = &entries[0] else {
         unreachable!("chains are top level");
     };
-    assert_eq!(
-        first.name.as_deref(),
-        Some(format!("a{}", MAX_INLINED_STEPS - 1).as_str())
-    );
-    assert_eq!(steps(&entries[0]), MAX_INLINED_STEPS);
-    // A consumer already at the cap is not inlined into.
-    let deep = (0..MAX_INLINED_STEPS).fold(g().n(NodeRef::var("v")), |traversal, _| {
+    assert_eq!(first.name.as_deref(), Some(format!("a{capped}").as_str()));
+    assert_eq!(depth(&entries[0]), MAX_INLINED_DEPTH);
+    assert_eq!(steps(&entries[0]), capped + 1);
+    // A consumer one level too deep for the definition is not inlined into.
+    let deep = (0..MAX_INLINED_DEPTH - 1 - scan).fold(g().n(NodeRef::var("v")), |traversal, _| {
         traversal.out(Some("L"))
     });
     assert_unchanged(
         &read_batch()
             .var_as("v", users())
             .var_as("r", deep.count())
+            .returning(["r"]),
+    );
+}
+
+/// A filter nesting `depth` levels: `name == "a"` under `Not`s.
+fn nested_filter(depth: usize) -> Predicate {
+    // `Eq`, its expressions and the value take three levels.
+    (3..depth).fold(Predicate::eq("name", "a"), |predicate, _| {
+        Predicate::not(predicate)
+    })
+}
+
+/// `n(name)` followed by `outs` expansions, then a count.
+fn counted_after(name: &str, outs: usize) -> helix_ast::traversal::Traversal {
+    (0..outs).fold(g().n(NodeRef::var(name)), |traversal, _| {
+        traversal.out(Some("L"))
+    })
+}
+
+#[test]
+fn deep_filters_count_towards_the_depth_cap() {
+    // A definition nesting 250 levels in its filter alone, and a consumer
+    // with 126 steps above its source: each is within the bound a request is
+    // checked against, but spliced they nest 377 levels.
+    let definition = g().n_where(nested_filter(249));
+    assert_eq!(definition.clone().into_ast().nesting_depth(), 250);
+    let batch = read_batch()
+        .var_as("v", definition.clone())
+        .var_as("r", counted_after("v", 125).count())
+        .returning(["r"]);
+    assert!(helix_ast::query::QueryRequest::read(batch.clone())
+        .check_nesting()
+        .is_ok());
+    assert_unchanged(&batch);
+    // Right at the cap: the entry, three expansions and the count, then the
+    // 250 levels of the definition make 255, so it inlines.
+    let batch = read_batch()
+        .var_as("v", definition.clone())
+        .var_as("r", counted_after("v", 3).count())
+        .returning(["r"]);
+    let expected = (0..3)
+        .fold(definition.clone(), |traversal, _| traversal.out(Some("L")))
+        .count();
+    assert_rewrites_to(
+        batch.clone(),
+        read_batch().var_as("r", expected).returning(["r"]),
+    );
+    assert_eq!(depth(&rewritten(&batch)[0]), MAX_INLINED_DEPTH);
+    // One more expansion is one level past it.
+    assert_unchanged(
+        &read_batch()
+            .var_as("v", definition)
+            .var_as("r", counted_after("v", 4).count())
+            .returning(["r"]),
+    );
+}
+
+#[test]
+fn a_spliced_source_counts_its_own_depth_towards_the_cap() {
+    // `v` nests 250 levels and inlines into `w`, which then nests 251: its
+    // own levels are not enough to bound what it would splice into `r`.
+    let definition = g().n_where(nested_filter(249));
+    let chained = |outs| {
+        read_batch()
+            .var_as("v", definition.clone())
+            .var_as("w", g().n(NodeRef::var("v")).out(Some("L")))
+            .var_as("r", counted_after("w", outs).count())
+            .returning(["r"])
+    };
+    let w = definition.clone().out(Some("L"));
+    // The entry, two expansions and the count leave 251 levels for `w`.
+    let expected = (0..2)
+        .fold(w.clone(), |traversal, _| traversal.out(Some("L")))
+        .count();
+    let entries = rewritten(&chained(2));
+    assert_eq!(
+        entries,
+        read_batch().var_as("r", expected).returning(["r"]).entries()
+    );
+    assert_eq!(depth(&entries[0]), MAX_INLINED_DEPTH);
+    // One more and `w` stays materialized, though `v` still inlines into it.
+    assert_rewrites_to(
+        chained(3),
+        read_batch()
+            .var_as("w", w)
+            .var_as("r", counted_after("w", 3).count())
             .returning(["r"]),
     );
 }

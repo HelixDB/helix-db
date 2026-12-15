@@ -439,14 +439,18 @@ fn source_mut(node: &mut AstNode) -> &mut AstNode {
     source_mut(input)
 }
 
-/// The most steps an inlined entry may have.
+/// The most levels an entry may nest once its inlined source is spliced in,
+/// in the unit [`helix_ast::query::QueryRequest::check_nesting`] bounds: the
+/// entry, and each step, predicate, expression and value below it.
 ///
-/// Each step nests its input two JSON levels deeper (the variant tag and its
-/// fields), so an entry within [`helix_ast::query::MAX_REQUEST_JSON_DEPTH`]
-/// has at most this many. Inlining stops at the cap, so it never builds an
-/// entry deeper than one a client could send, however long a chain of
-/// variables is.
-const MAX_INLINED_STEPS: usize = helix_ast::query::MAX_REQUEST_JSON_DEPTH / 2;
+/// Splicing puts the whole definition, its predicates and expressions
+/// included, below the consumer's source, so a consumer is inlined into
+/// only while the two together stay within the bound every request is
+/// checked against. Inlining therefore never builds an entry deeper than
+/// one a client could send, however long a chain of variables is or however
+/// deep its filters nest, and every recursive walk of a planned entry stays
+/// within the depth it was sized for.
+const MAX_INLINED_DEPTH: usize = helix_ast::query::MAX_REQUEST_JSON_DEPTH;
 
 /// The most bytes of definitions, as compact JSON, inlining may copy across
 /// a batch.
@@ -473,8 +477,6 @@ const MAX_COPIED_BYTES: usize = 1 << 20;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stream {
     element: Element,
-    /// Steps in the traversal once every inlined source is spliced in.
-    steps: usize,
     /// Whether its rows depend on the order its plan yields them in: a
     /// window, or a sort whose ties the plan breaks.
     ordered: bool,
@@ -496,7 +498,6 @@ impl Stream {
         let (source, steps) = chain.split_last()?;
         let scan = |element, dense| Self {
             element,
-            steps: 1,
             ordered: false,
             dense,
         };
@@ -577,7 +578,6 @@ impl Stream {
             );
             Some(Self {
                 element,
-                steps: stream.steps + 1,
                 ordered: stream.ordered || windowed_or_sorted,
                 dense: false,
             })
@@ -636,6 +636,16 @@ const fn history_blind(node: &AstNode, element: Element) -> Option<Element> {
     }
 }
 
+/// The size of an inlined definition once its own inlined source is spliced
+/// in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Measure {
+    /// Bytes of compact JSON.
+    bytes: usize,
+    /// Levels it nests, itself the first; see [`AstNode::nesting_depth`].
+    depth: usize,
+}
+
 /// How a consumer reads the source it would inline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Consumption {
@@ -691,7 +701,7 @@ impl Consumption {
 /// It also never reads the source in full more than once, as materializing
 /// it does: at most one consumer may read the whole source. That is a
 /// [`Consumption::Full`] consumer, or any consumer of a stream that is not
-/// [`Stream::dense`]. Every consumer stays within [`MAX_INLINED_STEPS`] once
+/// [`Stream::dense`]. Every consumer stays within [`MAX_INLINED_DEPTH`] once
 /// spliced, and the copies of all definitions together within
 /// [`MAX_COPIED_BYTES`].
 #[derive(Debug, Default)]
@@ -752,9 +762,10 @@ impl Inlinings {
         // in. A definition comes before its consumers, so its stream is known
         // when they are reached.
         let mut streams = Vec::<Option<Stream>>::with_capacity(entries.len());
-        // The JSON size of each inlined definition once its own inlined
-        // source is spliced in, and the bytes the copies take so far.
-        let mut sizes = BTreeMap::<usize, usize>::new();
+        // The JSON size and nesting depth of each inlined definition once its
+        // own inlined source is spliced in, and the bytes the copies take so
+        // far.
+        let mut measures = BTreeMap::<usize, Measure>::new();
         let mut copied = 0_usize;
         for definition in 0..entries.len() {
             keep_planning()?;
@@ -777,6 +788,18 @@ impl Inlinings {
                 let consumers =
                     &consumers[consumers.partition_point(|&index| index <= definition)..];
                 let &last = consumers.last()?;
+                let inner = found
+                    .sources
+                    .get(&definition)
+                    .map(|source| measures[source]);
+                // The spliced source sits at the bottom of the definition's
+                // input chain, so its levels start there. Each entry is
+                // walked once, and the depth of a spliced source is reused.
+                let depth = inner.map_or(0, |inner| {
+                    std::iter::successors(Some(&query.root), |node| step(node).0).count() - 1
+                        + inner.depth
+                });
+                let depth = query.root.nesting_depth().max(depth);
                 let roots = consumers
                     .iter()
                     .map(|&index| {
@@ -796,7 +819,9 @@ impl Inlinings {
                             .rev()
                             .try_fold(stream.element, |element, node| history_blind(node, element))
                             .is_some()
-                            && stream.steps + above.len() <= MAX_INLINED_STEPS
+                            // The entry, the steps above its source, then the
+                            // definition in the source's place.
+                            && 1 + above.len() + depth <= MAX_INLINED_DEPTH
                     });
                 let consumptions = roots
                     .iter()
@@ -816,22 +841,17 @@ impl Inlinings {
                 }
                 // Measured only for definitions that pass every other rule,
                 // so each entry is serialized at most once.
-                let size = serde_json::to_vec(&query.root)
+                let bytes = serde_json::to_vec(&query.root)
                     .map_or(usize::MAX, |json| json.len())
-                    .saturating_add(
-                        found
-                            .sources
-                            .get(&definition)
-                            .map_or(0, |source| sizes[source]),
-                    );
-                let copies = (consumers.len() - 1).saturating_mul(size);
+                    .saturating_add(inner.map_or(0, |inner| inner.bytes));
+                let copies = (consumers.len() - 1).saturating_mul(bytes);
                 (copied.saturating_add(copies) <= MAX_COPIED_BYTES)
-                    .then_some((last, consumers, size, copies))
+                    .then_some((last, consumers, Measure { bytes, depth }, copies))
             })();
-            let Some((last, consumers, size, copies)) = inlining else {
+            let Some((last, consumers, measure, copies)) = inlining else {
                 continue;
             };
-            sizes.insert(definition, size);
+            measures.insert(definition, measure);
             copied += copies;
             found.definitions.insert(definition, last);
             found
