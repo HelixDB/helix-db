@@ -315,16 +315,19 @@ async fn run_leased(
         config,
         stats: &stats,
     };
-    if let ChangeCapture::Cdc { .. } = state.capture {
-        set_phase("cdc-catch-up");
-        let from = cursor.take().context("checkpoint has no cdc cursor")?;
-        // Abort blocked builds before replay can back up behind them.
+    // Unblock replay before catch-up. Offline retries also need the
+    // original operation outcomes before deciding what to rebuild.
+    if matches!(state.capture, ChangeCapture::Cdc { .. }) || options.retry_indexes {
         let mut stopping = stop.clone();
         budget = tokio::select! {
             biased;
             Ok(_) = stopping.wait_for(|stop| *stop) => return Ok(Outcome::Stopped),
             remaining = builds.reattach(sink, budget) => remaining?,
         };
+    }
+    if let ChangeCapture::Cdc { .. } = state.capture {
+        set_phase("cdc-catch-up");
+        let from = cursor.take().context("checkpoint has no cdc cursor")?;
         cursor = Some(
             builds
                 .during_replay(
@@ -347,9 +350,7 @@ async fn run_leased(
         // the lease holder replaces operation IDs in the checkpoint.
         let started = match &state.indexes {
             IndexMirror::Pending => indexes::mirror(sink, &schema.indexes).await?,
-            IndexMirror::Started { builds } => {
-                indexes::start_builds(sink, builds.iter().map(|b| b.index.clone())).await?
-            }
+            IndexMirror::Started { .. } => builds.retry(sink, &schema.indexes).await?,
         };
         state.indexes = IndexMirror::Started { builds: started };
         save(sink, fence, &state, None).await?;

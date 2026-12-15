@@ -105,9 +105,9 @@ Keep Neo4j read-only during recovery and use the same `--state-key`.
 | `3` | The index wait timed out. Check connectivity and the listed operation IDs. Retry the same command, increasing `--index-wait-timeout-secs` for slow builds. A timeout leaves running builds intact. |
 | `4` | `finalize` found aborted builds or could not verify them because their operation history expired. Inspect the listed indexes, correct incompatible data, then run `helix-neo4j-migrate run --retry-indexes` before repeating verification and `finalize`. |
 
-`--retry-indexes` reissues the checkpointed index definitions with
-create-if-absent and saves the replacement operation IDs. It reuses active
-indexes and existing builds. It does not rewrite previously copied rows.
+`--retry-indexes` reissues only aborted or unverified index definitions
+with create-if-absent and saves the replacement operation IDs. It keeps
+pending builds and active indexes and leaves previously copied rows intact.
 
 ## How Neo4j maps to Helix
 

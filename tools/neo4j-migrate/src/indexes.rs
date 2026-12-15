@@ -366,11 +366,10 @@ impl Builds {
         .map_err(|_| BuildError::Timeout(self.outstanding()))
     }
 
-    /// Replay can continue after an abort. Cutover cannot. Dropping a
-    /// temporary equality index also removes its operation record. On a
-    /// rerun, only the matching uniqueness conversion below can prove its
-    /// replacement is active.
-    pub(crate) fn ensure_complete(&self, indexes: &[SourceIndex]) -> Result<(), BuildError> {
+    /// Dropping a temporary equality index also retires its operation.
+    /// Never recreate that plain index over a unique one on retry. The
+    /// matching conversion in `finalize` ensures the unique index is active.
+    fn required<'a>(&'a self, indexes: &'a [SourceIndex]) -> impl Iterator<Item = &'a Tracked> {
         let replacements: BTreeSet<_> = indexes
             .iter()
             .filter_map(|index| {
@@ -380,22 +379,37 @@ impl Builds {
                 Some((label, crate::model::helix_property_name(property)))
             })
             .collect();
-        let replaced = |tracked: &Tracked| {
-            let IndexSpec::NodeEquality {
-                label,
-                property,
-                unique: false,
-            } = &tracked.build.index
-            else {
-                return false;
-            };
-            matches!(tracked.status, Status::Unverified)
-                && replacements.contains(&(label, property.clone()))
-        };
+        self.tracked.iter().filter(move |tracked| {
+            !matches!((&tracked.status, &tracked.build.index),
+                (Status::Unverified, IndexSpec::NodeEquality { label, property, unique: false })
+                    if replacements.contains(&(label, property.clone())))
+        })
+    }
+
+    /// Retry only failed or unverified definitions. Preserve the operation
+    /// IDs of pending builds so they remain resumable without a second create.
+    pub(crate) async fn retry(
+        &self,
+        sink: &Sink,
+        indexes: &[SourceIndex],
+    ) -> anyhow::Result<Vec<MirroredBuild>> {
+        let mut pending = Vec::new();
+        let mut retry = Vec::new();
+        for tracked in self.required(indexes) {
+            match tracked.status {
+                Status::Active => {}
+                Status::Pending(_) => pending.push(tracked.build.clone()),
+                Status::Aborted | Status::Unverified => retry.push(tracked.build.index.clone()),
+            }
+        }
+        pending.extend(start_builds(sink, retry).await?);
+        Ok(pending)
+    }
+
+    /// Replay can continue after an abort. Cutover cannot.
+    pub(crate) fn ensure_complete(&self, indexes: &[SourceIndex]) -> Result<(), BuildError> {
         let issues = self
-            .tracked
-            .iter()
-            .filter(|tracked| !replaced(tracked))
+            .required(indexes)
             .filter_map(Tracked::issue)
             .collect::<Vec<_>>();
         if issues.is_empty() {
@@ -480,7 +494,7 @@ pub async fn mirror(sink: &Sink, indexes: &[SourceIndex]) -> anyhow::Result<Vec<
 
 /// Also used to retry the exact specifications in a previous checkpoint.
 /// Already active indexes need no further monitoring.
-pub(crate) async fn start_builds(
+async fn start_builds(
     sink: &Sink,
     specs: impl IntoIterator<Item = IndexSpec>,
 ) -> anyhow::Result<Vec<MirroredBuild>> {

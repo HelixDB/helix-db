@@ -1220,7 +1220,7 @@ async fn a_restart_reattaches_to_a_blocked_mirrored_build_and_aborts_it() {
         .wait(&sink, Duration::from_secs(60), Duration::from_millis(50))
         .await
         .unwrap();
-    for builds in [watch, cutover] {
+    for builds in [&watch, &cutover] {
         let err = builds.ensure_complete(&[]).unwrap_err();
         assert!(matches!(err, indexes::BuildError::Incomplete(_)));
         for detail in [&operation_id, "Doc", "embedding", "aborted"] {
@@ -1228,14 +1228,10 @@ async fn a_restart_reattaches_to_a_blocked_mirrored_build_and_aborts_it() {
         }
     }
 
-    // Repair the data and repeat the checkpointed specs, as run --retry-indexes does.
+    // Repair the data and retry from the same checkpoint.
     write_docs(&sink, &lease, &[4, 4]).await;
-    let IndexMirror::Started { builds } = &resumed.indexes else {
-        panic!("expected a build")
-    };
-    let replacement = indexes::start_builds(&sink, builds.iter().map(|b| b.index.clone()))
-        .await
-        .unwrap();
+    let replacement = cutover.retry(&sink, &[doc_vector_index()]).await.unwrap();
+    assert_eq!(replacement.len(), 1);
     assert!(replacement.iter().all(|b| b.operation_id != operation_id));
     let mut repaired = indexes::Builds::new(&IndexMirror::Started {
         builds: replacement,
@@ -1293,6 +1289,12 @@ async fn rerun_mirroring_converges_and_the_watch_ends_when_builds_succeed() {
     assert!(err.to_string().contains("unverified"));
     assert!(err.to_string().contains("Gone"));
     assert!(!err.to_string().contains("Doc"));
+    let retried = watch.retry(&sink, &indexes).await.unwrap();
+    assert_eq!(retried.len(), 1, "{retried:?}");
+    assert_ne!(
+        retried[0].operation_id,
+        "00000000-0000-4000-8000-000000000000"
+    );
     for build in &builds {
         assert_eq!(
             operation_status(&sink, &build.operation_id).await,
@@ -1329,6 +1331,9 @@ async fn finalize_twice_rechecks_the_replacement_unique_index() {
             .wait(&sink, Duration::from_secs(60), Duration::from_millis(50))
             .await
             .unwrap();
+        // On the second pass the unique index is already live. Retrying
+        // its retired plain index would cause index_definition_conflict.
+        assert!(watch.retry(&sink, &schema).await.unwrap().is_empty());
         indexes::finalize(
             &sink,
             &watch,
