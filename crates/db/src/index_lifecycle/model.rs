@@ -562,13 +562,15 @@ impl TryFrom<SecondaryIndexDefinition> for ValidatedSecondaryIndexDefinition {
 ///
 /// This is generation metadata rather than a best-effort row probe: a search
 /// may use the directory only when the complete generation was built with it.
-#[repr(u8)]
+///
+/// It is stored as the tag of the vector physical generation, which
+/// `encoding::v2::values::codec` writes and reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VectorRoutingLayoutV2 {
     /// Historical and adopted physical generations contain no routing directory.
-    LegacyHnsw = 0x00,
+    LegacyHnsw,
     /// Every canonical vector row has one SimHash-ordered directory marker.
-    SimHashDirectoryV1 = 0x01,
+    SimHashDirectoryV1,
 }
 
 /// Strict canonical V2 vector-index definition.
