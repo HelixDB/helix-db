@@ -1,6 +1,6 @@
 //! `helix-neo4j-migrate`: live Neo4j to HelixDB migration.
 
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -97,6 +97,14 @@ struct Conn {
     /// size x 56 B x concurrency.
     #[arg(long, env = "NEO4J_FETCH_SIZE", default_value = "200", global = true)]
     fetch_size: NonZeroUsize,
+    /// Seconds to wait for mirrored index builds in run and finalize (excludes CDC replay).
+    #[arg(
+        long,
+        env = "INDEX_WAIT_TIMEOUT_SECS",
+        default_value = "21600",
+        global = true
+    )]
+    index_wait_timeout_secs: NonZeroU32,
     /// Emit JSON logs.
     #[arg(long, env = "LOG_JSON", global = true)]
     log_json: bool,
@@ -155,6 +163,9 @@ struct RunArgs {
     /// Do not create Helix counterparts of Neo4j's indexes and constraints.
     #[arg(long, env = "NO_MIRROR_INDEXES")]
     no_mirror_indexes: bool,
+    /// Retry checkpointed index builds after correcting the data.
+    #[arg(long, conflicts_with = "no_mirror_indexes")]
+    retry_indexes: bool,
 }
 
 /// Exit status of a `run` stopped before the migration finished, so a
@@ -163,7 +174,23 @@ const EXIT_STOPPED: u8 = 75;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<ExitCode> {
-    let cli = Cli::parse();
+    exit_status(execute(Cli::parse()).await)
+}
+
+fn exit_status(result: anyhow::Result<ExitCode>) -> anyhow::Result<ExitCode> {
+    let Err(err) = result else {
+        return result;
+    };
+    let status = match err.downcast_ref::<indexes::BuildError>() {
+        Some(indexes::BuildError::Timeout(_)) => 3,
+        Some(indexes::BuildError::Incomplete(_)) => 4,
+        None => return Err(err),
+    };
+    eprintln!("{err:#}");
+    Ok(ExitCode::from(status))
+}
+
+async fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,neo4rs=warn"));
     match cli.conn.log_json {
@@ -174,6 +201,7 @@ async fn main() -> anyhow::Result<ExitCode> {
         false => tracing_subscriber::fmt().with_env_filter(filter).init(),
     }
     let conn = &cli.conn;
+    let index_wait_timeout = Duration::from_secs(conn.index_wait_timeout_secs.get().into());
     let concurrency = match &cli.command {
         Command::Run(args) => args.concurrency.get(),
         Command::Verify { .. } | Command::Status | Command::Finalize => 4,
@@ -246,6 +274,8 @@ async fn main() -> anyhow::Result<ExitCode> {
                     follow: args.follow,
                 },
                 mirror_indexes: !args.no_mirror_indexes,
+                retry_indexes: args.retry_indexes,
+                index_wait_timeout,
                 allow_existing_data: args.allow_existing_data,
             };
             let started = std::time::Instant::now();
@@ -303,11 +333,13 @@ async fn main() -> anyhow::Result<ExitCode> {
             let mirror = migrate::load_state(&sink, &conn.state_key)
                 .await?
                 .map_or(IndexMirror::Pending, |(state, _)| state.indexes);
-            let mut builds = tokio::task::JoinSet::new();
-            indexes::reattach(&sink, &mirror, &mut builds, indexes::WATCH_EVERY).await;
-            builds.join_all().await;
+            let deadline = tokio::time::Instant::now() + index_wait_timeout;
+            let mut builds = indexes::Builds::new(&mirror);
+            builds
+                .wait(&sink, index_wait_timeout, indexes::WATCH_EVERY)
+                .await?;
             let source = source().await?;
-            indexes::finalize(&sink, &source.discover().await?.indexes).await?;
+            indexes::finalize(&sink, &builds, &source.discover().await?.indexes, deadline).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Status => {
@@ -375,6 +407,28 @@ mod tests {
     }
 
     #[test]
+    fn index_wait_options_and_exit_codes() {
+        let cli = Cli::try_parse_from(["migrate", "finalize", "--index-wait-timeout-secs", "12"])
+            .unwrap();
+        assert_eq!(cli.conn.index_wait_timeout_secs.get(), 12);
+        assert!(
+            Cli::try_parse_from(["migrate", "run", "--retry-indexes", "--no-mirror-indexes"])
+                .is_err()
+        );
+        let timeout = indexes::BuildError::Timeout("op1".into());
+        let incomplete = indexes::BuildError::Incomplete("op2".into());
+        assert_eq!(exit_status(Err(timeout.into())).unwrap(), ExitCode::from(3));
+        assert_eq!(
+            exit_status(Err(incomplete.into())).unwrap(),
+            ExitCode::from(4)
+        );
+        assert!(exit_status(Err(anyhow::anyhow!("unrelated"))).is_err());
+        for status in [ExitCode::SUCCESS, ExitCode::from(EXIT_STOPPED)] {
+            assert_eq!(exit_status(Ok(status)).unwrap(), status);
+        }
+    }
+
+    #[test]
     fn zero_or_negative_tuning_values_are_refused_at_parse() {
         for flag in [
             "--concurrency",
@@ -383,6 +437,7 @@ mod tests {
             "--batch-rows",
             "--cdc-batch-events",
             "--fetch-size",
+            "--index-wait-timeout-secs",
         ] {
             for value in ["0", "-1", "x"] {
                 let parsed = Cli::try_parse_from(["migrate", "run", &format!("{flag}={value}")]);

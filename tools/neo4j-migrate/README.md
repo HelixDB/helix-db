@@ -87,11 +87,27 @@ spec:
    builds the checkpoint lists (aborting any blocked by source data). While
    replay runs, mirrored uniqueness constraints are non-unique indexes,
    because one Neo4j transaction can move a unique value between nodes. This
-   step then makes them unique. It is safe to rerun.
+   step then makes them unique. It is safe to rerun. **Only switch the app
+   over after both verification and `finalize` succeed.**
 6. Point the app at Helix. Keep Neo4j read-only as the rollback.
 
 At any time, `helix-neo4j-migrate status` prints the checkpoint, the lease
 owner, dead letters and pending events.
+
+### Recovering from index build failures
+
+The migrator aborts a build blocked by invalid data so replay can continue.
+A successful `run` alone does not confirm that all mirrored indexes are active.
+Keep Neo4j read-only during recovery and use the same `--state-key`.
+
+| Exit code | Meaning and recovery |
+|---|---|
+| `3` | The index wait timed out. Check connectivity and the listed operation IDs. Retry the same command, increasing `--index-wait-timeout-secs` for slow builds. A timeout leaves running builds intact. |
+| `4` | `finalize` found aborted builds or could not verify them because their operation history expired. Inspect the listed indexes, correct incompatible data, then run `helix-neo4j-migrate run --retry-indexes` before repeating verification and `finalize`. |
+
+`--retry-indexes` reissues the checkpointed index definitions with
+create-if-absent and saves the replacement operation IDs. It reuses active
+indexes and existing builds. It does not rewrite previously copied rows.
 
 ## How Neo4j maps to Helix
 
@@ -200,6 +216,7 @@ Every value must be at least 1; zero is refused before the run starts.
 | `--batch-bytes` | 8 MiB | Use about 1.5 MB for Helix Cloud. |
 | `--batch-rows` | 2000 | Maximum rows per request. |
 | `--cdc-batch-events` | 5000 | Maximum events per replay transaction; `--batch-bytes` also bounds it. |
+| `--index-wait-timeout-secs` | 21600 (6 hours) | Time to wait for mirrored builds per `run` or `finalize`, including status retries and aborts. Also settable with `INDEX_WAIT_TIMEOUT_SECS`. CDC replay and live tailing do not consume this budget. |
 | `--fetch-size` | 200 | Neo4j rows per round trip. Memory is about fetch size × vector length × 56 B × concurrency. |
 
 The node snapshot also keeps each created node's Helix id, 8 bytes per Neo4j

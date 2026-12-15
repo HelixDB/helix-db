@@ -29,6 +29,10 @@ pub struct Options {
     pub tuning: Tuning,
     pub replay: ReplayConfig,
     pub mirror_indexes: bool,
+    /// Reissue checkpointed index specifications after correcting source data.
+    pub retry_indexes: bool,
+    /// Total time spent waiting for mirrored builds, excluding CDC replay.
+    pub index_wait_timeout: Duration,
     /// Start a new checkpoint even though Helix already holds migrated data:
     /// every range then runs in reconcile mode (writes only missing rows).
     pub allow_existing_data: bool,
@@ -113,11 +117,19 @@ pub async fn run(
     )
     .await;
     renewer.abort();
-    // After a clean stop the next run (a restarted Job) need not wait the
-    // lease out; if releasing fails, it just waits.
-    if result.is_ok()
-        && let Err(err) = lease.release(&sink).await
-    {
+    // A timeout while polling leaves no data writes in flight. Let a
+    // restart take over promptly, but don't spend a full retry budget
+    // releasing the lease if the target is down.
+    let released = match &result {
+        Ok(_) => lease.release(&sink).await,
+        Err(err) if err.is::<indexes::BuildError>() => {
+            tokio::time::timeout(Duration::from_secs(1), lease.release(&sink))
+                .await
+                .unwrap_or_else(|err| Err(err.into()))
+        }
+        Err(_) => return result,
+    };
+    if let Err(err) = released {
         tracing::warn!(%err, "lease not released; the next run waits for it to expire");
     }
     result
@@ -289,10 +301,8 @@ async fn run_leased(
     // Frees the node id table before replay, which may tail for days.
     drop(ctx);
 
-    // Dropping the set aborts the watcher on every early return.
-    let mut watcher = tokio::task::JoinSet::new();
-    indexes::reattach(sink, &state.indexes, &mut watcher, indexes::WATCH_EVERY).await;
-
+    let mut builds = indexes::Builds::new(&state.indexes);
+    let mut budget = options.index_wait_timeout;
     let catch_up = ReplayConfig {
         follow: false,
         ..options.replay.clone()
@@ -308,9 +318,19 @@ async fn run_leased(
     if let ChangeCapture::Cdc { .. } = state.capture {
         set_phase("cdc-catch-up");
         let from = cursor.take().context("checkpoint has no cdc cursor")?;
+        // Abort blocked builds before replay can back up behind them.
+        let mut stopping = stop.clone();
+        budget = tokio::select! {
+            biased;
+            Ok(_) = stopping.wait_for(|stop| *stop) => return Ok(Outcome::Stopped),
+            remaining = builds.reattach(sink, budget) => remaining?,
+        };
         cursor = Some(
-            replayer(&catch_up)
-                .run(&mut ensurer, from, stop.clone())
+            builds
+                .during_replay(
+                    sink,
+                    replayer(&catch_up).run(&mut ensurer, from, stop.clone()),
+                )
                 .await?,
         );
         tracing::info!(?cursor, "cdc caught up");
@@ -321,23 +341,29 @@ async fn run_leased(
         tracing::info!("stopped before the migration finished");
         return Ok(Outcome::Stopped);
     }
-    if options.mirror_indexes && state.indexes == IndexMirror::Pending {
+    if options.mirror_indexes && (state.indexes == IndexMirror::Pending || options.retry_indexes) {
         set_phase("mirror-indexes");
-        // A crash before the save reruns this; `mirror` converges on the
-        // builds it started.
-        let builds = indexes::mirror(sink, &schema.indexes).await?;
-        state.indexes = IndexMirror::Started {
-            builds: builds.clone(),
+        // Create-if-absent converges on existing builds after a crash. Only
+        // the lease holder replaces operation IDs in the checkpoint.
+        let started = match &state.indexes {
+            IndexMirror::Pending => indexes::mirror(sink, &schema.indexes).await?,
+            IndexMirror::Started { builds } => {
+                indexes::start_builds(sink, builds.iter().map(|b| b.index.clone())).await?
+            }
         };
+        state.indexes = IndexMirror::Started { builds: started };
         save(sink, fence, &state, None).await?;
-        watcher.spawn(indexes::watch(sink.clone(), builds, indexes::WATCH_EVERY));
+        builds = indexes::Builds::new(&state.indexes);
     }
     let outcome = match (&state.capture, options.replay.follow) {
         (ChangeCapture::Cdc { .. }, true) => {
             set_phase("cdc-follow");
             let from = cursor.take().context("no cdc cursor")?;
-            let applied = replayer(&options.replay)
-                .run(&mut ensurer, from, stop)
+            let applied = builds
+                .during_replay(
+                    sink,
+                    replayer(&options.replay).run(&mut ensurer, from, stop),
+                )
                 .await?;
             // Tailing ends only on a stop request; it finishes the migration
             // only at cutover.
@@ -346,19 +372,7 @@ async fn run_leased(
                     // The stop asks to exit now, not after builds that can run
                     // for hours: hand them over to `finalize`. One last look
                     // also aborts a build blocked by source data.
-                    watcher.abort_all();
-                    let running = match &state.indexes {
-                        IndexMirror::Started { builds } => {
-                            indexes::poll(sink, builds.clone()).await
-                        }
-                        IndexMirror::Pending => Vec::new(),
-                    };
-                    if !running.is_empty() {
-                        tracing::warn!(
-                            operations = ?running.iter().map(|build| &build.operation_id).collect::<Vec<_>>(),
-                            "mirrored index builds still run; `finalize` waits for them"
-                        );
-                    }
+                    builds.handoff(sink).await;
                     Outcome::Finished
                 }
                 false => {
@@ -376,18 +390,13 @@ async fn run_leased(
             let mut stopped = stop;
             tokio::select! {
                 biased;
-                joined = async {
-                    while let Some(joined) = watcher.join_next().await {
-                        joined?;
-                    }
-                    Ok::<_, tokio::task::JoinError>(())
-                } => {
-                    joined.context("mirrored index watcher")?;
-                    Outcome::Finished
-                }
                 Ok(_) = stopped.wait_for(|stop| *stop) => {
                     tracing::info!("stopped while mirrored index builds run; a restart watches them again");
                     Outcome::Stopped
+                }
+                result = builds.wait(sink, budget, indexes::WATCH_EVERY) => {
+                    result?;
+                    Outcome::Finished
                 }
             }
         }

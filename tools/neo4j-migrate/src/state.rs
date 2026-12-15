@@ -130,9 +130,9 @@ pub struct MirroredBuild {
 pub enum IndexMirror {
     /// Not yet: mirroring starts once replay first catches up.
     Pending,
-    /// Every mirrored index exists. `builds` lists the builds that were not
-    /// active yet when mirroring started; each run watches those that have
-    /// not finished (aborting any blocked by source data) from its start.
+    /// Mirroring was requested. `builds` records operations for indexes
+    /// that were not already active. Each run checks those IDs again,
+    /// including builds that may have been aborted before a restart.
     Started { builds: Vec<MirroredBuild> },
 }
 

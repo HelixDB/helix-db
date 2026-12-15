@@ -106,7 +106,7 @@ These steps apply to a migration with CDC. For an offline migration with `--no-c
 
 3. Run `helix-neo4j-migrate status` until `pending_cdc_events` is `0`. Then stop the migrator with SIGTERM or Ctrl+C. It finishes the current batch, checks that the source is read-only with nothing pending, releases its lease, and exits `0` (otherwise `75`).
 4. Run `helix-neo4j-migrate verify --full`, or `verify --sample N` on very large graphs. `verify` checks counts per label and relationship type, compares properties and endpoints exactly, and fails if any event was dead-lettered. It exits non-zero on any difference.
-5. Run `helix-neo4j-migrate finalize`. It waits for the mirrored index builds, then makes mirrored uniqueness constraints unique. During replay they are non-unique indexes, because one Neo4j transaction can move a unique value between nodes. You can rerun `finalize` safely.
+5. Run `helix-neo4j-migrate finalize`. It waits for the mirrored index builds, then makes mirrored uniqueness constraints unique. During replay they are non-unique indexes, because one Neo4j transaction can move a unique value between nodes. You can rerun `finalize` safely. Wait for a successful exit before switching the app over.
 6. Point your application at Helix. Keep Neo4j read-only as the rollback.
 
 ### Offline cutover
@@ -144,6 +144,13 @@ Pass `--no-mirror-indexes` to skip creating Helix counterparts of Neo4j indexes 
 
 If Helix refuses a CDC event, for example a vector of the wrong length for a mirrored index, the migrator stores it as a `_HelixMigrationRejected` node and moves on. The `cdc_rejected` counter counts these events.
 
+### Recover from an index build failure
+
+The migrator aborts blocked builds so replay can continue. Check the exit status before cutover.
+
+- **Exit 3** means `run` or `finalize` timed out waiting for indexes. Check the listed operations and connectivity, then retry the same command with the same checkpoint. Increase `--index-wait-timeout-secs` if the builds need longer.
+- **Exit 4** means `finalize` found aborted or unverified indexes. Inspect the listed indexes and fix incompatible data. Run `helix-neo4j-migrate run --retry-indexes` with the same checkpoint, then repeat verification and `finalize`. This retries index creation without recopying rows.
+
 ## Configuration
 
 Every option can be passed as a flag or an environment variable.
@@ -161,6 +168,7 @@ Every option can be passed as a flag or an environment variable.
 | `--helix-database-id` | `HELIX_DATABASE_ID` | none | Helix Cloud database ID |
 | `--gzip` | `HELIX_GZIP` | off | Gzip request bodies (Helix Cloud) |
 | `--state-key` | `MIGRATION_STATE_KEY` | `neo4j` | Name of this migration's checkpoint in Helix |
+| `--index-wait-timeout-secs` | `INDEX_WAIT_TIMEOUT_SECS` | `21600` | Seconds to wait for mirrored indexes per `run` or `finalize`. Excludes CDC replay and live tailing. |
 
 ### Run options
 
@@ -171,6 +179,7 @@ Every option can be passed as a flag or an environment variable.
 | `--no-cdc` | `NO_CDC` | off | Offline mode with no CDC. The source must not change during the run. |
 | `--allow-existing-data` | `ALLOW_EXISTING_DATA` | off | Start a new checkpoint in a Helix database that already holds migrated data, reconciling every range instead of writing blindly |
 | `--no-mirror-indexes` | `NO_MIRROR_INDEXES` | off | Don't create Helix counterparts of Neo4j indexes and constraints |
+| `--retry-indexes` | none | off | Retry checkpointed index definitions, reusing active indexes and existing builds. |
 | `--label-priority` | `LABEL_PRIORITY` | none | Comma-separated labels preferred as a node's single Helix label, in order |
 | `--unlabeled-label` | `UNLABELED_LABEL` | `Node` | Helix label for Neo4j nodes without labels |
 | `--vector-properties` | `VECTOR_PROPERTIES` | none | Comma-separated `Label.property` pairs always stored as `f32` vectors |
