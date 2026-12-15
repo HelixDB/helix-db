@@ -1,7 +1,9 @@
 //! A text search over its index's whole domain (a label scan, or the lookup
 //! of the tenant it searches) runs as the index-wide search: it returns
 //! exactly the rows, order and scores of the direct search, and its work does
-//! not grow with the size of the scope.
+//! not grow with the size of the scope. An eventual read never returns an
+//! element whose queued change moved it out of the scope or deleted it, and
+//! still fills `k` past such elements.
 
 use helix_ast::{batch, expr, query, traversal, value};
 use helix_planner::planning;
@@ -10,6 +12,7 @@ use super::super::super::{ElementRef, ExecutionContext};
 use super::support::*;
 use crate::encoding::keys::scope::DataScope;
 use crate::error::Result;
+use crate::index_lifecycle::ValidatedDynamicIndexDefinition;
 
 /// `docs` `Doc` nodes (body `alpha` for every node and `beta` for even
 /// ranks), `docs` `Other` nodes with the same properties, and `TDoc` nodes in
@@ -398,4 +401,487 @@ async fn scoped_search_work_does_not_grow_with_the_label() {
             assert_eq!(scoped_work.source_visits, 0, "{docs}");
         }
     }
+}
+
+/// A writer whose queue publication waits for [`publish`], with `indexes`
+/// installed and `tuning` for its queue.
+async fn open_queued(
+    name: &str,
+    tuning: config::IndexOperationQueueTuning,
+    indexes: impl IntoIterator<Item = config::TextIndexDefinition>,
+    equality: Option<config::SecondaryIndexDefinition>,
+) -> HelixDB {
+    let db = HelixDB::open_with_object_store_and_config(
+        name,
+        Arc::new(InMemory::new()),
+        config::DbConfig::new()
+            .with_index_operation_queue_tuning(tuning.with_publication_paused_for_tests()),
+    )
+    .await
+    .unwrap();
+    let definitions = indexes
+        .into_iter()
+        .map(|text| ValidatedDynamicIndexDefinition::try_from(text).unwrap())
+        .chain(
+            equality.map(|equality| ValidatedDynamicIndexDefinition::try_from(equality).unwrap()),
+        );
+    for definition in definitions {
+        db.install_index_for_tests(definition).await.unwrap();
+    }
+    db
+}
+
+/// Queue tuning whose eventual searches overlay no queued write, so they
+/// serve every unpublished entity as last published.
+fn unpublished() -> config::IndexOperationQueueTuning {
+    config::IndexOperationQueueTuning::default().with_eventual_search_budget_for_tests(0)
+}
+
+/// Publishes every queued write of the only text index.
+async fn publish(db: &HelixDB) {
+    use crate::encoding::v2::values::indexes::operation_queue::QueueFamily;
+    use crate::index_lifecycle::queue::publication::PublicationOutcome;
+    let target = crate::index_lifecycle::queue::tests::target(db, QueueFamily::Text).await;
+    let publisher = db.index_queue_publisher().unwrap();
+    for _ in 0..1_000 {
+        match publisher.publish_once(target).await.unwrap() {
+            PublicationOutcome::Empty => return,
+            PublicationOutcome::Published { .. } | PublicationOutcome::Trimmed => {}
+            outcome @ (PublicationOutcome::Discarded { .. }
+            | PublicationOutcome::Deferred
+            | PublicationOutcome::Retry
+            | PublicationOutcome::Blocked
+            | PublicationOutcome::Stalled) => panic!("publication stalled: {outcome:?}"),
+        }
+    }
+    panic!("publication never drained");
+}
+
+async fn write(db: &HelixDB, write: batch::WriteBatch) -> serde_json::Value {
+    db.query(query::QueryRequest::write(write)).await.unwrap()
+}
+
+/// Creates one `label` node per `(body, tenant)`, returning their IDs.
+async fn add_nodes(db: &HelixDB, label: &str, nodes: &[(&str, &str)]) -> Vec<u64> {
+    let created = write(
+        db,
+        nodes
+            .iter()
+            .enumerate()
+            .fold(batch::write_batch(), |write, (rank, (body, tenant))| {
+                write.var_as(
+                    &format!("n{rank}"),
+                    traversal::g().add_n(
+                        label,
+                        vec![
+                            ("body", value::PropertyInput::from(*body)),
+                            ("tenant", value::PropertyInput::from(*tenant)),
+                        ],
+                    ),
+                )
+            })
+            .returning((0..nodes.len()).map(|rank| format!("n{rank}"))),
+    )
+    .await;
+    (0..nodes.len())
+        .map(|rank| created[format!("n{rank}")][0]["$id"].as_u64().unwrap())
+        .collect()
+}
+
+/// The IDs `hits` returns at `consistency`, in order, or its error.
+async fn hit_ids<S: traversal::TraversalState>(
+    db: &HelixDB,
+    hits: traversal::Traversal<S>,
+    consistency: query::SearchConsistency,
+) -> Result<Vec<u64>> {
+    let request = query::QueryRequest::read(read(hits))
+        .with_search_consistency(consistency)
+        .unwrap();
+    let result = db.query(request).await?;
+    Ok(result["hits"].as_array().map_or_else(Vec::new, |hits| {
+        hits.iter()
+            .map(|hit| hit["$id"].as_u64().unwrap())
+            .collect()
+    }))
+}
+
+fn tdoc_text(
+    source: traversal::Traversal<traversal::OnNodes>,
+    tenant: &str,
+    k: usize,
+) -> traversal::Traversal<traversal::OnNodes> {
+    source.text_search(
+        "TDoc",
+        "body",
+        "alpha",
+        k,
+        Some(value::PropertyValue::from(tenant)),
+    )
+}
+
+/// The tenant lookup's index-wide search, its restricted search and the
+/// direct search of `tenant`.
+fn tenant_searches(tenant: &str, k: usize) -> [traversal::Traversal<traversal::OnNodes>; 3] {
+    let lookup =
+        || traversal::g().n_with_label_where("TDoc", expr::Predicate::eq("tenant", tenant));
+    [
+        tdoc_text(lookup(), tenant, k),
+        tdoc_text(lookup().limit(1_000usize), tenant, k),
+        traversal::g().text_search_nodes(
+            "TDoc",
+            "body",
+            "alpha",
+            k,
+            Some(value::PropertyValue::from(tenant)),
+        ),
+    ]
+}
+
+/// A tenant change the eventual read does not overlay leaves the node's
+/// document in its old partition. The tenant's index-wide search drops it
+/// and fills `k` past it, answering exactly as the equality lookup's
+/// restricted search and the direct search do, at both consistencies.
+#[tokio::test]
+async fn eventual_tenant_searches_drop_nodes_moved_to_another_tenant() {
+    let db = open_queued(
+        "scoped-search-eventual-tenant",
+        unpublished(),
+        [config::TextIndexDefinition::new_node("TDoc", "body")
+            .unwrap()
+            .with_tenant_property("tenant")
+            .unwrap()],
+        Some(config::SecondaryIndexDefinition::node_equality("TDoc", "tenant").unwrap()),
+    )
+    .await;
+    let ids = add_nodes(
+        &db,
+        "TDoc",
+        &[
+            ("alpha", "t0"),
+            ("alpha", "t0"),
+            ("alpha", "t0"),
+            ("alpha", "t0"),
+            ("alpha", "t1"),
+        ],
+    )
+    .await;
+    publish(&db).await;
+    write(
+        &db,
+        batch::write_batch().var_as(
+            "moved",
+            traversal::g().n(ids[0]).set_property("tenant", "t1"),
+        ),
+    )
+    .await;
+
+    let [scoped, ..] = tenant_searches("t0", 2);
+    assert_index_wide(&db, &read(scoped)).await;
+    let [_, restricted, _] = tenant_searches("t0", 2);
+    assert_restricted(&db, &read(restricted)).await;
+    // The moved node ranked first in `t0`; every search skips it and fills
+    // `k` from the next.
+    for consistency in [
+        query::SearchConsistency::Strong,
+        query::SearchConsistency::Eventual,
+    ] {
+        for (shape, search) in ["index-wide", "restricted", "direct"]
+            .into_iter()
+            .zip(tenant_searches("t0", 2))
+        {
+            assert_eq!(
+                hit_ids(&db, search, consistency).await.unwrap(),
+                [ids[1], ids[2]],
+                "{shape} {consistency:?}"
+            );
+        }
+    }
+    // The move is still queued: a strong read of `t1` overlays it, and an
+    // eventual one serves `t1` as published, without the moved node.
+    for (consistency, expected) in [
+        (query::SearchConsistency::Strong, vec![ids[0], ids[4]]),
+        (query::SearchConsistency::Eventual, vec![ids[4]]),
+    ] {
+        for (shape, search) in ["index-wide", "restricted", "direct"]
+            .into_iter()
+            .zip(tenant_searches("t1", 50))
+        {
+            assert_eq!(
+                hit_ids(&db, search, consistency).await.unwrap(),
+                expected,
+                "{shape} {consistency:?}"
+            );
+        }
+    }
+
+    // Once published, both consistencies agree.
+    publish(&db).await;
+    for consistency in [
+        query::SearchConsistency::Strong,
+        query::SearchConsistency::Eventual,
+    ] {
+        let [scoped, ..] = tenant_searches("t0", 50);
+        assert_eq!(
+            hit_ids(&db, scoped, consistency).await.unwrap(),
+            [ids[1], ids[2], ids[3]],
+            "{consistency:?}"
+        );
+    }
+    db.close().await.unwrap();
+}
+
+/// The label scan's index-wide search, its restricted search and the direct
+/// search of `Doc` for `beta`.
+fn label_searches(k: usize) -> [traversal::Traversal<traversal::OnNodes>; 3] {
+    [text(k), restricted_text(k), direct_text(k)]
+}
+
+/// A relabel or delete the eventual read does not overlay leaves the node's
+/// published document in the label's index. The label's index-wide search
+/// drops it and fills `k` past it; a node still in the label keeps its
+/// published text, as the restricted search ranks it.
+#[tokio::test]
+async fn eventual_label_searches_drop_relabelled_and_deleted_nodes() {
+    let db = open_queued(
+        "scoped-search-eventual-label",
+        unpublished(),
+        [config::TextIndexDefinition::new_node("Doc", "body").unwrap()],
+        None,
+    )
+    .await;
+    let ids = add_nodes(&db, "Doc", &[("beta", "t0"); 7]).await;
+    publish(&db).await;
+    write(
+        &db,
+        batch::write_batch()
+            .var_as(
+                "relabelled",
+                traversal::g().n(ids[0]).set_property("$label", "Other"),
+            )
+            .var_as("deleted", traversal::g().n(ids[2]).drop())
+            .var_as(
+                "rewritten",
+                traversal::g().n(ids[1]).set_property("body", "gamma"),
+            ),
+    )
+    .await;
+
+    // The relabelled and deleted nodes rank first and third as published.
+    for (consistency, expected) in [
+        (query::SearchConsistency::Strong, [3, 4, 5]),
+        // The rewritten node stays in the label, so the eventual read ranks
+        // its published body.
+        (query::SearchConsistency::Eventual, [1, 3, 4]),
+    ] {
+        for (shape, search) in ["index-wide", "restricted", "direct"]
+            .into_iter()
+            .zip(label_searches(3))
+        {
+            assert_eq!(
+                hit_ids(&db, search, consistency).await.unwrap(),
+                expected.map(|rank| ids[rank]),
+                "{shape} {consistency:?}"
+            );
+        }
+    }
+    db.close().await.unwrap();
+}
+
+/// Deletes past the suppression limit: a strong index-wide search fails with
+/// retryable backpressure, as the direct search does, where the restricted
+/// search answers. An eventual search overlays only the limit's worth, drops
+/// the deleted nodes it serves as published and fills `k` past them.
+#[tokio::test]
+async fn deletes_past_the_suppression_limit_fail_strong_and_refill_eventual_searches() {
+    let db = open_queued(
+        "scoped-search-suppressed-deletes",
+        config::IndexOperationQueueTuning::default()
+            .with_max_suppressed_search_results_for_tests(1),
+        [config::TextIndexDefinition::new_node("Doc", "body").unwrap()],
+        None,
+    )
+    .await;
+    let ids = add_nodes(&db, "Doc", &[("beta", "t0"); 6]).await;
+    publish(&db).await;
+    write(
+        &db,
+        batch::write_batch().var_as("deleted", traversal::g().n(ids[..3].to_vec()).drop()),
+    )
+    .await;
+
+    let [scoped, restricted, direct] = label_searches(3);
+    assert_index_wide(&db, &read(text(3))).await;
+    for (shape, search) in [("index-wide", scoped), ("direct", direct)] {
+        let error = hit_ids(&db, search, query::SearchConsistency::Strong)
+            .await
+            .expect_err("a strong search past the suppression limit does not answer");
+        assert!(error.is_index_backpressure(), "{shape}: {error}");
+    }
+    assert_eq!(
+        hit_ids(&db, restricted, query::SearchConsistency::Strong)
+            .await
+            .unwrap(),
+        ids[3..]
+    );
+    for (shape, search) in ["index-wide", "restricted", "direct"]
+        .into_iter()
+        .zip(label_searches(3))
+    {
+        assert_eq!(
+            hit_ids(&db, search, query::SearchConsistency::Eventual)
+                .await
+                .unwrap(),
+            ids[3..],
+            "{shape}"
+        );
+    }
+
+    // The retry succeeds once the deletes are published.
+    publish(&db).await;
+    for consistency in [
+        query::SearchConsistency::Strong,
+        query::SearchConsistency::Eventual,
+    ] {
+        for (shape, search) in ["index-wide", "restricted", "direct"]
+            .into_iter()
+            .zip(label_searches(3))
+        {
+            assert_eq!(
+                hit_ids(&db, search, consistency).await.unwrap(),
+                ids[3..],
+                "{shape} {consistency:?}"
+            );
+        }
+    }
+    db.close().await.unwrap();
+}
+
+/// The tenant lookup's and the label scan's index-wide edge searches, the
+/// restricted search and the direct search of `tenant`.
+fn edge_searches(tenant: &str, k: usize) -> [traversal::Traversal<traversal::OnEdges>; 4] {
+    let search = |source: traversal::Traversal<traversal::OnEdges>| {
+        source.text_search(
+            "TCITES",
+            "body",
+            "alpha",
+            k,
+            Some(value::PropertyValue::from(tenant)),
+        )
+    };
+    let lookup =
+        || traversal::g().e_with_label_where("TCITES", expr::Predicate::eq("tenant", tenant));
+    [
+        search(lookup()),
+        search(traversal::g().e_with_label("TCITES")),
+        search(lookup().limit(1_000usize)),
+        traversal::g().text_search_edges(
+            "TCITES",
+            "body",
+            "alpha",
+            k,
+            Some(value::PropertyValue::from(tenant)),
+        ),
+    ]
+}
+
+/// Edges moved to another tenant or deleted without an overlay are dropped
+/// from every eventual edge search, which fills `k` past them.
+#[tokio::test]
+async fn eventual_edge_searches_drop_moved_and_deleted_edges() {
+    let db = open_queued(
+        "scoped-search-eventual-edges",
+        unpublished(),
+        [config::TextIndexDefinition::new_edge("TCITES", "body")
+            .unwrap()
+            .with_tenant_property("tenant")
+            .unwrap()],
+        Some(config::SecondaryIndexDefinition::edge_equality("TCITES", "tenant").unwrap()),
+    )
+    .await;
+    let [from, to] = add_nodes(&db, "Paper", &[("", "t0"), ("", "t0")])
+        .await
+        .try_into()
+        .unwrap();
+    let tenants = ["t0", "t0", "t0", "t0", "t1"];
+    let created = write(
+        &db,
+        tenants
+            .iter()
+            .enumerate()
+            .fold(batch::write_batch(), |write, (rank, tenant)| {
+                write.var_as(
+                    &format!("e{rank}"),
+                    traversal::g().n(from).add_e(
+                        "TCITES",
+                        to,
+                        vec![
+                            ("body", value::PropertyInput::from("alpha")),
+                            ("tenant", value::PropertyInput::from(*tenant)),
+                        ],
+                    ),
+                )
+            })
+            .returning((0..tenants.len()).map(|rank| format!("e{rank}"))),
+    )
+    .await;
+    let ids = (0..tenants.len())
+        .map(|rank| created[format!("e{rank}")][0]["$id"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    publish(&db).await;
+    write(
+        &db,
+        batch::write_batch()
+            .var_as(
+                "moved",
+                traversal::g().e(ids[0]).set_property("tenant", "t1"),
+            )
+            .var_as("deleted", traversal::g().e(ids[1]).drop()),
+    )
+    .await;
+
+    // The lookup and the label scan both cover `t0`, so each plans as the
+    // index-wide search.
+    for search in edge_searches("t0", 2).into_iter().take(2) {
+        let plan = plan(&db, &read(search)).await;
+        assert!(
+            matches!(
+                plan.steps(),
+                [step] if matches!(
+                    &step.op,
+                    exec::ExecOp::Access { plan } if matches!(
+                        plan.as_ref(),
+                        exec::ExecAccessPlan::Edge(exec::ExecEdgeAccessPlan::TextSearch { .. })
+                    )
+                )
+            ),
+            "{:#?}",
+            plan.steps()
+        );
+    }
+    let shapes = ["lookup", "label", "restricted", "direct"];
+    for consistency in [
+        query::SearchConsistency::Strong,
+        query::SearchConsistency::Eventual,
+    ] {
+        for (shape, search) in shapes.into_iter().zip(edge_searches("t0", 2)) {
+            assert_eq!(
+                hit_ids(&db, search, consistency).await.unwrap(),
+                [ids[2], ids[3]],
+                "{shape} {consistency:?}"
+            );
+        }
+    }
+    for (consistency, expected) in [
+        (query::SearchConsistency::Strong, vec![ids[0], ids[4]]),
+        (query::SearchConsistency::Eventual, vec![ids[4]]),
+    ] {
+        for (shape, search) in shapes.into_iter().zip(edge_searches("t1", 50)) {
+            assert_eq!(
+                hit_ids(&db, search, consistency).await.unwrap(),
+                expected,
+                "{shape} {consistency:?}"
+            );
+        }
+    }
+    db.close().await.unwrap();
 }
