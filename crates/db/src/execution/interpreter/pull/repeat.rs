@@ -12,8 +12,9 @@
 //!   in consecutive batches of 1, 8, 64, ..., [`BATCH_ROWS`] parents, and a
 //!   consumer that stops mid-level skips the parents of later batches.
 //! - With `HELIX_ROW_MODE_MAX_ROWS` set, every body runs over whole levels,
-//!   as eager execution does: the cap counts each body operator's rows over
-//!   a level, which a batch's cursors cannot see.
+//!   each drained before its rows leave, as eager execution does: the cap
+//!   counts each body operator's rows over a level, which a batch's cursors,
+//!   or a consumer that stops early, would not see.
 //! - When a run fails in more than one place, the first failure raised can
 //!   differ from eager execution's, as levels and batches run in another
 //!   order; the run fails either way.
@@ -69,14 +70,19 @@ impl<'a> Repeat<'a> {
         plan: &'a exec::ExecRepeatPlan,
         input: Box<Cursor<'a>>,
     ) -> Self {
-        let row_wise =
-            exec::RepeatBodyShape::of(&plan.body).row_wise() && !ctx.row_mode_cap_enabled();
+        let batches = if ctx.row_mode_cap_enabled() {
+            Batches::Drained
+        } else if exec::RepeatBodyShape::of(&plan.body).row_wise() {
+            Batches::growing(BATCH_ROWS)
+        } else {
+            Batches::Whole
+        };
         let maximum = plan.stop.max_iterations(plan.max_depth).get();
-        match (&plan.emit, &plan.stop, row_wise) {
+        match (&plan.emit, &plan.stop, batches) {
             (
                 ir::RepeatEmitPlan::None,
                 ir::RepeatStopPlan::Times { .. } | ir::RepeatStopPlan::MaxDepthOnly,
-                true,
+                Batches::Growing { .. },
             ) => {
                 let ceiling = (BATCH_ROWS / maximum).max(access::expand::EXPANSION_BATCH_ROWS);
                 Self::DepthFirst(DepthFirst {
@@ -90,7 +96,7 @@ impl<'a> Repeat<'a> {
                     pending: Vec::new().into_iter(),
                 })
             }
-            _ => Self::Levels(Box::new(Levels::new(plan, input, row_wise, maximum))),
+            _ => Self::Levels(Box::new(Levels::new(plan, input, batches, maximum))),
         }
     }
 
@@ -117,13 +123,20 @@ enum Pulled {
 }
 
 /// How a level gives its parents to the body.
+#[derive(Clone, Copy)]
 enum Batches {
     /// A row-wise body: consecutive batches of `size` parents, growing by
     /// [`BATCH_GROWTH`] up to `ceiling`, each run once it is full or the
     /// level complete.
     Growing { size: usize, ceiling: usize },
-    /// Any other body: one run over the whole level once it is complete.
+    /// Any other body: one run over the whole level once it is complete,
+    /// its rows leaving as the body gives them.
     Whole,
+    /// With `HELIX_ROW_MODE_MAX_ROWS` set: one run over the whole level,
+    /// drained before any row leaves, as eager execution runs it, so the cap
+    /// sees every body operator's rows over the level even when the consumer
+    /// stops early.
+    Drained,
 }
 
 impl Batches {
@@ -164,7 +177,7 @@ impl<'a> Level<'a> {
     fn batch_full(&self) -> bool {
         match self.batches {
             Batches::Growing { size, .. } => self.parents.len() >= size,
-            Batches::Whole => !self.ran && self.complete,
+            Batches::Whole | Batches::Drained => !self.ran && self.complete,
         }
     }
 
@@ -182,7 +195,7 @@ impl<'a> Level<'a> {
                         self.parents.len() >= size
                             || (self.complete && (!self.parents.is_empty() || !self.ran))
                     }
-                    Batches::Whole => self.complete && !self.ran,
+                    Batches::Whole | Batches::Drained => self.complete && !self.ran,
                 };
                 if !ready {
                     return Ok(if self.complete {
@@ -197,7 +210,7 @@ impl<'a> Level<'a> {
                         *size = size.saturating_mul(BATCH_GROWTH).min(*ceiling);
                         take
                     }
-                    Batches::Whole => self.parents.len(),
+                    Batches::Whole | Batches::Drained => self.parents.len(),
                 };
                 self.ran = true;
                 let batch = self.parents.drain(..take).collect::<Vec<_>>();
@@ -210,7 +223,13 @@ impl<'a> Level<'a> {
                 self.cursor = None;
                 continue;
             };
-            return Ok(Pulled::Rows(ctx.stream_rows(item, "repeat")?));
+            let mut rows = ctx.stream_rows(item, "repeat")?;
+            if matches!(self.batches, Batches::Drained) {
+                while let Some(item) = cursor.next(ctx).await? {
+                    rows.extend(ctx.stream_rows(item, "repeat")?);
+                }
+            }
+            return Ok(Pulled::Rows(rows));
         }
     }
 }
@@ -303,8 +322,9 @@ pub(super) struct Levels<'a> {
     plan: &'a exec::ExecRepeatPlan,
     /// The input, until the first level has every parent.
     input: Option<Box<Cursor<'a>>>,
-    /// Whether the body maps rows one at a time.
-    row_wise: bool,
+    /// How each level gives its parents to the body; growing batches when
+    /// the body maps rows one at a time.
+    batches: Batches,
     /// The level the next body run reads.
     frontier: Vec<ExecutionRow>,
     /// The body output kept for the next level.
@@ -324,13 +344,13 @@ impl<'a> Levels<'a> {
     fn new(
         plan: &'a exec::ExecRepeatPlan,
         input: Box<Cursor<'a>>,
-        row_wise: bool,
+        batches: Batches,
         maximum: usize,
     ) -> Self {
         Self {
             plan,
             input: Some(input),
-            row_wise,
+            batches,
             frontier: Vec::new(),
             next: Vec::new(),
             kept: Frontier::new(plan),
@@ -381,7 +401,8 @@ impl<'a> Levels<'a> {
                         // The first level pulls its parents itself when it
                         // reads them in batches and nothing reads the input
                         // as a whole.
-                        if !self.row_wise || self.has_predicates() {
+                        if !matches!(self.batches, Batches::Growing { .. }) || self.has_predicates()
+                        {
                             let value = self
                                 .input
                                 .take()
@@ -407,11 +428,7 @@ impl<'a> Levels<'a> {
                     if self.has_predicates() {
                         self.frame_context = ExecutionValue::Stream(frontier.clone());
                     }
-                    let mut level = Level::new(if self.row_wise {
-                        Batches::growing(BATCH_ROWS)
-                    } else {
-                        Batches::Whole
-                    });
+                    let mut level = Level::new(self.batches);
                     level.complete = self.input.is_none();
                     level.parents = frontier.into();
                     self.phase = Phase::Level {

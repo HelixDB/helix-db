@@ -13033,9 +13033,8 @@ all work performed before that operation: `orderBy` reads its whole input. A `re
 whose body is a chain of hops, filters and path steps can stop early: with `times` (or
 only `maxDepth`) and no emit mode, a later `limit` or `exists()` reads only as many
 rows per pass as it needs, and rows an emit mode returns can satisfy it partway through
-a pass. With `until`, every pass but the last runs whole, because `until` checks the
-whole pass; when `dedup()` reads a repeat with no emit mode, every pass but the last
-runs whole too, because each pass keeps one row per node.
+a pass. With `until`, every pass runs whole except one that `times` or `maxDepth`
+ends, because `until` checks the whole pass.
 
 ## Next steps
 

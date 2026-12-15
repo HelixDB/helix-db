@@ -1224,9 +1224,13 @@ async fn pulled_repeat_checks_until_on_its_last_level() {
 /// execution does: the cap counts every body operator over a whole level.
 /// 300 bound sources each reach three nodes of a second layer with no out
 /// edges, so a level's expansion gives 900 rows, while row-wise batches of
-/// 1, 8, 64 and 227 parents would each give at most 681. Each case hides
+/// 1, 8, 64 and 227 parents would each give at most 681. Two cases hide
 /// those rows from the repeat's own output: a filter drops them, or, with
-/// no emit mode, they feed a second level that gives none.
+/// no emit mode, they feed a second level that gives none. A `limit(1)`
+/// reads one row of the level, so the level must run whole before that row
+/// leaves. `emit before` streams its input, as it does without the cap and
+/// on main, so a pulled `limit(1)` there stops before any body runs and
+/// succeeds where eager execution fails.
 #[tokio::test]
 async fn pulled_repeat_counts_the_row_mode_cap_over_whole_levels() {
     const WIDTH: usize = 6;
@@ -1258,11 +1262,19 @@ async fn pulled_repeat_counts_the_row_mode_cap_over_whole_levels() {
             times(2),
             vec![ir::RepeatEmitPlan::None],
         ),
+        (
+            child(vec![context_source(), expand()]),
+            times(1),
+            vec![ir::RepeatEmitPlan::None],
+        ),
     ];
     let eager = exec::ExecProgram::default();
     for (body, stop, emits) in &cases {
         assert!(exec::RepeatBodyShape::of(body).row_wise());
-        for emit in emits {
+        for (emit, count) in emits
+            .iter()
+            .flat_map(|emit| [10_000, 1].map(|count| (emit, count)))
+        {
             let plan = linear(vec![
                 source(),
                 exec::ExecOp::Variable {
@@ -1271,10 +1283,14 @@ async fn pulled_repeat_counts_the_row_mode_cap_over_whole_levels() {
                     )),
                 },
                 repeat(body, emit, stop, 2, exec::ExecRepeatFrontier::Walks),
-                limit(10_000),
+                limit(count),
             ]);
-            for (cap, fails) in [(700, true), (900, false)] {
-                for program in [&eager, plan.execution_program()] {
+            let streams_input = matches!((emit, count), (ir::RepeatEmitPlan::Before, 1));
+            for (cap, over) in [(700, true), (900, false)] {
+                for (program, fails) in [
+                    (&eager, over),
+                    (plan.execution_program(), over && !streams_input),
+                ] {
                     let result = try_run(
                         &db,
                         &plan,
@@ -1288,7 +1304,7 @@ async fn pulled_repeat_counts_the_row_mode_cap_over_whole_levels() {
                     assert_eq!(
                         result.is_err(),
                         fails,
-                        "{stop:?} {emit:?} cap {cap}: {result:?}"
+                        "{stop:?} {emit:?} limit {count} cap {cap}: {result:?}"
                     );
                 }
             }
