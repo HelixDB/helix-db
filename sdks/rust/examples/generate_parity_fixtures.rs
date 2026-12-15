@@ -409,6 +409,7 @@ fn assert_complete_fixture_coverage(coverage: &FixtureCoverage) {
             "EdgeProperties",
             "CreateIndex",
             "DropIndex",
+            "GetIndexBuild",
             "GetIndexOperation",
             "RetryIndexOperation",
             "AbortIndexOperation",
@@ -910,6 +911,10 @@ fn visit_ast_node(node: &AstNode, coverage: &mut FixtureCoverage) {
         }
         AstNode::DropIndex { spec } => {
             coverage.ast_nodes.insert("DropIndex");
+            visit_index_spec(spec, coverage);
+        }
+        AstNode::GetIndexBuild { spec } => {
+            coverage.ast_nodes.insert("GetIndexBuild");
             visit_index_spec(spec, coverage);
         }
         AstNode::GetIndexOperation { .. } => {
@@ -3223,7 +3228,14 @@ fn json_only_fixtures() -> Vec<Fixture> {
                             "index_operation",
                             g().get_index_operation("018f0c58-6bc7-7c56-8d3d-9c5f18a0f001"),
                         )
-                        .returning(["raw_nodes", "raw_edges", "index_operation"]),
+                        .var_as(
+                            "index_build",
+                            g().get_index_build(IndexSpec::node_equality(
+                                "ParityUser",
+                                "externalId",
+                            )),
+                        )
+                        .returning(["raw_nodes", "raw_edges", "index_operation", "index_build"]),
                 ),
                 vec![
                     ("node_ids", array(vec![i64_value(1), i64_value(2)])),

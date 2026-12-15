@@ -1677,6 +1677,9 @@ export class Step implements Encodable {
   static dropIndex(spec: IndexSpec): Step {
     return Step.struct("DropIndex", { spec });
   }
+  static getIndexBuild(spec: IndexSpec): Step {
+    return Step.struct("GetIndexBuild", { spec });
+  }
   /** Build the raw AST terminal for an exact-scope operation lookup. */
   static getIndexOperation(operationId: string): Step {
     return Step.struct("GetIndexOperation", { operation_id: indexOperationId(operationId) });
@@ -1901,6 +1904,7 @@ export class Step implements Encodable {
         return unary("ProjectBindings", this.payload as Record<string, unknown>);
       case "CreateIndex":
       case "DropIndex":
+      case "GetIndexBuild":
       case "GetIndexOperation":
       case "RetryIndexOperation":
       case "AbortIndexOperation":
@@ -2018,6 +2022,7 @@ export class Traversal<S extends TraversalState = "nodes", M extends MutationMod
         "EdgeProperties",
         "CreateIndex",
         "DropIndex",
+        "GetIndexBuild",
         "GetIndexOperation",
         "RetryIndexOperation",
         "AbortIndexOperation",
@@ -2286,6 +2291,10 @@ export class Traversal<S extends TraversalState = "nodes", M extends MutationMod
   }
   dropIndex(spec: IndexSpec): Traversal<"terminal", "write"> {
     return this.push(Step.dropIndex(spec), "terminal", "write") as Traversal<"terminal", "write">;
+  }
+  /** Read the build for an exact index definition in the request's storage scope. */
+  getIndexBuild(spec: IndexSpec): Traversal<"terminal", M> {
+    return this.push(Step.getIndexBuild(spec), "terminal", this.mode) as Traversal<"terminal", M>;
   }
   /** Read one retained operation in the request's storage scope. */
   getIndexOperation(operationId: string): Traversal<"terminal", M> {

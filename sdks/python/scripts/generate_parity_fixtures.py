@@ -148,7 +148,11 @@ def raw_read_steps() -> Fixture:
             "index_operation",
             g().get_index_operation("018f0c58-6bc7-7c56-8d3d-9c5f18a0f001"),
         )
-        .returning(["raw_nodes", "raw_edges", "index_operation"])
+        .var_as(
+            "index_build",
+            g().get_index_build(IndexSpec.node_equality("ParityUser", "externalId")),
+        )
+        .returning(["raw_nodes", "raw_edges", "index_operation", "index_build"])
     )
     return json_only(
         "900-exhaustive-raw-read-steps",
