@@ -899,6 +899,96 @@ mod tests {
         ));
     }
 
+    /// A partitioned vector search refuses a tenant value too long to name a
+    /// partition whether or not its canonical record is there: the tenant is
+    /// checked before the record.
+    #[tokio::test]
+    async fn vector_search_refuses_an_oversized_tenant_before_its_canonical_record() {
+        let runtime = VectorIndexDefinition::new_node(
+            "Document",
+            "embedding",
+            2,
+            VectorDistanceMetric::Cosine,
+        )
+        .unwrap()
+        .with_tenant_property("tenant_id")
+        .unwrap();
+        let canonical = ValidatedVectorIndexDefinition::try_from_runtime(&runtime).unwrap();
+        let token =
+            crate::ProcessLocalDatabaseToken::new("vector-search-oversized-tenant").unwrap();
+        let db = HelixDB::open_with_process_local_token_for_tests(token)
+            .await
+            .unwrap();
+        let seeded = VectorTenantPartition::try_new(encode_index_partition_value(
+            &DbPropertyValue::String("seed".to_string()),
+        ))
+        .unwrap();
+        let (record, _) = seed_active_vector(&db, &canonical, Some(&seeded)).await;
+        db.refresh_runtime_catalog(DataScope::LegacyUnscoped)
+            .await
+            .unwrap();
+        let label = crate::execution::interpreter::test_support::name("Document");
+        let property = crate::execution::interpreter::test_support::name("embedding");
+        let index = helix_planner::ir::SearchIndexPlan {
+            index_id: crate::execution::interpreter::test_support::name(
+                &crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
+                    crate::config::VectorElementType::Node,
+                    "Document",
+                    "embedding",
+                ),
+            ),
+            tenant: helix_planner::ir::SearchTenantPlan::ScopedValue {
+                property: crate::execution::interpreter::test_support::name("tenant_id"),
+                value: helix_planner::ir::SearchTenantValuePlan::new(
+                    helix_planner::ir::PropertyInputPlan::Value(
+                        helix_ast::value::PropertyValue::from(
+                            "t".repeat(crate::index_lifecycle::work::MAX_LENGTH_DELIMITED_FIELD),
+                        ),
+                    ),
+                )
+                .unwrap(),
+            },
+        };
+        let query = helix_planner::ir::VectorQueryInputPlan::Vector(
+            helix_planner::ir::SearchVector::new(vec![1.0, 0.0]).unwrap(),
+        );
+        let limit = helix_planner::ir::SearchLimitPlan::Literal(std::num::NonZeroUsize::MIN);
+        for present in [true, false] {
+            if !present {
+                db.inner_db()
+                    .delete(
+                        ManagedIndexKey::Data {
+                            scope: DataScope::LegacyUnscoped,
+                            kind: ScopedKey::index_record(record.identity().clone()),
+                        }
+                        .to_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let mut context = ExecutionContext::new(&db, ParamBindings::default());
+            context.enable_request_read_view().await.unwrap();
+            let result = context
+                .vector_search_results(
+                    crate::config::VectorElementType::Node,
+                    &label,
+                    &property,
+                    &index,
+                    &query,
+                    super::super::SearchReadLimit::new(&limit, None),
+                )
+                .await;
+            assert!(
+                matches!(
+                    &result,
+                    Err(HelixDbError::IndexCatalogCorruption(message))
+                        if message.contains("tenant partition")
+                ),
+                "record present: {present}: {result:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn absent_vector_tenant_requires_active_canonical_authority() {
         let runtime = VectorIndexDefinition::new_node(
