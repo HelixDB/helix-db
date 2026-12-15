@@ -8,7 +8,7 @@
 use std::num::NonZeroU64;
 
 use crate::encoding::keys::scope::DataScope;
-use crate::encoding::v2::legacy::vector::names::index_id_from_name;
+use crate::encoding::v2::keys::indexes::vector::names::index_id_from_name;
 use crate::encoding::NodeId;
 use crate::error::HelixDbError;
 use crate::index_lifecycle::IndexElementKind;

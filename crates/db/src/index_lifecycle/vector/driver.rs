@@ -2960,7 +2960,7 @@ async fn step_build<D: Distance>(
                     definition,
                 )
                 .await?;
-                if crate::encoding::v2::legacy::vector::names::index_id_from_name(
+                if crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
                     source.physical_name(),
                 ) != physical_index_id.get()
                 {
@@ -3142,12 +3142,12 @@ async fn adopt_legacy<D: Distance>(
         ));
     }
     let runtime = definition.to_runtime();
-    let legacy_name = crate::encoding::v2::legacy::vector::names::vector_index_name(
+    let legacy_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
         runtime.element_type(),
         runtime.label(),
         runtime.property(),
     );
-    if crate::encoding::v2::legacy::vector::names::index_id_from_name(&legacy_name)
+    if crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&legacy_name)
         != physical_index_id.get()
     {
         return Err(corruption(
@@ -3372,12 +3372,12 @@ async fn validate_adopted_directory<D: Distance>(
         ));
     }
     let runtime = definition.to_runtime();
-    let legacy_name = crate::encoding::v2::legacy::vector::names::vector_index_name(
+    let legacy_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
         runtime.element_type(),
         runtime.label(),
         runtime.property(),
     );
-    if crate::encoding::v2::legacy::vector::names::index_id_from_name(&legacy_name)
+    if crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&legacy_name)
         != physical_index_id.get()
     {
         return Err(corruption(
@@ -6218,13 +6218,13 @@ mod tests {
             unreachable!("vector definition is vector")
         };
         let runtime = vector_definition.to_runtime();
-        let physical_name = crate::encoding::v2::legacy::vector::names::vector_index_name(
+        let physical_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
             runtime.element_type(),
             runtime.label(),
             runtime.property(),
         );
         let physical_index_id = VectorPhysicalIndexId::new(
-            crate::encoding::v2::legacy::vector::names::index_id_from_name(&physical_name),
+            crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&physical_name),
         )
         .expect("legacy fixture physical ID is nonzero");
         let limit = crate::search::vector::magnitude_oracle::inclusive_limit(
@@ -6392,13 +6392,13 @@ mod tests {
             unreachable!("vector definition is vector")
         };
         let runtime = vector_definition.to_runtime();
-        let physical_name = crate::encoding::v2::legacy::vector::names::vector_index_name(
+        let physical_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
             runtime.element_type(),
             runtime.label(),
             runtime.property(),
         );
         let physical_index_id = VectorPhysicalIndexId::new(
-            crate::encoding::v2::legacy::vector::names::index_id_from_name(&physical_name),
+            crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&physical_name),
         )
         .expect("legacy fixture physical ID is nonzero");
         let metadata = crate::search::vector::VectorIndexMetadata::new(

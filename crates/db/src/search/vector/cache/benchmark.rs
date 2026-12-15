@@ -79,7 +79,7 @@ impl VectorMemoryBenchmarkFixture {
         shape: VectorMemoryBenchmarkShape,
     ) -> Result<Self, HelixDbError> {
         let scope = DataScope::LegacyUnscoped;
-        let index_id = crate::encoding::v2::legacy::vector::names::index_id_from_name(
+        let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
             "vector_memory_benchmark",
         );
         let db = Self::open(path).await?;

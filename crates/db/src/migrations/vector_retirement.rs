@@ -150,7 +150,7 @@ impl LegacyVectorRetirementCatalog {
             let (exact_name, tenant_prefix) = match runtime.tenant_property() {
                 None => (
                     Some(
-                        crate::encoding::v2::legacy::vector::names::vector_index_name(
+                        crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
                             runtime.element_type(),
                             runtime.label(),
                             runtime.property(),
@@ -161,7 +161,7 @@ impl LegacyVectorRetirementCatalog {
                 Some(tenant_property) => (
                     None,
                     Some(
-                        crate::encoding::v2::legacy::vector::names::vector_tenant_index_name_prefix(
+                        crate::encoding::v2::keys::indexes::vector::names::vector_tenant_index_name_prefix(
                             runtime.element_type(),
                             runtime.label(),
                             runtime.property(),
@@ -310,7 +310,7 @@ pub(super) async fn fence_sources_batch(
                     })?;
                 let metadata = decode_legacy_metadata(&metadata_value)?;
                 metadata.validated_state()?;
-                if crate::encoding::v2::legacy::vector::names::index_id_from_name(
+                if crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
                     &metadata.config.index_name,
                 ) != physical_id.get()
                 {

@@ -63,7 +63,7 @@ use super::randomness::{LayerSelector, SearchRandomness};
 use super::search;
 use super::search::{SearchObserver, SearchSession};
 #[cfg(test)]
-use crate::encoding::v2::legacy::vector::names::index_id_from_name;
+use crate::encoding::v2::keys::indexes::vector::names::index_id_from_name;
 #[cfg(test)]
 use crate::encoding::v2::values::indexes::vector::metadata::encode_metadata;
 use crate::search::vector::cache::store::{

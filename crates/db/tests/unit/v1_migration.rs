@@ -201,13 +201,13 @@ async fn populate_legacy_vector<D: crate::search::vector::Distance>(
     vector: &[f32],
 ) {
     let runtime = definition.to_runtime();
-    let physical_name = crate::encoding::v2::legacy::vector::names::vector_index_name(
+    let physical_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
         runtime.element_type(),
         runtime.label(),
         runtime.property(),
     );
     let physical_id =
-        crate::encoding::v2::legacy::vector::names::index_id_from_name(&physical_name);
+        crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&physical_name);
     let metadata_key = Key::Data {
         scope: DataScope::LegacyUnscoped,
         kind: DataKeyKind::Vector(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(

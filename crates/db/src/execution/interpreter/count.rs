@@ -4598,14 +4598,14 @@ mod tests {
         .await;
 
         let node_vector_index = access_support::search_index(
-            &crate::encoding::v2::legacy::vector::names::vector_index_name(
+            &crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
                 crate::config::VectorElementType::Node,
                 "Doc",
                 "embedding",
             ),
         );
         let edge_vector_index = access_support::search_index(
-            &crate::encoding::v2::legacy::vector::names::vector_index_name(
+            &crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
                 crate::config::VectorElementType::Edge,
                 "MENTIONS",
                 "embedding",

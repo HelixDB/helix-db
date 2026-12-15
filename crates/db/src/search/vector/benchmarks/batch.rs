@@ -16,10 +16,10 @@ use sha2::{Digest, Sha256};
 use slatedb::object_store::memory::InMemory;
 use slatedb::{Db, DbTransaction, IsolationLevel};
 
+use crate::encoding::v2::keys::indexes::vector::names::index_id_from_name;
 use crate::encoding::v2::keys::indexes::vector::VectorStorageLane;
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::encoding::v2::keys::DataKey;
-use crate::encoding::v2::legacy::vector::names::index_id_from_name;
 use crate::error::{HelixDbError, Result};
 use crate::index_lifecycle::IndexElementKind;
 

@@ -320,7 +320,7 @@ async fn materialize_properties(
         properties.retain(|property| property.name != definition.property().as_str());
         let runtime = definition.to_runtime();
         let physical_name = match runtime.tenant_property() {
-            None => crate::encoding::v2::legacy::vector::names::vector_index_name(
+            None => crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
                 runtime.element_type(),
                 runtime.label(),
                 runtime.property(),
@@ -334,7 +334,7 @@ async fn materialize_properties(
                 else {
                     continue;
                 };
-                crate::encoding::v2::legacy::vector::names::vector_tenant_index_name(
+                crate::encoding::v2::keys::indexes::vector::names::vector_tenant_index_name(
                     runtime.element_type(),
                     runtime.label(),
                     runtime.property(),
@@ -448,7 +448,7 @@ mod tests {
         value: &[f32],
     ) {
         let runtime = definition.to_runtime();
-        let physical_name = crate::encoding::v2::legacy::vector::names::vector_index_name(
+        let physical_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
             runtime.element_type(),
             runtime.label(),
             runtime.property(),
@@ -464,7 +464,7 @@ mod tests {
         value: &[f32],
     ) {
         let physical_id =
-            crate::encoding::v2::legacy::vector::names::index_id_from_name(&physical_name);
+            crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&physical_name);
         let metadata_key = Key::Data {
             scope: DataScope::LegacyUnscoped,
             kind: DataKeyKind::Vector(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
@@ -702,15 +702,16 @@ mod tests {
             .await;
         let tenant = Property::string("tenant", "alpha");
         let tenant_runtime = euclidean.to_runtime();
-        let tenant_name = crate::encoding::v2::legacy::vector::names::vector_tenant_index_name(
-            tenant_runtime.element_type(),
-            tenant_runtime.label(),
-            tenant_runtime.property(),
-            tenant_runtime
-                .tenant_property()
-                .expect("fixture is tenant partitioned"),
-            &tenant.value,
-        );
+        let tenant_name =
+            crate::encoding::v2::keys::indexes::vector::names::vector_tenant_index_name(
+                tenant_runtime.element_type(),
+                tenant_runtime.label(),
+                tenant_runtime.property(),
+                tenant_runtime
+                    .tenant_property()
+                    .expect("fixture is tenant partitioned"),
+                &tenant.value,
+            );
         populate_legacy_vector_named::<vector::distance::Euclidean>(
             &db,
             &euclidean,
@@ -857,13 +858,13 @@ mod tests {
         let db = database("materialize-zero-cosine").await;
         let definition = definition(VectorDistanceMetric::Cosine);
         let runtime = definition.to_runtime();
-        let physical_name = crate::encoding::v2::legacy::vector::names::vector_index_name(
+        let physical_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
             runtime.element_type(),
             runtime.label(),
             runtime.property(),
         );
         let physical_id =
-            crate::encoding::v2::legacy::vector::names::index_id_from_name(&physical_name);
+            crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&physical_name);
         let entity_id = 73;
         let config = VectorIndexConfig::from_v2_definition(&definition, &physical_name);
         let bits = 0;

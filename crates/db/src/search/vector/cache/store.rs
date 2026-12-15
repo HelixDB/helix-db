@@ -1428,7 +1428,7 @@ mod tests {
     #[tokio::test]
     async fn descriptor_bound_load_hydrates_supported_rows() {
         let db = test_db("memory_store_hydrates_rows").await;
-        let index_id = crate::encoding::v2::legacy::vector::names::index_id_from_name(
+        let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
             "memory_store_hydrates_rows_idx",
         );
         let other_index_id = index_id.wrapping_add(1);
@@ -1504,7 +1504,7 @@ mod tests {
     #[tokio::test]
     async fn descriptor_bound_load_rejects_malformed_rows() {
         let db = test_db("memory_store_skips_invalid_rows").await;
-        let index_id = crate::encoding::v2::legacy::vector::names::index_id_from_name(
+        let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
             "memory_store_skips_invalid_rows_idx",
         );
 
@@ -1568,7 +1568,7 @@ mod tests {
     #[tokio::test]
     async fn descriptor_bound_load_exits_before_scan_when_shutdown_is_signaled() {
         let db = test_db("memory_store_shutdown_short_circuit").await;
-        let index_id = crate::encoding::v2::legacy::vector::names::index_id_from_name(
+        let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
             "memory_store_shutdown_short_circuit_idx",
         );
 
@@ -1608,7 +1608,7 @@ mod tests {
     #[tokio::test]
     async fn bounded_load_stops_before_the_first_row_that_exceeds_admission() {
         let db = test_db("memory_store_incremental_admission").await;
-        let index_id = crate::encoding::v2::legacy::vector::names::index_id_from_name(
+        let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
             "memory_store_incremental_admission_idx",
         );
         let first_key =
@@ -1983,7 +1983,7 @@ mod tests {
     #[tokio::test]
     async fn load_charges_exact_slab_and_index_bytes() {
         let db = test_db("memory_store_exact_charge").await;
-        let index_id = crate::encoding::v2::legacy::vector::names::index_id_from_name(
+        let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
             "memory_store_exact_charge_idx",
         );
         let rows = [
@@ -2071,7 +2071,7 @@ mod tests {
     #[tokio::test]
     async fn bounded_loads_admit_the_longest_prefix_whose_charge_fits() {
         let db = test_db("memory_store_prefix_charges").await;
-        let index_id = crate::encoding::v2::legacy::vector::names::index_id_from_name(
+        let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
             "memory_store_prefix_charges_idx",
         );
         let chunk = VECTOR_MEMORY_SLAB_CHUNK_BYTES;

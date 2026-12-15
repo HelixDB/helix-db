@@ -21,9 +21,9 @@ use crate::config::{
 use crate::encoding::property::property_value::PropertyValue as StoredPropertyValue;
 use crate::encoding::property::{encode_properties, Property};
 use crate::encoding::v2::keys as index_keys;
+use crate::encoding::v2::keys::indexes::vector::names::vector_index_name;
 use crate::encoding::v2::keys::scope::{DataScope, TenantId};
 use crate::encoding::v2::keys::{AdjacencyKey, DataKey, DataKeyKind, NodePropertyKey};
-use crate::encoding::v2::legacy::vector::names::vector_index_name;
 use crate::encoding::v2::values::adjacency::{encode_edges, Edges};
 use crate::execution::interpreter::{ExecutionResult, ExecutionScalar, ExecutionValue};
 use crate::index_lifecycle::{

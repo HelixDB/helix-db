@@ -13,12 +13,12 @@ use slatedb::object_store::ObjectStore;
 use crate::config::{TextElementType, VectorElementType};
 use crate::encoding::property::property_value::PropertyValue;
 use crate::encoding::property::{decode_properties, Property};
+use crate::encoding::v2::keys::indexes::vector::names::vector_index_name;
 use crate::encoding::v2::keys::scope::{DataScope, TenantId};
 use crate::encoding::v2::keys::{
     DataKey, DataKeyKind, EdgeEndpointsKey, IndexEntity, IndexEntityStateKey, ManagedIndexKey,
     RecordKind, ScopedKey,
 };
-use crate::encoding::v2::legacy::vector::names::vector_index_name;
 use crate::encoding::v2::values::edge_endpoints::EdgeEndpointsValue;
 use crate::execution::interpreter::{ExecutionScalar, ExecutionValue};
 use crate::index_lifecycle::{

@@ -5,6 +5,10 @@
 //! ([`crate::encoding::v2::keys::indexes::vector`]). A V2 generation is
 //! allocated its id instead and never hashes a name.
 //!
+//! The module sits with the keys, not under `legacy`: the lifecycle code that
+//! adopts and retires named indexes, and fixtures that need the id of a named
+//! index, read it without depending on the retired row formats.
+//!
 //! The names embed hashes from
 //! [`crate::encoding::v2::keys::indexes::component_hash`].
 

@@ -314,13 +314,13 @@ async fn run_inner(entity_count: u64) -> Result<VectorMigrationScaleReport> {
         unreachable!("vector runtime definition validates as vector")
     };
     let runtime = vector_definition.to_runtime();
-    let legacy_name = crate::encoding::v2::legacy::vector::names::vector_index_name(
+    let legacy_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
         runtime.element_type(),
         runtime.label(),
         runtime.property(),
     );
     let legacy_physical_id = VectorPhysicalIndexId::new(
-        crate::encoding::v2::legacy::vector::names::index_id_from_name(&legacy_name),
+        crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&legacy_name),
     )?;
     let current_physical_id =
         VectorPhysicalIndexId::new(legacy_physical_id.get().checked_add(1).ok_or_else(|| {

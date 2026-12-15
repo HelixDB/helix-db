@@ -28,7 +28,7 @@ pub(crate) use test_support::*;
 // The name an executable plan carries for a vector index. Defined with the
 // other stored names of a legacy vector index; code in this crate imports it
 // from there.
-pub use crate::encoding::v2::legacy::vector::names::vector_index_name;
+pub use crate::encoding::v2::keys::indexes::vector::names::vector_index_name;
 
 use bytes::Bytes;
 use roaring::RoaringTreemap;

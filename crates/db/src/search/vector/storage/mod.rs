@@ -21,6 +21,7 @@ use crate::batch_reads::BatchReads;
 
 use crate::encoding::error::EncodingError;
 use crate::encoding::keys::{scope::DataScope, DataKey, DataKeyKind};
+use crate::encoding::v2::keys::indexes::vector::names::index_id_from_name;
 use crate::encoding::v2::keys::indexes::vector::{
     order_code_from_simhash_bits, VectorEntryCandidateKey, VectorEntryCandidateNodeKey,
     VectorEntryCandidatePrefixKey, VectorIndexMetadataKey, VectorItemKey, VectorItemPrefixKey,
@@ -29,8 +30,7 @@ use crate::encoding::v2::keys::indexes::vector::{
     VectorSimHashKey, VectorStorageLane, VectorUpperNeighborsKey, VectorUpperVectorKey,
 };
 use crate::encoding::v2::legacy::vector::{
-    metadata::decode_legacy_metadata, names::index_id_from_name,
-    transaction_guard::decode_active_txn_guard,
+    metadata::decode_legacy_metadata, transaction_guard::decode_active_txn_guard,
 };
 use crate::encoding::v2::values::indexes::vector::{
     decode_layer0_neighbors, encode_layer0_neighbors,
