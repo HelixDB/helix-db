@@ -24,15 +24,9 @@ pub(crate) use registry::{SimHashIdentity, SimHasherRegistry, SimHasherRegistryL
 
 // Re-export core SimHash types from unaligned_vector
 pub use super::unaligned_vector::{SimHash, SimHashError, SimHasher};
+pub use crate::vector_model::parameters::DEFAULT_SIMHASH_COLLISION_THRESHOLD;
 
 pub(crate) mod registry;
-
-/// Frozen deployed default for the 64-bit SimHash collision threshold.
-///
-/// New configuration uses the exact value previously produced by the retired
-/// heuristic for 64 bits and a 5% failure tolerance. Freezing it prevents a
-/// floating-point formula change from silently changing persisted defaults.
-pub const DEFAULT_SIMHASH_COLLISION_THRESHOLD: usize = 43;
 
 /// Transactional cache for dedicated SimHash rows.
 ///
