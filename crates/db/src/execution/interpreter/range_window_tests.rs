@@ -411,118 +411,235 @@ async fn two_ranges_return_exactly_the_rows_a_per_row_filter_keeps() {
     db.close().await.unwrap();
 }
 
-/// `Post` nodes in two `age` tie groups, interleaved, plus one outside the
-/// driver range. In each group some rows fail the checked `createdAt >= 100`
-/// range: in `age` 9 the three lowest IDs (no `createdAt`, a string, a low
-/// number), in `age` 8 the second lowest, after one that passes.
-async fn tied_posts(name: &str) -> (HelixDB, Vec<u64>) {
-    let db = test_support::open_db_with_config(
-        test_support::in_memory_config(name)
-            .with_range_index("Post", "createdAt")
-            .with_range_index("Post", "age"),
-    )
-    .await;
-    let mut ids = Vec::new();
-    for (age, created) in [
-        (9, None),
-        (8, Some(PropertyValue::I64(600))),
-        (9, Some(PropertyValue::from("500"))),
-        (8, Some(PropertyValue::I64(7))),
-        (9, Some(PropertyValue::I64(5))),
-        (8, Some(PropertyValue::I64(300))),
-        (9, Some(PropertyValue::I64(200))),
-        (8, Some(PropertyValue::I64(301))),
-        (9, Some(PropertyValue::I64(201))),
-        (2, Some(PropertyValue::I64(400))),
-        (9, Some(PropertyValue::I64(202))),
-        (8, Some(PropertyValue::I64(302))),
-        (9, Some(PropertyValue::I64(203))),
-    ] {
-        let properties = std::iter::once(("age", PropertyValue::I64(age)))
-            .chain(created.map(|created| ("createdAt", created)))
-            .collect();
-        ids.push(test_support::add_node_with_properties(&db, "Post", properties).await);
-    }
-    (db, ids)
+/// Where the tied fixture lives: `Post` nodes or `FOLLOWS` edges, both
+/// range-indexed on `age`, which drives, and `createdAt`, which is checked
+/// on each driver row's record.
+#[derive(Debug, Clone, Copy)]
+enum Element {
+    Node,
+    Edge,
 }
 
-fn tied_predicate() -> Predicate {
-    Predicate::and(vec![
-        Predicate::between("age", 8, 9),
-        Predicate::gte("createdAt", 100),
-    ])
+impl Element {
+    /// Elements in two `age` tie groups, interleaved, plus one outside the
+    /// driver range, returned in ID order. In each group some rows fail a
+    /// checked `createdAt` range above 100: in `age` 9 the three lowest IDs
+    /// (no `createdAt`, a string, a low number), then one exactly at 100
+    /// that only an inclusive bound admits; in `age` 8 the second lowest,
+    /// after one that passes.
+    async fn tied(self, name: &str) -> (HelixDB, Vec<u64>) {
+        let config = test_support::in_memory_config(name);
+        let db = test_support::open_db_with_config(match self {
+            Element::Node => config
+                .with_range_index("Post", "createdAt")
+                .with_range_index("Post", "age"),
+            Element::Edge => config
+                .with_edge_range_index("FOLLOWS", "createdAt")
+                .with_edge_range_index("FOLLOWS", "age"),
+        })
+        .await;
+        // Edge endpoints; node fixtures leave them unused.
+        let from = test_support::add_node_with_properties(&db, "User", Vec::new()).await;
+        let to = test_support::add_node_with_properties(&db, "User", Vec::new()).await;
+        let mut ids = Vec::new();
+        for (age, created) in [
+            (9, None),
+            (8, Some(PropertyValue::I64(600))),
+            (9, Some(PropertyValue::from("500"))),
+            (8, Some(PropertyValue::I64(7))),
+            (9, Some(PropertyValue::I64(5))),
+            (9, Some(PropertyValue::I64(100))),
+            (8, Some(PropertyValue::I64(300))),
+            (9, Some(PropertyValue::I64(200))),
+            (8, Some(PropertyValue::I64(301))),
+            (9, Some(PropertyValue::I64(201))),
+            (2, Some(PropertyValue::I64(400))),
+            (9, Some(PropertyValue::I64(202))),
+            (8, Some(PropertyValue::I64(302))),
+            (9, Some(PropertyValue::I64(203))),
+        ] {
+            let properties = std::iter::once(("age", PropertyValue::I64(age)))
+                .chain(created.map(|created| ("createdAt", created)))
+                .collect();
+            ids.push(match self {
+                Element::Node => {
+                    test_support::add_node_with_properties(&db, "Post", properties).await
+                }
+                Element::Edge => {
+                    test_support::add_edge_with_properties(&db, from, to, "FOLLOWS", properties)
+                        .await
+                }
+            });
+        }
+        (db, ids)
+    }
+
+    /// The IDs of the elements `checked` and `age` 8 to 9 keep, ordered by
+    /// `age` when `order` is given, up to `limit`.
+    fn limited(
+        self,
+        checked: Predicate,
+        order: Option<helix_ast::traversal::Order>,
+        limit: usize,
+    ) -> helix_ast::traversal::Traversal<
+        helix_ast::traversal::Terminal,
+        helix_ast::traversal::ReadOnly,
+    > {
+        let predicate = Predicate::and(vec![Predicate::between("age", 8, 9), checked]);
+        match self {
+            Element::Node => {
+                let source = g().n_with_label_where("Post", predicate);
+                match order {
+                    Some(order) => source.order_by("age", order),
+                    None => source,
+                }
+                .limit(limit)
+                .id()
+            }
+            Element::Edge => {
+                let source = g().e_with_label_where("FOLLOWS", predicate);
+                match order {
+                    Some(order) => source.order_by("age", order),
+                    None => source,
+                }
+                .limit(limit)
+                .id()
+            }
+        }
+    }
+
+    /// `ids` as the ID scalars a traversal over these elements returns.
+    fn ids(self, ids: impl IntoIterator<Item = u64>) -> ExecutionValue {
+        ExecutionValue::Scalars(
+            ids.into_iter()
+                .map(|id| match self {
+                    Element::Node => ExecutionScalar::NodeId(id),
+                    Element::Edge => ExecutionScalar::EdgeId(id),
+                })
+                .collect(),
+        )
+    }
+}
+
+/// The checked `createdAt` ranges, each with the fixture positions of the
+/// `age` 9 rows it keeps: only the inclusive bound keeps the row at 100.
+fn checked_ranges() -> [(Predicate, &'static [usize]); 2] {
+    [
+        (Predicate::gte("createdAt", 100), &[5, 7, 9, 11, 13]),
+        (Predicate::gt("createdAt", 100), &[7, 9, 11, 13]),
+    ]
+}
+
+/// The fixture positions of the `age` 8 rows either checked range keeps.
+const AGE_EIGHT: [usize; 4] = [1, 6, 8, 12];
+
+/// Limits below, at and across the tie-group boundary, and past the range.
+const TIED_LIMITS: [usize; 8] = [1, 2, 4, 5, 6, 8, 9, 20];
+
+/// The property driving each ordered intersection `traversal` plans to, in
+/// plan order. Asserting it makes a planner change fail as a driver change
+/// rather than as a result-order mismatch.
+fn drivers<S: helix_ast::traversal::TraversalState>(
+    db: &HelixDB,
+    traversal: helix_ast::traversal::Traversal<S, helix_ast::traversal::ReadOnly>,
+) -> Vec<String> {
+    fn visit(value: &serde_json::Value, found: &mut Vec<String>) {
+        found.extend(
+            value
+                .pointer("/driver/key/property")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+        );
+        match value {
+            serde_json::Value::Array(items) => items.iter().for_each(|item| visit(item, found)),
+            serde_json::Value::Object(fields) => {
+                fields.values().for_each(|field| visit(field, found))
+            }
+            _ => {}
+        }
+    }
+    let batch = helix_ast::batch::read_batch()
+        .var_as("result", traversal)
+        .returning(["result"]);
+    let plan = helix_planner::planning::plan_read_batch(
+        &batch,
+        &db.planner_context(context::ParamBindings::default()),
+    )
+    .unwrap();
+    let mut found = Vec::new();
+    visit(&serde_json::to_value(&plan).unwrap(), &mut found);
+    found
 }
 
 #[tokio::test]
 async fn reverse_limits_replace_tied_driver_rows_the_checked_range_rejects() {
-    let (db, ids) = tied_posts("tied-residual-reverse").await;
-    let at = |positions: &[usize]| positions.iter().map(|&at| ids[at]).collect::<Vec<_>>();
-    // `age` descending, ties by ascending ID. A reverse scan keeps only the
-    // limit's lowest IDs of a tie group; when one of them fails the checked
-    // range after others were dropped, the group is rescanned forward.
-    let all = [6, 8, 10, 12, 1, 5, 7, 11];
-    for (limit, rescans) in [
-        // `age` 9 keeps IDs 0..=4, all rejected, and recovers 6, 8, 10, 12.
-        (1, 1),
-        (2, 1),
-        (4, 1),
-        // `age` 9 recovers four; `age` 8 keeps 1 and 3, accepts 1, rejects 3,
-        // and recovers 1 and 5 without repeating 1.
-        (6, 2),
-        // `age` 9 keeps all seven and needs no rescan; `age` 8 drops 11.
-        (8, 1),
-        // Nothing is dropped, so the rejected rows are simply skipped.
-        (20, 0),
-    ] {
-        let (rows, _, fallbacks) = run(
-            &db,
-            g().n_with_label_where("Post", tied_predicate())
-                .order_by("age", helix_ast::traversal::Order::Desc)
-                .limit(limit)
-                .id(),
-        )
-        .await;
-        assert_eq!(
-            node_ids(rows),
-            at(&all[..all.len().min(limit)]),
-            "limit {limit}"
-        );
-        // The rejections come from the record check, so the scan recovers.
-        assert_eq!(fallbacks, rescans, "limit {limit}");
+    for element in [Element::Node, Element::Edge] {
+        let (db, ids) = element
+            .tied(&format!("tied-residual-reverse-{element:?}"))
+            .await;
+        // Every row but the `age` 2 one is in the driver range.
+        let in_range = ids.len() - 1;
+        for (checked, age_nine) in checked_ranges() {
+            // `age` descending, ties by ascending ID. A reverse scan keeps
+            // only the limit's lowest IDs of a tie group; when one of them
+            // fails the checked range after others were dropped, the group
+            // must be recovered without repeating an accepted row.
+            let all = age_nine.iter().chain(&AGE_EIGHT).collect::<Vec<_>>();
+            for limit in TIED_LIMITS {
+                let traversal = || {
+                    element.limited(
+                        checked.clone(),
+                        Some(helix_ast::traversal::Order::Desc),
+                        limit,
+                    )
+                };
+                let case = format!("{element:?} {checked:?} limit {limit}");
+                assert_eq!(drivers(&db, traversal()), ["age"], "{case}");
+                let (rows, _, rescans) = run(&db, traversal()).await;
+                assert_eq!(
+                    rows,
+                    element.ids(all.iter().take(limit).map(|&&at| ids[at])),
+                    "{case}"
+                );
+                // How a group is recovered is the scan's choice, so the exact
+                // rescan count is not pinned here (`ordered_tests` pins the
+                // mechanism). The contract: at most one rescan per tie group
+                // the result reaches, and none when the limit covers the
+                // whole driver range, since then no row is dropped.
+                let reached = 1 + usize::from(limit > age_nine.len());
+                let bound = if limit >= in_range { 0 } else { reached };
+                assert!(rescans <= bound, "{case}: {rescans} rescans");
+            }
+        }
+        db.close().await.unwrap();
     }
-    db.close().await.unwrap();
 }
 
 #[tokio::test]
 async fn forward_limits_skip_tied_driver_rows_the_checked_range_rejects() {
-    let (db, ids) = tied_posts("tied-residual-forward").await;
-    let at = |positions: &[usize]| positions.iter().map(|&at| ids[at]).collect::<Vec<_>>();
-    // `age` ascending, ties by ascending ID: forward scans check each row in
-    // order and never rescan.
-    let all = [1, 5, 7, 11, 6, 8, 10, 12];
-    for limit in [1, 2, 4, 5, 8, 20] {
-        let expected = at(&all[..all.len().min(limit)]);
-        let (ordered, _, ordered_fallbacks) = run(
-            &db,
-            g().n_with_label_where("Post", tied_predicate())
-                .order_by("age", helix_ast::traversal::Order::Asc)
-                .limit(limit)
-                .id(),
-        )
-        .await;
-        assert_eq!(node_ids(ordered), expected, "ordered limit {limit}");
-        // Unordered, the bounded `age` range still drives forward.
-        let (limited, _, limited_fallbacks) = run(
-            &db,
-            g().n_with_label_where("Post", tied_predicate())
-                .limit(limit)
-                .id(),
-        )
-        .await;
-        assert_eq!(node_ids(limited), expected, "limit {limit}");
-        assert_eq!((ordered_fallbacks, limited_fallbacks), (0, 0));
+    for element in [Element::Node, Element::Edge] {
+        let (db, ids) = element
+            .tied(&format!("tied-residual-forward-{element:?}"))
+            .await;
+        for (checked, age_nine) in checked_ranges() {
+            // `age` ascending, ties by ascending ID: forward scans check each
+            // row in order, so they never rescan.
+            let all = AGE_EIGHT.iter().chain(age_nine).collect::<Vec<_>>();
+            for limit in TIED_LIMITS {
+                let expected = element.ids(all.iter().take(limit).map(|&&at| ids[at]));
+                // Unordered, the bounded `age` range still drives forward.
+                for order in [Some(helix_ast::traversal::Order::Asc), None] {
+                    let traversal = || element.limited(checked.clone(), order, limit);
+                    let case = format!("{element:?} {checked:?} {order:?} limit {limit}");
+                    assert_eq!(drivers(&db, traversal()), ["age"], "{case}");
+                    let (rows, _, rescans) = run(&db, traversal()).await;
+                    assert_eq!(rows, expected, "{case}");
+                    assert_eq!(rescans, 0, "{case}");
+                }
+            }
+        }
+        db.close().await.unwrap();
     }
-    db.close().await.unwrap();
 }
 
 #[tokio::test]
