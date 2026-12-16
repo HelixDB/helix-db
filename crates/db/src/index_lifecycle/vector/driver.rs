@@ -719,10 +719,10 @@ impl<D: Distance> core::ops::DerefMut for CheckedOutSession<D> {
 }
 
 impl VectorBuildCache {
-    /// A cache with a seam of its own, for tests that need no driver.
+    /// A cache with an armed seam of its own, for tests that need no driver.
     #[cfg(test)]
     pub(crate) fn new(budget: NonZeroU64) -> Self {
-        Self::with_seam(budget, VectorDriverSeam::default())
+        Self::with_seam(budget, VectorDriverSeam::armed())
     }
 
     /// A cache of `budget` whose sessions read `seam`, its driver's.

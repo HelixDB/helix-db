@@ -3,15 +3,17 @@
 //! Every hook a test needs inside the engine reads one [`VectorSeam`] handed
 //! to the session, transaction recorder, pre-search run or index handle at
 //! construction. A test build and a shipped build run the same code: what a
-//! hook answers depends only on whether the seam it reads is armed, never on
-//! how the binary was compiled.
+//! hook answers depends only on whether a test armed the seam it reads, never
+//! on how the binary was compiled.
 //!
-//! Production paths that nothing observes pass [`VectorSeam::default`], which
-//! holds no hooks: each hook is one branch on an absent pointer and gives the
-//! shipped answer. The lifecycle driver arms one seam per database
-//! ([`VectorSeam::armed`]) for the sessions it builds, so its tests can reach
-//! them; an armed seam nobody changes still gives every shipped answer, and
-//! it records nothing that grows unless a test asks for it.
+//! No shipped build arms a seam: only test code can. Production paths that
+//! nothing observes pass [`VectorSeam::default`], which holds no hooks. The
+//! lifecycle driver gives the sessions it builds one shared
+//! [`VectorSeam::armable`] slot instead, which a test arms after the database
+//! opened. In both, an unarmed hook is one load and one branch, writes
+//! nothing and gives the shipped answer. An armed seam nobody changed still
+//! gives every shipped answer, and it records nothing that grows unless a
+//! test asks for it.
 //!
 //! Hooks sit at entity, step and storage-call boundaries. None runs per
 //! scored candidate: a distance memo counts its own lookups and hands the
@@ -39,8 +41,8 @@ pub(crate) enum ExactReplay {
 
 /// Hooks a test changes or reads through an armed [`VectorSeam`].
 ///
-/// Absent from every unarmed seam, so no production path that passes
-/// [`VectorSeam::default`] allocates or reads one.
+/// Only test code makes them, so no shipped build allocates, reads or writes
+/// one.
 #[derive(Debug)]
 struct Hooks {
     /// Whether upserts replace exact replays instead of keeping them.
@@ -99,22 +101,28 @@ impl Hooks {
 
 /// What tests change or watch in the vector engine; see the module docs.
 ///
-/// Cloning shares the hooks: every holder of a clone of an armed seam sees
-/// the same switches and adds to the same counts.
+/// `None` is a seam no test can reach. `Some` is a slot every clone shares: a
+/// test that arms it arms every holder, and they all see the same switches
+/// and add to the same counts.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct VectorSeam(Option<Arc<Hooks>>);
+pub(crate) struct VectorSeam(Option<Arc<OnceLock<Hooks>>>);
 
 impl VectorSeam {
-    /// A seam a test can change and read, giving every shipped answer until
-    /// it does.
-    pub(crate) fn armed() -> Self {
+    /// An unarmed seam a test can arm later, for every holder of a clone.
+    pub(crate) fn armable() -> Self {
         Self(Some(Arc::default()))
+    }
+
+    /// The hooks, once a test armed them.
+    #[inline]
+    fn live(&self) -> Option<&Hooks> {
+        self.0.as_deref()?.get()
     }
 
     /// What an upsert does with a node that already holds its exact state.
     #[inline]
     pub(crate) fn exact_replay(&self) -> ExactReplay {
-        match &self.0 {
+        match self.live() {
             Some(hooks) if hooks.replace_exact_replays.load(Ordering::Relaxed) => {
                 ExactReplay::Replace
             }
@@ -125,15 +133,14 @@ impl VectorSeam {
     /// Whether a planner may score a pre-search job no worker has started.
     #[inline]
     pub(crate) fn planner_may_overtake(&self) -> bool {
-        self.0
-            .as_ref()
+        self.live()
             .is_none_or(|hooks| !hooks.await_workers.load(Ordering::Relaxed))
     }
 
     /// Counts one entity a session discarded after planning it.
     #[inline]
     pub(crate) fn discarded(&self) {
-        let Some(hooks) = &self.0 else {
+        let Some(hooks) = self.live() else {
             return;
         };
         hooks.discarded_entities.fetch_add(1, Ordering::Relaxed);
@@ -143,7 +150,7 @@ impl VectorSeam {
     /// it lacked.
     #[inline]
     pub(crate) fn replayed(&self, [served, missed]: [u64; 2]) {
-        let Some(hooks) = &self.0 else {
+        let Some(hooks) = self.live() else {
             return;
         };
         hooks.replayed[0].fetch_add(served, Ordering::Relaxed);
@@ -154,7 +161,7 @@ impl VectorSeam {
     /// asked for those threads.
     #[inline]
     pub(crate) fn shrinking(&self) {
-        let Some(hooks) = &self.0 else {
+        let Some(hooks) = self.live() else {
             return;
         };
         let mut threads = hooks.shrink_threads.lock();
@@ -168,7 +175,7 @@ impl VectorSeam {
     /// are drawn.
     #[inline]
     pub(crate) fn scripted_layer(&self) -> Option<u16> {
-        let (layers, next) = self.0.as_ref()?.layers.get()?;
+        let (layers, next) = self.live()?.layers.get()?;
         Some(layers[next.fetch_add(1, Ordering::Relaxed) % layers.len()])
     }
 
@@ -176,13 +183,13 @@ impl VectorSeam {
     /// derives its own from the query.
     #[inline]
     pub(crate) fn search_seed(&self) -> Option<u64> {
-        self.0.as_ref()?.search_seed.get().copied()
+        self.live()?.search_seed.get().copied()
     }
 
     /// The failure of the measured write about to be staged, if one is set.
     #[inline]
     pub(crate) fn before_write(&self) -> Result<(), slatedb::Error> {
-        match &self.0 {
+        match self.live() {
             Some(hooks) if Hooks::take_fault(&hooks.writes_until_failure) => Err(
                 slatedb::Error::unavailable("injected measured vector write failure".to_string()),
             ),
@@ -194,7 +201,7 @@ impl VectorSeam {
     /// is set; otherwise counts the keys.
     #[inline]
     pub(crate) fn before_read(&self, keys: usize) -> Result<(), slatedb::Error> {
-        let Some(hooks) = &self.0 else {
+        let Some(hooks) = self.live() else {
             return Ok(());
         };
         if Hooks::take_fault(&hooks.reads_until_failure) {
@@ -209,22 +216,39 @@ impl VectorSeam {
     }
 }
 
-/// Switches and reads for tests. Each one panics on an unarmed seam, which
-/// no test can have meant to change.
+/// Switches and reads for tests. A switch arms the seam; a read panics on an
+/// unarmed one, which would have counted nothing for the test to read.
 #[cfg(test)]
 impl VectorSeam {
+    /// A seam armed now.
+    pub(crate) fn armed() -> Self {
+        Self(Some(Arc::new(OnceLock::from(Hooks::default()))))
+    }
+
+    /// This seam, armed if it was not; an unreachable seam is replaced by an
+    /// armed one.
+    pub(crate) fn arm(self) -> Self {
+        match self.0 {
+            Some(_) => {
+                self.hooks();
+                self
+            }
+            None => Self::armed(),
+        }
+    }
+
+    /// The hooks, arming the shared slot if no test has yet.
     fn hooks(&self) -> &Hooks {
         self.0
             .as_deref()
-            .expect("tests change or read only an armed seam")
+            .expect("tests arm only a seam they can reach")
+            .get_or_init(Hooks::default)
     }
 
-    /// This seam, armed if it was not.
-    pub(crate) fn arm(self) -> Self {
-        match self.0 {
-            Some(_) => self,
-            None => Self::armed(),
-        }
+    /// The hooks of a seam a test armed before the run it reads.
+    fn armed_hooks(&self) -> &Hooks {
+        self.live()
+            .expect("a test arms the seam before the run it reads")
     }
 
     /// Makes inserts cycle through `layers` instead of drawing them.
@@ -258,12 +282,14 @@ impl VectorSeam {
 
     /// Entities sessions sharing this seam discarded.
     pub(crate) fn discarded_entities(&self) -> u64 {
-        self.hooks().discarded_entities.load(Ordering::Relaxed)
+        self.armed_hooks()
+            .discarded_entities
+            .load(Ordering::Relaxed)
     }
 
     /// Lookups replaying beams served from a memo, then those it lacked.
     pub(crate) fn replayed_lookups(&self) -> [u64; 2] {
-        self.hooks()
+        self.armed_hooks()
             .replayed
             .each_ref()
             .map(|count| count.load(Ordering::Relaxed))
@@ -279,7 +305,7 @@ impl VectorSeam {
 
     /// The threads shrinks ran on since recording started.
     pub(crate) fn shrink_threads(&self) -> Vec<ThreadId> {
-        self.hooks()
+        self.armed_hooks()
             .shrink_threads
             .lock()
             .clone()
@@ -288,7 +314,7 @@ impl VectorSeam {
 
     /// Keys read through measured transactions bound to this seam.
     pub(crate) fn reads(&self) -> u64 {
-        self.hooks().reads.load(Ordering::Relaxed)
+        self.armed_hooks().reads.load(Ordering::Relaxed)
     }
 
     /// Fails one measured write after `successful_writes` succeed.
@@ -301,7 +327,10 @@ impl VectorSeam {
 
     /// Measured reads left before one fails, or `None` once no fault is set.
     pub(crate) fn read_fault(&self) -> Option<usize> {
-        let remaining = self.hooks().reads_until_failure.load(Ordering::Acquire);
+        let remaining = self
+            .armed_hooks()
+            .reads_until_failure
+            .load(Ordering::Acquire);
         (remaining != NO_FAULT).then_some(remaining)
     }
 
