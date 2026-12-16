@@ -415,8 +415,7 @@ impl<'db> ExecutionContext<'db> {
             };
             match range.read_as_filter(driver, limited) {
                 exec::RangeFilterRead::Set => None,
-                exec::RangeFilterRead::PerDriverRow => Some((&range.key, &range.range, false)),
-                exec::RangeFilterRead::Raced => Some((&range.key, &range.range, true)),
+                read => Some((&range.key, &range.range, read)),
             }
         };
         let sets = filters
@@ -453,8 +452,7 @@ impl<'db> ExecutionContext<'db> {
             };
             match range.read_as_filter(driver, limited) {
                 exec::RangeFilterRead::Set => None,
-                exec::RangeFilterRead::PerDriverRow => Some((&range.key, &range.range, false)),
-                exec::RangeFilterRead::Raced => Some((&range.key, &range.range, true)),
+                read => Some((&range.key, &range.range, read)),
             }
         };
         let sets = filters
@@ -478,7 +476,7 @@ impl<'db> ExecutionContext<'db> {
     }
 
     /// Resolves the membership bitmap, so its errors surface as before, then
-    /// builds the residual checks, each raced when it says so. A residual
+    /// builds the residual checks, each raced when it is read so. A residual
     /// range no row can satisfy makes the whole intersection empty.
     async fn ordered_filters<'k>(
         &self,
@@ -487,7 +485,7 @@ impl<'db> ExecutionContext<'db> {
             Item = (
                 &'k catalog::ScopedPropertyDirectionKey,
                 &'k ir::IndexRange,
-                bool,
+                exec::RangeFilterRead,
             ),
         >,
         membership: Option<impl core::future::Future<Output = Result<bitmap::Bitmap>>>,
@@ -497,13 +495,13 @@ impl<'db> ExecutionContext<'db> {
             None => Vec::new(),
         };
         let Some(residual) = residual
-            .map(|(key, range, raced)| {
+            .map(|(key, range, read)| {
                 let Some(range) = self.residual_range(key, range)? else {
                     return Ok(None);
                 };
                 Ok(Some(OrderedResidual {
                     range,
-                    raced: raced
+                    raced: (read == exec::RangeFilterRead::Raced)
                         .then(|| {
                             super::range::secondary_range_identity(
                                 element_kind,

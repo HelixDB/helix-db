@@ -318,8 +318,8 @@ async fn two_range_reads_follow_the_narrower_range_and_the_limit() {
             .await;
             assert_eq!(node_ids(limited), expected, "{predicate:?}");
 
-            // A count has no limit, so it reads both ranges and counts the
-            // rows both keep.
+            // A count has no limit, so it races the two ranges and counts
+            // the rows both keep.
             let (counted, _, _) = run(&db, g().n_with_label_where("Post", predicate).count()).await;
             assert_eq!(counted, ExecutionValue::Count((count / 10) as usize));
             reads_by_size.push((count, limited_reads));
