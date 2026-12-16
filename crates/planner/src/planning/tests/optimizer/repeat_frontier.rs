@@ -179,33 +179,52 @@ fn repeats_with_frontier_bodies_keep_every_walk_under_dedup() {
     // nothing reads, and an observable capture is what makes the body a
     // frontier body.
     let cases = [
-        ("limit", walks(sub().out(Some("FOLLOWS")).limit(2usize))),
-        ("dedup", walks(sub().out(Some("FOLLOWS")).dedup())),
+        (
+            "limit",
+            walks(sub().out(Some("FOLLOWS")).limit(2usize)),
+            RepeatBodyShape::Frontier,
+        ),
+        (
+            "dedup",
+            walks(sub().out(Some("FOLLOWS")).dedup()),
+            RepeatBodyShape::Frontier,
+        ),
+        // Row-wise, but a row's output depends on its path.
         (
             "simple_path",
             walks(sub().out(Some("FOLLOWS")).simple_path()),
+            RepeatBodyShape::RowWise,
         ),
         (
             "order",
             walks(sub().out(Some("FOLLOWS")).order_by("username", Order::Asc)),
+            RepeatBodyShape::Frontier,
         ),
         (
             "as",
             walks(sub().out(Some("FOLLOWS")).as_("seen")).select("seen"),
+            RepeatBodyShape::Frontier,
         ),
         (
             "store",
             walks(sub().out(Some("FOLLOWS")).store("seen")).select("seen"),
+            RepeatBodyShape::Frontier,
         ),
-        ("no_expansion", walks(sub().has("active", true))),
+        // Row-wise, but a filter alone may read the input rows' virtual
+        // properties.
+        (
+            "no_expansion",
+            walks(sub().has("active", true)),
+            RepeatBodyShape::RowWise,
+        ),
     ];
 
-    for (name, traversal) in cases {
+    for (name, traversal, shape) in cases {
         let plan = planned(traversal);
         let repeat = repeat(&plan);
         assert_eq!(
             RepeatBodyShape::of(&repeat.body),
-            RepeatBodyShape::Frontier,
+            shape,
             "{name}: {:?}",
             repeat.body.steps()
         );

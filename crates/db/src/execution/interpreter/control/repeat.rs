@@ -46,7 +46,9 @@ impl<'db> ExecutionContext<'db> {
                 context.clone(),
                 ExecutionValue::Stream(current_rows.clone()),
             );
-            let next_rows = frontier.keep(self.subplan_stream_rows(&plan.body, "repeat").await?);
+            let mut next_rows = self.subplan_stream_rows(&plan.body, "repeat").await?;
+            next_rows.retain(|row| frontier.keep(row));
+            frontier.next_level();
 
             match &plan.emit {
                 ir::RepeatEmitPlan::After | ir::RepeatEmitPlan::All => {
@@ -99,7 +101,7 @@ pub(in crate::execution::interpreter) enum Frontier {
     Walks,
     /// The first row of each key in one level: the result is the last
     /// level, so an element must survive in every level it reaches.
-    Level,
+    Level(BTreeSet<FrontierKey>),
     /// The first row of each key over every body output so far: the
     /// result is the union of levels, so an element needs one row overall.
     Visited(BTreeSet<FrontierKey>),
@@ -132,7 +134,9 @@ impl Frontier {
     pub(in crate::execution::interpreter) fn new(plan: &exec::ExecRepeatPlan) -> Self {
         match (plan.frontier, &plan.emit) {
             (exec::ExecRepeatFrontier::Walks, _) => Self::Walks,
-            (exec::ExecRepeatFrontier::FirstPerElement, ir::RepeatEmitPlan::None) => Self::Level,
+            (exec::ExecRepeatFrontier::FirstPerElement, ir::RepeatEmitPlan::None) => {
+                Self::Level(BTreeSet::new())
+            }
             (
                 exec::ExecRepeatFrontier::FirstPerElement,
                 ir::RepeatEmitPlan::Before
@@ -143,23 +147,19 @@ impl Frontier {
         }
     }
 
-    /// Keep the rows of one body output, in order.
-    pub(in crate::execution::interpreter) fn keep(
-        &mut self,
-        rows: Vec<ExecutionRow>,
-    ) -> Vec<ExecutionRow> {
+    /// Whether the level keeps `row`, the next row of the body's output.
+    pub(in crate::execution::interpreter) fn keep(&mut self, row: &ExecutionRow) -> bool {
         match self {
-            Self::Walks => rows,
-            Self::Level => {
-                let mut seen = BTreeSet::new();
-                rows.into_iter()
-                    .filter(|row| seen.insert(FrontierKey::from(row)))
-                    .collect()
-            }
-            Self::Visited(seen) => rows
-                .into_iter()
-                .filter(|row| seen.insert(FrontierKey::from(row)))
-                .collect(),
+            Self::Walks => true,
+            Self::Level(seen) | Self::Visited(seen) => seen.insert(FrontierKey::from(row)),
+        }
+    }
+
+    /// Start the next level's body output.
+    pub(in crate::execution::interpreter) fn next_level(&mut self) {
+        match self {
+            Self::Level(seen) => seen.clear(),
+            Self::Walks | Self::Visited(_) => {}
         }
     }
 }

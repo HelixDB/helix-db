@@ -323,6 +323,11 @@ pub(in crate::execution::interpreter) struct ExecutionContext<'db> {
     /// a write request's transaction changes (see
     /// [`super::access::PendingSets`]).
     pub(in crate::execution::interpreter) pending_sets: Arc<super::access::PendingSets>,
+    /// Whether a live pulled repeat pulls its input in batches, shared by
+    /// every step context of the request: pulled repeats compose, so one at
+    /// a time claims it, and one finding it held drains its input and runs
+    /// level by level (see `pull::repeat`).
+    pub(in crate::execution::interpreter) streaming_repeat: Arc<std::sync::atomic::AtomicBool>,
     /// UTC epoch milliseconds read once when the request starts: the statement
     /// clock every `datetime()` and `timestamp()`, Cypher or native, returns. A
     /// Cypher statement replaces it with the clock its plan was folded from
@@ -413,6 +418,7 @@ impl<'db> ExecutionContext<'db> {
             shared_index_reads: Arc::default(),
             substring_timings: Arc::default(),
             pending_sets: Arc::default(),
+            streaming_repeat: Arc::default(),
             statement_time: chrono::Utc::now().timestamp_millis(),
             #[cfg(test)]
             projection_reads: Arc::new(ProjectionReadCounters::default()),

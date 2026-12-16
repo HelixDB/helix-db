@@ -293,6 +293,7 @@ impl<'db> ExecutionContext<'db> {
             substring_timings: Arc::clone(&self.substring_timings),
             // Parallel contexts share the parent's immutable reader snapshot.
             pending_sets: Arc::clone(&self.pending_sets),
+            streaming_repeat: Arc::clone(&self.streaming_repeat),
             statement_time: self.statement_time,
             #[cfg(test)]
             projection_reads: std::sync::Arc::clone(&self.projection_reads),

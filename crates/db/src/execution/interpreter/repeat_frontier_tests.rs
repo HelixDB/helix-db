@@ -201,6 +201,25 @@ async fn run(
     program: &exec::ExecProgram,
     input: &[u64],
 ) -> (ExecutionValue, usize) {
+    try_run(
+        db,
+        plan,
+        program,
+        input,
+        row_mode::RowModeMaxRowsSetting::Disabled,
+    )
+    .await
+    .unwrap()
+}
+
+/// [`run`] under the row-mode cap `cap`, returning its error.
+async fn try_run(
+    db: &HelixDB,
+    plan: &exec::ExecutablePlan,
+    program: &exec::ExecProgram,
+    input: &[u64],
+    cap: row_mode::RowModeMaxRowsSetting,
+) -> Result<(ExecutionValue, usize)> {
     let mut ctx = ExecutionContext::new(
         db,
         context::ParamBindings::default().with_value(
@@ -208,15 +227,18 @@ async fn run(
             helix_ast::value::PropertyValue::I64Array(input.iter().map(|id| *id as i64).collect()),
         ),
     );
+    ctx.row_mode_max_rows = cap;
     ctx.execute_steps(plan.steps(), plan.execution_order(), plan.root(), program)
-        .await
-        .unwrap();
+        .await?;
     let value = ctx
-        .finish(plan.root(), &exec::ExecutableReturns::None)
-        .unwrap()
+        .finish(plan.root(), &exec::ExecutableReturns::None)?
         .last
         .expect("root result");
-    (value, ctx.pull_work.snapshot().expansion_parents)
+    // Every repeat was dropped with its region, freeing the stream.
+    assert!(!ctx
+        .streaming_repeat
+        .load(std::sync::atomic::Ordering::Relaxed));
+    Ok((value, ctx.pull_work.snapshot().expansion_parents))
 }
 
 /// The elements of a row stream, as a set.
@@ -627,6 +649,889 @@ async fn first_per_element_bounds_cycle_expansions() {
                     run(&db, &plan(exec::ExecRepeatFrontier::Walks), &eager, &input).await;
                 assert_eq!(value, expected);
                 assert_eq!(walk_parents, (1usize << count) - 1);
+            }
+        }
+    }
+    db.close().await.unwrap();
+}
+
+fn limit(count: usize) -> exec::ExecOp {
+    exec::ExecOp::Limit {
+        count: ir::StreamBoundPlan::Literal(count),
+    }
+}
+
+fn reserved(op: ir::ReservedOp) -> exec::ExecOp {
+    exec::ExecOp::Reserved { op }
+}
+
+/// A pulled repeat streams its levels, runs row-wise bodies over batches of
+/// parents and chains the levels of an emit-none `times` repeat depth first.
+/// For every body shape, emit, stop and consumer window it must still give
+/// the consumer exactly the rows of the eager, level-by-level repeat.
+async fn pulled_repeat_matches_eager(graph: Graph) {
+    let (db, nodes) = open(&graph).await;
+    let input = graph
+        .input
+        .iter()
+        .map(|index| nodes[*index])
+        .collect::<Vec<_>>();
+    let bodies = [
+        (
+            child(vec![context_source(), expand()]),
+            exec::RepeatBodyShape::PerElement,
+        ),
+        (
+            child(vec![
+                context_source(),
+                expand(),
+                reserved(ir::ReservedOp::SimplePath),
+            ]),
+            exec::RepeatBodyShape::RowWise,
+        ),
+        (
+            child(vec![
+                context_source(),
+                not_blocked(),
+                expand(),
+                not_blocked(),
+            ]),
+            exec::RepeatBodyShape::PerElement,
+        ),
+        (
+            child(vec![context_source(), expand(), limit(3)]),
+            exec::RepeatBodyShape::Frontier,
+        ),
+        (
+            child(vec![context_source(), expand(), exec::ExecOp::Distinct]),
+            exec::RepeatBodyShape::Frontier,
+        ),
+    ];
+    let emits = [
+        ir::RepeatEmitPlan::None,
+        ir::RepeatEmitPlan::Before,
+        ir::RepeatEmitPlan::After,
+        ir::RepeatEmitPlan::AfterIf {
+            predicate: name_is("match"),
+        },
+        ir::RepeatEmitPlan::All,
+    ];
+    let times = |count| NonZeroUsize::new(count).unwrap();
+    let stops = [
+        (ir::RepeatStopPlan::Times { count: times(1) }, 4),
+        (ir::RepeatStopPlan::Times { count: times(3) }, 4),
+        (ir::RepeatStopPlan::Times { count: times(6) }, 4),
+        (
+            ir::RepeatStopPlan::Until {
+                predicate: name_is("match"),
+            },
+            5,
+        ),
+        (
+            ir::RepeatStopPlan::TimesOrUntil {
+                count: times(3),
+                predicate: name_is("absent"),
+            },
+            4,
+        ),
+        (ir::RepeatStopPlan::MaxDepthOnly, 3),
+    ];
+    let exists = || exec::ExecOp::Project {
+        projection: ir::ProjectionPlan::Exists,
+    };
+    let mut consumers = [1, 2, 3, 5, 8, 1000]
+        .into_iter()
+        .map(|count| vec![limit(count)])
+        .collect::<Vec<_>>();
+    consumers.push(vec![exists()]);
+    consumers.push(vec![exec::ExecOp::Distinct, limit(2)]);
+    consumers.push(vec![not_blocked(), limit(4)]);
+    let eager = exec::ExecProgram::default();
+    for (index, (body, shape)) in bodies.iter().enumerate() {
+        assert_eq!(exec::RepeatBodyShape::of(body), *shape, "body {index}");
+        // The planner keeps the first row per element only for a
+        // per-element body; both frontiers must then pull as they run.
+        let frontiers: &[exec::ExecRepeatFrontier] = match shape {
+            exec::RepeatBodyShape::PerElement => &[
+                exec::ExecRepeatFrontier::Walks,
+                exec::ExecRepeatFrontier::FirstPerElement,
+            ],
+            exec::RepeatBodyShape::RowWise | exec::RepeatBodyShape::Frontier => {
+                &[exec::ExecRepeatFrontier::Walks]
+            }
+        };
+        for frontier in frontiers {
+            for emit in &emits {
+                for (stop, max_depth) in &stops {
+                    for consumer in &consumers {
+                        let mut ops =
+                            vec![source(), repeat(body, emit, stop, *max_depth, *frontier)];
+                        ops.extend(consumer.iter().cloned());
+                        let plan = linear(ops);
+                        assert!(
+                            plan.execution_program().regions().next().is_some(),
+                            "{consumer:?} pulls the repeat"
+                        );
+                        let (expected, _) = run(&db, &plan, &eager, &input).await;
+                        let (value, _) = run(&db, &plan, plan.execution_program(), &input).await;
+                        assert_eq!(
+                            value, expected,
+                            "{}: body {index}, {frontier:?}, {emit:?}, {stop:?}, {consumer:?}",
+                            graph.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn pulled_repeat_matches_eager_on_a_diamond_lattice() {
+    pulled_repeat_matches_eager(Graph {
+        name: "pull-diamond-lattice",
+        ..diamond_lattice()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pulled_repeat_matches_eager_on_a_cycle_with_a_self_loop() {
+    pulled_repeat_matches_eager(Graph {
+        name: "pull-cycle",
+        ..cycle()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pulled_repeat_matches_eager_when_the_source_is_reached_again() {
+    pulled_repeat_matches_eager(Graph {
+        name: "pull-reentry",
+        ..reentry()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pulled_repeat_matches_eager_from_a_dead_end() {
+    pulled_repeat_matches_eager(Graph {
+        name: "pull-dead-end",
+        ..dead_end()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pulled_repeat_matches_eager_from_repeated_inputs() {
+    pulled_repeat_matches_eager(Graph {
+        name: "pull-repeated-input",
+        ..repeated_input()
+    })
+    .await;
+}
+
+/// A `times(k)` repeat that emits only its last level, read by `limit(1)` or
+/// `exists()`, chains its levels depth first, whether it keeps every walk or
+/// the first row per element: each level expands one parent, so the work is
+/// `k` parents instead of every walk, or every element, of the first `k - 1`
+/// levels.
+#[tokio::test]
+async fn depth_first_repeat_stops_after_one_parent_per_level() {
+    const WIDTH: usize = 6;
+    const LAYERS: usize = 9;
+    let graph = Graph {
+        name: "depth-first-work",
+        names: vec!["other"; WIDTH * LAYERS],
+        edges: lattice(WIDTH, LAYERS, |_| 3),
+        input: vec![0],
+    };
+    let (db, nodes) = open(&graph).await;
+    let input = [nodes[0]];
+    let hops = LAYERS - 1;
+    let exists = exec::ExecOp::Project {
+        projection: ir::ProjectionPlan::Exists,
+    };
+    let stops = [
+        ir::RepeatStopPlan::Times {
+            count: NonZeroUsize::new(hops).unwrap(),
+        },
+        ir::RepeatStopPlan::MaxDepthOnly,
+    ];
+    let eager = exec::ExecProgram::default();
+    for stop in &stops {
+        for (body, shape) in [
+            (
+                child(vec![context_source(), expand()]),
+                exec::RepeatBodyShape::PerElement,
+            ),
+            (
+                child(vec![
+                    context_source(),
+                    expand(),
+                    reserved(ir::ReservedOp::SimplePath),
+                ]),
+                exec::RepeatBodyShape::RowWise,
+            ),
+        ] {
+            assert_eq!(exec::RepeatBodyShape::of(&body), shape);
+            // A dedup() or exists() reader keeps the first row per element
+            // of a per-element body; it chains depth first too.
+            let frontiers: &[exec::ExecRepeatFrontier] = match shape {
+                exec::RepeatBodyShape::PerElement => &[
+                    exec::ExecRepeatFrontier::Walks,
+                    exec::ExecRepeatFrontier::FirstPerElement,
+                ],
+                exec::RepeatBodyShape::RowWise | exec::RepeatBodyShape::Frontier => {
+                    &[exec::ExecRepeatFrontier::Walks]
+                }
+            };
+            for frontier in frontiers {
+                for consumer in [limit(1), exists.clone()] {
+                    let plan = linear(vec![
+                        source(),
+                        repeat(&body, &ir::RepeatEmitPlan::None, stop, hops, *frontier),
+                        consumer.clone(),
+                    ]);
+                    let (expected, all) = run(&db, &plan, &eager, &input).await;
+                    let (value, parents) = run(&db, &plan, plan.execution_program(), &input).await;
+                    assert_eq!(value, expected, "{stop:?} {frontier:?} {consumer:?}");
+                    assert_eq!(parents, hops, "{stop:?} {frontier:?} {consumer:?}");
+                    if *frontier == exec::ExecRepeatFrontier::Walks {
+                        assert_eq!(
+                            all,
+                            (0..hops as u32)
+                                .map(|level| 3usize.pow(level))
+                                .sum::<usize>()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    db.close().await.unwrap();
+}
+
+/// A level-by-level repeat streams the rows it emits: `emit after` with a
+/// row-wise body pulls its input and the first level in batches, so
+/// `limit(2)` over many sources expands one parent; and the last level of a
+/// `times` repeat with `until` streams too, so `limit(1)` expands one parent
+/// of the last level once the levels before it are whole.
+#[tokio::test]
+async fn level_by_level_repeat_streams_its_emitted_rows() {
+    const WIDTH: usize = 6;
+    const LAYERS: usize = 5;
+    let graph = Graph {
+        name: "level-stream-work",
+        names: vec!["other"; WIDTH * LAYERS],
+        edges: lattice(WIDTH, LAYERS, |_| 3),
+        input: vec![0],
+    };
+    let (db, nodes) = open(&graph).await;
+    let body = child(vec![context_source(), expand()]);
+    let eager = exec::ExecProgram::default();
+
+    let sources = nodes[..WIDTH].repeat(50);
+    let after = linear(vec![
+        source(),
+        repeat(
+            &body,
+            &ir::RepeatEmitPlan::After,
+            &ir::RepeatStopPlan::Times {
+                count: NonZeroUsize::new(3).unwrap(),
+            },
+            3,
+            exec::ExecRepeatFrontier::Walks,
+        ),
+        limit(2),
+    ]);
+    let (expected, _) = run(&db, &after, &eager, &sources).await;
+    let (value, parents) = run(&db, &after, after.execution_program(), &sources).await;
+    assert_eq!(value, expected);
+    assert_eq!(parents, 1);
+
+    let until = linear(vec![
+        source(),
+        repeat(
+            &body,
+            &ir::RepeatEmitPlan::None,
+            &ir::RepeatStopPlan::TimesOrUntil {
+                count: NonZeroUsize::new(3).unwrap(),
+                predicate: name_is("absent"),
+            },
+            3,
+            exec::ExecRepeatFrontier::Walks,
+        ),
+        limit(1),
+    ]);
+    let input = [nodes[0]];
+    let (expected, all) = run(&db, &until, &eager, &input).await;
+    let (value, parents) = run(&db, &until, until.execution_program(), &input).await;
+    assert_eq!(value, expected);
+    // Levels 0 and 1 are whole (1 + 3 parents); the last level stops after
+    // its first parent instead of expanding all 9.
+    assert_eq!(all, 1 + 3 + 9);
+    assert_eq!(parents, 1 + 3 + 1);
+    db.close().await.unwrap();
+}
+
+/// A repeat chains its levels depth first only up to 64 levels: every level
+/// of a chain keeps its batch, and a row at level `i` carries an `i`-element
+/// path, so a deeper chain would hold rows and path elements growing with
+/// the square of its depth. On two nodes that each link to both, a
+/// first-per-element level holds both nodes, so `limit(1)` or `exists()`
+/// expands one parent per level of a chain, and `2k - 2` parents over `k`
+/// levels run one at a time: the first level reads the one input row, the
+/// last stops after its first parent, and each level between runs whole.
+#[tokio::test]
+async fn repeat_chains_depth_first_up_to_64_levels() {
+    let graph = Graph {
+        name: "depth-first-bound",
+        names: vec!["other"; 2],
+        edges: vec![(0, 0), (0, 1), (1, 0), (1, 1)],
+        input: vec![0],
+    };
+    let (db, nodes) = open(&graph).await;
+    let input = [nodes[0]];
+    let body = child(vec![context_source(), expand()]);
+    let exists = exec::ExecOp::Project {
+        projection: ir::ProjectionPlan::Exists,
+    };
+    let eager = exec::ExecProgram::default();
+    for (levels, depth_first) in [(63, true), (64, true), (65, false), (1000, false)] {
+        let stops = [
+            ir::RepeatStopPlan::Times {
+                count: NonZeroUsize::new(levels).unwrap(),
+            },
+            ir::RepeatStopPlan::MaxDepthOnly,
+        ];
+        for stop in &stops {
+            for consumer in [limit(1), exists.clone()] {
+                let plan = linear(vec![
+                    source(),
+                    repeat(
+                        &body,
+                        &ir::RepeatEmitPlan::None,
+                        stop,
+                        levels,
+                        exec::ExecRepeatFrontier::FirstPerElement,
+                    ),
+                    consumer.clone(),
+                ]);
+                let (expected, all) = run(&db, &plan, &eager, &input).await;
+                let (value, parents) = run(&db, &plan, plan.execution_program(), &input).await;
+                assert_eq!(value, expected, "{levels} {stop:?} {consumer:?}");
+                assert_eq!(all, 2 * levels - 1, "{levels} {stop:?} {consumer:?}");
+                let expected_parents = if depth_first { levels } else { 2 * levels - 2 };
+                assert_eq!(parents, expected_parents, "{levels} {stop:?} {consumer:?}");
+            }
+        }
+    }
+    db.close().await.unwrap();
+}
+
+/// Pulled repeats compose: a repeat that pulls its input in batches keeps
+/// the repeats before it live, so one live repeat of a request at a time
+/// streams its input, the last of a chain, as it is pulled first. On two
+/// nodes that each link to both, with a first-per-element frontier, under
+/// `limit(1)` or `exists()`: the last repeat, chained depth first over `k`
+/// levels, expands `k` parents. Each repeat before it runs level by level
+/// and drains its input, so the repeats before that one run whole: `2k - 1`
+/// parents from the one input row, `2k` from a repeat's two rows. The one
+/// just before the last streams its last level to it, so it stops after
+/// that level's first parent: `2k - 2` from one row, `2k - 1` from two. A
+/// last repeat of more than 64 levels runs level by level and streams its
+/// input over its first level, which it reads whole: the repeat before it
+/// runs whole, and the last stops after its last level's first parent.
+#[tokio::test]
+async fn one_repeat_at_a_time_streams_its_input() {
+    let graph = Graph {
+        name: "chained-depth-first",
+        names: vec!["other"; 2],
+        edges: vec![(0, 0), (0, 1), (1, 0), (1, 1)],
+        input: vec![0],
+    };
+    let (db, nodes) = open(&graph).await;
+    let input = [nodes[0]];
+    let body = child(vec![context_source(), expand()]);
+    let exists = exec::ExecOp::Project {
+        projection: ir::ProjectionPlan::Exists,
+    };
+    let eager = exec::ExecProgram::default();
+    let cases: [(&[usize], usize); 8] = [
+        (&[32], 32),
+        (&[32, 32], 62 + 32),
+        (&[20, 20, 20], 39 + 39 + 20),
+        (&[64, 2], 126 + 2),
+        (&[2, 64], 2 + 64),
+        (&[65, 2], 128 + 2),
+        (&[2, 65], 3 + 129),
+        // Twenty 64-level repeats: 127, 17 * 128, 127 then 64, where twenty
+        // chains would hold 1280 live levels with paths up to 1280
+        // elements long.
+        (&[64; 20], 127 + 17 * 128 + 127 + 64),
+    ];
+    for (chain, expected_parents) in cases {
+        for consumer in [limit(1), exists.clone()] {
+            let plan = linear(
+                std::iter::once(source())
+                    .chain(chain.iter().map(|&levels| {
+                        repeat(
+                            &body,
+                            &ir::RepeatEmitPlan::None,
+                            &ir::RepeatStopPlan::Times {
+                                count: NonZeroUsize::new(levels).unwrap(),
+                            },
+                            levels,
+                            exec::ExecRepeatFrontier::FirstPerElement,
+                        )
+                    }))
+                    .chain([consumer.clone()])
+                    .collect(),
+            );
+            let (expected, _) = run(&db, &plan, &eager, &input).await;
+            let (value, parents) = run(&db, &plan, plan.execution_program(), &input).await;
+            assert_eq!(value, expected, "{chain:?} {consumer:?}");
+            assert_eq!(parents, expected_parents, "{chain:?} {consumer:?}");
+        }
+    }
+    db.close().await.unwrap();
+}
+
+/// Chained single-level repeats over a ring stream one at a time: each
+/// `times(1)` is its own last level, so each would stream its input, and
+/// all of them would stay live, each holding a batch whose rows carry the
+/// paths of the repeats before it. A `limit` past the ring reads every node
+/// once, one hop per repeat on; under `limit(1)` the last repeat
+/// streams, the one before it streams its level to it, and every repeat
+/// before those runs whole: `(N - 2) * R + 2` parents, where streaming all
+/// would expand one parent per repeat.
+#[tokio::test]
+async fn chained_single_level_repeats_stream_one_at_a_time() {
+    const RING: usize = 256;
+    // Each draining repeat nests its drain on the stack: a debug test
+    // thread's 2 MiB fit about 146 of these repeats when this was written,
+    // so 24 leaves room for frames to grow with the toolchain.
+    const REPEATS: usize = 24;
+    let graph = Graph {
+        name: "chained-single-levels",
+        names: vec!["other"; RING],
+        edges: (0..RING).map(|node| (node, (node + 1) % RING)).collect(),
+        input: (0..RING).collect(),
+    };
+    let (db, nodes) = open(&graph).await;
+    let body = child(vec![context_source(), expand()]);
+    let eager = exec::ExecProgram::default();
+    let chained = |consumer: exec::ExecOp| {
+        linear(
+            std::iter::once(source())
+                .chain((0..REPEATS).map(|_| {
+                    repeat(
+                        &body,
+                        &ir::RepeatEmitPlan::None,
+                        &ir::RepeatStopPlan::Times {
+                            count: NonZeroUsize::MIN,
+                        },
+                        1,
+                        exec::ExecRepeatFrontier::Walks,
+                    )
+                }))
+                .chain([consumer])
+                .collect(),
+        )
+    };
+
+    let first = chained(limit(1));
+    let (expected, _) = run(&db, &first, &eager, &nodes).await;
+    let (value, parents) = run(&db, &first, first.execution_program(), &nodes).await;
+    assert_eq!(value, expected);
+    let ExecutionValue::Stream(rows) = value else {
+        panic!("expected a row stream");
+    };
+    assert_eq!(rows.len(), 1);
+    // The first source, then one hop per repeat around the ring.
+    assert_eq!(
+        rows[0].path.elements(),
+        (0..=REPEATS)
+            .map(|hop| ElementRef::Node(nodes[hop % RING]))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(parents, (REPEATS - 2) * RING + 2);
+
+    let all = chained(limit(2 * RING));
+    let (expected, eager_parents) = run(&db, &all, &eager, &nodes).await;
+    let (value, parents) = run(&db, &all, all.execution_program(), &nodes).await;
+    assert_eq!(value, expected);
+    // Each node once, `REPEATS` hops on from where it started.
+    assert_eq!(
+        elements(value),
+        (0..RING)
+            .map(|node| ElementRef::Node(nodes[(node + REPEATS) % RING]))
+            .collect()
+    );
+    assert_eq!(parents, REPEATS * RING);
+    assert_eq!(eager_parents, REPEATS * RING);
+    db.close().await.unwrap();
+}
+
+/// A repeat deeper than a chain runs level by level, holding one level at a
+/// time: one node with a self-loop walked 20000 times, by `times` or only
+/// `max_depth`, holds one row per level, where a depth-first chain would
+/// hold every level's row and its path, about 2 * 10^8 path elements.
+/// Eager execution is not run: like it, each level copies its rows' paths,
+/// so a run takes quadratic time, and the chain bound test compares deep
+/// levels against it.
+#[tokio::test]
+async fn deep_repeat_runs_level_by_level_over_a_self_loop() {
+    const HOPS: usize = 20_000;
+    let graph = Graph {
+        name: "deep-self-loop",
+        names: vec!["other"],
+        edges: vec![(0, 0)],
+        input: vec![0],
+    };
+    let (db, nodes) = open(&graph).await;
+    let input = [nodes[0]];
+    let body = child(vec![context_source(), expand()]);
+    for stop in [
+        ir::RepeatStopPlan::Times {
+            count: NonZeroUsize::new(HOPS).unwrap(),
+        },
+        ir::RepeatStopPlan::MaxDepthOnly,
+    ] {
+        let plan = linear(vec![
+            source(),
+            repeat(
+                &body,
+                &ir::RepeatEmitPlan::None,
+                &stop,
+                HOPS,
+                exec::ExecRepeatFrontier::Walks,
+            ),
+            limit(1),
+        ]);
+        let (value, parents) = run(&db, &plan, plan.execution_program(), &input).await;
+        let ExecutionValue::Stream(rows) = value else {
+            panic!("expected a row stream");
+        };
+        assert_eq!(rows.len(), 1, "{stop:?}");
+        assert_eq!(
+            rows[0].current,
+            Some(ElementRef::Node(nodes[0])),
+            "{stop:?}"
+        );
+        // The source, then one hop per level.
+        assert_eq!(
+            rows[0].path.elements(),
+            vec![ElementRef::Node(nodes[0]); HOPS + 1],
+            "{stop:?}"
+        );
+        assert_eq!(parents, HOPS, "{stop:?}");
+    }
+    db.close().await.unwrap();
+}
+
+/// A `max_depth` far past the graph's depth allocates nothing for the levels
+/// no row reaches: the repeat ends as soon as a level runs dry, chained
+/// depth first or level by level.
+#[tokio::test]
+async fn repeat_ends_at_the_first_empty_level() {
+    const NODES: usize = 5;
+    let graph = Graph {
+        name: "depth-first-chain",
+        names: vec!["other"; NODES],
+        edges: (0..NODES - 1).map(|i| (i, i + 1)).collect(),
+        input: vec![0],
+    };
+    let (db, nodes) = open(&graph).await;
+    let input = [nodes[0]];
+    let body = child(vec![context_source(), expand()]);
+    // 64 levels chain depth first; more run level by level.
+    for max_depth in [64, 100_000_000] {
+        let plan = linear(vec![
+            source(),
+            repeat(
+                &body,
+                &ir::RepeatEmitPlan::None,
+                &ir::RepeatStopPlan::MaxDepthOnly,
+                max_depth,
+                exec::ExecRepeatFrontier::Walks,
+            ),
+            limit(1),
+        ]);
+        let (value, parents) = run(&db, &plan, plan.execution_program(), &input).await;
+        assert_eq!(elements(value), BTreeSet::new(), "{max_depth}");
+        assert_eq!(parents, NODES, "{max_depth}");
+        let (eager, _) = run(&db, &plan, &exec::ExecProgram::default(), &input).await;
+        assert_eq!(elements(eager), BTreeSet::new(), "{max_depth}");
+    }
+    db.close().await.unwrap();
+}
+
+/// A body not rooted at the frontier reads the level as a whole, so eager
+/// execution runs it once even over an empty input; pulled, it must too,
+/// for every emit.
+#[tokio::test]
+async fn pulled_repeat_runs_a_whole_level_body_over_an_empty_input() {
+    let graph = diamond_lattice();
+    let (db, nodes) = open(&graph).await;
+    let input = graph
+        .input
+        .iter()
+        .map(|index| nodes[*index])
+        .collect::<Vec<_>>();
+    // The body reads the parameter, not the frontier.
+    let body = child(vec![source(), expand()]);
+    assert_eq!(
+        exec::RepeatBodyShape::of(&body),
+        exec::RepeatBodyShape::Frontier
+    );
+    let eager = exec::ExecProgram::default();
+    for emit in [
+        ir::RepeatEmitPlan::None,
+        ir::RepeatEmitPlan::Before,
+        ir::RepeatEmitPlan::After,
+        ir::RepeatEmitPlan::All,
+    ] {
+        let plan = linear(vec![
+            source(),
+            exec::ExecOp::Filter {
+                predicate: name_is("absent"),
+            },
+            repeat(
+                &body,
+                &emit,
+                &ir::RepeatStopPlan::Times {
+                    count: NonZeroUsize::new(1).unwrap(),
+                },
+                4,
+                exec::ExecRepeatFrontier::Walks,
+            ),
+            limit(5),
+        ]);
+        let (expected, _) = run(&db, &plan, &eager, &input).await;
+        let ExecutionValue::Stream(rows) = &expected else {
+            panic!("expected a row stream");
+        };
+        if !matches!(emit, ir::RepeatEmitPlan::Before) {
+            assert!(!rows.is_empty(), "{emit:?}: the body runs once");
+        }
+        let (value, _) = run(&db, &plan, plan.execution_program(), &input).await;
+        assert_eq!(value, expected, "{emit:?}");
+    }
+    db.close().await.unwrap();
+}
+
+/// Every pulled level runs its body at least once, as eager execution does,
+/// so a body that fails before reading a row fails over an empty level too.
+#[tokio::test]
+async fn pulled_repeat_runs_a_row_wise_body_over_an_empty_input() {
+    let graph = diamond_lattice();
+    let (db, nodes) = open(&graph).await;
+    let input = graph
+        .input
+        .iter()
+        .map(|index| nodes[*index])
+        .collect::<Vec<_>>();
+    // An unbalanced regex fails when the matcher is built, before any row.
+    let body = child(vec![
+        context_source(),
+        expand(),
+        exec::ExecOp::Grep {
+            plan: Box::new(ir::GrepPlan {
+                element: helix_planner::catalog::ElementKind::Node,
+                label: test_support::name("User"),
+                property: test_support::name("name"),
+                pattern: ir::GrepPatternPlan {
+                    kind: ir::GrepPatternKind::Regex,
+                    text: ir::GrepPatternText::Text("(".to_string()),
+                    case_insensitive: false,
+                },
+            }),
+        },
+    ]);
+    assert!(exec::RepeatBodyShape::of(&body).row_wise());
+    let eager = exec::ExecProgram::default();
+    for emit in [
+        ir::RepeatEmitPlan::None,
+        ir::RepeatEmitPlan::Before,
+        ir::RepeatEmitPlan::After,
+        ir::RepeatEmitPlan::All,
+    ] {
+        let plan = linear(vec![
+            source(),
+            exec::ExecOp::Filter {
+                predicate: name_is("absent"),
+            },
+            repeat(
+                &body,
+                &emit,
+                &ir::RepeatStopPlan::Times {
+                    count: NonZeroUsize::new(2).unwrap(),
+                },
+                4,
+                exec::ExecRepeatFrontier::Walks,
+            ),
+            limit(5),
+        ]);
+        for program in [&eager, plan.execution_program()] {
+            let result = try_run(
+                &db,
+                &plan,
+                program,
+                &input,
+                row_mode::RowModeMaxRowsSetting::Disabled,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(HelixDbError::InvalidGrepPattern(_))),
+                "{emit:?}: {result:?}"
+            );
+        }
+    }
+    db.close().await.unwrap();
+}
+
+/// A pulled repeat checks `until` on its last level as eager execution does,
+/// so a predicate that fails only there fails pulled too. On the re-entry
+/// graph only level 2 holds the `match` node, the one row whose predicate
+/// reads the missing parameter.
+#[tokio::test]
+async fn pulled_repeat_checks_until_on_its_last_level() {
+    let graph = Graph {
+        name: "pull-until-last-level",
+        ..reentry()
+    };
+    let (db, nodes) = open(&graph).await;
+    let input = [nodes[0]];
+    let body = child(vec![context_source(), expand()]);
+    let eager = exec::ExecProgram::default();
+    let predicate = ir::PredicatePlan::new(Predicate::and(vec![
+        Predicate::eq("name", "match"),
+        Predicate::eq("name", helix_ast::value::PropertyInput::param("missing")),
+    ]))
+    .unwrap();
+    for emit in [ir::RepeatEmitPlan::None, ir::RepeatEmitPlan::After] {
+        for count in [1, 2] {
+            let plan = linear(vec![
+                source(),
+                repeat(
+                    &body,
+                    &emit,
+                    &ir::RepeatStopPlan::TimesOrUntil {
+                        count: NonZeroUsize::new(count).unwrap(),
+                        predicate: predicate.clone(),
+                    },
+                    4,
+                    exec::ExecRepeatFrontier::Walks,
+                ),
+                limit(5),
+            ]);
+            for program in [&eager, plan.execution_program()] {
+                let result = try_run(
+                    &db,
+                    &plan,
+                    program,
+                    &input,
+                    row_mode::RowModeMaxRowsSetting::Disabled,
+                )
+                .await;
+                // Level 1 never reads the parameter; level 2 does.
+                assert_eq!(result.is_err(), count == 2, "{emit:?} {count}: {result:?}");
+            }
+        }
+    }
+    db.close().await.unwrap();
+}
+
+/// With `HELIX_ROW_MODE_MAX_ROWS` set, a pulled repeat fails where eager
+/// execution does: the cap counts every body operator over a whole level.
+/// 300 bound sources each reach three nodes of a second layer with no out
+/// edges, so a level's expansion gives 900 rows, while row-wise batches of
+/// 1, 8, 64 and 227 parents would each give at most 681. Two cases hide
+/// those rows from the repeat's own output: a filter drops them, or, with
+/// no emit mode, they feed a second level that gives none. A `limit(1)`
+/// reads one row of the level, so the level must run whole before that row
+/// leaves. `emit before` streams its input, as it does without the cap and
+/// on main, so a pulled `limit(1)` there stops before any body runs and
+/// succeeds where eager execution fails.
+#[tokio::test]
+async fn pulled_repeat_counts_the_row_mode_cap_over_whole_levels() {
+    const WIDTH: usize = 6;
+    let graph = Graph {
+        name: "pull-row-mode-cap",
+        names: vec!["other"; WIDTH * 2],
+        edges: lattice(WIDTH, 2, |_| 3),
+        input: vec![0],
+    };
+    let (db, nodes) = open(&graph).await;
+    let input = nodes[..WIDTH].repeat(50);
+    let times = |count| ir::RepeatStopPlan::Times {
+        count: NonZeroUsize::new(count).unwrap(),
+    };
+    let cases = [
+        (
+            child(vec![
+                context_source(),
+                expand(),
+                exec::ExecOp::Filter {
+                    predicate: name_is("absent"),
+                },
+            ]),
+            times(1),
+            vec![ir::RepeatEmitPlan::None, ir::RepeatEmitPlan::Before],
+        ),
+        (
+            child(vec![context_source(), expand()]),
+            times(2),
+            vec![ir::RepeatEmitPlan::None],
+        ),
+        (
+            child(vec![context_source(), expand()]),
+            times(1),
+            vec![ir::RepeatEmitPlan::None],
+        ),
+    ];
+    let eager = exec::ExecProgram::default();
+    for (body, stop, emits) in &cases {
+        assert!(exec::RepeatBodyShape::of(body).row_wise());
+        for (emit, count) in emits
+            .iter()
+            .flat_map(|emit| [10_000, 1].map(|count| (emit, count)))
+        {
+            let plan = linear(vec![
+                source(),
+                exec::ExecOp::Variable {
+                    op: exec::ExecVariableOp::Stream(ir::StreamVariableOp::Bind(
+                        test_support::name("row"),
+                    )),
+                },
+                repeat(body, emit, stop, 2, exec::ExecRepeatFrontier::Walks),
+                limit(count),
+            ]);
+            let streams_input = matches!((emit, count), (ir::RepeatEmitPlan::Before, 1));
+            for (cap, over) in [(700, true), (900, false)] {
+                for (program, fails) in [
+                    (&eager, over),
+                    (plan.execution_program(), over && !streams_input),
+                ] {
+                    let result = try_run(
+                        &db,
+                        &plan,
+                        program,
+                        &input,
+                        row_mode::RowModeMaxRowsSetting::Enabled(row_mode::RowModeMaxRows(
+                            NonZeroUsize::new(cap).unwrap(),
+                        )),
+                    )
+                    .await;
+                    assert_eq!(
+                        result.is_err(),
+                        fails,
+                        "{stop:?} {emit:?} limit {count} cap {cap}: {result:?}"
+                    );
+                }
             }
         }
     }
