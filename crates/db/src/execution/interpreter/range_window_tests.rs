@@ -555,7 +555,10 @@ fn drivers<S: helix_ast::traversal::TraversalState>(
             serde_json::Value::Object(fields) => {
                 fields.values().for_each(|field| visit(field, found))
             }
-            _ => {}
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => {}
         }
     }
     let batch = helix_ast::batch::read_batch()
