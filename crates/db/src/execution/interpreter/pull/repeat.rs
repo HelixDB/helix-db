@@ -473,13 +473,13 @@ impl<'a> Levels<'a> {
                             self.stream = Claim::new(&ctx.streaming_repeat);
                         }
                         if self.stream.is_none() {
-                            let value = self
-                                .input
-                                .take()
-                                .expect("repeat opens once")
-                                .drain(ctx)
-                                .await?;
-                            self.frontier = ctx.stream_rows(value, "repeat")?;
+                            // Pulled item by item rather than through a
+                            // drain, whose frame each repeat of a chain of
+                            // draining repeats would add to the stack.
+                            let mut input = self.input.take().expect("repeat opens once");
+                            while let Some(item) = input.next(ctx).await? {
+                                self.frontier.extend(ctx.stream_rows(item, "repeat")?);
+                            }
                         }
                         self.phase = Phase::Before;
                     }
@@ -516,9 +516,7 @@ impl<'a> Levels<'a> {
                             // predicate's errors: check each batch of it.
                             if last {
                                 let scope = scope::Scope::new(ctx, &mut self.frame_context);
-                                scope
-                                    .context
-                                    .repeat_should_stop(&rows, &self.plan.stop)
+                                Box::pin(scope.context.repeat_should_stop(&rows, &self.plan.stop))
                                     .await?;
                             }
                             let mut emitted = Vec::new();
@@ -527,7 +525,8 @@ impl<'a> Levels<'a> {
                                     ir::RepeatEmitPlan::After | ir::RepeatEmitPlan::All => true,
                                     ir::RepeatEmitPlan::AfterIf { predicate } => {
                                         let scope = scope::Scope::new(ctx, &mut self.frame_context);
-                                        scope.context.eval_predicate_plan(&row, predicate).await?
+                                        Box::pin(scope.context.eval_predicate_plan(&row, predicate))
+                                            .await?
                                     }
                                     ir::RepeatEmitPlan::None => last,
                                     ir::RepeatEmitPlan::Before => false,
@@ -572,10 +571,12 @@ impl<'a> Levels<'a> {
                 Phase::Stop => {
                     let stop = {
                         let scope = scope::Scope::new(ctx, &mut self.frame_context);
-                        scope
-                            .context
-                            .repeat_should_stop(&self.frontier, &self.plan.stop)
-                            .await?
+                        Box::pin(
+                            scope
+                                .context
+                                .repeat_should_stop(&self.frontier, &self.plan.stop),
+                        )
+                        .await?
                     };
                     if stop || self.frontier.is_empty() {
                         if matches!(self.plan.emit, ir::RepeatEmitPlan::None) {
