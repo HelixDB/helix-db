@@ -170,9 +170,7 @@ pub(crate) use hnsw::restricted::observe_restricted_search;
 pub use hnsw::restricted::RestrictedSearchStrategy;
 pub(crate) use hnsw::restricted::RestrictedVectorCandidates;
 #[cfg(feature = "production-scale")]
-pub(crate) use hnsw::restricted::{
-    RestrictedBeamOverrideGuard, RestrictedBeamScale, RestrictedSearchTermination,
-};
+pub(crate) use hnsw::restricted::{RestrictedSearchTermination, FILTERED_BEAM_PERCENT};
 pub(crate) use hnsw::search::score_exact_in_memory;
 pub use item::Item;
 pub use parameters::{
