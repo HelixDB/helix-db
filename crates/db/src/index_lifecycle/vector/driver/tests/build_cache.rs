@@ -1613,19 +1613,19 @@ const fn simhash_session_bytes(simhashes: usize) -> usize {
 
 /// Offers a session of `simhashes` fixture SimHashes, created under
 /// `budget`, as a progressed step's committed state. The session records the
-/// threads shrinking it in `shrunk_on`.
+/// threads shrinking it through `shrunk_on`, a seam recording them.
 fn committed_recording<D: Distance>(
     cache: &VectorBuildCache,
     checkpoint: &VectorBuildCheckpoint,
     budget: u64,
     simhashes: u64,
-    shrunk_on: &Arc<parking_lot::Mutex<Vec<std::thread::ThreadId>>>,
+    shrunk_on: &vector::seam::VectorSeam,
 ) -> Option<CommittedStepState> {
-    let mut session = VectorBuildSession::<D>::with_test_simhashes(
+    let session = VectorBuildSession::<D>::with_test_simhashes(
         NonZeroU64::new(budget).expect("session budget is positive"),
         simhashes,
-    );
-    session.record_shrink_threads(Arc::clone(shrunk_on));
+    )
+    .observed_by(shrunk_on.clone());
     Some(CommittedStepState::VectorBuild(Box::new(
         OfferedVectorBuild::for_tests(
             cache,
@@ -1648,7 +1648,8 @@ async fn commits_trim_retained_sessions_off_the_executor_thread() {
     let cache = VectorBuildCache::new(
         NonZeroU64::new(u64::try_from(BUDGET).expect("budget fits u64")).expect("positive"),
     );
-    let shrunk_on = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let shrunk_on = vector::seam::VectorSeam::armed();
+    shrunk_on.record_shrink_threads();
     // 440 SimHashes charge over half the budget and under all of it. The
     // session's own budget is far larger, so only the cache's limits bind.
     let session = |checkpoint: &VectorBuildCheckpoint| {
@@ -1673,7 +1674,7 @@ async fn commits_trim_retained_sessions_off_the_executor_thread() {
         )
         .await;
     assert!(
-        shrunk_on.lock().is_empty(),
+        shrunk_on.shrink_threads().is_empty(),
         "sessions that fit the budget are not trimmed"
     );
     cache
@@ -1684,7 +1685,7 @@ async fn commits_trim_retained_sessions_off_the_executor_thread() {
         )
         .await;
     let executor = std::thread::current().id();
-    let threads = shrunk_on.lock().clone();
+    let threads = shrunk_on.shrink_threads();
     assert_eq!(threads.len(), 2, "both sessions over their share shrink");
     assert!(
         threads.iter().all(|thread| *thread != executor),
@@ -1713,7 +1714,7 @@ async fn commits_trim_retained_sessions_off_the_executor_thread() {
         sizes(),
         vec![simhash_session_bytes(158), simhash_session_bytes(158)]
     );
-    let threads = shrunk_on.lock().clone();
+    let threads = shrunk_on.shrink_threads();
     assert_eq!(
         threads.len(),
         4,
@@ -1764,7 +1765,8 @@ async fn checkouts_evict_class_cap_excess_off_the_executor_thread() {
     let cache = VectorBuildCache::new(
         NonZeroU64::new(u64::try_from(BUDGET).expect("budget fits u64")).expect("positive"),
     );
-    let shrunk_on = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let shrunk_on = vector::seam::VectorSeam::armed();
+    shrunk_on.record_shrink_threads();
 
     // Under the whole budget `first` holds its cap of 64 SimHashes in about a
     // sixth of the bytes, and `second` retains most of the rest: both fit, so
@@ -1779,7 +1781,7 @@ async fn checkouts_evict_class_cap_excess_off_the_executor_thread() {
             )
             .await;
     }
-    assert!(shrunk_on.lock().is_empty());
+    assert!(shrunk_on.shrink_threads().is_empty());
 
     // Its share halves beside `second`, which the checkout trims to that
     // share, and caps it at 32 SimHashes: its bytes still fit, its entries do
@@ -1789,7 +1791,7 @@ async fn checkouts_evict_class_cap_excess_off_the_executor_thread() {
         (reused.simhash_count(), reused.max_payload_bytes()),
         (32, BUDGET / 2)
     );
-    let threads = shrunk_on.lock().clone();
+    let threads = shrunk_on.shrink_threads();
     assert_eq!(
         threads.len(),
         2,
@@ -1814,7 +1816,7 @@ async fn checkouts_evict_class_cap_excess_off_the_executor_thread() {
         cache.checkout::<Euclidean>(&first).await.simhash_count(),
         32
     );
-    assert_eq!(shrunk_on.lock().len(), 2);
+    assert_eq!(shrunk_on.shrink_threads().len(), 2);
     build
         .db
         .close()

@@ -414,13 +414,14 @@ async fn updates_discarded_from_full_batches_publish_through_the_retained_sessio
         // leaves one queued planned it and discarded it as `BatchFull`.
         let publisher = narrow_publisher(&db, 64);
         let reads = publisher.planning_cache().publication_reads();
-        let commits = if retain {
-            publish_all(&publisher, target, true).await
-        } else {
-            crate::search::vector::REPLACE_REPLAYS
-                .scope((), publish_all(&publisher, target, false))
-                .await
-        };
+        if !retain {
+            publisher
+                .planning_cache()
+                .seam()
+                .search()
+                .set_exact_replay(crate::search::vector::seam::ExactReplay::Replace);
+        }
+        let commits = publish_all(&publisher, target, retain).await;
         let reads = publisher.planning_cache().publication_reads() - reads;
         assert!(queue(&db, QueueFamily::Vector).await.is_none());
         assert!(db

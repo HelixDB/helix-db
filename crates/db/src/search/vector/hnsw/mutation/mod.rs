@@ -33,6 +33,7 @@ use super::neighbor_set::{
 use crate::search::vector::distance::Distance;
 use crate::search::vector::item::Item;
 use crate::search::vector::result::VectorEntityId;
+use crate::search::vector::seam;
 #[cfg(test)]
 use crate::search::vector::storage::ReverseSourcesForTarget;
 use crate::search::vector::storage::{
@@ -53,28 +54,6 @@ const LAYER0_NEIGHBOR_PREFETCH_MAX_PER_MUTATION: usize = 8;
 /// keeps one, empties it after every mutation, and drops any buffer a
 /// mutation grew past this bound.
 const MUTATION_SCRATCH_RETAINED_CAPACITY: usize = 1 << 14;
-
-#[cfg(test)]
-tokio::task_local! {
-    /// Plans every upsert in scope through the full delete-and-reinsert path,
-    /// the unskipped reference replay tests compare against.
-    pub(crate) static REPLACE_REPLAYS: ();
-    /// Counts the entities [`VectorBuildSession::discard_entity`] discards in scope.
-    pub(crate) static DISCARDED_ENTITIES: std::cell::Cell<u64>;
-}
-
-/// Whether an upsert may keep a node that already holds its exact state.
-#[cfg(not(test))]
-const fn replays_may_skip() -> bool {
-    true
-}
-
-/// Whether an upsert may keep a node that already holds its exact state:
-/// outside a [`REPLACE_REPLAYS`] scope.
-#[cfg(test)]
-fn replays_may_skip() -> bool {
-    REPLACE_REPLAYS.try_with(|()| ()).is_err()
-}
 
 /// Bookkeeping charged against a build session budget per retained item.
 ///
@@ -310,12 +289,14 @@ pub(in crate::search::vector) fn validated_insert_vector<D: Distance>(
 }
 
 /// One node an insert stages: its validated vector, the contract it is
-/// staged under, and its layer when the caller chose one.
+/// staged under, its layer when the caller chose one, and what an upsert
+/// does with a node already holding exactly that state.
 struct NodeInsert<'v> {
     node_id: NodeId,
     vector: &'v ValidatedMetricVector<'v>,
     contract: VectorInsertContract,
     selected_layer: Option<u16>,
+    exact_replay: seam::ExactReplay,
 }
 
 /// Complete input for insertion into one already-populated HNSW graph.
@@ -742,7 +723,10 @@ impl<D: Distance> VectorIndex<D> {
                 node_id,
                 "a distance memo serves only the insert it was searched for"
             );
-            mutation_cache.scratch.beam_distances = BeamDistances::Replay(memo);
+            mutation_cache.scratch.beam_distances = BeamDistances::Replay {
+                memo,
+                lookups: [0, 0],
+            };
         }
         let result = self
             .insert_with_mutation_cache(
@@ -752,6 +736,7 @@ impl<D: Distance> VectorIndex<D> {
                     vector: &vector,
                     contract,
                     selected_layer,
+                    exact_replay: session.seam.exact_replay(),
                 },
                 &mut metadata,
                 &mut mutation_cache,
@@ -829,6 +814,7 @@ impl<D: Distance> VectorIndex<D> {
             vector,
             contract,
             selected_layer,
+            exact_replay,
         } = insert;
         if matches!(contract, VectorInsertContract::Upsert)
             && let Some(existing) = self
@@ -836,7 +822,7 @@ impl<D: Distance> VectorIndex<D> {
                 .await?
         {
             if let Some(layer) = selected_layer
-                && replays_may_skip()
+                && exact_replay == seam::ExactReplay::Keep
                 && existing.vector.as_bytes() == vector.values().as_bytes()
                 && VectorWriteRows::new(txn, self.row_keyspace())
                     .entry_candidate_layer(node_id)
@@ -3563,10 +3549,8 @@ pub(crate) struct VectorBuildSession<D: Distance> {
     graph: SessionGraph<D>,
     /// A worker's distances for the entity planned next.
     next_memo: Option<DistanceMemo>,
-    /// Receives the thread of every [`Self::shrink_to`], for the contracts on
-    /// where a lifecycle driver shrinks its sessions.
-    #[cfg(test)]
-    shrink_threads: Option<Arc<parking_lot::Mutex<Vec<std::thread::ThreadId>>>>,
+    /// What tests change or watch in this session's planning.
+    seam: seam::VectorSeam,
 }
 
 /// Graph state a session retains for pre-search workers, in one namespace.
@@ -3677,10 +3661,18 @@ impl SessionVictims {
 }
 
 impl<D: Distance> VectorBuildSession<D> {
-    /// Creates one empty session bounded by its retained byte budget.
+    /// Creates one empty session, unobserved by any test, bounded by its
+    /// retained byte budget.
+    #[cfg(any(test, feature = "bench-internals"))]
+    pub(crate) fn new(max_retained_bytes: NonZeroU64) -> Self {
+        Self::with_seam(max_retained_bytes, seam::VectorSeam::default())
+    }
+
+    /// Creates one empty session bounded by its retained byte budget, whose
+    /// planning reads `seam`.
     ///
     /// [`Self::set_max_retained_bytes`] describes how the budget is charged.
-    pub(crate) fn new(max_retained_bytes: NonZeroU64) -> Self {
+    pub(crate) fn with_seam(max_retained_bytes: NonZeroU64, seam: seam::VectorSeam) -> Self {
         let mut session = Self {
             caches: HashMap::new(),
             next_touch: CacheSequence::initial(),
@@ -3696,20 +3688,18 @@ impl<D: Distance> VectorBuildSession<D> {
             scratch: MutationScratch::default(),
             graph: SessionGraph::None,
             next_memo: None,
-            #[cfg(test)]
-            shrink_threads: None,
+            seam,
         };
         session.set_max_retained_bytes(max_retained_bytes);
         session
     }
 
-    /// Records the thread of every later [`Self::shrink_to`] in `threads`.
+    /// Hands this session's planning to `seam`, for tests that change or
+    /// watch it.
     #[cfg(test)]
-    pub(crate) fn record_shrink_threads(
-        &mut self,
-        threads: Arc<parking_lot::Mutex<Vec<std::thread::ThreadId>>>,
-    ) {
-        self.shrink_threads = Some(threads);
+    pub(crate) fn observed_by(mut self, seam: seam::VectorSeam) -> Self {
+        self.seam = seam;
+        self
     }
 
     /// Rebinds the retained byte budget and the class caps that scale with it.
@@ -3942,6 +3932,8 @@ impl<D: Distance> VectorBuildSession<D> {
     ) {
         self.next_touch = cache.next_touch;
         self.scratch = core::mem::take(&mut cache.scratch);
+        self.seam
+            .replayed(self.scratch.beam_distances.replayed_lookups());
         self.scratch.settle();
         if let SharedGraphAccess::Planner { changed_rows, .. } = core::mem::take(&mut cache.shared)
             && let SessionGraph::Attempting { rows, .. } = &mut self.graph
@@ -4081,8 +4073,7 @@ impl<D: Distance> VectorBuildSession<D> {
     /// entity cannot be told apart from this entity's change: a
     /// [`SettledEntity`] is discarded only once flushed.
     fn discard_entity(&mut self) {
-        #[cfg(test)]
-        let _ = DISCARDED_ENTITIES.try_with(|discards| discards.set(discards.get() + 1));
+        self.seam.discarded();
         for (identity, changes) in core::mem::take(&mut self.entity_changes) {
             let Some(mut cache) = self.detach(&identity) else {
                 continue;
@@ -4158,10 +4149,7 @@ impl<D: Distance> VectorBuildSession<D> {
     /// flush is needed; selecting one is an invariant violation. The session's
     /// own budget and class caps keep applying.
     pub(crate) fn shrink_to(&mut self, max_bytes: usize) -> Result<(), HelixDbError> {
-        #[cfg(test)]
-        self.shrink_threads
-            .iter()
-            .for_each(|threads| threads.lock().push(std::thread::current().id()));
+        self.seam.shrinking();
         self.evict_until(max_bytes.min(self.max_payload_bytes), None)
     }
 
@@ -4182,10 +4170,11 @@ impl<D: Distance> VectorBuildSession<D> {
         if !fell || !self.exceeds_limits() {
             return;
         }
-        let retained = core::mem::replace(self, Self::new(share));
+        let seam = self.seam.clone();
+        let retained = core::mem::replace(self, Self::with_seam(share, seam.clone()));
         *self = shrink_off_executor(retained, |session| session.shrink_to(usize::MAX))
             .await
-            .unwrap_or_else(|| Self::new(share));
+            .unwrap_or_else(|| Self::with_seam(share, seam));
     }
 
     /// Returns whether the byte budget or any class cap is exceeded.
@@ -4674,10 +4663,6 @@ pub(crate) use presearch::{default_presearch_workers, DistanceMemo, PresearchJob
 use presearch::{
     overlay_budget, shared_graph_budget, shared_graph_limit, BeamDistances, SharedGraph,
     SharedGraphAccess, SharedRow,
-};
-#[cfg(test)]
-pub(crate) use presearch::{
-    AWAIT_WORKERS, MEMOIZED_LOOKUPS, PRESEARCH_START_FAILS, REPLAYED_LOOKUPS,
 };
 
 #[cfg(test)]
@@ -5499,23 +5484,22 @@ mod tests {
         }
     }
 
-    /// Inside a [`REPLACE_REPLAYS`] scope, a replay takes the full path.
+    /// Under a seam that replaces exact replays, a replay takes the full path.
     #[tokio::test]
-    async fn replays_inside_a_replace_scope_take_the_full_path() {
-        let mut session = replay_session();
+    async fn replays_under_a_replacing_seam_take_the_full_path() {
+        let seam = crate::search::vector::seam::VectorSeam::armed();
+        let mut session = replay_session().observed_by(seam.clone());
         let (db, index) = replay_graph("vector-replay-replace-scope", &mut session).await;
+        seam.set_exact_replay(crate::search::vector::seam::ExactReplay::Replace);
         let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);
-        REPLACE_REPLAYS
-            .scope(
-                (),
-                index.stage_upsert_at_layer_with_session(
-                    &measured,
-                    9,
-                    &replay_vector(9),
-                    replay_layer(9),
-                    &mut session,
-                ),
+        index
+            .stage_upsert_at_layer_with_session(
+                &measured,
+                9,
+                &replay_vector(9),
+                replay_layer(9),
+                &mut session,
             )
             .await
             .unwrap();

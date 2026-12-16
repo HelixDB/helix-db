@@ -1700,12 +1700,14 @@ async fn build_then_drain_places_every_node_as_the_unskipped_run_does() {
 
         let target = target(&db, QueueFamily::Vector).await;
         if replace {
-            crate::search::vector::REPLACE_REPLAYS
-                .scope((), drain(&db, target))
-                .await;
-        } else {
-            drain(&db, target).await;
+            db.index_queue_publisher()
+                .expect("the writer runs a publisher")
+                .planning_cache()
+                .seam()
+                .search()
+                .set_exact_replay(crate::search::vector::seam::ExactReplay::Replace);
         }
+        drain(&db, target).await;
         assert!(queue(&db, QueueFamily::Vector).await.is_none());
         for consistency in [SearchConsistency::Strong, SearchConsistency::Eventual] {
             assert_exact_vectors(&db, &state, consistency).await;

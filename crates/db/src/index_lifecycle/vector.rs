@@ -34,6 +34,7 @@ pub(crate) use driver::publication_contract_tests::{
     hold_planning_sessions, planning_session_lock_holders,
 };
 pub(crate) mod publication;
+pub(crate) mod seam;
 #[cfg(test)]
 pub(crate) use driver::StatusGate;
 pub(crate) use driver::{
