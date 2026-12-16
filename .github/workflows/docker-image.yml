@@ -102,7 +102,9 @@ jobs:
           push: false
           provenance: false
           cache-from: type=gha,scope=helixdb-image-${{ matrix.architecture }}
-          cache-to: type=gha,mode=max,scope=helixdb-image-${{ matrix.architecture }}
+          # PR runs read main's layers but write none: their entries cannot be
+          # shared and only push useful entries out of the full repo cache.
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope=helixdb-image-{0}', matrix.architecture) || '' }}
       - name: Packaging and runtime suite
         run: >-
           docker-image/test.sh
