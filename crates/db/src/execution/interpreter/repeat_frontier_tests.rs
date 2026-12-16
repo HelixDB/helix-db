@@ -1110,8 +1110,9 @@ async fn one_repeat_at_a_time_streams_its_input() {
 #[tokio::test]
 async fn chained_single_level_repeats_stream_one_at_a_time() {
     const RING: usize = 256;
-    // Each pulled repeat nests a poll frame, so the chain fits a test
-    // thread's stack in a debug build.
+    // Each draining repeat nests its drain on the stack: a debug test
+    // thread's 2 MiB fit about 146 of these repeats when this was written,
+    // so 24 leaves room for frames to grow with the toolchain.
     const REPEATS: usize = 24;
     let graph = Graph {
         name: "chained-single-levels",
