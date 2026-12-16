@@ -5194,11 +5194,17 @@ fn secondary_range_query_matches(query: &SecondaryRangeQuery, value: &PropertyVa
 /// It admits exactly the rows that property's range index would serve for
 /// `query`: rows whose value the index can encode and `query` admits. A row
 /// without the property, or with a value of another domain, is never admitted.
+///
+/// [Raced](Self::raced), the scan also reads the property's own index in
+/// step with its own, so a scan without a limit reads the records of
+/// whichever of the two ranges ends first, never more.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ResidualRange {
     property: String,
     direction: StorageRangeIndexDirection,
     query: Option<SecondaryRangeQuery>,
+    /// The property's own range index, when the scan races it.
+    index: Option<ActiveIndexHandle>,
 }
 
 impl ResidualRange {
@@ -5218,7 +5224,40 @@ impl ResidualRange {
             property,
             direction,
             query,
+            index: None,
         }))
+    }
+
+    /// The direction of the property's range index.
+    pub(crate) const fn direction(&self) -> StorageRangeIndexDirection {
+        self.direction
+    }
+
+    /// This check, raced against the scan that makes it on `index`, the
+    /// property's own range index; see [`scan_active_range_generation_ordered`].
+    ///
+    /// An index of another family, property or direction is corruption.
+    pub(crate) fn raced(self, index: ActiveIndexHandle) -> Result<Self> {
+        let Some(
+            definition @ (ValidatedSecondaryIndexDefinition::NodeRange { .. }
+            | ValidatedSecondaryIndexDefinition::EdgeRange { .. }),
+        ) = index.secondary_definition()
+        else {
+            return Err(corruption("a raced range check received a non-range index"));
+        };
+        let direction = match definition.direction() {
+            RangeIndexDirection::Asc => StorageRangeIndexDirection::Asc,
+            RangeIndexDirection::Desc => StorageRangeIndexDirection::Desc,
+        };
+        if definition.property().as_str() != self.property || direction != self.direction {
+            return Err(corruption(
+                "a raced range check received another property's index",
+            ));
+        }
+        Ok(Self {
+            index: Some(index),
+            ..self
+        })
     }
 
     /// Whether the first stored value of the property in `properties` is admitted.

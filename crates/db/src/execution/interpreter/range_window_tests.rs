@@ -49,6 +49,26 @@ async fn run<S: helix_ast::traversal::TraversalState>(
     db: &HelixDB,
     traversal: helix_ast::traversal::Traversal<S, helix_ast::traversal::ReadOnly>,
 ) -> (ExecutionValue, usize, usize) {
+    let (value, reads) = run_counted(db, traversal).await;
+    (value, reads.records, reads.fallbacks)
+}
+
+/// What a run's range scans read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Reads {
+    /// Authoritative record reads.
+    records: usize,
+    /// Index entries visited, raced filter indexes included.
+    entries: usize,
+    /// Reverse tie groups rescanned forward.
+    fallbacks: usize,
+}
+
+/// [`run`], reporting every [`Reads`] counter.
+async fn run_counted<S: helix_ast::traversal::TraversalState>(
+    db: &HelixDB,
+    traversal: helix_ast::traversal::Traversal<S, helix_ast::traversal::ReadOnly>,
+) -> (ExecutionValue, Reads) {
     let batch = helix_ast::batch::read_batch()
         .var_as("result", traversal)
         .returning(["result"]);
@@ -76,8 +96,11 @@ async fn run<S: helix_ast::traversal::TraversalState>(
     ctx.close_request_read_view().unwrap();
     (
         value,
-        ctx.range_reads.reads.load(Ordering::Relaxed),
-        ctx.range_reads.fallbacks.load(Ordering::Relaxed),
+        Reads {
+            records: ctx.range_reads.reads.load(Ordering::Relaxed),
+            entries: ctx.range_reads.entries.load(Ordering::Relaxed),
+            fallbacks: ctx.range_reads.fallbacks.load(Ordering::Relaxed),
+        },
     )
 }
 
@@ -703,5 +726,331 @@ async fn two_edge_ranges_read_the_narrower_range() {
             "{predicate:?}: {reads} record reads"
         );
     }
+    db.close().await.unwrap();
+}
+
+/// One unlimited two-range case: a predicate, written either way round, the
+/// IDs it returns, and what it may read.
+struct Unlimited {
+    ranges: [Predicate; 2],
+    expected: Vec<u64>,
+    reads: Reads,
+}
+
+impl Unlimited {
+    fn new(ranges: [Predicate; 2], expected: Vec<u64>, records: usize, entries: usize) -> Self {
+        Self {
+            ranges,
+            expected,
+            reads: Reads {
+                records,
+                entries,
+                fallbacks: 0,
+            },
+        }
+    }
+
+    /// The case's predicate in both written orders.
+    fn predicates(&self) -> [Predicate; 2] {
+        let [first, second] = self.ranges.clone();
+        [
+            Predicate::and(vec![first.clone(), second.clone()]),
+            Predicate::and(vec![second, first]),
+        ]
+    }
+}
+
+/// Without a limit, two ranges read the records of the smaller one, whichever
+/// the query wrote first and whichever the planner made the driver.
+///
+/// The fixture has 200 numbered posts (`createdAt` 0..200, `age` its last
+/// digit) plus three partial ones, so `age = 3` has 21 entries (20 numbered
+/// and one without `createdAt`) and `createdAt >= 0` has 202. Before the
+/// race, the one-value `age` range drove and the broad `createdAt` filter was
+/// read in full first: 202 record reads plus one per row, in either written
+/// order. Without the reordering, the first written range drove, so `age`
+/// written second read its 21 entries' records plus one per matching row.
+/// Raced, every case reads at most the smaller range's records.
+#[tokio::test]
+async fn unlimited_two_ranges_read_the_smaller_range_in_either_written_order() {
+    let (db, ids) = aged_posts("unlimited-two-ranges", 200).await;
+    let digits = |keep: &[i64]| {
+        // Driver order: `age` ascending, ties by ascending ID.
+        keep.iter()
+            .flat_map(|digit| (*digit..200).step_by(10))
+            .map(|created| ids[created as usize])
+            .collect::<Vec<_>>()
+    };
+    for case in [
+        // The one-value range is the smaller and drives: its 21 entries and
+        // records, and as many entries of the raced `createdAt` index.
+        Unlimited::new(
+            [Predicate::gte("createdAt", 0), Predicate::eq("age", 3)],
+            digits(&[3]),
+            21,
+            42,
+        ),
+        Unlimited::new(
+            [
+                Predicate::gte("createdAt", 0),
+                Predicate::between("age", 3, 4),
+            ],
+            digits(&[3, 4]),
+            41,
+            82,
+        ),
+        // The width ranking misjudges: the half-open `createdAt` range holds
+        // 10 entries, fewer than the driving point. Its index ends first, so
+        // the driver reads its 21 entries and verifies only the one in both.
+        Unlimited::new(
+            [Predicate::gte("createdAt", 190), Predicate::eq("age", 3)],
+            vec![ids[193]],
+            1,
+            31,
+        ),
+        // An empty raced range ends the race at once.
+        Unlimited::new(
+            [Predicate::gte("createdAt", 1000), Predicate::eq("age", 3)],
+            Vec::new(),
+            0,
+            1,
+        ),
+    ] {
+        for predicate in case.predicates() {
+            let traversal = || g().n_with_label_where("Post", predicate.clone()).id();
+            assert_eq!(drivers(&db, traversal()), ["age"], "{predicate:?}");
+            let (rows, reads) = run_counted(&db, traversal()).await;
+            assert_eq!(node_ids(rows), case.expected, "{predicate:?}");
+            assert_eq!(reads, case.reads, "{predicate:?}");
+
+            let (counted, count_reads) = run_counted(
+                &db,
+                g().n_with_label_where("Post", predicate.clone()).count(),
+            )
+            .await;
+            assert_eq!(
+                counted,
+                ExecutionValue::Count(case.expected.len()),
+                "{predicate:?}"
+            );
+            assert_eq!(count_reads, case.reads, "count {predicate:?}");
+        }
+    }
+    db.close().await.unwrap();
+}
+
+/// An ordering picks the broad `createdAt` range as the driver; unlimited,
+/// the smaller `age` range is raced and ends first, so only the driver
+/// entries it holds are verified: 20 records, never the 202 the driver
+/// holds. The entries are the driver's 202 and the raced 21.
+#[tokio::test]
+async fn unlimited_ordered_two_ranges_verify_only_the_smaller_range() {
+    let (db, ids) = aged_posts("unlimited-ordered-two-ranges", 200).await;
+    let ascending = (3..200)
+        .step_by(10)
+        .map(|created| ids[created as usize])
+        .collect::<Vec<_>>();
+    for predicate in Unlimited::new(
+        [Predicate::gte("createdAt", 0), Predicate::eq("age", 3)],
+        Vec::new(),
+        0,
+        0,
+    )
+    .predicates()
+    {
+        for (order, expected) in [
+            (helix_ast::traversal::Order::Asc, ascending.clone()),
+            (
+                helix_ast::traversal::Order::Desc,
+                ascending.iter().rev().copied().collect(),
+            ),
+        ] {
+            let traversal = || {
+                g().n_with_label_where("Post", predicate.clone())
+                    .order_by("createdAt", order)
+                    .id()
+            };
+            let case = format!("{predicate:?} {order:?}");
+            assert_eq!(drivers(&db, traversal()), ["createdAt"], "{case}");
+            let (rows, reads) = run_counted(&db, traversal()).await;
+            assert_eq!(node_ids(rows), expected, "{case}");
+            assert_eq!(
+                reads,
+                Reads {
+                    records: 20,
+                    entries: 223,
+                    fallbacks: 0
+                },
+                "{case}"
+            );
+        }
+    }
+    db.close().await.unwrap();
+}
+
+/// A union of two-range intersections resolves each intersection to IDs
+/// eagerly; each one races its ranges too.
+#[tokio::test]
+async fn unlimited_two_ranges_in_a_union_read_the_smaller_ranges() {
+    let (db, ids) = aged_posts("unlimited-two-ranges-union", 200).await;
+    let predicate = Predicate::or(vec![
+        Predicate::and(vec![
+            Predicate::gte("createdAt", 0),
+            Predicate::eq("age", 3),
+        ]),
+        Predicate::and(vec![
+            Predicate::eq("age", 4),
+            Predicate::lt("createdAt", 50),
+        ]),
+    ]);
+    let (rows, reads) =
+        run_counted(&db, g().n_with_label_where("Post", predicate.clone()).id()).await;
+    let mut rows = node_ids(rows);
+    rows.sort_unstable();
+    let mut expected = (3..200)
+        .step_by(10)
+        .chain((4..50).step_by(10))
+        .map(|created| ids[created as usize])
+        .collect::<Vec<_>>();
+    expected.sort_unstable();
+    assert_eq!(rows, expected, "{predicate:?}");
+    // `age = 3` as before (21 records, 42 entries); `age = 4` has 20 entries
+    // and `createdAt < 50` 52, so `age` ends first: 20 records, 40 entries.
+    assert_eq!(
+        reads,
+        Reads {
+            records: 41,
+            entries: 82,
+            fallbacks: 0
+        }
+    );
+    db.close().await.unwrap();
+}
+
+/// Edges race their ranges as nodes do: `weight = 7` has 10 entries and
+/// `since >= 0` 100, written either way round.
+#[tokio::test]
+async fn unlimited_two_edge_ranges_read_the_smaller_range_in_either_written_order() {
+    let db = test_support::open_db_with_config(
+        test_support::in_memory_config("unlimited-two-edge-ranges")
+            .with_edge_range_index("FOLLOWS", "since")
+            .with_edge_range_index("FOLLOWS", "weight"),
+    )
+    .await;
+    let from = test_support::add_node_with_properties(&db, "User", Vec::new()).await;
+    let to = test_support::add_node_with_properties(&db, "User", Vec::new()).await;
+    let mut edges = Vec::new();
+    for since in 0..100_i64 {
+        edges.push(
+            test_support::add_edge_with_properties(
+                &db,
+                from,
+                to,
+                "FOLLOWS",
+                vec![
+                    ("since", PropertyValue::I64(since)),
+                    ("weight", PropertyValue::I64(since % 10)),
+                ],
+            )
+            .await,
+        );
+    }
+    let sevens = (7..100).step_by(10).map(|at| edges[at]).collect::<Vec<_>>();
+    for case in [
+        Unlimited::new(
+            [Predicate::gte("since", 0), Predicate::eq("weight", 7)],
+            sevens.clone(),
+            10,
+            20,
+        ),
+        // The half-open range is the smaller: 5 entries, then the driver's 10.
+        Unlimited::new(
+            [Predicate::gte("since", 95), Predicate::eq("weight", 7)],
+            vec![edges[97]],
+            1,
+            15,
+        ),
+    ] {
+        for predicate in case.predicates() {
+            let traversal = || g().e_with_label_where("FOLLOWS", predicate.clone()).id();
+            assert_eq!(drivers(&db, traversal()), ["weight"], "{predicate:?}");
+            let (rows, reads) = run_counted(&db, traversal()).await;
+            let ExecutionValue::Scalars(rows) = rows else {
+                panic!("expected id scalars");
+            };
+            assert_eq!(
+                rows,
+                case.expected
+                    .iter()
+                    .map(|&id| ExecutionScalar::EdgeId(id))
+                    .collect::<Vec<_>>(),
+                "{predicate:?}"
+            );
+            assert_eq!(reads, case.reads, "{predicate:?}");
+
+            let (counted, count_reads) = run_counted(
+                &db,
+                g().e_with_label_where("FOLLOWS", predicate.clone()).count(),
+            )
+            .await;
+            assert_eq!(
+                counted,
+                ExecutionValue::Count(case.expected.len()),
+                "{predicate:?}"
+            );
+            assert_eq!(count_reads, case.reads, "count {predicate:?}");
+        }
+    }
+    db.close().await.unwrap();
+}
+
+/// Every raced range joins the race, and the first index to end, wherever it
+/// sits among the filters, is the set the driver checks.
+///
+/// `age = 3` drives (20 entries), `createdAt >= 0` (200) and `score >= 19`
+/// (10) are raced in that order: after 10 rounds the driver and `createdAt`
+/// read an 11th entry and `score` ends, so the driver reads its other 9
+/// entries and verifies only the one `score` holds.
+#[tokio::test]
+async fn unlimited_three_ranges_check_the_first_raced_index_to_end() {
+    let db = test_support::open_db_with_config(
+        test_support::in_memory_config("unlimited-three-ranges")
+            .with_range_index("Post", "createdAt")
+            .with_range_index("Post", "age")
+            .with_range_index("Post", "score"),
+    )
+    .await;
+    let mut ids = Vec::new();
+    for created in 0..200_i64 {
+        ids.push(
+            test_support::add_node_with_properties(
+                &db,
+                "Post",
+                vec![
+                    ("createdAt", PropertyValue::I64(created)),
+                    ("age", PropertyValue::I64(created % 10)),
+                    ("score", PropertyValue::I64(created / 10)),
+                ],
+            )
+            .await,
+        );
+    }
+    let predicate = Predicate::and(vec![
+        Predicate::gte("createdAt", 0),
+        Predicate::eq("age", 3),
+        Predicate::gte("score", 19),
+    ]);
+    let traversal = || g().n_with_label_where("Post", predicate.clone()).id();
+    assert_eq!(drivers(&db, traversal()), ["age"]);
+    let (rows, reads) = run_counted(&db, traversal()).await;
+    assert_eq!(node_ids(rows), [ids[193]]);
+    assert_eq!(
+        reads,
+        Reads {
+            records: 1,
+            entries: 41,
+            fallbacks: 0
+        }
+    );
     db.close().await.unwrap();
 }

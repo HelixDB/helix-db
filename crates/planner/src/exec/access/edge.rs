@@ -288,19 +288,17 @@ pub struct ExecEdgeSecondaryRangePlan {
 }
 
 impl ExecEdgeSecondaryRangePlan {
-    /// Whether this range, as a filter of an ordered intersection driven by
-    /// `driver` under a limit, is checked on each driver row's record instead
-    /// of read from its own index.
-    ///
-    /// It is when it ranges over the driver's label and, judged without
-    /// statistics by [`ir::IndexRange::width`], is no narrower than the
-    /// driver: the limit then bounds every read. A narrower filter, as when
-    /// an ordering picks the driver, likely holds fewer rows than the driver
-    /// would scan, so it is read in full first. Without a limit every filter
-    /// is read in full: its set then spares a record read for each driver
-    /// entry outside it, and the driver is read to its end anyway.
-    pub fn checked_per_driver_row(&self, driver: &Self) -> bool {
-        self.key.label == driver.key.label && self.range.width() >= driver.range.width()
+    /// How an ordered intersection driven by `driver` reads this range as
+    /// one of its filters; see [`super::ExecNodeSecondaryRangePlan::read_as_filter`].
+    pub fn read_as_filter(&self, driver: &Self, limited: bool) -> super::RangeFilterRead {
+        if self.key.label != driver.key.label {
+            return super::RangeFilterRead::Set;
+        }
+        match (limited, self.range.width() >= driver.range.width()) {
+            (false, _) => super::RangeFilterRead::Raced,
+            (true, true) => super::RangeFilterRead::PerDriverRow,
+            (true, false) => super::RangeFilterRead::Set,
+        }
     }
 }
 
@@ -370,11 +368,8 @@ pub enum ExecEdgeSecondarySetPlan {
     },
     /// Range-ordered intersection with post-filter limit semantics.
     ///
-    /// Under a limit, a range filter [checked per driver row] is tested on the
-    /// record that verifies each driver entry; the other filters are resolved
-    /// before the scan.
-    ///
-    /// [checked per driver row]: ExecEdgeSecondaryRangePlan::checked_per_driver_row
+    /// Each range filter is read as [`ExecEdgeSecondaryRangePlan::read_as_filter`]
+    /// says; the other filters are resolved before the scan.
     OrderedIntersect {
         /// Range scan that defines result order.
         driver: ExecEdgeSecondaryRangePlan,

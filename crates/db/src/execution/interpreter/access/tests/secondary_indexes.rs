@@ -4248,6 +4248,7 @@ async fn direct_range_access_covers_writer_reader_and_active_transaction_views()
                 key,
                 &ir::IndexRange::All,
                 ir::RangeScanIteration::Forward,
+                &[],
             )
             .await
             .unwrap();

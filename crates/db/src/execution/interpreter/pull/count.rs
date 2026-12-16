@@ -26,8 +26,10 @@ enum Program<'a> {
 ///
 /// It streams the range in index order and tests every filter before a row is
 /// verified against its record, so a window stops early and only matching
-/// rows are read. Every filter is read in full first: a count has no limit
-/// to bound per-row range checks.
+/// rows are read. Each range filter is read as
+/// [`exec::ExecNodeSecondaryRangePlan::read_as_filter`] says: without a
+/// window's limit, raced against the driver, so the count verifies the
+/// records of the smaller range.
 fn node_ordered_intersection(
     driver: &exec::ExecCountCursorPlan,
     rest: &ir::AtLeast<exec::ExecCountCursorPlan, 1>,

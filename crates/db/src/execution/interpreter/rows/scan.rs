@@ -102,6 +102,7 @@ impl ExecutionContext<'_> {
                         key,
                         range,
                         iteration,
+                        &[],
                     )
                     .await?;
                 return Ok(Some(NodeCursor::Range(Box::new(cursor))));

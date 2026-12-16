@@ -531,10 +531,9 @@ impl<'a> Source<'a> {
         }
         Ok(State::Range {
             cursor: Box::new(
-                ctx.open_range_cursor(element, key, range, iteration)
+                ctx.open_range_cursor(element, key, range, iteration, &residual)
                     .await?
-                    .with_membership(membership)
-                    .with_residual(residual),
+                    .with_membership(membership),
             ),
             keyspace,
         })
@@ -1303,13 +1302,14 @@ mod tests {
                                 crate::index_lifecycle::IndexElementKind::Edge
                             }
                         };
-                        let mut cursor =
-                            ctx.open_range_cursor(element, &key, &ir::IndexRange::All, iteration)
-                                .await
-                                .unwrap()
-                                .with_membership(vec![
-                                    crate::query_resources::bitmap::Bitmap::empty(None).unwrap(),
-                                ]);
+                        let mut cursor = ctx
+                            .open_range_cursor(element, &key, &ir::IndexRange::All, iteration, &[])
+                            .await
+                            .unwrap()
+                            .with_membership(vec![crate::query_resources::bitmap::Bitmap::empty(
+                                None,
+                            )
+                            .unwrap()]);
                         // Also cover direct cursor users and repeated polls of an exhausted cursor.
                         for _ in 0..2 {
                             assert!(ctx.next_range_cursor(&mut cursor).await.unwrap().is_none());

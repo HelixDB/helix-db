@@ -178,7 +178,8 @@ fn the_narrower_edge_range_drives() {
 }
 
 #[test]
-fn ranges_no_narrower_than_the_driver_on_its_label_are_checked_per_row() {
+fn range_filters_are_read_per_row_under_a_limit_and_raced_without_one() {
+    use crate::exec::RangeFilterRead::{PerDriverRow, Raced, Set};
     let range =
         |label: &str, property: &str, range: IndexRange| crate::exec::ExecNodeSecondaryRangePlan {
             index: crate::catalog::NodeRangeIndexMeta::try_new(format!("{label}_{property}"))
@@ -188,28 +189,44 @@ fn ranges_no_narrower_than_the_driver_on_its_label_are_checked_per_row() {
             range,
             iteration: crate::ir::RangeScanIteration::Forward,
         };
+    let edge =
+        |node: crate::exec::ExecNodeSecondaryRangePlan| crate::exec::ExecEdgeSecondaryRangePlan {
+            index: crate::catalog::EdgeRangeIndexMeta::new(node.index.index_id),
+            key: node.key,
+            range: node.range,
+            iteration: node.iteration,
+        };
     let bound = |value: i64| IndexBound::Inclusive(RangeIndexValue::literal(value.into()).unwrap());
     let bounded = || IndexRange::Between(IndexBetweenRange::new(bound(1), bound(2)).unwrap());
     let half_open = || IndexRange::Lower { lower: bound(1) };
+    let point = || IndexRange::Between(IndexBetweenRange::new(bound(1), bound(1)).unwrap());
     let driver = range("Post", "age", bounded());
-    for (filter, checked) in [
-        (range("Post", "createdAt", half_open()), true),
-        (range("Post", "createdAt", IndexRange::All), true),
-        (range("Post", "createdAt", bounded()), true),
-        // A narrower filter is read first; another label is another set.
+    // (filter, under a limit, without one)
+    for (filter, limited, unlimited) in [
+        (range("Post", "createdAt", half_open()), PerDriverRow, Raced),
         (
-            range(
-                "Post",
-                "createdAt",
-                IndexRange::Between(IndexBetweenRange::new(bound(1), bound(1)).unwrap()),
-            ),
-            false,
+            range("Post", "createdAt", IndexRange::All),
+            PerDriverRow,
+            Raced,
         ),
-        (range("User", "createdAt", half_open()), false),
+        (range("Post", "createdAt", bounded()), PerDriverRow, Raced),
+        // A narrower filter is read first under a limit, and raced without.
+        (range("Post", "createdAt", point()), Set, Raced),
+        // Another label is another set either way.
+        (range("User", "createdAt", half_open()), Set, Set),
+        (range("User", "createdAt", point()), Set, Set),
     ] {
+        assert_eq!(filter.read_as_filter(&driver, true), limited, "{filter:?}");
         assert_eq!(
-            filter.checked_per_driver_row(&driver),
-            checked,
+            filter.read_as_filter(&driver, false),
+            unlimited,
+            "{filter:?}"
+        );
+        let (filter, driver) = (edge(filter), edge(driver.clone()));
+        assert_eq!(filter.read_as_filter(&driver, true), limited, "{filter:?}");
+        assert_eq!(
+            filter.read_as_filter(&driver, false),
+            unlimited,
             "{filter:?}"
         );
     }

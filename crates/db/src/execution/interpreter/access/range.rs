@@ -21,6 +21,7 @@ impl<'db> ExecutionContext<'db> {
         key: &catalog::ScopedPropertyDirectionKey,
         range: &ir::IndexRange,
         iteration: ir::RangeScanIteration,
+        residual: &[super::OrderedResidual],
     ) -> Result<crate::index_lifecycle::secondary::OrderedRangeCursor> {
         self.row_memory.iter().for_each(|budget| {
             budget.record_reads(crate::cypher::StorageReadUsage {
@@ -38,20 +39,22 @@ impl<'db> ExecutionContext<'db> {
         if let Some(active) = self.active_write_tx() {
             let handle =
                 active_range_handle_in_view(self, &active.txn, &identity, direction).await?;
-            return crate::index_lifecycle::secondary::OrderedRangeCursor::open(
+            return Ok(crate::index_lifecycle::secondary::OrderedRangeCursor::open(
                 &active.txn,
                 handle,
                 query,
                 iteration,
             )
-            .await;
+            .await?
+            .with_residual(residual_in_view(self, &active.txn, residual).await?));
         }
         if let Some(view) = self.request_read_view() {
             let handle = active_range_handle_in_view(self, view, &identity, direction).await?;
-            return crate::index_lifecycle::secondary::OrderedRangeCursor::open(
+            return Ok(crate::index_lifecycle::secondary::OrderedRangeCursor::open(
                 view, handle, query, iteration,
             )
-            .await;
+            .await?
+            .with_residual(residual_in_view(self, view, residual).await?));
         }
         outside_request_view!(
             relaxed: {
@@ -60,25 +63,27 @@ impl<'db> ExecutionContext<'db> {
                         let handle =
                             active_range_handle_in_view(self, reader.as_ref(), &identity, direction)
                                 .await?;
-                        crate::index_lifecycle::secondary::OrderedRangeCursor::open(
+                        Ok(crate::index_lifecycle::secondary::OrderedRangeCursor::open(
                             reader.as_ref(),
                             handle,
                             query,
                             iteration,
                         )
-                        .await
+                        .await?
+                        .with_residual(residual_in_view(self, reader.as_ref(), residual).await?))
                     }
                     HelixStorage::Writer(writer) => {
                         let handle =
                             active_range_handle_in_view(self, writer.db(), &identity, direction)
                                 .await?;
-                        crate::index_lifecycle::secondary::OrderedRangeCursor::open(
+                        Ok(crate::index_lifecycle::secondary::OrderedRangeCursor::open(
                             writer.db(),
                             handle,
                             query,
                             iteration,
                         )
-                        .await
+                        .await?
+                        .with_residual(residual_in_view(self, writer.db(), residual).await?))
                     }
                 }
             },
@@ -224,7 +229,7 @@ impl<'db> ExecutionContext<'db> {
         range: &ir::IndexRange,
         iteration: ir::RangeScanIteration,
         membership: &[&roaring::RoaringTreemap],
-        residual: &[crate::index_lifecycle::secondary::ResidualRange],
+        residual: &[super::OrderedResidual],
         limit: Option<properties::PositiveUsize>,
     ) -> Result<Vec<u64>> {
         self.check_execution_deadline()?;
@@ -329,7 +334,7 @@ impl<'db> ExecutionContext<'db> {
 ///
 /// Direction remains part of the validated definition carried by the Active
 /// handle and is checked against the planner request before physical I/O.
-fn secondary_range_identity(
+pub(in crate::execution::interpreter) fn secondary_range_identity(
     element_kind: crate::index_lifecycle::IndexElementKind,
     label: &str,
     property: &str,
@@ -354,15 +359,38 @@ async fn scan_managed_range_in_view(
     requested_direction: StorageRangeIndexDirection,
     iteration: ir::RangeScanIteration,
     membership: &[&roaring::RoaringTreemap],
-    residual: &[crate::index_lifecycle::secondary::ResidualRange],
+    residual: &[super::OrderedResidual],
     limit: Option<usize>,
 ) -> Result<Vec<u64>> {
     let active =
         active_range_handle_in_view(context, reader, identity, requested_direction).await?;
+    let residual = residual_in_view(context, reader, residual).await?;
     crate::index_lifecycle::secondary::scan_active_range_generation_ordered(
-        reader, &active, query, iteration, limit, membership, residual, context,
+        reader, &active, query, iteration, limit, membership, &residual, context,
     )
     .await
+}
+
+/// The checks of `residual`, each raced one on its index's Active handle in
+/// `reader`, the view the driver scan reads.
+async fn residual_in_view(
+    context: &ExecutionContext<'_>,
+    reader: &(impl DbReadOps + Send + Sync),
+    residual: &[super::OrderedResidual],
+) -> Result<Vec<crate::index_lifecycle::secondary::ResidualRange>> {
+    use futures::{StreamExt, TryStreamExt};
+    futures::stream::iter(residual)
+        .then(|residual| async move {
+            let Some(identity) = &residual.raced else {
+                return Ok(residual.range.clone());
+            };
+            residual.range.clone().raced(
+                active_range_handle_in_view(context, reader, identity, residual.range.direction())
+                    .await?,
+            )
+        })
+        .try_collect()
+        .await
 }
 
 async fn active_range_handle_in_view(
@@ -506,6 +534,9 @@ fn storage_range_direction(
 impl crate::index_lifecycle::secondary::ExactRangeScanProgress for ExecutionContext<'_> {
     fn checkpoint(&self) -> Result<()> {
         self.check_execution_deadline()
+    }
+    fn budget(&self) -> Option<&crate::query_resources::Budget> {
+        self.row_memory.as_ref()
     }
     // A Cypher request reports each index entry as a scanned row and each
     // authoritative verification as a point read.
