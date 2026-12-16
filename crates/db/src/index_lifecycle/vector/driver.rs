@@ -54,7 +54,7 @@ use crate::encoding::v2::values::{
 };
 use crate::error::{HelixDbError, Result};
 use crate::search::vector::{
-    self, Distance, MeasuredVectorTransaction, PlannedVectorMutation,
+    self, shrink_off_executor, Distance, MeasuredVectorTransaction, PlannedVectorMutation,
     ValidatedVectorBuildGenerationHandle, ValidatedVectorCleanupAuthority,
     ValidatedVectorGenerationHandle, VectorBuildSession, VectorBuildSessionStats,
     VectorCleanupFrom, VectorCleanupRow, VectorIndex, VectorIndexConfig, VectorWriteMeasurement,
@@ -626,7 +626,9 @@ impl<D: Distance> CheckedOutSession<D> {
     /// Call between entities, with every dirty row flushed.
     #[cfg(test)]
     async fn rebind(&mut self) {
-        rebind_session(&mut self.session, &mut self.bound, &self.lease).await;
+        self.session
+            .rebind(&mut self.bound, self.lease.share())
+            .await;
     }
 
     /// Offers the session for retention at `checkpoint`, keeping its lease
@@ -659,51 +661,6 @@ impl<D: Distance> core::ops::Deref for CheckedOutSession<D> {
 impl<D: Distance> core::ops::DerefMut for CheckedOutSession<D> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.session
-    }
-}
-
-/// Binds `session`, bound to `bound`, to the latest share of `lease`.
-///
-/// Call between entities, with every dirty row flushed. When the share fell
-/// below what the session holds, the session shrinks on the blocking pool.
-/// One that cannot shrink is replaced by a fresh session, which plans alike
-/// because the planning transaction holds every flushed row.
-async fn rebind_session<D: Distance>(
-    session: &mut VectorBuildSession<D>,
-    bound: &mut NonZeroU64,
-    lease: &SessionLease,
-) {
-    let share = lease.share();
-    if share == *bound {
-        return;
-    }
-    let fell = share < *bound;
-    *bound = share;
-    session.set_max_retained_bytes(share);
-    if !fell || !session.exceeds_limits() {
-        return;
-    }
-    let retained = core::mem::replace(session, VectorBuildSession::new(share));
-    *session = shrink_off_executor(retained, |session| session.shrink_to(usize::MAX))
-        .await
-        .unwrap_or_else(|| VectorBuildSession::new(share));
-}
-
-/// Runs `shrink` on `session` on the blocking pool.
-///
-/// Returns `None` when the session could not shrink or runtime shutdown
-/// cancelled the shrink; the session was then dropped on the blocking pool.
-async fn shrink_off_executor<S: Send + 'static>(
-    mut session: S,
-    shrink: impl FnOnce(&mut S) -> Result<()> + Send + 'static,
-) -> Option<S> {
-    let shrunk = tokio::task::spawn_blocking(move || shrink(&mut session).map(|()| session)).await;
-    match shrunk {
-        Ok(shrunk) => shrunk.ok(),
-        Err(error) => match error.try_into_panic() {
-            Ok(panic) => std::panic::resume_unwind(panic),
-            Err(_) => None,
-        },
     }
 }
 
@@ -3989,7 +3946,7 @@ pub(super) async fn plan_and_apply<D: Distance>(
     )
     .await?;
     let mut flushed = staging.flush(&planning_write)?;
-    rebind_session(flushed.session(), bound, lease).await;
+    flushed.rebind(bound, lease.share()).await;
     let settled = flushed.enforce_limits(&planning_write)?;
     let reclaimed = match target.owner {
         VectorPlanOwner::Build { .. } => Vec::new(),

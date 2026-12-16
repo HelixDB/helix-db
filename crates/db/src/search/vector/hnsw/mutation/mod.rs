@@ -3614,6 +3614,24 @@ fn free_in_background(state: impl Send + 'static, bytes: usize) {
         .spawn(move || drop(state));
 }
 
+/// Runs `shrink` on `session` on the blocking pool.
+///
+/// Returns `None` when the session could not shrink or runtime shutdown
+/// cancelled the shrink; the session was then dropped on the blocking pool.
+pub(crate) async fn shrink_off_executor<S: Send + 'static>(
+    mut session: S,
+    shrink: impl FnOnce(&mut S) -> Result<(), HelixDbError> + Send + 'static,
+) -> Option<S> {
+    let shrunk = tokio::task::spawn_blocking(move || shrink(&mut session).map(|()| session)).await;
+    match shrunk {
+        Ok(shrunk) => shrunk.ok(),
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => None,
+        },
+    }
+}
+
 /// Cache state one planned entity changed inside one generation namespace.
 #[derive(Debug, Default)]
 struct EntityCacheChanges {
@@ -4147,6 +4165,29 @@ impl<D: Distance> VectorBuildSession<D> {
         self.evict_until(max_bytes.min(self.max_payload_bytes), None)
     }
 
+    /// Binds the session, bound to `bound`, to its latest budget `share`.
+    ///
+    /// Call between entities, with every dirty row flushed; within an entity,
+    /// [`FlushedEntity::rebind`] is the only way. When the share fell below
+    /// what the session holds, the session shrinks on the blocking pool. One
+    /// that cannot shrink is replaced by a fresh session, which plans alike
+    /// because the planning transaction holds every flushed row.
+    pub(crate) async fn rebind(&mut self, bound: &mut NonZeroU64, share: NonZeroU64) {
+        if share == *bound {
+            return;
+        }
+        let fell = share < *bound;
+        *bound = share;
+        self.set_max_retained_bytes(share);
+        if !fell || !self.exceeds_limits() {
+            return;
+        }
+        let retained = core::mem::replace(self, Self::new(share));
+        *self = shrink_off_executor(retained, |session| session.shrink_to(usize::MAX))
+            .await
+            .unwrap_or_else(|| Self::new(share));
+    }
+
     /// Returns whether the byte budget or any class cap is exceeded.
     ///
     /// Exactly then does the next [`Self::enforce_limits`] or
@@ -4483,10 +4524,14 @@ pub(crate) struct FlushedEntity<'s, D: Distance> {
 }
 
 impl<'s, D: Distance> FlushedEntity<'s, D> {
-    /// Returns the flushed session, for a lifecycle driver to rebind to its
-    /// latest budget share or replace before the limits are enforced.
-    pub(crate) fn session(&mut self) -> &mut VectorBuildSession<D> {
-        self.session
+    /// Binds the flushed session, bound to `bound`, to its latest budget
+    /// `share` before the limits are enforced
+    /// ([`VectorBuildSession::rebind`]).
+    ///
+    /// The session is never handed out, so no other entity can begin while
+    /// this one is unsettled.
+    pub(crate) async fn rebind(&mut self, bound: &mut NonZeroU64, share: NonZeroU64) {
+        self.session.rebind(bound, share).await;
     }
 
     /// Enforces the session's class counts and retained-byte ceiling
