@@ -33,6 +33,8 @@ use slatedb::object_store::memory::InMemory;
 mod arithmetic;
 #[path = "production_contracts/grep.rs"]
 mod grep;
+#[path = "production_contracts/id_tie_pages.rs"]
+mod id_tie_pages;
 #[path = "production_contracts/matches.rs"]
 mod matches;
 #[path = "production_contracts/pull_paths.rs"]

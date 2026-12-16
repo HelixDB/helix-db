@@ -17,7 +17,9 @@ pub(in crate::rules) fn access_order_satisfaction(
     {
         return AccessOrderSatisfaction::Satisfied(order.access().clone());
     }
-    let [required] = order.ordering().as_ref() else {
+    // Range rows tie-break by ascending element ID in either iteration, so
+    // `[p]` and `[p, $id asc]` share one range driver.
+    let Some(required) = order.ordering().lead_with_ascending_id_ties() else {
         return AccessOrderSatisfaction::NotSatisfied;
     };
     let access = match order.access() {
