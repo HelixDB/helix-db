@@ -174,21 +174,34 @@ fn repeats_read_by_row_consumers_keep_every_walk() {
 
 #[test]
 fn repeats_with_frontier_bodies_keep_every_walk_under_dedup() {
+    let walks = |body| users().repeat(RepeatConfig::new(body).times(3)).dedup();
+    // The captures are read after the dedup: planning may drop a capture
+    // nothing reads, and an observable capture is what makes the body a
+    // frontier body.
     let cases = [
-        ("limit", sub().out(Some("FOLLOWS")).limit(2usize)),
-        ("dedup", sub().out(Some("FOLLOWS")).dedup()),
-        ("simple_path", sub().out(Some("FOLLOWS")).simple_path()),
+        ("limit", walks(sub().out(Some("FOLLOWS")).limit(2usize))),
+        ("dedup", walks(sub().out(Some("FOLLOWS")).dedup())),
+        (
+            "simple_path",
+            walks(sub().out(Some("FOLLOWS")).simple_path()),
+        ),
         (
             "order",
-            sub().out(Some("FOLLOWS")).order_by("username", Order::Asc),
+            walks(sub().out(Some("FOLLOWS")).order_by("username", Order::Asc)),
         ),
-        ("as", sub().out(Some("FOLLOWS")).as_("seen")),
-        ("store", sub().out(Some("FOLLOWS")).store("seen")),
-        ("no_expansion", sub().has("active", true)),
+        (
+            "as",
+            walks(sub().out(Some("FOLLOWS")).as_("seen")).select("seen"),
+        ),
+        (
+            "store",
+            walks(sub().out(Some("FOLLOWS")).store("seen")).select("seen"),
+        ),
+        ("no_expansion", walks(sub().has("active", true))),
     ];
 
-    for (name, body) in cases {
-        let plan = planned(users().repeat(RepeatConfig::new(body).times(3)).dedup());
+    for (name, traversal) in cases {
+        let plan = planned(traversal);
         let repeat = repeat(&plan);
         assert_eq!(
             RepeatBodyShape::of(&repeat.body),
