@@ -71,6 +71,8 @@ mod early_termination_tests;
 mod id_point_read_tests;
 mod mutation;
 mod pull;
+#[cfg(test)]
+mod range_window_tests;
 pub(crate) mod read_view;
 mod reserved;
 mod row_mode;

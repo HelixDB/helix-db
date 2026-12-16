@@ -22,6 +22,7 @@ mod terminal_roots;
 
 mod order_through_dedup;
 mod ordered_range;
+mod same_key_ranges;
 mod selective_equality;
 mod unique_driver;
 mod unique_edge_driver;
