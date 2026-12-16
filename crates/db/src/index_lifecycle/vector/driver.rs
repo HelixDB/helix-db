@@ -5338,6 +5338,141 @@ mod tests {
         assert_eq!(counters.output_bytes, 24);
     }
 
+    /// Returns every row under `prefix` that `transaction` sees, as
+    /// `key.len() + value.len()` per row.
+    async fn staged_row_bytes(transaction: &DbTransaction, prefix: Bytes) -> Vec<u64> {
+        let mut rows = transaction.scan_prefix(prefix, ..).await.unwrap();
+        let mut bytes = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            bytes.push(row.key.len().saturating_add(row.value.len()) as u64);
+        }
+        bytes
+    }
+
+    /// Admission counts the lifecycle rows an entity stages beside its vector
+    /// writes, and the operation's persisted counters add them up. Pins the
+    /// counts of each transition against literals and against the rows
+    /// staging them writes: an applied-state put, a new tenant mapping with
+    /// its physical-ID watermark, and a reclaimed mapping's delete.
+    #[tokio::test]
+    async fn lifecycle_write_measurement_counts_the_rows_it_stages() {
+        let scope = DataScope::LegacyUnscoped;
+        let db = test_db("vector-lifecycle-write-measurement").await;
+        let definition = definition(Some("account_id"));
+        let (build_id, index_id, generation) = create_build(&db, scope, &definition, 10).await;
+        let operation = read_operation(&db, scope, build_id).await;
+        let record = read_index(&db, scope, &definition).await;
+        let target = VectorPlanTarget::build(scope, &operation, &record).unwrap();
+        let partition = TextPartition::try_tenant_value(Bytes::from_static(b"acme")).unwrap();
+        let tenant = VectorTenantPartition::try_from_partition(partition.clone()).unwrap();
+        let entity_id = IndexEntityId::new(7);
+        let kind = IndexElementKind::Node;
+
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+        let physical_index_id =
+            crate::index_lifecycle::repository::peek_vector_physical_id(&transaction)
+                .await
+                .unwrap();
+        let handle = target
+            .physical::<vector::distance::Euclidean>(physical_index_id)
+            .unwrap();
+        let measure =
+            |applied: AppliedStateTransition<'_>,
+             new_mapping: Option<(&TextPartition, VectorPhysicalIndexId)>,
+             reclaimed: &[(VectorTenantPartition, ValidatedVectorGenerationHandle)]| {
+                lifecycle_write_measurement(
+                    &target,
+                    kind,
+                    entity_id,
+                    applied,
+                    new_mapping,
+                    reclaimed,
+                )
+                .unwrap()
+            };
+        assert_eq!(measure(AppliedStateTransition::Absent, None, &[]), (0, 0));
+        let applied_key_bytes = 27_u64;
+        assert_eq!(
+            measure(AppliedStateTransition::Delete, None, &[]),
+            (1, applied_key_bytes)
+        );
+        let applied_put = measure(AppliedStateTransition::Put(&partition), None, &[]);
+        let new_mapping = measure(
+            AppliedStateTransition::Absent,
+            Some((&partition, physical_index_id)),
+            &[],
+        );
+        let reclaimed_tenant = [(tenant.clone(), handle)];
+        let reclaimed = measure(AppliedStateTransition::Absent, None, &reclaimed_tenant);
+        assert_eq!(applied_put, (1, 65));
+        assert_eq!(new_mapping, (2, 113));
+        assert_eq!(reclaimed, (1, 50));
+        assert_eq!(
+            measure(
+                AppliedStateTransition::Put(&partition),
+                Some((&partition, physical_index_id)),
+                &reclaimed_tenant,
+            ),
+            (4, applied_put.1 + new_mapping.1 + reclaimed.1)
+        );
+
+        stage_applied(
+            &transaction,
+            scope,
+            &operation,
+            kind,
+            entity_id,
+            Some(partition.clone()),
+        )
+        .unwrap();
+        let applied_prefix =
+            generation_prefix(scope, RecordKind::AppliedState, index_id, generation);
+        assert_eq!(
+            staged_row_bytes(&transaction, applied_prefix.clone()).await,
+            vec![applied_put.1]
+        );
+        let watermark_key = IndexKey::Global {
+            kind: GlobalKey::VectorPhysicalIdWatermark,
+        }
+        .to_bytes();
+        let allocated = crate::index_lifecycle::repository::stage_vector_partition_mapping(
+            &transaction,
+            scope,
+            index_id,
+            generation,
+            VectorPhysicalLayout::Partitioned,
+            &tenant,
+        )
+        .await
+        .unwrap();
+        assert_eq!(allocated, physical_index_id);
+        let mapping_prefix = generation_prefix(
+            scope,
+            RecordKind::VectorPartitionMapping,
+            index_id,
+            generation,
+        );
+        let mapping_rows = staged_row_bytes(&transaction, mapping_prefix.clone()).await;
+        let watermark = transaction.get(&watermark_key).await.unwrap().unwrap();
+        assert_eq!(
+            mapping_rows.iter().sum::<u64>() + (watermark_key.len() + watermark.len()) as u64,
+            new_mapping.1
+        );
+        let mut mapping = transaction.scan_prefix(mapping_prefix, ..).await.unwrap();
+        let mapping_key = mapping.next().await.unwrap().unwrap().key;
+        assert_eq!(mapping_key.len() as u64, reclaimed.1);
+        let applied_key = transaction
+            .scan_prefix(applied_prefix, ..)
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .key;
+        assert_eq!(applied_key.len() as u64, applied_key_bytes);
+    }
+
     /// A build reads only its label's rows: among 3,000 rows of another
     /// label, an empty label finishes its scan in one step, and ten rows of
     /// the label take one step, which indexes those ten and no other row.
