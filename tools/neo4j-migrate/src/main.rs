@@ -350,8 +350,10 @@ async fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
             // Mirrored builds still running at cutover finish first (one
             // blocked by source data is aborted): a building index cannot
             // be dropped, and the app should not meet a blocked build.
-            let Some(state) = migrate::cutover_state(&sink, &conn.state_key).await? else {
-                tracing::info!("mirroring was deliberately disabled; skipping index finalization");
+            let Some(state) =
+                migrate::prepare_cutover(&sink, &conn.state_key, index_wait_timeout).await?
+            else {
+                tracing::info!("skipping uniqueness conversion because mirroring is disabled");
                 return Ok(ExitCode::SUCCESS);
             };
             let schema = source().await?.discover().await?;

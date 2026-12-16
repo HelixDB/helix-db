@@ -347,6 +347,9 @@ pub struct Builds {
     tracked: Vec<Tracked>,
     // A crash can leave only the intent, without the create receipts.
     planned: Vec<IndexSpec>,
+    // Preserve the part of an interrupted plan an older server couldn't
+    // resolve even when mirroring is disabled.
+    unresolved: Vec<IndexSpec>,
 }
 
 impl Builds {
@@ -357,6 +360,11 @@ impl Builds {
                 planned: specs.clone(),
                 ..Self::default()
             },
+            IndexMirror::DisabledWithBuilds { builds, unresolved } => Self {
+                tracked: builds.iter().cloned().map(Tracked::new).collect(),
+                unresolved: unresolved.clone(),
+                ..Self::default()
+            },
             IndexMirror::Started { builds } => Self {
                 tracked: builds.iter().cloned().map(Tracked::new).collect(),
                 ..Self::default()
@@ -364,11 +372,38 @@ impl Builds {
         }
     }
 
+    fn pending(&self) -> impl Iterator<Item = &MirroredBuild> {
+        self.tracked
+            .iter()
+            .filter(|t| matches!(t.status, Status::Pending(_)))
+            .map(|t| &t.build)
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending().next().is_some()
+    }
+
+    /// Skip new creates without losing the IDs of running builds, including
+    /// those with an unconfirmed abort or temporarily unavailable status.
+    pub(crate) fn disabled_checkpoint(&self) -> IndexMirror {
+        let builds: Vec<_> = self.pending().cloned().collect();
+        if builds.is_empty() && self.unresolved.is_empty() {
+            IndexMirror::Disabled
+        } else {
+            IndexMirror::DisabledWithBuilds {
+                builds,
+                unresolved: self.unresolved.clone(),
+            }
+        }
+    }
+
     /// An interrupted plan can contain both submitted and unsubmitted
     /// definitions. Only read here. In particular, a new definition may
     /// now occupy the same label and property as a superseded one.
     async fn recover_receipts(&mut self, sink: &Sink, deadline: Instant) -> anyhow::Result<()> {
-        for index in &self.planned {
+        let deferred = std::mem::take(&mut self.unresolved);
+        let mut specs = self.planned.iter().chain(&deferred);
+        while let Some(index) = specs.next() {
             match lookup_build(sink, index, deadline).await? {
                 BuildLookup::Retained(operation_id) => {
                     self.tracked.push(Tracked::new(MirroredBuild {
@@ -378,9 +413,11 @@ impl Builds {
                 }
                 BuildLookup::Missing | BuildLookup::Expired => {}
                 BuildLookup::Unsupported => {
+                    self.unresolved.push(index.clone());
+                    self.unresolved.extend(specs.cloned());
                     tracing::warn!(
                         "upgrade Helix to recover interrupted builds by definition. \
-                         Resuming with current Neo4j definitions only."
+                         Builds without operation IDs cannot be monitored."
                     );
                     break;
                 }
@@ -475,11 +512,7 @@ impl Builds {
     }
 
     async fn watch(&mut self, sink: &Sink, every: Duration) {
-        while self
-            .tracked
-            .iter()
-            .any(|b| matches!(b.status, Status::Pending(_)))
-        {
+        while self.has_pending() {
             tokio::time::sleep(every).await;
             self.poll(sink).await;
         }
@@ -538,9 +571,7 @@ impl Builds {
     /// constraint may already have been upgraded by a previous finalize.
     pub(crate) fn retry_specs(&self, indexes: &[SourceIndex]) -> Vec<IndexSpec> {
         assert!(
-            self.tracked
-                .iter()
-                .all(|b| !matches!(b.status, Status::Pending(_))),
+            !self.has_pending(),
             "wait for old builds to settle before planning retries"
         );
         indexes

@@ -39,14 +39,20 @@ enum IndexAction {
 impl IndexMode {
     fn after_catch_up(self, mirror: &IndexMirror) -> IndexAction {
         match (self, mirror) {
-            (Self::Skip, IndexMirror::Pending | IndexMirror::Starting { .. }) => {
-                IndexAction::Disable
-            }
+            (
+                Self::Skip,
+                IndexMirror::Pending
+                | IndexMirror::Starting { .. }
+                | IndexMirror::DisabledWithBuilds { .. },
+            ) => IndexAction::Disable,
             (Self::Skip, IndexMirror::Disabled | IndexMirror::Started { .. })
             | (Self::Mirror, IndexMirror::Started { .. }) => IndexAction::Watch,
-            (Self::Mirror | Self::Retry, IndexMirror::Pending | IndexMirror::Disabled) => {
-                IndexAction::Start
-            }
+            (
+                Self::Mirror | Self::Retry,
+                IndexMirror::Pending
+                | IndexMirror::Disabled
+                | IndexMirror::DisabledWithBuilds { .. },
+            ) => IndexAction::Start,
             (Self::Mirror | Self::Retry, IndexMirror::Starting { .. })
             | (Self::Retry, IndexMirror::Started { .. }) => IndexAction::Reconcile,
         }
@@ -104,9 +110,13 @@ pub async fn load_state(
     )))
 }
 
-/// Only an explicit opt-out recorded after catch-up can skip cutover
-/// checks. Old pending checkpoints must resume to establish that intent.
-pub async fn cutover_state(sink: &Sink, key: &str) -> anyhow::Result<Option<MigrationState>> {
+/// Only a post-catch-up opt-out can skip uniqueness conversion. Even then,
+/// settle any builds handed off by `run --follow` before switching writers.
+pub async fn prepare_cutover(
+    sink: &Sink,
+    key: &str,
+    budget: Duration,
+) -> anyhow::Result<Option<MigrationState>> {
     let Some((state, _)) = load_state(sink, key).await? else {
         return Err(BuildError::Incomplete(format!(
             "No checkpoint for `{key}`. Check --state-key and finish `run` first."
@@ -116,6 +126,12 @@ pub async fn cutover_state(sink: &Sink, key: &str) -> anyhow::Result<Option<Migr
     match (&state.phase, &state.indexes) {
         (Phase::Cdc, IndexMirror::Started { .. }) => Ok(Some(state)),
         (Phase::Cdc, IndexMirror::Disabled) => Ok(None),
+        (Phase::Cdc, IndexMirror::DisabledWithBuilds { .. }) => {
+            let mut builds = indexes::Builds::new(&state.indexes);
+            let remaining = builds.reattach(sink, budget).await?;
+            builds.wait(sink, remaining, indexes::WATCH_EVERY).await?;
+            Ok(None)
+        }
         _ => Err(BuildError::Incomplete(format!(
             "Checkpoint `{key}` has not finished mirroring. Resume `run` first. \
              Use --no-mirror-indexes only if deliberately skipping indexes."
@@ -147,6 +163,17 @@ async fn save(
     .await
     .context("writing checkpoint")?;
     Ok(())
+}
+
+/// Keep watching work that already reached Helix, without moving the CDC cursor.
+pub(crate) async fn disable_mirroring(
+    sink: &Sink,
+    fence: &Fence,
+    state: &mut MigrationState,
+    builds: &indexes::Builds,
+) -> anyhow::Result<()> {
+    state.indexes = builds.disabled_checkpoint();
+    save(sink, fence, state, None).await
 }
 
 /// Persist the new plan before issuing DDL. Only replace it with receipts
@@ -407,8 +434,10 @@ async fn run_leased(
     };
     // Recover existing receipts and unblock replay, but never submit
     // creates here. A definition conflict must not starve the CDC cursor.
-    if matches!(state.indexes, IndexMirror::Starting { .. })
-        || matches!(state.capture, ChangeCapture::Cdc { .. })
+    if matches!(
+        state.indexes,
+        IndexMirror::Starting { .. } | IndexMirror::DisabledWithBuilds { .. }
+    ) || matches!(state.capture, ChangeCapture::Cdc { .. })
     {
         let mut stopping = stop.clone();
         budget = tokio::select! {
@@ -440,17 +469,17 @@ async fn run_leased(
     match action {
         IndexAction::Watch => {}
         IndexAction::Disable => {
-            state.indexes = IndexMirror::Disabled;
-            save(sink, fence, &state, None).await?;
+            disable_mirroring(sink, fence, &mut state, &builds).await?;
             tracing::warn!(
                 "skipping index creation and uniqueness conversion. A plain `run` enables them again."
             );
         }
         IndexAction::Start | IndexAction::Reconcile => {
             set_phase("mirror-indexes");
-            if action == IndexAction::Reconcile {
-                // A queued/running operation might still be abort cleanup.
-                // Continue tailing while it settles. Charge only the wait itself.
+            // A fresh plan must not replace receipts for running builds
+            // or aborts, even when re-enabling mirroring after an opt-out.
+            if builds.has_pending() {
+                // Continue tailing while they settle. Charge only the wait itself.
                 let settle = async {
                     let started = Instant::now();
                     let mut stopping = stop.clone();
@@ -500,7 +529,9 @@ async fn run_leased(
                 };
                 if matches!(
                     state.indexes,
-                    IndexMirror::Disabled | IndexMirror::Starting { .. }
+                    IndexMirror::Disabled
+                        | IndexMirror::DisabledWithBuilds { .. }
+                        | IndexMirror::Starting { .. }
                 ) {
                     builds
                         .preserve_conversions(sink, &schema.indexes, &mut specs, deadline)
@@ -580,6 +611,10 @@ mod tests {
 
         let interrupted = IndexMirror::Starting { specs: Vec::new() };
         let tracked = IndexMirror::Started { builds: Vec::new() };
+        let draining = IndexMirror::DisabledWithBuilds {
+            builds: Vec::new(),
+            unresolved: Vec::new(),
+        };
         for mode in [Mirror, Retry] {
             assert_eq!(
                 mode.after_catch_up(&IndexMirror::Pending),
@@ -589,6 +624,7 @@ mod tests {
                 mode.after_catch_up(&IndexMirror::Disabled),
                 IndexAction::Start
             );
+            assert_eq!(mode.after_catch_up(&draining), IndexAction::Start);
             assert_eq!(mode.after_catch_up(&interrupted), IndexAction::Reconcile);
         }
         assert_eq!(
@@ -596,6 +632,7 @@ mod tests {
             IndexAction::Disable
         );
         assert_eq!(Skip.after_catch_up(&interrupted), IndexAction::Disable);
+        assert_eq!(Skip.after_catch_up(&draining), IndexAction::Disable);
         assert_eq!(
             Skip.after_catch_up(&IndexMirror::Disabled),
             IndexAction::Watch

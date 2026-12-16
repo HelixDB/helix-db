@@ -132,6 +132,15 @@ pub enum IndexMirror {
     Pending,
     /// Catch-up finished with an explicit --no-mirror-indexes.
     Disabled,
+    /// Mirroring is disabled, but these submitted operations still need a
+    /// watcher. A blocked build can fill its write queue and stall CDC.
+    DisabledWithBuilds {
+        builds: Vec<MirroredBuild>,
+        /// Older targets cannot look up a build by definition. Retry just
+        /// those lookups on resume, without submitting any creates.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unresolved: Vec<IndexSpec>,
+    },
     /// Durable intent written before any create. Recover existing receipts
     /// by exact definition, then reconcile with Neo4j after catch-up.
     Starting { specs: Vec<IndexSpec> },
