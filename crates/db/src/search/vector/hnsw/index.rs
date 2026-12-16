@@ -2235,6 +2235,27 @@ mod tests {
         assert_eq!(measured.measurement().unwrap().encoded_bytes(), 0);
     }
 
+    /// A handle no test seeded derives each search's seed from the query's
+    /// SimHash, the entry point and the beam width, as shipped.
+    #[test]
+    fn unseeded_handles_derive_every_search_seed_from_the_query() {
+        let index = test_support::index::<Cosine>("query_derived_search_seed", 2);
+        for (bits, entry_point, ef) in [
+            (0x0123_4567_89AB_CDEF_u64, 42_u64, 128_usize),
+            (1, 2, 3),
+            (u64::MAX, u64::MAX, usize::MAX),
+        ] {
+            let simhash = SimHash::from_bits(bits);
+            let seed = bits ^ entry_point.rotate_left(17) ^ (ef as u64).rotate_left(7);
+            let mut actual = index.start_search_randomness(&simhash, entry_point, ef);
+            let mut expected = super::super::randomness::SearchSession::seeded(seed);
+            for _ in 0..64 {
+                assert_eq!(actual.should_sample(0.37), expected.should_sample(0.37));
+                assert_eq!(actual.choose_index(11), expected.choose_index(11));
+            }
+        }
+    }
+
     #[test]
     fn test_fixed_search_seed_replays_independently_of_query_inputs() {
         let index = test_support::index::<Cosine>("fixed_search_seed", 2).with_search_seed(7);
