@@ -457,13 +457,17 @@ async fn run_neighbor_write_contracts(db: &Db) {
     assert_eq!(
         index
             .search_layer_greedy_for_mutation(
-                &measured,
-                &item,
+                &mut MutationContext {
+                    txn: &measured,
+                    cache: &mut mutation_cache,
+                    scratch: &mut MutationScratch::default()
+                },
+                InsertQuery {
+                    node_id: 600,
+                    item: &item
+                },
                 999_999,
-                0,
-                600,
-                &mut mutation_cache,
-                &mut MutationScratch::default(),
+                0
             )
             .await
             .unwrap(),
@@ -871,13 +875,15 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut corrupt = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
     assert!(index
         .select_neighbors_heuristic(
-            &txn,
+            &mut MutationContext {
+                txn: &MeasuredVectorTransaction::new(&txn),
+                cache: &mut corrupt,
+                scratch: &mut MutationScratch::default()
+            },
             &Item::<Cosine>::new(vec![1.0, 0.0, 0.0]),
             &[Candidate::try_new(996, 0.5).unwrap()],
             2,
-            0,
-            &mut corrupt,
-            &mut MutationScratch::default(),
+            0
         )
         .await
         .is_err());
@@ -895,41 +901,51 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut cache = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
     let layer0 = index
         .search_layer_beam(
-            &measured,
-            &query,
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut cache,
+                scratch: &mut MutationScratch::default(),
+            },
+            InsertQuery {
+                node_id: 999,
+                item: &query,
+            },
             &[entry],
             0,
             4,
-            999,
-            &mut cache,
-            &mut MutationScratch::default(),
         )
         .await
         .unwrap();
     assert!(!layer0.is_empty());
     assert!(!index
         .select_neighbors_heuristic(
-            &txn,
+            &mut MutationContext {
+                txn: &MeasuredVectorTransaction::new(&txn),
+                cache: &mut cache,
+                scratch: &mut MutationScratch::default()
+            },
             &query,
             &layer0,
             2,
-            0,
-            &mut cache,
-            &mut MutationScratch::default()
+            0
         )
         .await
         .unwrap()
         .is_empty());
     assert!(!index
         .search_layer_beam(
-            &measured,
-            &query,
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut cache,
+                scratch: &mut MutationScratch::default()
+            },
+            InsertQuery {
+                node_id: 999,
+                item: &query
+            },
             &[entry],
             1,
-            4,
-            999,
-            &mut cache,
-            &mut MutationScratch::default()
+            4
         )
         .await
         .unwrap()
@@ -971,14 +987,18 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut empty_cache = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
     assert!(empty
         .search_layer_beam(
-            &measured,
-            &query,
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut empty_cache,
+                scratch: &mut MutationScratch::default()
+            },
+            InsertQuery {
+                node_id: 1,
+                item: &query
+            },
             &[999],
             0,
-            4,
-            1,
-            &mut empty_cache,
-            &mut MutationScratch::default()
+            4
         )
         .await
         .unwrap()
@@ -987,13 +1007,15 @@ async fn run_graph_delete_contracts(db: &Db) {
     let missing_candidate = [Candidate::try_new(999, 0.5).unwrap()];
     assert!(index
         .select_neighbors_heuristic(
-            &txn,
+            &mut MutationContext {
+                txn: &MeasuredVectorTransaction::new(&txn),
+                cache: &mut cache,
+                scratch: &mut MutationScratch::default()
+            },
             &query,
             &missing_candidate,
             2,
-            0,
-            &mut cache,
-            &mut MutationScratch::default(),
+            0
         )
         .await
         .unwrap()
@@ -1011,14 +1033,18 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut missing_destination = session.take_cache(&identity, 4, 2).unwrap();
     index
         .add_bidirectional_link(
-            &measured,
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut missing_destination,
+                scratch: &mut MutationScratch::default(),
+            },
             0,
-            1,
+            InsertQuery {
+                node_id: 1,
+                item: &from_item,
+            },
             997,
-            &from_item,
             2,
-            &mut missing_destination,
-            &mut MutationScratch::default(),
         )
         .await
         .unwrap();
@@ -1032,14 +1058,18 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut existing_link = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
     index
         .add_bidirectional_link(
-            &measured,
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut existing_link,
+                scratch: &mut MutationScratch::default(),
+            },
             0,
-            1,
+            InsertQuery {
+                node_id: 1,
+                item: &from_item,
+            },
             998,
-            &from_item,
             2,
-            &mut existing_link,
-            &mut MutationScratch::default(),
         )
         .await
         .unwrap();
@@ -1048,14 +1078,18 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut pruned_link = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
     index
         .add_bidirectional_link(
-            &measured,
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut pruned_link,
+                scratch: &mut MutationScratch::default(),
+            },
             0,
-            1,
+            InsertQuery {
+                node_id: 1,
+                item: &from_item,
+            },
             2,
-            &from_item,
             2,
-            &mut pruned_link,
-            &mut MutationScratch::default(),
         )
         .await
         .unwrap();
@@ -1090,26 +1124,30 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut empty_delete = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
     assert!(index
         .delete_from_layer(
-            &measured,
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut empty_delete,
+                scratch: &mut MutationScratch::default()
+            },
             995,
             0,
             4,
-            &[],
-            &mut empty_delete,
-            &mut MutationScratch::default()
+            &[]
         )
         .await
         .unwrap()
         .is_empty());
     assert!(index
         .delete_from_layer(
-            &measured,
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut empty_delete,
+                scratch: &mut MutationScratch::default()
+            },
             994,
             0,
             4,
-            &[993],
-            &mut empty_delete,
-            &mut MutationScratch::default()
+            &[993]
         )
         .await
         .unwrap()

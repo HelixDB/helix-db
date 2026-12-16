@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use parking_lot::{Mutex, MutexGuard, RwLock};
 
 use super::index::VectorIndex;
-use super::mutation::MutationDegreeLimits;
+use super::mutation::{validated_insert_vector, InsertDescent, MutationDegreeLimits};
 use crate::encoding::NodeId;
 use crate::error::HelixDbError;
 use crate::search::vector::distance::Distance;
@@ -55,8 +55,7 @@ use crate::search::vector::item::Item;
 use crate::search::vector::storage::VectorWriteRows;
 use crate::search::vector::unaligned_vector::UnalignedVector;
 use crate::search::vector::{
-    encode_item, DistanceScore, MeasuredVectorTransaction, ValidatedMetricVector, VectorDimension,
-    VectorIndexConfig, VectorIndexMetadata,
+    encode_item, DistanceScore, MeasuredVectorTransaction, VectorIndexConfig, VectorIndexMetadata,
 };
 
 /// Most bytes one vector chunk holds, unless one vector is larger. Chunks keep
@@ -699,30 +698,28 @@ impl<D: Distance> BulkGraph<D> {
         Ok(())
     }
 
-    /// Leaves in `seeds` the nodes the first beam of an insert of `node` into
-    /// layers `0..=level` from `start` begins from, on layer
-    /// `level.min(start.layer)`: a greedy walk down every layer above `level`
-    /// and above layer 1 ends at one node, and a node on layer 0 alone then
-    /// searches layer 1 with a beam [`MutationDegreeLimits::seed_width`]
-    /// wide and begins from every node that beam found. The serial insert
-    /// descends the same way ([`VectorIndex::insert_hnsw`]).
+    /// Leaves in `seeds` the nodes the first beam of an insert of `node` from
+    /// `start` begins from, on [`InsertDescent::top_joined_layer`]: a greedy
+    /// walk down [`InsertDescent::greedy_layers`] ends at one node, and a node
+    /// on layer 0 alone then searches layer 1 with a beam
+    /// [`MutationDegreeLimits::seed_width`] wide and begins from every node
+    /// that beam found. The serial insert descends by the same schedule
+    /// ([`VectorIndex::insert_hnsw`]).
     fn descend(
         &self,
         query: &Item<'_, D>,
         node: u32,
-        level: u8,
-        start: Entry,
+        descent: InsertDescent<u8>,
+        start: u32,
         seeds: &mut Vec<u32>,
         scratch: &mut Scratch,
     ) -> Result<(), HelixDbError> {
-        let current = (level.max(1).saturating_add(1)..=start.layer)
-            .rev()
-            .try_fold(start.node, |current, layer| {
-                self.greedy(query, node, current, layer, scratch)
-            })?;
+        let current = descent.greedy_layers().try_fold(start, |current, layer| {
+            self.greedy(query, node, current, layer, scratch)
+        })?;
         seeds.clear();
         seeds.push(current);
-        if level == 0 && start.layer > 0 {
+        if descent.seeds_from_layer_one() {
             let seed_width = self.parameters.limits.seed_width();
             self.beam(query, node, seeds, 1, seed_width, scratch)?;
             seeds.clear();
@@ -745,11 +742,11 @@ impl<D: Distance> BulkGraph<D> {
         let query = self.vectors.item(node);
         let seed_width = self.parameters.limits.seed_width();
         let mut seeds = std::mem::take(&mut scratch.seeds);
-        self.descend(&query, node, level, start, &mut seeds, scratch)?;
-        let top = level.min(start.layer);
+        let descent = InsertDescent::new(level, start.layer);
+        self.descend(&query, node, descent, start.node, &mut seeds, scratch)?;
         let mut chosen = std::mem::take(&mut scratch.chosen);
-        chosen.resize_with(usize::from(top) + 1, Vec::new);
-        for layer in (0..=top).rev() {
+        chosen.resize_with(usize::from(descent.top_joined_layer()) + 1, Vec::new);
+        for layer in descent.joined_layers() {
             let degree = self.parameters.degree(layer);
             self.beam(
                 &query,
@@ -1043,7 +1040,14 @@ impl<D: Distance> BulkGraph<D> {
         };
         let query = self.vectors.item(node);
         let mut seeds = std::mem::take(&mut scratch.seeds);
-        self.descend(&query, node, 0, start, &mut seeds, scratch)?;
+        self.descend(
+            &query,
+            node,
+            InsertDescent::new(0, start.layer),
+            start.node,
+            &mut seeds,
+            scratch,
+        )?;
         let degree = self.parameters.degree(0);
         let width = self.parameters.search_width(0);
         assert!(
@@ -1310,18 +1314,11 @@ impl<D: Distance> VectorIndex<D> {
         node: u32,
         vector: &[f32],
     ) -> Result<(), HelixDbError> {
-        let dimension = VectorDimension::try_new(graph.vectors.dimension)
-            .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
-        let vector = ValidatedMetricVector::try_new(
-            UnalignedVector::from_slice(vector),
-            D::SEMANTICS.metric(),
-            dimension,
-        )
-        .map_err(HelixDbError::from)?;
+        let vector = validated_insert_vector::<D>(graph.vectors.dimension, vector)?;
         let node_id = graph.entity_id(node);
         let level = graph.vectors.levels[node as usize];
         let simhash = self
-            .simhash_cache(dimension.get())?
+            .simhash_cache(graph.vectors.dimension)?
             .compute_and_cache_measured(txn, node_id, &vector)?;
         let canonical_key = self.canonical_vector_key_from_simhash(node_id, simhash);
         let encoded_item = encode_item(&Item::<D> {

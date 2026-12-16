@@ -160,8 +160,8 @@ pub(crate) use hnsw::bulk::{BulkConstruction, BulkGraph, BulkParameters, BulkVec
 pub(crate) use hnsw::index::VectorIndex;
 pub(crate) use hnsw::model::Candidate;
 pub(crate) use hnsw::mutation::{
-    default_presearch_workers, PresearchJob, PresearchRun, VectorBuildSession,
-    VectorBuildSessionStats,
+    default_presearch_workers, DistanceMemo, EntityStaging, PresearchJob, PresearchRun,
+    VectorBuildSession, VectorBuildSessionStats,
 };
 #[cfg(test)]
 pub(crate) use hnsw::mutation::{

@@ -54,7 +54,7 @@ use super::model::Candidate;
 use super::mutation::MutationScratch;
 #[cfg(test)]
 use super::mutation::NeighborRowValue;
-use super::mutation::{ItemBatch, MutationOpCache, VectorBuildSession, VectorInsertContract};
+use super::mutation::{ItemBatch, MutationOpCache};
 #[cfg(test)]
 use super::neighbor_set::{NeighborDegreeLimit, NeighborSet};
 #[cfg(test)]
@@ -440,50 +440,6 @@ impl<D: Distance> VectorIndex<D> {
     // =========================================================================
     // Vector Operations
     // =========================================================================
-
-    /// Stages one builder-exclusive insertion through a reusable planning session.
-    pub(crate) async fn stage_known_fresh_at_layer_with_session(
-        &self,
-        txn: &MeasuredVectorTransaction<'_>,
-        node_id: NodeId,
-        vector: &[f32],
-        node_layer: u16,
-        proof: super::mutation::FreshVectorBuildProof,
-        session: &mut VectorBuildSession<D>,
-    ) -> Result<(), HelixDbError> {
-        self.insert_with_build_session(
-            txn,
-            node_id,
-            vector,
-            VectorInsertContract::ProvenFresh(proof),
-            Some(node_layer),
-            session,
-        )
-        .await
-    }
-
-    /// Stages one builder-exclusive replacement through a reusable planning session.
-    ///
-    /// A node that already holds `vector` at `node_layer` stages nothing and
-    /// keeps its links, as a queued replay of an indexed value needs.
-    pub(crate) async fn stage_upsert_at_layer_with_session(
-        &self,
-        txn: &MeasuredVectorTransaction<'_>,
-        node_id: NodeId,
-        vector: &[f32],
-        node_layer: u16,
-        session: &mut VectorBuildSession<D>,
-    ) -> Result<(), HelixDbError> {
-        self.insert_with_build_session(
-            txn,
-            node_id,
-            vector,
-            VectorInsertContract::Upsert,
-            Some(node_layer),
-            session,
-        )
-        .await
-    }
 
     // =========================================================================
     // HNSW Algorithm Helper Methods
@@ -1083,7 +1039,9 @@ mod tests {
     use crate::encoding::v2::values::indexes::vector::encode_layer0_neighbors;
     use crate::search::vector::cache::store::VectorMemoryDirtyRows;
     use crate::search::vector::distance::{Cosine, Euclidean};
+    use crate::search::vector::hnsw::mutation::{InsertQuery, MutationContext};
     use crate::search::vector::test_support;
+    use crate::search::vector::VectorBuildSession;
     use crate::search::vector::{self, SimHash, VectorConfigError, VectorDimensionError};
 
     async fn test_inner_db(name: &str) -> Arc<slatedb::Db> {
@@ -2169,7 +2127,7 @@ mod tests {
         session.restore_cache(identity, mutation_cache);
         assert!(session.has_dirty_neighbors());
 
-        session.flush_all(&measured).unwrap();
+        let _ = session.begin_entity(None).flush(&measured).unwrap();
 
         assert!(!session.has_dirty_neighbors());
         assert_eq!(measured.measurement().unwrap().operations(), 0);
@@ -2193,7 +2151,7 @@ mod tests {
         session.restore_cache(identity.clone(), mutation_cache);
 
         measured.fail_next_write();
-        assert!(session.flush_all(&measured).is_err());
+        assert!(session.begin_entity(None).flush(&measured).is_err());
         let mutation_cache = session
             .take_cache(&identity, usize::MAX, usize::MAX)
             .unwrap();
@@ -2209,11 +2167,11 @@ mod tests {
         assert_eq!(measured.measurement().unwrap().operations(), 0);
         session.restore_cache(identity, mutation_cache);
 
-        session.flush_all(&measured).unwrap();
+        let _ = session.begin_entity(None).flush(&measured).unwrap();
         assert!(!session.has_dirty_neighbors());
         assert_eq!(measured.measurement().unwrap().operations(), 3);
 
-        session.flush_all(&measured).unwrap();
+        let _ = session.begin_entity(None).flush(&measured).unwrap();
         assert_eq!(measured.measurement().unwrap().operations(), 3);
     }
 
@@ -3258,14 +3216,18 @@ mod tests {
         let mut mutation_cache = MutationOpCache::<Cosine>::default();
         let results = index
             .search_layer_beam(
-                &measured,
-                &query_item,
+                &mut MutationContext {
+                    txn: &measured,
+                    cache: &mut mutation_cache,
+                    scratch: &mut MutationScratch::default(),
+                },
+                InsertQuery {
+                    node_id: 42,
+                    item: &query_item,
+                },
                 &[stale_entry],
                 0,
                 8,
-                42,
-                &mut mutation_cache,
-                &mut MutationScratch::default(),
             )
             .await
             .unwrap();

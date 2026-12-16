@@ -361,13 +361,15 @@ async fn assert_relink_parity<D: Distance>(seed: u64) {
             .unwrap();
             let actual = index
                 .delete_from_layer(
-                    &hydrated,
+                    &mut MutationContext {
+                        txn: &hydrated,
+                        cache: &mut hydrated_cache,
+                        scratch: &mut MutationScratch::default(),
+                    },
                     target,
                     layer,
                     limit(layer),
                     &extra_sources,
-                    &mut hydrated_cache,
-                    &mut MutationScratch::default(),
                 )
                 .await
                 .unwrap();
@@ -462,13 +464,15 @@ async fn relink_reads_no_candidate_when_no_source_has_an_item() {
 
     let outgoing = index
         .delete_from_layer(
-            &measured,
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut cache,
+                scratch: &mut MutationScratch::default(),
+            },
             1,
             1,
             2,
             &[],
-            &mut cache,
-            &mut MutationScratch::default(),
         )
         .await
         .unwrap();
@@ -511,13 +515,15 @@ async fn relink_skips_candidates_without_an_item() {
 
     index
         .delete_from_layer(
-            &measured,
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut cache,
+                scratch: &mut MutationScratch::default(),
+            },
             1,
             1,
             2,
             &[],
-            &mut cache,
-            &mut MutationScratch::default(),
         )
         .await
         .unwrap();

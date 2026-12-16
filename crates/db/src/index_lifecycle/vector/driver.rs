@@ -623,25 +623,10 @@ impl<D: Distance> CheckedOutSession<D> {
 
     /// Binds the session to its latest share of the budget.
     ///
-    /// Call between entities, with every dirty row flushed. When the share
-    /// fell below what the session holds, the session shrinks on the blocking
-    /// pool. One that cannot shrink is replaced by a fresh session, which
-    /// plans alike because the planning transaction holds every flushed row.
+    /// Call between entities, with every dirty row flushed.
+    #[cfg(test)]
     async fn rebind(&mut self) {
-        let share = self.lease.share();
-        if share == self.bound {
-            return;
-        }
-        let fell = share < self.bound;
-        self.bound = share;
-        self.session.set_max_retained_bytes(share);
-        if !fell || !self.session.exceeds_limits() {
-            return;
-        }
-        let session = core::mem::replace(&mut self.session, VectorBuildSession::new(share));
-        self.session = shrink_off_executor(session, |session| session.shrink_to(usize::MAX))
-            .await
-            .unwrap_or_else(|| VectorBuildSession::new(share));
+        rebind_session(&mut self.session, &mut self.bound, &self.lease).await;
     }
 
     /// Offers the session for retention at `checkpoint`, keeping its lease
@@ -675,6 +660,33 @@ impl<D: Distance> core::ops::DerefMut for CheckedOutSession<D> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.session
     }
+}
+
+/// Binds `session`, bound to `bound`, to the latest share of `lease`.
+///
+/// Call between entities, with every dirty row flushed. When the share fell
+/// below what the session holds, the session shrinks on the blocking pool.
+/// One that cannot shrink is replaced by a fresh session, which plans alike
+/// because the planning transaction holds every flushed row.
+async fn rebind_session<D: Distance>(
+    session: &mut VectorBuildSession<D>,
+    bound: &mut NonZeroU64,
+    lease: &SessionLease,
+) {
+    let share = lease.share();
+    if share == *bound {
+        return;
+    }
+    let fell = share < *bound;
+    *bound = share;
+    session.set_max_retained_bytes(share);
+    if !fell || !session.exceeds_limits() {
+        return;
+    }
+    let retained = core::mem::replace(session, VectorBuildSession::new(share));
+    *session = shrink_off_executor(retained, |session| session.shrink_to(usize::MAX))
+        .await
+        .unwrap_or_else(|| VectorBuildSession::new(share));
 }
 
 /// Runs `shrink` on `session` on the blocking pool.
@@ -3097,10 +3109,6 @@ async fn has_pre_queue_deltas(
     Ok(found)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "legacy validation binds exact catalog, operation, namespace, and batch authorities"
-)]
 async fn adopt_legacy<D: Distance>(
     transaction: &DbTransaction,
     scope: DataScope,
@@ -3306,10 +3314,6 @@ async fn adopt_legacy<D: Distance>(
     ))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "directory validation binds exact catalog, operation, namespace, and batch authorities"
-)]
 async fn validate_adopted_directory<D: Distance>(
     transaction: &DbTransaction,
     scope: DataScope,
@@ -3542,6 +3546,15 @@ async fn scan_source<D: Distance>(
     };
     let target = VectorPlanTarget::build(scope, operation, record)?;
     let planning_recorder = VectorWriteRecorder::new();
+    let planner = VectorPlanner {
+        planning: &planning,
+        recorder: &planning_recorder,
+        transaction,
+        target: &target,
+        definition,
+        simhasher_registry: &simhasher_registry,
+        batch_reads,
+    };
     let mut accounting = VectorBatchAccounting::new(progress.counters, limits);
     let mut cursor = progress.cursor.clone();
     let mut exhausted = true;
@@ -3603,16 +3616,13 @@ async fn scan_source<D: Distance>(
             ));
         }
         let outcome = plan_and_apply::<D>(
-            &planning,
-            &planning_recorder,
-            transaction,
-            &target,
-            definition,
-            Arc::clone(&simhasher_registry),
-            batch_reads,
-            entity_id,
-            &[],
-            document.as_ref(),
+            &planner,
+            EntityTransition {
+                entity_id,
+                previous: &[],
+                next_document: document.as_ref(),
+                memo: None,
+            },
             &accounting,
             build_session,
         )
@@ -3626,7 +3636,6 @@ async fn scan_source<D: Distance>(
             next_partition,
         } = outcome
         else {
-            build_session.discard_entity();
             // A full batch, or a blocker behind admitted entities, ends the step.
             let (EntityPlanOutcome::Blocked(blocker), true) = (outcome, accounting.is_empty())
             else {
@@ -3869,31 +3878,62 @@ async fn try_start_presearch<D: Distance + 'static>(
         .await
 }
 
+/// What planning every entity of one step shares.
+pub(super) struct VectorPlanner<'a, 't> {
+    /// The disposable transaction planning reads and writes.
+    pub(super) planning: &'a DbTransaction,
+    pub(super) recorder: &'a VectorWriteRecorder,
+    /// The transaction an admitted entity's writes commit in.
+    pub(super) transaction: &'a DbTransaction,
+    pub(super) target: &'a VectorPlanTarget<'t>,
+    pub(super) definition: &'a ValidatedVectorIndexDefinition,
+    pub(super) simhasher_registry: &'a Arc<vector::SimHasherRegistry>,
+    pub(super) batch_reads: crate::batch_reads::BatchReads,
+}
+
+/// One entity's transition: out of every `previous` partition other than the
+/// next one, then into `next_document`'s, its insert replaying `memo`.
+pub(super) struct EntityTransition<'a> {
+    pub(super) entity_id: IndexEntityId,
+    pub(super) previous: &'a [TextPartition],
+    pub(super) next_document: Option<&'a VectorIndexedDocument>,
+    pub(super) memo: Option<vector::DistanceMemo>,
+}
+
 /// Plans one entity's transition and applies it to `transaction` if it fits.
 ///
 /// The entity is removed from every `previous` partition other than its next
 /// one, then inserted at its deterministic layer. Planning reads and writes
 /// only the disposable `planning` transaction; `transaction` receives new
 /// tenant mappings, publication's reclamations, and the captured plan only
-/// once `accounting` admits the entity.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "planning binds the exact target, descriptor, entity transition, and both transactions"
-)]
+/// once `accounting` admits the entity. The session admits exactly the
+/// entities that return [`EntityPlanOutcome::Admitted`] and discards every
+/// other planned one; one that fails leaves the session to be discarded.
 pub(super) async fn plan_and_apply<D: Distance>(
-    planning: &DbTransaction,
-    planning_recorder: &VectorWriteRecorder,
-    transaction: &DbTransaction,
-    target: &VectorPlanTarget<'_>,
-    definition: &ValidatedVectorIndexDefinition,
-    simhasher_registry: Arc<vector::SimHasherRegistry>,
-    batch_reads: crate::batch_reads::BatchReads,
-    entity_id: IndexEntityId,
-    previous: &[TextPartition],
-    next_document: Option<&VectorIndexedDocument>,
+    planner: &VectorPlanner<'_, '_>,
+    transition: EntityTransition<'_>,
     accounting: &VectorBatchAccounting,
     build_session: &mut CheckedOutSession<D>,
 ) -> Result<EntityPlanOutcome> {
+    let VectorPlanner {
+        planning,
+        recorder: planning_recorder,
+        transaction,
+        target,
+        definition,
+        ..
+    } = *planner;
+    let EntityTransition {
+        entity_id,
+        previous,
+        next_document,
+        memo,
+    } = transition;
+    let CheckedOutSession {
+        session,
+        bound,
+        lease,
+    } = build_session;
     let next_partition = next_document.map(|document| document.partition().clone());
     let next = match next_document {
         Some(document) => {
@@ -3931,23 +3971,26 @@ pub(super) async fn plan_and_apply<D: Distance>(
     });
     let planning_write = planning_recorder.bind(planning);
     let checkpoint = planning_write.checkpoint();
+    let mut staging = session.begin_entity(memo);
     apply_planned_change::<D>(
+        planner,
         &planning_write,
-        target,
-        definition,
-        Arc::clone(&simhasher_registry),
-        batch_reads,
         entity_id,
         &removals,
-        next.as_ref(),
-        next_document,
-        layer,
-        build_session,
+        next.as_ref().zip(next_document).zip(layer).map(
+            |(((resolution, handle), document), layer)| PlannedInsertion {
+                resolution,
+                handle,
+                document,
+                layer,
+            },
+        ),
+        &mut staging,
     )
     .await?;
-    build_session.flush_all(&planning_write)?;
-    build_session.rebind().await;
-    build_session.enforce_limits(&planning_write)?;
+    let mut flushed = staging.flush(&planning_write)?;
+    rebind_session(flushed.session(), bound, lease).await;
+    let settled = flushed.enforce_limits(&planning_write)?;
     let reclaimed = match target.owner {
         VectorPlanOwner::Build { .. } => Vec::new(),
         VectorPlanOwner::Publication { .. } => {
@@ -3994,6 +4037,7 @@ pub(super) async fn plan_and_apply<D: Distance>(
         &reclaimed,
     )?;
     if entity_vector.encoded_bytes() > accounting.limits.max_single_vector_output_bytes().get() {
+        settled.discard();
         return Ok(EntityPlanOutcome::Blocked(
             IndexOperationBlocker::OversizedEntity {
                 entity_kind: definition.element_kind(),
@@ -4004,6 +4048,7 @@ pub(super) async fn plan_and_apply<D: Distance>(
         ));
     }
     if !accounting.can_admit_output(cumulative_vector, lifecycle_operations, lifecycle_bytes) {
+        settled.discard();
         if accounting.is_empty() {
             return Ok(EntityPlanOutcome::Blocked(
                 IndexOperationBlocker::OversizedEntity {
@@ -4066,7 +4111,7 @@ pub(super) async fn plan_and_apply<D: Distance>(
         }
     }
     plan.apply_to(transaction)?;
-    build_session.admit_entity();
+    settled.admit();
     Ok(EntityPlanOutcome::Admitted {
         vector_writes: cumulative_vector,
         single_vector_output_bytes: entity_vector.encoded_bytes(),
@@ -4076,23 +4121,32 @@ pub(super) async fn plan_and_apply<D: Distance>(
     })
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one deterministic HNSW plan binds every partition endpoint and the exact owner"
-)]
+/// The insertion that ends an entity's transition: its document at `layer` of
+/// the namespace `resolution` resolved.
+struct PlannedInsertion<'a> {
+    resolution: &'a BuildPhysicalResolution,
+    handle: &'a ValidatedVectorGenerationHandle,
+    document: &'a VectorIndexedDocument,
+    layer: u16,
+}
+
+/// Stages through `staging` the deletion of the entity from every removed
+/// namespace, then its insertion at `layer` into the next one.
 async fn apply_planned_change<D: Distance>(
+    planner: &VectorPlanner<'_, '_>,
     write: &MeasuredVectorTransaction<'_>,
-    target: &VectorPlanTarget<'_>,
-    definition: &ValidatedVectorIndexDefinition,
-    simhasher_registry: Arc<vector::SimHasherRegistry>,
-    batch_reads: crate::batch_reads::BatchReads,
     entity_id: IndexEntityId,
     removals: &[(&TextPartition, ValidatedVectorGenerationHandle)],
-    next: Option<&(BuildPhysicalResolution, ValidatedVectorGenerationHandle)>,
-    next_document: Option<&VectorIndexedDocument>,
-    layer: Option<u16>,
-    build_session: &mut VectorBuildSession<D>,
+    next: Option<PlannedInsertion<'_>>,
+    staging: &mut vector::EntityStaging<'_, D>,
 ) -> Result<()> {
+    let VectorPlanner {
+        target,
+        definition,
+        simhasher_registry,
+        batch_reads,
+        ..
+    } = *planner;
     // Every existing namespace is checked against the canonical definition
     // before planning reads its degree limits or entry point, so corrupt
     // metadata fails closed instead of being planned under.
@@ -4106,17 +4160,21 @@ async fn apply_planned_change<D: Distance>(
                 return Err(corruption(METADATA_OF_ANOTHER_CONTRACT));
             }
         }
-        VectorIndex::<D>::from_generation(handle, Arc::clone(&simhasher_registry))
-            .with_batch_reads(batch_reads)
-            .stage_delete_with_build_session(write, entity_id.get(), build_session)
-            .await?;
+        let index = VectorIndex::<D>::from_generation(handle, Arc::clone(simhasher_registry))
+            .with_batch_reads(batch_reads);
+        staging.delete(&index, write, entity_id.get()).await?;
     }
-    let (Some((resolution, handle)), Some(document), Some(layer)) = (next, next_document, layer)
+    let Some(PlannedInsertion {
+        resolution,
+        handle,
+        document,
+        layer,
+    }) = next
     else {
         return Ok(());
     };
-    let index =
-        VectorIndex::<D>::from_generation(handle, simhasher_registry).with_batch_reads(batch_reads);
+    let index = VectorIndex::<D>::from_generation(handle, Arc::clone(simhasher_registry))
+        .with_batch_reads(batch_reads);
     // A newly allocated namespace was proven absent before planning. Only a
     // build creates an existing namespace, its unpartitioned one, with its
     // first scanned entity: an Active generation's metadata was written before
@@ -4154,26 +4212,20 @@ async fn apply_planned_change<D: Distance>(
             )
             .map_err(|error| corruption(error.to_string()))?
             .fresh_insert_proof();
-            index
-                .stage_known_fresh_at_layer_with_session(
+            staging
+                .insert_known_fresh_at_layer(
+                    &index,
                     write,
                     entity_id.get(),
                     document.vector(),
                     layer,
                     proof,
-                    build_session,
                 )
                 .await
         }
         VectorPlanOwner::Publication { .. } => {
-            index
-                .stage_upsert_at_layer_with_session(
-                    write,
-                    entity_id.get(),
-                    document.vector(),
-                    layer,
-                    build_session,
-                )
+            staging
+                .upsert_at_layer(&index, write, entity_id.get(), document.vector(), layer)
                 .await
         }
     }
