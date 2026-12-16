@@ -116,22 +116,6 @@ fn window_limit_pushdown_supports_prefix_scans() {
 }
 
 #[test]
-fn window_limit_pushdown_supports_multi_get_logical_prefixes() {
-    let window = logical::AccessWindowRange::new(0, Some(2)).expect("window is valid");
-    let bounded = applied_access(physical_access_with_window_limit(
-        &multi_get(&[30, 10, 20]),
-        window,
-    ));
-
-    assert!(matches!(
-        bounded,
-        physical::PhysicalAccess::Kv(KvReadPlan::MultiGet(batch))
-            if batch.keys().iter().map(crate::exec::KvKey::id).collect::<Vec<_>>() == vec![10, 30]
-                && batch.original_positions() == [1, 0]
-    ));
-}
-
-#[test]
 fn window_limit_pushdown_reports_non_kv_access() {
     let window = logical::AccessWindowRange::new(0, Some(6)).expect("window is valid");
 
@@ -152,6 +136,25 @@ fn window_limit_pushdown_reports_unsupported_kv_reads() {
         skipped_reason(physical_access_with_window_limit(&get(), window)),
         contracts::WindowLimitPushdownSkip::UnsupportedKvRead
     );
+    // A listed key may name no element, so its first keys need not hold the
+    // first rows.
+    assert_eq!(
+        skipped_reason(physical_access_with_window_limit(
+            &multi_get(&[30, 10, 20]),
+            window
+        )),
+        contracts::WindowLimitPushdownSkip::UnsupportedKvRead
+    );
+}
+
+#[test]
+fn window_access_read_plan_keeps_the_window_over_point_reads() {
+    let prefix = logical::AccessWindowRange::new(0, Some(1)).expect("window is valid");
+    let plan = WindowAccessReadPlan::for_window(&multi_get(&[30, 10, 20]), prefix);
+
+    assert_eq!(plan.read_limit(), ExecAccessReadLimit::Unbounded);
+    assert_eq!(plan.suffix(), WindowSuffix::Retained);
+    assert_eq!(plan.access(), &multi_get(&[30, 10, 20]));
 }
 
 #[test]

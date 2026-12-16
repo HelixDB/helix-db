@@ -3,8 +3,7 @@
 use std::num::NonZeroUsize;
 
 use super::contracts::{
-    AccessWindowSourceRejection, AccessWindowSourceRewrite, ElementIdsWindowRewrite,
-    SearchLimitRewrite,
+    AccessWindowSourceRejection, AccessWindowSourceRewrite, SearchLimitRewrite,
 };
 use super::support;
 use crate::{ir, logical};
@@ -30,8 +29,6 @@ pub(super) trait AccessWindowFamily {
 
     fn hard_cardinality_upper_bound(source: &Self::Source) -> Option<usize>;
     fn empty_source() -> Self::Source;
-    fn point_ids(source: &Self::Source) -> Option<&ir::ElementIds>;
-    fn point_ids_source(ids: ir::ElementIds) -> Self::Source;
     fn search_parts(source: &Self::Source) -> Option<AccessSearchParts<'_, Self::SearchKey>>;
     fn vector_search_source(
         key: Self::SearchKey,
@@ -62,9 +59,6 @@ where
     }
     if access_window_covers_source::<F>(source, window) {
         return AccessWindowSourceRewrite::Rewritten(source.clone());
-    }
-    if let Some(ids) = F::point_ids(source) {
-        return rewrite_point_ids_window::<F>(ids, window);
     }
     tighten_search_window::<F>(source, window)
 }
@@ -98,23 +92,6 @@ where
 {
     F::hard_cardinality_upper_bound(source)
         .is_some_and(|upper| window.fully_contains_bounded_prefix(upper))
-}
-
-fn rewrite_point_ids_window<F>(
-    ids: &ir::ElementIds,
-    window: logical::AccessWindowRange,
-) -> AccessWindowSourceRewrite<F::Source>
-where
-    F: AccessWindowFamily,
-{
-    match support::access_window_ids(ids, window) {
-        ElementIdsWindowRewrite::Sliced(ids) => {
-            AccessWindowSourceRewrite::Rewritten(F::point_ids_source(ids))
-        }
-        ElementIdsWindowRewrite::Unchanged => {
-            AccessWindowSourceRewrite::NotApplicable(AccessWindowSourceRejection::PointIdsUnchanged)
-        }
-    }
 }
 
 fn tighten_search_window<F>(

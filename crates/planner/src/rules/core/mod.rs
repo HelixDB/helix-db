@@ -13,8 +13,7 @@ mod exploration;
 mod implementation;
 
 pub use exploration::{
-    FilterMergeRule, FilterPushdownRule, PurePipelineSimplificationRule,
-    StaticPredicateSimplificationRule,
+    FilterMergeRule, PurePipelineSimplificationRule, StaticPredicateSimplificationRule,
 };
 pub use implementation::{
     BarrierImplementationRule, FilterImplementationRule, OrderImplementationRule,

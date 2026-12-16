@@ -4,6 +4,21 @@ use super::*;
 fn access_distinct_rule_elides_unique_point_ids_and_singleton_access() {
     let rule = AccessDistinctRule::default();
     let storage = cost::StorageCostProfile::default();
+    // A label scan reads the label's ID bitmap, so it yields each node once.
+    let label = node_access_distinct_expr(ir::NodeAccessPlan::LabelScan {
+        label: name("User"),
+    });
+    assert!(matches!(
+        logical_access_path(rule.apply(optimizer::RuleInput {
+            expr: &label,
+            storage: &storage,
+            indexes: empty_indexes(),
+            planner_limits: default_planner_limits(),
+            stats: default_stats(),
+        })),
+        logical::AccessPath::Node(path)
+            if matches!(path.source().as_ref(), ir::NodeAccessPlan::LabelScan { .. })
+    ));
     let node_points = node_access_distinct_expr(ir::NodeAccessPlan::PointIds {
         ids: element_ids(vec![10, 20, 30]),
     });
@@ -60,8 +75,8 @@ fn access_distinct_rule_elides_unique_point_ids_and_singleton_access() {
 fn access_distinct_rule_declines_unknown_runtime_and_potentially_duplicating_access() {
     let rule = AccessDistinctRule::default();
     let storage = cost::StorageCostProfile::default();
-    let label = node_access_distinct_expr(ir::NodeAccessPlan::LabelScan {
-        label: name("User"),
+    let variable = node_access_distinct_expr(ir::NodeAccessPlan::FromVar {
+        variable: name("saved"),
     });
     let runtime = edge_access_distinct_expr(ir::EdgeAccessPlan::FromParam {
         param: name("edge_ids"),
@@ -72,7 +87,12 @@ fn access_distinct_rule_declines_unknown_runtime_and_potentially_duplicating_acc
             node_eq_source("User", "age", equality_literal(2)),
         )));
 
-    for expr in [source(properties::ElementKind::Node), label, runtime, union] {
+    for expr in [
+        source(properties::ElementKind::Node),
+        variable,
+        runtime,
+        union,
+    ] {
         assert_eq!(
             rule.apply(optimizer::RuleInput {
                 expr: &expr,
@@ -99,9 +119,7 @@ fn access_distinct_implementation_rule_keeps_dedup_in_cascades() {
     };
     let stats =
         crate::context::StatsSnapshot::default().with_node_label_cardinality(name("User"), 6);
-    let expr = node_access_distinct_expr(ir::NodeAccessPlan::LabelScan {
-        label: name("User"),
-    });
+    let expr = node_access_distinct_expr(ir::NodeAccessPlan::FromParam { param: name("ids") });
 
     let alternative = physical_alternative(rule.apply(optimizer::RuleInput {
         expr: &expr,
@@ -120,7 +138,7 @@ fn access_distinct_implementation_rule_keeps_dedup_in_cascades() {
         [
             physical::PhysicalPipelineOp::Access {
                 element: properties::ElementKind::Node,
-                access: physical::PhysicalAccess::LabelScan,
+                access: physical::PhysicalAccess::RuntimeInput,
             },
             physical::PhysicalPipelineOp::Stream(physical::PhysicalStreamOp::Distinct),
         ]
@@ -129,23 +147,25 @@ fn access_distinct_implementation_rule_keeps_dedup_in_cascades() {
         alternative.delivered.materialization,
         properties::Materialization::Materialized
     );
-    let rows = cost::EstimatedRows::rows(6);
-    assert_eq!(
-        alternative.cost,
-        storage.label_scan(rows).serial(storage.explicit_sort(rows))
-    );
 
-    let already_unique = node_access_distinct_expr(ir::NodeAccessPlan::PointIds {
-        ids: element_ids(vec![10, 20, 30]),
-    });
-    assert_eq!(
-        rule.apply(optimizer::RuleInput {
-            expr: &already_unique,
-            storage: &storage,
-            indexes: empty_indexes(),
-            planner_limits: default_planner_limits(),
-            stats: &stats,
+    // Duplicate-free sources are left to the no-op rule.
+    for already_unique in [
+        node_access_distinct_expr(ir::NodeAccessPlan::PointIds {
+            ids: element_ids(vec![10, 20, 30]),
         }),
-        optimizer::RuleResult::NotApplicable
-    );
+        node_access_distinct_expr(ir::NodeAccessPlan::LabelScan {
+            label: name("User"),
+        }),
+    ] {
+        assert_eq!(
+            rule.apply(optimizer::RuleInput {
+                expr: &already_unique,
+                storage: &storage,
+                indexes: empty_indexes(),
+                planner_limits: default_planner_limits(),
+                stats: &stats,
+            }),
+            optimizer::RuleResult::NotApplicable
+        );
+    }
 }

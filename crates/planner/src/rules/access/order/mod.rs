@@ -13,5 +13,5 @@ pub use rules::{
 pub(in crate::rules) use direction::{
     rewrite_access_order_range_direction, AccessOrderRangeDirectionRewrite,
 };
-pub(in crate::rules::access) use distinct::access_distinct_is_noop;
+pub(in crate::rules) use distinct::access_distinct_is_noop;
 pub(in crate::rules) use satisfaction::{access_order_satisfaction, AccessOrderSatisfaction};

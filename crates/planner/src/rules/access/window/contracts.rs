@@ -11,14 +11,7 @@ pub(super) enum AccessWindowSourceRewrite<T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AccessWindowSourceRejection {
     UnsupportedSource,
-    PointIdsUnchanged,
     Search(SearchLimitRewriteRejection),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ElementIdsWindowRewrite {
-    Sliced(ir::ElementIds),
-    Unchanged,
 }
 
 #[derive(Debug, Clone, PartialEq)]

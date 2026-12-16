@@ -51,9 +51,13 @@ impl AccessWindow {
     /// let ids = ElementIds::new(AtLeast::<_, 1>::from_one_and_rest(7, vec![9])).unwrap();
     /// let source = NodeAccessSourcePlan::new(NodeAccessPlan::PointIds { ids }).unwrap();
     /// let access = AccessPath::Node(NodeAccessPath::new(source));
-    /// let window = AccessWindow::new(access, AccessWindowRange::new(1, Some(2)).unwrap());
+    /// // A window past every listed ID folds to the empty access.
+    /// let past = AccessWindow::new(access.clone(), AccessWindowRange::new(2, Some(3)).unwrap());
+    /// assert!(past.has_rewrite_candidate());
     ///
-    /// assert!(window.has_rewrite_candidate());
+    /// // A listed ID may name no element, so the list cannot be sliced.
+    /// let slice = AccessWindow::new(access, AccessWindowRange::new(1, Some(2)).unwrap());
+    /// assert!(!slice.has_rewrite_candidate());
     /// ```
     pub fn has_rewrite_candidate(&self) -> bool {
         candidates::window_has_rewrite_candidate(self)
@@ -181,7 +185,7 @@ impl AccessDistinct {
         self.access
     }
 
-    /// Whether access-distinct exploration can prove this distinct is a no-op.
+    /// Whether access-distinct exploration may prove this distinct is a no-op.
     ///
     /// ```
     /// use helix_planner::ir::{AtLeast, ElementIds, NodeAccessPlan, NodeAccessSourcePlan};

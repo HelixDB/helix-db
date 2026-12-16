@@ -42,9 +42,9 @@ pub(super) fn matchable_range_direction_source<'a>(
     source: &'a impl RangeDirectionAccessPlan,
     ordering: &ir::OrderKeys,
 ) -> contracts::RangeDirectionRewriteMatch<'a> {
-    let [required] = ordering.as_ref() else {
+    let Some(required) = ordering.lead_with_ascending_id_ties() else {
         return contracts::RangeDirectionRewriteMatch::NotApplicable(
-            contracts::RangeDirectionRewriteRejection::MultiKeyOrdering,
+            contracts::RangeDirectionRewriteRejection::UnservableTieOrdering,
         );
     };
     let (key, range) = match source.range_index_parts() {
@@ -134,7 +134,7 @@ mod tests {
                 &two_key_ordering(),
             ),
             contracts::RangeDirectionRewriteMatch::NotApplicable(
-                contracts::RangeDirectionRewriteRejection::MultiKeyOrdering
+                contracts::RangeDirectionRewriteRejection::UnservableTieOrdering
             )
         );
         assert_eq!(
@@ -174,5 +174,30 @@ mod tests {
                 ..
             }
         ));
+        // Both index directions tie-break by ascending ID, so `[age desc,
+        // $id asc]` rewrites exactly as `[age desc]` does.
+        let desc_age_ascending_id = ir::OrderKeys::with_ascending_id_ties(ir::OrderKey {
+            property: name("age"),
+            order: helix_ast::traversal::Order::Desc,
+        });
+        assert!(matches!(
+            matchable_range_direction_source(
+                node_range_source("age", helix_ast::index::RangeIndexDirection::Asc).as_ref(),
+                &desc_age_ascending_id,
+            ),
+            contracts::RangeDirectionRewriteMatch::Matched {
+                direction: helix_ast::index::RangeIndexDirection::Desc,
+                ..
+            }
+        ));
+        assert_eq!(
+            matchable_range_direction_source(
+                node_range_source("age", helix_ast::index::RangeIndexDirection::Desc).as_ref(),
+                &desc_age_ascending_id,
+            ),
+            contracts::RangeDirectionRewriteMatch::NotApplicable(
+                contracts::RangeDirectionRewriteRejection::AlreadySatisfied
+            )
+        );
     }
 }

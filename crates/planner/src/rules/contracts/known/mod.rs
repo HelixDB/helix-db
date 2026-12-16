@@ -10,12 +10,12 @@ mod serde_impl;
 /// use helix_planner::rules::{KnownRuleId, RuleId};
 ///
 /// assert_eq!(
-///     RuleId::known(KnownRuleId::FilterPushdown).as_ref(),
-///     "filter_pushdown"
+///     RuleId::known(KnownRuleId::FilterMerge).as_ref(),
+///     "filter_merge"
 /// );
 /// assert_eq!(
-///     RuleId::new("filter_pushdown"),
-///     Some(RuleId::known(KnownRuleId::FilterPushdown))
+///     RuleId::new("filter_merge"),
+///     Some(RuleId::known(KnownRuleId::FilterMerge))
 /// );
 /// assert!(KnownRuleId::ALL
 ///     .iter()
@@ -29,8 +29,6 @@ pub enum KnownRuleId {
     SeedGraphPattern,
     /// Explore alternative graph starting points and expansion orders.
     GraphPatternOrder,
-    /// Transpose filters below safe pure stream-preserving operators.
-    FilterPushdown,
     /// Simplify no-op and idempotent side-effect-free pipeline operators.
     PurePipelineSimplification,
     /// Simplify statically decidable residual filters.

@@ -1,7 +1,5 @@
 //! Selected point-ID access allocation.
 
-use std::borrow::Cow;
-
 use super::super::*;
 use crate::exec;
 
@@ -15,7 +13,33 @@ impl ExecutableDagBuilder<'_> {
         output: ir::BatchOutputPlan,
         condition: ExecCondition,
     ) -> Result<ExecStepId, ExecPlanError> {
-        let ids = point_ids_with_read_limit(ids, read_limit);
+        // A listed ID may name no element, so a read limit cannot shorten the
+        // list: every ID is read and the limit counts the rows that exist.
+        let read = self.push_point_reads(
+            keyspace,
+            ids,
+            dependencies,
+            super::compound_access_output(read_limit, &output),
+            condition.clone(),
+        )?;
+        super::push_compound_access_read_limit(
+            self,
+            read,
+            read_limit,
+            exec::element_point_delivered_properties(keyspace.element(), ids.as_ref().len()),
+            output,
+            condition,
+        )
+    }
+
+    fn push_point_reads(
+        &mut self,
+        keyspace: exec::ElementKeyspace,
+        ids: &ir::ElementIds,
+        dependencies: Vec<ExecStepId>,
+        output: ir::BatchOutputPlan,
+        condition: ExecCondition,
+    ) -> Result<ExecStepId, ExecPlanError> {
         let keys = ids.as_at_least().map_ref(|id| keyspace.point_key(*id));
         let count =
             properties::PositiveUsize::new(keys.len()).ok_or(ExecPlanError::EmptyMultiGet)?;
@@ -85,22 +109,6 @@ impl ExecutableDagBuilder<'_> {
     }
 }
 
-fn point_ids_with_read_limit(
-    ids: &ir::ElementIds,
-    read_limit: exec::ExecAccessReadLimit,
-) -> Cow<'_, ir::ElementIds> {
-    let exec::ExecAccessReadLimit::Bounded(limit) = read_limit else {
-        return Cow::Borrowed(ids);
-    };
-    if limit.get() >= ids.as_ref().len() {
-        return Cow::Borrowed(ids);
-    }
-    Cow::Owned(
-        ids.slice(0..limit.get())
-            .expect("positive read limit preserves a non-empty point-id prefix"),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,7 +143,7 @@ mod tests {
         ));
         assert_eq!(
             lowering.steps[0].delivered.cardinality,
-            properties::CardinalityBounds::exact(1)
+            properties::CardinalityBounds::zero_to(Some(1))
         );
     }
 
@@ -189,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn point_id_read_limit_slices_ids_before_batching() {
+    fn point_id_read_limit_counts_rows_after_reading_every_id() {
         let profile = cost::StorageCostProfile::default();
         let mut lowering = ExecutableDagBuilder::new(&profile);
         let ids = element_ids(vec![7, 9, 11]);
@@ -205,16 +213,18 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(root.get(), 1);
-        assert_eq!(lowering.steps.len(), 1);
+        // ID 7 may not exist, so ID 11 can still be the second row.
+        assert_eq!(root.get(), 2);
         assert!(matches!(
             &lowering.steps[0].op,
-            ExecOp::KvRead(exec::KvReadPlan::MultiGet(batch))
-                if batch.len() == 2
+            ExecOp::KvRead(exec::KvReadPlan::MultiGet(batch)) if batch.len() == 3
         ));
-        assert_eq!(
-            lowering.steps[0].delivered.cardinality,
-            properties::CardinalityBounds::exact(2)
-        );
+        assert!(matches!(
+            &lowering.steps[1].op,
+            ExecOp::Limit {
+                count: ir::StreamBoundPlan::Literal(2)
+            }
+        ));
+        assert_eq!(lowering.steps[1].dependencies, vec![lowering.steps[0].id]);
     }
 }

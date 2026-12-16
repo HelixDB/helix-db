@@ -29,11 +29,6 @@ fn logical_expr_separates_pure_and_barrier_effects() {
         properties::EffectKind::Pure
     );
     assert_eq!(
-        LogicalExpr::FilterPushdown(FilterPushdown::new(FilterPushdownOp::Distinct, predicate(),))
-            .effect(),
-        properties::EffectKind::Pure
-    );
-    assert_eq!(
         LogicalExpr::AccessPath(node_access_path(ir::NodeAccessPlan::AllScan)).effect(),
         properties::EffectKind::Pure
     );

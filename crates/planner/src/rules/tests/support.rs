@@ -173,13 +173,6 @@ pub(in crate::rules::tests) fn filter_chain_expr(
     ))
 }
 
-pub(in crate::rules::tests) fn filter_pushdown_expr(
-    op: logical::FilterPushdownOp,
-    predicate: ir::PredicatePlan,
-) -> logical::LogicalExpr {
-    logical::LogicalExpr::FilterPushdown(logical::FilterPushdown::new(op, predicate))
-}
-
 pub(in crate::rules::tests) fn node_access_expr(plan: ir::NodeAccessPlan) -> logical::LogicalExpr {
     logical::LogicalExpr::AccessPath(logical::AccessPath::Node(logical::NodeAccessPath::new(
         ir::NodeAccessSourcePlan::new(plan).unwrap(),

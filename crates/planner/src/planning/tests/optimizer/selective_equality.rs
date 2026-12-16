@@ -622,7 +622,8 @@ fn null_equality_intersects_with_the_selective_index_before_sorting() {
 /// A unique lookup yields each owner at most once whatever its value, so a
 /// dedup over it adds no distinct operator, even where the lookup is not
 /// bounded to one row: null, a parameter, a wide literal set or an
-/// intersection of sets. A non-unique lookup of several values keeps it.
+/// intersection of sets. A non-unique lookup of several values unions
+/// bitmaps, which also hold each node once, so it adds none either.
 #[test]
 fn dedup_over_unique_lookups_adds_no_distinct_for_any_value() {
     let context = |uniqueness| {
@@ -662,5 +663,5 @@ fn dedup_over_unique_lookups_adds_no_distinct_for_any_value() {
             .dedup(),
         context(crate::catalog::IndexUniqueness::NonUnique),
     );
-    assert!(has_exec_op_family(&non_unique, ExecOpFamily::Distinct));
+    assert!(!has_exec_op_family(&non_unique, ExecOpFamily::Distinct));
 }

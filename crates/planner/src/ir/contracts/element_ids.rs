@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, ops::Range};
+use std::collections::BTreeSet;
 
 use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -33,6 +33,48 @@ pub struct ElementIds {
 }
 
 impl ElementIds {
+    /// Most IDs an element-ID filter (`$id == v`, `$id IN [...]`, Cypher
+    /// `id(n) IN ...`) may list and still be served by point reads in place
+    /// of the scan or index plan it filters: one record batch
+    /// ([`crate::cost::RECORD_BATCH_ROWS`]), so the read is one multi-get
+    /// whatever the size of the graph.
+    ///
+    /// A longer list could read far more than a small label or a selective
+    /// index holds, so it keeps the scan or index plan, with the ID test as
+    /// its residual. A longer Cypher list the statement writes, rather than
+    /// a list parameter, stays one candidate that cost weighs against them.
+    ///
+    /// ```
+    /// use helix_planner::{cost, ir::ElementIds};
+    ///
+    /// assert_eq!(
+    ///     ElementIds::MAX_FILTER_POINT_READS as u64,
+    ///     cost::RECORD_BATCH_ROWS
+    /// );
+    /// ```
+    pub const MAX_FILTER_POINT_READS: usize = crate::cost::RECORD_BATCH_ROWS as usize;
+
+    /// Most IDs a DSL element-ID filter may list and still drive point reads
+    /// when a property index serves another of its conjuncts: the reads one
+    /// operator keeps in flight at once ([`crate::cost::MAX_PARALLEL_KV_READS`]).
+    ///
+    /// So few point reads cost about what the index's own read does, whatever
+    /// the index holds. A longer list may read far more records than a
+    /// selective index names (`$id IN [256 IDs] AND city == "X"` beside an
+    /// index holding three such users), so the index drives, with the ID test
+    /// as its residual.
+    ///
+    /// ```
+    /// use helix_planner::{cost, ir::ElementIds};
+    ///
+    /// assert_eq!(
+    ///     ElementIds::MAX_POINT_READS_BESIDE_INDEX,
+    ///     cost::MAX_PARALLEL_KV_READS.get()
+    /// );
+    /// assert!(ElementIds::MAX_POINT_READS_BESIDE_INDEX < ElementIds::MAX_FILTER_POINT_READS);
+    /// ```
+    pub const MAX_POINT_READS_BESIDE_INDEX: usize = crate::cost::MAX_PARALLEL_KV_READS.get();
+
     /// Build concrete element IDs, returning an error for duplicate IDs.
     pub fn new(ids: AtLeast<u64, 1>) -> Result<Self, ElementIdsError> {
         let mut seen = BTreeSet::new();
@@ -42,30 +84,6 @@ impl ElementIds {
             }
         }
         Ok(Self { ids })
-    }
-
-    /// Return a non-empty ordered subset while preserving uniqueness by
-    /// construction.
-    ///
-    /// ```
-    /// use helix_planner::ir::{AtLeast, ElementIds};
-    ///
-    /// let ids = ElementIds::new(AtLeast::<_, 1>::from_one_and_rest(
-    ///     10,
-    ///     vec![20, 30, 40],
-    /// ))
-    /// .unwrap();
-    ///
-    /// assert_eq!(ids.slice(1..3).unwrap().as_ref(), &[20, 30]);
-    /// assert!(ids.slice(1..1).is_none());
-    /// assert!(ids.slice(4..5).is_none());
-    /// ```
-    pub fn slice(&self, range: Range<usize>) -> Option<Self> {
-        let slice = self.ids.as_ref().get(range)?;
-        let (first, rest) = slice.split_first()?;
-        Some(Self {
-            ids: AtLeast::from_one_and_rest(*first, rest.to_vec()),
-        })
     }
 
     /// Borrow concrete IDs with their non-empty invariant preserved.

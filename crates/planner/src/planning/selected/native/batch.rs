@@ -5,13 +5,18 @@
 //! `native::root`; this layer only controls batch sequencing, conditions,
 //! nested `ForEach` bodies, and request-scoped multi-root optimization.
 
-use helix_ast::batch::{BatchEntry, BatchQuery};
+use helix_ast::batch::BatchEntry;
+#[cfg(test)]
+use helix_ast::batch::BatchQuery;
 
 mod draft;
 
 use super::super::{cache, SelectedCascadesPlanner};
 use crate::{context, error, exec};
 
+/// Plans `query`'s entries as written, without the batch-wide variable
+/// rewrites production planning applies first; batch tests pin this layer.
+#[cfg(test)]
 pub(in crate::planning) fn cascades_batch_entries_from_ast(
     query: &BatchQuery,
     ctx: &context::PlannerContext,

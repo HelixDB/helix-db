@@ -9,7 +9,7 @@ use crate::ir;
 /// use helix_planner::rules::{KnownRuleId, RuleId};
 ///
 /// assert!(RuleId::new("").is_none());
-/// assert_eq!(RuleId::new("filter_pushdown").unwrap().as_ref(), "filter_pushdown");
+/// assert_eq!(RuleId::new("custom_rewrite").unwrap().as_ref(), "custom_rewrite");
 /// assert_eq!(RuleId::known(KnownRuleId::SeedStream).as_ref(), "seed_stream");
 /// assert_eq!(
 ///     RuleId::known(KnownRuleId::SeedStream).to_non_empty_string().as_ref(),
