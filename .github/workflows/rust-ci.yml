@@ -208,6 +208,7 @@ jobs:
           --bench projection_materialization --bench response_encoding
           --bench property_row_reads --bench write_path_mutations
           --bench edge_insert_existence
+          --bench shortest_path_reach
           --bench planner_scalability --bench v2_plan_quality
           --bench graph_algorithms
           --bench ast_memory --bench ast_parse --bench ast_rss
