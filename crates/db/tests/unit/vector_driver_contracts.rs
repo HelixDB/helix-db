@@ -6388,3 +6388,115 @@ fn a_failed_final_step_of_an_abort_leaves_neither_the_entry_nor_the_dropped_reco
         db.close().await.expect("vector test database closes");
     });
 }
+
+/// Pins, through the outbox, what every vector cleanup stores at each step
+/// and how it ends.
+///
+/// A drop keeps the drop's progress from its first step to its last and
+/// completes with `DropSucceeded`; an abort keeps the build's aborting
+/// progress and completes with `Aborted`. Both run the same stages in either
+/// layout, and on a store admitted to leave rows to compactions they skip
+/// deleting build deltas.
+#[tokio::test]
+async fn every_vector_cleanup_keeps_its_own_progress_and_ends_as_its_operation() {
+    let scope = DataScope::LegacyUnscoped;
+    let small = batch_limits(2, 1024 * 1024, 4, 16 * 1024 * 1024);
+    let label = |stage: &VectorCleanupProgress| match stage {
+        VectorCleanupProgress::RetireCache(_) => "retire_cache",
+        VectorCleanupProgress::DeletePhysical(_) => "delete_physical",
+        VectorCleanupProgress::DeleteDeltas(_) => "delete_deltas",
+        VectorCleanupProgress::Finalize(_) => "finalize",
+    };
+    let mut seen = Vec::new();
+    for admitted in [false, true] {
+        for tenant_property in [None, Some("account_id")] {
+            for aborting in [false, true] {
+                let db = test_db("vector-driver-cleanup-ends").await;
+                if admitted {
+                    dropped::admit_fixture(&db).await;
+                }
+                let driver = driver();
+                let (operation_id, mut claim_sequence) = match (aborting, tenant_property) {
+                    (true, _) => {
+                        let (operation_id, _, _, claim_sequence) =
+                            aborting_build(&db, &driver, tenant_property).await;
+                        (operation_id, claim_sequence)
+                    }
+                    (false, None) => {
+                        let (operation_id, _, claim_sequence) =
+                            unpartitioned_drop(&db, &driver).await;
+                        (operation_id, claim_sequence)
+                    }
+                    (false, Some(_)) => {
+                        let (operation_id, _, _, claim_sequence) =
+                            partitioned_drop(&db, &driver).await;
+                        (operation_id, claim_sequence)
+                    }
+                };
+                let mut stages = Vec::new();
+                let ended = loop {
+                    stages.push(
+                        match read_operation(&db, scope, operation_id).await.progress() {
+                            IndexOperationProgress::VectorBuild(VectorBuildProgress::Aborting(
+                                stage,
+                            )) => ("abort", label(stage)),
+                            IndexOperationProgress::VectorCleanup(stage) => ("drop", label(stage)),
+                            other @ (IndexOperationProgress::VectorBuild(_)
+                            | IndexOperationProgress::SecondaryBuild(_)
+                            | IndexOperationProgress::TextBuild(_)
+                            | IndexOperationProgress::SecondaryCleanup(_)
+                            | IndexOperationProgress::TextCleanup(_)) => {
+                                panic!("a cleanup stores only cleanup progress: {other:?}")
+                            }
+                        },
+                    );
+                    let step =
+                        drive_one(&db, &driver, operation_id, &mut claim_sequence, small).await;
+                    if step != CommittedOperationStep::Progressed {
+                        break step;
+                    }
+                    assert!(stages.len() < 256, "the cleanup exceeded its bounded steps");
+                };
+                assert_eq!(ended, CommittedOperationStep::Completed);
+                let operation = read_operation(&db, scope, operation_id).await;
+                let crate::index_lifecycle::IndexOperationExecutionState::Completed(outcome) =
+                    operation.execution_state()
+                else {
+                    panic!("a completed cleanup stores its outcome");
+                };
+                assert_eq!(
+                    *outcome,
+                    if aborting {
+                        IndexOperationOutcome::Build(BuildOperationOutcome::Aborted)
+                    } else {
+                        IndexOperationOutcome::DropSucceeded
+                    },
+                    "{admitted} {tenant_property:?}"
+                );
+                stages.dedup();
+                seen.push((admitted, tenant_property.is_some(), stages));
+                db.close().await.expect("vector test database closes");
+            }
+        }
+    }
+    let stages = |kind, admitted: bool| {
+        let mut stages = vec![(kind, "retire_cache"), (kind, "delete_physical")];
+        if !admitted {
+            stages.push((kind, "delete_deltas"));
+        }
+        stages.push((kind, "finalize"));
+        stages
+    };
+    assert_eq!(
+        seen,
+        [false, true]
+            .into_iter()
+            .flat_map(|admitted| [false, true]
+                .into_iter()
+                .map(move |partitioned| (admitted, partitioned)))
+            .flat_map(|(admitted, partitioned)| {
+                ["drop", "abort"].map(|kind| (admitted, partitioned, stages(kind, admitted)))
+            })
+            .collect::<Vec<_>>()
+    );
+}
