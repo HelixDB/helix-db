@@ -31,7 +31,6 @@ use crate::search::vector::cache::hydration::{
 };
 use crate::search::vector::cache::registry::{
     VectorCacheCommitOutcome, VectorCacheLifecycle, VectorCacheReadGuardError, VectorCacheRegistry,
-    VectorCacheRetirement,
 };
 use crate::search::vector::cache::store::VectorMemoryAdmissionBudget;
 use crate::search::vector::{ValidatedVectorGenerationHandle, VectorDistanceMetric};
@@ -251,7 +250,7 @@ async fn retirement_drains_the_reservation_and_every_reader_then_tombstones() {
         "retirement still waits for the reserved refresh"
     );
     drop(refresh);
-    assert_eq!(retirement.await, VectorCacheRetirement::ClosedResident);
+    retirement.await;
     assert_eq!(
         lifecycle(&registry, &handle),
         Some(VectorCacheLifecycle::Closed)
@@ -268,10 +267,7 @@ async fn retirement_drains_the_reservation_and_every_reader_then_tombstones() {
         Some(VectorCacheLifecycle::Closed),
         "the tombstone blocks hydration until it is forgotten"
     );
-    assert_eq!(
-        registry.retire(&handle).await,
-        VectorCacheRetirement::ClosedResident
-    );
+    registry.retire(&handle).await;
     assert!(registry.forget_validated_closed(&handle));
     assert_eq!(lifecycle(&registry, &handle), None);
     hydrate(&db, &registry, vec![active]).await.unwrap();
@@ -299,7 +295,7 @@ async fn retirement_waits_for_readers_after_the_reservation_drains() {
         "retirement still waits for the reader"
     );
     drop(reader);
-    assert_eq!(retirement.await, VectorCacheRetirement::ClosedResident);
+    retirement.await;
     assert_eq!(
         lifecycle(&registry, &handle),
         Some(VectorCacheLifecycle::Closed)
@@ -331,10 +327,7 @@ async fn a_cancelled_retirement_stays_retiring_and_a_retry_closes() {
     assert!(reader.store().get_upper_vector(1).is_some());
 
     drop(reader);
-    assert_eq!(
-        registry.retire(&handle).await,
-        VectorCacheRetirement::ClosedResident
-    );
+    registry.retire(&handle).await;
     assert_eq!(
         lifecycle(&registry, &handle),
         Some(VectorCacheLifecycle::Closed)
@@ -355,13 +348,7 @@ async fn concurrent_retirements_both_close_once_the_reader_drains() {
     assert!(futures::poll!(&mut first).is_pending());
     assert!(futures::poll!(&mut second).is_pending());
     drop(reader);
-    assert_eq!(
-        tokio::join!(first, second),
-        (
-            VectorCacheRetirement::ClosedResident,
-            VectorCacheRetirement::ClosedResident
-        )
-    );
+    tokio::join!(first, second);
     assert_eq!(
         lifecycle(&registry, &handle),
         Some(VectorCacheLifecycle::Closed)
@@ -392,7 +379,7 @@ async fn a_retiring_store_still_evicts_resolved_commits() {
     assert!(reader.store().get_upper_vector(8).is_some());
     let store = Arc::clone(reader.store());
     drop(reader);
-    assert_eq!(retirement.await, VectorCacheRetirement::ClosedResident);
+    retirement.await;
     assert_eq!(Arc::strong_count(&store), 1);
 }
 
@@ -409,7 +396,7 @@ async fn vacant_hydrating_and_unseen_identities_retire() {
         Some(VectorCacheLifecycle::Retiring)
     );
     drop(initial);
-    assert_eq!(retirement.await, VectorCacheRetirement::ClosedResident);
+    retirement.await;
     assert_eq!(
         lifecycle(&registry, &hydrating),
         Some(VectorCacheLifecycle::Closed)
@@ -421,20 +408,14 @@ async fn vacant_hydrating_and_unseen_identities_retire() {
         lifecycle(&registry, &vacant),
         Some(VectorCacheLifecycle::Vacant)
     );
-    assert_eq!(
-        registry.retire(&vacant).await,
-        VectorCacheRetirement::ClosedResident
-    );
+    registry.retire(&vacant).await;
     assert_eq!(
         lifecycle(&registry, &vacant),
         Some(VectorCacheLifecycle::Closed)
     );
 
     let (_, unseen) = active_vector(9, 91);
-    assert_eq!(
-        registry.retire(&unseen).await,
-        VectorCacheRetirement::ClosedEmpty
-    );
+    registry.retire(&unseen).await;
     assert_eq!(
         lifecycle(&registry, &unseen),
         Some(VectorCacheLifecycle::Closed)

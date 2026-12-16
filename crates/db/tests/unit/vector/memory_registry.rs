@@ -164,7 +164,7 @@ async fn retention_contracts() {
         .await
         .expect_err("the store is not retained");
     drop(retiring);
-    assert_eq!(retirement.await, VectorCacheRetirement::ClosedResident);
+    retirement.await;
 }
 
 /// Prepares one fenced commit whose write set dirties node 7.
@@ -250,10 +250,7 @@ async fn commit_fence_contracts() {
     // Writer sweeps release orphaned fences only; reader sweeps also release
     // inactive entries. Neither forgets a tombstone.
     let retired = validated(2);
-    assert_eq!(
-        registry.retire(&retired).await,
-        VectorCacheRetirement::ClosedEmpty
-    );
+    registry.retire(&retired).await;
     registry.sweep(DataScope::LegacyUnscoped, &std::collections::HashSet::new());
     assert!(registry.resident_guard_for(&handle).is_ok());
     assert!(matches!(
@@ -262,10 +259,7 @@ async fn commit_fence_contracts() {
     ));
     let reader = VectorCacheRegistry::new(VectorCacheRole::Reader);
     assert!(reader.publish_hydrated(&handle, store(&identity)).await);
-    assert_eq!(
-        reader.retire(&retired).await,
-        VectorCacheRetirement::ClosedEmpty
-    );
+    reader.retire(&retired).await;
     reader.sweep(DataScope::LegacyUnscoped, &std::collections::HashSet::new());
     assert!(matches!(
         reader.resident_guard_for(&handle),
@@ -286,10 +280,7 @@ async fn commit_fence_contracts() {
             VectorCacheLifecycle::Vacant
         ))
     ));
-    assert_eq!(
-        registry.retire(&vacant).await,
-        VectorCacheRetirement::ClosedResident
-    );
+    registry.retire(&vacant).await;
     assert!(registry.forget_validated_closed(&vacant));
 }
 
@@ -452,16 +443,10 @@ async fn identity_hydration_and_read_guard_contracts() {
         ));
         assert!(!retirement.is_finished());
         drop(guard);
-        assert_eq!(
-            retirement.await.unwrap(),
-            VectorCacheRetirement::ClosedResident
-        );
+        retirement.await.unwrap();
         assert_eq!(entry.lifecycle(), VectorCacheLifecycle::Closed);
         assert!(registry.resident_guard_for(&handle).is_err());
-        assert_eq!(
-            registry.retire(&handle).await,
-            VectorCacheRetirement::ClosedResident
-        );
+        registry.retire(&handle).await;
     }
 
     {
@@ -485,10 +470,7 @@ async fn identity_hydration_and_read_guard_contracts() {
                 .finish_published(store_at(&handle, 0, 9, b"stale"))
                 .await
         );
-        assert_eq!(
-            retirement.await.unwrap(),
-            VectorCacheRetirement::ClosedResident
-        );
+        retirement.await.unwrap();
         assert!(Arc::ptr_eq(&entry, &registry.entry(&handle).unwrap()));
         assert!(matches!(
             registry.prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded),
@@ -513,10 +495,7 @@ async fn identity_hydration_and_read_guard_contracts() {
                 .await
         );
         let first_entry = registry.entry(&first).unwrap();
-        assert_eq!(
-            registry.retire(&first).await,
-            VectorCacheRetirement::ClosedResident
-        );
+        registry.retire(&first).await;
         let successor = reserve_initial(
             &registry,
             &successor,
@@ -529,10 +508,7 @@ async fn identity_hydration_and_read_guard_contracts() {
     {
         let registry = VectorCacheRegistry::default();
         let handle = validated(1);
-        assert_eq!(
-            registry.retire(&handle).await,
-            VectorCacheRetirement::ClosedEmpty
-        );
+        registry.retire(&handle).await;
         assert!(matches!(
             registry.prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded),
             Err(VectorCacheLifecycle::Closed)
@@ -608,7 +584,7 @@ async fn identity_hydration_and_read_guard_contracts() {
         assert!(resident.get_upper_vector(7).is_none());
         assert!(resident.get_upper_neighbors_bytes(2, 9).is_none());
         drop(guard);
-        assert_eq!(retirement.await, VectorCacheRetirement::ClosedResident);
+        retirement.await;
     }
 
     {
@@ -636,7 +612,7 @@ async fn identity_hydration_and_read_guard_contracts() {
             .resolve(VectorCacheCommitOutcome::MaybeApplied)
             .await;
         drop(initial);
-        assert_eq!(retirement.await, VectorCacheRetirement::ClosedResident);
+        retirement.await;
     }
 
     {
@@ -667,14 +643,8 @@ async fn identity_hydration_and_read_guard_contracts() {
                 .is_err()
         );
         drop(guard);
-        assert_eq!(
-            first_retirement.await,
-            VectorCacheRetirement::ClosedResident
-        );
-        assert_eq!(
-            second_retirement.await,
-            VectorCacheRetirement::ClosedResident
-        );
+        first_retirement.await;
+        second_retirement.await;
     }
 
     {
@@ -844,7 +814,7 @@ async fn identity_hydration_and_read_guard_contracts() {
                 .is_err()
         );
         drop(initial);
-        assert_eq!(retirement.await, VectorCacheRetirement::ClosedResident);
+        retirement.await;
     }
 
     {
@@ -874,7 +844,7 @@ async fn identity_hydration_and_read_guard_contracts() {
                 .is_err()
         );
         assert!(!refresh.finish_published(replacement).await);
-        assert_eq!(retirement.await, VectorCacheRetirement::ClosedResident);
+        retirement.await;
         assert!(matches!(
             registry.resident_guard_for(&handle),
             Err(VectorCacheReadGuardError::Unavailable(
@@ -909,7 +879,7 @@ async fn identity_hydration_and_read_guard_contracts() {
                 .is_err()
         );
         drop(refresh);
-        assert_eq!(retirement.await, VectorCacheRetirement::ClosedResident);
+        retirement.await;
     }
 
     {
@@ -925,10 +895,10 @@ async fn identity_hydration_and_read_guard_contracts() {
                 .await
         );
         assert!(!registry.forget_cleanup_generation(&authority));
-        assert_eq!(registry.retire_cleanup_generation(&authority).await, 1);
+        registry.retire_cleanup_generation(&authority).await;
         assert!(registry.forget_cleanup_generation(&authority));
 
-        assert_eq!(registry.retire_cleanup_generation(&authority).await, 0);
+        registry.retire_cleanup_generation(&authority).await;
         assert!(matches!(
             registry.prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded),
             Err(VectorCacheLifecycle::Closed)

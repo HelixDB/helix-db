@@ -649,15 +649,6 @@ pub(crate) enum VectorCacheReadGuardError {
     ReaderLimit,
 }
 
-/// Outcome of closing an exact generation in the process-local registry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VectorCacheRetirement {
-    /// Drop installed a closed tombstone before any cache admission occurred.
-    ClosedEmpty,
-    /// An existing matching entry was drained and closed.
-    ClosedResident,
-}
-
 /// Entries and commit fences of the identities in one data scope.
 #[derive(Default)]
 struct VectorCacheScopeState {
@@ -859,10 +850,7 @@ impl VectorCacheRegistry {
     /// guards keep their immutable `Arc` alive while new guards are rejected.
     /// If no cache was admitted, a closed tombstone still prevents hydration
     /// from racing later physical cleanup.
-    pub(crate) async fn retire(
-        &self,
-        handle: &ValidatedVectorGenerationHandle,
-    ) -> VectorCacheRetirement {
+    pub(crate) async fn retire(&self, handle: &ValidatedVectorGenerationHandle) {
         let identity = VectorCacheIdentity::from_validated(handle);
         let entry = {
             let mut state = self.state.write();
@@ -882,10 +870,9 @@ impl VectorCacheRegistry {
             }
         };
         let Some(entry) = entry else {
-            return VectorCacheRetirement::ClosedEmpty;
+            return;
         };
         entry.retire().await;
-        VectorCacheRetirement::ClosedResident
     }
 
     /// Atomically fences and drains every cache revision/partition in a generation.
@@ -896,7 +883,7 @@ impl VectorCacheRegistry {
     pub(crate) async fn retire_cleanup_generation(
         &self,
         authority: &ValidatedVectorCleanupAuthority,
-    ) -> usize {
+    ) {
         let fence = VectorCacheGenerationFence::from_cleanup(authority);
         let entries = {
             let mut state = self.state.write();
@@ -910,11 +897,9 @@ impl VectorCacheRegistry {
                 .map(|(_, entry)| Arc::clone(entry))
                 .collect::<Vec<_>>()
         };
-        let count = entries.len();
         for entry in entries {
             entry.retire().await;
         }
-        count
     }
 
     /// Releases process-local state of `scope` that no Active generation or
@@ -1317,10 +1302,7 @@ mod tests {
         assert!(!retirement.is_finished());
         drop(guard);
 
-        assert_eq!(
-            retirement.await.unwrap(),
-            VectorCacheRetirement::ClosedResident
-        );
+        retirement.await.unwrap();
         assert_eq!(entry.lifecycle(), VectorCacheLifecycle::Closed);
         assert!(registry.resident_guard_for(&handle).is_err());
     }
@@ -1330,7 +1312,7 @@ mod tests {
         let registry = VectorCacheRegistry::default();
         let (authority, stale_active_generation) = cleaning_authority();
 
-        assert_eq!(registry.retire_cleanup_generation(&authority).await, 0);
+        registry.retire_cleanup_generation(&authority).await;
         assert_eq!(
             registry
                 .prepare_hydration(
@@ -1373,10 +1355,7 @@ mod tests {
                 .finish_published(store_at(&handle, 0, 9, b"stale"))
                 .await
         );
-        assert_eq!(
-            retirement.await.unwrap(),
-            VectorCacheRetirement::ClosedResident
-        );
+        retirement.await.unwrap();
 
         assert_eq!(
             registry
@@ -1408,10 +1387,7 @@ mod tests {
             .await
         );
         let first_entry = registry.entry(&first).unwrap();
-        assert_eq!(
-            registry.retire(&first).await,
-            VectorCacheRetirement::ClosedResident
-        );
+        registry.retire(&first).await;
 
         let successor_reservation = reserve_initial(
             &registry,
@@ -1448,10 +1424,7 @@ mod tests {
                 .await
             );
         }
-        assert_eq!(
-            registry.retire(&retired).await,
-            VectorCacheRetirement::ClosedEmpty
-        );
+        registry.retire(&retired).await;
         let released_guard = registry.resident_guard_for(&released).unwrap();
 
         registry.sweep(
@@ -1524,10 +1497,7 @@ mod tests {
         let registry = VectorCacheRegistry::default();
         let handle = validated(1);
 
-        assert_eq!(
-            registry.retire(&handle).await,
-            VectorCacheRetirement::ClosedEmpty
-        );
+        registry.retire(&handle).await;
         assert_eq!(
             registry
                 .prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded)
@@ -1751,7 +1721,7 @@ mod tests {
         );
 
         assert!(!refresh.finish_published(replacement).await);
-        assert_eq!(retirement.await, VectorCacheRetirement::ClosedResident);
+        retirement.await;
         assert!(matches!(
             registry.resident_guard_for(&handle),
             Err(VectorCacheReadGuardError::Unavailable(
@@ -2182,24 +2152,18 @@ mod tests {
         let handle = validated(1);
         let identity = VectorCacheIdentity::from_validated(&handle);
         let pending = prepare_dirty_commit(&registry, &handle, 7);
-        assert_eq!(
-            registry.retire(&handle).await,
-            VectorCacheRetirement::ClosedEmpty
-        );
+        registry.retire(&handle).await;
         assert!(registry.forget_closed(&identity));
         assert!(fenced_identities(&registry).contains(&identity));
         pending.resolve(VectorCacheCommitOutcome::Rejected).await;
 
-        assert_eq!(
-            registry.retire(&handle).await,
-            VectorCacheRetirement::ClosedEmpty
-        );
+        registry.retire(&handle).await;
         assert!(registry.forget_closed(&identity));
         assert!(fenced_identities(&registry).is_empty());
 
         let (authority, generation) = cleaning_authority();
         assert!(publish_initial(&registry, &generation, store_at(&generation, 1, 7, b"x")).await);
-        assert_eq!(registry.retire_cleanup_generation(&authority).await, 1);
+        registry.retire_cleanup_generation(&authority).await;
         assert!(registry.forget_cleanup_generation(&authority));
         assert!(fenced_identities(&registry).is_empty());
     }
@@ -2217,10 +2181,7 @@ mod tests {
         drop(initial);
         assert_eq!(entry.lifecycle(), VectorCacheLifecycle::Vacant);
 
-        assert_eq!(
-            registry.retire(&handle).await,
-            VectorCacheRetirement::ClosedResident
-        );
+        registry.retire(&handle).await;
         assert_eq!(entry.lifecycle(), VectorCacheLifecycle::Closed);
         assert!(matches!(
             registry.prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded),
