@@ -74,16 +74,7 @@ struct VectorMutationTarget {
 #[derive(Debug, Clone)]
 enum VectorMutationMode {
     /// Planner-visible generation the queue worker publishes into.
-    Active(
-        #[cfg_attr(
-            not(test),
-            expect(
-                dead_code,
-                reason = "writes only queue work; tests publish through the handle directly"
-            )
-        )]
-        ActiveIndexHandle,
-    ),
+    Active,
     /// Hidden build, owned by this operation, that scans source rows; queued
     /// work waits for activation.
     Building(IndexOperationId),
@@ -116,7 +107,7 @@ impl VectorMutationSet {
             generation: target.generation,
             definition: &target.definition,
             build_operation: match &target.mode {
-                VectorMutationMode::Active(_) => None,
+                VectorMutationMode::Active => None,
                 VectorMutationMode::Building(operation_id) => Some(*operation_id),
             },
         })
@@ -143,27 +134,23 @@ impl VectorMutationSet {
         entry: super::mutation_catalog::MutationCatalogEntry<'_>,
         definition: &ValidatedVectorIndexDefinition,
     ) -> Result<usize> {
-        let (record, handle) = match entry {
-            super::mutation_catalog::MutationCatalogEntry::Building(record) => (record, None),
-            super::mutation_catalog::MutationCatalogEntry::Active { record, handle } => {
-                if !matches!(handle, ActiveIndexHandle::Vector { .. }) {
-                    return Err(corruption(
-                        "active vector record carried another family handle",
-                    ));
-                }
-                (record, Some(handle))
-            }
-        };
-        let mode = match handle {
-            Some(handle) => VectorMutationMode::Active(handle.clone()),
-            None => {
+        let (record, mode) = match entry {
+            super::mutation_catalog::MutationCatalogEntry::Building(record) => {
                 let IndexStateV2::Building {
                     build_operation_id, ..
                 } = record.state()
                 else {
                     return Err(corruption("hidden vector mutation target is not building"));
                 };
-                VectorMutationMode::Building(*build_operation_id)
+                (record, VectorMutationMode::Building(*build_operation_id))
+            }
+            super::mutation_catalog::MutationCatalogEntry::Active { record, handle } => {
+                if !matches!(handle, ActiveIndexHandle::Vector { .. }) {
+                    return Err(corruption(
+                        "active vector record carried another family handle",
+                    ));
+                }
+                (record, VectorMutationMode::Active)
             }
         };
         let ordinal = self.targets.len();
@@ -427,13 +414,13 @@ mod tests {
         }
     }
 
-    /// Publishes one transaction's entity transitions into every Active
-    /// target through queued publication staging, the only production writer
+    /// Publishes one transaction's entity transitions into an Active target
+    /// through queued publication staging, the only production writer
     /// of Active vector rows, with no acknowledgement beside them.
     async fn maintain_entities(
         db: &Db,
         transaction: &DbTransaction,
-        mutations: &VectorMutationSet,
+        target: &ActiveTarget,
         cache_writes: &VectorCacheWriteSet,
         entities: &[VectorEntityMutation<'_>],
     ) -> Result<()> {
@@ -446,87 +433,90 @@ mod tests {
             )),
             presearch_workers: None,
         };
-        for target in &mutations.targets {
-            let VectorMutationMode::Active(handle) = &target.mode else {
+        let mut effects = Vec::new();
+        for entity in entities {
+            let before = vector_document(&target.definition, entity.before)?;
+            let after = vector_document(&target.definition, entity.after)?;
+            if before == after {
+                // The producer queues nothing for an unchanged document.
                 continue;
-            };
-            let mut effects = Vec::new();
-            for entity in entities {
-                let before = vector_document(&target.definition, entity.before)?;
-                let after = vector_document(&target.definition, entity.after)?;
-                if before == after {
-                    // The producer queues nothing for an unchanged document.
-                    continue;
-                }
-                effects.push(publication::QueuedVectorEffect {
-                    entity_id: IndexEntityId::new(entity.entity_id),
-                    stale: before
-                        .map(|document| document.partition)
-                        .into_iter()
-                        .collect(),
-                    replacement: after
-                        .map(|document| {
-                            crate::encoding::v2::values::indexes::operation_queue::QueuedVectorReplacement::try_new(
-                                document.partition,
-                                document.vector.into(),
-                            )
-                        })
-                        .transpose()
-                        .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?,
-                });
             }
-            let Some(expected) = NonZeroUsize::new(effects.len()) else {
-                continue;
-            };
-            let ActiveIndexHandle::Vector {
-                scope,
-                index_id,
-                generation,
-                ..
-            } = handle
-            else {
-                panic!("an Active vector target projects a vector handle");
-            };
-            let permit = crate::index_lifecycle::IndexScopeGates::default()
-                .publication_permit(crate::index_lifecycle::queue::QueueTarget::new(
-                    *scope,
-                    *index_id,
-                    *generation,
-                ))
-                .await;
-            let staged = match publication::stage_active_effects(
-                db,
-                transaction,
-                &permit,
-                handle,
-                &effects,
-                SearchIndexBackfillLimits::default().batch(),
-                AcknowledgementOutput {
-                    operations: 0,
-                    bytes: 0,
-                },
-                &resources,
-                cache_writes,
-                None,
-                std::num::NonZeroU64::MIN,
-            )
-            .await?
-            {
-                publication::StagedEffects::Prefix { staged, .. } => staged,
-                publication::StagedEffects::NoneFits => {
-                    panic!("every effect fits the default budget")
-                }
-                publication::StagedEffects::Failed { error, .. } => return Err(error),
-            };
-            assert_eq!(staged, expected);
+            effects.push(publication::QueuedVectorEffect {
+                entity_id: IndexEntityId::new(entity.entity_id),
+                stale: before
+                    .map(|document| document.partition)
+                    .into_iter()
+                    .collect(),
+                replacement: after
+                    .map(|document| {
+                        crate::encoding::v2::values::indexes::operation_queue::QueuedVectorReplacement::try_new(
+                            document.partition,
+                            document.vector.into(),
+                        )
+                    })
+                    .transpose()
+                    .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?,
+            });
         }
+        let Some(expected) = NonZeroUsize::new(effects.len()) else {
+            return Ok(());
+        };
+        let ActiveIndexHandle::Vector {
+            scope,
+            index_id,
+            generation,
+            ..
+        } = &target.handle
+        else {
+            panic!("an Active vector target projects a vector handle");
+        };
+        let permit = crate::index_lifecycle::IndexScopeGates::default()
+            .publication_permit(crate::index_lifecycle::queue::QueueTarget::new(
+                *scope,
+                *index_id,
+                *generation,
+            ))
+            .await;
+        let staged = match publication::stage_active_effects(
+            db,
+            transaction,
+            &permit,
+            &target.handle,
+            &effects,
+            SearchIndexBackfillLimits::default().batch(),
+            AcknowledgementOutput {
+                operations: 0,
+                bytes: 0,
+            },
+            &resources,
+            cache_writes,
+            None,
+            std::num::NonZeroU64::MIN,
+        )
+        .await?
+        {
+            publication::StagedEffects::Prefix { staged, .. } => staged,
+            publication::StagedEffects::NoneFits => {
+                panic!("every effect fits the default budget")
+            }
+            publication::StagedEffects::Failed { error, .. } => return Err(error),
+        };
+        assert_eq!(staged, expected);
         Ok(())
+    }
+
+    /// One Active generation a test publishes into through its handle.
+    struct ActiveTarget {
+        index_id: IndexId,
+        generation: IndexGenerationId,
+        definition: ValidatedVectorIndexDefinition,
+        handle: ActiveIndexHandle,
     }
 
     fn active_target(
         definition: ValidatedVectorIndexDefinition,
         layout: VectorPhysicalLayout,
-    ) -> (VectorMutationTarget, ActiveIndexHandle) {
+    ) -> ActiveTarget {
         let operation_id = IndexOperationId::new_v4();
         let dynamic = ValidatedDynamicIndexDefinition::Vector(definition.clone());
         let record = IndexRecordV2::building(
@@ -545,15 +535,12 @@ mod tests {
         .unwrap();
         let handle = ActiveIndexHandle::try_from_record(DataScope::LegacyUnscoped, &record)
             .expect("active vector projects a handle");
-        (
-            VectorMutationTarget {
-                index_id: record.index_id(),
-                generation: record.state().generation(),
-                definition,
-                mode: VectorMutationMode::Active(handle.clone()),
-            },
+        ActiveTarget {
+            index_id: record.index_id(),
+            generation: record.state().generation(),
+            definition,
             handle,
-        )
+        }
     }
 
     /// A hidden build's target carries its owning operation, an Active one
@@ -622,12 +609,12 @@ mod tests {
         physical_index_id: VectorPhysicalIndexId,
     ) {
         let db = test_db(db_name).await;
-        let (target, active) = active_target(
+        let target = active_target(
             validated_definition(None, metric),
             VectorPhysicalLayout::Unpartitioned { physical_index_id },
         );
         let generation = vector::ValidatedVectorGenerationHandle::try_from_active::<D>(
-            &active,
+            &target.handle,
             physical_index_id,
         )
         .unwrap();
@@ -645,9 +632,6 @@ mod tests {
             .unwrap();
         create.commit().await.unwrap();
 
-        let mutations = VectorMutationSet {
-            targets: vec![target],
-        };
         let cache_writes = VectorCacheWriteSet::default();
         let properties = vec![
             property("$label", PropertyValue::String("Document".to_string())),
@@ -657,7 +641,7 @@ mod tests {
         maintain_entities(
             &db,
             &insert,
-            &mutations,
+            &target,
             &cache_writes,
             &[VectorEntityMutation::new(
                 IndexElementKind::Node,
@@ -675,7 +659,7 @@ mod tests {
         maintain_entities(
             &db,
             &delete,
-            &mutations,
+            &target,
             &cache_writes,
             &[VectorEntityMutation::new(
                 IndexElementKind::Node,
@@ -896,13 +880,13 @@ mod tests {
     async fn one_publication_stages_a_batch_of_inserts_updates_and_deletes() {
         let db = test_db("vector-active-publication-batch").await;
         let physical_index_id = VectorPhysicalIndexId::new(44).unwrap();
-        let (target, active) = active_target(
+        let target = active_target(
             validated_definition(None, VectorDistanceMetric::Euclidean),
             VectorPhysicalLayout::Unpartitioned { physical_index_id },
         );
         let generation = vector::ValidatedVectorGenerationHandle::try_from_active::<
             vector::distance::Euclidean,
-        >(&active, physical_index_id)
+        >(&target.handle, physical_index_id)
         .unwrap();
         let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
             &generation,
@@ -921,9 +905,6 @@ mod tests {
             .unwrap();
         create.commit().await.unwrap();
 
-        let mutations = VectorMutationSet {
-            targets: vec![target],
-        };
         let cache_writes = VectorCacheWriteSet::default();
         let document = |vector: [f32; 3]| {
             vec![
@@ -939,7 +920,7 @@ mod tests {
         maintain_entities(
             &db,
             &insert,
-            &mutations,
+            &target,
             &cache_writes,
             &[
                 VectorEntityMutation::new(IndexElementKind::Node, 1, &[], &first),
@@ -956,7 +937,7 @@ mod tests {
         maintain_entities(
             &db,
             &change,
-            &mutations,
+            &target,
             &cache_writes,
             &[
                 VectorEntityMutation::new(IndexElementKind::Node, 1, &first, &replacement),
@@ -989,7 +970,7 @@ mod tests {
     async fn active_missing_property_delete_stages_no_partition_work() {
         let db = test_db("vector-active-missing-property-delete").await;
         let definition = validated_definition(Some("account_id"), VectorDistanceMetric::Euclidean);
-        let (target, _) = active_target(definition, VectorPhysicalLayout::Partitioned);
+        let target = active_target(definition, VectorPhysicalLayout::Partitioned);
         let properties = vec![
             property("$label", PropertyValue::String("Document".to_string())),
             property("account_id", PropertyValue::I64(7)),
@@ -1000,15 +981,12 @@ mod tests {
         let partition = VectorTenantPartition::try_from_partition(partition).unwrap();
         let index_id = target.index_id;
         let generation = target.generation;
-        let mutations = VectorMutationSet {
-            targets: vec![target],
-        };
         let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
 
         maintain_entities(
             &db,
             &transaction,
-            &mutations,
+            &target,
             &VectorCacheWriteSet::default(),
             &[VectorEntityMutation::new(
                 IndexElementKind::Node,
@@ -1040,12 +1018,9 @@ mod tests {
     async fn active_tenant_removal_tolerates_a_missing_partition_mapping() {
         let db = test_db("vector-active-missing-tenant-mapping").await;
         let definition = validated_definition(Some("account_id"), VectorDistanceMetric::Euclidean);
-        let (target, _) = active_target(definition, VectorPhysicalLayout::Partitioned);
+        let target = active_target(definition, VectorPhysicalLayout::Partitioned);
         let index_id = target.index_id;
         let generation = target.generation;
-        let mutations = VectorMutationSet {
-            targets: vec![target],
-        };
         let cache_writes = VectorCacheWriteSet::default();
         let properties = vec![
             property("$label", PropertyValue::String("Document".to_string())),
@@ -1053,7 +1028,7 @@ mod tests {
             property("embedding", PropertyValue::F32Array(vec![1.0, 2.0, 3.0])),
         ];
         let partition = VectorTenantPartition::try_from_partition(
-            vector_partition(&mutations.targets[0].definition, &properties)
+            vector_partition(&target.definition, &properties)
                 .unwrap()
                 .expect("label and tenant project a partition"),
         )
@@ -1063,7 +1038,7 @@ mod tests {
         maintain_entities(
             &db,
             &transaction,
-            &mutations,
+            &target,
             &cache_writes,
             &[VectorEntityMutation::new(
                 IndexElementKind::Node,
@@ -1108,10 +1083,7 @@ mod tests {
         .await
         .unwrap();
         let definition = validated_definition(Some("account_id"), VectorDistanceMetric::Euclidean);
-        let (target, _) = active_target(definition, VectorPhysicalLayout::Partitioned);
-        let mutations = VectorMutationSet {
-            targets: vec![target],
-        };
+        let target = active_target(definition, VectorPhysicalLayout::Partitioned);
         let properties = vec![
             property("$label", PropertyValue::String("Document".to_string())),
             property("account_id", PropertyValue::I64(7)),
@@ -1123,7 +1095,7 @@ mod tests {
             maintain_entities(
                 &db,
                 &transaction,
-                &mutations,
+                &target,
                 &VectorCacheWriteSet::default(),
                 &[VectorEntityMutation::new(
                     IndexElementKind::Node,
@@ -1146,7 +1118,7 @@ mod tests {
     async fn active_tenant_upsert_rejects_mistyped_partition_mapping() {
         let db = test_db("vector-active-mistyped-tenant-mapping").await;
         let definition = validated_definition(Some("account_id"), VectorDistanceMetric::Euclidean);
-        let (target, _) = active_target(definition, VectorPhysicalLayout::Partitioned);
+        let target = active_target(definition, VectorPhysicalLayout::Partitioned);
         let properties = vec![
             property("$label", PropertyValue::String("Document".to_string())),
             property("account_id", PropertyValue::I64(7)),
@@ -1177,15 +1149,12 @@ mod tests {
         .await
         .unwrap();
         let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
-        let mutations = VectorMutationSet {
-            targets: vec![target],
-        };
 
         assert!(matches!(
             maintain_entities(
                 &db,
                 &transaction,
-                &mutations,
+                &target,
                 &VectorCacheWriteSet::default(),
                 &[VectorEntityMutation::new(
                     IndexElementKind::Node,
@@ -1207,11 +1176,11 @@ mod tests {
     async fn active_tenant_upsert_rejects_preexisting_allocated_physical_index() {
         let db = test_db("vector-active-tenant-physical-collision").await;
         let definition = validated_definition(Some("account_id"), VectorDistanceMetric::Euclidean);
-        let (target, active) = active_target(definition, VectorPhysicalLayout::Partitioned);
+        let target = active_target(definition, VectorPhysicalLayout::Partitioned);
         let physical_index_id = repository::peek_vector_physical_id(&db).await.unwrap();
         let generation = vector::ValidatedVectorGenerationHandle::try_from_active::<
             vector::distance::Euclidean,
-        >(&active, physical_index_id)
+        >(&target.handle, physical_index_id)
         .unwrap();
         let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
             &generation,
@@ -1235,15 +1204,12 @@ mod tests {
             property("embedding", PropertyValue::F32Array(vec![1.0, 2.0, 3.0])),
         ];
         let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
-        let mutations = VectorMutationSet {
-            targets: vec![target],
-        };
 
         assert!(matches!(
             maintain_entities(
                 &db,
                 &transaction,
-                &mutations,
+                &target,
                 &VectorCacheWriteSet::default(),
                 &[VectorEntityMutation::new(
                     IndexElementKind::Node,
@@ -1264,7 +1230,7 @@ mod tests {
     async fn active_tenant_move_rejects_mapping_without_physical_index() {
         let db = test_db("vector-active-tenant-missing-physical-index").await;
         let definition = validated_definition(Some("account_id"), VectorDistanceMetric::Euclidean);
-        let (target, _) = active_target(definition, VectorPhysicalLayout::Partitioned);
+        let target = active_target(definition, VectorPhysicalLayout::Partitioned);
         let properties = |tenant: i64| {
             vec![
                 property("$label", PropertyValue::String("Document".to_string())),
@@ -1292,14 +1258,11 @@ mod tests {
         .unwrap();
         mapping.commit().await.unwrap();
         let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
-        let mutations = VectorMutationSet {
-            targets: vec![target],
-        };
 
         assert!(maintain_entities(
             &db,
             &transaction,
-            &mutations,
+            &target,
             &VectorCacheWriteSet::default(),
             &[VectorEntityMutation::new(
                 IndexElementKind::Node,
@@ -1318,10 +1281,7 @@ mod tests {
     async fn active_tenant_move_allocates_mapping_with_first_work_and_removes_old_row() {
         let db = test_db("vector-active-tenant-move").await;
         let definition = validated_definition(Some("account_id"), VectorDistanceMetric::Euclidean);
-        let (target, active) = active_target(definition, VectorPhysicalLayout::Partitioned);
-        let mutations = VectorMutationSet {
-            targets: vec![target.clone()],
-        };
+        let target = active_target(definition, VectorPhysicalLayout::Partitioned);
         let cache_writes = VectorCacheWriteSet::default();
         let properties = |tenant: i64, vector: Vec<f32>| {
             vec![
@@ -1337,7 +1297,7 @@ mod tests {
         maintain_entities(
             &db,
             &insert,
-            &mutations,
+            &target,
             &cache_writes,
             &[VectorEntityMutation::new(
                 IndexElementKind::Node,
@@ -1368,7 +1328,7 @@ mod tests {
         .expect("first mutation publishes mapping");
         let first_generation = vector::ValidatedVectorGenerationHandle::try_from_active::<
             vector::distance::Euclidean,
-        >(&active, first_physical)
+        >(&target.handle, first_physical)
         .unwrap();
         let first_index = VectorIndex::<vector::distance::Euclidean>::from_generation(
             &first_generation,
@@ -1381,7 +1341,7 @@ mod tests {
         maintain_entities(
             &db,
             &update,
-            &mutations,
+            &target,
             &cache_writes,
             &[VectorEntityMutation::new(
                 IndexElementKind::Node,
@@ -1437,7 +1397,7 @@ mod tests {
         assert_ne!(first_physical, second_physical);
         let second_generation = vector::ValidatedVectorGenerationHandle::try_from_active::<
             vector::distance::Euclidean,
-        >(&active, second_physical)
+        >(&target.handle, second_physical)
         .unwrap();
         let second_index = VectorIndex::<vector::distance::Euclidean>::from_generation(
             &second_generation,
@@ -1472,7 +1432,7 @@ mod tests {
     /// `properties` routes to.
     async fn tenant_index(
         db: &Db,
-        target: &VectorMutationTarget,
+        target: &ActiveTarget,
         active: &ActiveIndexHandle,
         properties: &[Property],
     ) -> (
@@ -1515,10 +1475,7 @@ mod tests {
     async fn active_tenant_move_onto_its_indexed_state_still_removes_the_stale_tenant() {
         let db = test_db("vector-active-tenant-move-replay").await;
         let definition = validated_definition(Some("account_id"), VectorDistanceMetric::Euclidean);
-        let (target, active) = active_target(definition, VectorPhysicalLayout::Partitioned);
-        let mutations = VectorMutationSet {
-            targets: vec![target.clone()],
-        };
+        let target = active_target(definition, VectorPhysicalLayout::Partitioned);
         let cache_writes = VectorCacheWriteSet::default();
         let properties = |tenant: i64, vector: Vec<f32>| {
             vec![
@@ -1546,7 +1503,7 @@ mod tests {
             maintain_entities(
                 &db,
                 &insert,
-                &mutations,
+                &target,
                 &cache_writes,
                 &entities
                     .iter()
@@ -1559,8 +1516,10 @@ mod tests {
             .unwrap();
             insert.commit().await.unwrap();
         }
-        let (stale_physical, stale_index) = tenant_index(&db, &target, &active, &stale).await;
-        let (moved_physical, moved_index) = tenant_index(&db, &target, &active, &moved).await;
+        let (stale_physical, stale_index) =
+            tenant_index(&db, &target, &target.handle, &stale).await;
+        let (moved_physical, moved_index) =
+            tenant_index(&db, &target, &target.handle, &moved).await;
         assert!(stale_index.get_item(&db, 19).await.unwrap().is_some());
         let destination = physical_rows(&db, moved_physical).await;
 
@@ -1568,7 +1527,7 @@ mod tests {
         maintain_entities(
             &db,
             &update,
-            &mutations,
+            &target,
             &cache_writes,
             &[VectorEntityMutation::new(
                 IndexElementKind::Node,
@@ -1593,10 +1552,7 @@ mod tests {
     async fn tenant_partition_reclaims_only_after_last_delete_and_reinsert_uses_fresh_id() {
         let db = test_db("vector-active-tenant-last-delete").await;
         let definition = validated_definition(Some("account_id"), VectorDistanceMetric::Euclidean);
-        let (target, active) = active_target(definition, VectorPhysicalLayout::Partitioned);
-        let mutations = VectorMutationSet {
-            targets: vec![target.clone()],
-        };
+        let target = active_target(definition, VectorPhysicalLayout::Partitioned);
         let properties = vec![
             property("$label", PropertyValue::String("Document".to_string())),
             property("account_id", PropertyValue::I64(7)),
@@ -1613,7 +1569,7 @@ mod tests {
         maintain_entities(
             &db,
             &insert,
-            &mutations,
+            &target,
             &insert_cache_writes,
             &[41, 42].map(|entity_id| {
                 VectorEntityMutation::new(IndexElementKind::Node, entity_id, &[], &properties)
@@ -1635,7 +1591,7 @@ mod tests {
         .unwrap();
         let first_generation = vector::ValidatedVectorGenerationHandle::try_from_active::<
             vector::distance::Euclidean,
-        >(&active, first_physical)
+        >(&target.handle, first_physical)
         .unwrap();
         let first_index = VectorIndex::<vector::distance::Euclidean>::from_generation(
             &first_generation,
@@ -1646,7 +1602,7 @@ mod tests {
         maintain_entities(
             &db,
             &delete_non_last,
-            &mutations,
+            &target,
             &VectorCacheWriteSet::default(),
             &[VectorEntityMutation::new(
                 IndexElementKind::Node,
@@ -1681,7 +1637,7 @@ mod tests {
         maintain_entities(
             &db,
             &delete_last,
-            &mutations,
+            &target,
             &VectorCacheWriteSet::default(),
             &[VectorEntityMutation::new(
                 IndexElementKind::Node,
@@ -1723,7 +1679,7 @@ mod tests {
         maintain_entities(
             &db,
             &reinsert,
-            &mutations,
+            &target,
             &VectorCacheWriteSet::default(),
             &[VectorEntityMutation::new(
                 IndexElementKind::Node,
@@ -1749,7 +1705,7 @@ mod tests {
         assert_ne!(first_physical, second_physical);
         let second_generation = vector::ValidatedVectorGenerationHandle::try_from_active::<
             vector::distance::Euclidean,
-        >(&active, second_physical)
+        >(&target.handle, second_physical)
         .unwrap();
         let second_index = VectorIndex::<vector::distance::Euclidean>::from_generation(
             &second_generation,
@@ -1763,10 +1719,7 @@ mod tests {
     async fn tenant_partition_reclamation_fails_closed_on_physical_residue() {
         let db = test_db("vector-active-tenant-reclamation-residue").await;
         let definition = validated_definition(Some("account_id"), VectorDistanceMetric::Euclidean);
-        let (target, active) = active_target(definition, VectorPhysicalLayout::Partitioned);
-        let mutations = VectorMutationSet {
-            targets: vec![target.clone()],
-        };
+        let target = active_target(definition, VectorPhysicalLayout::Partitioned);
         let properties = vec![
             property("$label", PropertyValue::String("Document".to_string())),
             property("account_id", PropertyValue::I64(7)),
@@ -1781,7 +1734,7 @@ mod tests {
         maintain_entities(
             &db,
             &insert,
-            &mutations,
+            &target,
             &VectorCacheWriteSet::default(),
             &[VectorEntityMutation::new(
                 IndexElementKind::Node,
@@ -1806,7 +1759,7 @@ mod tests {
         .unwrap();
         let generation = vector::ValidatedVectorGenerationHandle::try_from_active::<
             vector::distance::Euclidean,
-        >(&active, physical)
+        >(&target.handle, physical)
         .unwrap();
         let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
             &generation,
@@ -1833,7 +1786,7 @@ mod tests {
         let error = maintain_entities(
             &db,
             &delete,
-            &mutations,
+            &target,
             &VectorCacheWriteSet::default(),
             &[VectorEntityMutation::new(
                 IndexElementKind::Node,
@@ -1867,10 +1820,7 @@ mod tests {
     async fn last_delete_racing_insert_conflicts_then_retries_on_fresh_partition() {
         let db = test_db("vector-active-tenant-reclamation-race").await;
         let definition = validated_definition(Some("account_id"), VectorDistanceMetric::Euclidean);
-        let (target, active) = active_target(definition, VectorPhysicalLayout::Partitioned);
-        let mutations = VectorMutationSet {
-            targets: vec![target.clone()],
-        };
+        let target = active_target(definition, VectorPhysicalLayout::Partitioned);
         let properties = vec![
             property("$label", PropertyValue::String("Document".to_string())),
             property("account_id", PropertyValue::I64(7)),
@@ -1885,7 +1835,7 @@ mod tests {
         maintain_entities(
             &db,
             &seed,
-            &mutations,
+            &target,
             &VectorCacheWriteSet::default(),
             &[VectorEntityMutation::new(
                 IndexElementKind::Node,
@@ -1913,7 +1863,7 @@ mod tests {
         maintain_entities(
             &db,
             &delete,
-            &mutations,
+            &target,
             &VectorCacheWriteSet::default(),
             &[VectorEntityMutation::new(
                 IndexElementKind::Node,
@@ -1928,7 +1878,7 @@ mod tests {
         maintain_entities(
             &db,
             &racing_insert,
-            &mutations,
+            &target,
             &VectorCacheWriteSet::default(),
             &[VectorEntityMutation::new(
                 IndexElementKind::Node,
@@ -1948,7 +1898,7 @@ mod tests {
         maintain_entities(
             &db,
             &retry,
-            &mutations,
+            &target,
             &VectorCacheWriteSet::default(),
             &[VectorEntityMutation::new(
                 IndexElementKind::Node,
@@ -1974,7 +1924,7 @@ mod tests {
         assert_ne!(old_physical, fresh_physical);
         let generation = vector::ValidatedVectorGenerationHandle::try_from_active::<
             vector::distance::Euclidean,
-        >(&active, fresh_physical)
+        >(&target.handle, fresh_physical)
         .unwrap();
         let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
             &generation,
