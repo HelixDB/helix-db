@@ -350,35 +350,23 @@ fn plan_accesses(
             // Point reads of the admitted IDs, labelled or not; pattern
             // validation still checks each node's label and existence.
             if constraints_total
-                && let Some(admitted) =
+                && let Some(ids) =
                     total_predicate.and_then(|predicate| conjunct_ids(predicate, node.slot, ctx))
             {
-                let (AdmittedIds::Written(ids) | AdmittedIds::Parameter(ids)) = &admitted;
-                let listed = ids.len();
-                let candidate = match ir::AtLeast::try_from_vec(ids.iter().copied().collect()) {
+                // Up to one record batch of IDs replaces the scan whatever
+                // the size of the graph or the label: cost alone would keep
+                // the scan, whose source cost omits reading each scanned
+                // node. More stay one costed candidate beside the scan and
+                // any index; a list parameter that wide is never admitted.
+                if ids.len() <= ir::ElementIds::MAX_FILTER_POINT_READS {
+                    candidates.clear();
+                }
+                candidates.push(match ir::AtLeast::try_from_vec(ids.into_iter().collect()) {
                     Some(ids) => ir::NodeAccessPlan::PointIds {
                         ids: ir::ElementIds::new(ids).expect("a set holds distinct IDs"),
                     },
                     None => ir::NodeAccessPlan::Empty,
-                };
-                match admitted {
-                    // Up to one record batch of IDs replaces the scan whatever
-                    // the size of the graph or the label: cost alone would
-                    // keep the scan, whose source cost omits reading each
-                    // scanned node.
-                    _ if listed <= ir::ElementIds::MAX_FILTER_POINT_READS => {
-                        candidates = vec![candidate];
-                    }
-                    // A wider list the statement writes stays one costed
-                    // candidate beside the scan and any index. Planner stats
-                    // rarely know a label's size, so no estimate decides it.
-                    AdmittedIds::Written(_) => candidates.push(candidate),
-                    // A wider list parameter may name far more nodes than the
-                    // label holds or an index reads, and no estimate bounds
-                    // the label, so the scan or an index serves it, testing
-                    // each node's ID.
-                    AdmittedIds::Parameter(_) => {}
-                }
+                });
             }
             if let Some(label) = label
                 && constraints_total
@@ -1543,28 +1531,26 @@ impl Totality<'_> {
     }
 }
 
-/// The node IDs an `id(slot)` conjunct admits, by what decides how many it
-/// can list.
-enum AdmittedIds {
-    /// One value, or a list whose items the statement writes: at most as many
-    /// IDs as the statement text holds.
-    Written(BTreeSet<u64>),
-    /// A parameter holding a list: as many IDs as the request binds.
-    Parameter(BTreeSet<u64>),
-}
-
 /// Node IDs that a conjunct `id(slot) = v` or `id(slot) IN list` of
 /// `expression` admits, from integer literals and bound integer parameters:
-/// `list` is a literal list, a list of literals and parameters
-/// ([`AdmittedIds::Written`]), or a bound parameter holding a list
-/// ([`AdmittedIds::Parameter`]). Null and negative values admit nothing;
-/// other values are not handled. A conjunction admits the intersection of
-/// its ID conjuncts.
+/// `list` is a literal list, a list of literals and parameters, or a bound
+/// parameter holding a list. Null and negative values admit nothing; other
+/// values are not handled. A conjunction admits the intersection of its ID
+/// conjuncts.
+///
+/// A list parameter binding more than [`ir::ElementIds::MAX_FILTER_POINT_READS`]
+/// items, duplicates included, is not handled either: no point read serves
+/// it, and its length is checked before any item is read, so a request
+/// binding a million IDs adds no planning work. Beside a narrower ID
+/// conjunct the narrower one alone is what the conjunction admits, a
+/// superset of the intersection that the WHERE still re-checks. Every other
+/// list is written in the statement, so it holds at most as many IDs as the
+/// statement text.
 fn conjunct_ids(
     expression: &Expression,
     slot: Slot,
     ctx: &context::PlannerContext,
-) -> Option<AdmittedIds> {
+) -> Option<BTreeSet<u64>> {
     use helix_ast::value::PropertyValue as P;
     let is_id = |expression: &Expression| {
         matches!(expression, Expression::Function(Function::Id, arguments)
@@ -1588,45 +1574,33 @@ fn conjunct_ids(
     let ids = |ids: Option<Vec<Option<u64>>>| {
         ids.map(|ids| ids.into_iter().flatten().collect::<BTreeSet<_>>())
     };
+    let served = |len: usize| len <= ir::ElementIds::MAX_FILTER_POINT_READS;
     match expression {
         // A conjunction admits only the IDs every ID conjunct admits, so a
         // wide list beside a narrow one reads no more than the narrow one
-        // lists. The statement bounds the intersection once one of its lists
-        // is written; the WHERE still re-checks every conjunct.
+        // lists; the WHERE still re-checks every conjunct.
         Expression::Connective(Connective::And, operands) => operands
             .iter()
             .filter_map(|operand| conjunct_ids(operand, slot, ctx))
-            .reduce(|left, right| match (left, right) {
-                (AdmittedIds::Parameter(left), AdmittedIds::Parameter(right)) => {
-                    AdmittedIds::Parameter(&left & &right)
-                }
-                (
-                    AdmittedIds::Written(left) | AdmittedIds::Parameter(left),
-                    AdmittedIds::Written(right) | AdmittedIds::Parameter(right),
-                ) => AdmittedIds::Written(&left & &right),
-            }),
+            .reduce(|left, right| &left & &right),
         Expression::Binary(Binary::Equal, a, b) => [(a, b), (b, a)]
             .into_iter()
             .filter(|(target, _)| is_id(target))
-            .find_map(|(_, value)| ids(value_id(value).map(|id| vec![id])))
-            .map(AdmittedIds::Written),
+            .find_map(|(_, value)| ids(value_id(value).map(|id| vec![id]))),
         Expression::Binary(Binary::In, value, list) if is_id(value) => match list.as_ref() {
-            Expression::Literal(Value::List(values)) => {
-                ids(values.iter().map(id).collect()).map(AdmittedIds::Written)
-            }
-            Expression::Literal(Value::Null) => Some(AdmittedIds::Written(BTreeSet::new())),
-            Expression::List(items) => {
-                ids(items.iter().map(value_id).collect()).map(AdmittedIds::Written)
-            }
+            Expression::Literal(Value::List(values)) => ids(values.iter().map(id).collect()),
+            Expression::Literal(Value::Null) => Some(BTreeSet::new()),
+            Expression::List(items) => ids(items.iter().map(value_id).collect()),
             list => match bound_value(list, ctx)?.as_ref() {
-                P::Array(values) => ids(values.iter().map(bound_id).collect()),
-                P::I64Array(values) => ids(Some(
+                P::Array(values) if served(values.len()) => {
+                    ids(values.iter().map(bound_id).collect())
+                }
+                P::I64Array(values) if served(values.len()) => ids(Some(
                     values.iter().map(|id| u64::try_from(*id).ok()).collect(),
                 )),
                 P::Null => Some(BTreeSet::new()),
                 _ => None,
-            }
-            .map(AdmittedIds::Parameter),
+            },
         },
         _ => None,
     }

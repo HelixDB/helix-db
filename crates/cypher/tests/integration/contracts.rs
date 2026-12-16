@@ -1357,11 +1357,12 @@ fn wide_id_lists_by_where_the_list_comes_from() {
     }
 }
 
-/// A conjunction of `id(n)` tests reads only the IDs every test admits, so
-/// a list parameter too wide to drive does not stop a narrower test beside
-/// it, in either order, from driving point reads.
+/// A conjunction of `id(n)` tests reads only the IDs every served test
+/// admits. A list parameter too wide to drive is never read into a set, so it
+/// neither stops a narrower test beside it, in either order, from driving
+/// point reads nor narrows them: the WHERE re-checks it on each node read.
 #[test]
-fn id_conjunctions_read_the_ids_every_test_admits() {
+fn id_conjunctions_read_the_ids_every_served_test_admits() {
     use helix_ast::value::PropertyValue as P;
     let label = |name: &str| ir::NonEmptyString::new(name).unwrap();
     let mut context = context::PlannerContext {
@@ -1385,6 +1386,9 @@ fn id_conjunctions_read_the_ids_every_test_admits() {
             "overlapping",
             P::Array((wide - served - 1..3 * wide).map(P::I64).collect()),
         ),
+        // Served lists sharing 50 IDs.
+        ("low", P::Array((0..200).map(P::I64).collect())),
+        ("high", P::Array((150..300).map(P::I64).collect())),
         ("target", P::I64(7)),
         ("outside", P::I64(5_000)),
     ] {
@@ -1442,9 +1446,14 @@ fn id_conjunctions_read_the_ids_every_test_admits() {
             "MATCH (n) WHERE id(n) IN $wide AND id(n) = $target RETURN n",
             reads(vec![7]),
         ),
-        // A written list beside a wide one reads the IDs both hold.
+        // A written list beside a wide one reads every ID it lists ...
         (
             "MATCH (n:User) WHERE id(n) IN $wide AND id(n) IN [1, 2, 3, 5000] RETURN n",
+            reads(vec![1, 2, 3, 5_000]),
+        ),
+        // ... and beside a served one, the IDs both hold.
+        (
+            "MATCH (n:User) WHERE id(n) IN $low AND id(n) IN [1, 2, 3, 5000] RETURN n",
             reads(vec![1, 2, 3]),
         ),
         // So does a test nested in a further conjunction.
@@ -1452,17 +1461,27 @@ fn id_conjunctions_read_the_ids_every_test_admits() {
             "MATCH (n:User) WHERE id(n) IN $wide AND (n.x = 1 AND id(n) = $target) RETURN n",
             reads(vec![7]),
         ),
-        // Disjoint tests admit no node, so nothing is read.
+        // Beside a wide list, an ID it does not hold is still read ...
         (
             "MATCH (n:User) WHERE id(n) IN $wide AND id(n) = $outside RETURN n",
+            reads(vec![5_000]),
+        ),
+        // ... while disjoint served tests admit no node, so nothing is read.
+        (
+            "MATCH (n:User) WHERE id(n) IN $low AND id(n) = $outside RETURN n",
             only("Empty"),
         ),
-        // Two wide parameters drive when the IDs they share fit one batch ...
+        // Two served parameters read the IDs they share.
+        (
+            "MATCH (n:User) WHERE id(n) IN $low AND id(n) IN $high RETURN n",
+            reads((150..200).collect()),
+        ),
+        // Two wide parameters leave the scan to serve them, however few IDs
+        // they share.
         (
             "MATCH (n:User) WHERE id(n) IN $wide AND id(n) IN $shifted RETURN n",
-            reads((900..1_000).collect()),
+            only("LabelScan"),
         ),
-        // ... and otherwise leave the scan to serve them.
         (
             "MATCH (n:Tag) WHERE id(n) IN $wide AND id(n) IN $overlapping RETURN n",
             only("LabelScan"),

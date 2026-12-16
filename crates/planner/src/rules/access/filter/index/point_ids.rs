@@ -12,8 +12,8 @@
 //! the record each point read returns; an ID of another label, a deleted
 //! element or an ID that never existed is not returned.
 //!
-//! Only a list of at most [`ir::ElementIds::MAX_FILTER_POINT_READS`] IDs
-//! drives. A longer one may read far more than the label holds or an index
+//! Only a list of at most [`ir::ElementIds::MAX_FILTER_POINT_READS`] items
+//! (duplicates included) drives. A longer one may read far more than the label holds or an index
 //! on another conjunct names, so the filter keeps its scan or index plan,
 //! with the ID test in the residual.
 
@@ -109,7 +109,10 @@ pub(super) fn point_id_filter(
 /// The IDs a conjunct `$id == v` or `$id IN [...]` (or `id() == v`) admits,
 /// from integer constants: a negative integer admits none. `None` when the
 /// conjunct is another test or a value is not an integer, such as a float
-/// that query equality may equate with an ID, or an unbound parameter.
+/// that query equality may equate with an ID, or an unbound parameter; and
+/// for a list of more than [`ir::ElementIds::MAX_FILTER_POINT_READS`] items,
+/// duplicates included, which no point read serves: its length is checked
+/// before any item is read, so a million bound IDs add no planning work.
 fn admitted_ids(predicate: &Predicate) -> Option<BTreeSet<u64>> {
     let is_id = |expr: &Expr| match expr {
         Expr::Id => true,
@@ -124,6 +127,7 @@ fn admitted_ids(predicate: &Predicate) -> Option<BTreeSet<u64>> {
         PropertyValue::I64(id) => Some(u64::try_from(*id).ok()),
         _ => None,
     };
+    let served = |len: usize| len <= ir::ElementIds::MAX_FILTER_POINT_READS;
     match predicate {
         Predicate::Eq { left, right }
         | Predicate::Compare {
@@ -141,12 +145,12 @@ fn admitted_ids(predicate: &Predicate) -> Option<BTreeSet<u64>> {
             value,
             values: Expr::Constant(values),
         } if is_id(value) => match values {
-            PropertyValue::I64Array(values) => values
+            PropertyValue::I64Array(values) if served(values.len()) => values
                 .iter()
                 .map(|value| id(&PropertyValue::I64(*value)))
                 .collect::<Option<Vec<_>>>()
                 .map(|ids| ids.into_iter().flatten().collect()),
-            PropertyValue::Array(values) => values
+            PropertyValue::Array(values) if served(values.len()) => values
                 .iter()
                 .map(id)
                 .collect::<Option<Vec<_>>>()
@@ -225,6 +229,26 @@ mod tests {
                     values: Expr::Param("ids".to_owned()),
                 },
                 None,
+            ),
+            // A list longer than point reads serve is not read, even when
+            // its distinct IDs would fit.
+            (
+                id_array(vec![1; ir::ElementIds::MAX_FILTER_POINT_READS + 1]),
+                None,
+            ),
+            (
+                Predicate::is_in(
+                    "$id",
+                    PropertyValue::Array(vec![
+                        PropertyValue::I64(1);
+                        ir::ElementIds::MAX_FILTER_POINT_READS + 1
+                    ]),
+                ),
+                None,
+            ),
+            (
+                id_array(vec![1; ir::ElementIds::MAX_FILTER_POINT_READS]),
+                ids(&[1]),
             ),
             // Other comparisons and other properties are not ID tests.
             (Predicate::gt("$id", 5_i64), None),
