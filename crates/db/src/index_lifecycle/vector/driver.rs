@@ -50,7 +50,7 @@ use crate::encoding::v2::keys::{
 use crate::encoding::v2::values::property::view;
 use crate::encoding::v2::values::{
     decode_applied_state, decode_build_delta, decode_index_record, decode_partition_mapping,
-    encode_applied_state, encode_metadata_value, encode_partition_mapping,
+    encode_applied_state, encode_metadata_value,
 };
 use crate::error::{HelixDbError, Result};
 use crate::search::vector::{
@@ -82,8 +82,8 @@ use crate::index_lifecycle::{
     LegacyVectorValidationProgress, NoCursorProgress, OperationCounters, PhysicalGeneration,
     PrefixScanProgress, SourceScanProgress, StepGate, TextPartition,
     ValidatedDynamicIndexDefinition, ValidatedVectorIndexDefinition, VectorBuildProgress,
-    VectorBuildStage, VectorCleanupProgress, VectorPhysicalIdWatermark, VectorPhysicalIndexId,
-    VectorPhysicalLayout, VectorRoutingLayoutV2,
+    VectorBuildStage, VectorCleanupProgress, VectorPhysicalIndexId, VectorPhysicalLayout,
+    VectorRoutingLayoutV2,
 };
 use crate::transaction::Mutation;
 
@@ -4713,6 +4713,9 @@ enum AppliedStateTransition<'a> {
 /// Measures the lifecycle rows one admitted entity stages beside its vector
 /// writes: its applied state, a new tenant mapping with the physical-ID
 /// watermark, and the mapping deletion of every partition it reclaims.
+///
+/// Each row is built by the function that stages it, so the count cannot
+/// drift from what admission lets through.
 fn lifecycle_write_measurement(
     target: &VectorPlanTarget<'_>,
     entity_kind: IndexElementKind,
@@ -4721,69 +4724,80 @@ fn lifecycle_write_measurement(
     new_mapping: Option<(&TextPartition, VectorPhysicalIndexId)>,
     reclaimed: &[(VectorTenantPartition, ValidatedVectorGenerationHandle)],
 ) -> Result<(u64, u64)> {
-    let applied_key = applied_key(
-        target.scope,
-        target.index_id,
-        target.generation,
-        entity_kind,
-        entity_id,
-    );
-    let (mut operations, mut bytes) = match applied_transition {
-        AppliedStateTransition::Put(partition) => {
-            let value = encode_applied_state(&AppliedEntityStateValue {
-                index_id: target.index_id,
-                generation: target.generation,
-                entity_kind,
-                entity_id,
-                state: AppliedFamilyState::Vector(Some(partition.clone())),
-            });
-            (1_u64, applied_key.len().saturating_add(value.len()) as u64)
-        }
-        AppliedStateTransition::Delete => (1, applied_key.len() as u64),
-        AppliedStateTransition::Absent => (0, 0),
-    };
-    let mapping_key = |tenant: &VectorTenantPartition| {
-        scoped_index_key(
+    let applied = |partition| {
+        applied_row(
             target.scope,
-            ScopedKey::VectorPartitionMapping(
-                crate::encoding::v2::keys::VectorPartitionMappingKey {
-                    index_id: target.index_id,
-                    generation: target.generation,
-                    partition: tenant.fingerprint(),
-                },
-            ),
+            target.index_id,
+            target.generation,
+            entity_kind,
+            entity_id,
+            partition,
         )
+    };
+    let mut rows = match applied_transition {
+        AppliedStateTransition::Put(partition) => vec![applied(Some(partition.clone()))],
+        AppliedStateTransition::Delete => vec![applied(None)],
+        AppliedStateTransition::Absent => Vec::new(),
     };
     if let Some((partition, physical_index_id)) = new_mapping {
         let tenant = VectorTenantPartition::try_from_partition(partition.clone())
             .map_err(|error| corruption(error.to_string()))?;
-        let mapping_key = mapping_key(&tenant);
-        let mapping_value =
-            encode_partition_mapping(&crate::index_lifecycle::work::VectorPartitionMappingValue {
-                index_id: target.index_id,
-                generation: target.generation,
-                partition: tenant,
+        let (mapping_key, mapping_value) =
+            crate::index_lifecycle::repository::vector_partition_mapping_row(
+                target.scope,
+                target.index_id,
+                target.generation,
+                &tenant,
                 physical_index_id,
-            });
-        let watermark_key = IndexKey::Global {
-            kind: GlobalKey::VectorPhysicalIdWatermark,
-        }
-        .to_bytes();
-        let watermark_value = encode_metadata_value(
-            &IndexV2MetadataValue::VectorPhysicalIdWatermark(VectorPhysicalIdWatermark {
-                next_id: physical_index_id.checked_next()?,
-            }),
+            );
+        let (watermark_key, watermark_value) =
+            crate::index_lifecycle::repository::vector_physical_watermark_row(
+                physical_index_id.checked_next()?,
+            );
+        rows.push((mapping_key, Some(mapping_value)));
+        rows.push((watermark_key, Some(watermark_value)));
+    }
+    rows.extend(reclaimed.iter().map(|(tenant, _)| {
+        let key = crate::index_lifecycle::repository::vector_partition_mapping_key(
+            target.scope,
+            target.index_id,
+            target.generation,
+            tenant,
         );
-        operations = operations.saturating_add(2);
-        bytes = bytes
-            .saturating_add(mapping_key.len().saturating_add(mapping_value.len()) as u64)
-            .saturating_add(watermark_key.len().saturating_add(watermark_value.len()) as u64);
-    }
-    for (tenant, _) in reclaimed {
-        operations = operations.saturating_add(1);
-        bytes = bytes.saturating_add(mapping_key(tenant).len() as u64);
-    }
-    Ok((operations, bytes))
+        (key, None)
+    }));
+    Ok((
+        rows.len() as u64,
+        rows.iter()
+            .map(|(key, value)| {
+                key.len()
+                    .saturating_add(value.as_ref().map_or(0, Bytes::len)) as u64
+            })
+            .fold(0, u64::saturating_add),
+    ))
+}
+
+/// Returns the applied-state key of `entity_id` in one build generation, and
+/// the value that records it in `partition`, none when the row is deleted.
+fn applied_row(
+    scope: DataScope,
+    index_id: IndexId,
+    generation: IndexGenerationId,
+    entity_kind: IndexElementKind,
+    entity_id: IndexEntityId,
+    partition: Option<TextPartition>,
+) -> (Bytes, Option<Bytes>) {
+    let key = applied_key(scope, index_id, generation, entity_kind, entity_id);
+    let value = partition.map(|partition| {
+        encode_applied_state(&AppliedEntityStateValue {
+            index_id,
+            generation,
+            entity_kind,
+            entity_id,
+            state: AppliedFamilyState::Vector(Some(partition)),
+        })
+    });
+    (key, value)
 }
 
 fn stage_applied(
@@ -4794,26 +4808,16 @@ fn stage_applied(
     entity_id: IndexEntityId,
     next_partition: Option<TextPartition>,
 ) -> Result<()> {
-    let key = applied_key(
+    match applied_row(
         scope,
         operation.index_id(),
         operation.generation(),
         entity_kind,
         entity_id,
-    );
-    match next_partition {
-        Some(partition) => Mutation::put(
-            transaction,
-            key,
-            encode_applied_state(&AppliedEntityStateValue {
-                index_id: operation.index_id(),
-                generation: operation.generation(),
-                entity_kind,
-                entity_id,
-                state: AppliedFamilyState::Vector(Some(partition)),
-            }),
-        )?,
-        None => transaction.delete(key)?,
+        next_partition,
+    ) {
+        (key, Some(value)) => Mutation::put(transaction, key, value)?,
+        (key, None) => transaction.delete(key)?,
     }
     Ok(())
 }

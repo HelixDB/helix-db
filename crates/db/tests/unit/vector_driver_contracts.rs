@@ -16,7 +16,7 @@ use crate::encoding::property::property_value::PropertyValue;
 use crate::encoding::property::Property;
 use crate::encoding::v2::keys::indexes::vector::VectorStorageLane;
 use crate::encoding::v2::keys::NodePropertyKey;
-use crate::encoding::v2::values::encode_build_delta;
+use crate::encoding::v2::values::{encode_build_delta, encode_partition_mapping};
 use crate::index_lifecycle::failpoints::{self, IndexOutboxFailpoint};
 use crate::index_lifecycle::lifecycle::{
     create_index_operation, create_legacy_vector_adoption_operation, drop_index_operation,
