@@ -1267,6 +1267,10 @@ impl VectorCacheRegistry {
 mod contract_tests;
 
 #[cfg(test)]
+#[path = "../../../../tests/unit/vector/cache_entry_pins.rs"]
+mod entry_pins;
+
+#[cfg(test)]
 mod tests {
 
     use std::num::NonZeroU64;
