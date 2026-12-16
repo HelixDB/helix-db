@@ -467,7 +467,8 @@ impl VectorCacheReservation {
             hydrated_dirty_generation: self.observed_dirty_generation,
             evicted_dirty_generation: self.observed_dirty_generation,
         };
-        let rejected = {
+        // The replaced or rejected store, freed after both locks are released.
+        let released = {
             let _publication = self.entry.pending_dirty.lock_publish().await;
             let current = self.entry.pending_dirty.generation() == self.observed_dirty_generation;
             let mut state = self.entry.state.lock();
@@ -478,16 +479,14 @@ impl VectorCacheReservation {
                             .as_ref()
                             .is_none_or(|old| visible_seq >= old.store.visible_seq()) =>
                 {
-                    *published = Some(resident);
-                    None
+                    published.replace(resident)
                 }
                 VectorCacheEntryState::Open(_)
                 | VectorCacheEntryState::Retiring(_)
                 | VectorCacheEntryState::Closed => Some(resident),
             }
         };
-        // Freed here, after both locks are released.
-        drop(rejected);
+        drop(released);
     }
 }
 
