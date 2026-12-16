@@ -51,7 +51,7 @@ use crate::encoding::v2::values::{
 };
 use crate::error::{HelixDbError, Result};
 use crate::index_lifecycle::outbox::{
-    IndexOperationDriver, IndexOperationStepExecution, IndexOperationStepPermit,
+    DriverPreparation, IndexOperationDriver, IndexOperationStepExecution, IndexOperationStepPermit,
     IndexOperationStepResult, PreparedIndexOperationStep, StepResourceUsage,
 };
 use crate::index_lifecycle::work::{
@@ -799,6 +799,7 @@ impl IndexOperationDriver for TextIndexDriver {
         transaction: &DbTransaction,
         scope: DataScope,
         operation: &IndexOperationRecord,
+        _preparation: DriverPreparation<'_>,
         limits: SearchIndexBatchLimits,
     ) -> Result<IndexOperationStepExecution> {
         let record = load_operation_index(transaction, scope, operation).await?;

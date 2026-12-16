@@ -37,8 +37,8 @@ pub(crate) mod publication;
 #[cfg(test)]
 pub(crate) use driver::StatusGate;
 pub(crate) use driver::{
-    BulkBuildCommit, OfferedVectorBuild, PublicationBacklog, VectorBuildCache, VectorBuildReports,
-    VectorCleanupResume, VectorIndexDriver, MAX_RETAINED_PUBLICATIONS,
+    BulkBuildCommit, OfferedVectorBuild, PreparedVectorStep, PublicationBacklog, VectorBuildCache,
+    VectorBuildReports, VectorCleanupResume, VectorIndexDriver, MAX_RETAINED_PUBLICATIONS,
 };
 
 /// Validated vector and its canonical physical-partition identity.

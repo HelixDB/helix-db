@@ -446,6 +446,17 @@ pub(crate) trait IndexOperationStepPermit: Send + Sync {}
 
 impl<T: Send + Sync> IndexOperationStepPermit for T {}
 
+/// What a driver's own [`IndexOperationDriver::prepare_step`] read before
+/// the step's transaction opened, handed to [`IndexOperationDriver::step`]
+/// for that step alone.
+#[derive(Clone, Copy)]
+pub(crate) enum DriverPreparation<'a> {
+    /// Nothing: the step reads what it needs in its transaction.
+    Nothing,
+    /// What a vector step's preparation read.
+    Vector(&'a super::vector::PreparedVectorStep),
+}
+
 /// Complete runtime preparation retained across one operation commit.
 ///
 /// Ordinary family work carries only its execution permit. Text partition
@@ -457,6 +468,12 @@ pub(crate) enum PreparedIndexOperationStep {
     DriverOwned {
         family: IndexOperationFamily,
         _permit: Box<dyn IndexOperationStepPermit>,
+    },
+    /// A vector step and what its preparation read, which its driver's
+    /// [`IndexOperationDriver::step`] receives.
+    Vector {
+        _permit: Box<dyn IndexOperationStepPermit>,
+        prepared: super::vector::PreparedVectorStep,
     },
     Secondary {
         _permit: Box<dyn IndexOperationStepPermit>,
@@ -474,6 +491,17 @@ impl PreparedIndexOperationStep {
         Self::DriverOwned {
             family,
             _permit: permit,
+        }
+    }
+
+    /// Retains what a vector step's preparation read through its transaction.
+    pub(crate) fn vector(
+        permit: Box<dyn IndexOperationStepPermit>,
+        prepared: super::vector::PreparedVectorStep,
+    ) -> Self {
+        Self::Vector {
+            _permit: permit,
+            prepared,
         }
     }
 
@@ -497,13 +525,14 @@ impl PreparedIndexOperationStep {
     pub(crate) fn family(&self) -> IndexOperationFamily {
         match self {
             Self::DriverOwned { family, .. } => *family,
+            Self::Vector { .. } => IndexOperationFamily::Vector,
             Self::Secondary { .. } => IndexOperationFamily::Secondary,
             Self::Text(_) => IndexOperationFamily::Text,
         }
     }
 
     /// Stages the prepared family step into the repository-owned transaction.
-    async fn stage(
+    pub(crate) async fn stage(
         &self,
         driver: &dyn IndexOperationDriver,
         db: &Db,
@@ -514,7 +543,28 @@ impl PreparedIndexOperationStep {
     ) -> Result<IndexOperationStepExecution> {
         match self {
             Self::DriverOwned { .. } => {
-                driver.step(db, transaction, scope, operation, limits).await
+                driver
+                    .step(
+                        db,
+                        transaction,
+                        scope,
+                        operation,
+                        DriverPreparation::Nothing,
+                        limits,
+                    )
+                    .await
+            }
+            Self::Vector { prepared, .. } => {
+                driver
+                    .step(
+                        db,
+                        transaction,
+                        scope,
+                        operation,
+                        DriverPreparation::Vector(prepared),
+                        limits,
+                    )
+                    .await
             }
             Self::Secondary { prepared, .. } => {
                 prepared.stage(transaction, scope, operation, limits).await
@@ -532,7 +582,7 @@ impl PreparedIndexOperationStep {
     /// Releases external preparation after proving no operation commit occurred.
     async fn discard(self) -> Result<()> {
         match self {
-            Self::DriverOwned { .. } | Self::Secondary { .. } => Ok(()),
+            Self::DriverOwned { .. } | Self::Vector { .. } | Self::Secondary { .. } => Ok(()),
             Self::Text(step) => (*step).discard().await,
         }
     }
@@ -603,12 +653,17 @@ pub(crate) trait IndexOperationDriver: Send + Sync {
     }
 
     /// Stages at most one bounded step into the repository-owned transaction.
+    ///
+    /// `preparation` is what this driver's [`Self::prepare_step`] read for
+    /// this step, or [`DriverPreparation::Nothing`] for a step prepared with
+    /// its permit alone.
     async fn step(
         &self,
         db: &Db,
         transaction: &DbTransaction,
         scope: DataScope,
         operation: &IndexOperationRecord,
+        preparation: DriverPreparation<'_>,
         limits: SearchIndexBatchLimits,
     ) -> Result<IndexOperationStepExecution>;
 
@@ -2415,11 +2470,12 @@ impl IndexOperationDriver for WriteDuringStepDriver<'_> {
         transaction: &DbTransaction,
         scope: DataScope,
         operation: &IndexOperationRecord,
+        preparation: DriverPreparation<'_>,
         limits: SearchIndexBatchLimits,
     ) -> Result<IndexOperationStepExecution> {
         let execution = self
             .inner
-            .step(db, transaction, scope, operation, limits)
+            .step(db, transaction, scope, operation, preparation, limits)
             .await?;
         for (key, value) in &self.writes {
             db.put(key, value).await?;
@@ -2469,6 +2525,7 @@ mod tests {
             _transaction: &DbTransaction,
             _scope: DataScope,
             _operation: &IndexOperationRecord,
+            _preparation: DriverPreparation<'_>,
             _limits: SearchIndexBatchLimits,
         ) -> Result<IndexOperationStepExecution> {
             Ok(IndexOperationStepExecution::new(self.0.clone()))
@@ -2499,6 +2556,7 @@ mod tests {
             _transaction: &DbTransaction,
             _scope: DataScope,
             _operation: &IndexOperationRecord,
+            _preparation: DriverPreparation<'_>,
             _limits: SearchIndexBatchLimits,
         ) -> Result<IndexOperationStepExecution> {
             panic!("a superseded claim must not stage a step");
@@ -2578,6 +2636,7 @@ mod tests {
             transaction: &DbTransaction,
             _scope: DataScope,
             _operation: &IndexOperationRecord,
+            _preparation: DriverPreparation<'_>,
             _limits: SearchIndexBatchLimits,
         ) -> Result<IndexOperationStepExecution> {
             transaction.delete(self.probe_key.clone())?;
@@ -3101,6 +3160,7 @@ mod tests {
                 _transaction: &DbTransaction,
                 _scope: DataScope,
                 _operation: &IndexOperationRecord,
+                _preparation: DriverPreparation<'_>,
                 _limits: SearchIndexBatchLimits,
             ) -> Result<IndexOperationStepExecution> {
                 Ok(IndexOperationStepExecution::new(
@@ -3868,6 +3928,7 @@ mod tests {
             transaction: &DbTransaction,
             _scope: DataScope,
             operation: &IndexOperationRecord,
+            _preparation: DriverPreparation<'_>,
             _limits: SearchIndexBatchLimits,
         ) -> Result<IndexOperationStepExecution> {
             transaction.get(&self.probe).await?;
@@ -4870,6 +4931,7 @@ mod tests {
                 _transaction: &DbTransaction,
                 _scope: DataScope,
                 _operation: &IndexOperationRecord,
+                _preparation: DriverPreparation<'_>,
                 _limits: SearchIndexBatchLimits,
             ) -> Result<IndexOperationStepExecution> {
                 panic!("a superseded claim must not stage a step");

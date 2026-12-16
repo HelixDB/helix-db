@@ -23,7 +23,7 @@
 //! No vector row codec is defined here. Physical reads and writes remain behind
 //! [`crate::search::vector::VectorIndex`] and the typed `encoding/v2` boundary.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -65,9 +65,10 @@ use crate::search::vector::{
 use super::vector_document;
 use super::VectorIndexedDocument;
 use crate::index_lifecycle::outbox::{
-    CleanupEnd, CommittedOperationStep, CommittedStepState, IndexOperationDriver,
-    IndexOperationStepExecution, IndexOperationStepPermit, IndexOperationStepResult,
-    PreparedIndexOperationStep, StepCounters, StepResourceUsage, VectorPlanningUsage,
+    CleanupEnd, CommittedOperationStep, CommittedStepState, DriverPreparation,
+    IndexOperationDriver, IndexOperationStepExecution, IndexOperationStepPermit,
+    IndexOperationStepResult, PreparedIndexOperationStep, StepCounters, StepResourceUsage,
+    VectorPlanningUsage,
 };
 use crate::index_lifecycle::queue::QueueTarget;
 use crate::index_lifecycle::work::{
@@ -105,20 +106,72 @@ pub(crate) struct VectorIndexDriver {
     build_cache: Arc<VectorBuildCache>,
     /// In-memory graphs of the source scans that build in bulk.
     bulk: bulk::BulkBuilds,
-    /// Where each cleanup or abort operation's next delete step scans.
+    /// Where each cleanup or abort operation's next delete step scans, which
+    /// the next [`IndexOperationDriver::prepare_step`] reads.
     ///
-    /// [`IndexOperationDriver::prepare_step`] and
-    /// [`IndexOperationDriver::after_commit`] keep an operation's entry, and
-    /// a committed step that hands on none, blocks, or completes the
-    /// operation removes it. The map therefore holds at most one key per
-    /// cleanup this writer has not finished.
+    /// A preparation replaces an operation's entry with the start it hands
+    /// its step ([`PreparedVectorStep::CleanupFrom`]), and
+    /// [`IndexOperationDriver::after_commit`] with the position the committed
+    /// step hands on; a committed step that hands on none, blocks, or
+    /// completes the operation removes it. The map therefore holds at most
+    /// one key per cleanup this writer has not finished.
     cleanup_resume: Mutex<HashMap<IndexOperationId, VectorCleanupResume>>,
-    /// Builds whose activation step was prepared with no applied state left.
-    ///
-    /// [`IndexOperationDriver::prepare_step`] sets or clears an operation's
-    /// entry before every activation step, and the operation's next step
-    /// takes it, so an entry never outlives the step it was prepared for.
-    activations_without_applied_state: Mutex<HashSet<IndexOperationId>>,
+}
+
+/// What a vector step's [`IndexOperationDriver::prepare_step`] read before
+/// the step's transaction opened. The outbox hands it to that step alone
+/// ([`DriverPreparation::Vector`]); a step prepared with neither reads
+/// everything in its transaction.
+#[derive(Debug, Clone)]
+pub(crate) enum PreparedVectorStep {
+    /// The build's activation found no applied state left.
+    ActivationWithoutAppliedState,
+    /// Where the delete step's scan starts.
+    CleanupFrom(VectorCleanupResume),
+}
+
+/// A vector operation's progress, as this driver runs it.
+#[derive(Debug, Clone, Copy)]
+enum VectorProgress<'a> {
+    /// A build constructing its generation.
+    Build(&'a VectorBuildStage),
+    /// The cleanup of a drop, or of a build's abort.
+    Cleanup {
+        progress: &'a VectorCleanupProgress,
+        ends: CleanupEnd,
+    },
+}
+
+impl<'a> VectorProgress<'a> {
+    /// The vector progress `progress` holds, or `None` for another family's.
+    fn of(progress: &'a IndexOperationProgress) -> Option<Self> {
+        match progress {
+            IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(stage)) => {
+                Some(Self::Build(stage))
+            }
+            IndexOperationProgress::VectorBuild(VectorBuildProgress::Aborting(progress)) => {
+                Some(Self::Cleanup {
+                    progress,
+                    ends: CleanupEnd::BuildAbort,
+                })
+            }
+            IndexOperationProgress::VectorCleanup(progress) => Some(Self::Cleanup {
+                progress,
+                ends: CleanupEnd::Drop,
+            }),
+            IndexOperationProgress::SecondaryBuild(_)
+            | IndexOperationProgress::TextBuild(_)
+            | IndexOperationProgress::SecondaryCleanup(_)
+            | IndexOperationProgress::TextCleanup(_) => None,
+        }
+    }
+
+    /// The vector progress of `operation`, which only another family's
+    /// operation does not hold.
+    fn of_operation(operation: &'a IndexOperationRecord) -> Result<Self> {
+        Self::of(operation.progress())
+            .ok_or_else(|| corruption("vector driver received another family progress"))
+    }
 }
 
 /// What an activation step knows about its generation's applied state.
@@ -1050,7 +1103,6 @@ impl VectorIndexDriver {
                 crate::index_lifecycle::worker::IndexWorkerWakeHandle::default(),
             ),
             cleanup_resume: Mutex::default(),
-            activations_without_applied_state: Mutex::default(),
         }
     }
 
@@ -1166,24 +1218,23 @@ impl IndexOperationDriver for VectorIndexDriver {
         scope: DataScope,
         operation: &IndexOperationRecord,
     ) -> Result<Box<dyn IndexOperationStepPermit>> {
-        let gate = match operation.progress() {
-            IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(stage)) => {
-                match stage {
-                    VectorBuildStage::Scan(_)
-                    | VectorBuildStage::BulkBuild(_)
-                    | VectorBuildStage::CatchUp(_) => StepGate::None,
-                    // Adoption and validation keep the generation Building, so
-                    // they fence writers without blocking planning.
-                    VectorBuildStage::AdoptLegacy(_)
-                    | VectorBuildStage::ValidateAdoptedDirectory(_)
-                    | VectorBuildStage::ValidateDescriptor(_) => StepGate::WriteFence,
-                    VectorBuildStage::Activate(_) => StepGate::Lifecycle,
-                }
-            }
+        let gate = match VectorProgress::of_operation(operation)? {
+            VectorProgress::Build(stage) => match stage {
+                VectorBuildStage::Scan(_)
+                | VectorBuildStage::BulkBuild(_)
+                | VectorBuildStage::CatchUp(_) => StepGate::None,
+                // Adoption and validation keep the generation Building, so
+                // they fence writers without blocking planning.
+                VectorBuildStage::AdoptLegacy(_)
+                | VectorBuildStage::ValidateAdoptedDirectory(_)
+                | VectorBuildStage::ValidateDescriptor(_) => StepGate::WriteFence,
+                VectorBuildStage::Activate(_) => StepGate::Lifecycle,
+            },
             // Abort deletes rows of a generation that is not Active.
-            IndexOperationProgress::VectorBuild(VectorBuildProgress::Aborting(_)) => {
-                StepGate::WriteFence
-            }
+            VectorProgress::Cleanup {
+                ends: CleanupEnd::BuildAbort,
+                ..
+            } => StepGate::WriteFence,
             // A drop deletes the rows of a Dropping generation, which nothing
             // else writes, so its delete steps hold no scope gate and graph
             // writes run through them:
@@ -1202,23 +1253,20 @@ impl IndexOperationDriver for VectorIndexDriver {
             // - Dropping is left only by this operation's own completion,
             //   and the index is recreated, as a new generation with new
             //   physical ids, only once it is Dropped.
-            IndexOperationProgress::VectorCleanup(
-                VectorCleanupProgress::RetireCache(_)
-                | VectorCleanupProgress::DeletePhysical(_)
-                | VectorCleanupProgress::DeleteDeltas(_),
-            ) => StepGate::None,
+            VectorProgress::Cleanup {
+                progress:
+                    VectorCleanupProgress::RetireCache(_)
+                    | VectorCleanupProgress::DeletePhysical(_)
+                    | VectorCleanupProgress::DeleteDeltas(_),
+                ends: CleanupEnd::Drop,
+            } => StepGate::None,
             // Completion rewrites the index record every graph transaction
             // reads: fencing waits out the ones in flight instead of failing
             // them with a conflict.
-            IndexOperationProgress::VectorCleanup(VectorCleanupProgress::Finalize(_)) => {
-                StepGate::WriteFence
-            }
-            IndexOperationProgress::SecondaryBuild(_)
-            | IndexOperationProgress::TextBuild(_)
-            | IndexOperationProgress::SecondaryCleanup(_)
-            | IndexOperationProgress::TextCleanup(_) => {
-                return Err(corruption("vector driver received another family progress"));
-            }
+            VectorProgress::Cleanup {
+                progress: VectorCleanupProgress::Finalize(_),
+                ends: CleanupEnd::Drop,
+            } => StepGate::WriteFence,
         };
         self.scope_gates.step_permit(db, scope, gate).await
     }
@@ -1230,6 +1278,7 @@ impl IndexOperationDriver for VectorIndexDriver {
         operation: &IndexOperationRecord,
         _limits: SearchIndexBatchLimits,
     ) -> Result<PreparedIndexOperationStep> {
+        let progress = VectorProgress::of_operation(operation)?;
         // Activation goes back to validation if the generation still holds
         // applied state. A scan of that prefix steps over every row
         // validation deleted, one per indexed entity, so it runs here,
@@ -1241,39 +1290,30 @@ impl IndexOperationDriver for VectorIndexDriver {
         // publication stages none (see `AppliedStateTransition`). Those
         // steps hold the generation's ownership one at a time, so a prefix
         // empty now is still empty when the step commits.
-        if matches!(
-            operation.progress(),
-            IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(
-                VectorBuildStage::Activate(_)
-            ))
-        ) {
-            let empty = !generation_has_rows(
-                db,
-                scope,
-                RecordKind::AppliedState,
-                operation.index_id(),
-                operation.generation(),
-            )
-            .await?;
-            let mut prepared = self.activations_without_applied_state.lock();
-            if empty {
-                prepared.insert(operation.operation_id());
-            } else {
-                prepared.remove(&operation.operation_id());
-            }
-        }
+        let activation_without_applied_state = matches!(
+            progress,
+            VectorProgress::Build(VectorBuildStage::Activate(_))
+        ) && !generation_has_rows(
+            db,
+            scope,
+            RecordKind::AppliedState,
+            operation.index_id(),
+            operation.generation(),
+        )
+        .await?;
         let permit = self.acquire_step_permit(db, scope, operation).await?;
         // A delete step's scan starts where `VectorCleanupResume` says. With
         // no committed position to start past, the target is read from its
         // start here, before the step's transaction opens, and under the
         // permit, so an abort still reads with its writers fenced.
-        let (IndexOperationProgress::VectorBuild(VectorBuildProgress::Aborting(progress))
-        | IndexOperationProgress::VectorCleanup(progress)) = operation.progress()
-        else {
-            return Ok(PreparedIndexOperationStep::driver_owned(
-                self.family(),
-                permit,
-            ));
+        let VectorProgress::Cleanup { progress, .. } = progress else {
+            return Ok(match activation_without_applied_state {
+                true => PreparedIndexOperationStep::vector(
+                    permit,
+                    PreparedVectorStep::ActivationWithoutAppliedState,
+                ),
+                false => PreparedIndexOperationStep::driver_owned(self.family(), permit),
+            });
         };
         let committed = self
             .cleanup_resume
@@ -1281,17 +1321,17 @@ impl IndexOperationDriver for VectorIndexDriver {
             .get(&operation.operation_id())
             .cloned();
         let start = cleanup_scan_start(db, scope, operation, progress, committed).await?;
-        {
-            let mut positions = self.cleanup_resume.lock();
-            match start {
-                Some(start) => positions.insert(operation.operation_id(), start),
-                None => positions.remove(&operation.operation_id()),
-            };
-        }
-        Ok(PreparedIndexOperationStep::driver_owned(
-            self.family(),
-            permit,
-        ))
+        let mut positions = self.cleanup_resume.lock();
+        Ok(match start {
+            Some(start) => {
+                positions.insert(operation.operation_id(), start.clone());
+                PreparedIndexOperationStep::vector(permit, PreparedVectorStep::CleanupFrom(start))
+            }
+            None => {
+                positions.remove(&operation.operation_id());
+                PreparedIndexOperationStep::driver_owned(self.family(), permit)
+            }
+        })
     }
 
     async fn step(
@@ -1300,34 +1340,32 @@ impl IndexOperationDriver for VectorIndexDriver {
         transaction: &DbTransaction,
         scope: DataScope,
         operation: &IndexOperationRecord,
+        preparation: DriverPreparation<'_>,
         limits: SearchIndexBatchLimits,
     ) -> Result<IndexOperationStepExecution> {
-        // Taken by whichever step runs next, so only the step prepared with
-        // the observation can use it.
-        let applied_state = if self
-            .activations_without_applied_state
-            .lock()
-            .remove(&operation.operation_id())
-        {
-            AppliedStateCheck::EmptyAtPreparation
-        } else {
-            AppliedStateCheck::InTransaction
+        let (applied_state, start) = match preparation {
+            DriverPreparation::Nothing => (AppliedStateCheck::InTransaction, None),
+            DriverPreparation::Vector(PreparedVectorStep::ActivationWithoutAppliedState) => {
+                (AppliedStateCheck::EmptyAtPreparation, None)
+            }
+            DriverPreparation::Vector(PreparedVectorStep::CleanupFrom(start)) => {
+                (AppliedStateCheck::InTransaction, Some(start))
+            }
         };
         let record = load_operation_index(transaction, scope, operation).await?;
         let ValidatedDynamicIndexDefinition::Vector(definition) = record.definition() else {
             return Err(corruption("vector operation loaded another family"));
         };
+        let progress = VectorProgress::of_operation(operation)?;
         // Only the two scan stages hold anything of a bulk build in memory.
         if !matches!(
-            operation.progress(),
-            IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(
-                VectorBuildStage::Scan(_) | VectorBuildStage::BulkBuild(_)
-            ))
+            progress,
+            VectorProgress::Build(VectorBuildStage::Scan(_) | VectorBuildStage::BulkBuild(_))
         ) {
             self.bulk.forget(operation.operation_id());
         }
-        let step = match operation.progress() {
-            IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(stage)) => {
+        let step = match progress {
+            VectorProgress::Build(stage) => {
                 vector::distance::with_distance!(
                     definition.metric(),
                     D => step_build::<D>(
@@ -1349,28 +1387,7 @@ impl IndexOperationDriver for VectorIndexDriver {
                     .await?
                 )
             }
-            IndexOperationProgress::VectorBuild(VectorBuildProgress::Aborting(_))
-            | IndexOperationProgress::VectorCleanup(_) => {
-                let (progress, aborting) = match operation.progress() {
-                    IndexOperationProgress::VectorBuild(VectorBuildProgress::Aborting(
-                        progress,
-                    )) => (progress, true),
-                    IndexOperationProgress::VectorCleanup(progress) => (progress, false),
-                    IndexOperationProgress::SecondaryBuild(_)
-                    | IndexOperationProgress::TextBuild(_)
-                    | IndexOperationProgress::SecondaryCleanup(_)
-                    | IndexOperationProgress::TextCleanup(_)
-                    | IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(_)) => {
-                        return Err(corruption(
-                            "vector cleanup dispatch selected a non-cleanup progress state",
-                        ));
-                    }
-                };
-                let resume = self
-                    .cleanup_resume
-                    .lock()
-                    .get(&operation.operation_id())
-                    .cloned();
+            VectorProgress::Cleanup { progress, ends } => {
                 vector::distance::with_distance!(
                     definition.metric(),
                     D => step_cleanup::<D>(
@@ -1380,19 +1397,13 @@ impl IndexOperationDriver for VectorIndexDriver {
                         &record,
                         definition,
                         progress,
-                        resume.as_ref(),
-                        aborting,
+                        start,
+                        ends,
                         limits,
                         &self.cache_registry,
                     )
                     .await?
                 )
-            }
-            IndexOperationProgress::SecondaryBuild(_)
-            | IndexOperationProgress::TextBuild(_)
-            | IndexOperationProgress::SecondaryCleanup(_)
-            | IndexOperationProgress::TextCleanup(_) => {
-                return Err(corruption("vector driver received another family progress"));
             }
         };
         Ok(step.into_execution())
@@ -1400,16 +1411,11 @@ impl IndexOperationDriver for VectorIndexDriver {
 
     fn parked_until(&self, operation: &IndexOperationRecord) -> Option<std::time::Instant> {
         // Only a scan stage waits, and an abort moves the record off it.
-        match operation.progress() {
-            IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(
-                VectorBuildStage::Scan(_) | VectorBuildStage::BulkBuild(_),
-            )) => self.bulk.parked_until(operation.operation_id()),
-            IndexOperationProgress::VectorBuild(_)
-            | IndexOperationProgress::VectorCleanup(_)
-            | IndexOperationProgress::SecondaryBuild(_)
-            | IndexOperationProgress::SecondaryCleanup(_)
-            | IndexOperationProgress::TextBuild(_)
-            | IndexOperationProgress::TextCleanup(_) => None,
+        match VectorProgress::of(operation.progress())? {
+            VectorProgress::Build(VectorBuildStage::Scan(_) | VectorBuildStage::BulkBuild(_)) => {
+                self.bulk.parked_until(operation.operation_id())
+            }
+            VectorProgress::Build(_) | VectorProgress::Cleanup { .. } => None,
         }
     }
 
@@ -1456,11 +1462,15 @@ impl IndexOperationDriver for VectorIndexDriver {
                 }
             }
         }
+        let progress = VectorProgress::of(operation.progress());
         // Cleanup runs only on a retired generation, which publication never
         // writes again.
         if matches!(
-            operation.progress(),
-            IndexOperationProgress::VectorCleanup(_)
+            progress,
+            Some(VectorProgress::Cleanup {
+                ends: CleanupEnd::Drop,
+                ..
+            })
         ) {
             self.build_cache
                 .forget_publication(QueueTarget::new(
@@ -1472,10 +1482,11 @@ impl IndexOperationDriver for VectorIndexDriver {
         }
         if committed != CommittedOperationStep::Completed
             || !matches!(
-                operation.progress(),
-                IndexOperationProgress::VectorBuild(VectorBuildProgress::Aborting(
-                    VectorCleanupProgress::Finalize(_)
-                )) | IndexOperationProgress::VectorCleanup(VectorCleanupProgress::Finalize(_))
+                progress,
+                Some(VectorProgress::Cleanup {
+                    progress: VectorCleanupProgress::Finalize(_),
+                    ..
+                })
             )
         {
             return;
@@ -1519,7 +1530,7 @@ async fn step_cleanup<D: Distance>(
     definition: &ValidatedVectorIndexDefinition,
     progress: &VectorCleanupProgress,
     resume: Option<&VectorCleanupResume>,
-    aborting: bool,
+    ends: CleanupEnd,
     limits: SearchIndexBatchLimits,
     cache_registry: &vector::VectorCacheRegistry,
 ) -> Result<VectorStepResult> {
@@ -1567,7 +1578,9 @@ async fn step_cleanup<D: Distance>(
                     .await?;
                 // Aborting an adopted build hands the legacy rows back: it
                 // deletes the directory the build added and nothing else.
-                if aborting && let Some(reservation) = reservation {
+                if ends == CleanupEnd::BuildAbort
+                    && let Some(reservation) = reservation
+                {
                     if !matches!(
                         reservation,
                         LegacyVectorPhysicalReservation::AdoptionBuilding { .. }
@@ -1602,7 +1615,7 @@ async fn step_cleanup<D: Distance>(
                     if !namespace_empty {
                         return Ok(VectorStepResult::vector_writes(
                             progressed_cleanup(
-                                true,
+                                ends,
                                 VectorCleanupProgress::DeletePhysical(PrefixScanProgress {
                                     cursor: None,
                                     counters,
@@ -1634,7 +1647,7 @@ async fn step_cleanup<D: Distance>(
                     )?;
                     return Ok(VectorStepResult::vector_writes(
                         progressed_cleanup(
-                            true,
+                            ends,
                             VectorCleanupProgress::DeleteDeltas(PrefixScanProgress {
                                 cursor: None,
                                 counters,
@@ -1737,7 +1750,7 @@ async fn step_cleanup<D: Distance>(
                 };
                 let Some(mapping) = mapping else {
                     return Ok(VectorStepResult::ordinary(progressed_cleanup(
-                        aborting,
+                        ends,
                         match delete {
                             PhysicalRows::All => {
                                 VectorCleanupProgress::DeleteDeltas(PrefixScanProgress {
@@ -1915,15 +1928,15 @@ async fn step_cleanup<D: Distance>(
                             physical_index_id,
                         )
                         .await?,
-                        aborting,
+                        ends,
                     ) {
                         // An adopted legacy generation: this catalog did not
                         // allocate its physical id, so it gets no entry. The
                         // steps before this one deleted every row of a drop;
                         // an abort handed the legacy rows back with their
                         // reservation.
-                        (Some(_), true) => None,
-                        (Some(reservation), false) => {
+                        (Some(_), CleanupEnd::BuildAbort) => None,
+                        (Some(reservation), CleanupEnd::Drop) => {
                             if !reservation
                                 .is_owned_by(operation.index_id(), operation.generation())
                             {
@@ -1941,7 +1954,7 @@ async fn step_cleanup<D: Distance>(
                             )?;
                             None
                         }
-                        (None, true | false) => {
+                        (None, CleanupEnd::Drop | CleanupEnd::BuildAbort) => {
                             Some(DroppedGenerationRows::UnpartitionedVector { physical_index_id })
                         }
                     }
@@ -1955,20 +1968,13 @@ async fn step_cleanup<D: Distance>(
             // entry. Otherwise the steps before this one deleted every row.
             return Ok(VectorStepResult::ordinary(match rows {
                 Some(rows) if dropped::admitted(transaction).await? => {
-                    IndexOperationStepResult::LeftToCompactions {
-                        ends: CleanupEnd::of(aborting),
-                        rows,
-                    }
+                    IndexOperationStepResult::LeftToCompactions { ends, rows }
                 }
-                Some(_) | None => IndexOperationStepResult::Completed(if aborting {
-                    IndexOperationOutcome::Build(BuildOperationOutcome::Aborted)
-                } else {
-                    IndexOperationOutcome::DropSucceeded
-                }),
+                Some(_) | None => IndexOperationStepResult::Completed(ends.outcome()),
             }));
         }
     };
-    let mut step = VectorStepResult::ordinary(progressed_cleanup(aborting, next));
+    let mut step = VectorStepResult::ordinary(progressed_cleanup(ends, next));
     step.committed = resume.map(CommittedStepState::VectorCleanup);
     Ok(step)
 }
@@ -2553,11 +2559,16 @@ async fn delete_delta_and_applied_rows(
     })
 }
 
-fn progressed_cleanup(aborting: bool, progress: VectorCleanupProgress) -> IndexOperationStepResult {
-    IndexOperationStepResult::Progressed(if aborting {
-        IndexOperationProgress::VectorBuild(VectorBuildProgress::Aborting(progress))
-    } else {
-        IndexOperationProgress::VectorCleanup(progress)
+/// The progress a cleanup that `ends` its operation stores next.
+fn progressed_cleanup(
+    ends: CleanupEnd,
+    progress: VectorCleanupProgress,
+) -> IndexOperationStepResult {
+    IndexOperationStepResult::Progressed(match ends {
+        CleanupEnd::BuildAbort => {
+            IndexOperationProgress::VectorBuild(VectorBuildProgress::Aborting(progress))
+        }
+        CleanupEnd::Drop => IndexOperationProgress::VectorCleanup(progress),
     })
 }
 

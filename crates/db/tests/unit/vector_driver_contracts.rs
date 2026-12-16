@@ -1017,7 +1017,7 @@ async fn cleanup_checkpoint_rejections_and_limit_blockers_are_typed() {
                 vector_definition,
                 &progress,
                 None,
-                false,
+                CleanupEnd::Drop,
                 limits,
                 driver.cache_registry.as_ref(),
             )
@@ -1046,7 +1046,7 @@ async fn cleanup_checkpoint_rejections_and_limit_blockers_are_typed() {
                 counters: OperationCounters::default(),
             }),
             None,
-            false,
+            CleanupEnd::Drop,
             tiny,
             driver.cache_registry.as_ref(),
         )
@@ -1064,7 +1064,7 @@ async fn cleanup_checkpoint_rejections_and_limit_blockers_are_typed() {
             vector_definition,
             &VectorCleanupProgress::RetireCache(NoCursorProgress::default()),
             None,
-            false,
+            CleanupEnd::Drop,
             limits,
             driver.cache_registry.as_ref(),
         )
@@ -1084,7 +1084,7 @@ async fn cleanup_checkpoint_rejections_and_limit_blockers_are_typed() {
             vector_definition,
             &VectorCleanupProgress::Finalize(NoCursorProgress::default()),
             None,
-            false,
+            CleanupEnd::Drop,
             limits,
             driver.cache_registry.as_ref(),
         )
@@ -2442,7 +2442,7 @@ async fn cleanup_result(
         definition,
         &progress,
         None,
-        aborting,
+        CleanupEnd::of(aborting),
         limits,
         &VectorCacheRegistry::default(),
     )
@@ -3017,7 +3017,7 @@ async fn delete_steps_start_at_the_row_their_preparation_read() {
         vector_definition,
         progress,
         Some(&foreign),
-        false,
+        CleanupEnd::Drop,
         three_rows,
         driver.cache_registry.as_ref(),
     )
@@ -3087,8 +3087,8 @@ async fn delete_steps_start_at_the_row_their_preparation_read() {
         .expect("fixture row is written");
     let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     assert!(matches!(
-        driver
-            .step(&db, &transaction, scope, &operation, three_rows)
+        prepared
+            .stage(&driver, &db, &transaction, scope, &operation, three_rows)
             .await
             .expect("prepared delete step stages")
             .result(),
@@ -3310,7 +3310,7 @@ async fn partitioned_drop_resumes_within_each_namespace() {
             vector_definition,
             progress,
             Some(&first_position),
-            false,
+            CleanupEnd::Drop,
             three_rows,
             driver.cache_registry.as_ref(),
         )
@@ -3764,7 +3764,6 @@ async fn activation_looks_for_applied_state_before_its_permit() {
             VectorBuildStage::ValidateDescriptor(_)
         ))
     ));
-    assert!(driver.activations_without_applied_state.lock().is_empty());
     for _ in 0..64 {
         if activating(&db).await {
             break;
@@ -3784,15 +3783,18 @@ async fn activation_looks_for_applied_state_before_its_permit() {
         .prepare_step(&db, scope, &operation, limits)
         .await
         .expect("activation prepares");
-    assert!(driver
-        .activations_without_applied_state
-        .lock()
-        .contains(&build_id));
+    assert!(matches!(
+        &prepared,
+        PreparedIndexOperationStep::Vector {
+            prepared: PreparedVectorStep::ActivationWithoutAppliedState,
+            ..
+        }
+    ));
     db.put(&applied_key, &applied_value).await.unwrap();
     let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     assert!(matches!(
-        driver
-            .step(&db, &transaction, scope, &operation, limits)
+        prepared
+            .stage(&driver, &db, &transaction, scope, &operation, limits)
             .await
             .expect("prepared activation stages")
             .result(),
@@ -3803,11 +3805,17 @@ async fn activation_looks_for_applied_state_before_its_permit() {
     drop(transaction);
     // The observation belonged to that step alone: one that was not prepared
     // with it scans in its transaction and finds the row.
-    assert!(driver.activations_without_applied_state.lock().is_empty());
     let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     assert!(matches!(
         driver
-            .step(&db, &transaction, scope, &operation, limits)
+            .step(
+                &db,
+                &transaction,
+                scope,
+                &operation,
+                DriverPreparation::Nothing,
+                limits
+            )
             .await
             .expect("unprepared activation stages")
             .result(),
@@ -3827,7 +3835,6 @@ async fn activation_looks_for_applied_state_before_its_permit() {
         read_index(&db, scope, &definition).await.state(),
         IndexStateV2::Active { .. }
     ));
-    assert!(driver.activations_without_applied_state.lock().is_empty());
     db.close().await.expect("vector test database closes");
 }
 
