@@ -38,6 +38,4 @@ mod terminal;
 mod variable_source;
 mod variables;
 
-pub(in crate::planning) use self::batch::{
-    cascades_batch_entries_from_ast, cascades_batch_entries_from_ast_entries,
-};
+pub(in crate::planning) use self::batch::cascades_batch_entries_from_ast_entries;

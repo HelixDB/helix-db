@@ -4,7 +4,7 @@ use helix_ast::batch::{BatchQuery, ReadBatch, WriteBatch};
 
 use crate::{context, error, exec};
 
-use super::{envelope, selected};
+use super::{envelope, selected, unread_variables};
 
 pub(crate) fn executable_from_query(
     query: &BatchQuery,
@@ -12,8 +12,18 @@ pub(crate) fn executable_from_query(
     started: Instant,
     control: &dyn context::PlanningControl,
 ) -> Result<exec::ExecutablePlan, error::PlannerError> {
-    let envelope = envelope::PlanEnvelope::from_query(query)?;
-    let entries = selected::cascades_batch_entries_from_ast(query, ctx, control)?;
+    let (entries, returns) = match query {
+        BatchQuery::Read(batch) => (batch.entries(), batch.returns()),
+        BatchQuery::Write(batch) => (batch.entries.as_slice(), batch.returns.as_slice()),
+    };
+    let planned = unread_variables::streaming_entries(entries, returns, &ctx.limits, control)?;
+    let envelope = envelope::PlanEnvelope::from_query(query, &planned)?;
+    let entries = selected::cascades_batch_entries_from_ast_entries(
+        &planned,
+        ctx,
+        error::BatchOp::Batch,
+        control,
+    )?;
     executable_from_selected_entries(envelope, entries, ctx, started, control)
 }
 
@@ -22,9 +32,15 @@ pub(crate) fn executable_from_read_batch(
     ctx: &context::PlannerContext,
     started: Instant,
 ) -> Result<exec::ExecutablePlan, error::PlannerError> {
-    let envelope = envelope::PlanEnvelope::read(batch)?;
-    let entries = selected::cascades_batch_entries_from_ast_entries(
+    let planned = unread_variables::streaming_entries(
         batch.entries(),
+        batch.returns(),
+        &ctx.limits,
+        &context::Unstoppable,
+    )?;
+    let envelope = envelope::PlanEnvelope::read(batch, &planned)?;
+    let entries = selected::cascades_batch_entries_from_ast_entries(
+        &planned,
         ctx,
         error::BatchOp::Batch,
         &context::Unstoppable,
@@ -37,9 +53,15 @@ pub(crate) fn executable_from_write_batch(
     ctx: &context::PlannerContext,
     started: Instant,
 ) -> Result<exec::ExecutablePlan, error::PlannerError> {
-    let envelope = envelope::PlanEnvelope::write(batch)?;
+    let planned = unread_variables::streaming_entries(
+        &batch.entries,
+        &batch.returns,
+        &ctx.limits,
+        &context::Unstoppable,
+    )?;
+    let envelope = envelope::PlanEnvelope::write(batch, &planned)?;
     let entries = selected::cascades_batch_entries_from_ast_entries(
-        batch.entries.as_slice(),
+        &planned,
         ctx,
         error::BatchOp::Batch,
         &context::Unstoppable,

@@ -64,7 +64,7 @@ fn input_mutation_variants_can_feed_selected_root_stream_suffixes() {
         vec![limited_edge.steps()[1].id]
     );
 
-    let stored_removal = executable_ast(
+    let stored_removal = executable_ast_keeping(
         AstNode::Store {
             input: boxed(AstNode::RemoveProperty {
                 input: boxed(nodes_root()),
@@ -73,8 +73,9 @@ fn input_mutation_variants_can_feed_selected_root_stream_suffixes() {
             name: "updated".to_owned(),
         },
         PlannerContext::default(),
+        &["updated"],
     );
-    assert_eq!(stored_removal.steps().len(), 3);
+    assert_eq!(stored_removal.steps().len(), 4); // plus the capture reader
     assert!(matches!(
         &stored_removal.steps()[1].op,
         crate::exec::ExecOp::Mutation {

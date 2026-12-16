@@ -115,13 +115,14 @@ fn single_run_executable_entrypoint_uses_cascades_selected_reserved_variable_pip
 fn single_run_executable_entrypoint_uses_cascades_selected_reserved_variable_write() {
     let batch = read_batch()
         .var_as("paths", g().n(NodeRef::all()).path().store("cached"))
+        .var_as("read_cached", g().n(NodeRef::var("cached")).count())
         .returning(["paths"]);
 
     let plan = crate::planning::plan_read_batch(&batch, &PlannerContext::default()).unwrap();
 
-    assert_eq!(plan.steps().len(), 3);
+    assert_eq!(plan.steps().len(), 4); // plus the capture reader
     assert!(plan.metrics().memo_groups >= 2);
-    assert_eq!(plan.metrics().alternatives_considered, 2);
+    assert_eq!(plan.metrics().alternatives_considered, 3); // plus the capture reader
     assert!(matches!(
         &plan.steps()[0].op,
         crate::exec::ExecOp::KvRead(crate::exec::KvReadPlan::RangeScan { keyspace, .. })

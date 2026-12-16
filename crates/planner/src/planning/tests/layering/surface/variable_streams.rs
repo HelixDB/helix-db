@@ -143,13 +143,14 @@ fn single_run_executable_entrypoint_uses_cascades_selected_access_variable_strea
 fn single_run_executable_entrypoint_uses_cascades_selected_stream_variable_write() {
     let batch = read_batch()
         .var_as("selected", g().n(NodeRef::all()).store("cached"))
+        .var_as("read_cached", g().n(NodeRef::var("cached")).count())
         .returning(["selected"]);
 
     let plan = crate::planning::plan_read_batch(&batch, &PlannerContext::default()).unwrap();
 
-    assert_eq!(plan.steps().len(), 2);
+    assert_eq!(plan.steps().len(), 3); // plus the capture reader
     assert!(plan.metrics().memo_groups >= 1);
-    assert_eq!(plan.metrics().alternatives_considered, 1);
+    assert_eq!(plan.metrics().alternatives_considered, 2); // plus the capture reader
     assert!(matches!(
         &plan.steps()[0].op,
         crate::exec::ExecOp::KvRead(crate::exec::KvReadPlan::RangeScan { keyspace, .. })
@@ -179,13 +180,14 @@ fn single_run_executable_entrypoint_uses_cascades_selected_stateful_access_pipel
             "likes",
             g().n(NodeRef::all()).store("cached").out_e(Some("LIKES")),
         )
+        .var_as("read_cached", g().n(NodeRef::var("cached")).count())
         .returning(["likes"]);
 
     let plan = crate::planning::plan_read_batch(&batch, &PlannerContext::default()).unwrap();
 
-    assert_eq!(plan.steps().len(), 3);
+    assert_eq!(plan.steps().len(), 4); // plus the capture reader
     assert!(plan.metrics().memo_groups >= 1);
-    assert_eq!(plan.metrics().alternatives_considered, 1);
+    assert_eq!(plan.metrics().alternatives_considered, 2); // plus the capture reader
     assert!(matches!(
         &plan.steps()[0].op,
         crate::exec::ExecOp::KvRead(crate::exec::KvReadPlan::RangeScan { keyspace, .. })

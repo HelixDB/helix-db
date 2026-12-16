@@ -22,7 +22,5 @@ mod trace;
 
 use self::session::SelectedCascadesPlanner;
 
-pub(super) use self::native::{
-    cascades_batch_entries_from_ast, cascades_batch_entries_from_ast_entries,
-};
+pub(super) use self::native::cascades_batch_entries_from_ast_entries;
 pub(super) use self::trace::append_selected_trace;
