@@ -336,7 +336,10 @@ impl<'db> ExecutionContext<'db> {
     /// an eventual one drops the hits whose entity's current record no
     /// longer holds a document in the partition and widens past them, so it
     /// returns `k` hits whenever the partition (as served) holds `k` current
-    /// matches. A strong search whose top hits are mostly superseded by
+    /// matches. The check is of membership only: an eventual search still
+    /// ranks an entity it serves as last published by its published text,
+    /// and misses documents not yet published or overlaid. A strong search
+    /// whose top hits are mostly superseded by
     /// committed queued writes fails with retryable backpressure.
     pub(in crate::execution::interpreter) async fn text_search_hits(
         &self,
@@ -384,8 +387,15 @@ impl<'db> ExecutionContext<'db> {
 
     /// Ranks `scope` within the searched partition; see
     /// [`Self::text_search_hits`] for what the hits hold at each consistency.
-    /// A restricted scope ranks only its candidates, so its hits also pass
-    /// the current-record check of an eventual search.
+    ///
+    /// A restricted scope ranks only its candidates. Being a candidate does
+    /// not make a hit current: a traversal reaches its candidates by their
+    /// current graph rows, but an eventual search ranks the documents it
+    /// serves as last published, and a candidate's published document can
+    /// sit in the partition after its current record has left it. An
+    /// eventual search therefore applies the same current-record check to a
+    /// restricted scope's hits, and returns `k` hits whenever the candidates
+    /// hold `k` current matches as served.
     ///
     /// Callers box this future for the same reason as
     /// [`Self::vector_search_results_with_candidates`].

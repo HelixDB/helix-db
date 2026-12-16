@@ -19,10 +19,13 @@ is committed but not yet published. It applies to whole-index and
 | `eventual` | Each search includes up to 128 MiB of unpublished work, oldest first, and a text search analyzes at most as much of it as one text publication may (64 MiB of analysis by default). The rest is served as last published until the index worker publishes it. |
 
 Because the rest is served as last published, an `eventual` search, whole-index or
-prefiltered, can return a node or edge that has since moved to another tenant, changed
-label, or lost the indexed property, until the index worker publishes that change. A
-`strong` search never returns one. Search `strong` when every result must match the
-search's current tenant, label, and property.
+prefiltered, ranks those nodes and edges by their last published values until the index
+worker publishes the change. An `eventual` text search returns only nodes and edges that
+still match the index's label, property and searched tenant, and fills its limit past
+the rest. An `eventual` vector search can return a node or edge that has since moved to
+another tenant, changed label, or lost the indexed property. A `strong` search never
+returns one. Search `strong` when every result must match the search's current tenant,
+label, and property.
 
 Vector and text search are native-only: Cypher and SQL have no search syntax, so
 search consistency applies only to native queries. The
