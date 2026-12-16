@@ -29,11 +29,7 @@ struct Outcome {
 }
 
 async fn run(db: &HelixDB, batch: &ReadBatch, params: &context::ParamBindings) -> Outcome {
-    let planner = context::PlannerContext {
-        params: params.clone().into(),
-        ..context::PlannerContext::default()
-    };
-    let plan = planning::plan_read_batch(batch, &planner).unwrap();
+    let plan = planning::plan_read_batch(batch, &db.planner_context(params.clone())).unwrap();
     let label_reads = || {
         db.inner
             .label_domain_reads
@@ -267,5 +263,76 @@ async fn wide_id_lists_over_a_small_label_scan_the_label() {
     )
     .await;
     assert_eq!(tags.result.len(), 20);
+    db.close().await.unwrap();
+}
+
+/// Beside a conjunct a selective index serves, a list of more than
+/// [`helix_planner::ir::ElementIds::MAX_POINT_READS_BESIDE_INDEX`] IDs reads
+/// the few records the index names, not every listed ID; a shorter list
+/// point reads its IDs without the index. Both return what the scan returns.
+#[tokio::test]
+async fn id_lists_beside_a_selective_index_read_the_fewer_records() {
+    let db = test_support::open_db_with_config(
+        test_support::in_memory_config("id-point-reads-index").with_equality_index("Item", "city"),
+    )
+    .await;
+    for text in [
+        "UNWIND range(0, 596) AS i CREATE (:Item {k: i, city: 'Y'})",
+        "UNWIND range(0, 2) AS i CREATE (:Item {k: i, city: 'X'})",
+    ] {
+        db.cypher(crate::cypher::Request::new(text)).await.unwrap();
+    }
+    let ids = |text: &'static str| {
+        let db = &db;
+        async move {
+            let mut ids = db
+                .cypher(crate::cypher::Request::new(text))
+                .await
+                .unwrap()
+                .rows
+                .iter()
+                .map(|row| row[0].as_i64().unwrap())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids
+        }
+    };
+    let others = ids("MATCH (n:Item {city: 'Y'}) RETURN id(n) AS id").await;
+    let xs = ids("MATCH (n:Item {city: 'X'}) RETURN id(n) AS id").await;
+    assert_eq!((others.len(), xs.len()), (597, 3));
+    let short = helix_planner::ir::ElementIds::MAX_POINT_READS_BESIDE_INDEX;
+    let params = context::ParamBindings::default();
+    for (listed, expected) in [
+        // Every X node among 200 listed IDs: the index names three.
+        (
+            [&xs[..], &others[..197]].concat(),
+            xs.iter().map(|id| u64::try_from(*id).unwrap()).collect(),
+        ),
+        // One X node among a short list: its IDs are read.
+        (
+            [&xs[..1], &others[..short - 1]].concat(),
+            vec![u64::try_from(xs[0]).unwrap()],
+        ),
+    ] {
+        let predicate = Predicate::and(vec![
+            Predicate::eq("$label", "Item"),
+            Predicate::is_in("$id", PropertyValue::I64Array(listed.clone())),
+            Predicate::eq("city", "X"),
+        ]);
+        let outcome = run(&db, &batch(g().n_where(predicate.clone())), &params).await;
+        let scan = run(&db, &batch(g().n_where(scanned(&predicate))), &params).await;
+        let case = format!("{} IDs", listed.len());
+        assert_eq!(outcome.result, expected, "{case}");
+        assert_eq!(scan.result, expected, "{case}");
+        assert_eq!(outcome.reads.1, 0, "{case}: scanned {outcome:?}");
+        assert_eq!(outcome.reads.2, 0, "{case}: label bitmap {outcome:?}");
+        if listed.len() > short {
+            // The three indexed records, never the 200 listed IDs.
+            assert!(outcome.reads.0 <= 2 * 3 + 8, "{case}: {outcome:?}");
+        } else {
+            assert!(outcome.reads.0 >= listed.len(), "{case}: {outcome:?}");
+            assert!(outcome.reads.0 <= 2 * listed.len(), "{case}: {outcome:?}");
+        }
+    }
     db.close().await.unwrap();
 }
