@@ -268,6 +268,22 @@ fn plan_accesses(
         context::IndexUnionBranchLimit::Disabled => 0,
         context::IndexUnionBranchLimit::Limited(limit) => limit.get(),
     };
+    // The most admitted IDs whose point reads replace the scan rather than
+    // compete with it on cost. The default union budget, or a larger one,
+    // forces up to one record batch of IDs. A budget below the default binds
+    // as configured, and a disabled budget forces none but the empty set, so
+    // an operator who narrows or disables unions keeps every wider ID list a
+    // costed candidate beside the scan.
+    let forced_point_reads = match ctx.limits.max_index_union_branches {
+        context::IndexUnionBranchLimit::Limited(limit)
+            if limit >= context::IndexUnionBranchLimit::DEFAULT_LIMIT =>
+        {
+            ir::ElementIds::MAX_FILTER_POINT_READS
+        }
+        context::IndexUnionBranchLimit::Limited(_) | context::IndexUnionBranchLimit::Disabled => {
+            union_branches
+        }
+    };
     let mut roots = Vec::new();
     let mut nodes = Vec::new();
     let sort = sort_key(query);
@@ -353,12 +369,12 @@ fn plan_accesses(
                 && let Some(ids) =
                     total_predicate.and_then(|predicate| conjunct_ids(predicate, node.slot, ctx))
             {
-                // Up to one record batch of IDs replaces the scan whatever
-                // the size of the graph or the label: cost alone would keep
-                // the scan, whose source cost omits reading each scanned
-                // node. More stay one costed candidate beside the scan and
-                // any index; a list parameter that wide is never admitted.
-                if ids.len() <= ir::ElementIds::MAX_FILTER_POINT_READS {
+                // Up to `forced_point_reads` IDs replace the scan whatever the
+                // size of the graph or the label: cost alone would keep the
+                // scan, whose source cost omits reading each scanned node.
+                // More stay one costed candidate beside the scan and any
+                // index; a list parameter that wide is never admitted.
+                if ids.len() <= forced_point_reads {
                     candidates.clear();
                 }
                 candidates.push(match ir::AtLeast::try_from_vec(ids.into_iter().collect()) {

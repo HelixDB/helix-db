@@ -1,5 +1,5 @@
 use crate::allocations;
-use helix_planner::{catalog, context, exec, ir, properties, relational as r};
+use helix_planner::{catalog, context, cost, exec, ir, properties, relational as r};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
@@ -1488,6 +1488,87 @@ fn id_conjunctions_read_the_ids_every_served_test_admits() {
         ),
     ] {
         assert_eq!(source(text), expected, "{text}");
+    }
+}
+
+/// The union budget decides how many admitted IDs replace the scan: up to
+/// one record batch at the default budget or above, up to the budget below
+/// it, and none but the empty list when unions are disabled. Every other
+/// admitted list stays one costed candidate beside the scan, which here
+/// wins: the graph is estimated to hold four nodes.
+#[test]
+fn id_point_reads_replace_the_scan_within_the_union_budget() {
+    use helix_ast::value::PropertyValue as P;
+    let label = |name: &str| ir::NonEmptyString::new(name).unwrap();
+    let served = i64::try_from(ir::ElementIds::MAX_FILTER_POINT_READS).unwrap();
+    let mut context = context::PlannerContext::default();
+    context.storage.default_unknown_scan_rows = cost::EstimatedRows::rows(4);
+    // Cypher binds a list parameter as an untyped array.
+    for (name, value) in [
+        ("served", P::Array((0..served).map(P::I64).collect())),
+        ("wide", P::Array((0..=served).map(P::I64).collect())),
+        ("budget", P::Array((0..64).map(P::I64).collect())),
+        ("target", P::I64(7)),
+    ] {
+        context.params.make_mut().values.insert(label(name), value);
+    }
+    let source = |limit: context::IndexUnionBranchLimit, text: &str| {
+        let mut context = context.clone();
+        context.limits.max_index_union_branches = limit;
+        let plan = r::plan(helix_cypher::compile(text).unwrap(), &context).unwrap();
+        plan.matches()[&0].sources[0]
+            .access
+            .steps()
+            .iter()
+            .map(|step| match &step.op {
+                exec::ExecOp::KvRead(
+                    exec::KvReadPlan::Get { .. } | exec::KvReadPlan::MultiGet(_),
+                ) => "Points",
+                exec::ExecOp::KvRead(
+                    exec::KvReadPlan::RangeScan { .. } | exec::KvReadPlan::PrefixScan { .. },
+                ) => "Scan",
+                exec::ExecOp::Access { .. } => "Empty",
+                op => panic!("{text}: {op:?}"),
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let limited = |limit| context::IndexUnionBranchLimit::limited(limit).unwrap();
+    let default =
+        context::IndexUnionBranchLimit::Limited(context::IndexUnionBranchLimit::DEFAULT_LIMIT);
+    let disabled = context::IndexUnionBranchLimit::Disabled;
+    let one = "MATCH (n) WHERE id(n) = $target RETURN n";
+    let budget = "MATCH (n) WHERE id(n) IN $budget RETURN n";
+    let batch = "MATCH (n) WHERE id(n) IN $served RETURN n";
+    for (limit, text, expected) in [
+        // The default budget, or a larger one, forces a record batch of IDs
+        // however few nodes the graph holds; a wider parameter is not read.
+        (default, one, "Points"),
+        (default, budget, "Points"),
+        (default, batch, "Points"),
+        (limited(64), batch, "Points"),
+        (limited(1_000), batch, "Points"),
+        (
+            limited(1_000),
+            "MATCH (n) WHERE id(n) IN $wide RETURN n",
+            "Scan",
+        ),
+        // A narrower budget forces up to its own size and leaves longer
+        // lists to cost.
+        (limited(63), budget, "Scan"),
+        (limited(63), batch, "Scan"),
+        (limited(1), one, "Points"),
+        (limited(1), budget, "Scan"),
+        // A disabled budget forces only the empty list.
+        (disabled, "MATCH (n) WHERE id(n) IN [] RETURN n", "Empty"),
+        (disabled, one, "Scan"),
+        (disabled, budget, "Scan"),
+        (disabled, batch, "Scan"),
+    ] {
+        assert_eq!(
+            source(limit, text),
+            BTreeSet::from([expected]),
+            "{limit:?}: {text}"
+        );
     }
 }
 
