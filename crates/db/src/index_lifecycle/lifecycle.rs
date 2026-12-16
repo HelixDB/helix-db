@@ -835,6 +835,10 @@ mod tests {
 
     async fn test_db(name: &str) -> Db {
         let db = Db::builder(name, Arc::new(InMemory::new()))
+            .with_settings(slatedb::Settings {
+                flush_interval: Some(std::time::Duration::from_millis(1)),
+                ..slatedb::Settings::default()
+            })
             .build()
             .await
             .expect("in-memory lifecycle database opens");
