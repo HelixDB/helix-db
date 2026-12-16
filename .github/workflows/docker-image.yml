@@ -75,14 +75,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - architecture: amd64
-            platform: linux/amd64
-            runner: ubuntu-24.04
-          - architecture: arm64
-            platform: linux/arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+        # PRs build amd64 only: Rust CI compiles everything on arm64, and
+        # this keeps an x86_64 compile on crates PRs. Pushes to main and
+        # release dispatches build and test both architectures.
+        architecture: ${{ fromJSON(github.event_name == 'pull_request' && '["amd64"]' || '["amd64", "arm64"]') }}
+    runs-on: ${{ matrix.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     env:
       HELIX_IMAGE_REF: ghcr.io/helixdb/helixdb:ci-${{ matrix.architecture }}
@@ -94,7 +91,7 @@ jobs:
         with:
           context: .
           file: Dockerfile
-          platforms: ${{ matrix.platform }}
+          platforms: linux/${{ matrix.architecture }}
           tags: ${{ env.HELIX_IMAGE_REF }}
           build-args: HELIX_BUILD_COMMIT=${{ github.sha }}
           load: true
@@ -105,7 +102,7 @@ jobs:
       - name: Packaging and runtime suite
         run: >-
           docker-image/test.sh
-          --platform ${{ matrix.platform }}
+          --platform linux/${{ matrix.architecture }}
           --image ${{ env.HELIX_IMAGE_REF }}
 
       - name: Save tested release image
