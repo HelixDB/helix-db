@@ -3556,16 +3556,18 @@ async fn scan_source<D: Distance>(
                     .with_vector_planning(accounting.planning_usage(build_session.stats())),
             );
         };
-        if next_partition.is_some() {
-            stage_applied(
-                transaction,
-                scope,
-                operation,
-                definition.element_kind(),
-                entity_id,
-                next_partition,
-            )?;
-        }
+        next_partition
+            .map(|partition| {
+                stage_applied(
+                    transaction,
+                    scope,
+                    operation,
+                    definition.element_kind(),
+                    entity_id,
+                    partition,
+                )
+            })
+            .transpose()?;
         accounting.admit(
             input_bytes,
             vector_writes,
@@ -3921,12 +3923,10 @@ pub(super) async fn plan_and_apply<D: Distance>(
     let entity_vector = plan.measurement();
     let cumulative_vector = planning_write.measurement().map_err(measurement_error)?;
     let applied_transition = match (target.owner, next_partition.as_ref()) {
-        (VectorPlanOwner::Publication { .. }, _) => AppliedStateTransition::Absent,
         (VectorPlanOwner::Build { .. }, Some(partition)) => AppliedStateTransition::Put(partition),
-        (VectorPlanOwner::Build { .. }, None) if previous.is_empty() => {
+        (VectorPlanOwner::Publication { .. }, _) | (VectorPlanOwner::Build { .. }, None) => {
             AppliedStateTransition::Absent
         }
-        (VectorPlanOwner::Build { .. }, None) => AppliedStateTransition::Delete,
     };
     let new_mapping = next_partition.as_ref().zip(
         next.as_ref()
@@ -4645,11 +4645,12 @@ const METADATA_OF_ANOTHER_CONTRACT: &str =
 
 /// Closed applied-state write selected by one authoritative entity transition.
 ///
-/// Only builds keep applied state; publication always measures `Absent`.
+/// Only builds keep applied state, and a build only ever adds an entity it
+/// indexes: its scan starts past every applied row, so no build entity has a
+/// previous partition to leave. Publication always measures `Absent`.
 #[derive(Debug, Clone, Copy)]
 enum AppliedStateTransition<'a> {
     Absent,
-    Delete,
     Put(&'a TextPartition),
 }
 
@@ -4678,8 +4679,10 @@ fn lifecycle_write_measurement(
         )
     };
     let mut rows = match applied_transition {
-        AppliedStateTransition::Put(partition) => vec![applied(Some(partition.clone()))],
-        AppliedStateTransition::Delete => vec![applied(None)],
+        AppliedStateTransition::Put(partition) => {
+            let (key, value) = applied(partition.clone());
+            vec![(key, Some(value))]
+        }
         AppliedStateTransition::Absent => Vec::new(),
     };
     if let Some((partition, physical_index_id)) = new_mapping {
@@ -4721,47 +4724,44 @@ fn lifecycle_write_measurement(
 }
 
 /// Returns the applied-state key of `entity_id` in one build generation, and
-/// the value that records it in `partition`, none when the row is deleted.
+/// the value that records it in `partition`.
 fn applied_row(
     scope: DataScope,
     index_id: IndexId,
     generation: IndexGenerationId,
     entity_kind: IndexElementKind,
     entity_id: IndexEntityId,
-    partition: Option<TextPartition>,
-) -> (Bytes, Option<Bytes>) {
+    partition: TextPartition,
+) -> (Bytes, Bytes) {
     let key = applied_key(scope, index_id, generation, entity_kind, entity_id);
-    let value = partition.map(|partition| {
-        encode_applied_state(&AppliedEntityStateValue {
-            index_id,
-            generation,
-            entity_kind,
-            entity_id,
-            state: AppliedFamilyState::Vector(Some(partition)),
-        })
+    let value = encode_applied_state(&AppliedEntityStateValue {
+        index_id,
+        generation,
+        entity_kind,
+        entity_id,
+        state: AppliedFamilyState::Vector(Some(partition)),
     });
     (key, value)
 }
 
+/// Stages the applied-state row that records `entity_id` in `partition`.
 fn stage_applied(
     transaction: &DbTransaction,
     scope: DataScope,
     operation: &IndexOperationRecord,
     entity_kind: IndexElementKind,
     entity_id: IndexEntityId,
-    next_partition: Option<TextPartition>,
+    partition: TextPartition,
 ) -> Result<()> {
-    match applied_row(
+    let (key, value) = applied_row(
         scope,
         operation.index_id(),
         operation.generation(),
         entity_kind,
         entity_id,
-        next_partition,
-    ) {
-        (key, Some(value)) => Mutation::put(transaction, key, value)?,
-        (key, None) => transaction.delete(key)?,
-    }
+        partition,
+    );
+    Mutation::put(transaction, key, value)?;
     Ok(())
 }
 
@@ -5346,10 +5346,6 @@ mod tests {
             };
         assert_eq!(measure(AppliedStateTransition::Absent, None, &[]), (0, 0));
         let applied_key_bytes = 27_u64;
-        assert_eq!(
-            measure(AppliedStateTransition::Delete, None, &[]),
-            (1, applied_key_bytes)
-        );
         let applied_put = measure(AppliedStateTransition::Put(&partition), None, &[]);
         let new_mapping = measure(
             AppliedStateTransition::Absent,
@@ -5376,7 +5372,7 @@ mod tests {
             &operation,
             kind,
             entity_id,
-            Some(partition.clone()),
+            partition.clone(),
         )
         .unwrap();
         let applied_prefix =

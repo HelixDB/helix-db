@@ -1275,7 +1275,7 @@ async fn source_scan_rejects_every_preplanning_boundary() {
         &operation,
         IndexElementKind::Node,
         IndexEntityId::new(0),
-        Some(TextPartition::Unpartitioned),
+        TextPartition::Unpartitioned,
     )
     .unwrap();
     assert!(matches!(
@@ -1844,15 +1844,7 @@ async fn typed_row_decoders_and_batch_accounting_fail_closed() {
         Err(HelixDbError::IndexCatalogCorruption(reason))
             if reason.contains("another applied family")
     ));
-    stage_applied(
-        &transaction,
-        scope,
-        &operation,
-        entity.kind,
-        entity.id,
-        None,
-    )
-    .unwrap();
+    transaction.delete(&applied_key).unwrap();
     assert!(load_applied(
         &transaction,
         scope,
@@ -1953,19 +1945,6 @@ async fn typed_row_decoders_and_batch_accounting_fail_closed() {
         )
         .is_err(),
         "only a tenant partition owns a mapping"
-    );
-    assert_eq!(
-        lifecycle_write_measurement(
-            &target,
-            entity.kind,
-            entity.id,
-            AppliedStateTransition::Delete,
-            None,
-            &[],
-        )
-        .unwrap()
-        .0,
-        1
     );
     assert!(matches!(record.state(), IndexStateV2::Building { .. }));
     drop(transaction);
