@@ -12,8 +12,9 @@
 //! Retirement changes the entry to retiring, which refuses new reservations and
 //! guards, then takes the hydration slot and the reader lease exclusively, so it
 //! waits until every reservation and guard has been dropped. It then acquires
-//! the independent all-dirty publication guard, clears the exact store, and
-//! closes the entry. Dropping a reservation or a guard touches no entry state.
+//! the independent all-dirty publication guard and closes the entry, dropping
+//! the registry's reference to its store. Dropping a reservation or a guard
+//! touches no entry state.
 //! The observable lifecycle is `Vacant <-> Hydrating -> Ready -> Retiring ->
 //! Closed` ([`VectorCacheLifecycle`]).
 //!
@@ -45,6 +46,8 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::{OwnedRwLockReadGuard, OwnedSemaphorePermit, Semaphore};
 
 use super::store;
+#[cfg(test)]
+use super::store::VectorMemoryStoreBuilder;
 use super::store::{
     VectorMemoryDirtyRows, VectorMemoryPendingDirtyGuard, VectorMemoryPendingDirtyRows,
     VectorMemoryStore,
@@ -193,7 +196,7 @@ pub(crate) enum VectorCacheLifecycle {
     Ready,
     /// New reservations and guards are refused while existing ones drain.
     Retiring,
-    /// The store is cleared and may no longer issue guards or be hydrated.
+    /// The store is released and may no longer issue guards or be hydrated.
     Closed,
 }
 
@@ -218,7 +221,8 @@ enum VectorCacheEntryState {
     /// Refuses reservations and guards while they drain. A published store is
     /// kept so commits resolving meanwhile still evict from it.
     Retiring(Option<ResidentVectorCache>),
-    /// Cleared; admits nothing until physical cleanup forgets the tombstone.
+    /// Store released; admits nothing until physical cleanup forgets the
+    /// tombstone.
     Closed,
 }
 
@@ -362,12 +366,13 @@ impl VectorMemoryCacheEntry {
         })
     }
 
-    /// Retires, drains, clears, and closes this exact generation entry.
+    /// Retires, drains, and closes this exact generation entry.
     ///
     /// The first call atomically refuses new reservations and guards. It then
     /// waits for the live reservation and every guard, independently acquires
-    /// the all-dirty guard plus publication lock, clears the store, and closes
-    /// the entry. Cancellation leaves it retiring, so a retry resumes safely.
+    /// the all-dirty guard plus publication lock, and closes the entry. No
+    /// guard is left, so the store is freed with the registry's reference.
+    /// Cancellation leaves it retiring, so a retry resumes safely.
     async fn retire(&self) {
         {
             let mut state = self.state.lock();
@@ -386,12 +391,8 @@ impl VectorMemoryCacheEntry {
         let _readers = self.readers.write().await;
         let _all_dirty = self.pending_dirty.acquire_all();
         let _publication = self.pending_dirty.lock_publish().await;
-        let closed = std::mem::replace(&mut *self.state.lock(), VectorCacheEntryState::Closed);
-        // `Closed` means a concurrent retirement finished while this one waited.
-        let VectorCacheEntryState::Retiring(Some(resident)) = closed else {
-            return;
-        };
-        resident.store.clear();
+        // Bound so the store is freed after the entry lock is released.
+        let _retired = std::mem::replace(&mut *self.state.lock(), VectorCacheEntryState::Closed);
     }
 }
 
@@ -441,19 +442,27 @@ impl VectorCacheReservation {
         retained.ok_or(self)
     }
 
-    /// Atomically publishes an immutable store under the commit lock.
+    /// Atomically publishes a built store under the commit lock.
     ///
     /// Existing guards keep their previous `Arc`. A store of equal visibility
     /// replaces the published one, so a smaller admission share takes effect;
     /// an older one is discarded. A commit that advanced the fence since the
     /// reservation, or retirement, always wins. A store that is not published
-    /// is cleared. Returns whether it was published.
-    pub(crate) async fn finish(self, store: Arc<VectorMemoryStore>) -> bool {
-        assert_eq!(store.scope(), self.entry.identity.scope());
-        assert_eq!(store.index_id(), self.entry.identity.physical_index_id());
+    /// is dropped, and the registry is its only owner, so it is freed.
+    pub(crate) async fn finish(self, store: VectorMemoryStore) {
+        assert_eq!(
+            store.scope(),
+            self.entry.identity.scope(),
+            "a reservation publishes only a store of its own scope"
+        );
+        assert_eq!(
+            store.index_id(),
+            self.entry.identity.physical_index_id(),
+            "a reservation publishes only a store of its own physical index"
+        );
         let visible_seq = store.visible_seq();
         let resident = ResidentVectorCache {
-            store,
+            store: Arc::new(store),
             admission: self.admission,
             hydrated_dirty_generation: self.observed_dirty_generation,
             evicted_dirty_generation: self.observed_dirty_generation,
@@ -474,14 +483,31 @@ impl VectorCacheReservation {
                 }
                 VectorCacheEntryState::Open(_)
                 | VectorCacheEntryState::Retiring(_)
-                | VectorCacheEntryState::Closed => Some(resident.store),
+                | VectorCacheEntryState::Closed => Some(resident),
             }
         };
-        let Some(store) = rejected else {
-            return true;
+        // Freed here, after both locks are released.
+        drop(rejected);
+    }
+}
+
+#[cfg(test)]
+impl VectorCacheReservation {
+    /// Finishes with `store` and reports whether the entry now serves it.
+    pub(crate) async fn finish_published(self, store: VectorMemoryStore) -> bool {
+        let entry = Arc::clone(&self.entry);
+        let published = || match &*entry.state.lock() {
+            VectorCacheEntryState::Open(Some(resident))
+            | VectorCacheEntryState::Retiring(Some(resident)) => Some(Arc::as_ptr(&resident.store)),
+            VectorCacheEntryState::Open(None)
+            | VectorCacheEntryState::Retiring(None)
+            | VectorCacheEntryState::Closed => None,
         };
-        store.clear();
-        false
+        // A newly published store is allocated while its predecessor is
+        // still published, so the two never share an address.
+        let before = published();
+        self.finish(store).await;
+        published().is_some_and(|after| Some(after) != before)
     }
 }
 
@@ -802,14 +828,14 @@ impl VectorCacheRegistry {
     pub(crate) async fn publish_hydrated(
         &self,
         handle: &ValidatedVectorGenerationHandle,
-        store: Arc<VectorMemoryStore>,
+        store: VectorMemoryStore,
     ) -> bool {
         let Ok(reservation) =
             self.prepare_hydration(handle, store::VectorMemoryAdmissionBudget::Unbounded)
         else {
             return false;
         };
-        reservation.finish(store).await
+        reservation.finish_published(store).await
     }
 
     /// Returns the registered entry for `handle` without creating one.
@@ -1103,28 +1129,29 @@ mod tests {
         (authority, generation)
     }
 
-    fn store(identity: &VectorCacheIdentity) -> Arc<VectorMemoryStore> {
-        Arc::new(VectorMemoryStore::new(
-            identity.scope(),
-            identity.physical_index_id(),
-            0,
-        ))
+    fn store(identity: &VectorCacheIdentity) -> VectorMemoryStore {
+        VectorMemoryStoreBuilder::new(identity.scope(), identity.physical_index_id(), 0).build()
     }
 
     /// Builds a store hydrated at `visible_seq` that caches `node_id` as `value`.
-    fn store_at(
+    pub(super) fn store_at(
         handle: &ValidatedVectorGenerationHandle,
         visible_seq: u64,
         node_id: u64,
         value: &'static [u8],
-    ) -> Arc<VectorMemoryStore> {
-        let store = Arc::new(VectorMemoryStore::new(
-            handle.scope(),
-            handle.physical_index_id(),
-            visible_seq,
-        ));
+    ) -> VectorMemoryStore {
+        let mut store =
+            VectorMemoryStoreBuilder::new(handle.scope(), handle.physical_index_id(), visible_seq);
         store.insert_upper_vector(node_id, Bytes::from_static(value));
-        store
+        store.build()
+    }
+
+    /// The store `handle` publishes now, held outside any read guard.
+    pub(super) fn resident(
+        registry: &VectorCacheRegistry,
+        handle: &ValidatedVectorGenerationHandle,
+    ) -> Arc<VectorMemoryStore> {
+        Arc::clone(registry.resident_guard_for(handle).unwrap().store())
     }
 
     /// Prepares one commit whose write set dirties `node_id`.
@@ -1170,14 +1197,14 @@ mod tests {
     async fn publish_initial(
         registry: &VectorCacheRegistry,
         handle: &ValidatedVectorGenerationHandle,
-        store: Arc<VectorMemoryStore>,
+        store: VectorMemoryStore,
     ) -> bool {
         reserve_initial(
             registry,
             handle,
             store::VectorMemoryAdmissionBudget::Unbounded,
         )
-        .finish(store)
+        .finish_published(store)
         .await
     }
 
@@ -1341,10 +1368,11 @@ mod tests {
 
         tokio::task::yield_now().await;
         assert_eq!(entry.lifecycle(), VectorCacheLifecycle::Retiring);
-        let unpublished = store(&identity);
-        unpublished.insert_upper_vector(9, Bytes::from_static(b"stale"));
-        assert!(!initial.finish(Arc::clone(&unpublished)).await);
-        assert!(unpublished.get_upper_vector(9).is_none());
+        assert!(
+            !initial
+                .finish_published(store_at(&handle, 0, 9, b"stale"))
+                .await
+        );
         assert_eq!(
             retirement.await.unwrap(),
             VectorCacheRetirement::ClosedResident
@@ -1514,10 +1542,12 @@ mod tests {
         let registry = VectorCacheRegistry::default();
         let handle = validated(1);
         let identity = VectorCacheIdentity::from_validated(&handle);
-        let store = store(&identity);
-        store.insert_simhash(7, crate::search::vector::SimHash::from_bits(11));
-        store.insert_upper_vector(7, Bytes::from_static(b"vector"));
-        assert!(publish_initial(&registry, &handle, Arc::clone(&store)).await);
+        let mut builder =
+            VectorMemoryStoreBuilder::new(identity.scope(), identity.physical_index_id(), 0);
+        builder.insert_simhash(7, crate::search::vector::SimHash::from_bits(11));
+        builder.insert_upper_vector(7, Bytes::from_static(b"vector"));
+        assert!(publish_initial(&registry, &handle, builder.build()).await);
+        let store = resident(&registry, &handle);
         let entry = registry.entry(&handle).unwrap();
 
         let writes = super::super::commit::VectorCacheWriteSet::default();
@@ -1552,13 +1582,11 @@ mod tests {
             &handle,
             store::VectorMemoryAdmissionBudget::Unbounded,
         );
-        let first = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            handle.physical_index_id(),
-            1,
-        ));
-        first.insert_upper_vector(7, Bytes::from_static(b"first"));
-        assert!(initial.finish(Arc::clone(&first)).await);
+        assert!(
+            initial
+                .finish_published(store_at(&handle, 1, 7, b"first"))
+                .await
+        );
         let old_guard = registry.resident_guard_for(&handle).unwrap();
 
         let refresh = reserve_refresh(
@@ -1570,13 +1598,11 @@ mod tests {
             registry.prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded),
             Err(VectorCacheLifecycle::Ready)
         ));
-        let second = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            handle.physical_index_id(),
-            2,
-        ));
-        second.insert_upper_vector(7, Bytes::from_static(b"second"));
-        assert!(refresh.finish(Arc::clone(&second)).await);
+        assert!(
+            refresh
+                .finish_published(store_at(&handle, 2, 7, b"second"))
+                .await
+        );
 
         assert_eq!(old_guard.store().visible_seq(), 1);
         assert_eq!(
@@ -1594,12 +1620,10 @@ mod tests {
             &handle,
             store::VectorMemoryAdmissionBudget::Unbounded,
         );
-        let equal = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            handle.physical_index_id(),
-            2,
-        ));
-        assert!(equal_refresh.finish(Arc::clone(&equal)).await);
+        let equal =
+            VectorMemoryStoreBuilder::new(DataScope::LegacyUnscoped, handle.physical_index_id(), 2)
+                .build();
+        assert!(equal_refresh.finish_published(equal).await);
         assert!(registry
             .resident_guard_for(&handle)
             .unwrap()
@@ -1622,14 +1646,11 @@ mod tests {
             store::VectorMemoryAdmissionBudget::Unbounded,
         );
         initial.entry.pending_dirty.bump_generation();
-        let unpublished = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            handle.physical_index_id(),
-            1,
-        ));
-        unpublished.insert_upper_vector(7, Bytes::from_static(b"stale"));
-        assert!(!initial.finish(Arc::clone(&unpublished)).await);
-        assert!(unpublished.get_upper_vector(7).is_none());
+        assert!(
+            !initial
+                .finish_published(store_at(&handle, 1, 7, b"stale"))
+                .await
+        );
         assert_eq!(
             registry
                 .entry(&handle)
@@ -1646,30 +1667,26 @@ mod tests {
             &handle,
             store::VectorMemoryAdmissionBudget::Unbounded,
         );
-        let resident = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            handle.physical_index_id(),
-            2,
-        ));
-        resident.insert_upper_vector(7, Bytes::from_static(b"resident"));
-        assert!(initial.finish(Arc::clone(&resident)).await);
+        assert!(
+            initial
+                .finish_published(store_at(&handle, 2, 7, b"resident"))
+                .await
+        );
+        let published = resident(&registry, &handle);
         let refresh = reserve_refresh(
             &registry,
             &handle,
             store::VectorMemoryAdmissionBudget::Unbounded,
         );
         refresh.entry.pending_dirty.bump_generation();
-        let replacement = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            handle.physical_index_id(),
-            3,
-        ));
-        replacement.insert_upper_vector(7, Bytes::from_static(b"stale-refresh"));
-        assert!(!refresh.finish(Arc::clone(&replacement)).await);
-        assert!(replacement.get_upper_vector(7).is_none());
+        assert!(
+            !refresh
+                .finish_published(store_at(&handle, 3, 7, b"stale-refresh"))
+                .await
+        );
         assert!(Arc::ptr_eq(
             registry.resident_guard_for(&handle).unwrap().store(),
-            &resident
+            &published
         ));
     }
 
@@ -1715,23 +1732,16 @@ mod tests {
             &handle,
             store::VectorMemoryAdmissionBudget::Unbounded,
         );
-        let first = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            handle.physical_index_id(),
-            1,
-        ));
-        assert!(initial.finish(first).await);
+        let first =
+            VectorMemoryStoreBuilder::new(DataScope::LegacyUnscoped, handle.physical_index_id(), 1)
+                .build();
+        assert!(initial.finish_published(first).await);
         let refresh = reserve_refresh(
             &registry,
             &handle,
             store::VectorMemoryAdmissionBudget::Unbounded,
         );
-        let replacement = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            handle.physical_index_id(),
-            2,
-        ));
-        replacement.insert_upper_vector(7, Bytes::from_static(b"unpublished"));
+        let replacement = store_at(&handle, 2, 7, b"unpublished");
         let retirement = registry.retire(&handle);
         tokio::pin!(retirement);
         assert!(
@@ -1740,9 +1750,8 @@ mod tests {
                 .is_err()
         );
 
-        assert!(!refresh.finish(Arc::clone(&replacement)).await);
+        assert!(!refresh.finish_published(replacement).await);
         assert_eq!(retirement.await, VectorCacheRetirement::ClosedResident);
-        assert!(replacement.get_upper_vector(7).is_none());
         assert!(matches!(
             registry.resident_guard_for(&handle),
             Err(VectorCacheReadGuardError::Unavailable(
@@ -1788,9 +1797,12 @@ mod tests {
     async fn commit_fenced_visibility_requires_an_older_store_and_a_quiet_evicted_fence() {
         let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let handle = validated(1);
-        let resident = store_at(&handle, 5, 7, b"stale");
-        resident.insert_upper_vector(8, Bytes::from_static(b"untouched"));
-        assert!(publish_initial(&registry, &handle, Arc::clone(&resident)).await);
+        let mut builder =
+            VectorMemoryStoreBuilder::new(handle.scope(), handle.physical_index_id(), 5);
+        builder.insert_upper_vector(7, Bytes::from_static(b"stale"));
+        builder.insert_upper_vector(8, Bytes::from_static(b"untouched"));
+        assert!(publish_initial(&registry, &handle, builder.build()).await);
+        let resident = resident(&registry, &handle);
 
         assert_eq!(
             staleness(&registry, &handle, 4),
@@ -1841,8 +1853,8 @@ mod tests {
     async fn unresolved_commit_drop_invalidates_until_a_refresh_rehydrates() {
         let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let handle = validated(1);
-        let resident = store_at(&handle, 5, 7, b"maybe-stale");
-        assert!(publish_initial(&registry, &handle, Arc::clone(&resident)).await);
+        assert!(publish_initial(&registry, &handle, store_at(&handle, 5, 7, b"maybe-stale")).await);
+        let resident = resident(&registry, &handle);
 
         let abandoned = prepare_dirty_commit(&registry, &handle, 7);
         drop(abandoned);
@@ -1861,7 +1873,11 @@ mod tests {
             .retain_if_current(9)
             .await
             .expect_err("the store is not retained");
-        assert!(refresh.finish(store_at(&handle, 9, 7, b"fresh")).await);
+        assert!(
+            refresh
+                .finish_published(store_at(&handle, 9, 7, b"fresh"))
+                .await
+        );
         let guard = registry.read_guard_for(&handle, 9).unwrap();
         assert_eq!(
             guard.store().get_upper_vector(7).as_deref(),
@@ -1884,8 +1900,8 @@ mod tests {
 
         let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let handle = validated(1);
-        let resident = store_at(&handle, 5, 7, b"pre-commit");
-        assert!(publish_initial(&registry, &handle, Arc::clone(&resident)).await);
+        assert!(publish_initial(&registry, &handle, store_at(&handle, 5, 7, b"pre-commit")).await);
+        let resident = resident(&registry, &handle);
         let applied = prepare_dirty_commit(&registry, &handle, 7);
         let fence = Arc::clone(&applied.fence);
 
@@ -1916,8 +1932,8 @@ mod tests {
     async fn commit_fenced_refresh_retains_across_sequences_until_a_commit_resolves() {
         let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let handle = validated(1);
-        let resident = store_at(&handle, 3, 7, b"resident");
-        assert!(publish_initial(&registry, &handle, Arc::clone(&resident)).await);
+        assert!(publish_initial(&registry, &handle, store_at(&handle, 3, 7, b"resident")).await);
+        let resident = resident(&registry, &handle);
 
         let refresh = reserve_refresh(
             &registry,
@@ -1946,7 +1962,11 @@ mod tests {
             .retain_if_current(10)
             .await
             .expect_err("a resolved vector commit may have added rows, so the store is rescanned");
-        assert!(refresh.finish(store_at(&handle, 10, 9, b"added")).await);
+        assert!(
+            refresh
+                .finish_published(store_at(&handle, 10, 9, b"added"))
+                .await
+        );
         let refresh = reserve_refresh(
             &registry,
             &handle,
@@ -1979,8 +1999,7 @@ mod tests {
             .resolve(VectorCacheCommitOutcome::MaybeApplied)
             .await;
 
-        assert!(!initial.finish(Arc::clone(&crossed)).await);
-        assert!(crossed.get_upper_vector(7).is_none());
+        assert!(!initial.finish_published(crossed).await);
         assert!(publish_initial(&registry, &handle, store_at(&handle, 2, 7, b"post-commit")).await);
         let guard = registry.read_guard_for(&handle, 2).unwrap();
         assert_eq!(
@@ -2023,7 +2042,7 @@ mod tests {
             .expect_err("the store is not retained");
         assert!(
             refresh
-                .finish(store_at(&handle, 5, 7, b"post-commit"))
+                .finish_published(store_at(&handle, 5, 7, b"post-commit"))
                 .await
         );
         assert_eq!(staleness(&registry, &handle, 5), None);
@@ -2033,8 +2052,8 @@ mod tests {
     async fn store_superseded_while_a_commit_is_pending_is_never_attached_again() {
         let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let handle = validated(1);
-        let superseded = store_at(&handle, 1, 7, b"old");
-        assert!(publish_initial(&registry, &handle, Arc::clone(&superseded)).await);
+        assert!(publish_initial(&registry, &handle, store_at(&handle, 1, 7, b"old")).await);
+        let superseded = resident(&registry, &handle);
         let earlier_reader = registry.read_guard_for(&handle, 1).unwrap();
 
         let pending = prepare_dirty_commit(&registry, &handle, 7);
@@ -2043,11 +2062,13 @@ mod tests {
             &handle,
             store::VectorMemoryAdmissionBudget::Unbounded,
         );
-        let replacement = store_at(&handle, 3, 7, b"new");
         assert!(
-            refresh.finish(Arc::clone(&replacement)).await,
+            refresh
+                .finish_published(store_at(&handle, 3, 7, b"new"))
+                .await,
             "a refresh finishing before the commit resolves may publish"
         );
+        let replacement = resident(&registry, &handle);
         assert_eq!(
             staleness(&registry, &handle, 3),
             Some(VectorCacheStaleness::CommitInFlight),
@@ -2078,8 +2099,8 @@ mod tests {
     async fn refresh_reserved_before_a_commit_resolves_is_discarded() {
         let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let handle = validated(1);
-        let resident = store_at(&handle, 1, 7, b"old");
-        assert!(publish_initial(&registry, &handle, Arc::clone(&resident)).await);
+        assert!(publish_initial(&registry, &handle, store_at(&handle, 1, 7, b"old")).await);
+        let resident = resident(&registry, &handle);
         let pending = prepare_dirty_commit(&registry, &handle, 7);
         let refresh = reserve_refresh(
             &registry,
@@ -2092,8 +2113,7 @@ mod tests {
             .resolve(VectorCacheCommitOutcome::MaybeApplied)
             .await;
 
-        assert!(!refresh.finish(Arc::clone(&crossed)).await);
-        assert!(crossed.get_upper_vector(7).is_none());
+        assert!(!refresh.finish_published(crossed).await);
         assert!(Arc::ptr_eq(
             registry.read_guard_for(&handle, 2).unwrap().store(),
             &resident
@@ -2128,7 +2148,9 @@ mod tests {
             .resolve(VectorCacheCommitOutcome::MaybeApplied)
             .await;
         assert!(
-            !initial.finish(store_at(&handle, 1, 7, b"crossed")).await,
+            !initial
+                .finish_published(store_at(&handle, 1, 7, b"crossed"))
+                .await,
             "the replacement entry observes the commit through the shared fence"
         );
 

@@ -192,15 +192,16 @@ impl VectorMemoryBenchmarkFixture {
 
     /// Hydrates a fresh unbounded store from the reopened SSTs.
     pub async fn hydrate(&self) -> Result<VectorMemoryBenchmarkStore, HelixDbError> {
-        let store = VectorMemoryStore::new(self.scope, self.index_id, u64::MAX);
         let started = Instant::now();
-        let summary = store
-            .load_descriptor_bound_with_budget(
-                &self.db,
-                VectorMemoryAdmissionBudget::Unbounded,
-                None,
-            )
-            .await?;
+        let (store, summary) = VectorMemoryStore::load(
+            &self.db,
+            self.scope,
+            self.index_id,
+            u64::MAX,
+            VectorMemoryAdmissionBudget::Unbounded,
+            None,
+        )
+        .await?;
         Ok(VectorMemoryBenchmarkStore {
             store,
             charged_bytes: summary.estimated_bytes,

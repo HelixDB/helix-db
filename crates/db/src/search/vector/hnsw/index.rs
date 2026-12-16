@@ -1037,7 +1037,7 @@ mod tests {
 
     use super::*;
     use crate::encoding::v2::values::indexes::vector::encode_layer0_neighbors;
-    use crate::search::vector::cache::store::VectorMemoryDirtyRows;
+    use crate::search::vector::cache::store::{VectorMemoryDirtyRows, VectorMemoryStoreBuilder};
     use crate::search::vector::distance::{Cosine, Euclidean};
     use crate::search::vector::hnsw::mutation::{InsertQuery, MutationContext};
     use crate::search::vector::test_support;
@@ -1464,11 +1464,14 @@ mod tests {
         assert!(scoped.strip_physical_key(&physical).is_ok());
         assert!(scoped.strip_physical_key(b"outside-tenant").is_err());
 
-        let store = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            index_id_from_name("modes"),
-            u64::MAX,
-        ));
+        let store = Arc::new(
+            VectorMemoryStoreBuilder::new(
+                DataScope::LegacyUnscoped,
+                index_id_from_name("modes"),
+                u64::MAX,
+            )
+            .build(),
+        );
         let managed_read = test_support::index::<Cosine>("modes", 2)
             .with_managed_read_cache(
                 Arc::clone(&store),
@@ -1477,11 +1480,9 @@ mod tests {
             .unwrap();
         assert!(!managed_read.is_memory_node_dirty(1));
         assert!(!managed_read.is_memory_upper_neighbors_dirty(1, 1));
-        let wrong_store = Arc::new(VectorMemoryStore::new(
-            scope,
-            index_id_from_name("modes"),
-            u64::MAX,
-        ));
+        let wrong_store = Arc::new(
+            VectorMemoryStoreBuilder::new(scope, index_id_from_name("modes"), u64::MAX).build(),
+        );
         assert!(matches!(
             test_support::index::<Cosine>("modes", 2).with_managed_read_cache(
                 wrong_store,
@@ -2751,21 +2752,17 @@ mod tests {
     async fn test_batch_item_fetch_matches_single_fetch_for_upper_cache_db_and_missing() {
         let db = test_inner_db("batch_fetch_upper_parity").await;
         let base_index = test_support::index::<Cosine>("batch_fetch_upper_parity_idx", 2);
-        let store = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            base_index.id(),
-            u64::MAX,
-        ));
+        let cached_item = cosine_test_item(&[1.0, 0.0]);
+        let pending_item = cosine_test_item(&[0.0, 1.0]);
+        let mut store =
+            VectorMemoryStoreBuilder::new(DataScope::LegacyUnscoped, base_index.id(), u64::MAX);
+        store.insert_upper_vector(11, encode_item(&cached_item));
         let index = base_index
             .with_managed_read_cache(
-                Arc::clone(&store),
+                Arc::new(store.build()),
                 Arc::new(VectorMemoryPendingDirtyRows::default()),
             )
             .unwrap();
-
-        let cached_item = cosine_test_item(&[1.0, 0.0]);
-        let pending_item = cosine_test_item(&[0.0, 1.0]);
-        store.insert_upper_vector(11, encode_item(&cached_item));
 
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         txn.put(
@@ -2824,11 +2821,10 @@ mod tests {
     #[test]
     fn managed_read_attachment_validates_identity() {
         let base_index = test_support::index::<Cosine>("snapshot_lookup_only_idx", 2);
-        let store = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            base_index.id(),
-            u64::MAX,
-        ));
+        let store = Arc::new(
+            VectorMemoryStoreBuilder::new(DataScope::LegacyUnscoped, base_index.id(), u64::MAX)
+                .build(),
+        );
 
         let read_index = base_index
             .with_managed_read_cache(store, Arc::new(VectorMemoryPendingDirtyRows::default()))
@@ -2841,20 +2837,17 @@ mod tests {
         let db = test_inner_db("pending_dirty_bypasses_upper_vector_cache").await;
         let base_index =
             test_support::index::<Cosine>("pending_dirty_bypasses_upper_vector_cache_idx", 2);
-        let store = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            base_index.id(),
-            u64::MAX,
-        ));
+        let node_id = 42;
+        let stale_item = cosine_test_item(&[1.0, 0.0]);
+        let fresh_item = cosine_test_item(&[0.0, 1.0]);
+        let mut store =
+            VectorMemoryStoreBuilder::new(DataScope::LegacyUnscoped, base_index.id(), u64::MAX);
+        store.insert_upper_vector(node_id, encode_item(&stale_item));
+        let store = Arc::new(store.build());
         let pending_rows = Arc::new(VectorMemoryPendingDirtyRows::default());
         let index = base_index
             .with_managed_read_cache(Arc::clone(&store), Arc::clone(&pending_rows))
             .unwrap();
-
-        let node_id = 42;
-        let stale_item = cosine_test_item(&[1.0, 0.0]);
-        let fresh_item = cosine_test_item(&[0.0, 1.0]);
-        store.insert_upper_vector(node_id, encode_item(&stale_item));
 
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         txn.put(

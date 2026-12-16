@@ -256,8 +256,11 @@ async fn retirement_drains_the_reservation_and_every_reader_then_tombstones() {
         lifecycle(&registry, &handle),
         Some(VectorCacheLifecycle::Closed)
     );
-    assert_eq!(store.estimated_bytes(), 0, "closing clears the store");
-    assert!(store.get_upper_vector(1).is_none());
+    assert_eq!(
+        Arc::strong_count(&store),
+        1,
+        "closing releases the registry's store"
+    );
 
     hydrate(&db, &registry, vec![active.clone()]).await.unwrap();
     assert_eq!(
@@ -390,7 +393,7 @@ async fn a_retiring_store_still_evicts_resolved_commits() {
     let store = Arc::clone(reader.store());
     drop(reader);
     assert_eq!(retirement.await, VectorCacheRetirement::ClosedResident);
-    assert!(store.get_upper_vector(8).is_none());
+    assert_eq!(Arc::strong_count(&store), 1);
 }
 
 #[tokio::test]

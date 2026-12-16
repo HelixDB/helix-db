@@ -22,7 +22,7 @@ use crate::search::vector::{
     VectorGenerationIdentity,
 };
 
-use super::tests::{reserve_initial, reserve_refresh};
+use super::tests::{reserve_initial, reserve_refresh, resident, store_at};
 use super::*;
 
 /// Builds a validated current-format generation for registry contracts.
@@ -44,16 +44,9 @@ fn validated(generation: u64) -> ValidatedVectorGenerationHandle {
     ValidatedVectorGenerationHandle::create_current::<Cosine>(identity).unwrap()
 }
 
-/// Builds an unpublished store whose identity is derived from the descriptor.
-///
-/// Callers must publish it through a hydration or refresh guard; dropping or
-/// rejecting that guard verifies that unpublished cache contents are cleared.
-fn store(identity: &VectorCacheIdentity) -> Arc<VectorMemoryStore> {
-    Arc::new(VectorMemoryStore::new(
-        identity.scope(),
-        identity.physical_index_id(),
-        0,
-    ))
+/// Builds an empty store whose identity is derived from the descriptor.
+fn store(identity: &VectorCacheIdentity) -> VectorMemoryStore {
+    VectorMemoryStoreBuilder::new(identity.scope(), identity.physical_index_id(), 0).build()
 }
 
 /// Builds exact abort authority for the same generation as [`validated`].
@@ -99,9 +92,13 @@ async fn retention_contracts() {
     let handle = validated(1);
     let budget = store::VectorMemoryAdmissionBudget::Bounded(4096);
     let initial = reserve_initial(&registry, &handle, budget);
-    let resident = store(&VectorCacheIdentity::from_validated(&handle));
+    assert!(
+        initial
+            .finish_published(store(&VectorCacheIdentity::from_validated(&handle)))
+            .await
+    );
+    let resident = resident(&registry, &handle);
     let seq = resident.visible_seq();
-    assert!(initial.finish(resident.clone()).await);
     for _ in 0..3 {
         let refresh = reserve_refresh(&registry, &handle, budget);
         assert_eq!(
@@ -139,7 +136,7 @@ async fn retention_contracts() {
         .await
         .expect_err("the store is not retained");
     let stale = store(&VectorCacheIdentity::from_validated(&handle));
-    assert!(!refresh.finish(stale).await);
+    assert!(!refresh.finish_published(stale).await);
     let retry = reserve_refresh(&registry, &handle, budget);
     // Even with a matching snapshot and reservation generation, the published
     // store's older dirty generation prevents retention.
@@ -149,7 +146,7 @@ async fn retention_contracts() {
         .expect_err("the store is not retained");
     assert!(
         retry
-            .finish(store(&VectorCacheIdentity::from_validated(&handle)))
+            .finish_published(store(&VectorCacheIdentity::from_validated(&handle)))
             .await
     );
     let current = reserve_refresh(&registry, &handle, budget);
@@ -193,13 +190,11 @@ async fn commit_fence_contracts() {
     // A commit before admission shares its fence with the entry created later.
     let unadmitted = prepare_commit_for(&registry, &handle);
     let initial = reserve_initial(&registry, &handle, budget);
-    let published = Arc::new(VectorMemoryStore::new(
-        identity.scope(),
-        identity.physical_index_id(),
-        5,
-    ));
-    published.insert_upper_vector(7, Bytes::from_static(b"pre-commit"));
-    assert!(initial.finish(Arc::clone(&published)).await);
+    assert!(
+        initial
+            .finish_published(store_at(&handle, 5, 7, b"pre-commit"))
+            .await
+    );
     assert!(matches!(
         registry.read_guard_for(&handle, 9),
         Err(VectorCacheReadGuardError::NotCurrent(
@@ -222,13 +217,12 @@ async fn commit_fence_contracts() {
         .retain_if_current(9)
         .await
         .expect_err("the store is not retained");
-    let current = Arc::new(VectorMemoryStore::new(
-        identity.scope(),
-        identity.physical_index_id(),
-        9,
-    ));
-    current.insert_upper_vector(7, Bytes::from_static(b"current"));
-    assert!(refresh.finish(Arc::clone(&current)).await);
+    assert!(
+        refresh
+            .finish_published(store_at(&handle, 9, 7, b"current"))
+            .await
+    );
+    let current = resident(&registry, &handle);
     assert!(matches!(
         registry.read_guard_for(&handle, 8),
         Err(VectorCacheReadGuardError::NotCurrent(
@@ -316,13 +310,12 @@ async fn commit_outcome_contracts() {
     .unwrap();
     let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
     let handle = validated(1);
-    let resident = store(&VectorCacheIdentity::from_validated(&handle));
-    resident.insert_upper_vector(7, Bytes::from_static(b"cached"));
     assert!(
         registry
-            .publish_hydrated(&handle, Arc::clone(&resident))
+            .publish_hydrated(&handle, store_at(&handle, 0, 7, b"cached"))
             .await
     );
+    let resident = resident(&registry, &handle);
     let entry = registry.entry(&handle).unwrap();
 
     let empty = db.begin(slatedb::IsolationLevel::Snapshot).unwrap();
@@ -487,10 +480,11 @@ async fn identity_hydration_and_read_guard_contracts() {
             tokio::spawn(async move { retirement_registry.retire(&retirement_handle).await });
         tokio::task::yield_now().await;
         assert_eq!(entry.lifecycle(), VectorCacheLifecycle::Retiring);
-        let unpublished = store(&identity);
-        unpublished.insert_upper_vector(9, Bytes::from_static(b"stale"));
-        assert!(!initial.finish(Arc::clone(&unpublished)).await);
-        assert!(unpublished.get_upper_vector(9).is_none());
+        assert!(
+            !initial
+                .finish_published(store_at(&handle, 0, 9, b"stale"))
+                .await
+        );
         assert_eq!(
             retirement.await.unwrap(),
             VectorCacheRetirement::ClosedResident
@@ -550,10 +544,12 @@ async fn identity_hydration_and_read_guard_contracts() {
         let registry = VectorCacheRegistry::default();
         let handle = validated(1);
         let identity = VectorCacheIdentity::from_validated(&handle);
-        let store = store(&identity);
-        store.insert_simhash(7, crate::search::vector::SimHash::from_bits(11));
-        store.insert_upper_vector(7, Bytes::from_static(b"vector"));
-        assert!(registry.publish_hydrated(&handle, Arc::clone(&store)).await);
+        let mut builder =
+            VectorMemoryStoreBuilder::new(identity.scope(), identity.physical_index_id(), 0);
+        builder.insert_simhash(7, crate::search::vector::SimHash::from_bits(11));
+        builder.insert_upper_vector(7, Bytes::from_static(b"vector"));
+        assert!(registry.publish_hydrated(&handle, builder.build()).await);
+        let store = resident(&registry, &handle);
         let entry = registry.entry(&handle).unwrap();
         let writes = super::super::commit::VectorCacheWriteSet::default();
         writes.dirty_rows_for(&handle).mark_node_dirty(7);
@@ -579,15 +575,13 @@ async fn identity_hydration_and_read_guard_contracts() {
         let registry = VectorCacheRegistry::default();
         let handle = validated(1);
         let identity = VectorCacheIdentity::from_validated(&handle);
-        let resident = store(&identity);
-        resident.insert_simhash(7, crate::search::vector::SimHash::from_bits(11));
-        resident.insert_upper_vector(7, Bytes::from_static(b"vector"));
-        resident.insert_upper_neighbors(2, 9, &[7]).unwrap();
-        assert!(
-            registry
-                .publish_hydrated(&handle, Arc::clone(&resident))
-                .await
-        );
+        let mut builder =
+            VectorMemoryStoreBuilder::new(identity.scope(), identity.physical_index_id(), 0);
+        builder.insert_simhash(7, crate::search::vector::SimHash::from_bits(11));
+        builder.insert_upper_vector(7, Bytes::from_static(b"vector"));
+        builder.insert_upper_neighbors(2, 9, &[7]).unwrap();
+        assert!(registry.publish_hydrated(&handle, builder.build()).await);
+        let resident = resident(&registry, &handle);
         let entry = registry.entry(&handle).unwrap();
         let guard = registry.resident_guard_for(&handle).unwrap();
 
@@ -712,13 +706,11 @@ async fn identity_hydration_and_read_guard_contracts() {
             &handle,
             store::VectorMemoryAdmissionBudget::Unbounded,
         );
-        let first = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            handle.physical_index_id(),
-            1,
-        ));
-        first.insert_upper_vector(7, Bytes::from_static(b"first"));
-        assert!(initial.finish(Arc::clone(&first)).await);
+        assert!(
+            initial
+                .finish_published(store_at(&handle, 1, 7, b"first"))
+                .await
+        );
         assert!(!registry.forget_closed(&identity));
         let old_guard = registry.resident_guard_for(&handle).unwrap();
         let refresh = reserve_refresh(
@@ -730,13 +722,11 @@ async fn identity_hydration_and_read_guard_contracts() {
             registry.prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded),
             Err(VectorCacheLifecycle::Ready)
         ));
-        let second = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            handle.physical_index_id(),
-            2,
-        ));
-        second.insert_upper_vector(7, Bytes::from_static(b"second"));
-        assert!(refresh.finish(Arc::clone(&second)).await);
+        assert!(
+            refresh
+                .finish_published(store_at(&handle, 2, 7, b"second"))
+                .await
+        );
         assert_eq!(old_guard.store().visible_seq(), 1);
         assert_eq!(
             old_guard.store().get_upper_vector(7).unwrap().as_ref(),
@@ -760,26 +750,21 @@ async fn identity_hydration_and_read_guard_contracts() {
             &handle,
             store::VectorMemoryAdmissionBudget::Unbounded,
         );
-        let stale = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            handle.physical_index_id(),
-            1,
-        ));
-        stale.insert_upper_vector(7, Bytes::from_static(b"stale"));
-        assert!(!stale_refresh.finish(Arc::clone(&stale)).await);
-        assert!(stale.get_upper_vector(7).is_none());
+        assert!(
+            !stale_refresh
+                .finish_published(store_at(&handle, 1, 7, b"stale"))
+                .await
+        );
 
         let equal_refresh = reserve_refresh(
             &registry,
             &handle,
             store::VectorMemoryAdmissionBudget::Unbounded,
         );
-        let equal = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            handle.physical_index_id(),
-            2,
-        ));
-        assert!(equal_refresh.finish(Arc::clone(&equal)).await);
+        let equal =
+            VectorMemoryStoreBuilder::new(DataScope::LegacyUnscoped, handle.physical_index_id(), 2)
+                .build();
+        assert!(equal_refresh.finish_published(equal).await);
         assert!(registry
             .resident_guard_for(&handle)
             .unwrap()
@@ -797,14 +782,11 @@ async fn identity_hydration_and_read_guard_contracts() {
             store::VectorMemoryAdmissionBudget::Unbounded,
         );
         dirty_refresh.entry.pending_dirty.bump_generation();
-        let dirty = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            handle.physical_index_id(),
-            3,
-        ));
-        dirty.insert_upper_vector(7, Bytes::from_static(b"dirty"));
-        assert!(!dirty_refresh.finish(Arc::clone(&dirty)).await);
-        assert!(dirty.get_upper_vector(7).is_none());
+        assert!(
+            !dirty_refresh
+                .finish_published(store_at(&handle, 3, 7, b"dirty"))
+                .await
+        );
     }
 
     {
@@ -833,14 +815,11 @@ async fn identity_hydration_and_read_guard_contracts() {
             store::VectorMemoryAdmissionBudget::Unbounded,
         );
         initial.entry.pending_dirty.bump_generation();
-        let stale = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            handle.physical_index_id(),
-            1,
-        ));
-        stale.insert_upper_vector(7, Bytes::from_static(b"stale"));
-        assert!(!initial.finish(Arc::clone(&stale)).await);
-        assert!(stale.get_upper_vector(7).is_none());
+        assert!(
+            !initial
+                .finish_published(store_at(&handle, 1, 7, b"stale"))
+                .await
+        );
         assert!(!registry.forget_validated_closed(&handle));
         drop(reserve_initial(
             &registry,
@@ -876,23 +855,17 @@ async fn identity_hydration_and_read_guard_contracts() {
             &handle,
             store::VectorMemoryAdmissionBudget::Unbounded,
         );
-        let first = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            handle.physical_index_id(),
-            1,
-        ));
-        assert!(initial.finish(first).await);
+        assert!(
+            initial
+                .finish_published(store(&VectorCacheIdentity::from_validated(&handle)))
+                .await
+        );
         let refresh = reserve_refresh(
             &registry,
             &handle,
             store::VectorMemoryAdmissionBudget::Unbounded,
         );
-        let replacement = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            handle.physical_index_id(),
-            2,
-        ));
-        replacement.insert_upper_vector(7, Bytes::from_static(b"unpublished"));
+        let replacement = store_at(&handle, 2, 7, b"unpublished");
         let retirement = registry.retire(&handle);
         tokio::pin!(retirement);
         assert!(
@@ -900,9 +873,8 @@ async fn identity_hydration_and_read_guard_contracts() {
                 .await
                 .is_err()
         );
-        assert!(!refresh.finish(Arc::clone(&replacement)).await);
+        assert!(!refresh.finish_published(replacement).await);
         assert_eq!(retirement.await, VectorCacheRetirement::ClosedResident);
-        assert!(replacement.get_upper_vector(7).is_none());
         assert!(matches!(
             registry.resident_guard_for(&handle),
             Err(VectorCacheReadGuardError::Unavailable(
@@ -919,12 +891,11 @@ async fn identity_hydration_and_read_guard_contracts() {
             &handle,
             store::VectorMemoryAdmissionBudget::Unbounded,
         );
-        let first = Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            handle.physical_index_id(),
-            1,
-        ));
-        assert!(initial.finish(first).await);
+        assert!(
+            initial
+                .finish_published(store(&VectorCacheIdentity::from_validated(&handle)))
+                .await
+        );
         let refresh = reserve_refresh(
             &registry,
             &handle,

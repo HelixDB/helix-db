@@ -275,7 +275,7 @@ mod tests {
     use slatedb::{DbTransaction, IsolationLevel};
 
     use super::super::registry::{VectorCacheRegistry, VectorCacheRole};
-    use super::super::store::VectorMemoryStore;
+    use super::super::store::{VectorMemoryStore, VectorMemoryStoreBuilder};
     use super::*;
     use crate::encoding::keys::scope::DataScope;
     use crate::search::vector::distance::Cosine;
@@ -450,18 +450,15 @@ mod tests {
                 .unwrap();
             let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
             let handle = handle(1);
-            let resident = Arc::new(VectorMemoryStore::new(
+            let mut builder = VectorMemoryStoreBuilder::new(
                 DataScope::LegacyUnscoped,
                 handle.physical_index_id(),
                 db.snapshot().unwrap().seq(),
-            ));
-            resident.insert_upper_vector(7, Bytes::from_static(b"stale"));
-            resident.insert_upper_vector(8, Bytes::from_static(b"untouched"));
-            assert!(
-                registry
-                    .publish_hydrated(&handle, Arc::clone(&resident))
-                    .await
             );
+            builder.insert_upper_vector(7, Bytes::from_static(b"stale"));
+            builder.insert_upper_vector(8, Bytes::from_static(b"untouched"));
+            assert!(registry.publish_hydrated(&handle, builder.build()).await);
+            let resident = Arc::clone(registry.resident_guard_for(&handle).unwrap().store());
             Self {
                 gate,
                 db,

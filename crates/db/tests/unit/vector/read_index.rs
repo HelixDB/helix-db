@@ -14,7 +14,7 @@ use slatedb::Db;
 use super::*;
 use crate::encoding::keys::scope::DataScope;
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
-use crate::search::vector::{VectorDimension, VectorGenerationIdentity, VectorMemoryStore};
+use crate::search::vector::{VectorDimension, VectorGenerationIdentity, VectorMemoryStoreBuilder};
 
 /// Exercises exact-generation cache guards on a snapshot read.
 #[tokio::test]
@@ -44,11 +44,12 @@ async fn managed_reads_guard_generations() {
         registry
             .publish_hydrated(
                 &handle,
-                Arc::new(VectorMemoryStore::new(
+                VectorMemoryStoreBuilder::new(
                     DataScope::LegacyUnscoped,
                     handle.physical_index_id(),
                     9,
-                ))
+                )
+                .build()
             )
             .await
     );
@@ -137,11 +138,12 @@ async fn managed_reads_guard_generations() {
         registry
             .publish_hydrated(
                 &manhattan_handle,
-                Arc::new(VectorMemoryStore::new(
+                VectorMemoryStoreBuilder::new(
                     DataScope::LegacyUnscoped,
                     manhattan_handle.physical_index_id(),
                     9,
-                ))
+                )
+                .build()
             )
             .await
     );
