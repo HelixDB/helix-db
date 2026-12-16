@@ -571,12 +571,6 @@ pub(crate) struct VectorBuildCache {
     /// An async lock, because rebalancing holds it while its trim runs off the executor.
     retained: Arc<tokio::sync::Mutex<RetainedSessions>>,
     leases: Arc<SessionLeases>,
-    /// Keys publication planning read through its planning transactions.
-    #[cfg(test)]
-    publication_reads: AtomicU64,
-    /// Entries publication planning evicted from its checked-out sessions.
-    #[cfg(test)]
-    publication_evictions: AtomicU64,
 }
 
 /// What one leased session demands of the budget.
@@ -738,10 +732,6 @@ impl VectorBuildCache {
             seam,
             retained: Arc::new(tokio::sync::Mutex::new(RetainedSessions::default())),
             leases: Arc::new(SessionLeases::default()),
-            #[cfg(test)]
-            publication_reads: AtomicU64::new(0),
-            #[cfg(test)]
-            publication_evictions: AtomicU64::new(0),
         }
     }
 
@@ -750,26 +740,17 @@ impl VectorBuildCache {
         &self.seam
     }
 
-    /// Counts the keys one publication attempt's planning read from storage
-    /// and the entries it evicted after checkout: per entity and at rebinds,
-    /// not the checkout's own trim.
-    #[cfg(test)]
-    pub(super) fn record_publication_planning(&self, reads: u64, evictions: u64) {
-        self.publication_reads.fetch_add(reads, Ordering::Relaxed);
-        self.publication_evictions
-            .fetch_add(evictions, Ordering::Relaxed);
-    }
-
-    /// Returns keys publication planning has read from storage.
+    /// Returns keys publication planning has read from storage through
+    /// this cache's seam: per entity and at rebinds, not the checkout's trim.
     #[cfg(test)]
     pub(crate) fn publication_reads(&self) -> u64 {
-        self.publication_reads.load(Ordering::Relaxed)
+        self.seam.search().reads()
     }
 
     /// Returns entries publication planning has evicted.
     #[cfg(test)]
     pub(crate) fn publication_evictions(&self) -> u64 {
-        self.publication_evictions.load(Ordering::Relaxed)
+        self.seam.publication_evictions()
     }
 
     /// Checks out a fresh session of unbounded demand, as a build step

@@ -17,11 +17,14 @@
 //! scored candidate: a distance memo counts its own lookups and hands the
 //! totals over once per entity ([`VectorSeam::replayed`]).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::ThreadId;
 
 use parking_lot::Mutex;
+
+/// Storage calls a fault position leaves alone: no fault is set.
+const NO_FAULT: usize = usize::MAX;
 
 /// What an upsert does with a node that already holds its exact state at its
 /// selected layer.
@@ -38,7 +41,7 @@ pub(crate) enum ExactReplay {
 ///
 /// Absent from every unarmed seam, so no production path that passes
 /// [`VectorSeam::default`] allocates or reads one.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Hooks {
     /// Whether upserts replace exact replays instead of keeping them.
     replace_exact_replays: AtomicBool,
@@ -52,6 +55,38 @@ struct Hooks {
     replayed: [AtomicU64; 2],
     /// Threads every shrink ran on, once a test asks for them.
     shrink_threads: Mutex<Option<Vec<ThreadId>>>,
+    /// Measured writes left before one fails, or [`NO_FAULT`].
+    writes_until_failure: AtomicUsize,
+    /// Measured reads left before one fails, or [`NO_FAULT`].
+    reads_until_failure: AtomicUsize,
+    /// Keys read through measured transactions bound to this seam.
+    reads: AtomicU64,
+}
+
+impl Default for Hooks {
+    fn default() -> Self {
+        Self {
+            replace_exact_replays: AtomicBool::new(false),
+            await_workers: AtomicBool::new(false),
+            discarded_entities: AtomicU64::new(0),
+            replayed: [AtomicU64::new(0), AtomicU64::new(0)],
+            shrink_threads: Mutex::new(None),
+            writes_until_failure: AtomicUsize::new(NO_FAULT),
+            reads_until_failure: AtomicUsize::new(NO_FAULT),
+            reads: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Hooks {
+    /// Consumes one position of `counter`, reporting whether it fails.
+    fn take_fault(counter: &AtomicUsize) -> bool {
+        counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                (remaining != NO_FAULT).then_some(remaining.checked_sub(1).unwrap_or(NO_FAULT))
+            })
+            .is_ok_and(|remaining| remaining == 0)
+    }
 }
 
 /// What tests change or watch in the vector engine; see the module docs.
@@ -120,6 +155,35 @@ impl VectorSeam {
         };
         threads.push(std::thread::current().id());
     }
+
+    /// The failure of the measured write about to be staged, if one is set.
+    #[inline]
+    pub(crate) fn before_write(&self) -> Result<(), slatedb::Error> {
+        match &self.0 {
+            Some(hooks) if Hooks::take_fault(&hooks.writes_until_failure) => Err(
+                slatedb::Error::unavailable("injected measured vector write failure".to_string()),
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// The failure of the measured read of `keys` keys about to run, if one
+    /// is set; otherwise counts the keys.
+    #[inline]
+    pub(crate) fn before_read(&self, keys: usize) -> Result<(), slatedb::Error> {
+        let Some(hooks) = &self.0 else {
+            return Ok(());
+        };
+        if Hooks::take_fault(&hooks.reads_until_failure) {
+            return Err(slatedb::Error::unavailable(
+                "injected measured vector read failure".to_string(),
+            ));
+        }
+        hooks
+            .reads
+            .fetch_add(u64::try_from(keys).unwrap_or(u64::MAX), Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 /// Switches and reads for tests. Each one panics on an unarmed seam, which
@@ -172,5 +236,32 @@ impl VectorSeam {
             .lock()
             .clone()
             .expect("shrink threads are recorded")
+    }
+
+    /// Keys read through measured transactions bound to this seam.
+    pub(crate) fn reads(&self) -> u64 {
+        self.hooks().reads.load(Ordering::Relaxed)
+    }
+
+    /// Fails one measured write after `successful_writes` succeed.
+    pub(crate) fn fail_write_after(&self, successful_writes: usize) {
+        assert_ne!(successful_writes, NO_FAULT);
+        self.hooks()
+            .writes_until_failure
+            .store(successful_writes, Ordering::Release);
+    }
+
+    /// Measured reads left before one fails, or `None` once no fault is set.
+    pub(crate) fn read_fault(&self) -> Option<usize> {
+        let remaining = self.hooks().reads_until_failure.load(Ordering::Acquire);
+        (remaining != NO_FAULT).then_some(remaining)
+    }
+
+    /// Fails one measured read after `successful_reads` succeed.
+    pub(crate) fn fail_read_after(&self, successful_reads: usize) {
+        assert_ne!(successful_reads, NO_FAULT);
+        self.hooks()
+            .reads_until_failure
+            .store(successful_reads, Ordering::Release);
     }
 }

@@ -23,7 +23,10 @@ async fn measured_transaction_contract() {
     .await
     .unwrap();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let measured = MeasuredVectorTransaction::new(&txn);
+    let measured = MeasuredVectorTransaction::with_seam(
+        &txn,
+        crate::search::vector::seam::VectorSeam::armed(),
+    );
     assert_eq!(measured.measurement().unwrap().operations(), 0);
     assert_eq!(measured.measurement().unwrap().encoded_bytes(), 0);
 

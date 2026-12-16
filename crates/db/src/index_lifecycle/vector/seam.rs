@@ -4,7 +4,7 @@
 //! construction, to everything the driver builds that a test needs to reach:
 //! its planning-session cache, which gives every session it makes the
 //! engine's seam ([`VectorDriverSeam::search`]), and queue publication, which
-//! plans through that cache. A test build and a shipped build run the same
+//! plans through that cache and measures its reads through that seam. A test build and a shipped build run the same
 //! code, and a seam no test changed gives every shipped answer: what a hook
 //! answers depends only on what a test set, never on how the binary was
 //! compiled. Nothing a seam records grows without bound.
@@ -31,6 +31,8 @@ struct Hooks {
     alternate_presearch_starts: AtomicBool,
     /// Attempts that reached their pre-search start while alternating.
     presearch_starts: AtomicU64,
+    /// Entries publication planning evicted from its sessions.
+    publication_evictions: AtomicU64,
 }
 
 /// What tests change or watch in one vector lifecycle driver; see the
@@ -44,6 +46,7 @@ impl Default for VectorDriverSeam {
             search: VectorSeam::armed(),
             alternate_presearch_starts: AtomicBool::new(false),
             presearch_starts: AtomicU64::new(0),
+            publication_evictions: AtomicU64::new(0),
         }))
     }
 }
@@ -70,6 +73,14 @@ impl VectorDriverSeam {
             "injected pre-search start failure".to_string(),
         ))
     }
+
+    /// Adds the entries one publication attempt's planning evicted after
+    /// checkout: per entity and at rebinds, not the checkout's own trim.
+    pub(crate) fn publication_evicted(&self, evictions: u64) {
+        self.0
+            .publication_evictions
+            .fetch_add(evictions, Ordering::Relaxed);
+    }
 }
 
 /// Switches and reads for tests.
@@ -82,5 +93,10 @@ impl VectorDriverSeam {
         self.0
             .alternate_presearch_starts
             .store(true, Ordering::Relaxed);
+    }
+
+    /// Entries publication planning evicted from its sessions.
+    pub(crate) fn publication_evictions(&self) -> u64 {
+        self.0.publication_evictions.load(Ordering::Relaxed)
     }
 }

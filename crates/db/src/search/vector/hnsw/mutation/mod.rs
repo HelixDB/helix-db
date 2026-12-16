@@ -5127,7 +5127,10 @@ mod tests {
 
         let db = session_test_db("vector-build-session-flush-failure").await;
         let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&transaction);
+        let measured = MeasuredVectorTransaction::with_seam(
+            &transaction,
+            crate::search::vector::seam::VectorSeam::armed(),
+        );
         measured.fail_next_write();
         assert!(session.flush_all(&measured).is_err());
         assert!(session
@@ -5315,7 +5318,10 @@ mod tests {
         let built = footprint(&session);
         let mut cold = replay_session();
         let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&transaction);
+        let measured = MeasuredVectorTransaction::with_seam(
+            &transaction,
+            crate::search::vector::seam::VectorSeam::armed(),
+        );
         // Any attempted write, even a blind delete, fails its upsert.
         measured.fail_next_write();
         for node_id in 0..REPLAY_NODES {

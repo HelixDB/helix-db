@@ -2139,7 +2139,10 @@ mod tests {
     async fn failed_neighbor_flush_retains_dirty_state_for_exact_retry() {
         let db = test_inner_db("failed_neighbor_flush_retries_exactly").await;
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&txn);
+        let measured = MeasuredVectorTransaction::with_seam(
+            &txn,
+            crate::search::vector::seam::VectorSeam::armed(),
+        );
         let identity = test_support::index::<Cosine>("embeddings", 3)
             .build_session_identity()
             .clone();

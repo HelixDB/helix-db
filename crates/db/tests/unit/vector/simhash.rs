@@ -119,7 +119,10 @@ async fn transaction_contracts() {
     txn.commit().await.unwrap();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let measured = MeasuredVectorTransaction::new(&txn);
+    let measured = MeasuredVectorTransaction::with_seam(
+        &txn,
+        crate::search::vector::seam::VectorSeam::armed(),
+    );
     let values = [3.0, 2.0, 1.0];
     let validated = ValidatedMetricVector::try_from_slice(
         &values,
