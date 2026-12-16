@@ -174,49 +174,53 @@ fn repeats_read_by_row_consumers_keep_every_walk() {
 
 #[test]
 fn repeats_with_frontier_bodies_keep_every_walk_under_dedup() {
+    let walks = |body| users().repeat(RepeatConfig::new(body).times(3)).dedup();
+    // The captures are read after the dedup: planning may drop a capture
+    // nothing reads, and an observable capture is what makes the body a
+    // frontier body.
     let cases = [
         (
             "limit",
-            sub().out(Some("FOLLOWS")).limit(2usize),
+            walks(sub().out(Some("FOLLOWS")).limit(2usize)),
             RepeatBodyShape::Frontier,
         ),
         (
             "dedup",
-            sub().out(Some("FOLLOWS")).dedup(),
+            walks(sub().out(Some("FOLLOWS")).dedup()),
             RepeatBodyShape::Frontier,
         ),
         // Row-wise, but a row's output depends on its path.
         (
             "simple_path",
-            sub().out(Some("FOLLOWS")).simple_path(),
+            walks(sub().out(Some("FOLLOWS")).simple_path()),
             RepeatBodyShape::RowWise,
         ),
         (
             "order",
-            sub().out(Some("FOLLOWS")).order_by("username", Order::Asc),
+            walks(sub().out(Some("FOLLOWS")).order_by("username", Order::Asc)),
             RepeatBodyShape::Frontier,
         ),
         (
             "as",
-            sub().out(Some("FOLLOWS")).as_("seen"),
+            walks(sub().out(Some("FOLLOWS")).as_("seen")).select("seen"),
             RepeatBodyShape::Frontier,
         ),
         (
             "store",
-            sub().out(Some("FOLLOWS")).store("seen"),
+            walks(sub().out(Some("FOLLOWS")).store("seen")).select("seen"),
             RepeatBodyShape::Frontier,
         ),
         // Row-wise, but a filter alone may read the input rows' virtual
         // properties.
         (
             "no_expansion",
-            sub().has("active", true),
+            walks(sub().has("active", true)),
             RepeatBodyShape::RowWise,
         ),
     ];
 
-    for (name, body, shape) in cases {
-        let plan = planned(users().repeat(RepeatConfig::new(body).times(3)).dedup());
+    for (name, traversal, shape) in cases {
+        let plan = planned(traversal);
         let repeat = repeat(&plan);
         assert_eq!(
             RepeatBodyShape::of(&repeat.body),
