@@ -1540,27 +1540,20 @@ async fn step_cleanup<D: Distance>(
         operation.operation_id(),
     )
     .map_err(|error| corruption(error.to_string()))?;
-    if matches!(
-        progress,
-        VectorCleanupProgress::DeletePhysical(_)
-            | VectorCleanupProgress::DeleteDeltas(_)
-            | VectorCleanupProgress::Finalize(_)
-    ) {
-        cache_registry.retire_cleanup_generation(&authority).await;
-    }
+    // Every step retires the generation's cache first: the step that
+    // stores the retirement, and each later one in case this process has
+    // not retired it yet.
+    cache_registry.retire_cleanup_generation(&authority).await;
     // The persisted progress and the position each step hands to the next
     // once it commits.
     let (next, resume) = match progress {
-        VectorCleanupProgress::RetireCache(progress) => {
-            cache_registry.retire_cleanup_generation(&authority).await;
-            (
-                VectorCleanupProgress::DeletePhysical(PrefixScanProgress {
-                    cursor: None,
-                    counters: progress.counters,
-                }),
-                None,
-            )
-        }
+        VectorCleanupProgress::RetireCache(progress) => (
+            VectorCleanupProgress::DeletePhysical(PrefixScanProgress {
+                cursor: None,
+                counters: progress.counters,
+            }),
+            None,
+        ),
         VectorCleanupProgress::DeletePhysical(progress) => match authority.layout() {
             VectorPhysicalLayout::Unpartitioned { physical_index_id } => {
                 if progress.cursor.is_some() {
@@ -2633,21 +2626,6 @@ impl VectorStepResult {
         self
     }
 
-    fn metadata_transcode(
-        result: IndexOperationStepResult,
-        measurement: VectorWriteMeasurement,
-    ) -> Self {
-        Self {
-            result,
-            single_vector_output_bytes: 0,
-            physical_operations: measurement.operations(),
-            output_bytes: measurement.encoded_bytes(),
-            vector_planning: VectorPlanningUsage::default(),
-            counters: StepCounters::Continued,
-            committed: None,
-        }
-    }
-
     fn vector_writes(
         result: IndexOperationStepResult,
         measurement: VectorWriteMeasurement,
@@ -2806,8 +2784,7 @@ async fn step_build<D: Distance>(
             .await
         }
         VectorBuildStage::Scan(progress) => {
-            let IndexStateVectorPhysical { layout } =
-                IndexStateVectorPhysical::from_record(record)?;
+            let layout = vector_layout(record)?;
             step_scan::<D>(
                 &scan_step(&bulk::StoredScan::Serial(progress.clone()), layout),
                 build_cache,
@@ -2816,8 +2793,7 @@ async fn step_build<D: Distance>(
             .await
         }
         VectorBuildStage::BulkBuild(progress) => {
-            let IndexStateVectorPhysical { layout } =
-                IndexStateVectorPhysical::from_record(record)?;
+            let layout = vector_layout(record)?;
             step_scan::<D>(
                 &scan_step(&bulk::StoredScan::Bulk(progress.clone()), layout),
                 build_cache,
@@ -2983,7 +2959,7 @@ async fn step_build<D: Distance>(
                     metadata_output_bytes = measurement.encoded_bytes(),
                     "adopted legacy vector namespace without rebuilding HNSW rows"
                 );
-                return Ok(VectorStepResult::metadata_transcode(
+                return Ok(VectorStepResult::vector_writes(
                     IndexOperationStepResult::Completed(IndexOperationOutcome::Build(
                         BuildOperationOutcome::Succeeded,
                     )),
@@ -3661,7 +3637,7 @@ impl<'a> VectorPlanTarget<'a> {
         operation: &'a IndexOperationRecord,
         record: &'a IndexRecordV2,
     ) -> Result<Self> {
-        let IndexStateVectorPhysical { layout } = IndexStateVectorPhysical::from_record(record)?;
+        let layout = vector_layout(record)?;
         Ok(Self {
             scope,
             index_id: operation.index_id(),
@@ -4276,19 +4252,14 @@ struct BuildPhysicalResolution {
     mapping_is_new: bool,
 }
 
-struct IndexStateVectorPhysical {
-    layout: VectorPhysicalLayout,
-}
-
-impl IndexStateVectorPhysical {
-    fn from_record(record: &IndexRecordV2) -> Result<Self> {
-        let Some(PhysicalGeneration::Vector { layout, .. }) = record.state().physical() else {
-            return Err(corruption(
-                "vector operation record has another physical family",
-            ));
-        };
-        Ok(Self { layout: *layout })
-    }
+/// The physical layout of the vector generation `record` holds.
+fn vector_layout(record: &IndexRecordV2) -> Result<VectorPhysicalLayout> {
+    let Some(PhysicalGeneration::Vector { layout, .. }) = record.state().physical() else {
+        return Err(corruption(
+            "vector operation record has another physical family",
+        ));
+    };
+    Ok(*layout)
 }
 
 /// Selects the HNSW layer of one entity in one partition of a generation.
@@ -4503,7 +4474,7 @@ async fn validate_mappings_or_finish<D: Distance>(
     limits: SearchIndexBatchLimits,
     simhasher_registry: Arc<vector::SimHasherRegistry>,
 ) -> Result<IndexOperationStepResult> {
-    let IndexStateVectorPhysical { layout } = IndexStateVectorPhysical::from_record(record)?;
+    let layout = vector_layout(record)?;
     if let VectorPhysicalLayout::Unpartitioned { physical_index_id } = layout {
         let handle = ValidatedVectorBuildGenerationHandle::try_from_building::<D>(
             scope,
