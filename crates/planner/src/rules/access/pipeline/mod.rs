@@ -5,6 +5,7 @@ mod filter;
 mod implementation;
 mod membership;
 mod order;
+mod search_domain;
 mod simplification;
 mod source_index;
 mod support;
@@ -21,8 +22,9 @@ pub use self::{
 };
 
 /// Whether a required stream-filter rewrite still applies to `expr`: index
-/// membership for filters behind the source, or the source index for a
-/// leading filter a property index serves.
+/// membership for filters behind the source, the source index for a
+/// leading filter a property index serves, or the index-wide text search for
+/// a leading text search over its index's whole domain.
 ///
 /// The implementation rules of every kind in
 /// `REQUIRED_STREAM_FILTER_KINDS` refuse `expr` exactly when this holds, so
