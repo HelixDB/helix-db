@@ -57,6 +57,9 @@ pub(super) fn repeat_from_ast(
                             actual: config.max_depth,
                         },
                     )?,
+                    // A `dedup()` or `exists()` that reads the repeat marks
+                    // it when that consumer is composed over it.
+                    consumer: ir::RepeatConsumerPlan::Rows,
                 },
             )))
         }

@@ -199,6 +199,7 @@ fn optimizer_repeat_with_children() -> exec::SelectedExecutableRunRoot {
                 stop: ir::RepeatStopPlan::MaxDepthOnly,
                 emit: ir::RepeatEmitPlan::None,
                 max_depth: std::num::NonZeroUsize::new(100).unwrap(),
+                consumer: ir::RepeatConsumerPlan::Rows,
             },
         )
         .unwrap(),

@@ -2750,6 +2750,16 @@ impl<M: MutationMode> Traversal<OnEdges, M> {
     pub fn order_by(self, property: impl Into<String>, order: Order) -> Self {
         self.push(Operation::OrderBy(property.into(), order))
     }
+
+    /// Order by multiple properties.
+    pub fn order_by_multiple(self, orderings: Vec<(impl Into<String>, Order)>) -> Self {
+        self.push(Operation::OrderByMultiple(
+            orderings
+                .into_iter()
+                .map(|(property, order)| (property.into(), order))
+                .collect(),
+        ))
+    }
 }
 
 /// Create a traversal.

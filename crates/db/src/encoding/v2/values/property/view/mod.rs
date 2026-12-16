@@ -291,7 +291,8 @@ fn deserialize_value(property: &ArchivedProperty) -> Result<PropertyValue, Encod
         .map_err(|error| EncodingError::Rkyv(error.to_string()))
 }
 
-fn deserialize_property(property: &ArchivedProperty) -> Result<Property, EncodingError> {
+/// Deserializes one property of a row read with [`access`].
+pub(crate) fn deserialize_property(property: &ArchivedProperty) -> Result<Property, EncodingError> {
     rkyv::deserialize::<Property, rancor::Error>(property)
         .map_err(|error| EncodingError::Rkyv(error.to_string()))
 }

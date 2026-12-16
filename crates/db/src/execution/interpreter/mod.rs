@@ -67,9 +67,15 @@ mod dependencies;
 mod dispatch;
 #[cfg(test)]
 mod early_termination_tests;
+#[cfg(test)]
+mod id_point_read_tests;
 mod mutation;
 mod pull;
+#[cfg(test)]
+mod range_window_tests;
 pub(crate) mod read_view;
+#[cfg(test)]
+mod repeat_frontier_tests;
 mod reserved;
 mod row_mode;
 mod rows;

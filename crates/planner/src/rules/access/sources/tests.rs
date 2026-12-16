@@ -314,3 +314,292 @@ fn set_constructors_encode_empty_single_and_many_shapes() {
         ir::EdgeAccessPlan::AllScan
     ));
 }
+
+fn bound(value: helix_ast::value::PropertyValue, inclusive: bool) -> ir::IndexBound {
+    let value = ir::RangeIndexValue::literal(value).unwrap();
+    match inclusive {
+        true => ir::IndexBound::Inclusive(value),
+        false => ir::IndexBound::Exclusive(value),
+    }
+}
+
+fn param_bound(name_value: &str) -> ir::IndexBound {
+    ir::IndexBound::Inclusive(ir::RangeIndexValue::param(name_value).unwrap())
+}
+
+fn node_range(property: &str, range: ir::IndexRange) -> ir::NodeAccessSourcePlan {
+    node_source(ir::NodeAccessPlan::RangeIndex {
+        iteration: ir::RangeScanIteration::Forward,
+        index: catalog::NodeRangeIndexMeta::try_new(format!("post_{property}")).unwrap(),
+        key: catalog::ScopedPropertyDirectionKey::try_new(
+            "Post",
+            property,
+            RangeIndexDirection::Asc,
+        )
+        .unwrap(),
+        range,
+    })
+}
+
+fn edge_range(property: &str, range: ir::IndexRange) -> ir::EdgeAccessSourcePlan {
+    edge_source(ir::EdgeAccessPlan::RangeIndex {
+        iteration: ir::RangeScanIteration::Forward,
+        index: catalog::EdgeRangeIndexMeta::try_new(format!("follows_{property}")).unwrap(),
+        key: catalog::ScopedPropertyDirectionKey::try_new(
+            "FOLLOWS",
+            property,
+            RangeIndexDirection::Asc,
+        )
+        .unwrap(),
+        range,
+    })
+}
+
+fn lower(value: i64, inclusive: bool) -> ir::IndexRange {
+    ir::IndexRange::Lower {
+        lower: bound(helix_ast::value::PropertyValue::from(value), inclusive),
+    }
+}
+
+fn upper(value: i64, inclusive: bool) -> ir::IndexRange {
+    ir::IndexRange::Upper {
+        upper: bound(helix_ast::value::PropertyValue::from(value), inclusive),
+    }
+}
+
+fn between(lower: ir::IndexBound, upper: ir::IndexBound) -> ir::IndexRange {
+    ir::IndexRange::Between(ir::IndexBetweenRange::new(lower, upper).unwrap())
+}
+
+fn int(value: i64, inclusive: bool) -> ir::IndexBound {
+    bound(helix_ast::value::PropertyValue::from(value), inclusive)
+}
+
+#[test]
+fn intersections_merge_complementary_same_key_bounds_into_one_range() {
+    let created = |range| node_range("createdAt", range);
+    // `gte a AND lt b` on one key is the one `[a, b)` range, in either order.
+    for (left, right) in [
+        (lower(10, true), upper(20, false)),
+        (upper(20, false), lower(10, true)),
+    ] {
+        assert_eq!(
+            node_intersection_from_sources(vec![created(left), created(right)]),
+            created(between(int(10, true), int(20, false)))
+                .as_ref()
+                .clone()
+        );
+    }
+    // Inclusive and exclusive bounds keep their own kind on each side, and
+    // equal bounds are one point.
+    assert_eq!(
+        node_intersection_from_sources(vec![created(lower(10, false)), created(upper(20, true))]),
+        created(between(int(10, false), int(20, true)))
+            .as_ref()
+            .clone()
+    );
+    assert_eq!(
+        node_intersection_from_sources(vec![created(lower(5, true)), created(upper(5, true))]),
+        created(between(int(5, true), int(5, true)))
+            .as_ref()
+            .clone()
+    );
+    // A redundant bound keeps the tighter one, exclusive at a tie.
+    assert_eq!(
+        node_intersection_from_sources(vec![
+            created(lower(0, true)),
+            created(lower(50, true)),
+            created(lower(50, false)),
+        ]),
+        created(lower(50, false)).as_ref().clone()
+    );
+    // Mixed numeric literals compare exactly.
+    let float =
+        |value: f64, inclusive| bound(helix_ast::value::PropertyValue::F64(value), inclusive);
+    assert_eq!(
+        node_intersection_from_sources(vec![
+            created(lower(5, true)),
+            created(ir::IndexRange::Upper {
+                upper: float(10.5, false),
+            }),
+        ]),
+        created(between(int(5, true), float(10.5, false)))
+            .as_ref()
+            .clone()
+    );
+    // Dynamic bounds on opposite sides merge as well.
+    assert_eq!(
+        node_intersection_from_sources(vec![
+            created(ir::IndexRange::Lower {
+                lower: param_bound("from"),
+            }),
+            created(ir::IndexRange::Upper {
+                upper: param_bound("to"),
+            }),
+        ]),
+        created(between(param_bound("from"), param_bound("to")))
+            .as_ref()
+            .clone()
+    );
+}
+
+#[test]
+fn intersections_keep_ranges_whose_bounds_cannot_be_combined() {
+    let created = |range| node_range("createdAt", range);
+    // Two dynamic lower bounds: the tighter is unknown until runtime.
+    let dynamic = vec![
+        created(ir::IndexRange::Lower {
+            lower: param_bound("a"),
+        }),
+        created(ir::IndexRange::Lower {
+            lower: param_bound("b"),
+        }),
+    ];
+    assert_eq!(
+        node_intersection_from_sources(dynamic.clone()),
+        ir::NodeAccessPlan::Intersect(ir::AtLeast::<_, 2>::try_from_vec(dynamic).unwrap())
+    );
+    // Literal bounds no value satisfies at once, inverted or of
+    // incomparable types, read nothing, however the steps added them.
+    for contradiction in [
+        vec![created(lower(5, false)), created(upper(3, false))],
+        vec![
+            created(lower(5, true)),
+            created(ir::IndexRange::Upper {
+                upper: bound(helix_ast::value::PropertyValue::from("x"), false),
+            }),
+        ],
+        vec![
+            created(between(int(1, true), int(9, true))),
+            node_range("score", lower(3, true)),
+            created(lower(10, true)),
+        ],
+    ] {
+        assert_eq!(
+            node_intersection_from_sources(contradiction),
+            ir::NodeAccessPlan::Empty
+        );
+    }
+    // Different keys never merge.
+    let other_key = vec![created(lower(5, true)), node_range("score", upper(9, true))];
+    assert_eq!(
+        node_intersection_from_sources(other_key.clone()),
+        ir::NodeAccessPlan::Intersect(ir::AtLeast::<_, 2>::try_from_vec(other_key).unwrap())
+    );
+}
+
+#[test]
+fn merged_ranges_keep_the_reverse_scan_an_ordering_chose() {
+    let reverse = |range| {
+        node_source(ir::NodeAccessPlan::RangeIndex {
+            iteration: ir::RangeScanIteration::Reverse,
+            index: catalog::NodeRangeIndexMeta::try_new("post_createdAt").unwrap(),
+            key: catalog::ScopedPropertyDirectionKey::try_new(
+                "Post",
+                "createdAt",
+                RangeIndexDirection::Asc,
+            )
+            .unwrap(),
+            range,
+        })
+    };
+    let created = |range| node_range("createdAt", range);
+    for sources in [
+        vec![reverse(lower(5, true)), created(upper(9, true))],
+        vec![created(upper(9, true)), reverse(lower(5, true))],
+    ] {
+        assert_eq!(
+            node_intersection_from_sources(sources),
+            reverse(between(int(5, true), int(9, true)))
+                .as_ref()
+                .clone()
+        );
+    }
+    let since = |iteration, range| {
+        edge_source(ir::EdgeAccessPlan::RangeIndex {
+            iteration,
+            index: catalog::EdgeRangeIndexMeta::try_new("follows_since").unwrap(),
+            key: catalog::ScopedPropertyDirectionKey::try_new(
+                "FOLLOWS",
+                "since",
+                RangeIndexDirection::Asc,
+            )
+            .unwrap(),
+            range,
+        })
+    };
+    assert_eq!(
+        edge_intersection_from_sources(vec![
+            since(ir::RangeScanIteration::Forward, lower(5, true)),
+            since(ir::RangeScanIteration::Reverse, upper(9, true)),
+        ]),
+        since(
+            ir::RangeScanIteration::Reverse,
+            between(int(5, true), int(9, true))
+        )
+        .as_ref()
+        .clone()
+    );
+}
+
+#[test]
+fn intersections_flatten_nested_sets_and_merge_at_the_first_range() {
+    let created = |range| node_range("createdAt", range);
+    let status = node_source(ir::NodeAccessPlan::EqualityIndex {
+        index: catalog::NodeEqualityIndexMeta::try_new("post_status").unwrap(),
+        key: catalog::ScopedPropertyKey::try_new("Post", "status").unwrap(),
+        value: literal(1),
+    });
+    let score = node_range("score", lower(3, true));
+    // A later `where` adds a bound to an intersection built earlier.
+    let earlier = node_source(ir::NodeAccessPlan::Intersect(
+        ir::AtLeast::<_, 2>::from_pair(created(lower(10, true)), status.clone()),
+    ));
+    assert_eq!(
+        node_intersection_from_sources(vec![earlier, score.clone(), created(upper(20, false))]),
+        ir::NodeAccessPlan::Intersect(
+            ir::AtLeast::<_, 2>::try_from_vec(vec![
+                created(between(int(10, true), int(20, false))),
+                status,
+                score,
+            ])
+            .unwrap()
+        )
+    );
+}
+
+#[test]
+fn edge_intersections_merge_same_key_bounds() {
+    let since = |range| edge_range("since", range);
+    assert_eq!(
+        edge_intersection_from_sources(vec![since(lower(10, true)), since(upper(20, false))]),
+        since(between(int(10, true), int(20, false)))
+            .as_ref()
+            .clone()
+    );
+    let nested = edge_source(ir::EdgeAccessPlan::Intersect(
+        ir::AtLeast::<_, 2>::from_pair(
+            since(lower(10, true)),
+            edge_range("weight", lower(1, true)),
+        ),
+    ));
+    assert_eq!(
+        edge_intersection_from_sources(vec![nested, since(upper(20, false))]),
+        ir::EdgeAccessPlan::Intersect(ir::AtLeast::<_, 2>::from_pair(
+            since(between(int(10, true), int(20, false))),
+            edge_range("weight", lower(1, true)),
+        ))
+    );
+    let dynamic = vec![
+        since(ir::IndexRange::Upper {
+            upper: param_bound("a"),
+        }),
+        since(ir::IndexRange::Upper {
+            upper: param_bound("b"),
+        }),
+    ];
+    assert_eq!(
+        edge_intersection_from_sources(dynamic.clone()),
+        ir::EdgeAccessPlan::Intersect(ir::AtLeast::<_, 2>::try_from_vec(dynamic).unwrap())
+    );
+}

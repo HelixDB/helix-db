@@ -155,11 +155,14 @@ fn filter_wrappers_emit_residual_filter_contracts() {
 
 #[test]
 fn stream_wrappers_preserve_bounds_and_variable_operations() {
+    // Parameter IDs may repeat, so their dedup stays; a scan's is dropped.
     assert!(matches!(
         first_exec_op(
             &executable_ast(
                 AstNode::Dedup {
-                    input: boxed(nodes_root())
+                    input: boxed(AstNode::Nodes {
+                        reference: NodeRef::param("ids"),
+                    })
                 },
                 PlannerContext::default()
             ),
@@ -243,8 +246,14 @@ fn stream_wrappers_preserve_bounds_and_variable_operations() {
     ];
 
     for (root, expected) in variable_cases {
+        // An unread capture is removed before lowering, so read it later.
+        let captures: &[&str] = match &expected {
+            StreamVariableOp::As(name) => &[name.as_ref()],
+            _ => &[],
+        };
+        let plan = executable_ast_keeping(root, PlannerContext::default(), captures);
         assert!(matches!(
-            first_exec_op(&executable_ast(root, PlannerContext::default()), |op| {
+            first_exec_op(&plan, |op| {
                 matches!(op, ExecOp::Variable { .. })
             }),
             ExecOp::Variable {

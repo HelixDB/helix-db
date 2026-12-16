@@ -351,6 +351,11 @@ fn element_preserving_variable_ops_keep_node_streams_rewritable() {
         logical::PureStreamVariableOp::Within(name("allowed")),
         logical::PureStreamVariableOp::Without(name("denied")),
     ] {
+        // A filter runs before a binding, so it is canonically second there.
+        let position = match op {
+            logical::PureStreamVariableOp::Bind(_) => 1,
+            _ => 2,
+        };
         let pipeline = rewritten_access_pipeline(&logical::LogicalExpr::AccessPipeline(
             access_pipeline(vec![
                 expand(ir::ExpandOutput::Nodes),
@@ -358,7 +363,7 @@ fn element_preserving_variable_ops_keep_node_streams_rewritable() {
                 filter(kind_b()),
             ]),
         ));
-        assert_eq!(membership_predicate(&pipeline.ops()[2]), &kind_b());
+        assert_eq!(membership_predicate(&pipeline.ops()[position]), &kind_b());
     }
 }
 

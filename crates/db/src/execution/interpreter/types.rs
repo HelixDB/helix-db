@@ -134,6 +134,20 @@ impl ExecutionRow {
         self.path.is_simple()
     }
 
+    /// The last node on the row's path: the row's own node, or for an edge
+    /// row the node it arrived from, which a both-direction expansion from
+    /// the edge leaves.
+    pub(super) fn last_node(&self) -> Option<u64> {
+        self.path
+            .elements()
+            .iter()
+            .rev()
+            .find_map(|element| match element {
+                ElementRef::Node(id) => Some(*id),
+                ElementRef::Edge(_) => None,
+            })
+    }
+
     pub(super) fn set_sack(&mut self, value: DbPropertyValue) {
         self.sack.set(value);
     }

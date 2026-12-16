@@ -136,12 +136,42 @@ fn delivered_properties_do_not_inherit_nested_intersection_ordering() {
 }
 
 #[test]
-fn element_point_delivered_properties_are_exact_and_close() {
+fn element_point_delivered_properties_are_bounded_by_the_ids_and_close() {
     let delivered = delivered::element_point_delivered_properties(properties::ElementKind::Edge, 2);
     assert_eq!(delivered.element, Some(properties::ElementKind::Edge));
+    // A listed ID may name no element, so no row is guaranteed.
     assert_eq!(
         delivered.cardinality,
-        properties::CardinalityBounds::exact(2)
+        properties::CardinalityBounds::zero_to(Some(2))
     );
     assert_eq!(delivered.key_locality, properties::KeyLocality::Close);
+}
+
+#[test]
+fn point_id_accesses_guarantee_no_row_and_empty_ones_none() {
+    // A listed ID may name no element: at most one row per ID, possibly none.
+    assert_eq!(
+        delivered::node_access_delivered_properties(&ir::NodeAccessPlan::PointIds {
+            ids: ids(vec![4, 9, 11]),
+        })
+        .cardinality,
+        properties::CardinalityBounds::zero_to(Some(3))
+    );
+    assert_eq!(
+        delivered::edge_access_delivered_properties(&ir::EdgeAccessPlan::PointIds {
+            ids: ids(vec![2]),
+        })
+        .cardinality,
+        properties::CardinalityBounds::zero_to(Some(1))
+    );
+    for cardinality in [
+        delivered::node_access_delivered_properties(&ir::NodeAccessPlan::Empty).cardinality,
+        delivered::edge_access_delivered_properties(&ir::EdgeAccessPlan::Empty).cardinality,
+    ] {
+        assert_eq!(cardinality, properties::CardinalityBounds::exact(0));
+    }
+    assert_eq!(
+        delivered::node_access_delivered_properties(&ir::NodeAccessPlan::AllScan).cardinality,
+        properties::CardinalityBounds::unknown()
+    );
 }

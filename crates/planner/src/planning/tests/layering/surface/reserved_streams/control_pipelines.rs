@@ -121,12 +121,13 @@ fn single_run_executable_entrypoint_uses_cascades_selected_control_reserved_vari
                 .path()
                 .store("cached"),
         )
+        .var_as("read_cached", g().n(NodeRef::var("cached")).count())
         .returning(["paths"]);
 
     let plan = crate::planning::plan_read_batch(&batch, &PlannerContext::default()).unwrap();
 
     assert_eq!(plan.kind(), PlanKind::Read);
-    assert_eq!(plan.steps().len(), 4);
+    assert_eq!(plan.steps().len(), 5); // plus the capture reader
     assert!(plan.metrics().memo_groups >= 4);
     assert!(plan.metrics().alternatives_considered >= 4);
     assert!(matches!(

@@ -15,6 +15,30 @@ pub struct OrderKey {
     pub order: Order,
 }
 
+/// Virtual property that orders rows by their element ID.
+pub const ELEMENT_ID_PROPERTY: &str = "$id";
+
+impl OrderKey {
+    /// The ascending element-ID key that breaks ties in every ID-ordered
+    /// storage scan.
+    ///
+    /// ```
+    /// use helix_ast::traversal::Order;
+    /// use helix_planner::ir::{OrderKey, ELEMENT_ID_PROPERTY};
+    ///
+    /// let key = OrderKey::element_id_ascending();
+    /// assert_eq!(key.property.as_ref(), ELEMENT_ID_PROPERTY);
+    /// assert_eq!(key.order, Order::Asc);
+    /// ```
+    pub fn element_id_ascending() -> Self {
+        Self {
+            property: NonEmptyString::new(ELEMENT_ID_PROPERTY)
+                .expect("element ID property is non-empty"),
+            order: Order::Asc,
+        }
+    }
+}
+
 /// Invalid explicit sort key payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrderKeysError {
@@ -64,6 +88,74 @@ impl OrderKeys {
             }
         }
         Ok(Self { keys })
+    }
+
+    /// `[lead, $id asc]`, or `[lead]` alone when `lead` already orders by
+    /// element ID.
+    ///
+    /// This is the complete order of a scan that visits values in `lead`
+    /// order and equal values in ascending element-ID order, as range-index
+    /// rows do in both scan directions.
+    ///
+    /// ```
+    /// use helix_ast::traversal::Order;
+    /// use helix_planner::ir::{NonEmptyString, OrderKey, OrderKeys};
+    ///
+    /// let age = OrderKey { property: NonEmptyString::new("age").unwrap(), order: Order::Desc };
+    /// let keys = OrderKeys::with_ascending_id_ties(age.clone());
+    /// assert_eq!(keys.as_ref(), &[age, OrderKey::element_id_ascending()]);
+    ///
+    /// let id = OrderKey { property: NonEmptyString::new("$id").unwrap(), order: Order::Desc };
+    /// assert_eq!(OrderKeys::with_ascending_id_ties(id.clone()).as_ref(), &[id]);
+    /// ```
+    pub fn with_ascending_id_ties(lead: OrderKey) -> Self {
+        if lead.property.as_ref() == ELEMENT_ID_PROPERTY {
+            return Self::from(lead);
+        }
+        Self {
+            keys: AtLeast::<_, 1>::from_one_and_rest(lead, vec![OrderKey::element_id_ascending()]),
+        }
+    }
+
+    /// The leading key when this ordering is `[lead]` or `[lead, $id asc]`:
+    /// exactly the requests that a scan ordered by `lead` with ascending
+    /// element-ID ties satisfies (see [`OrderKeys::with_ascending_id_ties`]).
+    ///
+    /// ```
+    /// use helix_ast::traversal::Order;
+    /// use helix_planner::ir::{AtLeast, NonEmptyString, OrderKey, OrderKeys};
+    ///
+    /// let key = |property: &str, order| OrderKey {
+    ///     property: NonEmptyString::new(property).unwrap(),
+    ///     order,
+    /// };
+    /// let keys = |first, rest| OrderKeys::new(AtLeast::<_, 1>::from_one_and_rest(first, rest)).unwrap();
+    ///
+    /// let age = key("age", Order::Desc);
+    /// assert_eq!(OrderKeys::from(age.clone()).lead_with_ascending_id_ties(), Some(&age));
+    /// assert_eq!(
+    ///     keys(age.clone(), vec![key("$id", Order::Asc)]).lead_with_ascending_id_ties(),
+    ///     Some(&age),
+    /// );
+    /// // Descending ID ties and any other tie key need a sort.
+    /// assert_eq!(keys(age.clone(), vec![key("$id", Order::Desc)]).lead_with_ascending_id_ties(), None);
+    /// assert_eq!(keys(age.clone(), vec![key("name", Order::Asc)]).lead_with_ascending_id_ties(), None);
+    /// assert_eq!(
+    ///     keys(age, vec![key("$id", Order::Asc), key("name", Order::Asc)])
+    ///         .lead_with_ascending_id_ties(),
+    ///     None,
+    /// );
+    /// ```
+    pub fn lead_with_ascending_id_ties(&self) -> Option<&OrderKey> {
+        match self.as_ref() {
+            [lead] => Some(lead),
+            [lead, tie]
+                if tie.property.as_ref() == ELEMENT_ID_PROPERTY && tie.order == Order::Asc =>
+            {
+                Some(lead)
+            }
+            _ => None,
+        }
     }
 }
 

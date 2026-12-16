@@ -9,9 +9,13 @@ use crate::ir;
 
 /// Validated, canonical, non-empty stream-pipeline operators.
 ///
-/// Contiguous filter runs are stored as one flat conjunction. Every other
-/// operator terminates the current run, so canonicalization cannot move a
-/// predicate across a semantic boundary.
+/// Every filter runs as early as its rows allow: it sits in front of each
+/// directly preceding operator it can run before (see
+/// [`StreamPipelineOp::filter_runs_first`]), so a filter written after
+/// `dedup()`, `orderBy()` or `bind()` reaches the source and its indexes.
+/// Contiguous filter runs are then stored as one flat conjunction. Every
+/// other operator terminates the current run, so canonicalization never
+/// moves a predicate across a semantic boundary.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(transparent)]
 pub(in crate::logical) struct CanonicalStreamPipelineOps(ir::AtLeast<StreamPipelineOp, 1>);
@@ -54,7 +58,7 @@ pub(crate) fn canonicalize_stream_pipeline_ops(
     let mut canonical = Vec::with_capacity(ops.len());
     let mut filters = Vec::new();
 
-    for op in ops {
+    for op in hoist_filters(ops) {
         match op {
             StreamPipelineOp::Filter { predicate } => filters.push(predicate),
             op => {
@@ -65,6 +69,28 @@ pub(crate) fn canonicalize_stream_pipeline_ops(
     }
     flush_filters(&mut canonical, &mut filters);
     canonical
+}
+
+/// `ops` with each filter moved in front of the operators directly before it
+/// that it can run before, keeping filters in written order.
+///
+/// Each filter scans back over the operators already placed, so this is
+/// quadratic in the pipeline length; pipelines are as long as the query
+/// text, and a linear pass would need the same scan to find each insertion
+/// point.
+fn hoist_filters(ops: Vec<StreamPipelineOp>) -> Vec<StreamPipelineOp> {
+    ops.into_iter().fold(Vec::new(), |mut hoisted, op| {
+        let StreamPipelineOp::Filter { predicate } = &op else {
+            hoisted.push(op);
+            return hoisted;
+        };
+        let at = hoisted
+            .iter()
+            .rposition(|earlier| !earlier.filter_runs_first(predicate))
+            .map_or(0, |blocker| blocker + 1);
+        hoisted.insert(at, op);
+        hoisted
+    })
 }
 
 /// A lone filter that is not itself a conjunction moves through unchanged;
@@ -146,7 +172,9 @@ mod tests {
             StreamPipelineOp::Limit {
                 count: ir::StreamBoundPlan::Literal(1),
             },
-            StreamPipelineOp::Distinct,
+            StreamPipelineOp::Skip {
+                count: ir::StreamBoundPlan::Literal(1),
+            },
             StreamPipelineOp::VariableWrite {
                 op: StreamVariableWriteOp::Store(ir::NonEmptyString::new("saved").unwrap()),
             },
@@ -183,5 +211,189 @@ mod tests {
                 "a lone filter retains its shared program"
             );
         }
+    }
+
+    fn filter(predicate: Predicate) -> StreamPipelineOp {
+        StreamPipelineOp::Filter {
+            predicate: ir::PredicatePlan::new(predicate).unwrap(),
+        }
+    }
+
+    fn order() -> StreamPipelineOp {
+        StreamPipelineOp::Order {
+            ordering: ir::OrderKeys::from(ir::OrderKey {
+                property: ir::NonEmptyString::new("seq").unwrap(),
+                order: helix_ast::traversal::Order::Desc,
+            }),
+        }
+    }
+
+    fn bind() -> StreamPipelineOp {
+        StreamPipelineOp::Variable {
+            op: crate::logical::PureStreamVariableOp::Bind(ir::NonEmptyString::new("u").unwrap()),
+        }
+    }
+
+    #[test]
+    fn filters_run_before_dedup_order_and_bind_and_merge_with_the_leading_filter() {
+        for transparent in [StreamPipelineOp::Distinct, order(), bind()] {
+            let canonical = canonicalize_stream_pipeline_ops(vec![
+                transparent.clone(),
+                filter(Predicate::eq("tenant", "a")),
+            ]);
+            assert_eq!(
+                canonical,
+                vec![filter(Predicate::eq("tenant", "a")), transparent.clone()]
+            );
+
+            let canonical = canonicalize_stream_pipeline_ops(vec![
+                filter(Predicate::eq("first", 1)),
+                transparent.clone(),
+                StreamPipelineOp::Distinct,
+                filter(Predicate::eq("second", 2)),
+            ]);
+            assert_eq!(
+                canonical,
+                vec![
+                    filter(Predicate::and(vec![
+                        Predicate::eq("first", 1),
+                        Predicate::eq("second", 2),
+                    ])),
+                    transparent,
+                    StreamPipelineOp::Distinct,
+                ],
+                "the hoisted filter keeps its written place after the first"
+            );
+        }
+    }
+
+    #[test]
+    fn filters_reading_row_annotations_stop_at_dedup_but_cross_order_and_bind() {
+        for annotation in ["$distance", "$score", "$match_count", "$matches"] {
+            let annotated = filter(Predicate::has_key(annotation));
+            let canonical = canonicalize_stream_pipeline_ops(vec![
+                StreamPipelineOp::Distinct,
+                order(),
+                bind(),
+                annotated.clone(),
+            ]);
+            assert_eq!(
+                canonical,
+                vec![StreamPipelineOp::Distinct, annotated, order(), bind()],
+                "{annotation}"
+            );
+        }
+    }
+
+    #[test]
+    fn filters_never_cross_a_semantic_boundary() {
+        let variable = || ir::NonEmptyString::new("v").unwrap();
+        let membership = StreamPipelineOp::IndexMembership {
+            plan: Box::new(
+                ir::NodeIndexMembershipPlan::new(
+                    ir::NodeAccessSourcePlan::new(ir::NodeAccessPlan::EqualityIndex {
+                        index: crate::catalog::NodeEqualityIndexMeta::try_new("item_kind").unwrap(),
+                        key: crate::catalog::ScopedPropertyKey::try_new("Item", "kind").unwrap(),
+                        value: ir::IndexValue::Literal(
+                            ir::SecondaryIndexLiteral::new("B".into()).unwrap(),
+                        ),
+                    })
+                    .unwrap(),
+                    ir::PredicatePlan::new(Predicate::eq("kind", "B")).unwrap(),
+                    None,
+                )
+                .unwrap(),
+            ),
+        };
+        let boundaries = [
+            StreamPipelineOp::Limit {
+                count: ir::StreamBoundPlan::Literal(3),
+            },
+            StreamPipelineOp::Skip {
+                count: ir::StreamBoundPlan::Literal(3),
+            },
+            StreamPipelineOp::Range {
+                range: ir::StreamRangePlan::Literal(ir::StreamLiteralRange::new(1, 3).unwrap()),
+            },
+            StreamPipelineOp::Window {
+                window: crate::logical::AccessWindowRange::new(1, Some(3)).unwrap(),
+            },
+            StreamPipelineOp::Expand {
+                plan: ir::ExpandPlan {
+                    direction: ir::ExpandDirection::Out,
+                    output: ir::ExpandOutput::Nodes,
+                    label: ir::ExpandLabelPlan::Any,
+                },
+            },
+            membership,
+            StreamPipelineOp::Variable {
+                op: crate::logical::PureStreamVariableOp::Within(variable()),
+            },
+            StreamPipelineOp::Variable {
+                op: crate::logical::PureStreamVariableOp::Without(variable()),
+            },
+            StreamPipelineOp::Variable {
+                op: crate::logical::PureStreamVariableOp::Select(variable()),
+            },
+            StreamPipelineOp::Variable {
+                op: crate::logical::PureStreamVariableOp::Inject(variable()),
+            },
+            StreamPipelineOp::VariableWrite {
+                op: crate::logical::StreamVariableWriteOp::As(variable()),
+            },
+            StreamPipelineOp::VariableWrite {
+                op: crate::logical::StreamVariableWriteOp::Store(variable()),
+            },
+        ];
+        for boundary in boundaries {
+            let ops = vec![
+                boundary.clone(),
+                StreamPipelineOp::Distinct,
+                filter(Predicate::eq("tenant", "a")),
+            ];
+            assert_eq!(
+                canonicalize_stream_pipeline_ops(ops),
+                vec![
+                    boundary,
+                    filter(Predicate::eq("tenant", "a")),
+                    StreamPipelineOp::Distinct,
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn canonicalization_is_idempotent() {
+        let ops = vec![
+            order(),
+            filter(Predicate::eq("a", 1)),
+            StreamPipelineOp::Limit {
+                count: ir::StreamBoundPlan::Literal(3),
+            },
+            bind(),
+            StreamPipelineOp::Distinct,
+            filter(Predicate::gt("$score", 1.0)),
+            filter(Predicate::eq("b", 2)),
+        ];
+        let once = canonicalize_stream_pipeline_ops(ops);
+        assert_eq!(canonicalize_stream_pipeline_ops(once.clone()), once);
+        assert_eq!(
+            once,
+            vec![
+                filter(Predicate::eq("a", 1)),
+                order(),
+                StreamPipelineOp::Limit {
+                    count: ir::StreamBoundPlan::Literal(3),
+                },
+                bind(),
+                StreamPipelineOp::Distinct,
+                // A filter never crosses another, so conjuncts keep their
+                // written evaluation order.
+                filter(Predicate::and(vec![
+                    Predicate::gt("$score", 1.0),
+                    Predicate::eq("b", 2),
+                ])),
+            ]
+        );
     }
 }

@@ -82,7 +82,7 @@ mod lifecycle_rows;
 mod lifecycle_tests;
 mod manifest;
 pub(crate) mod mutation;
-mod projection;
+pub(crate) mod projection;
 pub(crate) mod serving;
 pub(crate) mod statistics;
 pub(crate) mod substring;

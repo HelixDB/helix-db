@@ -11,7 +11,6 @@ pub(super) fn for_known_rule(id: KnownRuleId) -> RuleApplicability {
         KnownRuleId::SeedGraphPattern | KnownRuleId::GraphPatternOrder => {
             RuleApplicability::only(Kind::GraphPattern)
         }
-        KnownRuleId::FilterPushdown => RuleApplicability::only(Kind::FilterPushdown),
         KnownRuleId::PurePipelineSimplification => {
             RuleApplicability::pure_pipeline_local_simplification()
         }
@@ -82,7 +81,12 @@ pub(super) fn for_known_rule(id: KnownRuleId) -> RuleApplicability {
         KnownRuleId::AccessPipelineOrder => {
             RuleApplicability::access_pipeline_head_any_of(ir::AtLeast::<_, 1>::from_one_and_rest(
                 logical::StreamPipelineOpKind::Order,
-                vec![logical::StreamPipelineOpKind::Filter],
+                vec![
+                    logical::StreamPipelineOpKind::Filter,
+                    logical::StreamPipelineOpKind::IndexMembership,
+                    logical::StreamPipelineOpKind::Variable,
+                    logical::StreamPipelineOpKind::Distinct,
+                ],
             ))
         }
         KnownRuleId::AccessPipelineSimplification => {

@@ -89,6 +89,7 @@ fn logical_expr_memo_children_cover_control_and_mutation_payload_inputs() {
             stop: ir::RepeatStopPlan::MaxDepthOnly,
             emit: ir::RepeatEmitPlan::None,
             max_depth: NonZeroUsize::new(2).unwrap(),
+            consumer: ir::RepeatConsumerPlan::Rows,
         },
     ));
     assert_eq!(repeat.memo_children(), vec![node_child.clone(), edge_child]);

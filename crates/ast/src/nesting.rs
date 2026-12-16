@@ -25,11 +25,45 @@ pub(crate) enum Node<'a> {
 /// Whether no part below `roots` nests more than `maximum` levels deep. Each
 /// batch entry, step, predicate, expression and list or map value is one level.
 pub(crate) fn within<'a>(roots: impl IntoIterator<Item = Node<'a>>, maximum: usize) -> bool {
+    deepest(roots, maximum).is_some()
+}
+
+impl AstNode {
+    /// How many levels this traversal nests, itself the first, in the unit
+    /// [`crate::query::QueryRequest::check_nesting`] bounds: each step,
+    /// predicate, expression and list or map value is one level. A batch
+    /// entry adds one more above its traversal.
+    ///
+    /// The walk is iterative, so it is safe on a traversal of any depth.
+    ///
+    /// ```
+    /// use helix_ast::expr::Predicate;
+    /// use helix_ast::traversal::g;
+    ///
+    /// // `n_where` (1) > `Not` (2) > `Eq` (3) > its expressions (4) > the value (5).
+    /// let filtered = g().n_where(Predicate::not(Predicate::eq("name", "a")));
+    /// assert_eq!(filtered.clone().into_ast().nesting_depth(), 5);
+    /// // Each step above it nests it one level deeper.
+    /// assert_eq!(filtered.out(None::<String>).count().into_ast().nesting_depth(), 7);
+    /// ```
+    pub fn nesting_depth(&self) -> usize {
+        let Some(depth) = deepest([Node::Ast(self)], usize::MAX) else {
+            unreachable!("no part nests deeper than `usize::MAX` levels");
+        };
+        depth
+    }
+}
+
+/// The deepest level below `roots`, or `None` once some part nests more than
+/// `maximum` levels deep.
+fn deepest<'a>(roots: impl IntoIterator<Item = Node<'a>>, maximum: usize) -> Option<usize> {
     let mut pending = roots.into_iter().map(|node| (node, 1)).collect::<Vec<_>>();
+    let mut deepest = 0;
     while let Some((node, depth)) = pending.pop() {
         if depth > maximum {
-            return false;
+            return None;
         }
+        deepest = deepest.max(depth);
         let mut push = |child| pending.push((child, depth + 1));
         match node {
             Node::Entry(BatchEntry::Query(query)) => push(Node::Ast(&query.root)),
@@ -138,7 +172,7 @@ pub(crate) fn within<'a>(roots: impl IntoIterator<Item = Node<'a>>, maximum: usi
             ) => {}
         }
     }
-    true
+    Some(deepest)
 }
 
 /// The nested parts of one traversal step: its input and anything it embeds.

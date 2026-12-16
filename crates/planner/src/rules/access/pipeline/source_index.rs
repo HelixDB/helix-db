@@ -32,6 +32,11 @@
 //! keeps has the step's pattern evaluated twice, by the filter and by the
 //! step, which still computes the row's `$matches`.
 //!
+//! A leading text search over a source that covers the searched index's
+//! partition (a full or label scan, or the equality lookup of the tenant it
+//! searches) becomes the index-wide text search, so the scope is never read
+//! only to be ranked (see [`super::search_domain`]).
+//!
 //! The rewrite is required, not an alternative. The implementation rules of
 //! every kind it matches refuse any expression [`source_index_rewrite`]
 //! would change (see `RuleApplicability::StreamSourceIndexCandidate`), so a
@@ -118,6 +123,10 @@ impl super::StreamFilterRewrite for Rewrite<'_> {
                 let access = self.substring_grep(pipeline.access(), plan)?;
                 stream_of(access, pipeline.ops())
             }
+            [search @ logical::StreamPipelineOp::TextSearch { .. }, rest @ ..] => stream_of(
+                super::search_domain::index_wide_search(pipeline.access(), search)?,
+                rest,
+            ),
             _ => None,
         }
     }

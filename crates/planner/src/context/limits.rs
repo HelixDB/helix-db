@@ -14,7 +14,9 @@ pub struct PlannerLimits {
 impl Default for PlannerLimits {
     fn default() -> Self {
         Self {
-            max_index_union_branches: IndexUnionBranchLimit::from_usize(64),
+            max_index_union_branches: IndexUnionBranchLimit::Limited(
+                IndexUnionBranchLimit::DEFAULT_LIMIT,
+            ),
         }
     }
 }
@@ -265,6 +267,19 @@ pub enum IndexUnionBranchLimit {
 }
 
 impl IndexUnionBranchLimit {
+    /// The branch count [`PlannerLimits::default`] allows.
+    ///
+    /// ```
+    /// use helix_planner::context::{IndexUnionBranchLimit, PlannerLimits};
+    ///
+    /// assert_eq!(
+    ///     PlannerLimits::default().max_index_union_branches,
+    ///     IndexUnionBranchLimit::Limited(IndexUnionBranchLimit::DEFAULT_LIMIT)
+    /// );
+    /// assert_eq!(IndexUnionBranchLimit::DEFAULT_LIMIT.get(), 64);
+    /// ```
+    pub const DEFAULT_LIMIT: NonZeroUsize = NonZeroUsize::new(64).expect("64 is positive");
+
     /// Interpret a raw limit value.
     pub fn from_usize(value: usize) -> Self {
         match NonZeroUsize::new(value) {

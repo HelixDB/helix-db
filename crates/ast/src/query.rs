@@ -682,10 +682,17 @@ pub enum SearchConsistency {
     /// and never fail for lack of publication; the rest become visible once
     /// the index worker publishes them.
     ///
-    /// Until then those entities are served as last published, so a search,
-    /// whole-index or prefiltered, may return a node or edge that has since
-    /// moved to another tenant partition, changed label, or lost the indexed
-    /// property. [`Self::Strong`] never returns such a row.
+    /// Until then those entities are served as last published: a search,
+    /// whole-index or prefiltered, ranks them by their last published value
+    /// and misses changes not yet published.
+    ///
+    /// A text search returns only nodes and edges whose current record
+    /// still holds a document in the searched partition (the index's label,
+    /// a valid indexed property and the searched tenant); it drops the
+    /// others and fills its limit past them. A vector search may return a
+    /// node or edge that has since moved to another tenant partition,
+    /// changed label, or lost the indexed property.
+    /// [`Self::Strong`] never returns such a row.
     Eventual,
 }
 

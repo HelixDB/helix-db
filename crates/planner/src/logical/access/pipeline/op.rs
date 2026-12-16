@@ -181,6 +181,97 @@ impl StreamPipelineOp {
             | Self::Distinct => properties::EffectKind::Pure,
         }
     }
+
+    /// What this operator does to the rows that reach it.
+    ///
+    /// Rewrites that move an operator across another, such as a filter
+    /// hoisted towards the source or an order satisfied by the access path,
+    /// decide from this alone, so they agree on which steps they can see
+    /// through.
+    ///
+    /// ```
+    /// use helix_planner::ir::NonEmptyString;
+    /// use helix_planner::logical::{PureStreamVariableOp, StreamPipelineOp, StreamRowEffect};
+    ///
+    /// let bind = StreamPipelineOp::Variable {
+    ///     op: PureStreamVariableOp::Bind(NonEmptyString::new("u").unwrap()),
+    /// };
+    /// assert_eq!(StreamPipelineOp::Distinct.row_effect(), StreamRowEffect::Deduplicates);
+    /// assert_eq!(bind.row_effect(), StreamRowEffect::Binds);
+    /// ```
+    pub const fn row_effect(&self) -> StreamRowEffect {
+        match self {
+            Self::Filter { .. } | Self::IndexMembership { .. } => StreamRowEffect::Retains,
+            Self::Variable { op } => match op {
+                PureStreamVariableOp::Within(_) | PureStreamVariableOp::Without(_) => {
+                    StreamRowEffect::Retains
+                }
+                PureStreamVariableOp::Bind(_) => StreamRowEffect::Binds,
+                PureStreamVariableOp::Select(_) | PureStreamVariableOp::Inject(_) => {
+                    StreamRowEffect::Opaque
+                }
+            },
+            Self::Distinct => StreamRowEffect::Deduplicates,
+            Self::Order { .. } => StreamRowEffect::Reorders,
+            // Windows depend on position, expansions change the element,
+            // searches rank and annotate rows, grep annotates them, and
+            // `as`/`store` capture the stream at this point.
+            Self::Window { .. }
+            | Self::Limit { .. }
+            | Self::Skip { .. }
+            | Self::Range { .. }
+            | Self::Expand { .. }
+            | Self::VectorSearch { .. }
+            | Self::TextSearch { .. }
+            | Self::Grep { .. }
+            | Self::VariableWrite { .. } => StreamRowEffect::Opaque,
+        }
+    }
+
+    /// Whether a filter on `predicate` written directly after this operator
+    /// keeps exactly the same rows, in the same order, when it runs first.
+    ///
+    /// True across a reorder (the executor's sort is stable and a predicate
+    /// reads one row), across a binding (a predicate cannot read bindings),
+    /// and across a distinct when the predicate reads no row annotation, so
+    /// every row of one element gets the same answer. A filter never crosses
+    /// another filtering step: it merges with a plain filter there instead.
+    ///
+    /// ```
+    /// use helix_ast::expr::Predicate;
+    /// use helix_planner::ir::PredicatePlan;
+    /// use helix_planner::logical::StreamPipelineOp;
+    ///
+    /// let tenant = PredicatePlan::new(Predicate::eq("tenant", "a")).unwrap();
+    /// let score = PredicatePlan::new(Predicate::gt("$score", 1.0)).unwrap();
+    /// assert!(StreamPipelineOp::Distinct.filter_runs_first(&tenant));
+    /// assert!(!StreamPipelineOp::Distinct.filter_runs_first(&score));
+    /// ```
+    pub fn filter_runs_first(&self, predicate: &ir::PredicatePlan) -> bool {
+        match self.row_effect() {
+            StreamRowEffect::Reorders | StreamRowEffect::Binds => true,
+            StreamRowEffect::Deduplicates => !predicate.reads_row_annotation(),
+            StreamRowEffect::Retains | StreamRowEffect::Opaque => false,
+        }
+    }
+}
+
+/// What a stream operator does to the rows that reach it; see
+/// [`StreamPipelineOp::row_effect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamRowEffect {
+    /// Keeps or drops each row on its own, in input order: filters, index
+    /// membership, `within` and `without`.
+    Retains,
+    /// Passes every row through in order, adding a row binding that no
+    /// predicate can read: `bind`.
+    Binds,
+    /// Keeps the first row of each element, in input order: `dedup`.
+    Deduplicates,
+    /// Keeps every row and sorts them: `orderBy`.
+    Reorders,
+    /// Anything a moved operator cannot see through.
+    Opaque,
 }
 
 #[cfg(test)]
@@ -278,9 +369,57 @@ mod tests {
             StreamPipelineOp::Distinct,
         ];
 
+        let effects = variants.clone().map(|op| op.row_effect());
         let kinds = variants.map(|op| op.kind());
 
         assert_eq!(kinds, StreamPipelineOpKind::ALL);
+        assert_eq!(
+            effects,
+            [
+                StreamRowEffect::Retains,
+                StreamRowEffect::Retains,
+                StreamRowEffect::Opaque,
+                StreamRowEffect::Opaque,
+                StreamRowEffect::Opaque,
+                StreamRowEffect::Opaque,
+                StreamRowEffect::Reorders,
+                StreamRowEffect::Opaque,
+                StreamRowEffect::Opaque,
+                StreamRowEffect::Opaque,
+                StreamRowEffect::Opaque,
+                StreamRowEffect::Binds,
+                StreamRowEffect::Opaque,
+                StreamRowEffect::Deduplicates,
+            ]
+        );
+    }
+
+    #[test]
+    fn variable_row_effects_split_set_filters_from_stream_replacements() {
+        let effect = |op| StreamPipelineOp::Variable { op }.row_effect();
+        assert_eq!(
+            effect(PureStreamVariableOp::Within(variable("v"))),
+            StreamRowEffect::Retains
+        );
+        assert_eq!(
+            effect(PureStreamVariableOp::Without(variable("v"))),
+            StreamRowEffect::Retains
+        );
+        assert_eq!(
+            effect(PureStreamVariableOp::Select(variable("v"))),
+            StreamRowEffect::Opaque
+        );
+        assert_eq!(
+            effect(PureStreamVariableOp::Inject(variable("v"))),
+            StreamRowEffect::Opaque
+        );
+        assert_eq!(
+            StreamPipelineOp::VariableWrite {
+                op: StreamVariableWriteOp::As(variable("v")),
+            }
+            .row_effect(),
+            StreamRowEffect::Opaque
+        );
     }
 
     #[test]

@@ -409,10 +409,11 @@ fn cascades_stream_wrapper_matrix_preserves_indexed_access_and_wrapper_ops() {
     assert_no_exec_op_family(&variables, ExecOpFamily::Order);
     assert_no_exec_window(&variables);
 
-    let store = executable_traversal(
+    let store = executable_traversal_keeping(
         g().n_with_label_where("User", Predicate::eq("username", "alice"))
             .store("cached_users"),
         ctx(indexes.clone()),
+        &["cached_users"],
     );
     assert_selected_root_family(&store, "alternative");
     assert_selected_rule(&store, KnownRuleId::SeedAccessPipeline);
@@ -468,17 +469,14 @@ fn cascades_stream_wrapper_matrix_preserves_indexed_access_and_wrapper_ops() {
             .dedup(),
         ctx(indexes.clone()),
     );
+    // An equality bitmap holds each node once, so the dedup is dropped.
     assert_selected_root_family(&dedup, "alternative");
-    assert_selected_rule(&dedup, KnownRuleId::SeedAccessPipeline);
     assert!(matches!(
         unwrapped_first_exec_access(&dedup),
         ExecAccessPlan::Node(ExecNodeAccessPlan::Bitmap { bitmap: crate::exec::ExecNodeBitmapExpr::PointRead { key, .. } })
             if key.label == "User" && key.property == "username"
     ));
-    assert!(matches!(
-        first_exec_op(&dedup, |op| matches!(op, ExecOp::Distinct)),
-        ExecOp::Distinct
-    ));
+    assert_no_exec_op_family(&dedup, ExecOpFamily::Distinct);
     assert_no_exec_op_family(&dedup, ExecOpFamily::Filter);
     assert_no_exec_op_family(&dedup, ExecOpFamily::Order);
     assert_no_exec_window(&dedup);
@@ -1485,11 +1483,19 @@ fn cascades_limit_pushdown_matrix_proves_tight_caps_and_barriers() {
     );
     assert_no_exec_window(&search_existing_limit_tighter);
 
-    let distinct_barrier = executable_traversal(
+    // A scan reads each node once, so its dedup is dropped and the limit
+    // reaches the read; parameter IDs may repeat, so their dedup stays a
+    // barrier.
+    let all_scan_distinct = executable_traversal(
         g().n(NodeRef::all()).dedup().limit(2usize),
         PlannerContext::default(),
     );
-    assert_eq!(first_kv_read_limit(&distinct_barrier), None);
+    assert_eq!(first_kv_read_limit(&all_scan_distinct), Some(2));
+    assert_no_exec_op_family(&all_scan_distinct, ExecOpFamily::Distinct);
+    let distinct_barrier = executable_traversal(
+        g().n(NodeRef::param("ids")).dedup().limit(2usize),
+        PlannerContext::default(),
+    );
     assert!(has_exec_op_family(
         &distinct_barrier,
         ExecOpFamily::Distinct
@@ -1504,10 +1510,12 @@ fn cascades_limit_pushdown_matrix_proves_tight_caps_and_barriers() {
     assert!(matches!(
         first_kv_read(&duplicate_free_distinct_limit),
         KvReadPlan::MultiGet(batch)
-            if batch.keyspace() == ElementKeyspace::NodeProperty && batch.len() == 2
+            if batch.keyspace() == ElementKeyspace::NodeProperty && batch.len() == 3
     ));
     assert_no_exec_op_family(&duplicate_free_distinct_limit, ExecOpFamily::Distinct);
-    assert_no_exec_window(&duplicate_free_distinct_limit);
+    // A listed ID may name no element, so every ID is read and the limit
+    // counts the rows that exist.
+    assert_retained_static_prefix_window(&duplicate_free_distinct_limit, 2);
 
     let duplicate_free_edge_distinct_limit = executable_traversal(
         g().e([3u64, 4, 5]).dedup().limit(2usize),
@@ -1517,14 +1525,15 @@ fn cascades_limit_pushdown_matrix_proves_tight_caps_and_barriers() {
     assert!(matches!(
         first_kv_read(&duplicate_free_edge_distinct_limit),
         KvReadPlan::MultiGet(batch)
-            if batch.keyspace() == ElementKeyspace::EdgeEndpoints && batch.len() == 2
+            if batch.keyspace() == ElementKeyspace::EdgeEndpoints && batch.len() == 3
     ));
     assert_no_exec_op_family(&duplicate_free_edge_distinct_limit, ExecOpFamily::Distinct);
-    assert_no_exec_window(&duplicate_free_edge_distinct_limit);
+    assert_retained_static_prefix_window(&duplicate_free_edge_distinct_limit, 2);
 
-    let variable_write_barrier = executable_traversal(
+    let variable_write_barrier = executable_traversal_keeping(
         g().n(NodeRef::all()).store("seen").limit(2usize),
         PlannerContext::default(),
+        &["seen"],
     );
     assert_eq!(first_kv_read_limit(&variable_write_barrier), None);
     assert!(has_exec_op_family(

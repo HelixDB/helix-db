@@ -12,7 +12,7 @@ mod validation;
 
 pub(crate) use canonical::canonicalize_stream_pipeline_ops;
 pub(in crate::logical) use canonical::CanonicalStreamPipelineOps;
-pub use op::{StreamPipelineOp, StreamPipelineOpKind};
+pub use op::{StreamPipelineOp, StreamPipelineOpKind, StreamRowEffect};
 pub(in crate::logical) use validation::{combine_effect, pipeline_ops_effect};
 
 /// Non-empty stream pipeline over a residual-free access path.

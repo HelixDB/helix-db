@@ -2,11 +2,14 @@
 
 use crate::{catalog, exec, ir, logical, properties};
 
+/// Range rows are keyed `[value][entity ID]`, and reverse scans restore
+/// ascending entity IDs within each equal-value group, so both iterations
+/// deliver `[property, $id asc]`.
 pub(crate) fn range_ordering(
     key: &catalog::ScopedPropertyDirectionKey,
     iteration: ir::RangeScanIteration,
 ) -> properties::DeliveredOrdering {
-    properties::DeliveredOrdering::ByKeys(ir::OrderKeys::from(ir::OrderKey {
+    properties::DeliveredOrdering::ByKeys(ir::OrderKeys::with_ascending_id_ties(ir::OrderKey {
         property: key.property.clone(),
         order: match iteration.effective_direction(key.direction) {
             helix_ast::index::RangeIndexDirection::Asc => helix_ast::traversal::Order::Asc,

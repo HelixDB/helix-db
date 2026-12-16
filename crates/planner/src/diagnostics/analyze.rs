@@ -132,7 +132,7 @@ impl<'a> Analyzer<'a> {
     ) {
         match &step.op {
             exec::ExecOp::Access { plan } => self.analyze_access(plan),
-            exec::ExecOp::Count { .. } => {}
+            exec::ExecOp::Count { plan } => self.analyze_count(plan),
             exec::ExecOp::KvRead(read) => self.analyze_kv_read(read),
             exec::ExecOp::Expand { .. } => {
                 self.statistics.expansions = self.statistics.expansions.saturating_add(1);
@@ -685,6 +685,91 @@ impl<'a> Analyzer<'a> {
             });
     }
 
+    /// A streamed count evaluates its filters inside its own cursor instead
+    /// of plan steps, so a filter chain over a scan is read here and reports
+    /// what a filter step over that scan would: the properties an unbounded
+    /// scan filters on, and the indexes that would bound it.
+    fn analyze_count(&mut self, plan: &exec::ExecCountPlan) {
+        let exec::ExecCountPlan::Stream(stream) = plan else {
+            return;
+        };
+        let mut predicates = Vec::new();
+        let mut cursor = &stream.cursor;
+        let scope = loop {
+            cursor = match cursor {
+                exec::ExecCountCursorPlan::Filter { input, predicate } => {
+                    predicates.push(predicate);
+                    input
+                }
+                exec::ExecCountCursorPlan::NodeFullScan => {
+                    break AccessScope {
+                        element: catalog::ElementKind::Node,
+                        label: None,
+                    };
+                }
+                exec::ExecCountCursorPlan::EdgeFullScan => {
+                    break AccessScope {
+                        element: catalog::ElementKind::Edge,
+                        label: None,
+                    };
+                }
+                exec::ExecCountCursorPlan::NodeLabelBitmap(label) => {
+                    break AccessScope {
+                        element: catalog::ElementKind::Node,
+                        label: Some(label.clone()),
+                    };
+                }
+                exec::ExecCountCursorPlan::EdgeLabelBitmap(label) => {
+                    break AccessScope {
+                        element: catalog::ElementKind::Edge,
+                        label: Some(label.clone()),
+                    };
+                }
+                // Other cursors read an index, a bounded input or a
+                // composite that plan steps never form over a bare scan.
+                _ => return,
+            };
+        };
+        if predicates.is_empty() {
+            return;
+        }
+        if matches!(stream.window.take, exec::ExecCountTake::All) {
+            let predicate_properties =
+                predicates
+                    .iter()
+                    .fold(BTreeSet::new(), |mut properties, predicate| {
+                        collect_predicate_properties(predicate.predicate(), &mut properties);
+                        properties
+                    });
+            self.unbounded_scans
+                .entry(UnboundedScanKey {
+                    element: scope.element.into(),
+                    label: scope.label.clone(),
+                    predicate_properties: PredicatePropertySet::new(predicate_properties),
+                })
+                .and_modify(|occurrences| *occurrences = occurrences.saturating_add(1))
+                .or_insert(1);
+        }
+        predicates.into_iter().for_each(|predicate| {
+            let Some(label) = effective_filter_label(&scope, predicate.predicate()) else {
+                return;
+            };
+            rules::missing_index_candidates(scope.element, &label, predicate.predicate(), self.ctx)
+                .into_iter()
+                .for_each(|candidate| {
+                    self.missing_indexes
+                        .entry(MissingIndexKey {
+                            element: scope.element.into(),
+                            label: label.clone(),
+                            property: candidate.property,
+                            kind: candidate.kind.into(),
+                        })
+                        .and_modify(|occurrences| *occurrences = occurrences.saturating_add(1))
+                        .or_insert(1);
+                });
+        });
+    }
+
     fn finish_insights(&mut self) -> Vec<PlannerInsight> {
         let mut insights = std::mem::take(&mut self.unbounded_scans)
             .into_iter()
@@ -805,13 +890,7 @@ fn branch_maximum_traversal_increment(plan: &exec::ExecBranchPlan) -> usize {
 }
 
 fn effective_repeat_iterations(plan: &exec::ExecRepeatPlan) -> usize {
-    let early_bound = match &plan.stop {
-        ir::RepeatStopPlan::Times { count } | ir::RepeatStopPlan::TimesOrUntil { count, .. } => {
-            count.get()
-        }
-        ir::RepeatStopPlan::MaxDepthOnly | ir::RepeatStopPlan::Until { .. } => plan.max_depth.get(),
-    };
-    early_bound.min(plan.max_depth.get())
+    plan.stop.max_iterations(plan.max_depth).get()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

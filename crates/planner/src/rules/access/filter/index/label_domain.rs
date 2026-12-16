@@ -14,6 +14,11 @@ pub(super) fn rewrite(
     predicate: &Predicate,
     planner_limits: &context::PlannerLimits,
 ) -> AccessFilterRewrite {
+    // A point read checks the label of each record it returns; intersecting
+    // it with a label bitmap would decode every element of the label.
+    if access.source_kind() == logical::AccessSourceKind::PointIds {
+        return AccessFilterRewrite::NotApplicable;
+    }
     let Some((domain, residual)) = analysis::conjunctive_label_domain(predicate) else {
         return AccessFilterRewrite::NotApplicable;
     };

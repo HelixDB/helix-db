@@ -356,7 +356,8 @@ fn unique_edge_reads_keep_or_drop_their_read_limit_by_bound() {
 }
 
 /// A unique lookup yields each edge at most once whatever its value, so a
-/// dedup over it adds no distinct operator; a non-unique list keeps it.
+/// dedup over it adds no distinct operator; a non-unique list unions
+/// bitmaps, which also hold each edge once, so it adds none either.
 #[test]
 fn dedup_over_unique_edge_lookups_adds_no_distinct() {
     for predicate in [
@@ -385,5 +386,5 @@ fn dedup_over_unique_edge_lookups_adds_no_distinct() {
             .dedup(),
         contexts(false).remove(0),
     );
-    assert!(has_exec_op_family(&non_unique, ExecOpFamily::Distinct));
+    assert!(!has_exec_op_family(&non_unique, ExecOpFamily::Distinct));
 }

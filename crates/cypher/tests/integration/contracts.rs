@@ -1,5 +1,5 @@
 use crate::allocations;
-use helix_planner::{catalog, context, exec, ir, properties, relational as r};
+use helix_planner::{catalog, context, cost, exec, ir, properties, relational as r};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
@@ -1248,6 +1248,327 @@ fn bound_parameter_properties_and_elements_read_indexes() {
         ("MATCH (n:N {email: 'a', key: $s.x}) RETURN n", "LabelScan"),
     ] {
         assert_eq!(source(text), expected, "{text}");
+    }
+}
+
+/// `id(n) IN` lists of up to one record batch replace the scan with point
+/// reads. A wider list parameter leaves the scan or an index to serve it,
+/// whatever the stats; a wider list the statement writes stays one costed
+/// candidate beside them, so with no stats for the label it still point
+/// reads, however large the label.
+#[test]
+fn wide_id_lists_by_where_the_list_comes_from() {
+    use helix_ast::value::PropertyValue as P;
+    let label = |name: &str| ir::NonEmptyString::new(name).unwrap();
+    // `Big` has no stats, as no label has in production, so a scan of it is
+    // estimated at the default row count, below the 1,500 IDs listed.
+    let mut context = context::PlannerContext {
+        indexes: catalog::IndexCatalogSnapshot::default()
+            .with_node_eq(catalog::ScopedPropertyKey::try_new("User", "city").unwrap()),
+        stats: context::StatsSnapshot::default()
+            .with_node_label_cardinality(label("Tag"), 50)
+            .with_node_label_cardinality(label("User"), 10_000_000),
+        ..context::PlannerContext::default()
+    };
+    let served = i64::try_from(ir::ElementIds::MAX_FILTER_POINT_READS).unwrap();
+    for (name, ids) in [("served", 0..served), ("wide", 0..served + 1)] {
+        context
+            .params
+            .make_mut()
+            .values
+            .insert(label(name), P::Array(ids.map(P::I64).collect()));
+    }
+    assert!(1_500 > context.storage.default_unknown_scan_rows.as_rows());
+    let written = format!(
+        "[{}]",
+        (0..1_500)
+            .map(|id: i64| id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let sources = |text: &str| {
+        let plan = r::plan(helix_cypher::compile(text).unwrap(), &context).unwrap();
+        plan.matches()[&0].sources[0]
+            .access
+            .steps()
+            .iter()
+            .map(|step| {
+                // A scan of every node is a key scan; point reads are gets.
+                if matches!(
+                    &step.op,
+                    exec::ExecOp::KvRead(
+                        exec::KvReadPlan::RangeScan { .. } | exec::KvReadPlan::PrefixScan { .. },
+                    )
+                ) {
+                    return "KvScan".to_owned();
+                }
+                format!("{:?}", step.op)
+                    .trim_start_matches("Access { plan: Node(")
+                    .split(|c: char| !c.is_alphanumeric())
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let only = |op: &str| BTreeSet::from([op.to_owned()]);
+    let merged_reads = BTreeSet::from(["KvRead".to_owned(), "Merge".to_owned()]);
+    for (text, expected) in [
+        // Served lists read their nodes, however few the label holds.
+        (
+            "MATCH (n:Tag) WHERE id(n) IN $served RETURN n".to_owned(),
+            only("KvRead"),
+        ),
+        (
+            "MATCH (n) WHERE id(n) IN $served RETURN n".to_owned(),
+            only("KvRead"),
+        ),
+        // A wider parameter reads the 50 tags instead of 257 IDs ...
+        (
+            "MATCH (n:Tag) WHERE id(n) IN $wide RETURN n".to_owned(),
+            only("LabelScan"),
+        ),
+        // ... or the selective index, testing each candidate's ID ...
+        (
+            "MATCH (n:User) WHERE id(n) IN $wide AND n.city = 'X' RETURN n".to_owned(),
+            only("Bitmap"),
+        ),
+        // ... or, with no estimate of the label's size, its scan.
+        (
+            "MATCH (n:Big) WHERE id(n) IN $wide RETURN n".to_owned(),
+            only("LabelScan"),
+        ),
+        (
+            "MATCH (n) WHERE id(n) IN $wide RETURN n".to_owned(),
+            only("KvScan"),
+        ),
+        // A wider written list reads its 1,500 IDs in merged batches, though
+        // the scan is estimated to read fewer nodes.
+        (
+            format!("MATCH (n:Big) WHERE id(n) IN {written} RETURN n"),
+            merged_reads.clone(),
+        ),
+        (
+            format!("MATCH (n) WHERE id(n) IN {written} RETURN n"),
+            merged_reads,
+        ),
+    ] {
+        assert_eq!(sources(&text), expected, "{text}");
+    }
+}
+
+/// A conjunction of `id(n)` tests reads only the IDs every served test
+/// admits. A list parameter too wide to drive is never read into a set, so it
+/// neither stops a narrower test beside it, in either order, from driving
+/// point reads nor narrows them: the WHERE re-checks it on each node read.
+#[test]
+fn id_conjunctions_read_the_ids_every_served_test_admits() {
+    use helix_ast::value::PropertyValue as P;
+    let label = |name: &str| ir::NonEmptyString::new(name).unwrap();
+    let mut context = context::PlannerContext {
+        stats: context::StatsSnapshot::default()
+            .with_node_label_cardinality(label("Tag"), 50)
+            .with_node_label_cardinality(label("User"), 10_000_000),
+        ..context::PlannerContext::default()
+    };
+    let wide = 1_000_i64;
+    let served = i64::try_from(ir::ElementIds::MAX_FILTER_POINT_READS).unwrap();
+    assert!(wide > served);
+    for (name, value) in [
+        ("wide", P::Array((0..wide).map(P::I64).collect())),
+        // Overlaps `$wide` in 100 IDs.
+        (
+            "shifted",
+            P::Array((wide - 100..3 * wide).map(P::I64).collect()),
+        ),
+        // Overlaps `$wide` in more IDs than point reads serve.
+        (
+            "overlapping",
+            P::Array((wide - served - 1..3 * wide).map(P::I64).collect()),
+        ),
+        // Served lists sharing 50 IDs.
+        ("low", P::Array((0..200).map(P::I64).collect())),
+        ("high", P::Array((150..300).map(P::I64).collect())),
+        ("target", P::I64(7)),
+        ("outside", P::I64(5_000)),
+    ] {
+        context.params.make_mut().values.insert(label(name), value);
+    }
+    // The operations of the first source's access, and the IDs it gets.
+    let source = |text: &str| {
+        let plan = r::plan(helix_cypher::compile(text).unwrap(), &context).unwrap();
+        let steps = plan.matches()[&0].sources[0].access.steps();
+        let ops = steps
+            .iter()
+            .map(|step| {
+                format!("{:?}", step.op)
+                    .trim_start_matches("Access { plan: Node(")
+                    .split(|c: char| !c.is_alphanumeric())
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<BTreeSet<_>>();
+        let mut ids = steps
+            .iter()
+            .flat_map(|step| {
+                let exec::ExecOp::KvRead(read) = &step.op else {
+                    return Vec::new();
+                };
+                match read {
+                    exec::KvReadPlan::Get { key } => vec![key.id()],
+                    exec::KvReadPlan::MultiGet(batch) => {
+                        batch.keys().iter().map(|key| key.id()).collect()
+                    }
+                    exec::KvReadPlan::RangeScan { .. } | exec::KvReadPlan::PrefixScan { .. } => {
+                        Vec::new()
+                    }
+                }
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        (ops, ids)
+    };
+    let reads = |ids: Vec<u64>| (BTreeSet::from(["KvRead".to_owned()]), ids);
+    let only = |op: &str| (BTreeSet::from([op.to_owned()]), Vec::new());
+    for (text, expected) in [
+        // One ID beside a wide list reads that one node, in either order,
+        // labelled or not.
+        (
+            "MATCH (n:User) WHERE id(n) IN $wide AND id(n) = $target RETURN n",
+            reads(vec![7]),
+        ),
+        (
+            "MATCH (n:User) WHERE id(n) = $target AND id(n) IN $wide RETURN n",
+            reads(vec![7]),
+        ),
+        (
+            "MATCH (n) WHERE id(n) IN $wide AND id(n) = $target RETURN n",
+            reads(vec![7]),
+        ),
+        // A written list beside a wide one reads every ID it lists ...
+        (
+            "MATCH (n:User) WHERE id(n) IN $wide AND id(n) IN [1, 2, 3, 5000] RETURN n",
+            reads(vec![1, 2, 3, 5_000]),
+        ),
+        // ... and beside a served one, the IDs both hold.
+        (
+            "MATCH (n:User) WHERE id(n) IN $low AND id(n) IN [1, 2, 3, 5000] RETURN n",
+            reads(vec![1, 2, 3]),
+        ),
+        // So does a test nested in a further conjunction.
+        (
+            "MATCH (n:User) WHERE id(n) IN $wide AND (n.x = 1 AND id(n) = $target) RETURN n",
+            reads(vec![7]),
+        ),
+        // Beside a wide list, an ID it does not hold is still read ...
+        (
+            "MATCH (n:User) WHERE id(n) IN $wide AND id(n) = $outside RETURN n",
+            reads(vec![5_000]),
+        ),
+        // ... while disjoint served tests admit no node, so nothing is read.
+        (
+            "MATCH (n:User) WHERE id(n) IN $low AND id(n) = $outside RETURN n",
+            only("Empty"),
+        ),
+        // Two served parameters read the IDs they share.
+        (
+            "MATCH (n:User) WHERE id(n) IN $low AND id(n) IN $high RETURN n",
+            reads((150..200).collect()),
+        ),
+        // Two wide parameters leave the scan to serve them, however few IDs
+        // they share.
+        (
+            "MATCH (n:User) WHERE id(n) IN $wide AND id(n) IN $shifted RETURN n",
+            only("LabelScan"),
+        ),
+        (
+            "MATCH (n:Tag) WHERE id(n) IN $wide AND id(n) IN $overlapping RETURN n",
+            only("LabelScan"),
+        ),
+    ] {
+        assert_eq!(source(text), expected, "{text}");
+    }
+}
+
+/// The union budget decides how many admitted IDs replace the scan: up to
+/// one record batch at the default budget or above, up to the budget below
+/// it, and none but the empty list when unions are disabled. Every other
+/// admitted list stays one costed candidate beside the scan, which here
+/// wins: the graph is estimated to hold four nodes.
+#[test]
+fn id_point_reads_replace_the_scan_within_the_union_budget() {
+    use helix_ast::value::PropertyValue as P;
+    let label = |name: &str| ir::NonEmptyString::new(name).unwrap();
+    let served = i64::try_from(ir::ElementIds::MAX_FILTER_POINT_READS).unwrap();
+    let mut context = context::PlannerContext::default();
+    context.storage.default_unknown_scan_rows = cost::EstimatedRows::rows(4);
+    // Cypher binds a list parameter as an untyped array.
+    for (name, value) in [
+        ("served", P::Array((0..served).map(P::I64).collect())),
+        ("wide", P::Array((0..=served).map(P::I64).collect())),
+        ("budget", P::Array((0..64).map(P::I64).collect())),
+        ("target", P::I64(7)),
+    ] {
+        context.params.make_mut().values.insert(label(name), value);
+    }
+    let source = |limit: context::IndexUnionBranchLimit, text: &str| {
+        let mut context = context.clone();
+        context.limits.max_index_union_branches = limit;
+        let plan = r::plan(helix_cypher::compile(text).unwrap(), &context).unwrap();
+        plan.matches()[&0].sources[0]
+            .access
+            .steps()
+            .iter()
+            .map(|step| match &step.op {
+                exec::ExecOp::KvRead(
+                    exec::KvReadPlan::Get { .. } | exec::KvReadPlan::MultiGet(_),
+                ) => "Points",
+                exec::ExecOp::KvRead(
+                    exec::KvReadPlan::RangeScan { .. } | exec::KvReadPlan::PrefixScan { .. },
+                ) => "Scan",
+                exec::ExecOp::Access { .. } => "Empty",
+                op => panic!("{text}: {op:?}"),
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let limited = |limit| context::IndexUnionBranchLimit::limited(limit).unwrap();
+    let default =
+        context::IndexUnionBranchLimit::Limited(context::IndexUnionBranchLimit::DEFAULT_LIMIT);
+    let disabled = context::IndexUnionBranchLimit::Disabled;
+    let one = "MATCH (n) WHERE id(n) = $target RETURN n";
+    let budget = "MATCH (n) WHERE id(n) IN $budget RETURN n";
+    let batch = "MATCH (n) WHERE id(n) IN $served RETURN n";
+    for (limit, text, expected) in [
+        // The default budget, or a larger one, forces a record batch of IDs
+        // however few nodes the graph holds; a wider parameter is not read.
+        (default, one, "Points"),
+        (default, budget, "Points"),
+        (default, batch, "Points"),
+        (limited(64), batch, "Points"),
+        (limited(1_000), batch, "Points"),
+        (
+            limited(1_000),
+            "MATCH (n) WHERE id(n) IN $wide RETURN n",
+            "Scan",
+        ),
+        // A narrower budget forces up to its own size and leaves longer
+        // lists to cost.
+        (limited(63), budget, "Scan"),
+        (limited(63), batch, "Scan"),
+        (limited(1), one, "Points"),
+        (limited(1), budget, "Scan"),
+        // A disabled budget forces only the empty list.
+        (disabled, "MATCH (n) WHERE id(n) IN [] RETURN n", "Empty"),
+        (disabled, one, "Scan"),
+        (disabled, budget, "Scan"),
+        (disabled, batch, "Scan"),
+    ] {
+        assert_eq!(
+            source(limit, text),
+            BTreeSet::from([expected]),
+            "{limit:?}: {text}"
+        );
     }
 }
 

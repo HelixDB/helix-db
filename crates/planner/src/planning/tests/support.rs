@@ -47,10 +47,10 @@ pub(crate) use crate::ir::{
     ProjectionItem, ProjectionItems, ProjectionItemsError, ProjectionPlan, PropertyAssignments,
     PropertyAssignmentsError, PropertyInputExprPlan, PropertyInputExprPlanError, PropertyInputPlan,
     PropertyNames, PropertyNamesError, PropertySelection, RangeIndexF32, RangeIndexF64,
-    RangeIndexLiteral, RangeIndexValue, RepeatEmitPlan, RepeatPlan, RepeatStopPlan, ReservedOp,
-    ReturnPlan, ReturnVariables, RunConditionPlan, SearchIndexPlan, SearchLimitExpected,
-    SearchLimitExprPlan, SearchLimitExprPlanError, SearchLimitPlan, SearchLimitPlanError,
-    SearchQueryExprPlan, SearchQueryExprPlanError, SearchQueryInputExpected,
+    RangeIndexLiteral, RangeIndexValue, RepeatConsumerPlan, RepeatEmitPlan, RepeatPlan,
+    RepeatStopPlan, ReservedOp, ReturnPlan, ReturnVariables, RunConditionPlan, SearchIndexPlan,
+    SearchLimitExpected, SearchLimitExprPlan, SearchLimitExprPlanError, SearchLimitPlan,
+    SearchLimitPlanError, SearchQueryExprPlan, SearchQueryExprPlanError, SearchQueryInputExpected,
     SearchQueryInputPlanError, SearchTenantPlan, SearchTenantValuePlan, SearchTenantValuePlanError,
     SearchVector, SearchVectorComponent, SearchVectorError, SecondaryIndexLiteral,
     SecondaryIndexLiteralError, StreamBoundExpected, StreamBoundExprPlan, StreamBoundExprPlanError,
@@ -70,13 +70,60 @@ pub(crate) fn executable_traversal<S: TraversalState>(
     crate::planning::plan_read_batch(&batch, &ctx).unwrap()
 }
 
+/// Later entries that read `captures`, so their `as`/`store` steps stay live:
+/// planning removes a capture nothing reads. Each reader is a count over
+/// `n(capture)` planned after every step of the entry under test.
+pub(crate) fn capture_readers(captures: &[&str]) -> Vec<BatchEntry> {
+    captures
+        .iter()
+        .map(|capture| {
+            BatchEntry::Query(Box::new(NamedQuery {
+                name: Some(format!("read_{capture}")),
+                root: g().n(NodeRef::var(*capture)).count().into_ast(),
+                condition: None,
+            }))
+        })
+        .collect()
+}
+
+/// [`executable_traversal`] with [`capture_readers`] for `captures`.
+pub(crate) fn executable_traversal_keeping<S: TraversalState>(
+    traversal: Traversal<S, ReadOnly>,
+    ctx: PlannerContext,
+    captures: &[&str],
+) -> ExecutablePlan {
+    let batch = read_batch().var_as("result", traversal);
+    let batch = ReadBatch::from_parts_unchecked_for_tests(
+        batch
+            .entries()
+            .iter()
+            .cloned()
+            .chain(capture_readers(captures))
+            .collect(),
+        vec!["result".to_string()],
+    );
+    crate::planning::plan_read_batch(&batch, &ctx).unwrap()
+}
+
 pub(crate) fn executable_ast(root: AstNode, ctx: PlannerContext) -> ExecutablePlan {
+    executable_ast_keeping(root, ctx, &[])
+}
+
+/// [`executable_ast`] with [`capture_readers`] for `captures`.
+pub(crate) fn executable_ast_keeping(
+    root: AstNode,
+    ctx: PlannerContext,
+    captures: &[&str],
+) -> ExecutablePlan {
     let batch = ReadBatch::from_parts_unchecked_for_tests(
         vec![BatchEntry::Query(Box::new(NamedQuery {
             name: Some("result".to_string()),
             root,
             condition: None,
-        }))],
+        }))]
+        .into_iter()
+        .chain(capture_readers(captures))
+        .collect(),
         vec!["result".to_string()],
     );
     crate::planning::plan_read_batch(&batch, &ctx).unwrap()

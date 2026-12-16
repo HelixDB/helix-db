@@ -268,6 +268,22 @@ fn plan_accesses(
         context::IndexUnionBranchLimit::Disabled => 0,
         context::IndexUnionBranchLimit::Limited(limit) => limit.get(),
     };
+    // The most admitted IDs whose point reads replace the scan rather than
+    // compete with it on cost. The default union budget, or a larger one,
+    // forces up to one record batch of IDs. A budget below the default binds
+    // as configured, and a disabled budget forces none but the empty set, so
+    // an operator who narrows or disables unions keeps every wider ID list a
+    // costed candidate beside the scan.
+    let forced_point_reads = match ctx.limits.max_index_union_branches {
+        context::IndexUnionBranchLimit::Limited(limit)
+            if limit >= context::IndexUnionBranchLimit::DEFAULT_LIMIT =>
+        {
+            ir::ElementIds::MAX_FILTER_POINT_READS
+        }
+        context::IndexUnionBranchLimit::Limited(_) | context::IndexUnionBranchLimit::Disabled => {
+            union_branches
+        }
+    };
     let mut roots = Vec::new();
     let mut nodes = Vec::new();
     let sort = sort_key(query);
@@ -353,9 +369,12 @@ fn plan_accesses(
                 && let Some(ids) =
                     total_predicate.and_then(|predicate| conjunct_ids(predicate, node.slot, ctx))
             {
-                // A scan's source cost omits reading each scanned node, so a
-                // few point reads would lose to it on cost alone.
-                if ids.len() <= union_branches {
+                // Up to `forced_point_reads` IDs replace the scan whatever the
+                // size of the graph or the label: cost alone would keep the
+                // scan, whose source cost omits reading each scanned node.
+                // More stay one costed candidate beside the scan and any
+                // index; a list parameter that wide is never admitted.
+                if ids.len() <= forced_point_reads {
                     candidates.clear();
                 }
                 candidates.push(match ir::AtLeast::try_from_vec(ids.into_iter().collect()) {
@@ -1528,14 +1547,27 @@ impl Totality<'_> {
     }
 }
 
-/// Node IDs that a conjunct `id(slot) = v` or `id(slot) IN [...]` of
-/// `expression` admits, from integer literals and bound integer parameters.
-/// Null and negative values admit nothing; other values are not handled.
+/// Node IDs that a conjunct `id(slot) = v` or `id(slot) IN list` of
+/// `expression` admits, from integer literals and bound integer parameters:
+/// `list` is a literal list, a list of literals and parameters, or a bound
+/// parameter holding a list. Null and negative values admit nothing; other
+/// values are not handled. A conjunction admits the intersection of its ID
+/// conjuncts.
+///
+/// A list parameter binding more than [`ir::ElementIds::MAX_FILTER_POINT_READS`]
+/// items, duplicates included, is not handled either: no point read serves
+/// it, and its length is checked before any item is read, so a request
+/// binding a million IDs adds no planning work. Beside a narrower ID
+/// conjunct the narrower one alone is what the conjunction admits, a
+/// superset of the intersection that the WHERE still re-checks. Every other
+/// list is written in the statement, so it holds at most as many IDs as the
+/// statement text.
 fn conjunct_ids(
     expression: &Expression,
     slot: Slot,
     ctx: &context::PlannerContext,
 ) -> Option<BTreeSet<u64>> {
+    use helix_ast::value::PropertyValue as P;
     let is_id = |expression: &Expression| {
         matches!(expression, Expression::Function(Function::Id, arguments)
             if matches!(arguments.as_slice(), [Expression::Slot(target)] if *target == slot))
@@ -1546,41 +1578,45 @@ fn conjunct_ids(
         Value::Null => Some(None),
         _ => None,
     };
-    let ids = |values: &[Value]| {
-        values
-            .iter()
-            .map(id)
-            .collect::<Option<Vec<_>>>()
-            .map(|ids| ids.into_iter().flatten().collect::<BTreeSet<_>>())
+    let bound_id = |value: &P| match value {
+        P::I64(id) => Some(u64::try_from(*id).ok()),
+        P::Null => Some(None),
+        _ => None,
     };
+    let value_id = |expression: &Expression| match expression {
+        Expression::Literal(value) => id(value),
+        expression => bound_id(bound_value(expression, ctx)?.as_ref()),
+    };
+    let ids = |ids: Option<Vec<Option<u64>>>| {
+        ids.map(|ids| ids.into_iter().flatten().collect::<BTreeSet<_>>())
+    };
+    let served = |len: usize| len <= ir::ElementIds::MAX_FILTER_POINT_READS;
     match expression {
+        // A conjunction admits only the IDs every ID conjunct admits, so a
+        // wide list beside a narrow one reads no more than the narrow one
+        // lists; the WHERE still re-checks every conjunct.
         Expression::Connective(Connective::And, operands) => operands
             .iter()
-            .find_map(|operand| conjunct_ids(operand, slot, ctx)),
+            .filter_map(|operand| conjunct_ids(operand, slot, ctx))
+            .reduce(|left, right| &left & &right),
         Expression::Binary(Binary::Equal, a, b) => [(a, b), (b, a)]
             .into_iter()
             .filter(|(target, _)| is_id(target))
-            .find_map(|(_, value)| match value.as_ref() {
-                Expression::Literal(value) => ids(std::slice::from_ref(value)),
-                value => match bound_value(value, ctx)?.as_ref() {
-                    helix_ast::value::PropertyValue::I64(value) => {
-                        ids(std::slice::from_ref(&Value::Integer(*value)))
-                    }
-                    helix_ast::value::PropertyValue::Null => Some(BTreeSet::new()),
-                    _ => None,
-                },
-            }),
+            .find_map(|(_, value)| ids(value_id(value).map(|id| vec![id]))),
         Expression::Binary(Binary::In, value, list) if is_id(value) => match list.as_ref() {
-            Expression::Literal(Value::List(values)) => ids(values),
-            Expression::List(items) => ids(&items
-                .iter()
-                .map(|item| match item {
-                    Expression::Literal(value) => Some(value.clone()),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()?),
+            Expression::Literal(Value::List(values)) => ids(values.iter().map(id).collect()),
             Expression::Literal(Value::Null) => Some(BTreeSet::new()),
-            _ => None,
+            Expression::List(items) => ids(items.iter().map(value_id).collect()),
+            list => match bound_value(list, ctx)?.as_ref() {
+                P::Array(values) if served(values.len()) => {
+                    ids(values.iter().map(bound_id).collect())
+                }
+                P::I64Array(values) if served(values.len()) => ids(Some(
+                    values.iter().map(|id| u64::try_from(*id).ok()).collect(),
+                )),
+                P::Null => Some(BTreeSet::new()),
+                _ => None,
+            },
         },
         _ => None,
     }

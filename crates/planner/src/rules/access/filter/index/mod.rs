@@ -9,6 +9,7 @@ mod edge;
 mod label_domain;
 mod membership;
 mod node;
+mod point_ids;
 mod shared;
 mod translate;
 
@@ -56,7 +57,24 @@ pub(in crate::rules) fn index_access_filter(
 /// index-served conjuncts and keeps only the rest as its own residual. Only a
 /// disjunction with a branch no index narrows stays a per-row filter.
 ///
-/// A unique key comes first. Over a broad source, a top-level conjunct that
+/// Element-ID tests and unique keys come first. Over a broad source, a
+/// top-level conjunct `$id == v` or `$id IN [...]` of integer constants
+/// becomes a point read of those IDs, and every other conjunct, with the
+/// label the source or predicate requires, its residual (see `point_ids`):
+/// the read is bounded by the listed IDs, never by the graph or the label. How
+/// many IDs the narrowest test admits decides what it drives before:
+///
+/// - at most one ID drives before any key or index;
+/// - up to [`ir::ElementIds::MAX_POINT_READS_BESIDE_INDEX`] IDs drive when no
+///   unique key applies, before any other index;
+/// - up to [`ir::ElementIds::MAX_FILTER_POINT_READS`] IDs drive only when no
+///   index serves another conjunct, since a selective index may name far
+///   fewer records than the list (planner stats carry no estimate of how many
+///   an index names, so length alone decides);
+/// - a longer list never drives: the index plans below, or the scan, serve
+///   the filter with the ID test as residual.
+///
+/// A unique key otherwise drives. Over a broad source, a top-level conjunct that
 /// equates a unique-indexed property with non-null values (a literal, a
 /// parameter, or a list of them through `IN` or `OR`) becomes the source, a
 /// single value before a list, and every other conjunct its residual, even
@@ -167,7 +185,32 @@ fn derive_required_index_access_filter(
             filter.access(),
         ),
     };
-    keyed().or_else(full).or_else(partial)
+    let point_ids = point_ids::point_id_filter(filter.access(), &predicate, &label);
+    let listed = point_ids
+        .as_ref()
+        .and_then(|application| match application {
+            PartialIndexFilterApplication::Rewritten { source, .. } => {
+                source.hard_cardinality_upper_bound()
+            }
+            PartialIndexFilterApplication::NotApplicable(_) => None,
+        });
+    let ids = || {
+        point_ids.map_or(AccessFilterRewrite::NotApplicable, |application| {
+            partial_index_application_rewrite(application, |path| path, filter.access())
+        })
+    };
+    match listed {
+        // At most one ID reads no more than any key or index.
+        Some(0 | 1) => ids().or_else(keyed).or_else(full).or_else(partial),
+        // A short list yields to a unique key, which reads one record per
+        // value it equates, but reads less than an index set may name.
+        Some(rows) if rows <= ir::ElementIds::MAX_POINT_READS_BESIDE_INDEX => {
+            keyed().or_else(ids).or_else(full).or_else(partial)
+        }
+        // A longer list may read far more records than an index serving
+        // another conjunct names, so any index drives first.
+        _ => keyed().or_else(full).or_else(partial).or_else(ids),
+    }
 }
 
 /// `unchanged` is the filtered source, kept as the whole result when the
