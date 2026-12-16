@@ -6,7 +6,9 @@
 //! batched into multi-gets, and checks the label on each record it reads, so
 //! the plan is the same whatever the size of the graph or the label. A list
 //! of more than [`ElementIds::MAX_FILTER_POINT_READS`] IDs keeps the scan or
-//! index plan instead, testing the ID of each element it reads.
+//! index plan instead, testing the ID of each element it reads, and so does a
+//! list of more than [`ElementIds::MAX_POINT_READS_BESIDE_INDEX`] IDs beside a
+//! conjunct an index serves.
 
 use crate::planning::tests::support::*;
 
@@ -361,68 +363,129 @@ fn id_lists_wider_than_one_record_batch_keep_the_scan() {
     }
 }
 
-/// A wide list next to an indexed conjunct reads the index and tests each
-/// candidate's ID; a list point reads serve drives, the index conjunct
-/// evaluated on each record read.
+/// A list of more than [`ElementIds::MAX_POINT_READS_BESIDE_INDEX`] IDs next
+/// to an indexed conjunct reads the index and tests each candidate's ID: the
+/// index may name far fewer records than the list. A single ID, or a list of
+/// up to that many, drives, the indexed conjunct evaluated on each record
+/// read; so does a list point reads serve when no index serves another
+/// conjunct.
 #[test]
-fn a_wide_id_list_yields_to_an_index_and_a_served_list_drives() {
+fn id_lists_longer_than_the_concurrent_reads_yield_to_an_index() {
     let mut context = ctx(IndexCatalogSnapshot::default()
         .with_node_eq(ScopedPropertyKey::try_new("User", "city").unwrap())
         .with_node_range(
             ScopedPropertyDirectionKey::try_new("User", "age", RangeIndexDirection::Asc).unwrap(),
-        ));
+        )
+        .with_edge_eq(ScopedPropertyKey::try_new("FOLLOWS", "kind").unwrap()));
     context.stats = StatsSnapshot::default()
-        .with_node_label_cardinality(NonEmptyString::new("User").unwrap(), 1_000_000);
-    let wide = Predicate::is_in("$id", id_list(&unserved_list()));
-    for (indexed, equality_index_lookups, range_index_scans) in [
-        (Predicate::eq("city", "X"), 1, 0),
-        (Predicate::gt("age", 30_i64), 0, 1),
-    ] {
-        let plan = executable_traversal(
-            g().n_with_label_where("User", Predicate::and(vec![wide.clone(), indexed.clone()])),
-            context.clone(),
-        );
-        assert!(
-            point_read_ids(&plan).is_empty(),
-            "{indexed:?}: {:#?}",
-            plan.steps()
-        );
-        let accesses = node_accesses(&plan, &context);
-        assert_eq!(
-            accesses.equality_index_lookups,
-            equality_index_lookups,
-            "{indexed:?}: {:#?}",
-            plan.steps()
-        );
-        assert_eq!(
-            accesses.range_index_scans,
-            range_index_scans,
-            "{indexed:?}: {:#?}",
-            plan.steps()
-        );
-        assert_eq!(accesses.label_scans, 0, "{indexed:?}: {:#?}", plan.steps());
-        assert!(
-            filter_predicates(&plan)
-                .iter()
-                .any(|predicate| match predicate {
-                    Predicate::And { predicates } => predicates.contains(&wide),
-                    predicate => **predicate == wide,
-                }),
-            "{indexed:?}: {:#?}",
-            plan.steps()
-        );
+        .with_node_label_cardinality(NonEmptyString::new("User").unwrap(), 1_000_000)
+        .with_edge_label_cardinality(NonEmptyString::new("FOLLOWS").unwrap(), 1_000_000);
+    let list = |len: usize| (0..i64::try_from(len).unwrap()).rev().collect::<Vec<_>>();
+    let small = ElementIds::MAX_POINT_READS_BESIDE_INDEX;
+    // Each list, and whether its point reads drive beside an index.
+    let lists = [
+        (list(1), true),
+        (list(2), true),
+        (list(small), true),
+        (list(small + 1), false),
+        (widest_served_list(), false),
+        (unserved_list(), false),
+    ];
+    let edge_accesses = |plan: &ExecutablePlan| {
+        crate::diagnostics::analyze(plan, &context)
+            .statistics
+            .edge_accesses
+    };
+    for (listed, drives) in lists {
+        let ids = Predicate::is_in("$id", id_list(&listed));
+        let read = (0..u64::try_from(listed.len()).unwrap()).collect::<Vec<_>>();
+        for (indexed, equality_index_lookups, range_index_scans) in [
+            (Predicate::eq("city", "X"), 1, 0),
+            (Predicate::gt("age", 30_i64), 0, 1),
+        ] {
+            let plan = executable_traversal(
+                g().n_with_label_where("User", Predicate::and(vec![ids.clone(), indexed.clone()])),
+                context.clone(),
+            );
+            let case = format!("{} IDs beside {indexed:?}", listed.len());
+            if drives {
+                assert_eq!(point_read_ids(&plan), read, "{case}");
+                assert_reads_no_set(&plan, &context);
+                assert!(
+                    filter_predicates(&plan)
+                        .iter()
+                        .any(|predicate| match predicate {
+                            Predicate::And { predicates } => predicates.contains(&indexed),
+                            predicate => **predicate == indexed,
+                        }),
+                    "{case}: {:#?}",
+                    plan.steps()
+                );
+                continue;
+            }
+            assert!(
+                point_read_ids(&plan).is_empty(),
+                "{case}: {:#?}",
+                plan.steps()
+            );
+            let accesses = node_accesses(&plan, &context);
+            assert_eq!(
+                accesses.equality_index_lookups,
+                equality_index_lookups,
+                "{case}: {:#?}",
+                plan.steps()
+            );
+            assert_eq!(
+                accesses.range_index_scans,
+                range_index_scans,
+                "{case}: {:#?}",
+                plan.steps()
+            );
+            assert_eq!(accesses.label_scans, 0, "{case}: {:#?}", plan.steps());
+            assert!(
+                filter_predicates(&plan)
+                    .iter()
+                    .any(|predicate| match predicate {
+                        Predicate::And { predicates } => predicates.contains(&ids),
+                        predicate => **predicate == ids,
+                    }),
+                "{case}: {:#?}",
+                plan.steps()
+            );
+        }
 
-        let served = Predicate::is_in("$id", id_list(&widest_served_list()));
-        let plan = executable_traversal(
-            g().n_with_label_where("User", Predicate::and(vec![served, indexed.clone()])),
+        // Edges choose the same way.
+        let edges = executable_traversal(
+            g().e_with_label_where(
+                "FOLLOWS",
+                Predicate::and(vec![ids.clone(), Predicate::eq("kind", "close")]),
+            ),
             context.clone(),
         );
-        assert_eq!(
-            point_read_ids(&plan).len(),
-            ElementIds::MAX_FILTER_POINT_READS,
-            "{indexed:?}"
+        let accesses = edge_accesses(&edges);
+        if drives {
+            assert_eq!(point_read_ids(&edges), read, "{} IDs", listed.len());
+            assert_reads_no_set(&edges, &context);
+        } else {
+            assert!(point_read_ids(&edges).is_empty(), "{:#?}", edges.steps());
+            assert_eq!(accesses.equality_index_lookups, 1, "{:#?}", edges.steps());
+            assert_eq!(accesses.label_scans, 0, "{:#?}", edges.steps());
+        }
+
+        // With no index on another conjunct, every list point reads serve
+        // drives, the conjunct evaluated on each record read.
+        let unindexed = Predicate::eq("name", "a");
+        let plan = executable_traversal(
+            g().n_with_label_where("User", Predicate::and(vec![ids.clone(), unindexed])),
+            context.clone(),
         );
-        assert_reads_no_set(&plan, &context);
+        if listed.len() <= ElementIds::MAX_FILTER_POINT_READS {
+            assert_eq!(point_read_ids(&plan), read, "{} IDs", listed.len());
+            assert_reads_no_set(&plan, &context);
+        } else {
+            assert!(point_read_ids(&plan).is_empty(), "{:#?}", plan.steps());
+            assert_eq!(node_accesses(&plan, &context).label_scans, 1);
+        }
     }
 }
 
@@ -649,17 +712,20 @@ fn a_single_id_drives_before_a_unique_key_and_a_list_after_it() {
     assert_eq!(point_read_ids(&one), [5]);
     assert_eq!(equality_lookups(&one), 0, "{:#?}", one.steps());
 
-    // A list of IDs would read each; the unique key reads one record.
-    let ids = Predicate::is_in("$id", id_list(&widest_served_list()));
-    let many = executable_traversal(
-        g().n_with_label_where("User", Predicate::and(vec![ids.clone(), email])),
-        context.clone(),
-    );
-    assert!(point_read_ids(&many).len() <= 1, "{:#?}", many.steps());
-    assert_eq!(equality_lookups(&many), 1, "{:#?}", many.steps());
-    assert!(
-        filter_predicates(&many).contains(&&ids),
-        "{:#?}",
-        many.steps()
-    );
+    // A list of IDs, short or long, would read each; the unique key reads
+    // one record.
+    for listed in [vec![5, 9], widest_served_list()] {
+        let ids = Predicate::is_in("$id", id_list(&listed));
+        let many = executable_traversal(
+            g().n_with_label_where("User", Predicate::and(vec![ids.clone(), email.clone()])),
+            context.clone(),
+        );
+        assert!(point_read_ids(&many).len() <= 1, "{:#?}", many.steps());
+        assert_eq!(equality_lookups(&many), 1, "{:#?}", many.steps());
+        assert!(
+            filter_predicates(&many).contains(&&ids),
+            "{:#?}",
+            many.steps()
+        );
+    }
 }

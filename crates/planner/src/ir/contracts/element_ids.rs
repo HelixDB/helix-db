@@ -54,6 +54,27 @@ impl ElementIds {
     /// ```
     pub const MAX_FILTER_POINT_READS: usize = crate::cost::RECORD_BATCH_ROWS as usize;
 
+    /// Most IDs a DSL element-ID filter may list and still drive point reads
+    /// when a property index serves another of its conjuncts: the reads one
+    /// operator keeps in flight at once ([`crate::cost::MAX_PARALLEL_KV_READS`]).
+    ///
+    /// So few point reads cost about what the index's own read does, whatever
+    /// the index holds. A longer list may read far more records than a
+    /// selective index names (`$id IN [256 IDs] AND city == "X"` beside an
+    /// index holding three such users), so the index drives, with the ID test
+    /// as its residual.
+    ///
+    /// ```
+    /// use helix_planner::{cost, ir::ElementIds};
+    ///
+    /// assert_eq!(
+    ///     ElementIds::MAX_POINT_READS_BESIDE_INDEX,
+    ///     cost::MAX_PARALLEL_KV_READS.get()
+    /// );
+    /// assert!(ElementIds::MAX_POINT_READS_BESIDE_INDEX < ElementIds::MAX_FILTER_POINT_READS);
+    /// ```
+    pub const MAX_POINT_READS_BESIDE_INDEX: usize = crate::cost::MAX_PARALLEL_KV_READS.get();
+
     /// Build concrete element IDs, returning an error for duplicate IDs.
     pub fn new(ids: AtLeast<u64, 1>) -> Result<Self, ElementIdsError> {
         let mut seen = BTreeSet::new();

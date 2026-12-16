@@ -13,9 +13,11 @@
 //! element or an ID that never existed is not returned.
 //!
 //! Only a list of at most [`ir::ElementIds::MAX_FILTER_POINT_READS`] items
-//! (duplicates included) drives. A longer one may read far more than the label holds or an index
-//! on another conjunct names, so the filter keeps its scan or index plan,
-//! with the ID test in the residual.
+//! (duplicates included) drives. A longer one may read far more than the
+//! label holds or an index on another conjunct names, so the filter keeps
+//! its scan or index plan, with the ID test in the residual. A list of more
+//! than [`ir::ElementIds::MAX_POINT_READS_BESIDE_INDEX`] IDs also yields to
+//! an index serving another conjunct; the caller orders the rewrites.
 
 use std::collections::BTreeSet;
 
