@@ -17,7 +17,7 @@ mod unary;
 mod window;
 
 pub use path::{AccessPath, AccessSourceKind, EdgeAccessPath, NodeAccessPath};
-pub use pipeline::{AccessPipeline, StreamPipelineOp, StreamPipelineOpKind};
+pub use pipeline::{AccessPipeline, StreamPipelineOp, StreamPipelineOpKind, StreamRowEffect};
 pub use stream::AccessStream;
 pub use unary::{AccessDistinct, AccessFilter, AccessOrder, AccessWindow};
 pub use window::AccessWindowRange;
