@@ -35,8 +35,6 @@ pub(crate) use driver::publication_contract_tests::{
 };
 pub(crate) mod publication;
 pub(crate) mod seam;
-#[cfg(test)]
-pub(crate) use driver::StatusGate;
 pub(crate) use driver::{
     BulkBuildCommit, OfferedVectorBuild, PreparedVectorStep, PublicationBacklog, VectorBuildCache,
     VectorBuildReports, VectorCleanupResume, VectorIndexDriver, MAX_RETAINED_PUBLICATIONS,

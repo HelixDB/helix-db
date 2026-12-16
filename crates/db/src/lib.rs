@@ -3184,7 +3184,6 @@ impl HelixDB {
         // must not forget.
         let reports = &self.inner.vector_build_reports;
         let seen_before = reports.bulk_stage_sightings(operation_id);
-        #[cfg(test)]
         reports.before_status_records().await;
         let operation = match self.storage() {
             HelixStorage::Reader(reader) => {

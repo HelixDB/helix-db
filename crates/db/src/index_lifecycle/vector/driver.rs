@@ -91,8 +91,6 @@ use crate::transaction::Mutation;
 
 mod bulk;
 mod source_row;
-#[cfg(test)]
-pub(crate) use bulk::StatusGate;
 pub(crate) use bulk::{BulkBuildCommit, VectorBuildReports};
 
 /// Vector lifecycle driver sharing scope gates and the bounded SimHash owner.
@@ -1098,13 +1096,14 @@ impl VectorIndexDriver {
                 SearchIndexBackfillLimits::default().vector_build_cache_bytes(),
                 seam.clone(),
             )),
-            seam,
             bulk: bulk::BulkBuilds::new(
                 VectorBulkBuildTuning::disabled(),
                 0,
                 0,
                 crate::index_lifecycle::worker::IndexWorkerWakeHandle::default(),
+                seam.clone(),
             ),
+            seam,
             cleanup_resume: Mutex::default(),
         }
     }
@@ -1125,8 +1124,13 @@ impl VectorIndexDriver {
         write_buffer_bytes: u64,
         worker: crate::index_lifecycle::worker::IndexWorkerWakeHandle,
     ) -> Self {
-        self.bulk =
-            bulk::BulkBuilds::new(tuning, configured_memory_bytes, write_buffer_bytes, worker);
+        self.bulk = bulk::BulkBuilds::new(
+            tuning,
+            configured_memory_bytes,
+            write_buffer_bytes,
+            worker,
+            self.seam.clone(),
+        );
         self
     }
 
@@ -1189,7 +1193,7 @@ impl VectorIndexDriver {
     /// until the build is cancelled.
     #[cfg(test)]
     pub(crate) fn hold_bulk_linking_until_cancelled(&self) {
-        self.bulk.hold_linking_until_cancelled();
+        self.seam.hold_bulk_linking();
     }
 }
 
