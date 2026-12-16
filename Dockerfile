@@ -25,12 +25,15 @@ ARG HELIX_CARGO_FEATURES=""
 # Commit the server reports in its telemetry version. Release tags are applied
 # after the image is built, so the commit is what identifies a release.
 ARG HELIX_BUILD_COMMIT=""
+# Cargo profile of the server binary. Shipped images use `dist`; CI builds
+# pull-request images with `release`, which skips LTO to build faster.
+ARG HELIX_CARGO_PROFILE=dist
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/workspace/target \
-    cargo build --locked --profile dist --package server --bin server --features "${HELIX_CARGO_FEATURES}" \
-    && cp target/dist/server /tmp/helix-server \
+    cargo build --locked --profile "${HELIX_CARGO_PROFILE}" --package server --bin server --features "${HELIX_CARGO_FEATURES}" \
+    && cp "target/${HELIX_CARGO_PROFILE}/server" /tmp/helix-server \
     && readelf -l /tmp/helix-server \
         | grep -Eq '/(lib/ld-linux-aarch64\.so\.1|lib64/ld-linux-x86-64\.so\.2)' \
     && ! readelf -l /tmp/helix-server | grep -qi musl \
