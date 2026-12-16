@@ -1,0 +1,85 @@
+name: CodeQL
+
+# Advanced setup in place of code scanning's default setup, which cannot
+# filter by path and ran a 22-29 min Rust analysis on every PR. Rust runs on
+# pushes to main, weekly, and on PRs that change Rust code; the other
+# languages take about a minute each and run on every PR. Default setup must
+# be disabled for this workflow to upload results.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "37 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  languages:
+    name: Choose languages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      include: ${{ steps.choose.outputs.include }}
+    steps:
+      - name: Choose languages to analyze
+        id: choose
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Fail closed: Rust is analyzed unless the PR's complete file list
+          # (old and new names of renames) has no Rust input.
+          rust=true
+          if [[ "$EVENT_NAME" == pull_request ]] \
+            && files=$(gh api --paginate "repos/$REPOSITORY/pulls/$PULL_REQUEST/files" \
+              --jq '.[] | [.filename, .previous_filename // ""] | @tsv') \
+            && [[ "$(grep -c . <<<"$files")" == "$CHANGED_FILES" ]] \
+            && ! tr '\t' '\n' <<<"$files" | grep -qE \
+              '^(crates|bindings|sdks/rust|tools)/|^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.github/workflows/codeql\.yml)$'; then
+            rust=false
+          fi
+          include='{"language":"actions","build-mode":"none"},{"language":"go","build-mode":"autobuild"},{"language":"javascript-typescript","build-mode":"none"},{"language":"python","build-mode":"none"}'
+          if [[ "$rust" == true ]]; then
+            include+=',{"language":"rust","build-mode":"none"}'
+          fi
+          echo "include=[$include]" >> "$GITHUB_OUTPUT"
+          echo "Rust analysis: $rust"
+
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    needs: languages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.languages.outputs.include) }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+      - uses: github/codeql-action/analyze@v4
+        with:
+          # The category default setup used, so existing alerts carry over.
+          category: /language:${{ matrix.language }}
