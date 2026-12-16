@@ -488,6 +488,66 @@ async fn add_nodes(db: &HelixDB, label: &str, nodes: &[(&str, &str)]) -> Vec<u64
         .collect()
 }
 
+/// Creates one `TCITES` edge from `from` to `to` with body `alpha` per
+/// tenant, returning their IDs.
+async fn add_edges(db: &HelixDB, from: u64, to: u64, tenants: &[&str]) -> Vec<u64> {
+    let created = write(
+        db,
+        tenants
+            .iter()
+            .enumerate()
+            .fold(batch::write_batch(), |write, (rank, tenant)| {
+                write.var_as(
+                    &format!("e{rank}"),
+                    traversal::g().n(from).add_e(
+                        "TCITES",
+                        to,
+                        vec![
+                            ("body", value::PropertyInput::from("alpha")),
+                            ("tenant", value::PropertyInput::from(*tenant)),
+                        ],
+                    ),
+                )
+            })
+            .returning((0..tenants.len()).map(|rank| format!("e{rank}"))),
+    )
+    .await;
+    (0..tenants.len())
+        .map(|rank| created[format!("e{rank}")][0]["$id"].as_u64().unwrap())
+        .collect()
+}
+
+/// The count `counted` returns at `consistency`.
+async fn count_of(
+    db: &HelixDB,
+    counted: traversal::Traversal<traversal::Terminal>,
+    consistency: query::SearchConsistency,
+) -> serde_json::Value {
+    let request = query::QueryRequest::read(read(counted))
+        .with_search_consistency(consistency)
+        .unwrap();
+    db.query(request).await.unwrap()["hits"].clone()
+}
+
+/// The plan of `read` is one count over a text search's hits.
+async fn assert_text_search_count(db: &HelixDB, read: &batch::ReadBatch) {
+    let plan = plan(db, read).await;
+    let [step] = plan.steps() else {
+        panic!("expected one count step: {:#?}", plan.steps());
+    };
+    assert!(
+        matches!(
+            &step.op,
+            exec::ExecOp::Count { plan } if matches!(
+                plan.as_ref(),
+                exec::ExecCountPlan::NodeTextSearch(_) | exec::ExecCountPlan::EdgeTextSearch(_)
+            )
+        ),
+        "{:#?}",
+        plan.steps()
+    );
+}
+
 /// The IDs `hits` returns at `consistency`, in order, or its error.
 async fn hit_ids<S: traversal::TraversalState>(
     db: &HelixDB,
@@ -802,31 +862,7 @@ async fn eventual_edge_searches_drop_moved_and_deleted_edges() {
         .await
         .try_into()
         .unwrap();
-    let tenants = ["t0", "t0", "t0", "t0", "t1"];
-    let created = write(
-        &db,
-        tenants
-            .iter()
-            .enumerate()
-            .fold(batch::write_batch(), |write, (rank, tenant)| {
-                write.var_as(
-                    &format!("e{rank}"),
-                    traversal::g().n(from).add_e(
-                        "TCITES",
-                        to,
-                        vec![
-                            ("body", value::PropertyInput::from("alpha")),
-                            ("tenant", value::PropertyInput::from(*tenant)),
-                        ],
-                    ),
-                )
-            })
-            .returning((0..tenants.len()).map(|rank| format!("e{rank}"))),
-    )
-    .await;
-    let ids = (0..tenants.len())
-        .map(|rank| created[format!("e{rank}")][0]["$id"].as_u64().unwrap())
-        .collect::<Vec<_>>();
+    let ids = add_edges(&db, from, to, &["t0", "t0", "t0", "t0", "t1"]).await;
     publish(&db).await;
     write(
         &db,
@@ -879,6 +915,167 @@ async fn eventual_edge_searches_drop_moved_and_deleted_edges() {
             assert_eq!(
                 hit_ids(&db, search, consistency).await.unwrap(),
                 expected,
+                "{shape} {consistency:?}"
+            );
+        }
+    }
+    db.close().await.unwrap();
+}
+
+/// A count over a text search counts the search's hits, so an eventual
+/// count drops the elements moved to another tenant, deleted or stripped of
+/// the indexed property since publication, and fills `k` past them: it
+/// counts exactly the rows the same search returns, at both consistencies.
+#[tokio::test]
+async fn eventual_text_search_counts_drop_moved_deleted_and_unindexed_nodes() {
+    let db = open_queued(
+        "scoped-search-eventual-node-counts",
+        unpublished(),
+        [config::TextIndexDefinition::new_node("TDoc", "body")
+            .unwrap()
+            .with_tenant_property("tenant")
+            .unwrap()],
+        Some(config::SecondaryIndexDefinition::node_equality("TDoc", "tenant").unwrap()),
+    )
+    .await;
+    let mut nodes = vec![("alpha", "t0"); 6];
+    nodes.push(("alpha", "t1"));
+    let ids = add_nodes(&db, "TDoc", &nodes).await;
+    publish(&db).await;
+    write(
+        &db,
+        batch::write_batch()
+            .var_as(
+                "moved",
+                traversal::g().n(ids[0]).set_property("tenant", "t1"),
+            )
+            .var_as("deleted", traversal::g().n(ids[1]).drop())
+            .var_as(
+                "unindexed",
+                traversal::g().n(ids[2]).remove_property("body"),
+            ),
+    )
+    .await;
+
+    // The tenant lookup's index-wide search and the direct search.
+    let searches = |tenant: &str, k: usize| {
+        let [lookup, _, direct] = tenant_searches(tenant, k);
+        [lookup, direct]
+    };
+    for search in searches("t0", 3) {
+        assert_text_search_count(&db, &read(search.count())).await;
+    }
+    for consistency in [
+        query::SearchConsistency::Strong,
+        query::SearchConsistency::Eventual,
+    ] {
+        // The three changed nodes ranked first in `t0` as published; `k`
+        // below, at and above what remains.
+        for (k, expected) in [(2, &ids[3..5]), (3, &ids[3..6]), (50, &ids[3..6])] {
+            for (shape, search) in ["index-wide", "direct"].into_iter().zip(searches("t0", k)) {
+                assert_eq!(
+                    hit_ids(&db, search.clone(), consistency).await.unwrap(),
+                    expected,
+                    "{shape} {consistency:?} k={k}"
+                );
+                assert_eq!(
+                    count_of(&db, search.count(), consistency).await,
+                    serde_json::json!(expected.len()),
+                    "{shape} {consistency:?} k={k}"
+                );
+            }
+        }
+    }
+    // A strong count of `t1` overlays the queued move; an eventual one
+    // serves `t1` as published, without the moved node.
+    for (consistency, expected) in [
+        (query::SearchConsistency::Strong, 2),
+        (query::SearchConsistency::Eventual, 1),
+    ] {
+        for (shape, search) in ["index-wide", "direct"].into_iter().zip(searches("t1", 50)) {
+            assert_eq!(
+                count_of(&db, search.count(), consistency).await,
+                serde_json::json!(expected),
+                "{shape} {consistency:?}"
+            );
+        }
+    }
+    db.close().await.unwrap();
+}
+
+/// [`eventual_text_search_counts_drop_moved_deleted_and_unindexed_nodes`]
+/// for edges: an edge text-search count drops the edges moved to another
+/// tenant, deleted or stripped of the indexed property, and fills `k`.
+#[tokio::test]
+async fn eventual_text_search_counts_drop_moved_deleted_and_unindexed_edges() {
+    let db = open_queued(
+        "scoped-search-eventual-edge-counts",
+        unpublished(),
+        [config::TextIndexDefinition::new_edge("TCITES", "body")
+            .unwrap()
+            .with_tenant_property("tenant")
+            .unwrap()],
+        Some(config::SecondaryIndexDefinition::edge_equality("TCITES", "tenant").unwrap()),
+    )
+    .await;
+    let [from, to] = add_nodes(&db, "Paper", &[("", "t0"), ("", "t0")])
+        .await
+        .try_into()
+        .unwrap();
+    let ids = add_edges(&db, from, to, &["t0", "t0", "t0", "t0", "t0", "t0", "t1"]).await;
+    publish(&db).await;
+    write(
+        &db,
+        batch::write_batch()
+            .var_as(
+                "moved",
+                traversal::g().e(ids[0]).set_property("tenant", "t1"),
+            )
+            .var_as("deleted", traversal::g().e(ids[1]).drop())
+            .var_as(
+                "unindexed",
+                traversal::g().e(ids[2]).remove_property("body"),
+            ),
+    )
+    .await;
+
+    // The tenant lookup's and the label scan's index-wide searches and the
+    // direct search.
+    let searches = |tenant: &str, k: usize| {
+        let [lookup, label, _, direct] = edge_searches(tenant, k);
+        [lookup, label, direct]
+    };
+    let shapes = ["lookup", "label", "direct"];
+    for search in searches("t0", 3) {
+        assert_text_search_count(&db, &read(search.count())).await;
+    }
+    for consistency in [
+        query::SearchConsistency::Strong,
+        query::SearchConsistency::Eventual,
+    ] {
+        for (k, expected) in [(2, &ids[3..5]), (3, &ids[3..6]), (50, &ids[3..6])] {
+            for (shape, search) in shapes.into_iter().zip(searches("t0", k)) {
+                assert_eq!(
+                    hit_ids(&db, search.clone(), consistency).await.unwrap(),
+                    expected,
+                    "{shape} {consistency:?} k={k}"
+                );
+                assert_eq!(
+                    count_of(&db, search.count(), consistency).await,
+                    serde_json::json!(expected.len()),
+                    "{shape} {consistency:?} k={k}"
+                );
+            }
+        }
+    }
+    for (consistency, expected) in [
+        (query::SearchConsistency::Strong, 2),
+        (query::SearchConsistency::Eventual, 1),
+    ] {
+        for (shape, search) in shapes.into_iter().zip(searches("t1", 50)) {
+            assert_eq!(
+                count_of(&db, search.count(), consistency).await,
+                serde_json::json!(expected),
                 "{shape} {consistency:?}"
             );
         }
