@@ -1745,15 +1745,16 @@ mod tests {
                 ..
             }
         ));
-        let hits =
-            VectorIndex::<vector::distance::Cosine>::from_generation(&generation, Arc::default())
-                .search(
-                    &db,
-                    &[1.0, 0.0, 0.0],
-                    &SearchParams::new(3).expect("search limit validates"),
-                )
-                .await
-                .expect("unfiltered search remains available");
+        let hits = vector::test_support::TestVectorIndex::<vector::distance::Cosine>::new(
+            generation.clone(),
+        )
+        .search(
+            &db,
+            &[1.0, 0.0, 0.0],
+            &SearchParams::new(3).expect("search limit validates"),
+        )
+        .await
+        .expect("unfiltered search remains available");
         assert_eq!(hits.len(), 3);
     }
 

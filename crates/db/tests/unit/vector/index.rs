@@ -386,7 +386,14 @@ async fn run_ddl_contracts(db: &Db) {
 
 /// Verifies typed item reads, cache behavior, corruption rejection, and cleanup.
 async fn run_row_contracts(db: &Db) {
-    let index = test_support::index::<Cosine>("production-vector-index-rows", 3);
+    let index = test_support::TestVectorIndex::<Cosine>::new(test_support::configured::<Cosine>(
+        test_support::handle::<Cosine>(
+            "production-vector-index-rows",
+            DataScope::LegacyUnscoped,
+            3,
+        ),
+        |definition| definition.with_m(4)?.with_m0(8)?.with_ef_construction(16),
+    ));
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
         .stage_create(
@@ -797,7 +804,10 @@ async fn run_additional_metric_contract<D>(db: &Db, physical_name: &str)
 where
     D: Distance + 'static,
 {
-    let index = test_support::index::<D>(physical_name, 3);
+    let index = test_support::TestVectorIndex::<D>::new(test_support::configured::<D>(
+        test_support::handle::<D>(physical_name, DataScope::LegacyUnscoped, 3),
+        |definition| definition.with_m(2)?.with_m0(2)?.with_ef_construction(8),
+    ));
     let config = VectorIndexConfig::new(index.name(), "embedding", 3)
         .with_m(2)
         .with_m0(2)

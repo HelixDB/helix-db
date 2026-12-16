@@ -38,11 +38,11 @@ fn definition(metric: VectorDistanceMetric) -> ValidatedVectorIndexDefinition {
     definition
 }
 
-async fn create_index<D: Distance>(name: &str) -> (Db, VectorIndex<D>) {
+async fn create_index<D: Distance>(name: &str) -> (Db, test_support::TestVectorIndex<D>) {
     let db = Db::open(name, Arc::new(InMemory::new()))
         .await
         .expect("magnitude fixture database opens");
-    let index = test_support::index::<D>(format!("{name}-index"), DIMENSION);
+    let index = test_support::searchable_index::<D>(format!("{name}-index"), DIMENSION);
     let transaction = db
         .begin(IsolationLevel::Snapshot)
         .expect("magnitude fixture create transaction opens");

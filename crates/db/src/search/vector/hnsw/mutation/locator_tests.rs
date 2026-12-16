@@ -181,7 +181,7 @@ fn random_layer(rng: &mut StdRng) -> u16 {
 }
 
 /// Opens a database holding one empty generation namespace of small degree.
-async fn create<D: Distance>(name: &str) -> (slatedb::Db, VectorIndex<D>) {
+async fn create<D: Distance>(name: &str) -> (slatedb::Db, test_support::TestVectorIndex<D>) {
     // Every operation commits, and each commit waits for the next WAL flush;
     // a short interval keeps the runs from waiting out 100 ms per operation.
     let db = slatedb::Db::builder(name, Arc::new(InMemory::new()))
@@ -203,10 +203,10 @@ async fn create<D: Distance>(name: &str) -> (slatedb::Db, VectorIndex<D>) {
         VectorDimension::try_new(2).unwrap(),
     )
     .unwrap();
-    let index = VectorIndex::<D>::from_generation(
-        &ValidatedVectorGenerationHandle::create_current::<D>(identity).unwrap(),
-        Arc::default(),
-    );
+    let index = test_support::TestVectorIndex::<D>::new(test_support::configured::<D>(
+        ValidatedVectorGenerationHandle::create_current::<D>(identity).unwrap(),
+        |definition| definition.with_m(2)?.with_m0(4)?.with_ef_construction(16),
+    ));
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
         .stage_create(
@@ -258,7 +258,7 @@ async fn build<D: Distance>(
 /// that a search over it succeeds.
 async fn check<D: Distance>(
     db: &slatedb::Db,
-    index: &VectorIndex<D>,
+    index: &test_support::TestVectorIndex<D>,
     points: &BTreeMap<NodeId, [f32; 2]>,
     rng: &mut StdRng,
     context: &str,

@@ -175,7 +175,7 @@ async fn create<D: Distance>(
     name: &str,
     ordinal: u64,
     dimension: usize,
-) -> VectorIndex<D> {
+) -> test_support::TestVectorIndex<D> {
     let identity = VectorGenerationIdentity::try_new(
         DataScope::LegacyUnscoped,
         7 + ordinal,
@@ -187,10 +187,10 @@ async fn create<D: Distance>(
         VectorDimension::try_new(dimension).unwrap(),
     )
     .unwrap();
-    let index = VectorIndex::<D>::from_generation(
-        &ValidatedVectorGenerationHandle::create_current::<D>(identity).unwrap(),
-        Arc::default(),
-    );
+    let index = test_support::TestVectorIndex::<D>::new(test_support::configured::<D>(
+        ValidatedVectorGenerationHandle::create_current::<D>(identity).unwrap(),
+        |definition| definition.with_m(4)?.with_m0(8)?.with_ef_construction(24),
+    ));
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
         .stage_create(
@@ -289,7 +289,7 @@ fn hex(digest: Sha256) -> String {
 
 /// One namespace of a workload, driven by its own seeded operations.
 struct Namespace<D: Distance> {
-    index: VectorIndex<D>,
+    index: test_support::TestVectorIndex<D>,
     rng: StdRng,
     queries: Vec<Vec<f32>>,
     live: BTreeMap<NodeId, (Vec<f32>, u16)>,

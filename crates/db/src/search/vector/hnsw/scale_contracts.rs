@@ -15,7 +15,7 @@ use std::time::Instant;
 use slatedb::object_store::memory::InMemory;
 use slatedb::IsolationLevel;
 
-use super::{scale_result_id, VectorIndex};
+use super::scale_result_id;
 use crate::encoding::v2::keys::indexes::vector::{
     order_code_from_simhash_bits, VectorIndexMetadataKey, VectorItemKey, VectorKey,
     VectorLayer0NeighborsKey,
@@ -95,14 +95,33 @@ fn exact_neighbors(query: [f32; DIMENSION], entity_count: u64) -> Vec<u64> {
 }
 
 /// Seeds current-format rows without measuring graph construction time.
-async fn seed_scale_index(entity_count: u64) -> (std::sync::Arc<slatedb::Db>, VectorIndex<Cosine>) {
+async fn seed_scale_index(
+    entity_count: u64,
+) -> (
+    std::sync::Arc<slatedb::Db>,
+    crate::search::vector::test_support::TestVectorIndex<Cosine>,
+) {
     let physical_name = format!("vector-scale-{entity_count}");
     let db = std::sync::Arc::new(
         slatedb::Db::open(physical_name.as_str(), std::sync::Arc::new(InMemory::new()))
             .await
             .expect("scale database opens"),
     );
-    let index = crate::search::vector::test_support::index::<Cosine>(&physical_name, DIMENSION);
+    let index = crate::search::vector::test_support::TestVectorIndex::<Cosine>::new(
+        crate::search::vector::test_support::configured::<Cosine>(
+            crate::search::vector::test_support::handle::<Cosine>(
+                &physical_name,
+                crate::encoding::keys::scope::DataScope::LegacyUnscoped,
+                DIMENSION,
+            ),
+            |definition| {
+                definition
+                    .with_m(32)?
+                    .with_m0(64)?
+                    .with_ef_construction(200)
+            },
+        ),
+    );
     let config = VectorIndexConfig::new(&physical_name, "embedding", DIMENSION)
         .with_m(32)
         .with_m0(64)

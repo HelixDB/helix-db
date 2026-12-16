@@ -1121,28 +1121,6 @@ where
         }
     }
 
-    /// Searches after reading the metadata row itself.
-    ///
-    /// Only the row's own state is checked, so this serves tests and benches
-    /// that have no descriptor to prove the row against. Request execution
-    /// uses [`Self::run_proven`].
-    #[cfg(any(test, feature = "bench-internals"))]
-    pub(crate) async fn run(
-        &mut self,
-        query: &[f32],
-        params: &SearchParams,
-    ) -> Result<Vec<SearchResult>, HelixDbError> {
-        let metadata = self
-            .index
-            .get_metadata(self.read)
-            .await?
-            .ok_or_else(|| HelixDbError::IndexNotFound(self.index.name().to_string()))?;
-        let query_vector = validated_query::<D>(query, metadata.config.dimension)?;
-        let state = metadata.validated_state()?;
-        self.traverse(&metadata.config, state, &query_vector, query, params)
-            .await
-    }
-
     /// Searches an index whose metadata the caller opened through this
     /// session's read view, so the row is not read a second time.
     pub(crate) async fn run_proven(

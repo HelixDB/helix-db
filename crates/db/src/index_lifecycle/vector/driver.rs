@@ -6161,10 +6161,8 @@ mod tests {
             vector::distance::Euclidean,
         >(&active_handle, *physical_index_id)
         .expect("active physical generation validates");
-        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
-            &generation,
-            Arc::default(),
-        );
+        let index =
+            vector::test_support::TestVectorIndex::<vector::distance::Euclidean>::new(generation);
         let params = SearchParams::new(VECTORS.len())
             .unwrap()
             .with_ef(VECTORS.len())

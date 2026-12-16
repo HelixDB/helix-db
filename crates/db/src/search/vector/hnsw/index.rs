@@ -1056,39 +1056,6 @@ impl<D: Distance> VectorIndex<D> {
             .run_proven(metadata, query, params)
             .await
     }
-
-    /// Searches after reading the metadata row itself.
-    ///
-    /// Tests and benches use this where there is no descriptor to prove the
-    /// row against; a missing row is `IndexNotFound`.
-    #[cfg(any(test, feature = "bench-internals"))]
-    pub async fn search(
-        &self,
-        txn: &(impl DbReadOps + Send + Sync),
-        query: &[f32],
-        params: &SearchParams,
-    ) -> Result<Vec<SearchResult>, HelixDbError> {
-        SearchSession::new(self, txn, SearchObserver::disabled())
-            .run(query, params)
-            .await
-    }
-
-    /// Runs the same traversal while collecting crate-internal diagnostics.
-    #[cfg(test)]
-    pub(crate) async fn search_with_stats(
-        &self,
-        txn: &(impl DbReadOps + Send + Sync),
-        query: &[f32],
-        params: &SearchParams,
-    ) -> Result<(Vec<SearchResult>, crate::search::vector::SearchStats), HelixDbError> {
-        let mut stats = crate::search::vector::SearchStats::default();
-        let results = {
-            SearchSession::new(self, txn, SearchObserver::collecting(&mut stats))
-                .run(query, params)
-                .await?
-        };
-        Ok((results, stats))
-    }
 }
 
 /// Projects the current raw result identity for the cross-revision scale fixture.
@@ -1127,8 +1094,8 @@ mod tests {
     async fn create_test_vector_index(
         db: &Arc<slatedb::Db>,
         index_name: &str,
-    ) -> VectorIndex<Cosine> {
-        let index = test_support::index::<Cosine>(index_name, 2);
+    ) -> test_support::TestVectorIndex<Cosine> {
+        let index = test_support::searchable_index::<Cosine>(index_name, 2);
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index
             .stage_create(
@@ -1622,7 +1589,8 @@ mod tests {
     #[tokio::test]
     async fn test_public_index_lifecycle_covers_errors_search_stats_and_drop() {
         let db = test_inner_db("public_vector_index_lifecycle").await;
-        let index = test_support::index::<Cosine>("public_vector_index_lifecycle_idx", 2);
+        let index =
+            test_support::searchable_index::<Cosine>("public_vector_index_lifecycle_idx", 2);
         let params = SearchParams::new(3).unwrap().with_ef(8).unwrap();
 
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -1828,10 +1796,21 @@ mod tests {
     #[tokio::test]
     async fn test_phase0_public_result_and_io_baseline() {
         let db = test_inner_db("phase0_public_result_and_io_baseline").await;
-        let index = test_support::index::<Cosine>("phase0_public_result_and_io_baseline_idx", 2)
-            .with_scripted_layers(vec![0, 1, 2, 0])
-            .unwrap()
-            .with_search_seed(0x5EED);
+        let index =
+            test_support::TestVectorIndex::<Cosine>::new(test_support::configured::<Cosine>(
+                test_support::handle::<Cosine>(
+                    "phase0_public_result_and_io_baseline_idx",
+                    crate::encoding::keys::scope::DataScope::LegacyUnscoped,
+                    2,
+                ),
+                |definition| definition.with_m(4)?.with_m0(8)?.with_ef_construction(16),
+            ))
+            .map(|index| {
+                index
+                    .with_scripted_layers(vec![0, 1, 2, 0])
+                    .unwrap()
+                    .with_search_seed(0x5EED)
+            });
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index
             .stage_create(
@@ -1924,7 +1903,22 @@ mod tests {
     #[tokio::test]
     async fn test_layer0_search_modes_cover_sampling_filtering_and_adaptive_bypass() {
         let db = test_inner_db("layer0_search_modes").await;
-        let index = test_support::index::<Cosine>("layer0_search_modes_idx", 2);
+        let index =
+            test_support::TestVectorIndex::<Cosine>::new(test_support::configured::<Cosine>(
+                test_support::handle::<Cosine>(
+                    "layer0_search_modes_idx",
+                    crate::encoding::keys::scope::DataScope::LegacyUnscoped,
+                    2,
+                ),
+                |definition| {
+                    definition
+                        .with_m(8)?
+                        .with_m0(16)?
+                        .with_ef_construction(32)?
+                        .with_simhash_threshold(0)?
+                        .with_sampling_ratio(0.5)
+                },
+            ));
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index
             .stage_create(
@@ -2077,7 +2071,19 @@ mod tests {
     #[tokio::test]
     async fn non_angular_metric_disables_filter_and_sampling_phases() {
         let db = test_inner_db("euclidean_filter_policy_disabled").await;
-        let index = test_support::index::<Euclidean>("euclidean_filter_policy_disabled_idx", 2);
+        let index =
+            test_support::TestVectorIndex::<Euclidean>::new(test_support::configured::<Euclidean>(
+                test_support::handle::<Euclidean>(
+                    "euclidean_filter_policy_disabled_idx",
+                    crate::encoding::keys::scope::DataScope::LegacyUnscoped,
+                    2,
+                ),
+                |definition| {
+                    definition
+                        .with_simhash_threshold(64)?
+                        .with_sampling_ratio(0.5)
+                },
+            ));
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index
             .stage_create(
@@ -2473,8 +2479,11 @@ mod tests {
         let db = test_inner_db("known_fresh_insert_adds_new_vector").await;
         let index = create_test_vector_index(&db, "known_fresh_insert_adds_new_vector_idx")
             .await
-            .with_scripted_layers(vec![0])
-            .expect("known-fresh contract uses one deterministic layer");
+            .map(|index| {
+                index
+                    .with_scripted_layers(vec![0])
+                    .expect("known-fresh contract uses one deterministic layer")
+            });
 
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         test_support::insert_fresh(
@@ -2536,9 +2545,15 @@ mod tests {
                     let name = format!(
                         "upsert-entry-reconnect-{first_layer}-{fallback_layer}-{replacement_layer}"
                     );
-                    let index = test_support::index::<Cosine>(&name, 2)
-                        .with_scripted_layers(vec![first_layer, fallback_layer, replacement_layer])
-                        .unwrap();
+                    let index = test_support::searchable_index::<Cosine>(&name, 2).map(|index| {
+                        index
+                            .with_scripted_layers(vec![
+                                first_layer,
+                                fallback_layer,
+                                replacement_layer,
+                            ])
+                            .unwrap()
+                    });
                     let create = db.begin(IsolationLevel::Snapshot).unwrap();
                     index
                         .stage_create(

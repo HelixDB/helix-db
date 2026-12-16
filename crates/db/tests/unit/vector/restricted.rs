@@ -153,7 +153,7 @@ async fn seed_index(
     name: &str,
     entity_count: u64,
     dimension: usize,
-) -> (Arc<slatedb::Db>, VectorIndex<Cosine>) {
+) -> (Arc<slatedb::Db>, test_support::TestVectorIndex<Cosine>) {
     seed_index_on_store(name, entity_count, dimension, Arc::new(InMemory::new())).await
 }
 
@@ -162,10 +162,10 @@ async fn seed_index_on_store(
     entity_count: u64,
     dimension: usize,
     object_store: Arc<dyn ObjectStore>,
-) -> (Arc<slatedb::Db>, VectorIndex<Cosine>) {
+) -> (Arc<slatedb::Db>, test_support::TestVectorIndex<Cosine>) {
     let db = Arc::new(slatedb::Db::open(name, object_store).await.unwrap());
-    let index = crate::search::vector::test_support::index::<Cosine>(name, dimension)
-        .with_simhash_directory();
+    let index = test_support::searchable_index::<Cosine>(name, dimension)
+        .map(VectorIndex::with_simhash_directory);
     let simhash = SimHashCache::try_new_scoped_in(
         index.id(),
         dimension,
@@ -234,14 +234,14 @@ async fn seed_empty_graph_directory(
     name: &str,
     entity_count: u64,
     dimension: usize,
-) -> (Arc<slatedb::Db>, VectorIndex<Cosine>) {
+) -> (Arc<slatedb::Db>, test_support::TestVectorIndex<Cosine>) {
     let db = Arc::new(
         slatedb::Db::open(name, Arc::new(InMemory::new()))
             .await
             .unwrap(),
     );
-    let index = crate::search::vector::test_support::index::<Cosine>(name, dimension)
-        .with_simhash_directory();
+    let index = test_support::searchable_index::<Cosine>(name, dimension)
+        .map(VectorIndex::with_simhash_directory);
     let simhash = SimHashCache::try_new_scoped_in(
         index.id(),
         dimension,
@@ -310,13 +310,13 @@ async fn seed_filtered_graph<D: Distance>(
     name: &str,
     entry_point: NodeId,
     rows: &[(NodeId, Vec<f32>, Vec<NodeId>)],
-) -> (Arc<slatedb::Db>, VectorIndex<D>) {
+) -> (Arc<slatedb::Db>, test_support::TestVectorIndex<D>) {
     let db = Arc::new(
         slatedb::Db::open(name, Arc::new(InMemory::new()))
             .await
             .unwrap(),
     );
-    let index = crate::search::vector::test_support::index::<D>(name, 2);
+    let index = test_support::searchable_index::<D>(name, 2);
     let simhash = SimHashCache::try_new_scoped_in(
         index.id(),
         2,
@@ -367,7 +367,7 @@ async fn seed_filtered_graph<D: Distance>(
 
 async fn seed_three_edge_filtered_gulf<D: Distance>(
     name: &str,
-) -> (Arc<slatedb::Db>, VectorIndex<D>) {
+) -> (Arc<slatedb::Db>, test_support::TestVectorIndex<D>) {
     seed_filtered_graph::<D>(
         name,
         1,
@@ -383,7 +383,7 @@ async fn seed_three_edge_filtered_gulf<D: Distance>(
 
 /// Runs the production filtered walk over `allowed`, bypassing exact admission.
 async fn filtered_search<D: Distance>(
-    index: &VectorIndex<D>,
+    index: &test_support::TestVectorIndex<D>,
     read: &(impl DbReadOps + Send + Sync),
     query: &[f32],
     params: &SearchParams,
@@ -691,18 +691,13 @@ fn bitmap_candidates_match_id_candidates_and_their_limit() {
     assert_eq!(over_limit.to_string(), id_error.to_string());
 }
 
+/// The result cap is checked once the metadata row is proven and before any
+/// graph or vector row is read. A request checks it before it loads the
+/// index's record (pinned in the interpreter's search access tests).
 #[tokio::test]
-async fn oversized_result_count_rejects_before_index_metadata_io() {
-    let db = Arc::new(
-        slatedb::Db::open(
-            "restricted-result-count-short-circuit",
-            Arc::new(InMemory::new()),
-        )
-        .await
-        .unwrap(),
-    );
+async fn oversized_result_count_rejects_before_any_graph_read() {
+    let (db, index) = seed_index("restricted-result-count-short-circuit", 4, 2).await;
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let index = crate::search::vector::test_support::index::<Cosine>("missing-index", 2);
     let candidates =
         RestrictedVectorCandidates::from_ids(1..=MAX_RESTRICTED_RESULT_COUNT as u64 + 1).unwrap();
     let error = index
@@ -713,7 +708,7 @@ async fn oversized_result_count_rejects_before_index_metadata_io() {
             &candidates,
         )
         .await
-        .expect_err("oversized result count fails before missing metadata is read");
+        .expect_err("oversized result count fails before the graph is read");
 
     assert_eq!(
         error.to_string(),
@@ -721,15 +716,12 @@ async fn oversized_result_count_rejects_before_index_metadata_io() {
     );
 }
 
+/// Empty candidates answer with no results once the metadata row is proven,
+/// without reading a graph or vector row or computing a distance.
 #[tokio::test]
-async fn empty_candidates_short_circuit_before_index_metadata_io() {
-    let db = Arc::new(
-        slatedb::Db::open("restricted-empty-short-circuit", Arc::new(InMemory::new()))
-            .await
-            .unwrap(),
-    );
+async fn empty_candidates_short_circuit_before_any_graph_read() {
+    let (db, index) = seed_index("restricted-empty-short-circuit", 4, 2).await;
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let index = crate::search::vector::test_support::index::<Cosine>("missing-index", 2);
     let candidates = RestrictedVectorCandidates::from_ids([]).unwrap();
     let (results, stats) = index
         .search_restricted_with_stats(
@@ -763,7 +755,7 @@ async fn assert_exact_metric<D: Distance>(name: &str) {
             .await
             .unwrap(),
     );
-    let index = crate::search::vector::test_support::index::<D>(name, 2);
+    let index = test_support::searchable_index::<D>(name, 2);
     let simhash = SimHashCache::try_new_scoped_in(
         index.id(),
         2,
@@ -1022,7 +1014,7 @@ async fn wide_payload_sized_exact_scans_fetch_within_the_byte_budget() {
             .await
             .unwrap(),
     );
-    let index = crate::search::vector::test_support::index::<Cosine>(NAME, DIMENSION);
+    let index = test_support::searchable_index::<Cosine>(NAME, DIMENSION);
     for first in (1..=entity_count).step_by(64) {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         for entity_id in first..=entity_count.min(first + 63) {
@@ -2382,7 +2374,7 @@ async fn full_batch_exact_scan_and_entry_point_validation() {
         .unwrap(),
     );
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let index = crate::search::vector::test_support::index::<Cosine>("missing-index", 2);
+    let index = test_support::searchable_index::<Cosine>("missing-index", 2);
     let present_candidates = RestrictedVectorCandidates::from_ids([1]).unwrap();
     assert!(matches!(
         index
@@ -2395,10 +2387,8 @@ async fn full_batch_exact_scan_and_entry_point_validation() {
             .await,
         Err(HelixDbError::IndexNotFound(_))
     ));
-    let empty_index = crate::search::vector::test_support::index::<Cosine>(
-        "restricted-production-empty-index",
-        2,
-    );
+    let empty_index =
+        test_support::searchable_index::<Cosine>("restricted-production-empty-index", 2);
     let empty_txn = db.begin(IsolationLevel::Snapshot).unwrap();
     empty_index
         .stage_create(
@@ -2535,7 +2525,7 @@ fn gcd(mut left: u64, mut right: u64) -> u64 {
 
 #[cfg(test)]
 async fn benchmark_exact_scan(
-    index: &VectorIndex<Cosine>,
+    index: &test_support::TestVectorIndex<Cosine>,
     txn: &slatedb::DbTransaction,
     query: &[f32],
     dimension: usize,
@@ -2618,13 +2608,15 @@ async fn restricted_search_scale_gate_reports_accuracy_latency_and_io() {
                     );
                     object_store.reset();
                     let cold_txn = db.begin(IsolationLevel::Snapshot).unwrap();
+                    let metadata = index.open(&cold_txn).await.unwrap();
                     index
-                        .search_restricted_with_beam_multiplier(
+                        .search_restricted_proven_with_beam_percent(
                             &cold_txn,
+                            &metadata,
                             &first_query,
                             &params,
                             &allowed,
-                            beam_multiplier,
+                            beam_multiplier * FILTERED_BEAM_PERCENT_DENOMINATOR,
                         )
                         .await
                         .unwrap();
@@ -2633,13 +2625,15 @@ async fn restricted_search_scale_gate_reports_accuracy_latency_and_io() {
 
                     object_store.reset();
                     let warm_txn = db.begin(IsolationLevel::Snapshot).unwrap();
+                    let metadata = index.open(&warm_txn).await.unwrap();
                     index
-                        .search_restricted_with_beam_multiplier(
+                        .search_restricted_proven_with_beam_percent(
                             &warm_txn,
+                            &metadata,
                             &first_query,
                             &params,
                             &allowed,
-                            beam_multiplier,
+                            beam_multiplier * FILTERED_BEAM_PERCENT_DENOMINATOR,
                         )
                         .await
                         .unwrap();
@@ -2683,13 +2677,15 @@ async fn restricted_search_scale_gate_reports_accuracy_latency_and_io() {
                         exact_latencies.push(exact_started.elapsed());
 
                         let filtered_started = Instant::now();
+                        let metadata = index.open(&txn).await.unwrap();
                         let (results, stats) = index
-                            .search_restricted_with_beam_multiplier(
+                            .search_restricted_proven_with_beam_percent(
                                 &txn,
+                                &metadata,
                                 &query,
                                 &params,
                                 &allowed,
-                                beam_multiplier,
+                                beam_multiplier * FILTERED_BEAM_PERCENT_DENOMINATOR,
                             )
                             .await
                             .unwrap();
@@ -2863,10 +2859,8 @@ async fn simhash_directory_keeps_unfiltered_search_regression_below_three_percen
     const DIMENSION: usize = 128;
     let (db, directory_index) =
         seed_index("restricted-unfiltered-regression", entity_count, DIMENSION).await;
-    let legacy_index = crate::search::vector::test_support::index::<Cosine>(
-        "restricted-unfiltered-regression",
-        DIMENSION,
-    );
+    let legacy_index =
+        test_support::searchable_index::<Cosine>("restricted-unfiltered-regression", DIMENSION);
     let params = SearchParams::new(10).unwrap().with_ef(96).unwrap();
     let warm_query = vector_for(1, entity_count, DIMENSION);
     let warm_txn = db.begin(IsolationLevel::Snapshot).unwrap();

@@ -595,6 +595,28 @@ pub(crate) mod test_support {
                 .expect("test distance has current semantics")
         }
     }
+
+    /// Gives `handle` the definition of a test that stores HNSW settings
+    /// other than the defaults, so its metadata row is proven against them.
+    pub(crate) fn with_definition(
+        handle: ValidatedVectorGenerationHandle,
+        definition: ValidatedVectorIndexDefinition,
+    ) -> ValidatedVectorGenerationHandle {
+        assert_eq!(
+            definition.dimension() as usize,
+            handle.dimension().get(),
+            "a test definition keeps its generation's dimension"
+        );
+        assert_eq!(
+            definition.metric(),
+            handle.metric,
+            "a test definition keeps its generation's metric"
+        );
+        ValidatedVectorGenerationHandle {
+            definition,
+            ..handle
+        }
+    }
 }
 
 #[cfg(test)]

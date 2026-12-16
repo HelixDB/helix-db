@@ -746,15 +746,14 @@ async fn assert_vector_search<D: crate::search::vector::Distance>(
         physical_id,
     )
     .expect("active vector generation validates");
-    let hits =
-        crate::search::vector::VectorIndex::<D>::from_generation(&generation, Arc::default())
-            .search(
-                db.inner_db().as_ref(),
-                query,
-                &crate::search::vector::SearchParams::new(1).expect("one result is valid"),
-            )
-            .await
-            .expect("adopted vector searches");
+    let hits = crate::search::vector::test_support::TestVectorIndex::<D>::new(generation)
+        .search(
+            db.inner_db().as_ref(),
+            query,
+            &crate::search::vector::SearchParams::new(1).expect("one result is valid"),
+        )
+        .await
+        .expect("adopted vector searches");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].entity_id(), expected_entity_id);
 }

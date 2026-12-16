@@ -28,7 +28,8 @@ use crate::search::vector::{
     benchmark_telemetry_snapshot, record_benchmark_cache_stats, reset_benchmark_telemetry, Item,
     MeasuredVectorTransaction, SearchParams, SearchResult, ValidatedVectorGenerationHandle,
     VectorBuildSession, VectorDimension, VectorDistanceMetric, VectorGenerationIdentity,
-    VectorIndex, VectorIndexConfig, VectorMutationBenchmarkTelemetry, VectorWriteRecorder,
+    VectorIndex, VectorIndexConfig, VectorMetadataOpen, VectorMutationBenchmarkTelemetry,
+    VectorWriteRecorder,
 };
 
 const PHYSICAL_NAME: &str = "vector-batch-insert-benchmark";
@@ -434,11 +435,18 @@ impl VectorBatchBenchmarkFixture {
         let parameters = SearchParams::new(k)
             .and_then(|parameters| parameters.with_ef(final_count.max(k)))
             .map_err(|error| HelixDbError::Config(error.to_string()))?;
+        // The row is opened and proven the way request execution does it,
+        // so recall is measured on the production search path.
+        let VectorMetadataOpen::Proven(metadata) = self.generation.open(&transaction).await? else {
+            return Err(HelixDbError::InvariantViolation(
+                "vector batch benchmark metadata is not its generation's row".to_string(),
+            ));
+        };
         let (approximate, exact) = with_distance!(
             self.case.metric,
             D => (
                 VectorIndex::<D>::from_generation(&self.generation, Arc::default())
-                    .search(&transaction, query, &parameters)
+                    .search_proven(&transaction, &metadata, query, &parameters)
                     .await?,
                 exact_ids::<D>(&self.final_vectors, query, k),
             )

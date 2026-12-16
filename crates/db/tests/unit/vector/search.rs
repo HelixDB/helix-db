@@ -98,19 +98,24 @@ async fn session_contracts() {
     )
     .await
     .unwrap();
-    let missing =
-        crate::search::vector::test_support::index::<Cosine>("production-vector-search-missing", 3);
+    let missing = test_support::searchable_index::<Cosine>("production-vector-search-missing", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let mut session = SearchSession::new(&missing, &txn, SearchObserver::disabled());
     assert!(matches!(
-        session
-            .run(&[1.0, 0.0, 0.0], &SearchParams::new(1).unwrap())
+        missing
+            .search(&txn, &[1.0, 0.0, 0.0], &SearchParams::new(1).unwrap())
             .await,
         Err(HelixDbError::IndexNotFound(_))
     ));
     txn.rollback();
 
-    let index = test_support::index::<Cosine>("production-vector-search-contract-index", 3);
+    let index = test_support::TestVectorIndex::<Cosine>::new(test_support::configured::<Cosine>(
+        test_support::handle::<Cosine>(
+            "production-vector-search-contract-index",
+            crate::encoding::keys::scope::DataScope::LegacyUnscoped,
+            3,
+        ),
+        |definition| definition.with_m(4)?.with_m0(16)?.with_ef_construction(16),
+    ));
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
         .stage_create(
@@ -125,10 +130,11 @@ async fn session_contracts() {
     txn.commit().await.unwrap();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+    let proven = index.open(&txn).await.unwrap();
     let mut session = SearchSession::new(&index, &txn, SearchObserver::disabled());
     assert!(matches!(
         session
-            .run(&[1.0, 0.0], &SearchParams::new(1).unwrap())
+            .run_proven(&proven, &[1.0, 0.0], &SearchParams::new(1).unwrap())
             .await,
         Err(HelixDbError::InvalidVector(
             vector::VectorValidationError::DimensionMismatch(_)
@@ -136,7 +142,11 @@ async fn session_contracts() {
     ));
     assert!(matches!(
         session
-            .run(&[1.0, f32::NAN, 0.0], &SearchParams::new(1).unwrap(),)
+            .run_proven(
+                &proven,
+                &[1.0, f32::NAN, 0.0],
+                &SearchParams::new(1).unwrap(),
+            )
             .await,
         Err(HelixDbError::InvalidVector(
             vector::VectorValidationError::NonFiniteComponent { index: 1 }
@@ -144,7 +154,7 @@ async fn session_contracts() {
     ));
     assert!(matches!(
         session
-            .run(&[0.0, 0.0, 0.0], &SearchParams::new(1).unwrap())
+            .run_proven(&proven, &[0.0, 0.0, 0.0], &SearchParams::new(1).unwrap())
             .await,
         Err(HelixDbError::InvalidVector(
             vector::VectorValidationError::ZeroNormCosineVector
@@ -152,7 +162,7 @@ async fn session_contracts() {
     ));
     assert!(SearchParams::new(0).is_err());
     assert!(session
-        .run(&[1.0, 0.0, 0.0], &SearchParams::new(1).unwrap())
+        .run_proven(&proven, &[1.0, 0.0, 0.0], &SearchParams::new(1).unwrap())
         .await
         .unwrap()
         .is_empty());
@@ -250,6 +260,7 @@ async fn session_contracts() {
         101
     );
     let metadata = index.get_metadata(&txn).await.unwrap().unwrap();
+    let proven = index.open(&txn).await.unwrap();
     let query_simhash = index
         .simhash_cache(3)
         .unwrap()
@@ -321,7 +332,7 @@ async fn session_contracts() {
         .is_err());
     let mut point_session = SearchSession::new(&index, &point, SearchObserver::disabled());
     assert!(point_session
-        .run(&[1.0, 0.0, 0.0], &SearchParams::new(1).unwrap())
+        .run_proven(&proven, &[1.0, 0.0, 0.0], &SearchParams::new(1).unwrap())
         .await
         .is_err());
 
@@ -355,7 +366,8 @@ async fn session_contracts() {
     let mut stats = SearchStats::default();
     let mut observed = SearchSession::new(&index, &txn, SearchObserver::collecting(&mut stats));
     let results = observed
-        .run(
+        .run_proven(
+            &proven,
             &[1.0, 0.0, 0.0],
             &SearchParams::new(4)
                 .unwrap()
@@ -371,7 +383,8 @@ async fn session_contracts() {
     let mut off_stats = SearchStats::default();
     let mut off = SearchSession::new(&index, &txn, SearchObserver::collecting(&mut off_stats));
     assert!(!off
-        .run(
+        .run_proven(
+            &proven,
             &[1.0, 0.0, 0.0],
             &SearchParams::new(10)
                 .unwrap()
@@ -388,7 +401,8 @@ async fn session_contracts() {
 
     let mut disabled_off = SearchSession::new(&index, &txn, SearchObserver::disabled());
     assert!(!disabled_off
-        .run(
+        .run_proven(
+            &proven,
             &[1.0, 0.0, 0.0],
             &SearchParams::new(10)
                 .unwrap()
@@ -404,7 +418,8 @@ async fn session_contracts() {
 
     let mut disabled_filtered = SearchSession::new(&index, &txn, SearchObserver::disabled());
     assert!(!disabled_filtered
-        .run(
+        .run_proven(
+            &proven,
             &[1.0, 0.0, 0.0],
             &SearchParams::new(10)
                 .unwrap()
@@ -425,7 +440,8 @@ async fn session_contracts() {
         SearchObserver::collecting(&mut pre_sample_stats),
     );
     assert!(!pre_sample
-        .run(
+        .run_proven(
+            &proven,
             &[1.0, 0.0, 0.0],
             &SearchParams::new(10)
                 .unwrap()
@@ -448,7 +464,8 @@ async fn session_contracts() {
         SearchObserver::collecting(&mut deferred_stats),
     );
     assert!(!deferred
-        .run(
+        .run_proven(
+            &proven,
             &[1.0, 0.0, 0.0],
             &SearchParams::new(10)
                 .unwrap()
@@ -472,7 +489,8 @@ async fn session_contracts() {
         SearchObserver::collecting(&mut zero_sample_stats),
     );
     assert!(!zero_sample
-        .run(
+        .run_proven(
+            &proven,
             &[1.0, 0.0, 0.0],
             &SearchParams::new(10)
                 .unwrap()
@@ -497,7 +515,8 @@ async fn session_contracts() {
         SearchObserver::collecting(&mut adaptive_stats),
     );
     assert!(!adaptive
-        .run(
+        .run_proven(
+            &proven,
             &[1.0, 0.0, 0.0],
             &SearchParams::new(10)
                 .unwrap()
@@ -521,7 +540,8 @@ async fn session_contracts() {
         SearchObserver::collecting(&mut low_yield_stats),
     );
     assert!(!low_yield
-        .run(
+        .run_proven(
+            &proven,
             &[1.0, 0.0, 0.0],
             &SearchParams::new(10)
                 .unwrap()
@@ -574,7 +594,8 @@ async fn session_contracts() {
         SearchSession::new(&index, &txn, SearchObserver::collecting(&mut narrow_stats));
     assert_eq!(
         narrow
-            .run(
+            .run_proven(
+                &proven,
                 &[1.0, 0.0, 0.0],
                 &SearchParams::new(1)
                     .unwrap()
@@ -595,7 +616,7 @@ async fn session_contracts() {
 }
 
 /// Verifies read-only candidate skipping, stale-root fallback, and fail-closed rows.
-async fn run_recovery_contracts(db: &Db, index: &VectorIndex<Cosine>) {
+async fn run_recovery_contracts(db: &Db, index: &test_support::TestVectorIndex<Cosine>) {
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let rows = VectorWriteRows::new(&measured, index.row_keyspace());
@@ -703,9 +724,11 @@ async fn run_recovery_contracts(db: &Db, index: &VectorIndex<Cosine>) {
         )
         .await
         .is_err());
+    let proven = index.open(&measured).await.unwrap();
     let mut session = SearchSession::new(index, &measured, SearchObserver::disabled());
     assert!(session
-        .run(
+        .run_proven(
+            &proven,
             &[1.0, 0.0, 0.0],
             &SearchParams::new(10)
                 .unwrap()
@@ -1080,15 +1103,23 @@ fn policy_fixture_vector(seed: u64) -> Vec<f32> {
 ///
 /// Layers come from the vector seed rather than the random layer selector,
 /// so the graph, and therefore every search over it, is reproducible.
-async fn policy_fixture_index<D: Distance + 'static>(db: &Db, name: &str) -> VectorIndex<D> {
-    let index = test_support::index::<D>(name, POLICY_FIXTURE_DIMENSION);
+async fn policy_fixture_index<D: Distance + 'static>(
+    db: &Db,
+    name: &str,
+) -> test_support::TestVectorIndex<D> {
+    let config = VectorIndexConfig::new(name, "embedding", POLICY_FIXTURE_DIMENSION)
+        .with_ef_construction(48);
+    let index = test_support::TestVectorIndex::<D>::new(test_support::configured_like::<D>(
+        test_support::handle::<D>(
+            name,
+            crate::encoding::keys::scope::DataScope::LegacyUnscoped,
+            POLICY_FIXTURE_DIMENSION,
+        ),
+        &config,
+    ));
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
-        .stage_create(
-            &MeasuredVectorTransaction::new(&txn),
-            VectorIndexConfig::new(index.name(), "embedding", POLICY_FIXTURE_DIMENSION)
-                .with_ef_construction(48),
-        )
+        .stage_create(&MeasuredVectorTransaction::new(&txn), config)
         .await
         .unwrap();
     txn.commit().await.unwrap();
@@ -1232,7 +1263,7 @@ fn policy_fixture_counter_digest(hash: u64, stats: &SearchStats) -> u64 {
 /// Runs every fixture query under `params`, folding results and counters.
 async fn policy_fixture_outcome<D: Distance>(
     db: &Db,
-    index: &VectorIndex<D>,
+    index: &test_support::TestVectorIndex<D>,
     params: &SearchParams,
 ) -> PolicyFixtureOutcome {
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();

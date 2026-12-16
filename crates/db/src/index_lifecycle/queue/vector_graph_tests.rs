@@ -65,7 +65,7 @@ use crate::encoding::v2::values::indexes::operation_queue::QueueFamily;
 use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::{
     self, Distance, MeasuredVectorTransaction, SearchParams, VectorBuildSession, VectorDimension,
-    VectorIndex, VectorIndexConfig, VectorWriteRecorder,
+    VectorIndexConfig, VectorWriteRecorder,
 };
 use crate::HelixDB;
 
@@ -507,7 +507,7 @@ type Placement = (usize, [f32; 2], u16);
 
 /// One direct run's namespaces and planning state.
 struct Direct<D: Distance> {
-    indexes: [VectorIndex<D>; 2],
+    indexes: [vector::test_support::TestVectorIndex<D>; 2],
     session: VectorBuildSession<D>,
     budget: NonZeroU64,
 }
@@ -643,10 +643,10 @@ async fn direct_run<D: Distance>(seed: u64, applied: &mut BTreeMap<String, u64>)
             VectorDimension::try_new(2).unwrap(),
         )
         .unwrap();
-        VectorIndex::<D>::from_generation(
-            &vector::ValidatedVectorGenerationHandle::create_current::<D>(identity).unwrap(),
-            Arc::default(),
-        )
+        vector::test_support::TestVectorIndex::<D>::new(vector::test_support::configured::<D>(
+            vector::ValidatedVectorGenerationHandle::create_current::<D>(identity).unwrap(),
+            |definition| definition.with_m(2)?.with_m0(4)?.with_ef_construction(8),
+        ))
     });
     let create = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&create);

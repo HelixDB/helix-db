@@ -740,7 +740,7 @@ async fn building_index(
 async fn active_index(
     db: &Db,
     definition: &ValidatedDynamicIndexDefinition,
-) -> VectorIndex<Euclidean> {
+) -> crate::search::vector::test_support::TestVectorIndex<Euclidean> {
     let active = read_index(db, SCOPE, definition).await;
     let IndexStateV2::Active {
         physical:
@@ -755,10 +755,9 @@ async fn active_index(
     };
     let handle = ActiveIndexHandle::try_from_record(SCOPE, &active)
         .expect("active vector record projects a handle");
-    VectorIndex::from_generation(
-        &ValidatedVectorGenerationHandle::try_from_active::<Euclidean>(&handle, *physical_index_id)
+    crate::search::vector::test_support::TestVectorIndex::new(
+        ValidatedVectorGenerationHandle::try_from_active::<Euclidean>(&handle, *physical_index_id)
             .expect("active physical generation validates"),
-        Default::default(),
     )
 }
 
@@ -787,7 +786,7 @@ async fn applied_rows(db: &Db, index_id: IndexId, generation: IndexGenerationId)
 /// row of an `absent` entity remains on any layer.
 async fn assert_index_holds(
     db: &Db,
-    index: &VectorIndex<Euclidean>,
+    index: &crate::search::vector::test_support::TestVectorIndex<Euclidean>,
     expected: &Expected,
     absent: &[u64],
 ) {
