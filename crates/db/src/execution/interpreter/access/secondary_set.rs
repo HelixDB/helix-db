@@ -415,7 +415,9 @@ impl<'db> ExecutionContext<'db> {
             };
             match range.read_as_filter(driver, limited) {
                 exec::RangeFilterRead::Set => None,
-                read => Some((&range.key, &range.range, read)),
+                read @ (exec::RangeFilterRead::PerDriverRow | exec::RangeFilterRead::Raced) => {
+                    Some((&range.key, &range.range, read))
+                }
             }
         };
         let sets = filters
@@ -452,7 +454,9 @@ impl<'db> ExecutionContext<'db> {
             };
             match range.read_as_filter(driver, limited) {
                 exec::RangeFilterRead::Set => None,
-                read => Some((&range.key, &range.range, read)),
+                read @ (exec::RangeFilterRead::PerDriverRow | exec::RangeFilterRead::Raced) => {
+                    Some((&range.key, &range.range, read))
+                }
             }
         };
         let sets = filters
