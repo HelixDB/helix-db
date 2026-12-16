@@ -1639,9 +1639,12 @@ mod tests {
             snapshot.seq(),
         ));
         store.insert_upper_vector(7, Bytes::from_static(b"invalid cached vector row"));
-        let (entry, owns_hydration) = writer.vector_cache_registry().entry_for(&generation);
-        assert!(owns_hydration);
-        assert!(entry.finish_hydration(store));
+        assert!(
+            writer
+                .vector_cache_registry()
+                .publish_hydrated(&generation, store)
+                .await
+        );
         drop(snapshot);
 
         let mut context = ExecutionContext::new(&writer, ParamBindings::default());

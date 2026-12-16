@@ -910,10 +910,22 @@ async fn publication_that_reclaims_a_partition_retires_its_cache_store() {
         source.physical_index_id(),
         "only the destination tenant stays mapped"
     );
-    let (_, owns_hydration) = writer.vector_cache_registry().entry_for(&source);
     assert!(
-        owns_hydration,
+        matches!(
+            writer.vector_cache_registry().resident_guard_for(&source),
+            Err(super::registry::VectorCacheReadGuardError::Absent)
+        ),
         "the committed retirement forgets its tombstone"
+    );
+    assert!(
+        writer
+            .vector_cache_registry()
+            .prepare_hydration(
+                &source,
+                super::store::VectorMemoryAdmissionBudget::Unbounded
+            )
+            .is_ok(),
+        "no generation fence keeps the forgotten identity closed"
     );
 
     writer.close().await.expect("writer closes");

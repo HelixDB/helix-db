@@ -128,7 +128,7 @@ mod tests {
     use super::*;
     use crate::encoding::keys::scope::DataScope;
     use crate::search::vector::distance::{Cosine, Euclidean};
-    use crate::search::vector::VectorCacheVisibility;
+    use crate::search::vector::VectorCacheRole;
     use crate::search::vector::{VectorDimension, VectorGenerationIdentity, VectorMemoryStore};
 
     /// Builds one complete validated generation for factory boundary tests.
@@ -149,18 +149,23 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn managed_factory_exact_registry_requires_the_hydrated_sequence() {
+    #[tokio::test]
+    async fn managed_factory_exact_registry_requires_the_hydrated_sequence() {
         let handle = handle();
         let registry = VectorCacheRegistry::default();
         let simhasher_registry = Arc::new(SimHasherRegistry::default());
-        let (entry, owns_hydration) = registry.entry_for(&handle);
-        assert!(owns_hydration);
-        assert!(entry.finish_hydration(Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            handle.physical_index_id(),
-            9,
-        ))));
+        assert!(
+            registry
+                .publish_hydrated(
+                    &handle,
+                    Arc::new(VectorMemoryStore::new(
+                        DataScope::LegacyUnscoped,
+                        handle.physical_index_id(),
+                        9,
+                    ))
+                )
+                .await
+        );
 
         let exact = ValidatedVectorReadIndex::<Cosine>::managed(
             &handle,
@@ -204,15 +209,20 @@ mod tests {
     #[tokio::test]
     async fn managed_factory_commit_fenced_registry_serves_newer_snapshots_between_commits() {
         let handle = handle();
-        let registry = VectorCacheRegistry::new(VectorCacheVisibility::CommitFenced);
+        let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let simhasher_registry = Arc::new(SimHasherRegistry::default());
-        let (entry, owns_hydration) = registry.entry_for(&handle);
-        assert!(owns_hydration);
-        assert!(entry.finish_hydration(Arc::new(VectorMemoryStore::new(
-            DataScope::LegacyUnscoped,
-            handle.physical_index_id(),
-            9,
-        ))));
+        assert!(
+            registry
+                .publish_hydrated(
+                    &handle,
+                    Arc::new(VectorMemoryStore::new(
+                        DataScope::LegacyUnscoped,
+                        handle.physical_index_id(),
+                        9,
+                    ))
+                )
+                .await
+        );
         let attached = |sequence| {
             ValidatedVectorReadIndex::<Cosine>::managed(
                 &handle,

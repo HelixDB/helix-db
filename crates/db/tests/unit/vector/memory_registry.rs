@@ -22,6 +22,7 @@ use crate::search::vector::{
     VectorGenerationIdentity,
 };
 
+use super::tests::{reserve_initial, reserve_refresh};
 use super::*;
 
 /// Builds a validated current-format generation for registry contracts.
@@ -97,20 +98,14 @@ async fn retention_contracts() {
     let registry = VectorCacheRegistry::default();
     let handle = validated(1);
     let budget = store::VectorMemoryAdmissionBudget::Bounded(4096);
-    let VectorCacheHydration::Initial(initial) = registry.prepare_hydration(&handle, budget) else {
-        panic!("new entry needs initial hydration");
-    };
+    let initial = reserve_initial(&registry, &handle, budget);
     let resident = store(&VectorCacheIdentity::from_validated(&handle));
     let seq = resident.visible_seq();
     assert!(initial.finish(resident.clone()).await);
     for _ in 0..3 {
-        let VectorCacheHydration::Refresh(mut refresh) =
-            registry.prepare_hydration(&handle, budget)
-        else {
-            panic!("retention releases its reservation");
-        };
+        let refresh = reserve_refresh(&registry, &handle, budget);
         assert_eq!(
-            refresh.retain_if_current(seq).await,
+            refresh.retain_if_current(seq).await.ok(),
             Some(resident.estimated_bytes())
         );
         assert!(Arc::ptr_eq(
@@ -123,53 +118,43 @@ async fn retention_contracts() {
         (store::VectorMemoryAdmissionBudget::Bounded(0), seq),
         (store::VectorMemoryAdmissionBudget::Unbounded, seq),
     ] {
-        let VectorCacheHydration::Refresh(mut refresh) =
-            registry.prepare_hydration(&handle, requested)
-        else {
-            panic!("changed request reserves refresh");
-        };
-        assert_eq!(refresh.retain_if_current(sequence).await, None);
+        let refresh = reserve_refresh(&registry, &handle, requested);
+        let refresh = refresh
+            .retain_if_current(sequence)
+            .await
+            .expect_err("the store is not retained");
         // Cancellation cannot update the successful hydration metadata.
         drop(refresh);
-        let VectorCacheHydration::Refresh(mut retry) = registry.prepare_hydration(&handle, budget)
-        else {
-            panic!("cancelled refresh is retryable");
-        };
-        assert!(retry.retain_if_current(seq).await.is_some());
+        let retry = reserve_refresh(&registry, &handle, budget);
+        assert!(retry.retain_if_current(seq).await.is_ok());
     }
-    let VectorCacheHydration::Refresh(mut refresh) = registry.prepare_hydration(&handle, budget)
-    else {
-        panic!("ready entry reserves refresh");
-    };
+    let refresh = reserve_refresh(&registry, &handle, budget);
     assert!(matches!(
         registry.prepare_hydration(&handle, budget),
-        VectorCacheHydration::Unavailable(VectorCacheLifecycle::Ready)
+        Err(VectorCacheLifecycle::Ready)
     ));
     refresh.entry.pending_dirty.bump_generation();
-    assert_eq!(refresh.retain_if_current(seq).await, None);
+    let refresh = refresh
+        .retain_if_current(seq)
+        .await
+        .expect_err("the store is not retained");
     let stale = store(&VectorCacheIdentity::from_validated(&handle));
     assert!(!refresh.finish(stale).await);
-    let VectorCacheHydration::Refresh(mut retry) = registry.prepare_hydration(&handle, budget)
-    else {
-        panic!("commit-conflicted refresh is retryable");
-    };
+    let retry = reserve_refresh(&registry, &handle, budget);
     // Even with a matching snapshot and reservation generation, the published
     // store's older dirty generation prevents retention.
-    assert_eq!(retry.retain_if_current(seq).await, None);
+    let retry = retry
+        .retain_if_current(seq)
+        .await
+        .expect_err("the store is not retained");
     assert!(
         retry
             .finish(store(&VectorCacheIdentity::from_validated(&handle)))
             .await
     );
-    let VectorCacheHydration::Refresh(mut current) = registry.prepare_hydration(&handle, budget)
-    else {
-        panic!("successful retry becomes current");
-    };
-    assert!(current.retain_if_current(seq).await.is_some());
-    let VectorCacheHydration::Refresh(mut retiring) = registry.prepare_hydration(&handle, budget)
-    else {
-        panic!("ready entry reserves refresh");
-    };
+    let current = reserve_refresh(&registry, &handle, budget);
+    assert!(current.retain_if_current(seq).await.is_ok());
+    let retiring = reserve_refresh(&registry, &handle, budget);
     let retirement = registry.retire(&handle);
     tokio::pin!(retirement);
     assert!(
@@ -177,7 +162,10 @@ async fn retention_contracts() {
             .await
             .is_err()
     );
-    assert_eq!(retiring.retain_if_current(seq).await, None);
+    let retiring = retiring
+        .retain_if_current(seq)
+        .await
+        .expect_err("the store is not retained");
     drop(retiring);
     assert_eq!(retirement.await, VectorCacheRetirement::ClosedResident);
 }
@@ -197,16 +185,14 @@ fn prepare_commit_for(
 /// Commit-fenced visibility, fence ownership, and unresolved-commit invalidation.
 #[tokio::test]
 async fn commit_fence_contracts() {
-    let registry = VectorCacheRegistry::new(VectorCacheVisibility::CommitFenced);
+    let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
     let handle = validated(1);
     let identity = VectorCacheIdentity::from_validated(&handle);
     let budget = store::VectorMemoryAdmissionBudget::Unbounded;
 
     // A commit before admission shares its fence with the entry created later.
     let unadmitted = prepare_commit_for(&registry, &handle);
-    let VectorCacheHydration::Initial(initial) = registry.prepare_hydration(&handle, budget) else {
-        panic!("the first hydration owns the new entry");
-    };
+    let initial = reserve_initial(&registry, &handle, budget);
     let published = Arc::new(VectorMemoryStore::new(
         identity.scope(),
         identity.physical_index_id(),
@@ -231,11 +217,11 @@ async fn commit_fence_contracts() {
     ));
 
     // A refresh republishes; older snapshots stay rejected.
-    let VectorCacheHydration::Refresh(mut refresh) = registry.prepare_hydration(&handle, budget)
-    else {
-        panic!("a ready entry grants refresh");
-    };
-    assert_eq!(refresh.retain_if_current(9).await, None);
+    let refresh = reserve_refresh(&registry, &handle, budget);
+    let refresh = refresh
+        .retain_if_current(9)
+        .await
+        .expect_err("the store is not retained");
     let current = Arc::new(VectorMemoryStore::new(
         identity.scope(),
         identity.physical_index_id(),
@@ -250,11 +236,8 @@ async fn commit_fence_contracts() {
         ))
     ));
     assert!(registry.read_guard_for(&handle, 12).is_ok());
-    let VectorCacheHydration::Refresh(mut refresh) = registry.prepare_hydration(&handle, budget)
-    else {
-        panic!("a ready entry grants refresh");
-    };
-    assert!(refresh.retain_if_current(12).await.is_some());
+    let refresh = reserve_refresh(&registry, &handle, budget);
+    assert!(refresh.retain_if_current(12).await.is_ok());
 
     // Resolved commits evict and keep the store current; abandoned ones invalidate.
     prepare_commit_for(&registry, &handle)
@@ -270,36 +253,38 @@ async fn commit_fence_contracts() {
         ))
     ));
 
-    // Sweeps release reader entries and orphaned fences but never tombstones.
+    // Writer sweeps release orphaned fences only; reader sweeps also release
+    // inactive entries. Neither forgets a tombstone.
     let retired = validated(2);
     assert_eq!(
         registry.retire(&retired).await,
         VectorCacheRetirement::ClosedEmpty
     );
-    registry.sweep(
-        DataScope::LegacyUnscoped,
-        &std::collections::HashSet::new(),
-        VectorCacheSweep::OrphanFences,
-    );
+    registry.sweep(DataScope::LegacyUnscoped, &std::collections::HashSet::new());
     assert!(registry.resident_guard_for(&handle).is_ok());
-    registry.sweep(
-        DataScope::LegacyUnscoped,
-        &std::collections::HashSet::new(),
-        VectorCacheSweep::InactiveEntries,
-    );
     assert!(matches!(
-        registry.resident_guard_for(&handle),
+        registry.prepare_hydration(&retired, budget),
+        Err(VectorCacheLifecycle::Closed)
+    ));
+    let reader = VectorCacheRegistry::new(VectorCacheRole::Reader);
+    assert!(reader.publish_hydrated(&handle, store(&identity)).await);
+    assert_eq!(
+        reader.retire(&retired).await,
+        VectorCacheRetirement::ClosedEmpty
+    );
+    reader.sweep(DataScope::LegacyUnscoped, &std::collections::HashSet::new());
+    assert!(matches!(
+        reader.resident_guard_for(&handle),
         Err(VectorCacheReadGuardError::Absent)
     ));
-    let (tombstone, owns_hydration) = registry.entry_for(&retired);
-    assert!(!owns_hydration);
-    assert_eq!(tombstone.lifecycle(), VectorCacheLifecycle::Closed);
+    assert!(matches!(
+        reader.prepare_hydration(&retired, budget),
+        Err(VectorCacheLifecycle::Closed)
+    ));
 
     // Vacant entries retire directly and never return to hydration.
     let vacant = validated(3);
-    let VectorCacheHydration::Initial(initial) = registry.prepare_hydration(&vacant, budget) else {
-        panic!("the first hydration owns the new entry");
-    };
+    let initial = reserve_initial(&registry, &vacant, budget);
     drop(initial);
     assert!(matches!(
         registry.read_guard_for(&vacant, 0),
@@ -329,13 +314,16 @@ async fn commit_outcome_contracts() {
     )
     .await
     .unwrap();
-    let registry = VectorCacheRegistry::new(VectorCacheVisibility::CommitFenced);
+    let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
     let handle = validated(1);
     let resident = store(&VectorCacheIdentity::from_validated(&handle));
     resident.insert_upper_vector(7, Bytes::from_static(b"cached"));
-    let (entry, owns_hydration) = registry.entry_for(&handle);
-    assert!(owns_hydration);
-    assert!(entry.finish_hydration(Arc::clone(&resident)));
+    assert!(
+        registry
+            .publish_hydrated(&handle, Arc::clone(&resident))
+            .await
+    );
+    let entry = registry.entry(&handle).unwrap();
 
     let empty = db.begin(slatedb::IsolationLevel::Snapshot).unwrap();
     assert!(super::super::commit::commit_fenced(
@@ -452,10 +440,10 @@ async fn identity_hydration_and_read_guard_contracts() {
     {
         let registry = Arc::new(VectorCacheRegistry::default());
         let handle = validated(1);
-        let (entry, owns_hydration) = registry.entry_for(&handle);
-        assert!(owns_hydration);
-        assert!(entry.finish_hydration(store(entry.identity())));
-        let guard = entry.acquire_resident_guard().unwrap();
+        let identity = VectorCacheIdentity::from_validated(&handle);
+        assert!(registry.publish_hydrated(&handle, store(&identity)).await);
+        let entry = registry.entry(&handle).unwrap();
+        let guard = registry.resident_guard_for(&handle).unwrap();
         assert_eq!(guard.identity(), entry.identity());
         let retirement_registry = Arc::clone(&registry);
         let retirement_handle = handle.clone();
@@ -464,7 +452,7 @@ async fn identity_hydration_and_read_guard_contracts() {
         tokio::task::yield_now().await;
         assert_eq!(entry.lifecycle(), VectorCacheLifecycle::Retiring);
         assert!(matches!(
-            entry.acquire_resident_guard(),
+            registry.resident_guard_for(&handle),
             Err(VectorCacheReadGuardError::Unavailable(
                 VectorCacheLifecycle::Retiring
             ))
@@ -476,7 +464,7 @@ async fn identity_hydration_and_read_guard_contracts() {
             VectorCacheRetirement::ClosedResident
         );
         assert_eq!(entry.lifecycle(), VectorCacheLifecycle::Closed);
-        assert!(entry.acquire_resident_guard().is_err());
+        assert!(registry.resident_guard_for(&handle).is_err());
         assert_eq!(
             registry.retire(&handle).await,
             VectorCacheRetirement::ClosedResident
@@ -487,8 +475,12 @@ async fn identity_hydration_and_read_guard_contracts() {
         let registry = Arc::new(VectorCacheRegistry::default());
         let handle = validated(1);
         let identity = VectorCacheIdentity::from_validated(&handle);
-        let (entry, owns_hydration) = registry.entry_for(&handle);
-        assert!(owns_hydration);
+        let initial = reserve_initial(
+            &registry,
+            &handle,
+            store::VectorMemoryAdmissionBudget::Unbounded,
+        );
+        let entry = Arc::clone(&initial.entry);
         let retirement_registry = Arc::clone(&registry);
         let retirement_handle = handle.clone();
         let retirement =
@@ -497,37 +489,47 @@ async fn identity_hydration_and_read_guard_contracts() {
         assert_eq!(entry.lifecycle(), VectorCacheLifecycle::Retiring);
         let unpublished = store(&identity);
         unpublished.insert_upper_vector(9, Bytes::from_static(b"stale"));
-        assert!(!entry.finish_hydration(Arc::clone(&unpublished)));
+        assert!(!initial.finish(Arc::clone(&unpublished)).await);
         assert!(unpublished.get_upper_vector(9).is_none());
         assert_eq!(
             retirement.await.unwrap(),
             VectorCacheRetirement::ClosedResident
         );
-        let (same_entry, owns_hydration) = registry.entry_for(&handle);
-        assert!(!owns_hydration);
-        assert!(Arc::ptr_eq(&entry, &same_entry));
-        assert_eq!(same_entry.lifecycle(), VectorCacheLifecycle::Closed);
+        assert!(Arc::ptr_eq(&entry, &registry.entry(&handle).unwrap()));
+        assert!(matches!(
+            registry.prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded),
+            Err(VectorCacheLifecycle::Closed)
+        ));
         assert!(registry.forget_closed(&identity));
-        let (replacement, owns_hydration) = registry.entry_for(&handle);
-        assert!(owns_hydration);
-        assert!(!Arc::ptr_eq(&entry, &replacement));
+        let replacement = reserve_initial(
+            &registry,
+            &handle,
+            store::VectorMemoryAdmissionBudget::Unbounded,
+        );
+        assert!(!Arc::ptr_eq(&entry, &replacement.entry));
     }
 
     {
         let registry = VectorCacheRegistry::default();
         let first = validated(1);
         let successor = validated(2);
-        let (first_entry, _) = registry.entry_for(&first);
-        assert!(first_entry.finish_hydration(store(first_entry.identity())));
+        assert!(
+            registry
+                .publish_hydrated(&first, store(&VectorCacheIdentity::from_validated(&first)))
+                .await
+        );
+        let first_entry = registry.entry(&first).unwrap();
         assert_eq!(
             registry.retire(&first).await,
             VectorCacheRetirement::ClosedResident
         );
-        let (successor_entry, owns_hydration) = registry.entry_for(&successor);
-        assert!(owns_hydration);
-        assert_ne!(first_entry.identity(), successor_entry.identity());
+        let successor = reserve_initial(
+            &registry,
+            &successor,
+            store::VectorMemoryAdmissionBudget::Unbounded,
+        );
+        assert_ne!(first_entry.identity(), successor.entry.identity());
         assert_eq!(first_entry.lifecycle(), VectorCacheLifecycle::Closed);
-        assert_eq!(successor_entry.lifecycle(), VectorCacheLifecycle::Hydrating);
     }
 
     {
@@ -537,9 +539,10 @@ async fn identity_hydration_and_read_guard_contracts() {
             registry.retire(&handle).await,
             VectorCacheRetirement::ClosedEmpty
         );
-        let (entry, owns_hydration) = registry.entry_for(&handle);
-        assert!(!owns_hydration);
-        assert_eq!(entry.lifecycle(), VectorCacheLifecycle::Closed);
+        assert!(matches!(
+            registry.prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded),
+            Err(VectorCacheLifecycle::Closed)
+        ));
         assert!(registry.forget_validated_closed(&handle));
     }
 
@@ -550,9 +553,8 @@ async fn identity_hydration_and_read_guard_contracts() {
         let store = store(&identity);
         store.insert_simhash(7, crate::search::vector::SimHash::from_bits(11));
         store.insert_upper_vector(7, Bytes::from_static(b"vector"));
-        let (entry, owns_hydration) = registry.entry_for(&handle);
-        assert!(owns_hydration);
-        assert!(entry.finish_hydration(Arc::clone(&store)));
+        assert!(registry.publish_hydrated(&handle, Arc::clone(&store)).await);
+        let entry = registry.entry(&handle).unwrap();
         let writes = super::super::commit::VectorCacheWriteSet::default();
         writes.dirty_rows_for(&handle).mark_node_dirty(7);
         let write = writes.entries().pop().unwrap();
@@ -576,39 +578,18 @@ async fn identity_hydration_and_read_guard_contracts() {
     {
         let registry = VectorCacheRegistry::default();
         let handle = validated(1);
-        let (entry, owns_hydration) = registry.entry_for(&handle);
-        assert!(owns_hydration);
-        assert!(entry.finish_hydration(store(entry.identity())));
-        let duplicate_finish = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            entry.finish_hydration(store(entry.identity()))
-        }));
-        assert!(duplicate_finish.is_err());
-
-        let closed_handle = validated(2);
-        assert_eq!(
-            registry.retire(&closed_handle).await,
-            VectorCacheRetirement::ClosedEmpty
-        );
-        let (closed_entry, owns_hydration) = registry.entry_for(&closed_handle);
-        assert!(!owns_hydration);
-        let closed_finish = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            closed_entry.finish_hydration(store(closed_entry.identity()))
-        }));
-        assert!(closed_finish.is_err());
-    }
-
-    {
-        let registry = VectorCacheRegistry::default();
-        let handle = validated(1);
         let identity = VectorCacheIdentity::from_validated(&handle);
         let resident = store(&identity);
         resident.insert_simhash(7, crate::search::vector::SimHash::from_bits(11));
         resident.insert_upper_vector(7, Bytes::from_static(b"vector"));
         resident.insert_upper_neighbors(2, 9, &[7]).unwrap();
-        let (entry, owns_hydration) = registry.entry_for(&handle);
-        assert!(owns_hydration);
-        assert!(entry.finish_hydration(Arc::clone(&resident)));
-        let guard = entry.acquire_resident_guard().unwrap();
+        assert!(
+            registry
+                .publish_hydrated(&handle, Arc::clone(&resident))
+                .await
+        );
+        let entry = registry.entry(&handle).unwrap();
+        let guard = registry.resident_guard_for(&handle).unwrap();
 
         let writes = super::super::commit::VectorCacheWriteSet::default();
         let dirty_rows = writes.dirty_rows_for(&handle);
@@ -639,14 +620,11 @@ async fn identity_hydration_and_read_guard_contracts() {
     {
         let registry = VectorCacheRegistry::default();
         let handle = validated(1);
-        let initial = match registry
-            .prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded)
-        {
-            VectorCacheHydration::Initial(initial) => initial,
-            VectorCacheHydration::Refresh(_) | VectorCacheHydration::Unavailable(_) => {
-                panic!("absent identity must grant initial hydration")
-            }
-        };
+        let initial = reserve_initial(
+            &registry,
+            &handle,
+            store::VectorMemoryAdmissionBudget::Unbounded,
+        );
         let writes = super::super::commit::VectorCacheWriteSet::default();
         writes.dirty_rows_for(&handle).mark_node_dirty(7);
         let pending = registry
@@ -670,10 +648,15 @@ async fn identity_hydration_and_read_guard_contracts() {
     {
         let registry = VectorCacheRegistry::default();
         let handle = validated(1);
-        let (entry, owns_hydration) = registry.entry_for(&handle);
-        assert!(owns_hydration);
-        assert!(entry.finish_hydration(store(entry.identity())));
-        let guard = entry.acquire_resident_guard().unwrap();
+        assert!(
+            registry
+                .publish_hydrated(
+                    &handle,
+                    store(&VectorCacheIdentity::from_validated(&handle))
+                )
+                .await
+        );
+        let guard = registry.resident_guard_for(&handle).unwrap();
 
         let first_retirement = registry.retire(&handle);
         tokio::pin!(first_retirement);
@@ -724,14 +707,11 @@ async fn identity_hydration_and_read_guard_contracts() {
         let identity = VectorCacheIdentity::from_validated(&handle);
         assert!(!registry.forget_closed(&identity));
 
-        let initial = match registry
-            .prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded)
-        {
-            VectorCacheHydration::Initial(initial) => initial,
-            VectorCacheHydration::Refresh(_) | VectorCacheHydration::Unavailable(_) => {
-                panic!("absent identity must grant initial hydration")
-            }
-        };
+        let initial = reserve_initial(
+            &registry,
+            &handle,
+            store::VectorMemoryAdmissionBudget::Unbounded,
+        );
         let first = Arc::new(VectorMemoryStore::new(
             DataScope::LegacyUnscoped,
             handle.physical_index_id(),
@@ -741,17 +721,14 @@ async fn identity_hydration_and_read_guard_contracts() {
         assert!(initial.finish(Arc::clone(&first)).await);
         assert!(!registry.forget_closed(&identity));
         let old_guard = registry.resident_guard_for(&handle).unwrap();
-        let refresh = match registry
-            .prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded)
-        {
-            VectorCacheHydration::Refresh(refresh) => refresh,
-            VectorCacheHydration::Initial(_) | VectorCacheHydration::Unavailable(_) => {
-                panic!("ready identity must grant one refresh")
-            }
-        };
+        let refresh = reserve_refresh(
+            &registry,
+            &handle,
+            store::VectorMemoryAdmissionBudget::Unbounded,
+        );
         assert!(matches!(
             registry.prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded),
-            VectorCacheHydration::Unavailable(VectorCacheLifecycle::Ready)
+            Err(VectorCacheLifecycle::Ready)
         ));
         let second = Arc::new(VectorMemoryStore::new(
             DataScope::LegacyUnscoped,
@@ -772,23 +749,17 @@ async fn identity_hydration_and_read_guard_contracts() {
             b"second"
         );
 
-        let cancelled_refresh = match registry
-            .prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded)
-        {
-            VectorCacheHydration::Refresh(refresh) => refresh,
-            VectorCacheHydration::Initial(_) | VectorCacheHydration::Unavailable(_) => {
-                panic!("ready identity must grant refresh")
-            }
-        };
+        let cancelled_refresh = reserve_refresh(
+            &registry,
+            &handle,
+            store::VectorMemoryAdmissionBudget::Unbounded,
+        );
         drop(cancelled_refresh);
-        let stale_refresh = match registry
-            .prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded)
-        {
-            VectorCacheHydration::Refresh(refresh) => refresh,
-            VectorCacheHydration::Initial(_) | VectorCacheHydration::Unavailable(_) => {
-                panic!("cancelled refresh must release its reservation")
-            }
-        };
+        let stale_refresh = reserve_refresh(
+            &registry,
+            &handle,
+            store::VectorMemoryAdmissionBudget::Unbounded,
+        );
         let stale = Arc::new(VectorMemoryStore::new(
             DataScope::LegacyUnscoped,
             handle.physical_index_id(),
@@ -798,14 +769,11 @@ async fn identity_hydration_and_read_guard_contracts() {
         assert!(!stale_refresh.finish(Arc::clone(&stale)).await);
         assert!(stale.get_upper_vector(7).is_none());
 
-        let equal_refresh = match registry
-            .prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded)
-        {
-            VectorCacheHydration::Refresh(refresh) => refresh,
-            VectorCacheHydration::Initial(_) | VectorCacheHydration::Unavailable(_) => {
-                panic!("ready identity must allow equal-sequence budget replacement")
-            }
-        };
+        let equal_refresh = reserve_refresh(
+            &registry,
+            &handle,
+            store::VectorMemoryAdmissionBudget::Unbounded,
+        );
         let equal = Arc::new(VectorMemoryStore::new(
             DataScope::LegacyUnscoped,
             handle.physical_index_id(),
@@ -823,14 +791,11 @@ async fn identity_hydration_and_read_guard_contracts() {
             b"second"
         );
 
-        let dirty_refresh = match registry
-            .prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded)
-        {
-            VectorCacheHydration::Refresh(refresh) => refresh,
-            VectorCacheHydration::Initial(_) | VectorCacheHydration::Unavailable(_) => {
-                panic!("ready identity must grant a fenced refresh")
-            }
-        };
+        let dirty_refresh = reserve_refresh(
+            &registry,
+            &handle,
+            store::VectorMemoryAdmissionBudget::Unbounded,
+        );
         dirty_refresh.entry.pending_dirty.bump_generation();
         let dirty = Arc::new(VectorMemoryStore::new(
             DataScope::LegacyUnscoped,
@@ -845,33 +810,28 @@ async fn identity_hydration_and_read_guard_contracts() {
     {
         let registry = VectorCacheRegistry::default();
         let handle = validated(1);
-        let initial = match registry
-            .prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded)
-        {
-            VectorCacheHydration::Initial(initial) => initial,
-            VectorCacheHydration::Refresh(_) | VectorCacheHydration::Unavailable(_) => {
-                panic!("absent identity must grant initial hydration")
-            }
-        };
+        let initial = reserve_initial(
+            &registry,
+            &handle,
+            store::VectorMemoryAdmissionBudget::Unbounded,
+        );
         drop(initial);
         assert!(!registry.forget_validated_closed(&handle));
-        assert!(matches!(
-            registry.prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded),
-            VectorCacheHydration::Initial(_)
+        drop(reserve_initial(
+            &registry,
+            &handle,
+            store::VectorMemoryAdmissionBudget::Unbounded,
         ));
     }
 
     {
         let registry = VectorCacheRegistry::default();
         let handle = validated(1);
-        let initial = match registry
-            .prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded)
-        {
-            VectorCacheHydration::Initial(initial) => initial,
-            VectorCacheHydration::Refresh(_) | VectorCacheHydration::Unavailable(_) => {
-                panic!("absent identity must grant initial hydration")
-            }
-        };
+        let initial = reserve_initial(
+            &registry,
+            &handle,
+            store::VectorMemoryAdmissionBudget::Unbounded,
+        );
         initial.entry.pending_dirty.bump_generation();
         let stale = Arc::new(VectorMemoryStore::new(
             DataScope::LegacyUnscoped,
@@ -882,23 +842,21 @@ async fn identity_hydration_and_read_guard_contracts() {
         assert!(!initial.finish(Arc::clone(&stale)).await);
         assert!(stale.get_upper_vector(7).is_none());
         assert!(!registry.forget_validated_closed(&handle));
-        assert!(matches!(
-            registry.prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded),
-            VectorCacheHydration::Initial(_)
+        drop(reserve_initial(
+            &registry,
+            &handle,
+            store::VectorMemoryAdmissionBudget::Unbounded,
         ));
     }
 
     {
         let registry = VectorCacheRegistry::default();
         let handle = validated(1);
-        let initial = match registry
-            .prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded)
-        {
-            VectorCacheHydration::Initial(initial) => initial,
-            VectorCacheHydration::Refresh(_) | VectorCacheHydration::Unavailable(_) => {
-                panic!("absent identity must grant initial hydration")
-            }
-        };
+        let initial = reserve_initial(
+            &registry,
+            &handle,
+            store::VectorMemoryAdmissionBudget::Unbounded,
+        );
         let retirement = registry.retire(&handle);
         tokio::pin!(retirement);
         assert!(
@@ -913,28 +871,22 @@ async fn identity_hydration_and_read_guard_contracts() {
     {
         let registry = VectorCacheRegistry::default();
         let handle = validated(1);
-        let initial = match registry
-            .prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded)
-        {
-            VectorCacheHydration::Initial(initial) => initial,
-            VectorCacheHydration::Refresh(_) | VectorCacheHydration::Unavailable(_) => {
-                panic!("absent identity must grant initial hydration")
-            }
-        };
+        let initial = reserve_initial(
+            &registry,
+            &handle,
+            store::VectorMemoryAdmissionBudget::Unbounded,
+        );
         let first = Arc::new(VectorMemoryStore::new(
             DataScope::LegacyUnscoped,
             handle.physical_index_id(),
             1,
         ));
         assert!(initial.finish(first).await);
-        let refresh = match registry
-            .prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded)
-        {
-            VectorCacheHydration::Refresh(refresh) => refresh,
-            VectorCacheHydration::Initial(_) | VectorCacheHydration::Unavailable(_) => {
-                panic!("ready identity must grant refresh")
-            }
-        };
+        let refresh = reserve_refresh(
+            &registry,
+            &handle,
+            store::VectorMemoryAdmissionBudget::Unbounded,
+        );
         let replacement = Arc::new(VectorMemoryStore::new(
             DataScope::LegacyUnscoped,
             handle.physical_index_id(),
@@ -962,28 +914,22 @@ async fn identity_hydration_and_read_guard_contracts() {
     {
         let registry = VectorCacheRegistry::default();
         let handle = validated(1);
-        let initial = match registry
-            .prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded)
-        {
-            VectorCacheHydration::Initial(initial) => initial,
-            VectorCacheHydration::Refresh(_) | VectorCacheHydration::Unavailable(_) => {
-                panic!("absent identity must grant initial hydration")
-            }
-        };
+        let initial = reserve_initial(
+            &registry,
+            &handle,
+            store::VectorMemoryAdmissionBudget::Unbounded,
+        );
         let first = Arc::new(VectorMemoryStore::new(
             DataScope::LegacyUnscoped,
             handle.physical_index_id(),
             1,
         ));
         assert!(initial.finish(first).await);
-        let refresh = match registry
-            .prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded)
-        {
-            VectorCacheHydration::Refresh(refresh) => refresh,
-            VectorCacheHydration::Initial(_) | VectorCacheHydration::Unavailable(_) => {
-                panic!("ready identity must grant refresh")
-            }
-        };
+        let refresh = reserve_refresh(
+            &registry,
+            &handle,
+            store::VectorMemoryAdmissionBudget::Unbounded,
+        );
         let retirement = registry.retire(&handle);
         tokio::pin!(retirement);
         assert!(
@@ -999,36 +945,23 @@ async fn identity_hydration_and_read_guard_contracts() {
         let registry = VectorCacheRegistry::default();
         let handle = validated(1);
         let authority = cleanup_authority();
-        let (entry, owns_hydration) = registry.entry_for(&handle);
-        assert!(owns_hydration);
-        assert!(entry.finish_hydration(store(entry.identity())));
+        assert!(
+            registry
+                .publish_hydrated(
+                    &handle,
+                    store(&VectorCacheIdentity::from_validated(&handle))
+                )
+                .await
+        );
         assert!(!registry.forget_cleanup_generation(&authority));
         assert_eq!(registry.retire_cleanup_generation(&authority).await, 1);
         assert!(registry.forget_cleanup_generation(&authority));
 
         assert_eq!(registry.retire_cleanup_generation(&authority).await, 0);
-        let (fenced, owns_hydration) = registry.entry_for(&handle);
-        assert!(!owns_hydration);
-        assert_eq!(fenced.lifecycle(), VectorCacheLifecycle::Closed);
+        assert!(matches!(
+            registry.prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded),
+            Err(VectorCacheLifecycle::Closed)
+        ));
         assert!(registry.forget_cleanup_generation(&authority));
-    }
-
-    // Cancelling an initial reservation whose entry no longer tracks a
-    // hydration leaves that state untouched.
-    for (state, lifecycle) in [
-        (VectorCacheEntryState::Vacant, VectorCacheLifecycle::Vacant),
-        (VectorCacheEntryState::Closed, VectorCacheLifecycle::Closed),
-    ] {
-        let registry = VectorCacheRegistry::default();
-        let handle = validated(1);
-        let VectorCacheHydration::Initial(initial) =
-            registry.prepare_hydration(&handle, store::VectorMemoryAdmissionBudget::Unbounded)
-        else {
-            panic!("absent identity must grant initial hydration");
-        };
-        let entry = Arc::clone(&initial.entry);
-        *entry.state.lock() = state;
-        drop(initial);
-        assert_eq!(entry.lifecycle(), lifecycle);
     }
 }

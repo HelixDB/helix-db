@@ -836,6 +836,20 @@ pub(crate) enum HelixStorage {
     Writer(Arc<HelixWriter>),
 }
 
+impl HelixStorage {
+    /// This node's storage as the vector cache sees it.
+    ///
+    /// The one place the cache's writer-or-reader decision is made: the
+    /// registry's role, the hydration snapshots, and the refresh loop all
+    /// follow from this value.
+    fn vector_cache_source(&self) -> search::vector::VectorCacheSnapshotSource<'_> {
+        match self {
+            Self::Writer(writer) => search::vector::VectorCacheSnapshotSource::Writer(writer.db()),
+            Self::Reader(reader) => search::vector::VectorCacheSnapshotSource::Reader(reader),
+        }
+    }
+}
+
 struct HelixStorageParts {
     path: String,
     object_store: Arc<dyn ObjectStore>,
@@ -1013,12 +1027,9 @@ struct VectorMemoryCache {
 
 impl VectorMemoryCache {
     /// Builds all vector runtime caches from one validated, non-persisted policy.
-    fn new(
-        settings: config::VectorMemorySettings,
-        visibility: search::vector::VectorCacheVisibility,
-    ) -> Self {
+    fn new(settings: config::VectorMemorySettings, role: search::vector::VectorCacheRole) -> Self {
         Self {
-            registry: Arc::new(search::vector::VectorCacheRegistry::new(visibility)),
+            registry: Arc::new(search::vector::VectorCacheRegistry::new(role)),
             simhasher_registry: Arc::new(search::vector::SimHasherRegistry::new(
                 search::vector::SimHasherRegistryLimits::from_config(settings.simhasher_cache()),
             )),
@@ -2315,14 +2326,9 @@ impl HelixDB {
         index_scheduling: IndexLifecycleScheduling,
         reader_storage_compatibility: index_lifecycle::repository::ReaderStorageCompatibility,
     ) -> Self {
-        // Every vector commit on a writer passes the registry fence, while
-        // readers observe commits without one and attach only exact sequences.
         let vector_memory = VectorMemoryCache::new(
             *config.db().cache().vector_memory(),
-            match storage.handle() {
-                HelixStorage::Writer(_) => search::vector::VectorCacheVisibility::CommitFenced,
-                HelixStorage::Reader(_) => search::vector::VectorCacheVisibility::ExactSequence,
-            },
+            storage.handle().vector_cache_source().role(),
         );
         let index_scope_gates = Arc::new(index_lifecycle::IndexScopeGates::default());
         let secondary_tuning = config.db().secondary_index_lifecycle();
@@ -4573,16 +4579,8 @@ impl HelixDB {
             Err(error) => return Err(error),
         }
         let active = self.active_index_handles_loaded(scope);
-        let source = match self.storage() {
-            HelixStorage::Reader(reader) => {
-                search::vector::VectorCacheSnapshotSource::Reader(reader.as_ref())
-            }
-            HelixStorage::Writer(writer) => {
-                search::vector::VectorCacheSnapshotSource::Writer(writer.db())
-            }
-        };
         search::vector::hydrate_active_generations(
-            source,
+            self.storage().vector_cache_source(),
             scope,
             active,
             &self.inner.caches.vector_memory.registry,
@@ -4642,22 +4640,24 @@ impl HelixDB {
                 )
             }
         };
-        let handle = match self.storage() {
+        let handle = match self.storage().vector_cache_source() {
             // Reader snapshots advance only when the poller applies new WAL or
             // manifest state, and exact-sequence stores attach only at that
             // state, so readers refresh after each advance, paced by how long
             // their passes run.
-            HelixStorage::Reader(reader) => tokio::spawn(search::vector::run_reader_refreshes(
-                reader.subscribe(),
-                |status: &slatedb::DbStatus| status.durable_seq,
-                interval,
-                shutdown_rx,
-                initial_refresh_tx,
-                refresh,
-            )),
+            search::vector::VectorCacheSnapshotSource::Reader(reader) => {
+                tokio::spawn(search::vector::run_reader_refreshes(
+                    reader.subscribe(),
+                    |status: &slatedb::DbStatus| status.durable_seq,
+                    interval,
+                    shutdown_rx,
+                    initial_refresh_tx,
+                    refresh,
+                ))
+            }
             // Commit-fenced writer stores stay attached across sequences, so
             // the writer refreshes on its interval.
-            HelixStorage::Writer(_) => {
+            search::vector::VectorCacheSnapshotSource::Writer(_) => {
                 let mut shutdown_rx = shutdown_rx;
                 tokio::spawn(async move {
                     loop {
@@ -7349,10 +7349,7 @@ mod tests {
             config::SimHasherCacheSettings::try_new(3 * 64 * core::mem::size_of::<f32>(), 2)
                 .unwrap(),
         );
-        let cache = VectorMemoryCache::new(
-            settings,
-            search::vector::VectorCacheVisibility::ExactSequence,
-        );
+        let cache = VectorMemoryCache::new(settings, search::vector::VectorCacheRole::Reader);
         assert!(cache.simhasher_registry.validate_dimension(3).is_ok());
         assert!(cache.simhasher_registry.validate_dimension(4).is_err());
     }
