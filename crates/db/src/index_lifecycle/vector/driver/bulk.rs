@@ -449,7 +449,7 @@ use slatedb::{Db, DbTransaction, IsolationLevel};
 
 use super::{
     corruption, delete_delta_and_applied_rows, delete_physical_namespace, deterministic_layer,
-    lifecycle_write_measurement, measurement_error, operation_error, progressed_build,
+    lifecycle_write_measurement, measurement_error, operation_error, progressed_build, source_row,
     stage_applied, AppliedStateTransition, CleanupWorkOutcome, IndexStateVectorPhysical,
     PhysicalCleanupOutcome, PhysicalRows, VectorBatchAccounting, VectorCleanupResume,
     VectorPlanTarget, VectorStepResult,
@@ -467,14 +467,14 @@ use crate::index_lifecycle::label_source::{self, LabelRead, LabelSource};
 use crate::index_lifecycle::outbox::{
     self, CommittedStepState, IndexOperationStepResult, StepCounters, VectorPlanningUsage,
 };
-use crate::index_lifecycle::vector::{stored_vector_document, VectorIndexedDocument};
+use crate::index_lifecycle::vector::VectorIndexedDocument;
 use crate::index_lifecycle::worker::IndexWorkerWakeHandle;
 use crate::index_lifecycle::{
     BulkBuildAttempts, BulkBuildProgress, IndexCursor, IndexElementKind, IndexEntityId,
     IndexGenerationId, IndexId, IndexOperationBlocker, IndexOperationId, IndexOperationRecord,
-    IndexRecordV2, OperationCounters, PrefixScanProgress, SourceScanProgress,
-    ValidatedVectorIndexDefinition, VectorBuildPath, VectorBuildStage, VectorBulkBuildPhase,
-    VectorBulkBuildWait, VectorPhysicalIndexId, VectorPhysicalLayout, VectorSerialBuildReason,
+    IndexRecordV2, OperationCounters, SourceScanProgress, ValidatedVectorIndexDefinition,
+    VectorBuildPath, VectorBuildStage, VectorBulkBuildPhase, VectorBulkBuildWait,
+    VectorPhysicalIndexId, VectorPhysicalLayout, VectorSerialBuildReason,
 };
 use crate::search::vector::{
     self, distance, BulkConstruction, BulkGraph, BulkParameters, BulkVectors, Distance, LinkChange,
@@ -2039,13 +2039,10 @@ impl BulkBuilds {
                             self.reports.record(operation_id, VectorBuildPath::Bulk);
                             *state = BuildState::Undecided;
                             return ran(VectorStepResult::ordinary(progressed_build(
-                                VectorBuildStage::ValidateDescriptor(PrefixScanProgress {
-                                    cursor: None,
-                                    counters: OperationCounters {
-                                        entities: read.entities,
-                                        input_bytes: read.input_bytes,
-                                        ..OperationCounters::default()
-                                    },
+                                source_row::scan_finished(OperationCounters {
+                                    entities: read.entities,
+                                    input_bytes: read.input_bytes,
+                                    ..OperationCounters::default()
                                 }),
                             )));
                         }
@@ -2183,14 +2180,15 @@ impl BulkBuilds {
                             let Some(value) = row else {
                                 continue;
                             };
-                            let Some(blocker) = row_blocker(
+                            let Some(blocker) = source_row::document(
                                 step.definition,
                                 step.limits.max_input_bytes().get(),
                                 entity_id,
-                                &key,
+                                source_row::input_bytes(&key, &value),
                                 &value,
                                 &mut view::Scratch::new(),
                             )
+                            .err()
                             .or(otherwise) else {
                                 continue;
                             };
@@ -2862,35 +2860,6 @@ fn waiting(step: &ScanStep<'_>) -> VectorStepResult {
     VectorStepResult::ordinary(progressed_build(step.stored.stage()))
 }
 
-/// Why the serial scan would block on the source row of `entity_id`, if it
-/// would: the row is larger than a step may read, or does not decode to what
-/// the index's definition requires. `None` for any other row.
-fn row_blocker(
-    definition: &ValidatedVectorIndexDefinition,
-    max_input_bytes: u64,
-    entity_id: IndexEntityId,
-    key: &[u8],
-    value: &[u8],
-    scratch: &mut view::Scratch,
-) -> Option<IndexOperationBlocker> {
-    let entity_kind = definition.element_kind();
-    let observed = key.len().saturating_add(value.len()) as u64;
-    if observed > max_input_bytes {
-        return Some(IndexOperationBlocker::OversizedEntity {
-            entity_kind,
-            entity_id,
-            observed,
-            limit: max_input_bytes,
-        });
-    }
-    stored_vector_document(definition, value, scratch)
-        .is_err()
-        .then_some(IndexOperationBlocker::InvalidSourceData {
-            entity_kind,
-            entity_id,
-        })
-}
-
 /// The blocker of the source row pass 1 stopped at, read through the step's
 /// transaction as the serial scan reads a row it blocks on, or `None` when
 /// the row is gone or readable by now.
@@ -2902,14 +2871,15 @@ async fn source_blocker(
     let Some(value) = step.transaction.get(key).await? else {
         return Ok(None);
     };
-    Ok(row_blocker(
+    Ok(source_row::document(
         step.definition,
         step.limits.max_input_bytes().get(),
         entity_id,
-        key,
+        source_row::input_bytes(key, &value),
         &value,
         &mut view::Scratch::new(),
-    ))
+    )
+    .err())
 }
 
 /// Deletes one bounded batch of what the generation has stored, or returns
@@ -3185,11 +3155,14 @@ impl Source {
                 // The rows ended, or the bytes the probe may read did.
                 return Ok(whole && rows.left.is_empty());
             };
-            if row.key.len().saturating_add(row.value.len()) as u64 > self.max_input_bytes {
-                return Ok(false);
-            }
-            let Ok(document) = stored_vector_document(&self.definition, &row.value, &mut scratch)
-            else {
+            let Ok(document) = source_row::document(
+                &self.definition,
+                self.max_input_bytes,
+                row.entity_id,
+                source_row::input_bytes(&row.key, &row.value),
+                &row.value,
+                &mut scratch,
+            ) else {
                 return Ok(false);
             };
             vectors += u64::from(document.is_some());
@@ -3369,7 +3342,7 @@ impl<'a> SourceRows<'a> {
                     }
                     let read = rows
                         .iter()
-                        .map(|row| row.key.len().saturating_add(row.value.len()) as u64)
+                        .map(|row| source_row::input_bytes(&row.key, &row.value))
                         .sum::<u64>();
                     self.bytes = self.bytes.saturating_sub(read);
                     return Ok(rows);
@@ -3435,21 +3408,22 @@ async fn prepare<D: Distance>(
         let Some(row) = rows.next().await? else {
             break;
         };
-        // The rows [`row_blocker`] names, decoded once here.
-        let input_bytes = row.key.len().saturating_add(row.value.len()) as u64;
-        if input_bytes > source.max_input_bytes {
-            return Ok(Prepared::Blocked {
-                key: row.key,
-                entity_id: row.entity_id,
-            });
-        }
+        let input_bytes = source_row::input_bytes(&row.key, &row.value);
         counts.entities += 1;
         counts.input_bytes = counts.input_bytes.saturating_add(input_bytes);
         progress
             .members_read
             .store(counts.entities, Ordering::Relaxed);
-        let Ok(document) = stored_vector_document(&source.definition, &row.value, &mut scratch)
-        else {
+        // The step that collects the outcome finds the blocker again
+        // ([`source_blocker`]).
+        let Ok(document) = source_row::document(
+            &source.definition,
+            source.max_input_bytes,
+            row.entity_id,
+            input_bytes,
+            &row.value,
+            &mut scratch,
+        ) else {
             return Ok(Prepared::Blocked {
                 key: row.key,
                 entity_id: row.entity_id,
@@ -3661,12 +3635,6 @@ struct WriteBatch<'a, D: Distance> {
 }
 
 impl<D: Distance> WriteBatch<'_, D> {
-    /// A step blocks only while this holds, because a blocked step commits
-    /// what it staged with unchanged progress.
-    fn nothing_staged(&self) -> bool {
-        self.accounting.is_empty() && self.accounting.vector_writes.operations() == 0
-    }
-
     /// Every vector write the step has staged, with `unrecorded` for a node
     /// plan `write` did not record.
     ///
@@ -3703,37 +3671,25 @@ impl<D: Distance> WriteBatch<'_, D> {
         lifecycle: (u64, u64),
         entity_id: IndexEntityId,
     ) -> std::result::Result<u64, Halt> {
-        let limits = self.step.limits;
         let bytes = plan.measurement().encoded_bytes();
-        let (observed, limit) = if bytes > limits.max_single_vector_output_bytes().get() {
-            (bytes, limits.max_single_vector_output_bytes().get())
-        } else if !self
-            .accounting
-            .can_admit_output(cumulative, lifecycle.0, lifecycle.1)
-        {
-            (
-                cumulative
-                    .encoded_bytes()
-                    .saturating_add(self.accounting.lifecycle_bytes)
-                    .saturating_add(lifecycle.1),
-                limits.max_output_bytes().get(),
-            )
-        } else {
-            plan.apply_to(self.step.transaction)?;
-            return Ok(bytes);
-        };
-        Err(if self.nothing_staged() {
-            Halt::Blocked(Blocking::Unconditional(
-                IndexOperationBlocker::OversizedEntity {
-                    entity_kind: self.step.definition.element_kind(),
-                    entity_id,
-                    observed,
-                    limit,
-                },
-            ))
-        } else {
-            Halt::BatchFull
-        })
+        match source_row::admission(
+            &self.accounting,
+            self.step.definition.element_kind(),
+            entity_id,
+            bytes,
+            cumulative,
+            lifecycle.0,
+            lifecycle.1,
+        ) {
+            source_row::Admission::Admit => {
+                plan.apply_to(self.step.transaction)?;
+                Ok(bytes)
+            }
+            source_row::Admission::BatchFull => Err(Halt::BatchFull),
+            source_row::Admission::Blocked(blocker) => {
+                Err(Halt::Blocked(Blocking::Unconditional(blocker)))
+            }
+        }
     }
 
     /// The halt of a plan made for the source row of `entity_id` at `key`:
@@ -3892,20 +3848,20 @@ impl<D: Distance> WriteBatch<'_, D> {
                 }
             };
             let entity_id = row.entity_id;
-            let input_bytes = row.key.len().saturating_add(row.value.len()) as u64;
-            // A row blocks only a step that has nothing to commit.
-            let idle = read.rows.is_empty() && self.nothing_staged();
-            // A row past the step's input limit is not decoded.
-            let readable = reading
-                .can_admit_input(input_bytes)
-                .then(|| stored_vector_document(step.definition, &row.value, &mut scratch).ok())
-                .flatten();
-            let Some(document) = readable else {
-                if !idle {
+            let input_bytes = source_row::input_bytes(&row.key, &row.value);
+            let Ok(document) = source_row::document(
+                step.definition,
+                reading.input_room(),
+                entity_id,
+                input_bytes,
+                &row.value,
+                &mut scratch,
+            ) else {
+                // A row blocks only a step that has nothing to commit, and
+                // the blocking step finds its blocker again.
+                if !(read.rows.is_empty() && self.accounting.nothing_staged()) {
                     return Ok(read);
                 }
-                // The oversized row of a step that read nothing else, or a
-                // row that does not decode: the serial scan blocks on both.
                 return Err(Halt::Blocked(Blocking::Row {
                     key: row.key,
                     entity_id,
@@ -4242,13 +4198,7 @@ async fn write_step<D: Distance>(
     // counts them: pass 1 stored nothing of what it read.
     let (counters, single_vector_output_bytes) = accounting.finish_with_max()?;
     let (stage, next) = if stored {
-        (
-            VectorBuildStage::ValidateDescriptor(PrefixScanProgress {
-                cursor: None,
-                counters,
-            }),
-            None,
-        )
+        (source_row::scan_finished(counters), None)
     } else {
         let next = BulkBuildProgress {
             scan: SourceScanProgress {
