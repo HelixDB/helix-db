@@ -450,9 +450,8 @@ use slatedb::{Db, DbTransaction, IsolationLevel};
 use super::{
     corruption, delete_delta_and_applied_rows, delete_physical_namespace, deterministic_layer,
     lifecycle_write_measurement, measurement_error, operation_error, progressed_build, source_row,
-    stage_applied, AppliedStateTransition, CleanupWorkOutcome, IndexStateVectorPhysical,
-    PhysicalCleanupOutcome, PhysicalRows, VectorBatchAccounting, VectorCleanupResume,
-    VectorPlanTarget, VectorStepResult,
+    stage_applied, AppliedStateTransition, CleanupWorkOutcome, PhysicalCleanupOutcome,
+    PhysicalRows, VectorBatchAccounting, VectorCleanupResume, VectorPlanTarget, VectorStepResult,
 };
 use crate::config::{
     self, IndexLifecycleScanTuning, SearchIndexBatchLimits, VectorBulkBuildMemory,
@@ -1514,6 +1513,37 @@ enum BuildState {
 }
 
 impl BuildState {
+    /// A build that deletes what its generation's namespace stores, from the
+    /// start, and then does `then`.
+    fn discarding(physical_index_id: VectorPhysicalIndexId, then: AfterDiscard) -> Self {
+        Self::Discarding {
+            physical_index_id,
+            resume: None,
+            deleted: 0,
+            then,
+        }
+    }
+
+    /// Whether what this process holds in this state is still what `stored`
+    /// says. A state that is not was overtaken by something else that moved
+    /// the scan, an unreported commit or another process, which may have
+    /// stored rows; the build decides again from what is stored.
+    fn holds(&self, stored: &StoredScan) -> bool {
+        match self {
+            Self::Undecided | Self::Serial => true,
+            // Only the bulk stage has rows to delete.
+            Self::Discarding { .. } => matches!(stored, StoredScan::Bulk(_)),
+            // The scan the build was to start.
+            Self::Fresh { stored: held, .. } => held == stored,
+            // An attempt whose count did not land never started.
+            Self::Starting(starting) => stored.is_bulk(&starting.attempt),
+            Self::Preparing(preparation) => stored.is_bulk(&preparation.attempt),
+            // The stored rows are discarded where the graph is left behind.
+            Self::Writing(writing) => stored.is_bulk(&writing.committed),
+            Self::Blocking(_) => stored.is_unstarted(),
+        }
+    }
+
     /// What the status reports of a build in this state.
     fn activity(&self) -> Option<Activity> {
         match self {
@@ -1583,6 +1613,9 @@ pub(super) struct ScanStep<'a> {
     pub(super) scope: DataScope,
     pub(super) operation: &'a IndexOperationRecord,
     pub(super) record: &'a IndexRecordV2,
+    /// The physical layout `record` gives the generation, resolved once for
+    /// the step.
+    pub(super) layout: VectorPhysicalLayout,
     pub(super) definition: &'a ValidatedVectorIndexDefinition,
     pub(super) stored: &'a StoredScan,
     pub(super) limits: SearchIndexBatchLimits,
@@ -1808,6 +1841,9 @@ impl BulkBuilds {
         let operation_id = step.operation.operation_id();
         let ran = |result: VectorStepResult| Ok(Stepped::Ran(ScanOutcome::Bulk(Box::new(result))));
         'steps: loop {
+            if !state.holds(step.stored) {
+                *state = BuildState::Undecided;
+            }
             let next = match &mut *state {
                 BuildState::Serial => {
                     return Ok(Stepped::Ran(match step.stored {
@@ -1827,8 +1863,9 @@ impl BulkBuilds {
                     resume,
                     ..
                 } => match step.stored {
-                    // Only the bulk stage has rows to delete.
-                    StoredScan::Serial(_) => Ok(BuildState::Undecided),
+                    StoredScan::Serial(_) => Err(HelixDbError::InvariantViolation(
+                        "a discarding bulk vector build is held under the serial stage".to_string(),
+                    )),
                     StoredScan::Bulk(stored) => {
                         let discarded =
                             discard::<D>(step, stored, *physical_index_id, resume.as_ref()).await;
@@ -1877,11 +1914,6 @@ impl BulkBuilds {
                         }
                     }
                 },
-                // Something else moved the scan this build was to start, and
-                // may have stored rows.
-                BuildState::Fresh { stored, .. } if *stored != *step.stored => {
-                    Ok(BuildState::Undecided)
-                }
                 BuildState::Fresh {
                     physical_index_id,
                     probed,
@@ -1912,11 +1944,6 @@ impl BulkBuilds {
                         }
                         Err(error) => Err(error),
                     }
-                }
-                // The commit that counted the attempt did not land, so no
-                // attempt has started.
-                BuildState::Starting(starting) if !step.stored.is_bulk(&starting.attempt) => {
-                    Ok(BuildState::Undecided)
                 }
                 BuildState::Starting(_) => {
                     // The count must outlive this process before the attempt
@@ -1979,11 +2006,6 @@ impl BulkBuilds {
                         attempt,
                         progress,
                     }))
-                }
-                BuildState::Preparing(preparation)
-                    if !step.stored.is_bulk(&preparation.attempt) =>
-                {
-                    Ok(BuildState::Undecided)
                 }
                 BuildState::Preparing(preparation) => {
                     // Parked before the look: the passes wake the operation
@@ -2072,11 +2094,6 @@ impl BulkBuilds {
                         Err(error) => Err(error),
                     }
                 }
-                // The stored scan moved without this graph, which an
-                // unreported commit can do: the stored rows are discarded.
-                BuildState::Writing(writing) if !step.stored.is_bulk(&writing.committed) => {
-                    Ok(BuildState::Undecided)
-                }
                 BuildState::Writing(writing) => 'writing: {
                     if writing.write_ahead == WriteAhead::Windowed {
                         // Parked before the look: the flush wakes the
@@ -2148,7 +2165,6 @@ impl BulkBuilds {
                         Ok(Written::Blocked(blocking)) => self.leave(step, blocking),
                     }
                 }
-                BuildState::Blocking(_) if !step.stored.is_unstarted() => Ok(BuildState::Undecided),
                 BuildState::Blocking(blocking) => {
                     // A row blocks only while it is still what it was, so it
                     // is read first: a read the outbox retries leaves the
@@ -2370,21 +2386,10 @@ impl BulkBuilds {
     fn leave(&self, step: &ScanStep<'_>, blocking: Blocking) -> Result<BuildState> {
         match step.stored {
             StoredScan::Serial(_) => Ok(BuildState::Blocking(blocking)),
-            StoredScan::Bulk(_) => {
-                let IndexStateVectorPhysical { layout } =
-                    IndexStateVectorPhysical::from_record(step.record)?;
-                let VectorPhysicalLayout::Unpartitioned { physical_index_id } = layout else {
-                    return Err(corruption(
-                        "bulk vector build targets a partitioned generation",
-                    ));
-                };
-                Ok(BuildState::Discarding {
-                    physical_index_id,
-                    resume: None,
-                    deleted: 0,
-                    then: AfterDiscard::Block(blocking),
-                })
-            }
+            StoredScan::Bulk(_) => Ok(BuildState::discarding(
+                step.bulk_namespace()?,
+                AfterDiscard::Block(blocking),
+            )),
         }
     }
 
@@ -2393,19 +2398,10 @@ impl BulkBuilds {
     /// stored and scans serially at once, in this process, without another
     /// attempt.
     fn give_up(&self, step: &ScanStep<'_>, reason: VectorSerialBuildReason) -> Result<BuildState> {
-        let IndexStateVectorPhysical { layout } =
-            IndexStateVectorPhysical::from_record(step.record)?;
-        let VectorPhysicalLayout::Unpartitioned { physical_index_id } = layout else {
-            return Err(corruption(
-                "bulk vector build targets a partitioned generation",
-            ));
-        };
-        Ok(BuildState::Discarding {
-            physical_index_id,
-            resume: None,
-            deleted: 0,
-            then: AfterDiscard::Serial(reason),
-        })
+        Ok(BuildState::discarding(
+            step.bulk_namespace()?,
+            AfterDiscard::Serial(reason),
+        ))
     }
 
     /// The state of a build whose bulk attempt failed with `error`, which
@@ -2431,26 +2427,16 @@ impl BulkBuilds {
         failed: Failed,
     ) -> Result<BuildState> {
         let operation_id = step.operation.operation_id();
-        let layout = match (
-            step.stored,
-            IndexStateVectorPhysical::from_record(step.record),
-        ) {
+        let falling_back = match (step.stored, step.bulk_namespace()) {
             // Nothing of a bulk attempt is stored under the serial stage.
-            (StoredScan::Serial(_), _) => None,
-            (StoredScan::Bulk(_), Ok(IndexStateVectorPhysical { layout })) => Some(layout),
-            (StoredScan::Bulk(_), Err(_)) => return Err(error),
-        };
-        let falling_back = match layout {
-            None => self.serial(operation_id, VectorSerialBuildReason::BulkAttemptFailed),
-            Some(VectorPhysicalLayout::Unpartitioned { physical_index_id }) => {
-                BuildState::Discarding {
-                    physical_index_id,
-                    resume: None,
-                    deleted: 0,
-                    then: AfterDiscard::Serial(VectorSerialBuildReason::BulkAttemptFailed),
-                }
+            (StoredScan::Serial(_), _) => {
+                self.serial(operation_id, VectorSerialBuildReason::BulkAttemptFailed)
             }
-            Some(VectorPhysicalLayout::Partitioned) => return Err(error),
+            (StoredScan::Bulk(_), Ok(physical_index_id)) => BuildState::discarding(
+                physical_index_id,
+                AfterDiscard::Serial(VectorSerialBuildReason::BulkAttemptFailed),
+            ),
+            (StoredScan::Bulk(_), Err(_)) => return Err(error),
         };
         match failed {
             Failed::Attempt => tracing::error!(
@@ -2477,13 +2463,8 @@ impl BulkBuilds {
     /// under it, or the stored rows cannot be deleted.
     fn failed(&self, step: &ScanStep<'_>, error: HelixDbError) -> Result<BuildState> {
         let operation_id = step.operation.operation_id();
-        let (StoredScan::Bulk(_), Ok(IndexStateVectorPhysical { layout })) = (
-            step.stored,
-            IndexStateVectorPhysical::from_record(step.record),
-        ) else {
-            return Err(error);
-        };
-        let VectorPhysicalLayout::Unpartitioned { physical_index_id } = layout else {
+        let (StoredScan::Bulk(_), Ok(physical_index_id)) = (step.stored, step.bulk_namespace())
+        else {
             return Err(error);
         };
         tracing::warn!(
@@ -2491,12 +2472,10 @@ impl BulkBuilds {
             %error,
             "vector build's serial scan failed: it leaves the bulk stage before the failure blocks it"
         );
-        Ok(BuildState::Discarding {
+        Ok(BuildState::discarding(
             physical_index_id,
-            resume: None,
-            deleted: 0,
-            then: AfterDiscard::Block(Blocking::Failure(error)),
-        })
+            AfterDiscard::Block(Blocking::Failure(error)),
+        ))
     }
 
     /// Whether a build that paces its writes may write another step: the
@@ -2556,36 +2535,25 @@ impl BulkBuilds {
     /// deleted before anything else.
     fn decide(&self, step: &ScanStep<'_>) -> Result<BuildState> {
         let operation_id = step.operation.operation_id();
-        let IndexStateVectorPhysical { layout } =
-            IndexStateVectorPhysical::from_record(step.record)?;
-        match (layout, step.stored) {
-            (VectorPhysicalLayout::Partitioned, StoredScan::Serial(_)) => {
-                Ok(self.serial(operation_id, VectorSerialBuildReason::TenantPartitioned))
-            }
-            (VectorPhysicalLayout::Partitioned, StoredScan::Bulk(_)) => Err(corruption(
-                "bulk vector build targets a partitioned generation",
-            )),
-            (VectorPhysicalLayout::Unpartitioned { .. }, StoredScan::Serial(progress))
-                if progress.cursor.is_some() =>
-            {
-                Ok(self.serial(operation_id, VectorSerialBuildReason::ResumedSerialScan))
-            }
-            (VectorPhysicalLayout::Unpartitioned { physical_index_id }, StoredScan::Serial(_)) => {
-                Ok(BuildState::Fresh {
+        match step.stored {
+            StoredScan::Serial(progress) => Ok(match step.layout {
+                VectorPhysicalLayout::Partitioned => {
+                    self.serial(operation_id, VectorSerialBuildReason::TenantPartitioned)
+                }
+                VectorPhysicalLayout::Unpartitioned { .. } if progress.cursor.is_some() => {
+                    self.serial(operation_id, VectorSerialBuildReason::ResumedSerialScan)
+                }
+                VectorPhysicalLayout::Unpartitioned { physical_index_id } => BuildState::Fresh {
                     physical_index_id,
                     stored: step.stored.clone(),
                     probed: false,
                     held: Held::Nothing,
-                })
-            }
-            (VectorPhysicalLayout::Unpartitioned { physical_index_id }, StoredScan::Bulk(_)) => {
-                Ok(BuildState::Discarding {
-                    physical_index_id,
-                    resume: None,
-                    deleted: 0,
-                    then: AfterDiscard::Attempt,
-                })
-            }
+                },
+            }),
+            StoredScan::Bulk(_) => Ok(BuildState::discarding(
+                step.bulk_namespace()?,
+                AfterDiscard::Attempt,
+            )),
         }
     }
 
@@ -2804,6 +2772,17 @@ struct Reserved {
 }
 
 impl ScanStep<'_> {
+    /// The one physical namespace a bulk build of the step's generation
+    /// writes: a generation partitioned by tenant is never built in bulk.
+    fn bulk_namespace(&self) -> Result<VectorPhysicalIndexId> {
+        match self.layout {
+            VectorPhysicalLayout::Unpartitioned { physical_index_id } => Ok(physical_index_id),
+            VectorPhysicalLayout::Partitioned => Err(corruption(
+                "bulk vector build targets a partitioned generation",
+            )),
+        }
+    }
+
     /// The build's source as it is now: the label's members up to the
     /// build's bound, in a snapshot taken after the build's creation
     /// committed, so every later write to a row of theirs has a queued
@@ -4114,10 +4093,7 @@ async fn write_step<D: Distance>(
         ..
     } = writing;
     let progress = &committed.scan;
-    let IndexStateVectorPhysical { layout } = IndexStateVectorPhysical::from_record(step.record)?;
-    let VectorPhysicalLayout::Unpartitioned { physical_index_id } = layout else {
-        return Err(corruption("bulk vector build targets a partitioned generation").into());
-    };
+    let physical_index_id = step.bulk_namespace()?;
     let target = VectorPlanTarget::build(step.scope, step.operation, step.record)?;
     let handle = target.physical::<D>(physical_index_id)?;
     // Source rows are read untracked and vector rows are staged here before

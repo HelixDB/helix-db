@@ -2789,12 +2789,13 @@ async fn step_build<D: Distance>(
     build_cache: &VectorBuildCache,
     bulk: &bulk::BulkBuilds,
 ) -> Result<VectorStepResult> {
-    let scan_step = |stored| bulk::ScanStep {
+    let scan_step = |stored, layout| bulk::ScanStep {
         db,
         transaction,
         scope,
         operation,
         record,
+        layout,
         definition,
         stored,
         limits,
@@ -2828,16 +2829,20 @@ async fn step_build<D: Distance>(
             .await
         }
         VectorBuildStage::Scan(progress) => {
+            let IndexStateVectorPhysical { layout } =
+                IndexStateVectorPhysical::from_record(record)?;
             step_scan::<D>(
-                &scan_step(&bulk::StoredScan::Serial(progress.clone())),
+                &scan_step(&bulk::StoredScan::Serial(progress.clone()), layout),
                 build_cache,
                 bulk,
             )
             .await
         }
         VectorBuildStage::BulkBuild(progress) => {
+            let IndexStateVectorPhysical { layout } =
+                IndexStateVectorPhysical::from_record(record)?;
             step_scan::<D>(
-                &scan_step(&bulk::StoredScan::Bulk(progress.clone())),
+                &scan_step(&bulk::StoredScan::Bulk(progress.clone()), layout),
                 build_cache,
                 bulk,
             )
