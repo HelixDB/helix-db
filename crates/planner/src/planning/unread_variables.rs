@@ -55,6 +55,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use helix_ast::batch::{BatchCondition, BatchEntry, NamedQuery};
+use helix_ast::expr;
 use helix_ast::graph::{EdgeRef, NodeRef};
 use helix_ast::traversal::AstNode;
 
@@ -326,6 +327,10 @@ struct Usage<'a> {
     writes: BTreeMap<&'a str, usize>,
     /// Names written by `as`/`store`.
     captures: BTreeSet<&'a str>,
+    /// Names some step reads other than as an `n(var)`/`e(var)` source.
+    /// `select` and `inject` hand on the stored rows, path history and all,
+    /// so these names may be read with their history.
+    history_reads: BTreeSet<&'a str>,
     /// Whether some entry runs only if the entry before it returned rows,
     /// which removing an entry would change.
     reads_previous_entry: bool,
@@ -375,10 +380,15 @@ impl<'a> Usage<'a> {
             _ => {}
         }
         let (input, nested, reads) = step(node);
-        reads
-            .into_iter()
-            .flatten()
-            .for_each(|read| *self.reads.entry(read.name()).or_default() += 1);
+        reads.into_iter().flatten().for_each(|read| {
+            *self.reads.entry(read.name()).or_default() += 1;
+            match read {
+                Read::Other(name) => {
+                    self.history_reads.insert(name);
+                }
+                Read::Source(..) => {}
+            }
+        });
         input
             .into_iter()
             .chain(nested)
@@ -452,6 +462,24 @@ fn source_mut(node: &mut AstNode) -> &mut AstNode {
 /// within the depth it was sized for.
 const MAX_INLINED_DEPTH: usize = helix_ast::query::MAX_REQUEST_JSON_DEPTH;
 
+/// JSON levels above an entry's root in a request body: the body, its
+/// `query`, the `read` or `write` batch, its `entries`, the entry and its
+/// `query`.
+const ENTRY_ROOT_JSON_DEPTH: usize = 6;
+
+/// The most steps an entry's input chain may have once its inlined source
+/// is spliced in: the most a JSON request can send.
+///
+/// Each step nests its input two JSON levels deeper (the variant tag and its
+/// fields), so no entry of a request within
+/// [`helix_ast::query::MAX_REQUEST_JSON_DEPTH`] has more. [`MAX_INLINED_DEPTH`]
+/// alone would let a spliced chain have about twice as many, since a step
+/// is only one of its levels; recursive walks over steps (planning,
+/// lowering, execution) take the deepest frames, so inlining never builds a
+/// longer chain than a client could send.
+const MAX_INLINED_STEPS: usize =
+    (helix_ast::query::MAX_REQUEST_JSON_DEPTH - ENTRY_ROOT_JSON_DEPTH) / 2;
+
 /// The most bytes of definitions, as compact JSON, inlining may copy across
 /// a batch.
 ///
@@ -471,9 +499,9 @@ const MAX_COPIED_BYTES: usize = 1 << 20;
 /// yields exactly its rows: the same elements, in the same order, with the
 /// same repeats. Only the row path differs: `n(var)` starts each row's path
 /// afresh while the inlined traversal keeps its history, which only a
-/// [`history_blind`] consumer is sure not to see. Searches, bindings,
-/// captures, variable reads, mutations, branches and terminals are not
-/// plain.
+/// [`history_blind`] consumer whose own name is never read with its history
+/// is sure not to see. Searches, bindings, captures, variable reads,
+/// mutations, branches and terminals are not plain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stream {
     element: Element,
@@ -644,16 +672,32 @@ struct Measure {
     bytes: usize,
     /// Levels it nests, itself the first; see [`AstNode::nesting_depth`].
     depth: usize,
+    /// Steps in its input chain, its source included.
+    steps: usize,
 }
+
+/// The most rows a [`Consumption::Page`] may end at.
+///
+/// A page of a dense source reads only the rows up to its end, so inlining
+/// it next to a consumer that reads the whole source reads at most this many
+/// rows on top of the one full read materializing makes. A longer window, or
+/// one whose end is only known at run time, may read about as much as the
+/// whole source, so it counts as a full read.
+const MAX_PAGE_ROWS: usize = 1_000;
 
 /// How a consumer reads the source it would inline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Consumption {
     /// Stops at the first row (`exists`), in whatever order rows come.
     Probe,
-    /// Stops after a window (`limit`, `range`) whose rows depend on the
-    /// order the source yields them in.
+    /// Stops after a window (`limit`, `range`) that ends within
+    /// [`MAX_PAGE_ROWS`] rows, and whose rows depend on the order the source
+    /// yields them in.
     Page,
+    /// A window whose rows depend on the order the source yields them in,
+    /// like a page, but which may read every row, like a full read: it ends
+    /// past [`MAX_PAGE_ROWS`] or at a bound only known at run time.
+    Window,
     /// May read every row: a count, a sort, a filter or an unbounded stream.
     Full,
 }
@@ -663,6 +707,10 @@ impl Consumption {
     /// `dedup`. A filter, sort or expansion below a window can make the
     /// window read the whole source, so the window must come first.
     fn of(root: &AstNode) -> Self {
+        let page = |end: &expr::StreamBound| match end {
+            expr::StreamBound::Literal(end) if *end <= MAX_PAGE_ROWS => Self::Page,
+            expr::StreamBound::Literal(_) | expr::StreamBound::Expr(_) => Self::Window,
+        };
         let chain = std::iter::successors(Some(root), |node| step(node).0).collect::<Vec<_>>();
         chain
             .iter()
@@ -671,9 +719,19 @@ impl Consumption {
             .find(|node| !matches!(node, AstNode::Dedup { .. }))
             .map_or(Self::Full, |node| match node {
                 AstNode::Exists { .. } => Self::Probe,
-                AstNode::Limit { .. } | AstNode::Range { .. } => Self::Page,
+                AstNode::Limit { count: end, .. } | AstNode::Range { end, .. } => page(end),
                 _ => Self::Full,
             })
+    }
+
+    /// Whether it may read the whole source, whatever the source.
+    const fn reads_all(self) -> bool {
+        matches!(self, Self::Window | Self::Full)
+    }
+
+    /// Whether its rows depend on the order the source yields them in.
+    const fn windowed(self) -> bool {
+        matches!(self, Self::Page | Self::Window)
     }
 }
 
@@ -692,18 +750,24 @@ impl Consumption {
 ///   are all [`history_blind`] for the rows they see;
 /// - every entry from the definition to the last consumer is read-only, so
 ///   each consumer sees the graph the definition saw;
-/// - no entry depends on whether the entry before it returned rows; and
+/// - no entry depends on whether the entry before it returned rows;
+/// - no consumer's own name is read with its history: by `select`,
+///   `inject` or any read but an `n(var)`/`e(var)` source. A consumer's rows
+///   keep the path of the definition spliced below it, which those reads
+///   hand on unchanged; and
 /// - several consumers agree on rows: the definition has no window or sort
-///   and at most one consumer is a [`Consumption::Page`]. Each consumer
-///   plans its copy on its own, so two pages could each see the rows in a
-///   different order and overlap or miss rows.
+///   and at most one consumer is a window ([`Consumption::Page`] or
+///   [`Consumption::Window`]). Each consumer plans its copy on its own, so
+///   two windows could each see the rows in a different order and overlap
+///   or miss rows.
 ///
 /// It also never reads the source in full more than once, as materializing
 /// it does: at most one consumer may read the whole source. That is a
-/// [`Consumption::Full`] consumer, or any consumer of a stream that is not
-/// [`Stream::dense`]. Every consumer stays within [`MAX_INLINED_DEPTH`] once
-/// spliced, and the copies of all definitions together within
-/// [`MAX_COPIED_BYTES`].
+/// [`Consumption::Full`] or [`Consumption::Window`] consumer, or any consumer
+/// of a stream that is not [`Stream::dense`]; a probe or a page of a dense
+/// stream reads at most [`MAX_PAGE_ROWS`] rows. Every consumer stays within
+/// [`MAX_INLINED_DEPTH`] and [`MAX_INLINED_STEPS`] once spliced, and the
+/// copies of all definitions together within [`MAX_COPIED_BYTES`].
 #[derive(Debug, Default)]
 struct Inlinings {
     /// The last consumer of each inlined definition, by definition.
@@ -793,18 +857,30 @@ impl Inlinings {
                     .get(&definition)
                     .map(|source| measures[source]);
                 // The spliced source sits at the bottom of the definition's
-                // input chain, so its levels start there. Each entry is
-                // walked once, and the depth of a spliced source is reused.
-                let depth = inner.map_or(0, |inner| {
-                    std::iter::successors(Some(&query.root), |node| step(node).0).count() - 1
-                        + inner.depth
-                });
-                let depth = query.root.nesting_depth().max(depth);
+                // input chain, in place of its own source, so its levels and
+                // steps start there. Each entry is walked once, and the
+                // measure of a spliced source is reused.
+                let chain = std::iter::successors(Some(&query.root), |node| step(node).0).count();
+                let steps = inner.map_or(chain, |inner| chain - 1 + inner.steps);
+                let depth = query
+                    .root
+                    .nesting_depth()
+                    .max(inner.map_or(0, |inner| chain - 1 + inner.depth));
+                // A consumer's own rows keep the spliced definition's path,
+                // so a consumer whose name is read with its history keeps the
+                // definition materialized. `n(var)`/`e(var)` reads of it
+                // start afresh, so a chain of variables still inlines.
                 let roots = consumers
                     .iter()
                     .map(|&index| {
                         top_level(index)
-                            .filter(|consumer| consumer.condition.is_none())
+                            .filter(|consumer| {
+                                consumer.condition.is_none()
+                                    && consumer
+                                        .name
+                                        .as_deref()
+                                        .is_none_or(|name| !usage.history_reads.contains(name))
+                            })
                             .map(|consumer| &consumer.root)
                     })
                     .collect::<Option<Vec<_>>>()?;
@@ -822,6 +898,7 @@ impl Inlinings {
                             // The entry, the steps above its source, then the
                             // definition in the source's place.
                             && 1 + above.len() + depth <= MAX_INLINED_DEPTH
+                            && above.len() + steps <= MAX_INLINED_STEPS
                     });
                 let consumptions = roots
                     .iter()
@@ -829,13 +906,10 @@ impl Inlinings {
                     .collect::<Vec<_>>();
                 let whole_reads = consumptions
                     .iter()
-                    .filter(|&&read| read == Consumption::Full || !stream.dense)
+                    .filter(|read| read.reads_all() || !stream.dense)
                     .count();
-                let pages = consumptions
-                    .iter()
-                    .filter(|&&read| read == Consumption::Page)
-                    .count();
-                let agree = consumers.len() == 1 || (!stream.ordered && pages <= 1);
+                let windows = consumptions.iter().filter(|read| read.windowed()).count();
+                let agree = consumers.len() == 1 || (!stream.ordered && windows <= 1);
                 if !(exact && agree && whole_reads <= 1) {
                     return None;
                 }
@@ -845,8 +919,16 @@ impl Inlinings {
                     .map_or(usize::MAX, |json| json.len())
                     .saturating_add(inner.map_or(0, |inner| inner.bytes));
                 let copies = (consumers.len() - 1).saturating_mul(bytes);
-                (copied.saturating_add(copies) <= MAX_COPIED_BYTES)
-                    .then_some((last, consumers, Measure { bytes, depth }, copies))
+                (copied.saturating_add(copies) <= MAX_COPIED_BYTES).then_some((
+                    last,
+                    consumers,
+                    Measure {
+                        bytes,
+                        depth,
+                        steps,
+                    },
+                    copies,
+                ))
             })();
             let Some((last, consumers, measure, copies)) = inlining else {
                 continue;

@@ -516,6 +516,218 @@ fn consumers_that_can_see_path_history_keep_the_variable_materialized() {
 }
 
 #[test]
+fn consumers_read_with_their_history_keep_the_variable_materialized() {
+    // A consumer's rows keep the spliced definition's hops, and `select`
+    // and `inject` hand its rows on unchanged, so a consumer whose own name
+    // they read keeps `v` materialized however history-blind its steps are.
+    let two_hops = || g().n(0_u64).out(Some("L")).out(Some("L"));
+    let var = || g().n(NodeRef::var("v"));
+    for consumer in [var(), var().has_label("Node"), var().dedup()] {
+        for reader in [
+            g().inject("r").path().into_ast(),
+            g().inject("r").simple_path().count().into_ast(),
+            g().n(0_u64).select("r").path().into_ast(),
+            g().n(0_u64).inject("r").path().into_ast(),
+            // Any read but a source keeps it, though these see only IDs.
+            g().n(NodeRef::All).within("r").id().into_ast(),
+            g().n(NodeRef::All).without("r").id().into_ast(),
+        ] {
+            assert_unchanged(&raw(
+                vec![
+                    ("v", two_hops().into_ast()),
+                    ("r", consumer.clone().into_ast()),
+                    ("x", reader),
+                ],
+                &["x"],
+            ));
+        }
+    }
+    // Read from a for-each body too.
+    assert_unchanged(
+        &read_batch()
+            .var_as("v", two_hops())
+            .var_as("r", var())
+            .for_each_param("items", read_batch().var_as("x", g().inject("r").path()))
+            .returning(Vec::<String>::new()),
+    );
+    // Edges: `other_n` after `inject` picks the endpoint the path did not
+    // arrive from.
+    let other_n_of_r = AstNode::Id {
+        input: Box::new(AstNode::OtherN {
+            input: Box::new(AstNode::Inject {
+                input: None,
+                variable: "r".to_owned(),
+            }),
+        }),
+    };
+    assert_unchanged(&raw(
+        vec![
+            ("es", g().n(1_u64).out_e(Some("L")).into_ast()),
+            ("r", g().e(EdgeRef::var("es")).into_ast()),
+            ("x", other_n_of_r),
+        ],
+        &["x"],
+    ));
+    // A chain stops before the link read with its history; the links before
+    // it inline into it, since `n(var)` reads of a link start afresh.
+    assert_rewrites_to(
+        read_batch()
+            .var_as("a", g().n(0_u64).out(Some("L")))
+            .var_as("b", g().n(NodeRef::var("a")).out(Some("L")))
+            .var_as("r", g().n(NodeRef::var("b")))
+            .var_as("x", g().inject("r").path())
+            .returning(["x"]),
+        read_batch()
+            .var_as("b", two_hops())
+            .var_as("r", g().n(NodeRef::var("b")))
+            .var_as("x", g().inject("r").path())
+            .returning(["x"]),
+    );
+    // Reads of the consumer as a source, in a condition or in `returning`
+    // see no history, so `v` still inlines.
+    assert_rewrites_to(
+        read_batch()
+            .var_as("v", two_hops())
+            .var_as("r", var())
+            .var_as("x", g().n(NodeRef::var("r")).path())
+            .var_as_if(
+                "y",
+                BatchCondition::VarNotEmpty("r".to_owned()),
+                g().n(0_u64).id(),
+            )
+            .returning(["r", "x", "y"]),
+        read_batch()
+            .var_as("r", two_hops())
+            .var_as("x", g().n(NodeRef::var("r")).path())
+            .var_as_if(
+                "y",
+                BatchCondition::VarNotEmpty("r".to_owned()),
+                g().n(0_u64).id(),
+            )
+            .returning(["r", "x", "y"]),
+    );
+}
+
+#[test]
+fn consumptions_classify_by_the_first_step_above_the_source() {
+    let var = || g().n(NodeRef::var("v"));
+    let param = || helix_ast::expr::Expr::param("n");
+    for (consumer, expected) in [
+        (var().exists().into_ast(), Consumption::Probe),
+        (var().dedup().exists().into_ast(), Consumption::Probe),
+        (
+            var().limit(MAX_PAGE_ROWS).id().into_ast(),
+            Consumption::Page,
+        ),
+        (
+            var().dedup().limit(1_usize).id().into_ast(),
+            Consumption::Page,
+        ),
+        (
+            var().range(10_usize, MAX_PAGE_ROWS).id().into_ast(),
+            Consumption::Page,
+        ),
+        (
+            var().limit(MAX_PAGE_ROWS + 1).id().into_ast(),
+            Consumption::Window,
+        ),
+        (
+            var().limit(1_000_000_usize).values(vec!["x"]).into_ast(),
+            Consumption::Window,
+        ),
+        (
+            var().range(0_usize, MAX_PAGE_ROWS + 1).id().into_ast(),
+            Consumption::Window,
+        ),
+        (var().limit(param()).id().into_ast(), Consumption::Window),
+        (
+            var().range(0_usize, param()).id().into_ast(),
+            Consumption::Window,
+        ),
+        (var().id().into_ast(), Consumption::Full),
+        (var().count().into_ast(), Consumption::Full),
+        (
+            var().skip(1_usize).limit(1_usize).id().into_ast(),
+            Consumption::Full,
+        ),
+        (
+            var()
+                .where_(Predicate::eq("x", 1))
+                .limit(1_usize)
+                .id()
+                .into_ast(),
+            Consumption::Full,
+        ),
+        (var().into_ast(), Consumption::Full),
+    ] {
+        assert_eq!(Consumption::of(&consumer), expected, "{consumer:#?}");
+    }
+}
+
+#[test]
+fn only_short_pages_count_as_bounded_reads() {
+    let var = || g().n(NodeRef::var("v"));
+    let with_a_list = |page: helix_ast::traversal::Traversal<helix_ast::traversal::Terminal>| {
+        read_batch()
+            .var_as("v", users())
+            .var_as("a", var().id())
+            .var_as("b", page)
+            .returning(["a", "b"])
+    };
+    // A page this long reads about as much as the whole label, so next to a
+    // full read it keeps `v` materialized: the label is read once.
+    for page in [
+        var().limit(1_000_000_usize).values(vec!["x"]),
+        var().limit(MAX_PAGE_ROWS + 1).id(),
+        var().range(5_usize, MAX_PAGE_ROWS + 1).id(),
+        var().limit(helix_ast::expr::Expr::param("n")).id(),
+    ] {
+        assert_unchanged(&with_a_list(page));
+    }
+    // A short page reads at most `MAX_PAGE_ROWS` rows on top of the full
+    // read.
+    assert_rewrites_to(
+        with_a_list(var().limit(MAX_PAGE_ROWS).values(vec!["x"])),
+        read_batch()
+            .var_as("a", users().id())
+            .var_as("b", users().limit(MAX_PAGE_ROWS).values(vec!["x"]))
+            .returning(["a", "b"]),
+    );
+    // A long window is still a window: next to a page the two could each
+    // see the rows in a different order.
+    assert_unchanged(
+        &read_batch()
+            .var_as("v", users())
+            .var_as("a", var().exists())
+            .var_as("b", var().limit(MAX_PAGE_ROWS + 1).id())
+            .var_as("c", var().limit(5_usize).id())
+            .returning(["a", "b", "c"]),
+    );
+    // Alone, a consumer reads the source once whatever its window.
+    assert_rewrites_to(
+        read_batch()
+            .var_as("v", users())
+            .var_as("b", var().limit(1_000_000_usize).id())
+            .returning(["b"]),
+        read_batch()
+            .var_as("b", users().limit(1_000_000_usize).id())
+            .returning(["b"]),
+    );
+    // Probes still read one row each next to a long window.
+    assert_rewrites_to(
+        read_batch()
+            .var_as("v", users())
+            .var_as("a", var().exists())
+            .var_as("b", var().limit(1_000_000_usize).id())
+            .returning(["a", "b"]),
+        read_batch()
+            .var_as("a", users().exists())
+            .var_as("b", users().limit(1_000_000_usize).id())
+            .returning(["a", "b"]),
+    );
+}
+
+#[test]
 fn history_blind_consumers_inline_expanded_definitions() {
     let two_hops = || g().n(0_u64).out(Some("L")).out(Some("L"));
     assert_rewrites_to(
@@ -910,8 +1122,8 @@ fn depth(entry: &BatchEntry) -> usize {
 }
 
 #[test]
-fn inlining_stops_at_the_depth_cap() {
-    let links = 3 * MAX_INLINED_DEPTH;
+fn inlining_stops_at_the_step_cap() {
+    let links = 3 * MAX_INLINED_STEPS;
     let batch = chain(links, |link| link.out(Some("L")));
     assert!(helix_ast::query::QueryRequest::read(batch.clone())
         .check_nesting()
@@ -919,31 +1131,73 @@ fn inlining_stops_at_the_depth_cap() {
     let entries = rewritten(&batch);
     assert!(entries
         .iter()
-        .all(|entry| depth(entry) <= MAX_INLINED_DEPTH));
-    // `a{k}` spliced nests the label scan's levels plus `k`, so links up to
+        .all(|entry| steps(entry) <= MAX_INLINED_STEPS && depth(entry) <= MAX_INLINED_DEPTH));
+    // `a{k}` spliced is the label scan and `k` expansions, so links up to
     // the one that would push its consumer past the cap inline into that
-    // consumer, which then nests exactly the cap and stays materialized.
-    // Every later link reads a materialized variable, so it is not a plain
-    // stream and stays too.
-    let scan = users().into_ast().nesting_depth();
-    let capped = MAX_INLINED_DEPTH - 1 - scan;
+    // consumer, which then has exactly the cap and stays materialized. Every
+    // later link reads a materialized variable, so it is not a plain stream
+    // and stays too.
+    let capped = MAX_INLINED_STEPS - 1;
     assert_eq!(entries.len(), links - capped + 1);
     let BatchEntry::Query(first) = &entries[0] else {
         unreachable!("chains are top level");
     };
     assert_eq!(first.name.as_deref(), Some(format!("a{capped}").as_str()));
-    assert_eq!(depth(&entries[0]), MAX_INLINED_DEPTH);
-    assert_eq!(steps(&entries[0]), capped + 1);
-    // A consumer one level too deep for the definition is not inlined into.
-    let deep = (0..MAX_INLINED_DEPTH - 1 - scan).fold(g().n(NodeRef::var("v")), |traversal, _| {
-        traversal.out(Some("L"))
-    });
-    assert_unchanged(
-        &read_batch()
+    assert_eq!(steps(&entries[0]), MAX_INLINED_STEPS);
+    // The step cap binds long before the depth cap: one level per step.
+    assert!(depth(&entries[0]) < MAX_INLINED_DEPTH);
+    // A consumer one step too long for the definition is not inlined into,
+    // and one step shorter is.
+    let after = |outs: usize| {
+        read_batch()
             .var_as("v", users())
-            .var_as("r", deep.count())
-            .returning(["r"]),
+            .var_as("r", counted_after("v", outs).count())
+            .returning(["r"])
+    };
+    // The label scan, the expansions and the count.
+    assert_unchanged(&after(MAX_INLINED_STEPS - 1));
+    let entries = rewritten(&after(MAX_INLINED_STEPS - 2));
+    assert_eq!(
+        entries,
+        read_batch()
+            .var_as(
+                "r",
+                (0..MAX_INLINED_STEPS - 2)
+                    .fold(users(), |traversal, _| traversal.out(Some("L")))
+                    .count()
+            )
+            .returning(["r"])
+            .entries()
     );
+    assert_eq!(steps(&entries[0]), MAX_INLINED_STEPS);
+}
+
+#[test]
+fn the_step_cap_is_the_longest_entry_a_json_request_can_send() {
+    // `n(all)` then `dedup`s: each step two JSON levels, the source too.
+    let request = |steps: usize| {
+        let entry = (1..steps).fold(g().n(NodeRef::All), |traversal, _| traversal.dedup());
+        helix_ast::query::QueryRequest::read(read_batch().var_as("r", entry).returning(["r"]))
+            .to_json_string()
+            .unwrap()
+    };
+    // Unoptimized serde needs more than the default stack this deep.
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let longest = request(MAX_INLINED_STEPS);
+            let parsed =
+                helix_ast::query::QueryRequest::from_json_slice(longest.as_bytes()).unwrap();
+            let helix_ast::batch::BatchQuery::Read(batch) = parsed.query() else {
+                unreachable!("a read request parses as a read");
+            };
+            assert_eq!(steps(&batch.entries()[0]), MAX_INLINED_STEPS);
+            let too_long = request(MAX_INLINED_STEPS + 1);
+            assert!(helix_ast::query::QueryRequest::from_json_slice(too_long.as_bytes()).is_err());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 /// A filter nesting `depth` levels: `name == "a"` under `Not`s.
@@ -964,13 +1218,14 @@ fn counted_after(name: &str, outs: usize) -> helix_ast::traversal::Traversal {
 #[test]
 fn deep_filters_count_towards_the_depth_cap() {
     // A definition nesting 250 levels in its filter alone, and a consumer
-    // with 126 steps above its source: each is within the bound a request is
-    // checked against, but spliced they nest 377 levels.
+    // with 101 steps above its source: each is within the bound a request is
+    // checked against, and together within the step cap, but spliced they
+    // nest 352 levels.
     let definition = g().n_where(nested_filter(249));
     assert_eq!(definition.clone().into_ast().nesting_depth(), 250);
     let batch = read_batch()
         .var_as("v", definition.clone())
-        .var_as("r", counted_after("v", 125).count())
+        .var_as("r", counted_after("v", 100).count())
         .returning(["r"]);
     assert!(helix_ast::query::QueryRequest::read(batch.clone())
         .check_nesting()
@@ -1019,7 +1274,10 @@ fn a_spliced_source_counts_its_own_depth_towards_the_cap() {
     let entries = rewritten(&chained(2));
     assert_eq!(
         entries,
-        read_batch().var_as("r", expected).returning(["r"]).entries()
+        read_batch()
+            .var_as("r", expected)
+            .returning(["r"])
+            .entries()
     );
     assert_eq!(depth(&entries[0]), MAX_INLINED_DEPTH);
     // One more and `w` stays materialized, though `v` still inlines into it.

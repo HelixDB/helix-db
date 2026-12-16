@@ -259,17 +259,13 @@ async fn a_write_between_a_variable_and_its_reader_keeps_the_earlier_rows() {
     db.close().await.expect("fixture closes");
 }
 
-/// `n(var)`/`e(var)` rebuild rows with a fresh path, so a consumer that can
-/// see path history must get what the materialized variable gives it, never
-/// the hops of the traversal that wrote the variable.
-#[tokio::test]
-async fn inlining_never_leaks_the_definition_path_into_a_consumer() {
+/// Nodes 0-2, all with `x = 1`; `L` edges 0→1, 1→0, 1→2.
+async fn open_cycle(database: &str) -> HelixDB {
     let db = HelixDB::open(HelixDbSource::InMemory {
-        database: "inlined-path-history".to_owned(),
+        database: database.to_owned(),
     })
     .await
     .expect("fixture opens");
-    // Nodes 0-2, all with `x = 1`; `L` edges 0→1, 1→0, 1→2.
     let write = (0..3).fold(batch::write_batch(), |write, id| {
         write.var_as(
             &format!("n{id}"),
@@ -290,14 +286,26 @@ async fn inlining_never_leaks_the_definition_path_into_a_consumer() {
     db.query(QueryRequest::write(write.returning(Vec::<String>::new())))
         .await
         .expect("graph fixture is committed");
+    db
+}
+
+/// What `path()` gives a node row `n(var)` rebuilt: the node alone.
+fn fresh_path(id: u64) -> serde_json::Value {
+    serde_json::json!({ "bindings": {}, "current": { "node": id }, "path": [{ "node": id }] })
+}
+
+/// `n(var)`/`e(var)` rebuild rows with a fresh path, so a consumer that can
+/// see path history must get what the materialized variable gives it, never
+/// the hops of the traversal that wrote the variable.
+#[tokio::test]
+async fn inlining_never_leaks_the_definition_path_into_a_consumer() {
+    let db = open_cycle("inlined-path-history").await;
     let two_hops = || traversal::g().n(0_u64).out(Some("L")).out(Some("L"));
     let out_edges = || traversal::g().n(1_u64).out_e(Some("L"));
     let nodes = || traversal::g().n(NodeRef::var("v"));
     let edges = || traversal::g().e(helix_ast::graph::EdgeRef::var("v"));
     let l = || Some("L");
-    // What `path()` gives a row `n(v)` rebuilt: the node alone.
-    let row = |id: u64| serde_json::json!({ "bindings": {}, "current": { "node": id }, "path": [{ "node": id }] });
-    let fresh_paths = serde_json::json!([row(0), row(2)]);
+    let fresh_paths = serde_json::json!([fresh_path(0), fresh_path(2)]);
     for ([inlinable, materialized], expected) in [
         (
             batches(two_hops(), nodes().simple_path().count()),
@@ -328,7 +336,7 @@ async fn inlining_never_leaks_the_definition_path_into_a_consumer() {
                     traversal::sub().out(l()).simple_path(),
                 ]),
             ),
-            serde_json::json!([row(0), { "$id": 1 }, row(2)]),
+            serde_json::json!([fresh_path(0), { "$id": 1 }, fresh_path(2)]),
         ),
         (
             batches(two_hops(), nodes().optional(traversal::sub().path())),
@@ -439,4 +447,105 @@ fn batches<D: traversal::TraversalState, C: traversal::TraversalState>(
         .var_as("v", definition)
         .var_as("r", consumer);
     [read.clone().returning(["r"]), read.returning(["r", "v"])]
+}
+
+/// `select` and `inject` hand on a variable's rows, path history and all, so
+/// a consumer whose own name they read must hold the rows `n(v)`/`e(v)`
+/// rebuilt, never the hops of the definition spliced below it.
+#[tokio::test]
+async fn a_consumer_read_with_its_history_never_sees_the_definition_path() {
+    let db = open_cycle("inlined-consumer-history").await;
+    let two_hops = || traversal::g().n(0_u64).out(Some("L")).out(Some("L"));
+    let nodes = || traversal::g().n(NodeRef::var("v"));
+    let fresh_paths = serde_json::json!([fresh_path(0), fresh_path(2)]);
+    let read = |entries: Vec<(&str, traversal::AstNode)>, returns: &[&str]| {
+        ReadBatch::try_from_parts(
+            entries
+                .into_iter()
+                .map(|(name, root)| {
+                    batch::BatchEntry::Query(Box::new(batch::NamedQuery {
+                        name: Some(name.to_owned()),
+                        root,
+                        condition: None,
+                    }))
+                })
+                .collect(),
+            returns.iter().map(|name| (*name).to_owned()).collect(),
+        )
+        .expect("the batch is read-only")
+    };
+    let mut cases = Vec::new();
+    for consumer in [nodes(), nodes().has_label("Node"), nodes().dedup()] {
+        for (reader, expected) in [
+            (
+                traversal::g().inject("r").path().into_ast(),
+                fresh_paths.clone(),
+            ),
+            (
+                traversal::g().inject("r").simple_path().count().into_ast(),
+                serde_json::json!(2),
+            ),
+            (
+                traversal::g().n(0_u64).select("r").path().into_ast(),
+                fresh_paths.clone(),
+            ),
+            (
+                traversal::g().n(NodeRef::All).within("r").id().into_ast(),
+                serde_json::json!([0, 2]),
+            ),
+        ] {
+            cases.push((
+                vec![
+                    ("v", two_hops().into_ast()),
+                    ("r", consumer.clone().into_ast()),
+                    ("x", reader),
+                ],
+                expected,
+            ));
+        }
+    }
+    // Edges: `other_n` picks the endpoint the path did not arrive from, so a
+    // fresh path gives both endpoints of each edge.
+    cases.push((
+        vec![
+            ("v", traversal::g().n(1_u64).out_e(Some("L")).into_ast()),
+            (
+                "r",
+                traversal::g()
+                    .e(helix_ast::graph::EdgeRef::var("v"))
+                    .into_ast(),
+            ),
+            (
+                "x",
+                traversal::AstNode::Id {
+                    input: Box::new(traversal::AstNode::OtherN {
+                        input: Box::new(traversal::AstNode::Inject {
+                            input: None,
+                            variable: "r".to_owned(),
+                        }),
+                    }),
+                },
+            ),
+        ],
+        serde_json::json!([1, 0, 1, 2]),
+    ));
+    // A source read of the consumer starts afresh, so `v` inlines into `r`
+    // and `x` still sees fresh paths.
+    cases.push((
+        vec![
+            ("v", two_hops().into_ast()),
+            ("r", nodes().into_ast()),
+            ("x", traversal::g().n(NodeRef::var("r")).path().into_ast()),
+        ],
+        fresh_paths.clone(),
+    ));
+    for (entries, expected) in cases {
+        let label = format!("{:?}", &entries[1..]);
+        // Returning `v` keeps it materialized.
+        let inlinable = run(&db, read(entries.clone(), &["x"])).await;
+        let materialized = run(&db, read(entries, &["x", "v"])).await;
+        assert_eq!(inlinable["x"], materialized["x"], "{label}");
+        assert_eq!(inlinable["x"], expected, "{label}");
+    }
+    db.close().await.expect("fixture closes");
 }
