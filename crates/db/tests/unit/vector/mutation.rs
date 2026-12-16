@@ -51,11 +51,11 @@ fn value_contracts() {
     assert_eq!(cached.original(), None);
 }
 
-/// Verifies the recency order stays sorted under out-of-order and repeated touches.
+/// Verifies the recency order evicts least recently used first under newer
+/// and repeated touches.
 ///
-/// A session's sequence only grows, so no namespace sees a touch older than
-/// its newest entry, but the map orders one all the same; a repeated touch
-/// keeps the value's place.
+/// A session's sequence only grows, so every touch is newer than the map's
+/// newest entry; a repeated touch keeps the value's place.
 #[test]
 fn recency_order_contract() {
     let simhash = |touch| CachedSimHash {
@@ -66,7 +66,7 @@ fn recency_order_contract() {
         let mut map = RecencyMap::<NodeId, CachedSimHash>::default();
         map.insert(1, simhash(10));
         map.insert(2, simhash(20));
-        map.insert(3, simhash(5));
+        map.insert(3, simhash(30));
         map
     };
     // Evicts every value as a session does: the oldest key, then its removal.
@@ -78,25 +78,25 @@ fn recency_order_contract() {
         .collect::<Vec<_>>()
     };
     let map = inserted();
-    assert_eq!(map.oldest(), Some((CacheSequence(5), 3)));
-    assert_eq!(evicted(map), [3, 1, 2]);
+    assert_eq!(map.oldest(), Some((CacheSequence(10), 1)));
+    assert_eq!(evicted(map), [1, 2, 3]);
 
     let mut map = inserted();
     let repeated = map
-        .touch(3, CacheSequence(5))
+        .touch(1, CacheSequence(10))
         .map(|cached| cached.last_touch);
-    assert_eq!(repeated, Some(CacheSequence(5)));
-    assert_eq!(map.order.len(), 2, "a repeated touch records no entry");
-    assert_eq!(evicted(map), [3, 1, 2]);
+    assert_eq!(repeated, Some(CacheSequence(10)));
+    assert_eq!(map.order.len(), 1, "a repeated touch records no entry");
+    assert_eq!(evicted(map), [1, 2, 3]);
 
     let mut map = inserted();
-    assert!(map.touch(3, CacheSequence(5)).is_some());
+    assert!(map.touch(1, CacheSequence(10)).is_some());
     let newer = map
-        .touch(3, CacheSequence(30))
+        .touch(1, CacheSequence(40))
         .map(|cached| cached.last_touch);
-    assert_eq!(newer, Some(CacheSequence(30)));
-    assert_eq!(map.oldest(), Some((CacheSequence(10), 1)));
-    assert_eq!(evicted(map), [1, 2, 3]);
+    assert_eq!(newer, Some(CacheSequence(40)));
+    assert_eq!(map.oldest(), Some((CacheSequence(20), 2)));
+    assert_eq!(evicted(map), [2, 3, 1]);
 }
 
 /// Verifies a clean cached row, which has no baseline to diff, stages nothing.

@@ -2558,22 +2558,21 @@ impl Touched for CachedNeighbor {
 
 /// Cached values of one kind, ordered from least to most recently used.
 ///
-/// The order is settled lazily. `order` lists `(touch, key)` sorted, as of
-/// the last time it was rebuilt from the values, and `horizon` is the newest
-/// entry it then held. A touch past the horizon, as every touch is while the
-/// sequence only grows, only stamps its value:
-/// the value's earlier entry goes stale, an entry being current exactly while
-/// its value still records `touch`, and its new place is implied, since every
-/// current entry outside `order` sorts after the horizon. The front of
-/// `order` stays current, so [`Self::oldest`] returns what the first element
-/// of an ordered set of current entries would. When the front goes stale,
-/// stale entries leave until a current one leads, and once none is left the
-/// order is rebuilt by sorting every value. A rebuild follows at least as
-/// many touches, insertions, and removals as it sorts values, so a touch
-/// costs one hash update and an amortized `O(log n)` share of that sort,
-/// instead of an ordered-set removal and insertion. `order` holds at most two
-/// entries per value in an allocation of at most four per value (four while
-/// empty).
+/// Every touch a map records is newer than every touch it recorded before:
+/// a session's sequence only grows. The order is settled lazily. `order`
+/// lists `(touch, key)` sorted, as of the last time it was rebuilt from the
+/// values, so a later touch only stamps its value: the value's earlier entry
+/// goes stale, an entry being current exactly while its value still records
+/// `touch`, and its new place is implied, since every current entry outside
+/// `order` sorts after every entry in it. The front of `order` stays current,
+/// so [`Self::oldest`] returns what the first element of an ordered set of
+/// current entries would. When the front goes stale, stale entries leave
+/// until a current one leads, and once none is left the order is rebuilt by
+/// sorting every value. A rebuild follows at least as many touches,
+/// insertions, and removals as it sorts values, so a touch costs one hash
+/// update and an amortized `O(log n)` share of that sort, instead of an
+/// ordered-set removal and insertion. `order` holds at most two entries per
+/// value in an allocation of at most four per value (four while empty).
 ///
 /// This trades the plain ordered set for mutable bookkeeping on purpose: the
 /// serial vector build touches a value for every vector it reads.
@@ -2581,9 +2580,6 @@ impl Touched for CachedNeighbor {
 struct RecencyMap<K, V> {
     values: foldhash::HashMap<K, V>,
     order: VecDeque<(CacheSequence, K)>,
-    /// Newest entry `order` held when it was last rebuilt, none when it was
-    /// rebuilt of no value. Every current entry `order` lacks sorts after it.
-    horizon: Option<(CacheSequence, K)>,
 }
 
 impl<K, V> Default for RecencyMap<K, V> {
@@ -2591,7 +2587,6 @@ impl<K, V> Default for RecencyMap<K, V> {
         Self {
             values: foldhash::HashMap::default(),
             order: VecDeque::new(),
-            horizon: None,
         }
     }
 }
@@ -2622,25 +2617,30 @@ impl<K: Copy + Ord + core::hash::Hash, V: Touched> RecencyMap<K, V> {
         self.order.front().copied()
     }
 
-    /// Stamps the cached value of `key` with `touch` and returns it.
+    /// Stamps the cached value of `key` with `touch`, newer than every touch
+    /// recorded before, and returns it.
     fn touch(&mut self, key: K, touch: CacheSequence) -> Option<&V> {
-        let entry = (touch, key);
-        if self.unsettles(entry) {
+        debug_assert!(
+            self.order.back().is_none_or(|(newest, _)| touch >= *newest),
+            "a recency-map touch is never older than one it recorded"
+        );
+        if self.unsettles(key) {
             let value = self.values.get_mut(&key)?;
             if value.last_touch() != touch {
                 value.set_last_touch(touch);
-                self.record(entry);
+                self.settle(key);
             }
             return self.values.get(&key);
         }
-        // The common touch: `key` is not the least recently used and `touch`
-        // is past the horizon, so stamping the value is all there is to do.
+        // The common touch: `key` is not the least recently used, so stamping
+        // the value is all there is to do.
         let value = self.values.get_mut(&key)?;
         value.set_last_touch(touch);
         Some(value)
     }
 
-    /// Caches `value` at the touch it records, returning the value it replaces.
+    /// Caches `value` at the touch it records, newer than every touch recorded
+    /// before, returning the value it replaces.
     ///
     /// # Panics
     ///
@@ -2648,16 +2648,20 @@ impl<K: Copy + Ord + core::hash::Hash, V: Touched> RecencyMap<K, V> {
     /// fresh touch, and a change that keeps its place goes through
     /// [`Self::modify`].
     fn insert(&mut self, key: K, value: V) -> Option<V> {
-        let entry = (value.last_touch(), key);
+        let touch = value.last_touch();
         let replaced = self.values.insert(key, value);
         assert!(
             replaced
                 .as_ref()
-                .is_none_or(|replaced| replaced.last_touch() != entry.0),
+                .is_none_or(|replaced| replaced.last_touch() != touch),
             "a recency-map replacement records a fresh touch"
         );
-        if self.unsettles(entry) {
-            self.record(entry);
+        debug_assert!(
+            self.order.back().is_none_or(|(newest, _)| touch > *newest),
+            "a recency-map insertion is newer than every touch it recorded"
+        );
+        if self.unsettles(key) {
+            self.settle(key);
         }
         replaced
     }
@@ -2684,35 +2688,15 @@ impl<K: Copy + Ord + core::hash::Hash, V: Touched> RecencyMap<K, V> {
             .expect("a modified recency-map value is cached");
         let touch = value.last_touch();
         change(value);
-        let entry = (value.last_touch(), *key);
-        if entry.0 != touch && self.unsettles(entry) {
-            self.record(entry);
+        if value.last_touch() != touch && self.unsettles(*key) {
+            self.settle(*key);
         }
     }
 
-    /// Returns whether giving a value the recency `entry` leaves `order`
-    /// short of its invariants: the entry sorts within it, or the entry's key
-    /// leads it, or it lists nothing.
-    fn unsettles(&self, entry: (CacheSequence, K)) -> bool {
-        self.horizon.is_some_and(|horizon| entry <= horizon)
-            || self
-                .order
-                .front()
-                .is_none_or(|(_, oldest)| *oldest == entry.1)
-    }
-
-    /// Orders the value that now records `entry`, which unsettled the order.
-    fn record(&mut self, entry: (CacheSequence, K)) {
-        // A session's sequence only grows, so only a map stamped out of order
-        // sorts a touch within the settled entries.
-        if self.horizon.is_some_and(|horizon| entry <= horizon) {
-            let position = self.order.partition_point(|settled| *settled < entry);
-            // A stale entry of the same touch is current again as it stands.
-            if self.order.get(position) != Some(&entry) {
-                self.order.insert(position, entry);
-            }
-        }
-        self.settle(entry.1);
+    /// Returns whether giving the value of `key` a new touch leaves `order`
+    /// short of its invariants: `key` leads it, or it lists nothing.
+    fn unsettles(&self, key: K) -> bool {
+        self.order.front().is_none_or(|(_, oldest)| *oldest == key)
     }
 
     /// Restores the order's invariants after `key` was touched or removed.
@@ -2721,9 +2705,8 @@ impl<K: Copy + Ord + core::hash::Hash, V: Touched> RecencyMap<K, V> {
     /// Compaction looks up each entry once, and only once stale entries
     /// outnumber current ones or removals left the allocation above four
     /// entries per value. It then shrinks an oversized allocation to twice the
-    /// values plus one. Either takes about half the values removed, or as
-    /// many touches within the horizon as values remain, so settling costs
-    /// `O(1)` amortized next to the rebuild.
+    /// values plus one. Either takes about half the values removed, so
+    /// settling costs `O(1)` amortized next to the rebuild.
     fn settle(&mut self, key: K) {
         let capacity_bound = self.values.len().max(1).saturating_mul(4);
         if self.order.len() > self.values.len().saturating_mul(2)
@@ -2756,7 +2739,7 @@ impl<K: Copy + Ord + core::hash::Hash, V: Touched> RecencyMap<K, V> {
         }
     }
 
-    /// Lists every value in `order` and moves the horizon past them all.
+    /// Lists every value in `order`.
     fn rebuild(&mut self) {
         self.order.clear();
         self.order.extend(
@@ -2765,7 +2748,6 @@ impl<K: Copy + Ord + core::hash::Hash, V: Touched> RecencyMap<K, V> {
                 .map(|(key, value)| (value.last_touch(), *key)),
         );
         self.order.make_contiguous().sort_unstable();
-        self.horizon = self.order.back().copied();
     }
 }
 
@@ -4532,8 +4514,8 @@ mod tests {
     /// after asserting that the order agrees with them.
     ///
     /// The order sorts, starts current, lists every value exactly once among
-    /// its current entries and the values past its horizon, and stays within
-    /// its compaction and allocation bounds.
+    /// its current entries and the values newer than every entry it lists,
+    /// and stays within its compaction and allocation bounds.
     fn lru_entries<K: Copy + Ord + core::hash::Hash + core::fmt::Debug, V: Touched>(
         map: &RecencyMap<K, V>,
     ) -> Vec<(CacheSequence, K)> {
@@ -4552,8 +4534,8 @@ mod tests {
         for entry in &entries {
             assert_ne!(
                 map.order.binary_search(entry).is_ok(),
-                map.horizon.is_none_or(|horizon| *entry > horizon),
-                "{entry:?} is listed or past the horizon, never both"
+                map.order.back().is_none_or(|newest| entry > newest),
+                "{entry:?} is listed or newer than every listed entry, never both"
             );
         }
         assert_eq!(map.oldest(), entries.first().copied());
@@ -6117,12 +6099,6 @@ mod tests {
         Insert(NodeId),
         /// Touches a key, if cached, at a touch newer than every other.
         Touch(NodeId),
-        /// Caches a key at a touch older than every earlier one.
-        Older(NodeId),
-        /// Stamps a key, cached or not, with a touch of a small range, so
-        /// that touches tie across keys, repeat stale entries, sort anywhere
-        /// among the settled ones, and equal the horizon.
-        At(NodeId, u64),
         Remove(NodeId),
         /// Changes a cached key's value in place, restamping it newer than
         /// every other, as staging a neighbor row does.
@@ -6154,8 +6130,6 @@ mod tests {
         prop_oneof![
             (0_u64..24).prop_map(RecencyOp::Insert),
             (0_u64..24).prop_map(RecencyOp::Touch),
-            (0_u64..24).prop_map(RecencyOp::Older),
-            (0_u64..24, 0_u64..32).prop_map(|(key, touch)| RecencyOp::At(key, touch)),
             (0_u64..24).prop_map(RecencyOp::Remove),
             (0_u64..24).prop_map(RecencyOp::Restamp),
             (0_u64..24).prop_map(RecencyOp::Rewrite),
@@ -6172,7 +6146,7 @@ mod tests {
         ) {
             let mut map = RecencyMap::<NodeId, CachedSimHash>::default();
             let mut model = BTreeMap::<NodeId, CacheSequence>::new();
-            let (mut newer, mut older) = (1_u64 << 40, (1_u64 << 40) - 1);
+            let mut newer = 1_u64;
             let simhash = |last_touch| CachedSimHash { value: None, last_touch };
             for op in ops {
                 match op {
@@ -6191,19 +6165,6 @@ mod tests {
                             touch
                         });
                         prop_assert_eq!(touched, expected);
-                    }
-                    RecencyOp::Older(key) => {
-                        let touch = CacheSequence(older);
-                        older -= 1;
-                        map.insert(key, simhash(touch));
-                        model.insert(key, touch);
-                    }
-                    RecencyOp::At(key, touch) => {
-                        let touch = CacheSequence(touch);
-                        match model.insert(key, touch) {
-                            Some(_) => prop_assert!(map.touch(key, touch).is_some()),
-                            None => prop_assert!(map.insert(key, simhash(touch)).is_none()),
-                        }
                     }
                     RecencyOp::Remove(key) => {
                         prop_assert_eq!(map.remove(&key).is_some(), model.remove(&key).is_some());
@@ -6241,10 +6202,8 @@ mod tests {
         }
     }
 
-    /// Touches past the horizon record nothing until the settled entries run
-    /// out, when the order rebuilds from the values. A touch within the
-    /// horizon sorts among the settled entries, and one that repeats a stale
-    /// entry revives that entry instead of doubling it.
+    /// Touches record nothing until the settled entries run out, when the
+    /// order rebuilds from the values.
     #[test]
     fn recency_order_settles_lazily() {
         let simhash = |touch| CachedSimHash {
@@ -6270,73 +6229,20 @@ mod tests {
 
         assert!(map.touch(1, CacheSequence(60)).is_some());
         assert_eq!(map.order, settled(&[(40, 3), (50, 2), (60, 1)]));
-        assert_eq!(map.horizon, Some((CacheSequence(60), 1)));
         assert_eq!(map.oldest(), Some((CacheSequence(40), 3)));
 
         assert!(map.touch(2, CacheSequence(70)).is_some());
         assert_eq!(map.order, settled(&[(40, 3), (50, 2), (60, 1)]));
         assert_eq!(entries(&map), settled(&[(40, 3), (60, 1), (70, 2)]));
-        assert!(map.touch(2, CacheSequence(50)).is_some());
-        assert_eq!(map.order, settled(&[(40, 3), (50, 2), (60, 1)]));
-        assert_eq!(entries(&map), settled(&[(40, 3), (50, 2), (60, 1)]));
-
-        assert!(map.touch(1, CacheSequence(45)).is_some());
-        assert_eq!(map.order, settled(&[(40, 3), (45, 1), (50, 2), (60, 1)]));
-        assert_eq!(entries(&map), settled(&[(40, 3), (45, 1), (50, 2)]));
         assert!(map.touch(3, CacheSequence(80)).is_some());
-        assert_eq!(map.order, settled(&[(45, 1), (50, 2), (60, 1)]));
+        assert_eq!(map.order, settled(&[(60, 1)]));
+        assert_eq!(entries(&map), settled(&[(60, 1), (70, 2), (80, 3)]));
         assert!(map.remove(&1).is_some());
-        assert_eq!(map.order, settled(&[(50, 2), (60, 1)]));
-        assert_eq!(entries(&map), settled(&[(50, 2), (80, 3)]));
+        assert_eq!(map.order, settled(&[(70, 2), (80, 3)]));
         assert!(map.remove(&2).is_some());
         assert_eq!(map.order, settled(&[(80, 3)]));
-        assert_eq!(map.horizon, Some((CacheSequence(80), 3)));
         assert!(map.remove(&3).is_some());
         assert!(map.order.is_empty() && map.oldest().is_none());
-    }
-
-    /// A value stamped again with the horizon's touch, after compaction took
-    /// its stale horizon entry out of the order, is listed there again: it
-    /// does not sort after the horizon, so nothing else would order it.
-    #[test]
-    fn recency_order_lists_a_touch_at_its_horizon() {
-        let entries = |map: &RecencyMap<NodeId, CachedSimHash>| {
-            lru_entries(map)
-                .into_iter()
-                .map(|(touch, key)| (touch.0, key))
-                .collect::<Vec<_>>()
-        };
-        let mut map = RecencyMap::<NodeId, CachedSimHash>::default();
-        for (key, touch) in [(1, 10), (2, 20), (3, 30), (4, 40)] {
-            map.insert(
-                key,
-                CachedSimHash {
-                    value: None,
-                    last_touch: CacheSequence(touch),
-                },
-            );
-        }
-        assert!(map.touch(1, CacheSequence(50)).is_some());
-        assert_eq!(map.horizon, Some((CacheSequence(50), 1)));
-        assert_eq!(map.order.len(), 4);
-
-        // The horizon entry goes stale, and compaction then drops it.
-        assert!(map.touch(1, CacheSequence(60)).is_some());
-        assert!(map.remove(&3).is_some() && map.remove(&4).is_some());
-        assert!(map.touch(2, CacheSequence(25)).is_some());
-        assert_eq!(map.order, VecDeque::from([(CacheSequence(25), 2)]));
-        assert_eq!(map.horizon, Some((CacheSequence(50), 1)));
-        assert_eq!(entries(&map), [(25, 2), (60, 1)]);
-
-        assert!(map.touch(1, CacheSequence(50)).is_some());
-        assert_eq!(
-            map.order,
-            VecDeque::from([(CacheSequence(25), 2), (CacheSequence(50), 1)])
-        );
-        assert_eq!(entries(&map), [(25, 2), (50, 1)]);
-        assert!(map.touch(2, CacheSequence(70)).is_some());
-        assert_eq!(map.oldest(), Some((CacheSequence(50), 1)));
-        assert_eq!(entries(&map), [(50, 1), (70, 2)]);
     }
 
     /// Random touches keep the order's allocation within four entries per
