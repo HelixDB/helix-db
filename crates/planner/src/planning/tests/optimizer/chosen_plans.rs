@@ -1510,10 +1510,12 @@ fn cascades_limit_pushdown_matrix_proves_tight_caps_and_barriers() {
     assert!(matches!(
         first_kv_read(&duplicate_free_distinct_limit),
         KvReadPlan::MultiGet(batch)
-            if batch.keyspace() == ElementKeyspace::NodeProperty && batch.len() == 2
+            if batch.keyspace() == ElementKeyspace::NodeProperty && batch.len() == 3
     ));
     assert_no_exec_op_family(&duplicate_free_distinct_limit, ExecOpFamily::Distinct);
-    assert_no_exec_window(&duplicate_free_distinct_limit);
+    // A listed ID may name no element, so every ID is read and the limit
+    // counts the rows that exist.
+    assert_retained_static_prefix_window(&duplicate_free_distinct_limit, 2);
 
     let duplicate_free_edge_distinct_limit = executable_traversal(
         g().e([3u64, 4, 5]).dedup().limit(2usize),
@@ -1523,10 +1525,10 @@ fn cascades_limit_pushdown_matrix_proves_tight_caps_and_barriers() {
     assert!(matches!(
         first_kv_read(&duplicate_free_edge_distinct_limit),
         KvReadPlan::MultiGet(batch)
-            if batch.keyspace() == ElementKeyspace::EdgeEndpoints && batch.len() == 2
+            if batch.keyspace() == ElementKeyspace::EdgeEndpoints && batch.len() == 3
     ));
     assert_no_exec_op_family(&duplicate_free_edge_distinct_limit, ExecOpFamily::Distinct);
-    assert_no_exec_window(&duplicate_free_edge_distinct_limit);
+    assert_retained_static_prefix_window(&duplicate_free_edge_distinct_limit, 2);
 
     let variable_write_barrier = executable_traversal_keeping(
         g().n(NodeRef::all()).store("seen").limit(2usize),

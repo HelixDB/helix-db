@@ -67,6 +67,8 @@ mod dependencies;
 mod dispatch;
 #[cfg(test)]
 mod early_termination_tests;
+#[cfg(test)]
+mod id_point_read_tests;
 mod mutation;
 mod pull;
 pub(crate) mod read_view;

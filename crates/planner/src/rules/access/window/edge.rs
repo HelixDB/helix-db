@@ -32,17 +32,6 @@ impl shared::AccessWindowFamily for EdgeWindowFamily {
         ir::EdgeAccessSourcePlan::from_unfiltered(ir::EdgeAccessPlan::Empty)
     }
 
-    fn point_ids(source: &Self::Source) -> Option<&ir::ElementIds> {
-        match source.as_ref() {
-            ir::EdgeAccessPlan::PointIds { ids } => Some(ids),
-            _ => None,
-        }
-    }
-
-    fn point_ids_source(ids: ir::ElementIds) -> Self::Source {
-        ir::EdgeAccessSourcePlan::from_unfiltered(ir::EdgeAccessPlan::PointIds { ids })
-    }
-
     fn search_parts(
         source: &Self::Source,
     ) -> Option<shared::AccessSearchParts<'_, Self::SearchKey>> {
@@ -153,11 +142,23 @@ mod tests {
                 &source(ir::EdgeAccessPlan::PointIds {
                     ids: ids(vec![10, 20])
                 }),
-                logical::AccessWindowRange::new(1, Some(2)).unwrap(),
+                logical::AccessWindowRange::new(2, Some(3)).unwrap(),
             ),
             AccessWindowSourceRewrite::Rewritten(source)
-                if matches!(source.as_ref(), ir::EdgeAccessPlan::PointIds { ids } if ids.as_ref() == [20])
+                if matches!(source.as_ref(), ir::EdgeAccessPlan::Empty)
         ));
+        // A listed ID may name no element, so the list cannot be sliced.
+        assert_eq!(
+            simplify_access_window(
+                &source(ir::EdgeAccessPlan::PointIds {
+                    ids: ids(vec![10, 20])
+                }),
+                logical::AccessWindowRange::new(1, Some(2)).unwrap(),
+            ),
+            AccessWindowSourceRewrite::NotApplicable(
+                AccessWindowSourceRejection::UnsupportedSource
+            )
+        );
         assert_eq!(
             simplify_access_window(
                 &source(ir::EdgeAccessPlan::LabelScan {

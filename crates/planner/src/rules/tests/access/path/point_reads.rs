@@ -51,7 +51,7 @@ fn access_path_rule_implements_point_reads_as_get_multiget_or_split_batches() {
     ));
     assert_eq!(
         single.delivered.cardinality,
-        properties::CardinalityBounds::exact(1)
+        properties::CardinalityBounds::zero_to(Some(1))
     );
     assert!(matches!(
         batched.expr,
@@ -62,7 +62,7 @@ fn access_path_rule_implements_point_reads_as_get_multiget_or_split_batches() {
     ));
     assert_eq!(
         batched.delivered.cardinality,
-        properties::CardinalityBounds::exact(2)
+        properties::CardinalityBounds::zero_to(Some(2))
     );
     assert!(matches!(
         split.expr,
@@ -75,7 +75,7 @@ fn access_path_rule_implements_point_reads_as_get_multiget_or_split_batches() {
     ));
     assert_eq!(
         split.delivered.cardinality,
-        properties::CardinalityBounds::exact(3)
+        properties::CardinalityBounds::zero_to(Some(3))
     );
     assert_eq!(
         split.cost,

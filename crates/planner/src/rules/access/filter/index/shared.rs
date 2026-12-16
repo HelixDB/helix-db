@@ -59,10 +59,12 @@ pub(super) trait AccessFilterIndexFamily {
     fn intersection_source(sources: Vec<Self::Source>) -> Self::Source;
     fn is_broad_source(source: &Self::Source) -> bool;
     /// The unique key `source` is, if any: a unique-index lookup of values
-    /// that are not null (a literal, a parameter, or a list of them), or a
-    /// union of keys, as an `OR` builds. It reads at most one candidate per
-    /// value, which the lookup verifies anyway (a parameter bound to null at
-    /// runtime reads every record missing the property, still exactly).
+    /// that are not null (a literal, a parameter, or a list of them), a
+    /// union of keys, as an `OR` builds, or a point read of element IDs. It
+    /// reads at most one candidate per value, which the lookup verifies
+    /// anyway (a parameter bound to null at runtime reads every record
+    /// missing the property, still exactly), so a filter over it is
+    /// evaluated on those candidates rather than intersected with index sets.
     fn unique_key(source: &Self::Source) -> Option<UniqueKey>;
     /// Union of index-only branch sets, each filtered by its own residual,
     /// or `None` when the branches do not satisfy that contract.
@@ -105,6 +107,19 @@ where
     }
 }
 
+/// The top-level conjuncts of `predicate`, nested conjunctions flattened, in
+/// order; a predicate that is not a conjunction is its only conjunct.
+pub(super) fn conjuncts(
+    predicate: &helix_ast::expr::Predicate,
+) -> Vec<&helix_ast::expr::Predicate> {
+    match predicate {
+        helix_ast::expr::Predicate::And { predicates } => {
+            predicates.iter().flat_map(conjuncts).collect()
+        }
+        predicate => vec![predicate],
+    }
+}
+
 /// Drive a conjunction over a broad source by its unique key.
 ///
 /// The first top-level conjunct whose index source is a single-value unique
@@ -125,18 +140,6 @@ pub(super) fn unique_key_filter<F>(
 where
     F: AccessFilterIndexFamily,
 {
-    fn conjuncts<'a>(
-        predicate: &'a helix_ast::expr::Predicate,
-        terms: &mut Vec<&'a helix_ast::expr::Predicate>,
-    ) {
-        match predicate {
-            helix_ast::expr::Predicate::And { predicates } => predicates
-                .iter()
-                .for_each(|predicate| conjuncts(predicate, terms)),
-            predicate => terms.push(predicate),
-        }
-    }
-
     let source = F::path_source(path);
     if !F::is_broad_source(source) {
         return PartialIndexFilterApplication::NotApplicable(
@@ -146,8 +149,7 @@ where
     let Some(label) = access_filter_label(F::source_common_label(source), predicate_label) else {
         return PartialIndexFilterApplication::NotApplicable(PartialIndexFilterRejection::NoLabel);
     };
-    let mut terms = Vec::new();
-    conjuncts(predicate, &mut terms);
+    let terms = conjuncts(predicate);
     let Some((_, driver, key)) = terms
         .iter()
         .filter_map(|term| {

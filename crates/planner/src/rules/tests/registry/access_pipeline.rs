@@ -17,7 +17,7 @@ fn seed_rule_set_explores_access_windows_before_access_implementation() {
         ir::NodeAccessPlan::PointIds {
             ids: element_ids(vec![10, 20, 30]),
         },
-        logical::AccessWindowRange::new(1, Some(2)).unwrap(),
+        logical::AccessWindowRange::new(0, Some(3)).unwrap(),
     );
 
     let result = optimize(&optimizer, expr, &config);
@@ -29,9 +29,9 @@ fn seed_rule_set_explores_access_windows_before_access_implementation() {
     assert!(matches!(
         &best.expr,
         physical::PhysicalExpr::Access {
-            access: physical::PhysicalAccess::Kv(exec::KvReadPlan::Get { .. }),
+            access: physical::PhysicalAccess::Kv(exec::KvReadPlan::MultiGet(batch)),
             ..
-        }
+        } if batch.len() == 3
     ));
 }
 

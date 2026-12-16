@@ -13,6 +13,3 @@ pub use self::{
     element_ids::{ElementIds, ElementIdsError},
     non_empty_string::NonEmptyString,
 };
-
-#[cfg(test)]
-mod tests;
