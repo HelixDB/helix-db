@@ -18,7 +18,7 @@
 //! totals over once per entity ([`VectorSeam::replayed`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::ThreadId;
 
 use parking_lot::Mutex;
@@ -61,6 +61,12 @@ struct Hooks {
     reads_until_failure: AtomicUsize,
     /// Keys read through measured transactions bound to this seam.
     reads: AtomicU64,
+    /// The non-empty cycle of insertion layers the index handle picks
+    /// instead of drawing them, and the position of its next pick.
+    layers: OnceLock<(Box<[u16]>, AtomicUsize)>,
+    /// The seed every search of the index handle starts from instead of its
+    /// query-derived one.
+    search_seed: OnceLock<u64>,
 }
 
 impl Default for Hooks {
@@ -74,6 +80,8 @@ impl Default for Hooks {
             writes_until_failure: AtomicUsize::new(NO_FAULT),
             reads_until_failure: AtomicUsize::new(NO_FAULT),
             reads: AtomicU64::new(0),
+            layers: OnceLock::new(),
+            search_seed: OnceLock::new(),
         }
     }
 }
@@ -156,6 +164,21 @@ impl VectorSeam {
         threads.push(std::thread::current().id());
     }
 
+    /// The next insertion layer of a test's script, or `None` when layers
+    /// are drawn.
+    #[inline]
+    pub(crate) fn scripted_layer(&self) -> Option<u16> {
+        let (layers, next) = self.0.as_ref()?.layers.get()?;
+        Some(layers[next.fetch_add(1, Ordering::Relaxed) % layers.len()])
+    }
+
+    /// The seed a test fixed for every search, or `None` when each search
+    /// derives its own from the query.
+    #[inline]
+    pub(crate) fn search_seed(&self) -> Option<u64> {
+        self.0.as_ref()?.search_seed.get().copied()
+    }
+
     /// The failure of the measured write about to be staged, if one is set.
     #[inline]
     pub(crate) fn before_write(&self) -> Result<(), slatedb::Error> {
@@ -194,6 +217,31 @@ impl VectorSeam {
         self.0
             .as_deref()
             .expect("tests change or read only an armed seam")
+    }
+
+    /// This seam, armed if it was not.
+    pub(crate) fn arm(self) -> Self {
+        match self.0 {
+            Some(_) => self,
+            None => Self::armed(),
+        }
+    }
+
+    /// Makes inserts cycle through `layers` instead of drawing them.
+    pub(crate) fn script_layers(&self, layers: Box<[u16]>) {
+        assert!(!layers.is_empty(), "a layer script holds a layer");
+        self.hooks()
+            .layers
+            .set((layers, AtomicUsize::new(0)))
+            .expect("layers are scripted once");
+    }
+
+    /// Makes every search start from `seed` instead of its query.
+    pub(crate) fn seed_searches(&self, seed: u64) {
+        self.hooks()
+            .search_seed
+            .set(seed)
+            .expect("searches are seeded once");
     }
 
     /// Makes later upserts handle an exact replay as `replay` says.
