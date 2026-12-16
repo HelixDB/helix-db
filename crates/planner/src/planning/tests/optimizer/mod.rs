@@ -19,6 +19,7 @@ mod search_limits;
 mod substring;
 mod terminal_roots;
 
+mod order_through_dedup;
 mod ordered_range;
 mod selective_equality;
 mod unique_driver;

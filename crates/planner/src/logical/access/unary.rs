@@ -181,7 +181,7 @@ impl AccessDistinct {
         self.access
     }
 
-    /// Whether access-distinct exploration can prove this distinct is a no-op.
+    /// Whether access-distinct exploration may prove this distinct is a no-op.
     ///
     /// ```
     /// use helix_planner::ir::{AtLeast, ElementIds, NodeAccessPlan, NodeAccessSourcePlan};

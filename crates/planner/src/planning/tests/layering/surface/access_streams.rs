@@ -220,20 +220,13 @@ fn single_run_executable_entrypoint_uses_cascades_selected_access_stream_shapes(
     let distinct_plan =
         crate::planning::plan_read_batch(&distinct_batch, &PlannerContext::default()).unwrap();
 
-    assert_eq!(distinct_plan.steps().len(), 2);
+    // An all-node scan yields each node once, so the dedup is dropped.
+    assert_eq!(distinct_plan.steps().len(), 1);
     assert!(matches!(
         &distinct_plan.steps()[0].op,
         crate::exec::ExecOp::KvRead(crate::exec::KvReadPlan::RangeScan { keyspace, .. })
             if *keyspace == crate::exec::ElementKeyspace::NodeProperty
     ));
-    assert!(matches!(
-        &distinct_plan.steps()[1].op,
-        crate::exec::ExecOp::Distinct
-    ));
-    assert_eq!(
-        distinct_plan.steps()[1].dependencies,
-        vec![crate::exec::ExecStepId::new(1).unwrap()]
-    );
 }
 
 #[test]

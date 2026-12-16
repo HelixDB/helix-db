@@ -839,8 +839,18 @@ fn rule_schedule_routes_access_distinct_noop_candidates() {
     let point_ids =
         ir::ElementIds::new(ir::AtLeast::<_, 1>::from_one_and_rest(7, vec![9])).unwrap();
 
+    // Scans can be duplicate-free, so the no-op rule runs over them; runtime
+    // inputs may repeat IDs and skip it.
     assert_eq!(
         rule_ids(schedule.rules_for_expr(&access_distinct_expr(ir::NodeAccessPlan::AllScan))),
+        ["any", "noop", "distinct_broad"]
+    );
+    assert_eq!(
+        rule_ids(
+            schedule.rules_for_expr(&access_distinct_expr(ir::NodeAccessPlan::FromParam {
+                param: ir::NonEmptyString::new("ids").unwrap(),
+            }))
+        ),
         ["any", "distinct_broad"]
     );
     assert_eq!(

@@ -9,6 +9,14 @@ use crate::{logical, optimizer, rules};
 
 /// Rewrite or elide access-rooted pipelines whose next order-sensitive
 /// operation is an ordering request.
+///
+/// The steps before the order must keep rows in access order and decide
+/// each row by its element alone (filters, membership, `within`/`without`,
+/// `bind`) or keep the first row of each element (`dedup`): reversing the
+/// scan then reverses what reaches the order and nothing else. A dedup
+/// keeps a different row of a duplicated element in reverse, but every row
+/// of one element is identical until a step that annotates or expands, which
+/// stops the search.
 pub struct AccessPipelineOrderRule {
     metadata: rules::RuleMetadata,
 }
@@ -33,18 +41,16 @@ impl optimizer::OptimizerRule for AccessPipelineOrderRule {
         let logical::LogicalExpr::AccessPipeline(pipeline) = input.expr else {
             return optimizer::RuleResult::NotApplicable;
         };
-        let mut order = None;
-        for (index, op) in pipeline.ops().iter().enumerate() {
-            match op {
-                logical::StreamPipelineOp::Filter { .. } => {}
-                logical::StreamPipelineOp::Order { ordering } => {
-                    order = Some((index, ordering));
-                    break;
-                }
-                _ => break,
-            }
-        }
-        let Some((_order_index, ordering)) = order else {
+        let Some(logical::StreamPipelineOp::Order { ordering }) =
+            pipeline.ops().iter().find(|op| {
+                !matches!(
+                    op.row_effect(),
+                    logical::StreamRowEffect::Retains
+                        | logical::StreamRowEffect::Binds
+                        | logical::StreamRowEffect::Deduplicates
+                )
+            })
+        else {
             return optimizer::RuleResult::NotApplicable;
         };
         let order = logical::AccessOrder::new(pipeline.access().clone(), ordering.clone());

@@ -140,21 +140,59 @@ fn rewrite_access_stream(
                     return rewritten;
                 }
             }
-            for op in pipeline.ops() {
-                match op {
-                    logical::StreamPipelineOp::Filter { .. } => {}
-                    logical::StreamPipelineOp::Order { ordering } => {
-                        return rewrite_order(pipeline.access(), ordering, rule_input.indexes)
-                            .and_then(|access| {
-                                access_stream_with_ops(access, pipeline.ops().to_vec())
-                            })
-                            .into_iter()
-                            .collect();
-                    }
-                    _ => break,
+            // Mirrors the pipeline simplification and order rules, which only
+            // see pipelines in their own memo groups: a dedup that only
+            // row-keeping steps precede is dropped over a duplicate-free
+            // source, and an order that only row-keeping steps and dedups
+            // precede is served by reading the source in key order.
+            let ops = pipeline.ops();
+            let distinct = ops
+                .iter()
+                .position(|op| {
+                    !matches!(
+                        op.row_effect(),
+                        logical::StreamRowEffect::Retains
+                            | logical::StreamRowEffect::Binds
+                            | logical::StreamRowEffect::Reorders
+                    )
+                })
+                .filter(|&index| {
+                    matches!(ops[index], logical::StreamPipelineOp::Distinct)
+                        && rules::access::access_distinct_is_noop(&logical::AccessDistinct::new(
+                            pipeline.access().clone(),
+                        ))
+                });
+            let order = ops.iter().find(|op| {
+                !matches!(
+                    op.row_effect(),
+                    logical::StreamRowEffect::Retains
+                        | logical::StreamRowEffect::Binds
+                        | logical::StreamRowEffect::Deduplicates
+                )
+            });
+            let access = match order {
+                Some(logical::StreamPipelineOp::Order { ordering }) => {
+                    rewrite_order(pipeline.access(), ordering, rule_input.indexes)
                 }
+                _ => None,
+            };
+            if distinct.is_none() && access.is_none() {
+                return Vec::new();
             }
-            Vec::new()
+            let ops = ops
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| Some(*index) != distinct)
+                .map(|(_, op)| op.clone())
+                .collect::<Vec<_>>();
+            let access = access.unwrap_or_else(|| pipeline.access().clone());
+            match ir::AtLeast::<_, 1>::try_from_vec(ops) {
+                Some(ops) => logical::AccessPipeline::new(access, ops)
+                    .map(logical::AccessStream::Pipeline)
+                    .into_iter()
+                    .collect(),
+                None => vec![logical::AccessStream::Path(access)],
+            }
         }
         logical::AccessStream::Order(order) => {
             rewrite_order(order.access(), order.ordering(), rule_input.indexes)
@@ -166,6 +204,11 @@ fn rewrite_access_stream(
                 })
                 .into_iter()
                 .collect()
+        }
+        logical::AccessStream::Distinct(distinct)
+            if rules::access::access_distinct_is_noop(distinct) =>
+        {
+            vec![logical::AccessStream::Path(distinct.access().clone())]
         }
         logical::AccessStream::Path(_)
         | logical::AccessStream::Window(_)
@@ -195,12 +238,4 @@ fn rewrite_order(
         }
         _ => None,
     }
-}
-
-fn access_stream_with_ops(
-    access: logical::AccessPath,
-    ops: Vec<logical::StreamPipelineOp>,
-) -> Option<logical::AccessStream> {
-    logical::AccessPipeline::new(access, ir::AtLeast::<_, 1>::try_from_vec(ops)?)
-        .map(logical::AccessStream::Pipeline)
 }

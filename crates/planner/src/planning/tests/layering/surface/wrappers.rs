@@ -155,11 +155,14 @@ fn filter_wrappers_emit_residual_filter_contracts() {
 
 #[test]
 fn stream_wrappers_preserve_bounds_and_variable_operations() {
+    // Parameter IDs may repeat, so their dedup stays; a scan's is dropped.
     assert!(matches!(
         first_exec_op(
             &executable_ast(
                 AstNode::Dedup {
-                    input: boxed(nodes_root())
+                    input: boxed(AstNode::Nodes {
+                        reference: NodeRef::param("ids"),
+                    })
                 },
                 PlannerContext::default()
             ),

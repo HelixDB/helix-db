@@ -468,17 +468,14 @@ fn cascades_stream_wrapper_matrix_preserves_indexed_access_and_wrapper_ops() {
             .dedup(),
         ctx(indexes.clone()),
     );
+    // An equality bitmap holds each node once, so the dedup is dropped.
     assert_selected_root_family(&dedup, "alternative");
-    assert_selected_rule(&dedup, KnownRuleId::SeedAccessPipeline);
     assert!(matches!(
         unwrapped_first_exec_access(&dedup),
         ExecAccessPlan::Node(ExecNodeAccessPlan::Bitmap { bitmap: crate::exec::ExecNodeBitmapExpr::PointRead { key, .. } })
             if key.label == "User" && key.property == "username"
     ));
-    assert!(matches!(
-        first_exec_op(&dedup, |op| matches!(op, ExecOp::Distinct)),
-        ExecOp::Distinct
-    ));
+    assert_no_exec_op_family(&dedup, ExecOpFamily::Distinct);
     assert_no_exec_op_family(&dedup, ExecOpFamily::Filter);
     assert_no_exec_op_family(&dedup, ExecOpFamily::Order);
     assert_no_exec_window(&dedup);
@@ -1485,11 +1482,19 @@ fn cascades_limit_pushdown_matrix_proves_tight_caps_and_barriers() {
     );
     assert_no_exec_window(&search_existing_limit_tighter);
 
-    let distinct_barrier = executable_traversal(
+    // A scan reads each node once, so its dedup is dropped and the limit
+    // reaches the read; parameter IDs may repeat, so their dedup stays a
+    // barrier.
+    let all_scan_distinct = executable_traversal(
         g().n(NodeRef::all()).dedup().limit(2usize),
         PlannerContext::default(),
     );
-    assert_eq!(first_kv_read_limit(&distinct_barrier), None);
+    assert_eq!(first_kv_read_limit(&all_scan_distinct), Some(2));
+    assert_no_exec_op_family(&all_scan_distinct, ExecOpFamily::Distinct);
+    let distinct_barrier = executable_traversal(
+        g().n(NodeRef::param("ids")).dedup().limit(2usize),
+        PlannerContext::default(),
+    );
     assert!(has_exec_op_family(
         &distinct_barrier,
         ExecOpFamily::Distinct
