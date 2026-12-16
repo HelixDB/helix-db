@@ -34,27 +34,35 @@
 //!   stream: each pulls its parents in batches from the level before it, the
 //!   first from the input, and a consumer that wants `n` rows reads about
 //!   `8n` parents per level instead of every level whole. The rows and their
-//!   order are those of the level by level run. A chain's levels share
-//!   [`BATCH_ROWS`] between them, `BATCH_ROWS / levels` parents each, at
-//!   least [`access::expand::EXPANSION_BATCH_ROWS`]. Every level of a chain
-//!   keeps its body cursor, which holds its batch, and a row at level `i`
-//!   carries an `i`-element path, so a deeper chain would hold live levels
-//!   and path lengths that both grow with its depth, and elements that grow
-//!   with its square.
-//! - One stream per request: a repeat that pulls its input in batches keeps
-//!   its input live and buffers up to [`BATCH_ROWS`] parents, and pulled
-//!   repeats compose, so chained ones would all stay live, each holding its
-//!   batches with the paths of the repeats before it: live rows would grow
-//!   with the number of repeats, and path elements with its square. So a
-//!   request's live repeats pull their input in batches one at a time: a
-//!   repeat claims the request's stream ([`Claim`]) when it is first pulled,
-//!   which of chained repeats is the one nearest the consumer, where an early
-//!   stop saves the most, and frees it when dropped. A repeat that finds the
-//!   stream held runs level by level and drains its input over its first
-//!   level, as eager execution does: the repeats before it are done and
-//!   dropped before its first level runs, as eager execution's are. A
-//!   first-per-element frontier keeps a seen set per level,
-//!   dropped once the level is done: at most one key per element of each
+//!   order are those of the level by level run. A chain's level batches
+//!   split [`BATCH_ROWS`] between them: each grows to a ceiling of
+//!   `BATCH_ROWS / levels` parents, at least
+//!   [`access::expand::EXPANSION_BATCH_ROWS`]. That bounds the batches, not
+//!   the buffers: a level waits until its next batch is full, so it also
+//!   buffers fewer than a ceiling of parents plus the rest of the one body
+//!   item, from the level before it, that filled it, and its body cursor
+//!   holds the batch it runs over. Every level of a chain keeps its body
+//!   cursor, and a row at level `i` carries an `i`-element path, so a deeper
+//!   chain would hold live levels and path lengths that both grow with its
+//!   depth, and elements that grow with its square.
+//! - One stream per request: a repeat that pulls its input in batches keeps its
+//!   input live and buffers fewer than [`BATCH_ROWS`] parents plus the rest of
+//!   the input item that filled its batch, and pulled repeats compose, so
+//!   chained ones would all stay live, each holding its batches with the paths
+//!   of the repeats before it: live rows would grow with the number of repeats,
+//!   and path elements with its square. So a request's live repeats pull their
+//!   input in batches one at a time: a repeat claims the request's stream
+//!   ([`Claim`]) when it is first pulled, which of chained repeats is the one
+//!   nearest the consumer, where an early stop saves the most, and frees it,
+//!   dropping its input, once its input is exhausted. A repeat that has freed
+//!   the stream still holds its levels until they are done, so a later repeat
+//!   can claim it while they are: a repeat in the body of a chain's levels, one
+//!   per live level batch, so `k` live chains hold up to about `k` times one
+//!   chain's buffers. A repeat that finds the stream held runs level by level
+//!   and drains its input over its first level, as eager execution does: the
+//!   repeats before it are done and dropped before its first level runs, as
+//!   eager execution's are. A first-per-element frontier keeps a seen set per
+//!   level, dropped once the level is done: at most one key per element of each
 //!   level, where eager execution holds a level's rows.
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,13 +86,15 @@ const BATCH_ROWS: usize = 64 * access::expand::EXPANSION_BATCH_ROWS;
 const BATCH_GROWTH: usize = 8;
 
 /// The most levels a chain holds: each level's batches then grow to at
-/// least a full expansion batch, and the chain holds at most this many body
-/// batches, whose rows' paths grow by at most this many elements across
-/// them.
+/// least a full expansion batch, and the chain runs at most this many body
+/// batches at once, whose rows' paths grow by at most this many elements
+/// across them. Those batches total at most [`BATCH_ROWS`] parents; each
+/// level also buffers parents for its next batch (see the module docs).
 const DEPTH_FIRST_LEVELS: usize = BATCH_ROWS / access::expand::EXPANSION_BATCH_ROWS;
 
 /// A request's stream, held by the one live repeat that pulls its input in
-/// batches ([`ExecutionContext::streaming_repeat`]) until it is dropped.
+/// batches ([`ExecutionContext::streaming_repeat`]) until its input is
+/// exhausted or it is dropped.
 struct Claim(Arc<AtomicBool>);
 
 impl Claim {
@@ -126,17 +136,43 @@ impl<'a> Repeat<'a> {
         Self::Levels(Box::new(Levels::new(plan, input, batches)))
     }
 
+    /// Readies the repeat for a pull; [`Self::next`] requires it first.
+    /// At the first pull the repeat chains its levels depth first when it
+    /// can and claims the request's stream; chained repeats are first pulled
+    /// from the consumer back, so the nearest one claims it. Returns the
+    /// input when the repeat must instead drain it into its first level:
+    /// the caller drains it in a future of its own and hands the value to
+    /// [`Self::drained`]. Each repeat of a chain of draining repeats nests
+    /// its drain on the stack, so that future must not hold the frame of
+    /// [`Self::next`], several times larger.
+    pub(super) fn open(&mut self, ctx: &ExecutionContext<'_>) -> Option<Box<Cursor<'a>>> {
+        let Self::Levels(levels) = self else {
+            return None;
+        };
+        let Some(chain) = levels.depth_first(ctx) else {
+            return levels.open(ctx);
+        };
+        *self = Self::DepthFirst(chain);
+        None
+    }
+
+    /// Takes the drained input [`Self::open`] returned as the first level.
+    pub(super) fn drained(
+        &mut self,
+        ctx: &ExecutionContext<'_>,
+        input: ExecutionValue,
+    ) -> Result<()> {
+        let Self::Levels(levels) = self else {
+            unreachable!("only a level-by-level repeat drains its input");
+        };
+        levels.frontier = ctx.stream_rows(input, "repeat")?;
+        Ok(())
+    }
+
     pub(super) async fn next(
         &mut self,
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<Option<ExecutionValue>> {
-        // Chained repeats are first pulled from the consumer back, so the
-        // nearest one claims the stream.
-        if let Self::Levels(levels) = self
-            && let Some(chain) = levels.depth_first(ctx)
-        {
-            *self = Self::DepthFirst(chain);
-        }
         match self {
             Self::Levels(levels) => levels.next(ctx).await,
             Self::DepthFirst(chain) => chain.next(ctx).await,
@@ -270,7 +306,9 @@ impl<'a> Level<'a> {
 /// Levels chained depth first: `levels[i]` runs the body over level `i`.
 pub(super) struct DepthFirst<'a> {
     plan: &'a exec::ExecRepeatPlan,
-    input: Box<Cursor<'a>>,
+    /// The input and the request's stream it is pulled under, both dropped
+    /// once the input is exhausted, while the levels may still give rows.
+    input: Option<(Box<Cursor<'a>>, Claim)>,
     /// The levels some row has reached: a level starts when the one before
     /// it first gives a row, so `max_depth` allocates nothing up front.
     levels: Vec<Level<'a>>,
@@ -285,8 +323,6 @@ pub(super) struct DepthFirst<'a> {
     at: usize,
     /// Rows of the last level not yet returned.
     pending: std::vec::IntoIter<ExecutionRow>,
-    /// The request's stream, freed when the chain is dropped.
-    _claim: Claim,
 }
 
 impl DepthFirst<'_> {
@@ -316,12 +352,24 @@ impl DepthFirst<'_> {
                         }
                     }
                 }
-                Pulled::NeedParents if at == 0 => match self.input.next(ctx).await? {
-                    Some(item) => self.levels[0]
-                        .parents
-                        .extend(ctx.stream_rows(item, "repeat")?),
-                    None => self.levels[0].complete = true,
-                },
+                Pulled::NeedParents if at == 0 => {
+                    let (input, _) = self
+                        .input
+                        .as_mut()
+                        .expect("the first level is incomplete until its input is exhausted");
+                    match input.next(ctx).await? {
+                        Some(item) => self.levels[0]
+                            .parents
+                            .extend(ctx.stream_rows(item, "repeat")?),
+                        None => {
+                            // As a drained input, an exhausted one must have an
+                            // empty value of rows.
+                            ctx.stream_rows(input.empty_value()?, "repeat")?;
+                            self.input = None;
+                            self.levels[0].complete = true;
+                        }
+                    }
+                }
                 Pulled::NeedParents => self.at = at - 1,
                 Pulled::Exhausted => {
                     // The level gives no more rows, so its seen set can go.
@@ -358,8 +406,8 @@ pub(super) struct Levels<'a> {
     /// The input, until the first level has every parent.
     input: Option<Box<Cursor<'a>>>,
     /// The request's stream, held from the first pull when the first level
-    /// pulls its parents from the input in batches, until the repeat is
-    /// dropped.
+    /// pulls its parents from the input in batches, until the input is
+    /// exhausted.
     stream: Option<Claim>,
     /// How each level gives its parents to the body; growing batches when
     /// the body maps rows one at a time.
@@ -418,15 +466,39 @@ impl<'a> Levels<'a> {
         assert!(ceiling >= access::expand::EXPANSION_BATCH_ROWS);
         Some(DepthFirst {
             plan: self.plan,
-            input: self.input.take().expect("repeat opens once"),
+            input: Some((self.input.take().expect("repeat opens once"), claim)),
             levels: vec![Level::new(Batches::growing(ceiling))],
             kept: vec![Frontier::new(self.plan)],
             ceiling,
             last: self.maximum - 1,
             at: 0,
             pending: Vec::new().into_iter(),
-            _claim: claim,
         })
+    }
+
+    /// At the first pull of a plan that does not emit its input (`emit`
+    /// none, after or after-if): the first level pulls its parents itself
+    /// when it reads them in batches, nothing reads the input as a whole
+    /// and the repeat claims the request's stream. Otherwise the input, to
+    /// drain into the first level ([`Repeat::open`]).
+    fn open(&mut self, ctx: &ExecutionContext<'_>) -> Option<Box<Cursor<'a>>> {
+        let (
+            Phase::Initialize,
+            ir::RepeatEmitPlan::None
+            | ir::RepeatEmitPlan::After
+            | ir::RepeatEmitPlan::AfterIf { .. },
+        ) = (&self.phase, &self.plan.emit)
+        else {
+            return None;
+        };
+        self.phase = Phase::Before;
+        if matches!(self.batches, Batches::Growing { .. }) && !self.has_predicates() {
+            self.stream = Claim::new(&ctx.streaming_repeat);
+        }
+        match self.stream {
+            Some(_) => None,
+            None => Some(self.input.take().expect("repeat opens once")),
+        }
     }
 
     /// Whether `until` or an emit predicate reads the levels.
@@ -465,23 +537,7 @@ impl<'a> Levels<'a> {
                     ir::RepeatEmitPlan::None
                     | ir::RepeatEmitPlan::After
                     | ir::RepeatEmitPlan::AfterIf { .. } => {
-                        // The first level pulls its parents itself when it
-                        // reads them in batches, nothing reads the input as
-                        // a whole and it claims the request's stream.
-                        if matches!(self.batches, Batches::Growing { .. }) && !self.has_predicates()
-                        {
-                            self.stream = Claim::new(&ctx.streaming_repeat);
-                        }
-                        if self.stream.is_none() {
-                            // Pulled item by item rather than through a
-                            // drain, whose frame each repeat of a chain of
-                            // draining repeats would add to the stack.
-                            let mut input = self.input.take().expect("repeat opens once");
-                            while let Some(item) = input.next(ctx).await? {
-                                self.frontier.extend(ctx.stream_rows(item, "repeat")?);
-                            }
-                        }
-                        self.phase = Phase::Before;
+                        unreachable!("Repeat::open opens a repeat that does not emit its input")
                     }
                 },
                 Phase::Before => {
@@ -544,18 +600,22 @@ impl<'a> Levels<'a> {
                             self.pending = emitted.into_iter();
                         }
                         Pulled::NeedParents => {
-                            match self
+                            let input = self
                                 .input
                                 .as_mut()
-                                .expect("only the first level pulls its parents")
-                                .next(ctx)
-                                .await?
-                            {
+                                .expect("only the first level pulls its parents");
+                            match input.next(ctx).await? {
                                 Some(item) => {
                                     level.parents.extend(ctx.stream_rows(item, "repeat")?)
                                 }
                                 None => {
+                                    // As a drained input, an exhausted one must
+                                    // have an empty value of rows.
+                                    ctx.stream_rows(input.empty_value()?, "repeat")?;
+                                    // The repeats before this one are done, so
+                                    // the stream is free for a later one.
                                     self.input = None;
+                                    self.stream = None;
                                     level.complete = true;
                                 }
                             }
@@ -595,7 +655,145 @@ impl<'a> Levels<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use super::*;
+
+    /// A `times` repeat whose row-wise body passes each row through.
+    fn identity_repeat(emit: ir::RepeatEmitPlan, times: usize) -> exec::ExecRepeatPlan {
+        let context = exec::ExecOp::Variable {
+            op: exec::ExecVariableOp::SourceInject {
+                variable: test_support::name(exec::ExecRepeatPlan::CONTEXT_VARIABLE),
+            },
+        };
+        let body = test_support::subplan(
+            vec![
+                test_support::step(1, Vec::new(), context),
+                test_support::step(
+                    2,
+                    exec::ExecStepId::new(1).into_iter().collect(),
+                    exec::ExecOp::Noop,
+                ),
+            ],
+            2,
+        );
+        assert!(exec::RepeatBodyShape::of(&body).row_wise());
+        let times = NonZeroUsize::new(times).unwrap();
+        exec::ExecRepeatPlan {
+            body: Box::new(body),
+            stop: ir::RepeatStopPlan::Times { count: times },
+            emit,
+            max_depth: times,
+            frontier: exec::ExecRepeatFrontier::Walks,
+        }
+    }
+
+    /// An input that ends must have an empty value of rows, as a drain
+    /// requires, however the repeat pulls it: chained depth first, streamed
+    /// level by level, or drained because another repeat holds the stream.
+    /// A lifecycle cursor that yields nothing breaks an invariant, and a
+    /// count cursor that yields nothing stands for a count, not rows.
+    #[tokio::test]
+    async fn an_exhausted_input_must_have_an_empty_value_of_rows() {
+        let db = test_support::open_db("pull-repeat-exhausted-input-shapes").await;
+        let chained = identity_repeat(ir::RepeatEmitPlan::None, 2);
+        let streamed = identity_repeat(ir::RepeatEmitPlan::After, 2);
+        for (path, plan, held) in [
+            ("depth first", &chained, false),
+            ("streamed", &streamed, false),
+            ("drained", &chained, true),
+        ] {
+            for (shape, expected) in [
+                (
+                    Shape::Lifecycle,
+                    "Storage invariant violated: lifecycle cursor did not produce its terminal value",
+                ),
+                (
+                    Shape::Count,
+                    "Query error: repeat expected stream input, got Count(0)",
+                ),
+            ] {
+                let mut ctx = ExecutionContext::new(&db, context::ParamBindings::default());
+                let other = held.then(|| Claim::new(&ctx.streaming_repeat).unwrap());
+                let input = Cursor {
+                    shape,
+                    node: Node::Items(Items::Terminal(None)),
+                    produced_rows: 0,
+                    row_mode: false,
+                    name: "input()",
+                };
+                let mut repeat = Cursor {
+                    shape: Shape::Rows,
+                    node: Node::Repeat(Repeat::new(&ctx, plan, Box::new(input))),
+                    produced_rows: 0,
+                    row_mode: false,
+                    name: "repeat",
+                };
+                let error = repeat.next(&mut ctx).await.unwrap_err();
+                assert_eq!(error.to_string(), expected, "{path} {shape:?}");
+                assert_eq!(
+                    matches!(repeat.node, Node::Repeat(Repeat::DepthFirst(_))),
+                    path == "depth first",
+                    "{path}"
+                );
+                drop(other);
+            }
+        }
+        db.close().await.unwrap();
+    }
+
+    /// A repeat that pulls its input in batches frees the request's stream
+    /// once its input is exhausted, while its levels still give rows. Over
+    /// 20 input rows the first level runs batches of 1, 8 and the last 11,
+    /// whose input pull is the one that finds the input exhausted, so the
+    /// stream is held through the first 9 rows and free from the 10th: in a
+    /// chain, whose last level gives each input row once, and level by
+    /// level with `emit` after, which gives the first level's rows, then
+    /// the second's.
+    #[tokio::test]
+    async fn a_streaming_repeat_frees_the_stream_once_its_input_is_exhausted() {
+        let db = test_support::open_db("pull-repeat-frees-the-stream").await;
+        let ids = (1..=20).collect::<Vec<u64>>();
+        let row = |id| ExecutionRow::current(ElementRef::Node(id));
+        let chained = identity_repeat(ir::RepeatEmitPlan::None, 2);
+        let streamed = identity_repeat(ir::RepeatEmitPlan::After, 2);
+        for (path, plan, expected) in [
+            ("depth first", &chained, ids.clone()),
+            ("streamed", &streamed, [ids.clone(), ids.clone()].concat()),
+        ] {
+            let mut ctx = ExecutionContext::new(&db, context::ParamBindings::default());
+            let input = Cursor::materialized(ExecutionValue::Stream(
+                ids.iter().copied().map(row).collect(),
+            ))
+            .unwrap();
+            let mut repeat = Cursor {
+                shape: Shape::Rows,
+                node: Node::Repeat(Repeat::new(&ctx, plan, Box::new(input))),
+                produced_rows: 0,
+                row_mode: false,
+                name: "repeat",
+            };
+            let mut rows = Vec::new();
+            let mut held = Vec::new();
+            while let Some(item) = repeat.next(&mut ctx).await.unwrap() {
+                rows.extend(ctx.stream_rows(item, "test").unwrap());
+                held.push(ctx.streaming_repeat.load(Ordering::Relaxed));
+            }
+            assert_eq!(
+                rows,
+                expected.iter().copied().map(row).collect::<Vec<_>>(),
+                "{path}"
+            );
+            let freed = expected.len() - 9;
+            assert_eq!(held, [vec![true; 9], vec![false; freed]].concat(), "{path}");
+            assert!(matches!(
+                (path, &repeat.node),
+                ("depth first", Node::Repeat(Repeat::DepthFirst(_)))
+                    | ("streamed", Node::Repeat(Repeat::Levels(_)))
+            ));
+        }
+        db.close().await.unwrap();
+    }
 
     /// One live repeat at a time holds a request's stream, and a dropped
     /// one frees it for the next.
