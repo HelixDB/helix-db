@@ -900,23 +900,12 @@ fn edge_endpoint_ids(
     match direction {
         ir::ExpandDirection::Out => vec![to],
         ir::ExpandDirection::In => vec![from],
-        ir::ExpandDirection::Both => {
-            let previous_node =
-                row.path
-                    .elements()
-                    .iter()
-                    .rev()
-                    .find_map(|element| match element {
-                        ElementRef::Node(id) => Some(*id),
-                        ElementRef::Edge(_) => None,
-                    });
-            match previous_node {
-                Some(previous) if previous == from => vec![to],
-                Some(previous) if previous == to => vec![from],
-                _ if from == to => vec![from],
-                _ => vec![from, to],
-            }
-        }
+        ir::ExpandDirection::Both => match row.last_node() {
+            Some(previous) if previous == from => vec![to],
+            Some(previous) if previous == to => vec![from],
+            _ if from == to => vec![from],
+            _ => vec![from, to],
+        },
     }
 }
 

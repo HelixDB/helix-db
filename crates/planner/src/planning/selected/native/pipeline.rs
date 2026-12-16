@@ -13,7 +13,7 @@ use helix_ast::traversal::AstNode;
 use super::root_stream;
 use crate::{context, error, logical};
 
-pub(super) use expr::pipeline_expr;
+pub(super) use expr::{first_per_element_consumer, pipeline_expr};
 pub(super) use ops::{pipeline_op_from_ast, NativePipelineRoot};
 
 /// Native root-pipeline expression recognition result.

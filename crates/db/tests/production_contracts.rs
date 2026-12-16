@@ -43,6 +43,8 @@ mod matches;
 mod order_through_dedup;
 #[path = "production_contracts/pull_paths.rs"]
 mod pull_paths;
+#[path = "production_contracts/repeat_frontier.rs"]
+mod repeat_frontier;
 #[path = "production_contracts/unread_variables.rs"]
 mod unread_variables;
 

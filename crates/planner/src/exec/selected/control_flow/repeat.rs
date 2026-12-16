@@ -19,6 +19,8 @@ pub struct SelectedRepeatPlan {
     pub emit: ir::RepeatEmitPlan,
     /// Positive maximum depth.
     pub max_depth: NonZeroUsize,
+    /// What the repeat's consumer reads of its rows.
+    pub consumer: ir::RepeatConsumerPlan,
 }
 
 /// Selected root repeat.

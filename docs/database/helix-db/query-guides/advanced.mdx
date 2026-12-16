@@ -314,9 +314,15 @@ In Go, the configuration builders are `helix.Repeat(sub)`, `WithTimes`, `UntilPr
 - **Depth cap.** `maxDepth` defaults to 100 and stops the loop without an error. With
   `times`, the loop runs at most `min(times, maxDepth)` passes. `times(0)` and
   `maxDepth(0)` fail with `invalid_repeat_count`.
-- **No deduplication.** Each pass works on every row the previous pass produced, so
-  cycles revisit nodes and the row count can grow with each hop. Add `dedup()` after the
-  repeat, and keep the depth small on dense graphs.
+- **One row per walk.** Each pass works on every row the previous pass produced, so
+  cycles revisit nodes and the row count can grow with each hop. `count()`, `limit()`,
+  and `path()` after the repeat see every walk. Add `dedup()` when you need each node
+  once, and keep the depth small on dense graphs.
+- **Repeats read by `dedup()` or `exists()`.** When the repeat feeds `dedup()` or
+  `exists()` and its body is a chain of hops and property filters, Helix keeps only the
+  first row of each node in a pass. When the emit mode returns more than the last pass,
+  it keeps only the first row of each node across all passes. The result is the same,
+  and the work grows with the number of distinct nodes instead of the number of walks.
 
 | Emit mode | Returns, for `times(2)` on the chain `a → b → c` |
 | --- | --- |

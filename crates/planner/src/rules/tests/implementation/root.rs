@@ -102,9 +102,12 @@ fn root_control_flow_rules_keep_payloads_in_logical_contracts_and_use_shared_cos
         repeat.expr,
         physical::PhysicalExpr::Control(physical::PhysicalControlOp::Repeat)
     ));
+    // Two iterations, each over the unknown-scan row estimate.
     assert_eq!(
         repeat.cost,
-        storage.stream_operator(storage.default_unknown_scan_rows)
+        storage.stream_operator(cost::EstimatedRows::rows(
+            storage.default_unknown_scan_rows.as_rows() * 2
+        ))
     );
     assert_eq!(repeat.delivered.effect, properties::EffectKind::Barrier);
     assert_eq!(

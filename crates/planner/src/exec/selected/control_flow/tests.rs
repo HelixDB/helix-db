@@ -61,6 +61,7 @@ fn root_repeat_constructor_preserves_contract_parts() {
         stop: ir::RepeatStopPlan::MaxDepthOnly,
         emit: ir::RepeatEmitPlan::None,
         max_depth: NonZeroUsize::new(3).unwrap(),
+        consumer: ir::RepeatConsumerPlan::Rows,
     };
 
     let root = SelectedRootRepeat::new(
@@ -103,6 +104,7 @@ fn root_control_constructors_reject_wrong_physical_family() {
                 stop: ir::RepeatStopPlan::MaxDepthOnly,
                 emit: ir::RepeatEmitPlan::None,
                 max_depth: NonZeroUsize::new(3).unwrap(),
+                consumer: ir::RepeatConsumerPlan::Rows,
             },
         ),
         Err(SelectedRootConstructionError::IncompatiblePhysicalShape)

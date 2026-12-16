@@ -49,6 +49,7 @@ pub(in crate::rules::tests) fn repeat_root_expr(
             stop: ir::RepeatStopPlan::MaxDepthOnly,
             emit: ir::RepeatEmitPlan::None,
             max_depth: std::num::NonZeroUsize::new(max_depth).unwrap(),
+            consumer: ir::RepeatConsumerPlan::Rows,
         },
     ))
 }

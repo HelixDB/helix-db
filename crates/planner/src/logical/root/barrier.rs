@@ -132,7 +132,8 @@ impl RootBranch {
 /// ```
 /// use std::num::NonZeroUsize;
 /// use helix_planner::ir::{
-///     NodeAccessPlan, NodeAccessSourcePlan, RepeatEmitPlan, RepeatPlan, RepeatStopPlan,
+///     NodeAccessPlan, NodeAccessSourcePlan, RepeatConsumerPlan, RepeatEmitPlan, RepeatPlan,
+///     RepeatStopPlan,
 /// };
 /// use helix_planner::logical::{AccessPath, LogicalExpr, NodeAccessPath, RootRepeat};
 ///
@@ -149,6 +150,7 @@ impl RootBranch {
 ///         stop: RepeatStopPlan::MaxDepthOnly,
 ///         emit: RepeatEmitPlan::None,
 ///         max_depth: NonZeroUsize::new(2).unwrap(),
+///         consumer: RepeatConsumerPlan::Rows,
 ///     },
 /// );
 ///
@@ -177,5 +179,11 @@ impl RootRepeat {
     /// Repeat payload.
     pub const fn plan(&self) -> &ir::RepeatPlan<LogicalExpr> {
         &self.plan
+    }
+
+    /// The same repeat, read by `consumer`.
+    pub fn with_consumer(mut self, consumer: ir::RepeatConsumerPlan) -> Self {
+        self.plan.consumer = consumer;
+        self
     }
 }

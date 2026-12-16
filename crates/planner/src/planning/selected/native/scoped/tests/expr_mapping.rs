@@ -101,6 +101,7 @@ fn root_stream_from_expr_maps_supported_stream_roots() {
                     stop: ir::RepeatStopPlan::MaxDepthOnly,
                     emit: ir::RepeatEmitPlan::None,
                     max_depth: NonZeroUsize::new(1).unwrap(),
+                    consumer: ir::RepeatConsumerPlan::Rows,
                 },
             )
         ))

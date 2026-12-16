@@ -275,6 +275,7 @@ fn nested_repeat_depth_multiplies_bounds_without_multiplying_operator_counts() {
         },
         emit: ir::RepeatEmitPlan::None,
         max_depth: NonZeroUsize::new(10).unwrap(),
+        frontier: exec::ExecRepeatFrontier::Walks,
     };
     let outer = exec::ExecRepeatPlan {
         body: Box::new(subplan([exec::ExecOp::Repeat { plan: inner }])),
@@ -283,6 +284,7 @@ fn nested_repeat_depth_multiplies_bounds_without_multiplying_operator_counts() {
         },
         emit: ir::RepeatEmitPlan::None,
         max_depth: NonZeroUsize::new(10).unwrap(),
+        frontier: exec::ExecRepeatFrontier::Walks,
     };
     let diagnostics =
         diagnostics_for_ops([exec::ExecOp::Noop, exec::ExecOp::Repeat { plan: outer }]);

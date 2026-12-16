@@ -73,6 +73,7 @@ pub fn repeat_plan<T>(
         stop: repeat_stop(config.times, config.until.as_ref(), plan_predicate)?,
         emit: repeat_emit(config.emit, config.emit_predicate.as_ref(), plan_predicate)?,
         max_depth: positive_repeat_count(error::RepeatCountField::MaxDepth, config.max_depth)?,
+        consumer: ir::RepeatConsumerPlan::Rows,
     })
 }
 

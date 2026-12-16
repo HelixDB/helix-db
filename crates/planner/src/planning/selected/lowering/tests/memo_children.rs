@@ -142,8 +142,11 @@ fn selected_logical_run_root_reconstructs_control_flow_from_memo_child_plans() {
     );
     assert_eq!(
         selected.metrics.selected_cost,
+        // `max_depth` 2: two iterations over the unknown-scan estimate.
         profile
-            .stream_operator(profile.default_unknown_scan_rows)
+            .stream_operator(cost::EstimatedRows::rows(
+                profile.default_unknown_scan_rows.as_rows() * 2
+            ))
             .serial(access_cost)
             .serial(access_cost)
     );

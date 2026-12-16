@@ -650,6 +650,7 @@ fn cascades_optimizer_implements_empty_input_root_repeat_after_exploration_budge
             stop: ir::RepeatStopPlan::MaxDepthOnly,
             emit: ir::RepeatEmitPlan::None,
             max_depth: std::num::NonZeroUsize::new(2).unwrap(),
+            consumer: ir::RepeatConsumerPlan::Rows,
         },
     ));
 

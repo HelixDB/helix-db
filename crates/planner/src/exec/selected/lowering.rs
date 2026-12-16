@@ -11,8 +11,9 @@ use super::super::{
     node_access_cost, node_access_delivered_properties, ordered_delivered_properties,
     predicate_cost_for_rows, project_schedule, range_delivered_properties, reserved_schedule,
     skip_delivered_properties, stream_bound_literal, stream_range_literal_bounds, ExecBranchPlan,
-    ExecCondition, ExecMutationPlan, ExecOp, ExecPlanError, ExecRepeatPlan, ExecSchedule,
-    ExecStepId, ExecVariableOp, ExecutableDagBuilder, ExecutableSubplan, StepDraft,
+    ExecCondition, ExecMutationPlan, ExecOp, ExecPlanError, ExecRepeatFrontier, ExecRepeatPlan,
+    ExecSchedule, ExecStepId, ExecVariableOp, ExecutableDagBuilder, ExecutableSubplan,
+    RepeatBodyShape, StepDraft,
 };
 use super::*;
 use crate::{context, cost, ir, logical, physical, properties};

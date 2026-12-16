@@ -890,13 +890,7 @@ fn branch_maximum_traversal_increment(plan: &exec::ExecBranchPlan) -> usize {
 }
 
 fn effective_repeat_iterations(plan: &exec::ExecRepeatPlan) -> usize {
-    let early_bound = match &plan.stop {
-        ir::RepeatStopPlan::Times { count } | ir::RepeatStopPlan::TimesOrUntil { count, .. } => {
-            count.get()
-        }
-        ir::RepeatStopPlan::MaxDepthOnly | ir::RepeatStopPlan::Until { .. } => plan.max_depth.get(),
-    };
-    early_bound.min(plan.max_depth.get())
+    plan.stop.max_iterations(plan.max_depth).get()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
