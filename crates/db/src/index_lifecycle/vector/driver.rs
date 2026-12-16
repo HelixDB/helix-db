@@ -1587,30 +1587,17 @@ async fn step_cleanup<D: Distance>(
                         limits,
                     )
                     .await?;
-                    let PhysicalCleanupOutcome::Progress {
-                        counters,
-                        namespace_empty,
-                        mapping_deleted: false,
-                        resume: _,
-                    } = cleanup
-                    else {
-                        return match cleanup {
-                            PhysicalCleanupOutcome::Blocked(blocker) => {
-                                Ok(VectorStepResult::ordinary(
-                                    IndexOperationStepResult::Blocked(blocker),
-                                ))
-                            }
-                            PhysicalCleanupOutcome::Progress {
-                                mapping_deleted: true,
-                                ..
-                            } => Err(corruption(
-                                "legacy directory cleanup deleted a partition mapping",
-                            )),
-                            PhysicalCleanupOutcome::Progress {
-                                mapping_deleted: false,
-                                ..
-                            } => unreachable!(),
-                        };
+                    let (counters, namespace_empty) = match cleanup {
+                        PhysicalCleanupOutcome::Progress {
+                            counters,
+                            namespace_empty,
+                            resume: _,
+                        } => (counters, namespace_empty),
+                        PhysicalCleanupOutcome::Blocked(blocker) => {
+                            return Ok(VectorStepResult::ordinary(
+                                IndexOperationStepResult::Blocked(blocker),
+                            ));
+                        }
                     };
                     if !namespace_empty {
                         return Ok(VectorStepResult::vector_writes(
@@ -1690,7 +1677,6 @@ async fn step_cleanup<D: Distance>(
                     PhysicalCleanupOutcome::Progress {
                         counters,
                         namespace_empty: true,
-                        mapping_deleted: false,
                         ..
                     } => (
                         match delete {
@@ -1713,7 +1699,6 @@ async fn step_cleanup<D: Distance>(
                     PhysicalCleanupOutcome::Progress {
                         counters,
                         namespace_empty: false,
-                        mapping_deleted: false,
                         resume,
                     } => (
                         VectorCleanupProgress::DeletePhysical(PrefixScanProgress {
@@ -1722,14 +1707,6 @@ async fn step_cleanup<D: Distance>(
                         }),
                         resume.map(VectorCleanupResume::Physical),
                     ),
-                    PhysicalCleanupOutcome::Progress {
-                        mapping_deleted: true,
-                        ..
-                    } => {
-                        return Err(corruption(
-                            "unpartitioned vector cleanup deleted a partition mapping",
-                        ));
-                    }
                 }
             }
             VectorPhysicalLayout::Partitioned => {
@@ -2157,7 +2134,6 @@ enum PhysicalCleanupOutcome {
         counters: OperationCounters,
         /// Whether a scan from the start of every lane found nothing left.
         namespace_empty: bool,
-        mapping_deleted: bool,
         /// The last row deleted, when the scan stopped before its end.
         resume: Option<VectorCleanupRow>,
     },
@@ -2263,7 +2239,6 @@ async fn delete_simhash_directory(
         PhysicalCleanupOutcome::Progress {
             counters,
             namespace_empty,
-            mapping_deleted: false,
             resume: None,
         },
         measured,
@@ -2387,12 +2362,14 @@ async fn delete_physical_namespace(
     let namespace_empty = exhausted && from_start;
 
     let mapping_delete_bytes = mapping.map_or(0, |mapping| mapping.key.len() as u64);
-    let can_delete_mapping = namespace_empty
-        && mapping.is_some()
-        && (rows.len() as u64).saturating_add(1) <= limits.max_output_operations().get()
-        && predicted_output_bytes.saturating_add(mapping_delete_bytes)
-            <= limits.max_output_bytes().get();
-    if namespace_empty && mapping.is_some() && !can_delete_mapping && rows.is_empty() {
+    // The mapping this step deletes with the last rows of its namespace.
+    let deleted_mapping = mapping.filter(|_| {
+        namespace_empty
+            && (rows.len() as u64).saturating_add(1) <= limits.max_output_operations().get()
+            && predicted_output_bytes.saturating_add(mapping_delete_bytes)
+                <= limits.max_output_bytes().get()
+    });
+    if namespace_empty && mapping.is_some() && deleted_mapping.is_none() && rows.is_empty() {
         return Ok(PhysicalCleanupOutcome::Blocked(
             IndexOperationBlocker::OversizedEntity {
                 entity_kind,
@@ -2419,38 +2396,27 @@ async fn delete_physical_namespace(
             "vector cleanup token measurement disagrees with staged deletes",
         ));
     }
-    if can_delete_mapping {
-        let Some(mapping) = mapping else {
-            return Err(corruption(
-                "vector cleanup admitted a mapping delete without a mapping",
-            ));
-        };
-        transaction.delete(&mapping.key)?;
-    }
-    let entities = rows.len() as u64 + u64::from(can_delete_mapping && rows.is_empty());
+    deleted_mapping
+        .map(|mapping| transaction.delete(&mapping.key))
+        .transpose()?;
+    let entities = rows.len() as u64 + u64::from(deleted_mapping.is_some() && rows.is_empty());
     let counters = OperationCounters {
         entities: checked_add(counters.entities, entities, "cumulative entities")?,
         input_bytes: checked_add(counters.input_bytes, input_bytes, "cumulative input bytes")?,
         output_operations: checked_add(
             counters.output_operations,
-            measured.operations() + u64::from(can_delete_mapping),
+            measured.operations() + u64::from(deleted_mapping.is_some()),
             "cumulative output operations",
         )?,
         output_bytes: checked_add(
             counters.output_bytes,
-            measured.encoded_bytes()
-                + if can_delete_mapping {
-                    mapping_delete_bytes
-                } else {
-                    0
-                },
+            measured.encoded_bytes() + deleted_mapping.map_or(0, |_| mapping_delete_bytes),
             "cumulative output bytes",
         )?,
     };
     Ok(PhysicalCleanupOutcome::Progress {
         counters,
         namespace_empty,
-        mapping_deleted: can_delete_mapping,
         resume: if exhausted { None } else { rows.pop() },
     })
 }
@@ -3152,16 +3118,23 @@ async fn adopt_legacy<D: Distance>(
             limits.max_input_bytes().get(),
         )
         .await?;
-    let vector::LegacyVectorValidationOutcome::Valid {
-        last_key,
-        rows,
-        input_bytes,
-        exhausted,
-        directory_entries,
-        predicted_directory_writes,
-    } = outcome
-    else {
+    let (last_key, rows, input_bytes, exhausted, directory_entries, predicted_directory_writes) =
         match outcome {
+            vector::LegacyVectorValidationOutcome::Valid {
+                last_key,
+                rows,
+                input_bytes,
+                exhausted,
+                directory_entries,
+                predicted_directory_writes,
+            } => (
+                last_key,
+                rows,
+                input_bytes,
+                exhausted,
+                directory_entries,
+                predicted_directory_writes,
+            ),
             vector::LegacyVectorValidationOutcome::Oversized { observed, limit } => {
                 return Ok(VectorStepResult::ordinary(
                     IndexOperationStepResult::Blocked(IndexOperationBlocker::OversizedEntity {
@@ -3183,9 +3156,7 @@ async fn adopt_legacy<D: Distance>(
                     IndexOperationStepResult::Blocked(IndexOperationBlocker::InvalidLegacyPhysical),
                 ));
             }
-            vector::LegacyVectorValidationOutcome::Valid { .. } => unreachable!(),
-        }
-    };
+        };
     #[cfg(test)]
     crate::migrations::trip_migration_failpoint(
         crate::migrations::MigrationFailpoint::LegacyVectorValidationCheckpointAfter,
@@ -3356,35 +3327,32 @@ async fn validate_adopted_directory<D: Distance>(
             limits.max_input_bytes().get(),
         )
         .await?;
-    let vector::SimHashDirectoryValidationOutcome::Valid {
-        last_key,
-        markers,
-        input_bytes,
-        exhausted,
-    } = outcome
-    else {
-        match outcome {
-            vector::SimHashDirectoryValidationOutcome::Oversized { observed, limit } => {
-                return Ok(VectorStepResult::ordinary(
-                    IndexOperationStepResult::Blocked(IndexOperationBlocker::OversizedEntity {
-                        entity_kind: definition.element_kind(),
-                        entity_id: IndexEntityId::initial(),
-                        observed,
-                        limit,
-                    }),
-                ));
-            }
-            vector::SimHashDirectoryValidationOutcome::Invalid { reason } => {
-                tracing::error!(
-                    operation_id = %operation.operation_id().as_uuid(),
-                    reason,
-                    "legacy vector directory validation failed"
-                );
-                return Ok(VectorStepResult::ordinary(
-                    IndexOperationStepResult::Blocked(IndexOperationBlocker::InvalidLegacyPhysical),
-                ));
-            }
-            vector::SimHashDirectoryValidationOutcome::Valid { .. } => unreachable!(),
+    let (last_key, markers, input_bytes, exhausted) = match outcome {
+        vector::SimHashDirectoryValidationOutcome::Valid {
+            last_key,
+            markers,
+            input_bytes,
+            exhausted,
+        } => (last_key, markers, input_bytes, exhausted),
+        vector::SimHashDirectoryValidationOutcome::Oversized { observed, limit } => {
+            return Ok(VectorStepResult::ordinary(
+                IndexOperationStepResult::Blocked(IndexOperationBlocker::OversizedEntity {
+                    entity_kind: definition.element_kind(),
+                    entity_id: IndexEntityId::initial(),
+                    observed,
+                    limit,
+                }),
+            ));
+        }
+        vector::SimHashDirectoryValidationOutcome::Invalid { reason } => {
+            tracing::error!(
+                operation_id = %operation.operation_id().as_uuid(),
+                reason,
+                "legacy vector directory validation failed"
+            );
+            return Ok(VectorStepResult::ordinary(
+                IndexOperationStepResult::Blocked(IndexOperationBlocker::InvalidLegacyPhysical),
+            ));
         }
     };
     let verified_markers = checked_add(
@@ -5856,7 +5824,6 @@ mod tests {
         let PhysicalCleanupOutcome::Progress {
             counters,
             namespace_empty,
-            mapping_deleted,
             resume: Some(first_row),
         } = delete_physical_namespace(
             &limited_cleanup_transaction,
@@ -5876,7 +5843,6 @@ mod tests {
         assert_eq!(counters.entities, 1);
         assert_eq!(counters.output_operations, 1);
         assert!(!namespace_empty);
-        assert!(!mapping_deleted);
         assert!(
             first_row.belongs_to(&generation.row_keyspace()),
             "a batch that stops early hands on the row it deleted last"
@@ -5891,7 +5857,6 @@ mod tests {
         let PhysicalCleanupOutcome::Progress {
             counters: resumed,
             namespace_empty: false,
-            mapping_deleted: false,
             resume: None,
         } = delete_physical_namespace(
             &resumed_cleanup_transaction,
@@ -5916,7 +5881,6 @@ mod tests {
         let PhysicalCleanupOutcome::Progress {
             counters,
             namespace_empty,
-            mapping_deleted,
             resume,
         } = delete_physical_namespace(
             &cleanup_transaction,
@@ -5934,7 +5898,6 @@ mod tests {
             panic!("complete physical namespace fits the cleanup transaction budgets");
         };
         assert!(namespace_empty);
-        assert!(!mapping_deleted);
         assert!(
             resume.is_none(),
             "an emptied namespace hands on no position"
