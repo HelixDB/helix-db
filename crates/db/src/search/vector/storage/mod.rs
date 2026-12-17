@@ -5,8 +5,8 @@
 //! name and request scope once and derives the stable index ID internally, so
 //! callers cannot pair a name with the wrong compact namespace. It delegates
 //! logical serialization to the canonical `encoding::v2` key types and therefore
-//! does not change persisted key bytes or row codecs. The migration pagers read
-//! through the same rows from [`migration`].
+//! does not change persisted key bytes or row codecs. The migration pagers in
+//! `migration` read through the same typed rows.
 
 pub(super) mod migration;
 

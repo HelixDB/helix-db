@@ -7,13 +7,14 @@
 //! `mutation`, persisted row work to `storage`, and shared-cache hydration to
 //! `memory_store`.
 //!
-//! Two coordination contracts intentionally remain here. Canonical deployed
-//! vector rows are addressed by a SimHash-derived token, so resolving that token
-//! must combine dirty-aware memory hydration with typed storage without exposing
-//! raw keys. Mutation-local item caching similarly bridges decoded items into a
-//! `MutationOpCache` while the mutation module owns graph decisions. Keeping
-//! those cross-contract joins on the façade avoids broad traits or one-line
-//! helper modules; their component I/O and policies remain independently tested.
+//! Two coordination contracts stay on the handle, in child modules that share
+//! its private fields. Canonical deployed vector rows are addressed by a
+//! SimHash-derived token, so resolving that token (`canonical_key`) must
+//! combine dirty-aware memory hydration with typed storage without exposing
+//! raw keys. Mutation-local item caching (`mutation_loads`) similarly bridges
+//! decoded items into a `MutationOpCache` while the mutation module owns graph
+//! decisions. Keeping those cross-contract joins on the façade avoids broad
+//! traits; their component I/O and policies remain independently tested.
 
 mod canonical_key;
 mod mutation_loads;
