@@ -38,6 +38,8 @@ pub(super) const MUTATION_SCRATCH_RETAINED_CAPACITY: usize = 1 << 14;
 /// or none when it has no item at the layer. A caller pairs a node with its
 /// item by position. That is deliberate: the lookup runs per scored node, and
 /// a map keyed by node would be filled, probed, and cleared for every one.
+///
+/// [`VectorIndex::get_items_for_layer_cached_batch`]: crate::search::vector::hnsw::index::VectorIndex::get_items_for_layer_cached_batch
 #[derive(Debug)]
 pub(in crate::search::vector) struct ItemBatch<D: Distance> {
     pub(in crate::search::vector::hnsw) found: Vec<Option<Arc<Item<'static, D>>>>,
@@ -83,6 +85,9 @@ impl<D: Distance> ItemBatch<D> {
 /// [`VectorIndex::stage_delete_with_metadata`], which take it from the
 /// mutation cache. Mutation futures await storage while holding it, so it
 /// is plain owned state rather than an arena.
+///
+/// [`VectorIndex::insert_hnsw`]: crate::search::vector::hnsw::index::VectorIndex::insert_hnsw
+/// [`VectorIndex::stage_delete_with_metadata`]: crate::search::vector::hnsw::index::VectorIndex::stage_delete_with_metadata
 #[derive(Debug)]
 pub(in crate::search::vector) struct MutationScratch<D: Distance> {
     /// Nodes one traversal visited.

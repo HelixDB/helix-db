@@ -13,6 +13,11 @@
 //! from the value the transaction holds to its current value, locators
 //! included. Inserts, deletes, relinks, and a delete followed by a reinsert
 //! of the same node therefore leave exactly one locator per link.
+//!
+//! One file per job: `insert`, `delete`, `entry_point` (metadata and
+//! entry-candidate rows), `neighbor_row`, `cache` over `recency`, `session`
+//! and `presearch`. This file holds the types they share and the entry
+//! points a build session calls.
 
 use crate::encoding::NodeId;
 use crate::error::HelixDbError;
