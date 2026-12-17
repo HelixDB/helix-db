@@ -794,6 +794,8 @@ pub(super) enum Written {
 /// Every step but the last stores the bulk stage with the attempt's count.
 /// The last stages the metadata row and leaves the bulk path for validation,
 /// in one commit: the first stored stage an older binary can read again.
+///
+/// [`super::scan::scan_source`]: super::super::scan::scan_source
 async fn write_step<D: Distance>(
     step: &ScanStep<'_>,
     graph: &mut BulkGraph<D>,

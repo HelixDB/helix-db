@@ -92,7 +92,7 @@
 //!   a build at the bulk stage and holds no graph for it deletes what the
 //!   attempt stored, applied state first and then the physical rows, before
 //!   the build goes on (see "Crashes" in the module documentation of
-//!   `index_lifecycle/vector/driver/bulk.rs`). The generation is still
+//!   `index_lifecycle/vector/driver/bulk/mod.rs`). The generation is still
 //!   building and will be built again under the same physical id, so
 //!   it cannot be given an entry: the cross-check would refuse one, and a
 //!   filter armed for it would discard the rows of the next attempt. On an

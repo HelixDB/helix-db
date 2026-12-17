@@ -22,7 +22,7 @@ use crate::index_lifecycle::{
 
 /// Most bytes the fetches of one pass-1 scan hold in flight, across every
 /// SST the scan merges; see [`read_tuning`].
-const READ_AHEAD_BYTES: usize = 256 << 20;
+pub(super) const READ_AHEAD_BYTES: usize = 256 << 20;
 
 /// Most a pass-1 scan reads ahead per fetch.
 const SOURCE_READ_AHEAD_BYTES: usize = 4 << 20;
@@ -51,7 +51,7 @@ pub(super) const READ_RUN_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// Most rows one point read of pass 1 fetches, where a serial step reads
 /// [`label_source::POINT_CHUNK_IDS`]: pass 1 has no step limit to overrun.
-const READ_POINT_IDS: usize = 256;
+pub(super) const READ_POINT_IDS: usize = 256;
 
 /// Label members whose rows a build reads, for each vector a bulk build is
 /// started for, to learn whether its source holds that many.
@@ -260,7 +260,7 @@ impl Source {
 /// [`SOURCE_MIN_READ_AHEAD_BYTES`]. The fetches of one scan therefore hold at
 /// most [`READ_AHEAD_BYTES`] together, or that least fetch for each SST where
 /// that is more (past a thousand SSTs).
-fn read_tuning(ssts: usize) -> IndexLifecycleScanTuning {
+pub(super) fn read_tuning(ssts: usize) -> IndexLifecycleScanTuning {
     let share = READ_AHEAD_BYTES / ssts.max(1);
     let read_ahead =
         (share / SOURCE_FETCH_TASKS).clamp(SOURCE_MIN_READ_AHEAD_BYTES, SOURCE_READ_AHEAD_BYTES);

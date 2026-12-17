@@ -27,6 +27,9 @@ const OBSERVE_EVERY: Duration = Duration::from_millis(250);
 /// vectors of 1,536 dimensions that wrote two windows ahead held 2.6 to 3.6
 /// GiB at their peak, windows included, in six runs on 2 to 64 cores, and a
 /// build of a million vectors of 128 dimensions 1.9 GiB.
+///
+/// [`READ_AHEAD_BYTES`]: super::source::READ_AHEAD_BYTES
+/// [`READ_RUN_BYTES`]: super::source::READ_RUN_BYTES
 pub(super) const FIXED_ALLOWANCE_BYTES: u64 = 4 << 30;
 
 /// Memtable bytes at which a build that paces its writes starts a flush, and

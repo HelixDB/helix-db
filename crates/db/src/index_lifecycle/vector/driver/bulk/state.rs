@@ -246,7 +246,7 @@ impl Held {
 }
 
 /// What a build that has nothing stored does next.
-enum Begun {
+pub(super) enum Begun {
     /// It waits, parked, for what its [`Held`] says.
     Waiting,
     /// It moves to this state within the same step.

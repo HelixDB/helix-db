@@ -438,6 +438,33 @@
 //!   its reservation, and builds waiting for it keep waiting. Every way an
 //!   operation leaves its scan (completion, a blocker, an abort) runs a step
 //!   or a commit here that drops it.
+//!
+//! [`Begun::Commit`]: state::Begun::Commit
+//! [`Blocking`]: state::Blocking
+//! [`BulkBuildAttempts::LIMIT`]: crate::index_lifecycle::BulkBuildAttempts::LIMIT
+//! [`BulkGraph::construct`]: crate::search::vector::BulkGraph::construct
+//! [`BulkGraph::unlink`]: crate::search::vector::BulkGraph::unlink
+//! [`BulkParameters::bytes_per_vector`]: crate::search::vector::BulkParameters::bytes_per_vector
+//! [`BulkVectors`]: crate::search::vector::BulkVectors
+//! [`FIXED_ALLOWANCE_BYTES`]: memory::FIXED_ALLOWANCE_BYTES
+//! [`LabelSource::open`]: label_source::LabelSource::open
+//! [`LabelSource::over`]: label_source::LabelSource::over
+//! [`PARK_LIMIT`]: parking::PARK_LIMIT
+//! [`READ_AHEAD_BYTES`]: source::READ_AHEAD_BYTES
+//! [`READ_POINT_IDS`]: source::READ_POINT_IDS
+//! [`READ_RUN_RETRIES`]: source::READ_RUN_RETRIES
+//! [`STAGING_THREADS`]: write::STAGING_THREADS
+//! [`SourceRows`]: source::SourceRows
+//! [`VectorBuildStage::BulkBuild`]: crate::index_lifecycle::VectorBuildStage::BulkBuild
+//! [`VectorBulkBuildMemory`]: crate::config::VectorBulkBuildMemory
+//! [`VectorBulkBuildMemory::Off`]: crate::config::VectorBulkBuildMemory::Off
+//! [`VectorBulkBuildMemory::budget_bytes`]: crate::config::VectorBulkBuildMemory::budget_bytes
+//! [`VectorSerialBuildReason::BulkAttemptFailed`]: crate::index_lifecycle::VectorSerialBuildReason::BulkAttemptFailed
+//! [`VectorSerialBuildReason::EarlierAttemptsFailed`]: crate::index_lifecycle::VectorSerialBuildReason::EarlierAttemptsFailed
+//! [`VectorSerialBuildReason::TooManyRowsChanged`]: crate::index_lifecycle::VectorSerialBuildReason::TooManyRowsChanged
+//! [`WriteAhead`]: memory::WriteAhead
+//! [`gives_up`]: write::gives_up
+//! [`read_tuning`]: source::read_tuning
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -784,6 +811,8 @@ impl ScanStep<'_> {
     /// committed, so every later write to a row of theirs has a queued
     /// operation. The snapshot is dropped with this call: the rows are read
     /// later, each run under a snapshot of its own ([`SourceRows`]).
+    ///
+    /// [`SourceRows`]: source::SourceRows
     async fn source(&self, read_run: ReadRun, seam: &VectorDriverSeam) -> Result<Source> {
         let kind = self.definition.element_kind();
         let upper = label_source::upper_id(self.scope, kind, self.stored.progress())?;
