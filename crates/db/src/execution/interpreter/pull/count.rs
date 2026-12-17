@@ -22,7 +22,12 @@ enum Program<'a> {
 }
 
 /// The row path's ordered intersection of a node range `driver` with node
-/// bitmap and range filters, or `None` for any other intersection.
+/// bitmap, range and runtime equality filters, or `None` for any other
+/// intersection.
+///
+/// The planner leads with a range whose other children are all bitmaps. An
+/// equality value only known now keeps it from doing so, and then the first
+/// range drives wherever it is.
 ///
 /// It streams the range in index order and tests every filter before a row is
 /// verified against its record, so a window stops early and only matching
@@ -34,26 +39,44 @@ fn node_ordered_intersection(
     driver: &exec::ExecCountCursorPlan,
     rest: &ir::AtLeast<exec::ExecCountCursorPlan, 1>,
 ) -> Option<exec::ExecAccessPlan> {
-    let exec::ExecCountCursorPlan::NodeRange(range) = driver else {
+    use exec::{ExecCountCursorPlan as C, ExecNodeSecondarySetPlan as S};
+    let mut children = std::iter::once(driver)
+        .chain(rest.as_ref())
+        .collect::<Vec<_>>();
+    let runtime_equality = children
+        .iter()
+        .any(|child| matches!(child, C::NodeDynamicEquality { .. }));
+    let position = match runtime_equality {
+        true => children
+            .iter()
+            .position(|child| matches!(child, C::NodeRange(_)))?,
+        false => 0,
+    };
+    let C::NodeRange(range) = children.remove(position) else {
         return None;
     };
-    let filters = rest
-        .iter()
+    let filters = children
+        .into_iter()
         .map(|child| {
-            let exec::ExecCountCursorPlan::NodeRange(range) = child else {
-                let exec::ExecCountCursorPlan::NodeBitmap(bitmap) = child else {
-                    return None;
+            let C::NodeDynamicEquality { index, key, param } = child else {
+                let C::NodeRange(range) = child else {
+                    let C::NodeBitmap(bitmap) = child else {
+                        return None;
+                    };
+                    return Some(S::Bitmap(bitmap.clone()));
                 };
-                return Some(exec::ExecNodeSecondarySetPlan::Bitmap(bitmap.clone()));
-            };
-            Some(exec::ExecNodeSecondarySetPlan::Range(
-                exec::ExecNodeSecondaryRangePlan {
+                return Some(S::Range(exec::ExecNodeSecondaryRangePlan {
                     index: range.index.clone(),
                     key: range.key.clone(),
                     range: range.range.clone(),
                     iteration: ir::RangeScanIteration::Forward,
-                },
-            ))
+                }));
+            };
+            Some(S::DynamicEquality {
+                index: index.clone(),
+                key: key.clone(),
+                param: param.clone(),
+            })
         })
         .collect::<Option<Vec<_>>>()?;
     Some(exec::ExecAccessPlan::Node(
@@ -76,26 +99,44 @@ fn edge_ordered_intersection(
     driver: &exec::ExecCountCursorPlan,
     rest: &ir::AtLeast<exec::ExecCountCursorPlan, 1>,
 ) -> Option<exec::ExecAccessPlan> {
-    let exec::ExecCountCursorPlan::EdgeRange(range) = driver else {
+    use exec::{ExecCountCursorPlan as C, ExecEdgeSecondarySetPlan as S};
+    let mut children = std::iter::once(driver)
+        .chain(rest.as_ref())
+        .collect::<Vec<_>>();
+    let runtime_equality = children
+        .iter()
+        .any(|child| matches!(child, C::EdgeDynamicEquality { .. }));
+    let position = match runtime_equality {
+        true => children
+            .iter()
+            .position(|child| matches!(child, C::EdgeRange(_)))?,
+        false => 0,
+    };
+    let C::EdgeRange(range) = children.remove(position) else {
         return None;
     };
-    let filters = rest
-        .iter()
+    let filters = children
+        .into_iter()
         .map(|child| {
-            let exec::ExecCountCursorPlan::EdgeRange(range) = child else {
-                let exec::ExecCountCursorPlan::EdgeBitmap(bitmap) = child else {
-                    return None;
+            let C::EdgeDynamicEquality { index, key, param } = child else {
+                let C::EdgeRange(range) = child else {
+                    let C::EdgeBitmap(bitmap) = child else {
+                        return None;
+                    };
+                    return Some(S::Bitmap(bitmap.clone()));
                 };
-                return Some(exec::ExecEdgeSecondarySetPlan::Bitmap(bitmap.clone()));
-            };
-            Some(exec::ExecEdgeSecondarySetPlan::Range(
-                exec::ExecEdgeSecondaryRangePlan {
+                return Some(S::Range(exec::ExecEdgeSecondaryRangePlan {
                     index: range.index.clone(),
                     key: range.key.clone(),
                     range: range.range.clone(),
                     iteration: ir::RangeScanIteration::Forward,
-                },
-            ))
+                }));
+            };
+            Some(S::DynamicEquality {
+                index: index.clone(),
+                key: key.clone(),
+                param: param.clone(),
+            })
         })
         .collect::<Option<Vec<_>>>()?;
     Some(exec::ExecAccessPlan::Edge(
