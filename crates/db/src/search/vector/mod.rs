@@ -156,7 +156,9 @@ pub(crate) use domain::ValidatedMetricVector;
 pub use domain::{VectorMagnitudeDomainError, VectorValidationError};
 pub(crate) use generation::ValidatedVectorCleanupAuthority;
 pub(crate) use generation::{ValidatedVectorBuildGenerationHandle, VectorGenerationIdentity};
-pub(crate) use generation::{ValidatedVectorGenerationHandle, VectorGenerationValidationError};
+pub(crate) use generation::{
+    ValidatedVectorGenerationHandle, VectorGenerationParts, VectorGenerationValidationError,
+};
 pub(crate) use hnsw::bulk::{BulkConstruction, BulkGraph, BulkParameters, BulkVectors, LinkChange};
 pub(crate) use hnsw::index::VectorIndex;
 pub(crate) use hnsw::model::Candidate;

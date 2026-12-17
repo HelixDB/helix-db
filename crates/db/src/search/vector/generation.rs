@@ -1,10 +1,14 @@
 //! Canonical V2 vector-generation capabilities.
 //!
-//! A handle can be projected only from an active canonical index record plus a
-//! physical vector ID authorized by that record or its checked tenant mapping.
-//! It binds row construction, distance semantics, SimHash identity, and cache
-//! identity to the same scope, logical index, generation, physical ID, and
-//! record revision. No physical namespace is derived from a display name.
+//! A handle binds row construction, distance semantics, SimHash identity, and
+//! cache identity to the same scope, logical index, generation, physical ID,
+//! and record revision. No physical namespace is derived from a display name.
+//!
+//! Lifecycle projects every capability from the canonical record state that
+//! authorizes it (its `vector::generation` module) and hands the record's
+//! facts over as [`VectorGenerationParts`]. This module checks those facts
+//! against each other and against a distance kernel; it reads no lifecycle
+//! state.
 
 #[cfg(any(test, feature = "bench-internals"))]
 use std::num::NonZeroU64;
@@ -18,17 +22,61 @@ use crate::encoding::v2::values::indexes::vector::simhash::{
 };
 use crate::error::HelixDbError;
 use crate::index_lifecycle::{
-    ActiveIndexHandle, IndexElementKind, IndexGenerationId, IndexId, IndexOperationId,
-    IndexRecordV2, IndexRevision, IndexStateV2, PhysicalGeneration,
-    ValidatedDynamicIndexDefinition, ValidatedVectorIndexDefinition, VectorPhysicalIndexId,
-    VectorPhysicalLayout, VectorRoutingLayoutV2,
+    IndexElementKind, IndexGenerationId, IndexId, IndexRevision, ValidatedVectorIndexDefinition,
+    VectorGenerationDescriptor, VectorPhysicalIndexId, VectorPhysicalLayout, VectorRoutingLayoutV2,
 };
-use crate::search::vector::distance::{with_distance, Distance};
+use crate::search::vector::distance::Distance;
 use crate::search::vector::simhash::SimHashIdentity;
 use crate::search::vector::storage::{
     VectorMetadataEncoding, VectorMetadataOpen, VectorRowKeyspace, VectorRows,
 };
 use crate::search::vector::{VectorDimension, VectorDimensionError, VectorDistanceMetric};
+
+/// What one canonical record states about a vector generation.
+///
+/// Lifecycle reads these facts from the record state that authorizes access
+/// and hands them over unchecked; every capability constructor here checks
+/// the descriptor against the definition and both against its kernel.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VectorGenerationParts<'a> {
+    /// Storage scope of the record.
+    pub(crate) scope: DataScope,
+    /// Stable logical index.
+    pub(crate) index_id: IndexId,
+    /// Generation the record's physical state names.
+    pub(crate) generation: IndexGenerationId,
+    /// Revision of the record that authorizes access.
+    pub(crate) record_revision: IndexRevision,
+    /// Physical layout of the generation.
+    pub(crate) layout: VectorPhysicalLayout,
+    /// Metric, codec, and routing contract of the generation.
+    pub(crate) descriptor: VectorGenerationDescriptor,
+    /// Canonical definition of the index.
+    pub(crate) definition: &'a ValidatedVectorIndexDefinition,
+}
+
+impl VectorGenerationParts<'_> {
+    /// Checks that the descriptor matches the definition and kernel `D`, and
+    /// returns the dimension the descriptor states.
+    fn checked_dimension<D: Distance>(
+        &self,
+    ) -> Result<VectorDimension, VectorGenerationValidationError> {
+        if !self.descriptor.matches_definition(self.definition) {
+            return Err(VectorGenerationValidationError::DescriptorMismatch);
+        }
+        let semantics = D::SEMANTICS;
+        if semantics.metric() != self.descriptor.metric()
+            || semantics.codec() != self.descriptor.codec()
+            || semantics.score() != self.descriptor.score_semantic()
+            || semantics.cosine_norm() != self.descriptor.cosine_norm_policy()
+        {
+            return Err(VectorGenerationValidationError::MetricMismatch);
+        }
+        Ok(VectorDimension::try_new(
+            self.descriptor.dimension() as usize
+        )?)
+    }
+}
 
 /// Complete expected identity supplied by a canonical lifecycle record.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -120,7 +168,7 @@ impl VectorGenerationIdentity {
     }
 }
 
-/// Temporary opaque vector capability for process-local cache tests.
+/// Physical row authority over one namespace of a vector generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidatedVectorGenerationHandle {
     identity: VectorGenerationIdentity,
@@ -133,8 +181,8 @@ pub(crate) struct ValidatedVectorGenerationHandle {
 ///
 /// This type couples physical row authority with the proof that lets the HNSW
 /// mutation core skip an unnecessary delete before its first source-scan
-/// insertion. It cannot be projected from `Active`, `Dropping`, or another
-/// build operation.
+/// insertion. Lifecycle never projects it from `Active`, `Dropping`, or
+/// another build operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidatedVectorBuildGenerationHandle {
     generation: ValidatedVectorGenerationHandle,
@@ -154,68 +202,28 @@ pub(crate) struct ValidatedVectorCleanupAuthority {
     generation: IndexGenerationId,
     record_revision: IndexRevision,
     layout: VectorPhysicalLayout,
-    descriptor: crate::index_lifecycle::VectorGenerationDescriptor,
+    descriptor: VectorGenerationDescriptor,
     definition: ValidatedVectorIndexDefinition,
 }
 
 impl ValidatedVectorCleanupAuthority {
-    /// Projects cleanup authority from the exact aborting or dropping operation.
-    pub(crate) fn try_from_cleaning<D: Distance>(
-        scope: DataScope,
-        record: &IndexRecordV2,
-        operation_id: IndexOperationId,
+    /// Authority over every namespace of the generation `parts` describe,
+    /// checked against kernel `D`.
+    ///
+    /// Lifecycle calls this only for a generation its own aborting or
+    /// dropping operation owns.
+    pub(crate) fn try_from_parts<D: Distance>(
+        parts: VectorGenerationParts<'_>,
     ) -> Result<Self, VectorGenerationValidationError> {
-        let (physical, owner) = match record.state() {
-            IndexStateV2::Aborting {
-                physical,
-                build_operation_id,
-            } => (physical, *build_operation_id),
-            IndexStateV2::Dropping {
-                physical,
-                drop_operation_id,
-            } => (physical, *drop_operation_id),
-            IndexStateV2::Building { .. }
-            | IndexStateV2::Active { .. }
-            | IndexStateV2::Dropped { .. } => {
-                return Err(VectorGenerationValidationError::NotCleaningVectorRecord);
-            }
-        };
-        if owner != operation_id {
-            return Err(VectorGenerationValidationError::CleanupOperationMismatch);
-        }
-        let PhysicalGeneration::Vector {
-            generation,
-            layout,
-            descriptor,
-        } = physical
-        else {
-            return Err(VectorGenerationValidationError::NotCleaningVectorRecord);
-        };
-        let ValidatedDynamicIndexDefinition::Vector(definition) = record.definition() else {
-            return Err(VectorGenerationValidationError::NotCleaningVectorRecord);
-        };
-        let physical_index_id = match layout {
-            VectorPhysicalLayout::Unpartitioned { physical_index_id } => *physical_index_id,
-            VectorPhysicalLayout::Partitioned => VectorPhysicalIndexId::initial(),
-        };
-        ValidatedVectorGenerationHandle::try_from_parts::<D>(
-            scope,
-            record.index_id(),
-            *generation,
-            record.revision(),
-            *layout,
-            *descriptor,
-            definition,
-            physical_index_id,
-        )?;
+        parts.checked_dimension::<D>()?;
         Ok(Self {
-            scope,
-            index_id: record.index_id(),
-            generation: *generation,
-            record_revision: record.revision(),
-            layout: *layout,
-            descriptor: *descriptor,
-            definition: definition.clone(),
+            scope: parts.scope,
+            index_id: parts.index_id,
+            generation: parts.generation,
+            record_revision: parts.record_revision,
+            layout: parts.layout,
+            descriptor: parts.descriptor,
+            definition: parts.definition.clone(),
         })
     }
 
@@ -245,62 +253,30 @@ impl ValidatedVectorCleanupAuthority {
         physical_index_id: VectorPhysicalIndexId,
     ) -> Result<ValidatedVectorGenerationHandle, VectorGenerationValidationError> {
         ValidatedVectorGenerationHandle::try_from_parts::<D>(
-            self.scope,
-            self.index_id,
-            self.generation,
-            self.record_revision,
-            self.layout,
-            self.descriptor,
-            &self.definition,
+            VectorGenerationParts {
+                scope: self.scope,
+                index_id: self.index_id,
+                generation: self.generation,
+                record_revision: self.record_revision,
+                layout: self.layout,
+                descriptor: self.descriptor,
+                definition: &self.definition,
+            },
             physical_index_id,
         )
     }
 }
 
 impl ValidatedVectorBuildGenerationHandle {
-    /// Projects one exact hidden generation from canonical durable ownership.
+    /// Pairs `generation` with the proof that it holds no rows yet.
     ///
-    /// Unpartitioned records authorize only their embedded physical ID.
-    /// Partitioned callers must first obtain the physical ID through the V2
-    /// mapping repository in the lifecycle transaction.
-    pub(crate) fn try_from_building<D: Distance>(
-        scope: DataScope,
-        record: &IndexRecordV2,
-        operation_id: IndexOperationId,
-        physical_index_id: VectorPhysicalIndexId,
-    ) -> Result<Self, VectorGenerationValidationError> {
-        let IndexStateV2::Building {
-            physical:
-                PhysicalGeneration::Vector {
-                    generation,
-                    layout,
-                    descriptor,
-                },
-            build_operation_id,
-        } = record.state()
-        else {
-            return Err(VectorGenerationValidationError::NotBuildingVectorRecord);
-        };
-        if *build_operation_id != operation_id {
-            return Err(VectorGenerationValidationError::BuildOperationMismatch);
-        }
-        let ValidatedDynamicIndexDefinition::Vector(definition) = record.definition() else {
-            return Err(VectorGenerationValidationError::NotBuildingVectorRecord);
-        };
-        let generation = ValidatedVectorGenerationHandle::try_from_parts::<D>(
-            scope,
-            record.index_id(),
-            *generation,
-            record.revision(),
-            *layout,
-            *descriptor,
-            definition,
-            physical_index_id,
-        )?;
-        Ok(Self {
+    /// Lifecycle calls this only for the generation of the build operation's
+    /// own `Building` record, which no writer but that build reaches.
+    pub(crate) fn for_building(generation: ValidatedVectorGenerationHandle) -> Self {
+        Self {
             generation,
             fresh_insert: super::hnsw::mutation::FreshVectorBuildProof::for_building_generation(),
-        })
+        }
     }
 
     /// Borrows the descriptor-bound physical generation capability.
@@ -315,112 +291,43 @@ impl ValidatedVectorBuildGenerationHandle {
 }
 
 impl ValidatedVectorGenerationHandle {
-    /// Projects the currently supported runtime kernel from canonical Active state.
+    /// Binds one physical namespace of the generation `parts` describe to
+    /// kernel `D`.
     ///
-    /// Cache hydration is metric-agnostic after it has validated the complete
-    /// descriptor. This constructor performs the closed metric dispatch once so
-    /// the background loader cannot select a kernel independently from the
-    /// canonical generation.
-    pub(crate) fn try_from_active_current(
-        active: &ActiveIndexHandle,
+    /// An unpartitioned layout authorizes only its embedded physical ID; a
+    /// partitioned caller supplies the ID its checked partition mapping
+    /// returned.
+    pub(crate) fn try_from_parts<D: Distance>(
+        parts: VectorGenerationParts<'_>,
         physical_index_id: VectorPhysicalIndexId,
     ) -> Result<Self, VectorGenerationValidationError> {
-        let ActiveIndexHandle::Vector { descriptor, .. } = active else {
-            return Err(VectorGenerationValidationError::NotVectorHandle);
-        };
-        with_distance!(
-            descriptor.metric(),
-            D => Self::try_from_active::<D>(active, physical_index_id)
-        )
-    }
-
-    /// Projects a generation capability from canonical active state.
-    ///
-    /// Unpartitioned records must supply their exact embedded physical ID.
-    /// Partitioned callers supply the ID returned by the checked V2 mapping
-    /// repository for the requested tenant partition.
-    pub(crate) fn try_from_active<D: Distance>(
-        active: &ActiveIndexHandle,
-        physical_index_id: VectorPhysicalIndexId,
-    ) -> Result<Self, VectorGenerationValidationError> {
-        let ActiveIndexHandle::Vector {
-            scope,
-            identity: _,
-            index_id,
-            generation,
-            record_revision,
-            definition,
-            layout,
-            descriptor,
-        } = active
-        else {
-            return Err(VectorGenerationValidationError::NotVectorHandle);
-        };
-        Self::try_from_parts::<D>(
-            *scope,
-            *index_id,
-            *generation,
-            *record_revision,
-            *layout,
-            *descriptor,
-            definition,
-            physical_index_id,
-        )
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the capability binds every independent durable generation identity axis"
-    )]
-    fn try_from_parts<D: Distance>(
-        scope: DataScope,
-        index_id: IndexId,
-        generation: IndexGenerationId,
-        record_revision: IndexRevision,
-        layout: VectorPhysicalLayout,
-        descriptor: crate::index_lifecycle::VectorGenerationDescriptor,
-        definition: &ValidatedVectorIndexDefinition,
-        physical_index_id: VectorPhysicalIndexId,
-    ) -> Result<Self, VectorGenerationValidationError> {
-        if let VectorPhysicalLayout::Unpartitioned {
-            physical_index_id: authorized,
-        } = layout
-            && authorized != physical_index_id
+        if parts
+            .layout
+            .physical_index_id()
+            .is_some_and(|authorized| authorized != physical_index_id)
         {
             return Err(VectorGenerationValidationError::PhysicalIndexMismatch);
         }
-        if !descriptor.matches_definition(definition) {
-            return Err(VectorGenerationValidationError::DescriptorMismatch);
-        }
-        let semantics = D::SEMANTICS;
-        let metric = semantics.metric();
-        if metric != descriptor.metric()
-            || semantics.codec() != descriptor.codec()
-            || semantics.score() != descriptor.score_semantic()
-            || semantics.cosine_norm() != descriptor.cosine_norm_policy()
-        {
-            return Err(VectorGenerationValidationError::MetricMismatch);
-        }
-        let physical_name = format!(
-            "v2-vector-{}-{}-{}",
-            index_id.get(),
-            generation.get(),
-            physical_index_id.get()
-        );
+        let dimension = parts.checked_dimension::<D>()?;
         Ok(Self {
             identity: VectorGenerationIdentity {
-                scope,
-                index_id,
-                generation,
+                scope: parts.scope,
+                index_id: parts.index_id,
+                generation: parts.generation,
                 physical_index_id,
-                record_revision,
-                physical_name,
-                entity_kind: definition.element_kind(),
-                dimension: VectorDimension::try_new(descriptor.dimension() as usize)?,
+                record_revision: parts.record_revision,
+                physical_name: format!(
+                    "v2-vector-{}-{}-{}",
+                    parts.index_id.get(),
+                    parts.generation.get(),
+                    physical_index_id.get()
+                ),
+                entity_kind: parts.definition.element_kind(),
+                dimension,
             },
-            metric,
-            definition: definition.clone(),
-            routing_layout: descriptor.routing_layout(),
+            metric: D::SEMANTICS.metric(),
+            definition: parts.definition.clone(),
+            routing_layout: parts.descriptor.routing_layout(),
         })
     }
 
@@ -537,7 +444,7 @@ impl ValidatedVectorGenerationHandle {
     }
 }
 
-/// Failure to establish a temporary vector generation capability.
+/// Failure to establish a vector generation capability.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum VectorGenerationValidationError {
     /// Test-constructed physical names are never empty.
@@ -572,6 +479,7 @@ pub(crate) enum VectorGenerationValidationError {
     #[error("vector memory store identity does not match the bound row keyspace")]
     CacheIdentityMismatch,
     /// A test identity contained a zero or exhausted V2 identifier.
+    #[cfg(any(test, feature = "bench-internals"))]
     #[error(transparent)]
     InvalidIdentity(#[from] crate::index_lifecycle::IndexV2ModelError),
     /// A canonical descriptor dimension could not enter the vector core.
@@ -616,162 +524,5 @@ pub(crate) mod test_support {
             definition,
             ..handle
         }
-    }
-}
-
-#[cfg(test)]
-#[path = "../../../tests/unit/vector/generation.rs"]
-mod contract_tests;
-
-#[cfg(test)]
-#[path = "../../../tests/unit/vector/generation_authority_pins.rs"]
-mod authority_pins;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::VectorIndexDefinition;
-    use crate::index_lifecycle::{
-        IndexOperationId, IndexRecordV2, IndexStateTransition, PhysicalGeneration,
-        ValidatedDynamicIndexDefinition, VectorGenerationDescriptor,
-    };
-    use crate::search::vector::distance::{Cosine, Euclidean};
-
-    fn building_vector() -> (IndexRecordV2, IndexOperationId, VectorPhysicalIndexId) {
-        let definition = ValidatedDynamicIndexDefinition::try_from(
-            VectorIndexDefinition::new_node(
-                "Document",
-                "embedding",
-                3,
-                VectorDistanceMetric::Cosine,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let descriptor = match &definition {
-            ValidatedDynamicIndexDefinition::Vector(definition) => {
-                VectorGenerationDescriptor::for_definition(definition)
-            }
-            ValidatedDynamicIndexDefinition::Secondary(_)
-            | ValidatedDynamicIndexDefinition::Text(_)
-            | ValidatedDynamicIndexDefinition::Substring(_) => unreachable!(),
-        };
-        let physical_index_id = VectorPhysicalIndexId::new(29).unwrap();
-        let operation_id = IndexOperationId::new_v4();
-        let record = IndexRecordV2::building(
-            IndexId::new(11).unwrap(),
-            definition,
-            IndexRevision::new(7).unwrap(),
-            PhysicalGeneration::Vector {
-                generation: IndexGenerationId::new(5).unwrap(),
-                layout: VectorPhysicalLayout::Unpartitioned { physical_index_id },
-                descriptor,
-            },
-            operation_id,
-        )
-        .unwrap();
-        (record, operation_id, physical_index_id)
-    }
-
-    fn active_vector() -> (ActiveIndexHandle, VectorPhysicalIndexId) {
-        let (record, _, physical_index_id) = building_vector();
-        let record = record.transition(IndexStateTransition::Activate).unwrap();
-        (
-            ActiveIndexHandle::try_from_record(DataScope::LegacyUnscoped, &record).unwrap(),
-            physical_index_id,
-        )
-    }
-
-    #[test]
-    fn active_projection_binds_every_physical_and_cache_identity_component() {
-        let (active, physical_index_id) = active_vector();
-        let handle =
-            ValidatedVectorGenerationHandle::try_from_active::<Cosine>(&active, physical_index_id)
-                .unwrap();
-
-        assert_eq!(handle.identity().scope(), DataScope::LegacyUnscoped);
-        assert_eq!(handle.identity().index_id(), IndexId::new(11).unwrap());
-        assert_eq!(
-            handle.identity().generation(),
-            IndexGenerationId::new(5).unwrap()
-        );
-        assert_eq!(handle.physical_index_id(), 29);
-        assert_eq!(
-            handle.identity().record_revision(),
-            active.record_revision()
-        );
-        assert_eq!(handle.dimension().get(), 3);
-        assert!(
-            ValidatedVectorGenerationHandle::try_from_active::<Euclidean>(
-                &active,
-                physical_index_id
-            )
-            .is_err()
-        );
-        assert!(matches!(
-            ValidatedVectorGenerationHandle::try_from_active::<Cosine>(
-                &active,
-                VectorPhysicalIndexId::new(30).unwrap()
-            ),
-            Err(VectorGenerationValidationError::PhysicalIndexMismatch)
-        ));
-    }
-
-    #[test]
-    fn building_projection_requires_exact_operation_and_physical_ownership() {
-        let (record, operation_id, physical_index_id) = building_vector();
-        let handle = ValidatedVectorBuildGenerationHandle::try_from_building::<Cosine>(
-            DataScope::LegacyUnscoped,
-            &record,
-            operation_id,
-            physical_index_id,
-        )
-        .unwrap();
-
-        assert_eq!(handle.generation().physical_index_id(), 29);
-        assert_eq!(
-            handle.generation().identity().record_revision(),
-            record.revision()
-        );
-        let _fresh_insert_proof = handle.fresh_insert_proof();
-
-        assert!(matches!(
-            ValidatedVectorBuildGenerationHandle::try_from_building::<Cosine>(
-                DataScope::LegacyUnscoped,
-                &record,
-                IndexOperationId::new_v4(),
-                physical_index_id,
-            ),
-            Err(VectorGenerationValidationError::BuildOperationMismatch)
-        ));
-        assert!(matches!(
-            ValidatedVectorBuildGenerationHandle::try_from_building::<Cosine>(
-                DataScope::LegacyUnscoped,
-                &record,
-                operation_id,
-                VectorPhysicalIndexId::new(30).unwrap(),
-            ),
-            Err(VectorGenerationValidationError::PhysicalIndexMismatch)
-        ));
-        assert!(matches!(
-            ValidatedVectorBuildGenerationHandle::try_from_building::<Euclidean>(
-                DataScope::LegacyUnscoped,
-                &record,
-                operation_id,
-                physical_index_id,
-            ),
-            Err(VectorGenerationValidationError::MetricMismatch)
-        ));
-
-        let active = record.transition(IndexStateTransition::Activate).unwrap();
-        assert!(matches!(
-            ValidatedVectorBuildGenerationHandle::try_from_building::<Cosine>(
-                DataScope::LegacyUnscoped,
-                &active,
-                operation_id,
-                physical_index_id,
-            ),
-            Err(VectorGenerationValidationError::NotBuildingVectorRecord)
-        ));
     }
 }

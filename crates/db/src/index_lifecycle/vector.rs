@@ -29,6 +29,7 @@ use super::{
 };
 
 mod driver;
+pub(crate) mod generation;
 #[cfg(all(test, feature = "index-lifecycle-testing"))]
 pub(crate) use driver::publication_contract_tests::{
     hold_planning_sessions, planning_session_lock_holders,
