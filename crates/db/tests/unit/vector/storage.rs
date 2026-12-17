@@ -12,6 +12,11 @@ use bytes::Bytes;
 use slatedb::object_store::memory::InMemory;
 use slatedb::{Db, IsolationLevel};
 
+use super::migration::{
+    validate_legacy_row, CanonicalVectorDirectoryBackfillOutcome, LegacyVectorMigrationRead,
+    LegacyVectorValidationMode, LegacyVectorValidationOutcome, SimHashDirectoryValidationMode,
+    SimHashDirectoryValidationOutcome,
+};
 use super::*;
 use crate::config::VectorIndexDefinition;
 use crate::encoding::keys::scope::TenantId;
@@ -19,7 +24,9 @@ use crate::encoding::v2::legacy::vector::transaction_guard::LegacyVectorTxnGuard
 use crate::encoding::v2::values::indexes::vector::simhash::encode_simhash;
 use crate::index_lifecycle::{ValidatedDynamicIndexDefinition, ValidatedVectorIndexDefinition};
 use crate::search::vector::read_fault::{FaultingRead, ReadFault};
-use crate::search::vector::{distance, encode_item, Item, VectorDistanceMetric, VectorIndexConfig};
+use crate::search::vector::{
+    distance, encode_item, Item, VectorDimension, VectorDistanceMetric, VectorIndexConfig,
+};
 
 fn legacy_definition() -> ValidatedVectorIndexDefinition {
     let definition: ValidatedDynamicIndexDefinition =
