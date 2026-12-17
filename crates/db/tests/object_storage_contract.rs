@@ -5,9 +5,10 @@
 //! SlateDB fences an older writer with create-only puts, advances GC boundary
 //! files with version-matched overwrites and revalidates them with
 //! conditional GETs, verifies a retried put through custom metadata, and lists
-//! strongly consistently. The first three contracts check each primitive; the
-//! last two open SlateDB and HelixDB on the service end to end. Every service
-//! runs the same five contracts, in its own module.
+//! strongly consistently. The first four contracts check each primitive (the
+//! first through [`db::object_store_check`], the same check a server runs at
+//! install and start); the last two open SlateDB and HelixDB on the service
+//! end to end. Every service runs the same six contracts, in its own module.
 //!
 //! Every test is ignored by default because it needs a real bucket or
 //! container and credentials (see [`db::ObjectStorageBucket`]). Run one
@@ -15,6 +16,10 @@
 //!
 //! ```text
 //! HELIX_TEST_S3_BUCKET=<bucket> AWS_REGION=<region> \
+//!     cargo test -p db --test object_storage_contract -- --ignored s3::
+//! # An S3-compatible server such as MinIO:
+//! HELIX_TEST_S3_BUCKET=<bucket> AWS_REGION=<region> \
+//!     AWS_ENDPOINT_URL_S3=http://localhost:9000 AWS_ALLOW_HTTP=true \
 //!     cargo test -p db --test object_storage_contract -- --ignored s3::
 //! HELIX_TEST_GCS_BUCKET=<bucket> GOOGLE_SERVICE_ACCOUNT=<key file> \
 //!     cargo test -p db --test object_storage_contract -- --ignored gcs::
@@ -27,7 +32,7 @@
 
 use std::sync::Arc;
 
-use db::{HelixDB, HelixDbSource, ObjectStorageBucket};
+use db::{object_store_check, HelixDB, HelixDbSource, ObjectStorageBucket};
 use futures::{StreamExt as _, TryStreamExt as _};
 use helix_ast::query::QueryRequest;
 use helix_ast::value::PropertyInput;
@@ -59,8 +64,9 @@ impl Service {
             Self::S3 => ObjectStorageBucket::S3 {
                 name: variable("HELIX_TEST_S3_BUCKET"),
                 region: variable("AWS_REGION"),
-                endpoint: None,
-                allow_http: false,
+                endpoint: std::env::var("AWS_ENDPOINT_URL_S3").ok(),
+                allow_http: std::env::var("AWS_ALLOW_HTTP")
+                    .is_ok_and(|value| value.eq_ignore_ascii_case("true") || value == "1"),
             },
             Self::Gcs => ObjectStorageBucket::Gcs {
                 name: variable("HELIX_TEST_GCS_BUCKET"),
@@ -74,30 +80,8 @@ impl Service {
 
     /// A client for the bucket under test and a fresh prefix inside it.
     fn scratch(self) -> (Arc<dyn ObjectStore>, String) {
-        let store: Arc<dyn ObjectStore> = match self.bucket() {
-            ObjectStorageBucket::S3 { name, region, .. } => Arc::new(
-                object_store::aws::AmazonS3Builder::from_env()
-                    .with_bucket_name(name)
-                    .with_region(region)
-                    .build()
-                    .expect("S3 client builds"),
-            ),
-            ObjectStorageBucket::Gcs { name } => Arc::new(
-                object_store::gcp::GoogleCloudStorageBuilder::from_env()
-                    .with_bucket_name(name)
-                    .build()
-                    .expect("GCS client builds"),
-            ),
-            ObjectStorageBucket::Azure { account, container } => Arc::new(
-                object_store::azure::MicrosoftAzureBuilder::from_env()
-                    .with_account(account)
-                    .with_container_name(container)
-                    .build()
-                    .expect("Azure client builds"),
-            ),
-        };
         (
-            store,
+            self.bucket().object_store().expect("the client builds"),
             format!("helix-object-storage-contract/{}", uuid::Uuid::new_v4()),
         )
     }
@@ -126,11 +110,30 @@ fn put_id(value: &'static str) -> object_store::Attributes {
     attributes
 }
 
-/// A create-only put refuses an existing object, an overwrite must match the
-/// current version, and a GET conditioned on the current ETag reports the
-/// object unchanged: the writer fence and the GC boundary file both rest on
-/// these.
-async fn conditional_writes_fence_and_compare_and_swap(service: Service) {
+/// The store passes every check in [`db::object_store_check`]: create-only
+/// puts, version-matched overwrites (stale and of a missing key), racing
+/// creates with one winner, metadata, read-after-write and clock skew. The
+/// writer fence and the GC boundary file both rest on these.
+async fn object_store_check_passes(service: Service) {
+    let (store, prefix) = service.scratch();
+    let report = object_store_check::run(
+        Arc::clone(&store),
+        &object_store::path::Path::from(prefix.as_str()),
+        object_store_check::CheckOptions::default(),
+    )
+    .await
+    .expect("the check runs");
+    let json = serde_json::to_string_pretty(&report).expect("the report serialises");
+    assert!(report.passed(), "{json}");
+    assert!(!report.prefix_has_data, "{json}");
+
+    remove(store.as_ref(), &prefix).await;
+}
+
+/// A GET conditioned on the current ETag reports the object unchanged, and one
+/// conditioned on a stale ETag returns the new bytes: SlateDB revalidates GC
+/// boundary files this way.
+async fn conditional_gets_compare_etags(service: Service) {
     let (store, prefix) = service.scratch();
     let path = object_store::path::Path::from(format!("{prefix}/boundary"));
 
@@ -138,40 +141,18 @@ async fn conditional_writes_fence_and_compare_and_swap(service: Service) {
         .put_opts(&path, "1".into(), object_store::PutMode::Create.into())
         .await
         .expect("create-only put of a new object");
-    let error = store
-        .put_opts(&path, "x".into(), object_store::PutMode::Create.into())
-        .await
-        .expect_err("create-only put of an existing object");
-    assert!(
-        matches!(error, object_store::Error::AlreadyExists { .. }),
-        "{error:?}"
-    );
-
-    // S3 and Azure match the ETag, GCS the generation in `version`.
-    let first = object_store::UpdateVersion {
-        e_tag: created.e_tag.clone(),
-        version: created.version.clone(),
-    };
     let updated = store
         .put_opts(
             &path,
             "2".into(),
-            object_store::PutMode::Update(first.clone()).into(),
+            object_store::PutMode::Update(object_store::UpdateVersion {
+                e_tag: created.e_tag.clone(),
+                version: created.version,
+            })
+            .into(),
         )
         .await
         .expect("overwrite matching the current version");
-    let error = store
-        .put_opts(
-            &path,
-            "x".into(),
-            object_store::PutMode::Update(first).into(),
-        )
-        .await
-        .expect_err("overwrite matching a stale version");
-    assert!(
-        matches!(error, object_store::Error::Precondition { .. }),
-        "{error:?}"
-    );
 
     let unchanged = store
         .get_opts(
@@ -416,8 +397,14 @@ macro_rules! contracts {
         mod $module {
             #[tokio::test]
             #[ignore = $needs]
-            async fn conditional_writes_fence_and_compare_and_swap() {
-                super::conditional_writes_fence_and_compare_and_swap($service).await;
+            async fn object_store_check_passes() {
+                super::object_store_check_passes($service).await;
+            }
+
+            #[tokio::test]
+            #[ignore = $needs]
+            async fn conditional_gets_compare_etags() {
+                super::conditional_gets_compare_etags($service).await;
             }
 
             #[tokio::test]
