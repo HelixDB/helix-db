@@ -624,6 +624,10 @@ pub(crate) mod test_support {
 mod contract_tests;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/vector/generation_authority_pins.rs"]
+mod authority_pins;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::VectorIndexDefinition;

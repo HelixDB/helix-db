@@ -398,6 +398,10 @@ where
 mod contract_tests;
 
 #[cfg(test)]
+#[path = "../../../../tests/unit/vector/target_pins.rs"]
+mod target_pins;
+
+#[cfg(test)]
 mod tests {
     use bytes::Bytes;
     use slatedb::object_store::memory::InMemory;
