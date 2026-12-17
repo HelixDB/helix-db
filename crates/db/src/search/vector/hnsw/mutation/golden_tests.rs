@@ -20,6 +20,7 @@
 //! moves between namespaces on every operation.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use rand::rngs::StdRng;
@@ -34,7 +35,8 @@ use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
 use crate::search::vector::test_support;
 use crate::search::vector::{
-    SearchParams, SimHashMode, ValidatedVectorGenerationHandle, VectorIndexConfig,
+    SearchParams, SimHashMode, ValidatedVectorGenerationHandle, VectorGenerationIdentity,
+    VectorIndexConfig,
 };
 
 /// Node IDs a workload draws from, so upserts and deletes revisit nodes.
