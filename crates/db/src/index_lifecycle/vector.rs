@@ -15,7 +15,8 @@
 //! ```text
 //! document        property-to-vector projection
 //! mutation_set    the generations a graph mutation routes its work to
-//! driver          the outbox driver and the build planner publication shares
+//! driver          the outbox driver: build, validation, activation, cleanup,
+//!                 and the planner and planning sessions publication shares
 //! publication     queue publication into an Active generation
 //! generation      lifecycle-state constructors of the generation handles
 //! targets         Active target listing for the vector cache
@@ -32,12 +33,14 @@ mod targets;
 
 pub(crate) use document::{stored_vector_document, vector_document, VectorIndexedDocument};
 #[cfg(all(test, feature = "index-lifecycle-testing"))]
-pub(crate) use driver::publication_contract_tests::{
+pub(crate) use driver::planning_cache::build_cache_contract_tests::{
     hold_planning_sessions, planning_session_lock_holders,
 };
+pub(crate) use driver::planning_cache::{
+    OfferedVectorBuild, PublicationBacklog, VectorBuildCache, MAX_RETAINED_PUBLICATIONS,
+};
 pub(crate) use driver::{
-    BulkBuildCommit, OfferedVectorBuild, PreparedVectorStep, PublicationBacklog, VectorBuildCache,
-    VectorBuildReports, VectorCleanupResume, VectorIndexDriver, MAX_RETAINED_PUBLICATIONS,
+    BulkBuildCommit, PreparedVectorStep, VectorBuildReports, VectorCleanupResume, VectorIndexDriver,
 };
 pub(crate) use mutation_set::VectorMutationSet;
 pub(crate) use targets::{active_vector_targets, hydrate_active_generations};

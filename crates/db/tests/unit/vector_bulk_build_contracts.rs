@@ -14,12 +14,16 @@ use super::super::driver_contracts::{
     create_build, definition, drive_one, driver, properties, put_build_delta, put_source,
     read_index, read_operation, source_cursor, source_key, test_db, NOW_MILLIS,
 };
+use super::super::planner::vector_layout;
+use super::super::rows::{generation_prefix, scoped_index_key};
+use super::super::validate::VALIDATION_STEP_ROWS;
 use super::super::*;
 use super::*;
 use crate::config::{SearchIndexBackfillLimits, VectorIndexDefinition};
 use crate::encoding::property::property_value::PropertyValue;
 use crate::encoding::property::Property;
 use crate::encoding::v2::keys::indexes::vector::VectorStorageLane;
+use crate::encoding::v2::keys::{DataKey, ManagedIndexKey as IndexKey, ScopedKey};
 use crate::encoding::v2::values::property::encode_properties;
 use crate::index_lifecycle::lifecycle::drop_index_operation;
 use crate::index_lifecycle::outbox::{
@@ -29,11 +33,14 @@ use crate::index_lifecycle::outbox::{
 };
 use crate::index_lifecycle::worker::IndexWorkerWakeHandle;
 use crate::index_lifecycle::{
-    ClaimContinuation, ClaimSequence, DroppedGenerationValue, IndexDdlReceipt,
-    IndexOperationExecutionState, IndexStateV2, WriterEpoch,
+    dropped, ActiveIndexHandle, ClaimContinuation, ClaimSequence, DroppedGenerationRows,
+    DroppedGenerationValue, IndexDdlReceipt, IndexOperationExecutionState, IndexStateV2,
+    PhysicalGeneration, PrefixScanProgress, WriterEpoch,
 };
 use crate::search::vector::distance::Euclidean;
-use crate::search::vector::{SearchParams, SimHashMode, VectorDistanceMetric};
+use crate::search::vector::{
+    SearchParams, SimHashMode, ValidatedVectorGenerationHandle, VectorDistanceMetric,
+};
 
 const SCOPE: DataScope = DataScope::LegacyUnscoped;
 /// Entity ids of the standard source are `0..SOURCE`.
