@@ -16,18 +16,20 @@ use crate::encoding::v2::keys::indexes::vector::{
 };
 use crate::encoding::v2::keys::scope::{DataScope, TenantId};
 use crate::encoding::v2::keys::ManagedIndexKey as IndexKey;
+use crate::encoding::v2::keys::ScopedKey;
 use crate::encoding::v2::keys::SecondaryEntryLane;
 use crate::encoding::v2::keys::VectorPartitionMappingKey;
 use crate::encoding::v2::keys::{DataKey as GraphKey, DataKeyKind};
 use crate::encoding::v2::values::{encode_partition_mapping, encode_secondary_entry};
+use crate::index_lifecycle::vector::hydrate_active_generations;
 use crate::index_lifecycle::work::{
     SecondaryEntryValue, VectorPartitionMappingValue, VectorTenantPartition,
 };
 use crate::index_lifecycle::ValidatedVectorIndexDefinition;
 use crate::index_lifecycle::{
-    IndexEntityId, IndexGenerationId, IndexId, IndexOperationId, IndexRecordV2, IndexRevision,
-    IndexStateTransition, PhysicalGeneration, ValidatedDynamicIndexDefinition,
-    VectorGenerationDescriptor, VectorPhysicalIndexId,
+    ActiveIndexHandle, IndexEntityId, IndexGenerationId, IndexId, IndexOperationId, IndexRecordV2,
+    IndexRevision, IndexStateTransition, PhysicalGeneration, ValidatedDynamicIndexDefinition,
+    VectorGenerationDescriptor, VectorPhysicalIndexId, VectorPhysicalLayout,
 };
 use crate::search::vector::storage::PartWarm;
 use crate::search::vector::VectorDistanceMetric;

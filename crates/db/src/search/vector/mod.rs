@@ -136,8 +136,8 @@ pub use cache::benchmark::{
 };
 pub(crate) use cache::commit::{commit_fenced, VectorCacheWriteSet};
 pub(crate) use cache::hydration::{
-    active_vector_targets, hydrate_active_generations, VectorCacheHydrationBudget,
-    VectorCacheHydrationOutcome, VectorCacheSnapshotSource,
+    hydrate_targets, VectorCacheHydrationBudget, VectorCacheHydrationOutcome,
+    VectorCacheSnapshotSource,
 };
 pub(crate) use cache::part_warm::{warm_object_store_parts, VectorPartWarmSummary};
 pub(crate) use cache::reader_refresh::run_reader_refreshes;

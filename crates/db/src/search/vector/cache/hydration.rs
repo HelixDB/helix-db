@@ -1,16 +1,13 @@
 //! Descriptor-bound background hydration for V2 vector caches.
 //!
-//! The runtime supplies canonical [`ActiveIndexHandle`] values for one scope and
-//! a [`VectorCacheSnapshotSource`] for the node's storage. This module
-//! enumerates only physical namespaces owned by those Active generations,
-//! validates every tenant-partition mapping through the canonical key/value
-//! codecs, divides the configured budget deterministically, releases reader
-//! entries whose generations left the inventory, and publishes stores through
-//! [`VectorCacheRegistry`]. Partial budget-limited stores are safe because
-//! managed reads fall back to the same snapshot for every absent row. Corrupt
-//! or cancelled loads never publish.
+//! Lifecycle lists the validated physical namespaces of one scope's Active
+//! generations; the runtime supplies them with a [`VectorCacheSnapshotSource`]
+//! for the node's storage. This module divides the configured budget
+//! deterministically, releases reader entries whose generations left the
+//! inventory, and publishes stores through [`VectorCacheRegistry`]. Partial
+//! budget-limited stores are safe because managed reads fall back to the same
+//! snapshot for every absent row. Corrupt or cancelled loads never publish.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use tokio::sync::watch;
@@ -20,13 +17,9 @@ use super::store::{
     VectorMemoryAdmissionBudget, VectorMemoryStore, VectorMemoryStoreLoadCompletion,
 };
 use crate::encoding::v2::keys::scope::DataScope;
-use crate::encoding::v2::keys::ManagedIndexKey as IndexKey;
 #[cfg(test)]
 use crate::encoding::v2::keys::{DataKey, DataKeyKind};
-use crate::encoding::v2::keys::{RecordKind, ScopedKey};
-use crate::encoding::v2::values::decode_partition_mapping;
 use crate::error::{HelixDbError, Result};
-use crate::index_lifecycle::{ActiveIndexHandle, VectorPhysicalLayout};
 use crate::search::vector::ValidatedVectorGenerationHandle;
 
 /// Storage handle whose stable snapshots feed one hydration pass.
@@ -52,7 +45,7 @@ impl VectorCacheSnapshotSource<'_> {
     }
 
     /// Pins the node's latest visible state.
-    async fn snapshot(self) -> Result<Arc<slatedb::DbSnapshot>> {
+    pub(crate) async fn snapshot(self) -> Result<Arc<slatedb::DbSnapshot>> {
         Ok(match self {
             Self::Writer(db) => db.snapshot()?,
             Self::Reader(reader) => reader.snapshot().await?,
@@ -126,10 +119,10 @@ impl VectorCacheHydrationBudget {
     }
 }
 
-/// Hydrates every concrete physical namespace owned by `scope`'s Active records.
+/// Hydrates `targets`, the validated physical namespaces of `scope`'s Active
+/// generations in a deterministic order.
 ///
-/// Partition mappings are enumerated from one stable inventory snapshot. Each
-/// cache reservation is acquired before its own fresh data snapshot so a graph
+/// Each cache reservation is acquired before its own fresh data snapshot so a graph
 /// commit either evicts the published store or changes the reservation's commit
 /// generation and forces the unpublished store to be discarded. On a
 /// [`VectorCacheRole::Reader`] registry, which never runs retirement, entries of
@@ -145,10 +138,10 @@ impl VectorCacheHydrationBudget {
 /// and the pass continues with the next target on a fresh snapshot. The pass
 /// then reports [`VectorCacheHydrationOutcome::Outrun`]. Writer loads always
 /// run to completion.
-pub(crate) async fn hydrate_active_generations(
+pub(crate) async fn hydrate_targets(
     source: VectorCacheSnapshotSource<'_>,
     scope: DataScope,
-    active: Vec<ActiveIndexHandle>,
+    targets: Vec<ValidatedVectorGenerationHandle>,
     registry: &VectorCacheRegistry,
     budget: VectorCacheHydrationBudget,
     mut shutdown: Option<&mut watch::Receiver<bool>>,
@@ -158,8 +151,6 @@ pub(crate) async fn hydrate_active_generations(
         VectorCacheSnapshotSource::Reader(reader) => Some(reader.subscribe()),
     };
     let mut outcome = VectorCacheHydrationOutcome::Settled;
-    let inventory = source.snapshot().await?;
-    let targets = active_vector_targets(inventory.as_ref(), scope, active).await?;
     let Ok(target_count) = u64::try_from(targets.len()) else {
         return Err(HelixDbError::InvariantViolation(
             "vector cache hydration target count exceeds u64".to_string(),
@@ -282,124 +273,9 @@ pub(crate) async fn hydrate_active_generations(
     Ok(outcome)
 }
 
-/// Validated handles for every physical namespace owned by `scope`'s Active
-/// vector generations, in a deterministic order.
-///
-/// Partition mappings come from `inventory`, one stable view, and are
-/// cross-checked against their keys. Another scope's generation, a mapping
-/// that disagrees with its key, or two generations owning one physical index
-/// ID are corruption.
-pub(crate) async fn active_vector_targets<R>(
-    inventory: &R,
-    scope: DataScope,
-    active: Vec<ActiveIndexHandle>,
-) -> Result<Vec<ValidatedVectorGenerationHandle>>
-where
-    R: slatedb::DbReadOps + Sync + ?Sized,
-{
-    let mut targets = Vec::new();
-    let mut physical_ids = HashSet::new();
-    for active in active {
-        let ActiveIndexHandle::Vector {
-            scope: active_scope,
-            index_id,
-            generation,
-            layout,
-            ..
-        } = &active
-        else {
-            continue;
-        };
-        if *active_scope != scope {
-            return Err(HelixDbError::InvariantViolation(
-                "vector targets received an Active generation from another scope".to_string(),
-            ));
-        }
-        match layout {
-            VectorPhysicalLayout::Unpartitioned { physical_index_id } => {
-                if !physical_ids.insert(physical_index_id.get()) {
-                    return Err(HelixDbError::IndexCatalogCorruption(
-                        "two Active vector generations in one scope own the same physical index ID"
-                            .to_string(),
-                    ));
-                }
-                targets.push(
-                    ValidatedVectorGenerationHandle::try_from_active_current(
-                        &active,
-                        *physical_index_id,
-                    )
-                    .map_err(|error| HelixDbError::IndexCatalogCorruption(error.to_string()))?,
-                );
-            }
-            VectorPhysicalLayout::Partitioned => {
-                let prefix = IndexKey::data_prefix(
-                    scope,
-                    ScopedKey::generation_prefix(
-                        RecordKind::VectorPartitionMapping,
-                        *index_id,
-                        *generation,
-                    ),
-                );
-                let mut mappings = inventory.scan_prefix(prefix, ..).await?;
-                while let Some(row) = mappings.next().await? {
-                    let IndexKey::Data {
-                        kind: ScopedKey::VectorPartitionMapping(mapping_key),
-                        ..
-                    } = IndexKey::parse_from_slice(scope, &row.key)?
-                    else {
-                        return Err(HelixDbError::IndexCatalogCorruption(
-                            "vector partition prefix yielded another key kind".to_string(),
-                        ));
-                    };
-                    let mapping = decode_partition_mapping(&row.value)?;
-                    if mapping_key.index_id != *index_id
-                        || mapping_key.generation != *generation
-                        || mapping.index_id != *index_id
-                        || mapping.generation != *generation
-                        || mapping_key.partition != mapping.partition.fingerprint()
-                    {
-                        return Err(HelixDbError::IndexCatalogCorruption(
-                            "vector partition mapping key and value disagree".to_string(),
-                        ));
-                    }
-                    if !physical_ids.insert(mapping.physical_index_id.get()) {
-                        return Err(HelixDbError::IndexCatalogCorruption(
-                            "two Active vector partitions in one scope own the same physical index ID"
-                                .to_string(),
-                        ));
-                    }
-                    targets.push(
-                        ValidatedVectorGenerationHandle::try_from_active_current(
-                            &active,
-                            mapping.physical_index_id,
-                        )
-                        .map_err(|error| HelixDbError::IndexCatalogCorruption(error.to_string()))?,
-                    );
-                }
-            }
-        }
-    }
-
-    targets.sort_unstable_by_key(|handle| {
-        let identity = handle.identity();
-        (
-            identity.scope(),
-            identity.index_id().get(),
-            identity.generation().get(),
-            identity.physical_index_id().get(),
-            identity.record_revision().get(),
-        )
-    });
-    Ok(targets)
-}
-
 #[cfg(test)]
 #[path = "../../../../tests/unit/vector/hydration.rs"]
 mod contract_tests;
-
-#[cfg(test)]
-#[path = "../../../../tests/unit/vector/target_pins.rs"]
-mod target_pins;
 
 #[cfg(test)]
 mod tests {
@@ -411,13 +287,15 @@ mod tests {
     use crate::config::VectorIndexDefinition;
     use crate::encoding::v2::keys::indexes::vector::{VectorKey, VectorUpperVectorKey};
     use crate::encoding::v2::keys::scope::{DataScope, TenantId};
-    use crate::encoding::v2::keys::VectorPartitionMappingKey;
+    use crate::encoding::v2::keys::ManagedIndexKey as IndexKey;
+    use crate::encoding::v2::keys::{ScopedKey, VectorPartitionMappingKey};
     use crate::encoding::v2::values::encode_partition_mapping;
+    use crate::index_lifecycle::vector::hydrate_active_generations;
     use crate::index_lifecycle::work::{VectorPartitionMappingValue, VectorTenantPartition};
     use crate::index_lifecycle::{
-        IndexGenerationId, IndexId, IndexOperationId, IndexRecordV2, IndexRevision,
-        IndexStateTransition, PhysicalGeneration, ValidatedDynamicIndexDefinition,
-        VectorGenerationDescriptor, VectorPhysicalIndexId,
+        ActiveIndexHandle, IndexGenerationId, IndexId, IndexOperationId, IndexRecordV2,
+        IndexRevision, IndexStateTransition, PhysicalGeneration, ValidatedDynamicIndexDefinition,
+        VectorGenerationDescriptor, VectorPhysicalIndexId, VectorPhysicalLayout,
     };
     use crate::search::vector::VectorDistanceMetric;
 
