@@ -495,8 +495,8 @@ async fn failing_puts_fail_every_check_without_an_error() {
 #[tokio::test]
 async fn clock_skew_fails_at_install_and_warns_at_startup() {
     for offset in [
-        chrono::TimeDelta::minutes(5),
-        -chrono::TimeDelta::minutes(5),
+        chrono::TimeDelta::minutes(3),
+        -chrono::TimeDelta::minutes(3),
     ] {
         let installing = run(Faulty::new([Fault::Clock(offset)]), ClockSkewPolicy::Fail).await;
         assert_eq!(failures(&installing), [CheckName::ClockSkew]);
@@ -521,6 +521,26 @@ async fn clock_skew_fails_at_install_and_warns_at_startup() {
     )
     .await;
     assert!(within.passed(), "{within:?}");
+}
+
+#[tokio::test]
+async fn clock_skew_above_the_startup_ceiling_fails_at_startup() {
+    for offset in [
+        chrono::TimeDelta::minutes(5),
+        -chrono::TimeDelta::minutes(5),
+        chrono::TimeDelta::hours(2),
+    ] {
+        let starting = run(Faulty::new([Fault::Clock(offset)]), ClockSkewPolicy::Warn).await;
+        assert_eq!(failures(&starting), [CheckName::ClockSkew], "{offset}");
+        assert!(!starting.passed());
+    }
+
+    let at_ceiling = run(
+        Faulty::new([Fault::Clock(chrono::TimeDelta::seconds(238))]),
+        ClockSkewPolicy::Warn,
+    )
+    .await;
+    assert!(at_ceiling.passed(), "{at_ceiling:?}");
 }
 
 #[tokio::test]

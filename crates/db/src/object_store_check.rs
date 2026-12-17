@@ -64,6 +64,14 @@ pub const CONCURRENT_CREATES: usize = 8;
 /// files a writer still needs.
 pub const MAX_CLOCK_SKEW: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
 
+/// The largest clock difference a starting pod tolerates, with a warning,
+/// under [`ClockSkewPolicy::Warn`].
+///
+/// Kept below the garbage collector's 300 s `min_age`, so a pod whose clock
+/// has drifted far enough to let it delete files a writer still needs, or to
+/// sweep other replicas' fresh probes, refuses to start instead.
+pub const MAX_STARTUP_CLOCK_SKEW: chrono::TimeDelta = chrono::TimeDelta::seconds(240);
+
 /// Probe objects older than this, by this host's clock, are left over from a
 /// run that crashed and are swept at the start of the next one.
 pub const STALE_PROBE_AGE: chrono::TimeDelta = chrono::TimeDelta::hours(1);
@@ -77,8 +85,9 @@ pub enum ClockSkewPolicy {
     /// The `clock_skew` check fails: the install-time check.
     #[default]
     Fail,
-    /// The `clock_skew` check only warns, so NTP drift cannot turn a pod
-    /// restart into an outage: the process-start check.
+    /// The `clock_skew` check warns up to [`MAX_STARTUP_CLOCK_SKEW`], so
+    /// ordinary NTP drift cannot turn a pod restart into an outage, and fails
+    /// above it: the process-start check.
     Warn,
 }
 
@@ -632,15 +641,20 @@ async fn clock_skew(
     };
     let skew = last_modified - (before + (after - before) / 2);
     let skew_ms = skew.num_milliseconds();
-    let status = match (skew.abs() <= MAX_CLOCK_SKEW, policy) {
-        (true, ClockSkewPolicy::Fail | ClockSkewPolicy::Warn) => Status::Pass,
-        (false, ClockSkewPolicy::Fail) => Status::Fail,
-        (false, ClockSkewPolicy::Warn) => Status::Warn,
+    let limit = match policy {
+        ClockSkewPolicy::Fail => MAX_CLOCK_SKEW,
+        ClockSkewPolicy::Warn => MAX_STARTUP_CLOCK_SKEW,
+    };
+    let status = match (skew.abs() <= MAX_CLOCK_SKEW, skew.abs() <= limit) {
+        (true, _) => Status::Pass,
+        (false, true) => Status::Warn,
+        (false, false) => Status::Fail,
     };
     let detail = format!(
-        "the store's clock is {skew_ms} ms from this host's (limit {} ms); SlateDB's garbage \
-         collector compares the two",
-        MAX_CLOCK_SKEW.num_milliseconds()
+        "the store's clock is {skew_ms} ms from this host's (pass up to {} ms, fail above {} \
+         ms); SlateDB's garbage collector compares the two",
+        MAX_CLOCK_SKEW.num_milliseconds(),
+        limit.num_milliseconds()
     );
     (Some(skew_ms), check(status, detail))
 }
