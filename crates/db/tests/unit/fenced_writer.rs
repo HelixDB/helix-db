@@ -58,26 +58,15 @@ async fn eventually(what: &str, mut condition: impl AsyncFnMut() -> bool) {
 /// Whether any background task of `db` still runs.
 async fn background_tasks_running(db: &HelixDB) -> [bool; 7] {
     let inner = &db.inner;
+    let vector_tasks = inner.caches.vector_memory.started_tasks().await;
     [
         inner.migration_worker.lock().await.is_some(),
         inner.dropped_retire.lock().await.is_some(),
         inner.index_worker.lock().await.is_some(),
         inner.caches.startup_tasks.slate.lock().await.is_some(),
         inner.caches.startup_tasks.fts.lock().await.is_some(),
-        inner
-            .caches
-            .startup_tasks
-            .vector_parts
-            .lock()
-            .await
-            .is_some(),
-        inner
-            .caches
-            .vector_memory
-            .refresh_task
-            .lock()
-            .await
-            .is_some(),
+        vector_tasks == crate::search::vector::StartedTasks::RefreshAndPartWarm,
+        vector_tasks != crate::search::vector::StartedTasks::None,
     ]
 }
 

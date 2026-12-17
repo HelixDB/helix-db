@@ -2015,16 +2015,12 @@ impl FencedPublication {
         )
         .await;
         // Only the explicit refresh below publishes a resident store.
-        db.inner
-            .caches
-            .vector_memory
-            .refresh_task
-            .lock()
-            .await
-            .take()
-            .expect("the writer owns a vector refresh task")
-            .stop()
-            .await;
+        assert_ne!(
+            db.inner.caches.vector_memory.started_tasks().await,
+            crate::search::vector::StartedTasks::None,
+            "the writer owns a vector refresh task"
+        );
+        db.inner.caches.vector_memory.stop().await;
         install_vector(&db, None).await;
         let moved = add_doc(&db, vec![0.0, 0.0], "moved").await.unwrap();
         let untouched = add_doc(&db, vec![9.0, 9.0], "untouched").await.unwrap();
