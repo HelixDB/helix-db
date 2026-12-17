@@ -10,13 +10,16 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 use slatedb::object_store::memory::InMemory;
 
+use super::legacy::{adopt_legacy, validate_adopted_directory};
 use super::*;
 use crate::config::{SearchIndexBackfillLimits, VectorIndexDefinition};
 use crate::encoding::property::property_value::PropertyValue;
 use crate::encoding::property::Property;
 use crate::encoding::v2::keys::indexes::vector::VectorStorageLane;
-use crate::encoding::v2::keys::NodePropertyKey;
-use crate::encoding::v2::values::{encode_build_delta, encode_partition_mapping};
+use crate::encoding::v2::keys::{GlobalKey, NodePropertyKey};
+use crate::encoding::v2::values::{
+    encode_build_delta, encode_metadata_value, encode_partition_mapping,
+};
 use crate::index_lifecycle::failpoints::{self, IndexOutboxFailpoint};
 use crate::index_lifecycle::lifecycle::{
     create_index_operation, create_legacy_vector_adoption_operation, drop_index_operation,
@@ -29,7 +32,8 @@ use crate::index_lifecycle::outbox::{
 use crate::index_lifecycle::repository::peek_vector_physical_id;
 use crate::index_lifecycle::{
     ActiveIndexHandle, ClaimSequence, DroppedGenerationValue, IndexDdlReceipt, IndexOperationId,
-    IndexScopeGates, IndexStateV2, WriterEpoch,
+    IndexScopeGates, IndexStateV2, IndexV2MetadataValue, LegacyVectorDirectoryValidationProgress,
+    LegacyVectorPhysicalReservation, LegacyVectorValidationProgress, WriterEpoch,
 };
 use crate::migrations::startup::bootstrap_writer;
 use crate::search::vector::{

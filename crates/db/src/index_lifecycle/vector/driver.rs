@@ -44,13 +44,11 @@ use crate::encoding::v2::keys::indexes::vector::{VectorIndexMetadataKey, VectorK
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::encoding::v2::keys::ManagedIndexKey as IndexKey;
 use crate::encoding::v2::keys::{DataKey, DataKeyKind};
-use crate::encoding::v2::keys::{
-    GlobalKey, IndexEntity, IndexEntityStateKey, RecordKind, ScopedKey,
-};
+use crate::encoding::v2::keys::{IndexEntity, IndexEntityStateKey, RecordKind, ScopedKey};
 use crate::encoding::v2::values::property::view;
 use crate::encoding::v2::values::{
     decode_applied_state, decode_build_delta, decode_index_record, decode_partition_mapping,
-    encode_applied_state, encode_metadata_value,
+    encode_applied_state,
 };
 use crate::error::{HelixDbError, Result};
 use crate::search::vector::{
@@ -80,17 +78,16 @@ use crate::index_lifecycle::{
     dropped, ActiveIndexHandle, BuildOperationOutcome, DroppedGenerationRows, IndexCursor,
     IndexElementKind, IndexEntityId, IndexGenerationId, IndexGenerationPublicationPermit, IndexId,
     IndexOperationBlocker, IndexOperationFamily, IndexOperationId, IndexOperationOutcome,
-    IndexOperationProgress, IndexOperationRecord, IndexRecordV2, IndexV2MetadataValue,
-    LegacyVectorDirectoryValidationProgress, LegacyVectorPhysicalReservation,
-    LegacyVectorValidationProgress, NoCursorProgress, OperationCounters, PhysicalGeneration,
-    PrefixScanProgress, SourceScanProgress, StepGate, TextPartition,
-    ValidatedDynamicIndexDefinition, ValidatedVectorIndexDefinition, VectorBuildProgress,
-    VectorBuildStage, VectorCleanupProgress, VectorPhysicalIndexId, VectorPhysicalLayout,
-    VectorRoutingLayoutV2,
+    IndexOperationProgress, IndexOperationRecord, IndexRecordV2, NoCursorProgress,
+    OperationCounters, PhysicalGeneration, PrefixScanProgress, SourceScanProgress, StepGate,
+    TextPartition, ValidatedDynamicIndexDefinition, ValidatedVectorIndexDefinition,
+    VectorBuildProgress, VectorBuildStage, VectorCleanupProgress, VectorPhysicalIndexId,
+    VectorPhysicalLayout,
 };
 use crate::transaction::Mutation;
 
 mod bulk;
+mod legacy;
 mod source_row;
 pub(crate) use bulk::{BulkBuildCommit, VectorBuildReports};
 
@@ -1577,85 +1574,21 @@ async fn step_cleanup<D: Distance>(
                         physical_index_id,
                     )
                     .await?;
-                // Aborting an adopted build hands the legacy rows back: it
-                // deletes the directory the build added and nothing else.
+                // Aborting an adopted build hands the legacy rows back.
                 if ends == CleanupEnd::BuildAbort
                     && let Some(reservation) = reservation
                 {
-                    if !matches!(
-                        reservation,
-                        LegacyVectorPhysicalReservation::AdoptionBuilding { .. }
-                    ) {
-                        return Err(corruption(
-                            "vector abort found a non-building legacy reservation",
-                        ));
-                    }
-                    let handle = authority
-                        .physical_generation::<D>(physical_index_id)
-                        .map_err(|error| corruption(error.to_string()))?;
-                    let (cleanup, measured) = delete_simhash_directory(
+                    return legacy::hand_back_on_abort::<D>(
                         transaction,
-                        &handle.row_keyspace(),
-                        definition.element_kind(),
+                        operation,
+                        definition,
+                        &authority,
+                        physical_index_id,
+                        reservation,
                         progress.counters,
                         limits,
                     )
-                    .await?;
-                    let (counters, namespace_empty) = match cleanup {
-                        PhysicalCleanupOutcome::Progress {
-                            counters,
-                            namespace_empty,
-                            resume: _,
-                        } => (counters, namespace_empty),
-                        PhysicalCleanupOutcome::Blocked(blocker) => {
-                            return Ok(VectorStepResult::ordinary(
-                                IndexOperationStepResult::Blocked(blocker),
-                            ));
-                        }
-                    };
-                    if !namespace_empty {
-                        return Ok(VectorStepResult::vector_writes(
-                            progressed_cleanup(
-                                ends,
-                                VectorCleanupProgress::DeletePhysical(PrefixScanProgress {
-                                    cursor: None,
-                                    counters,
-                                }),
-                            ),
-                            measured,
-                        ));
-                    }
-                    let Some(source_reservation) = reservation.abort(
-                        operation.index_id(),
-                        operation.generation(),
-                        operation.operation_id(),
-                    ) else {
-                        return Err(corruption(
-                            "vector abort found a reservation owned by another generation",
-                        ));
-                    };
-                    Mutation::put(
-                        transaction,
-                        IndexKey::Global {
-                            kind: GlobalKey::LegacyVectorPhysicalReservation(physical_index_id),
-                        }
-                        .to_bytes(),
-                        encode_metadata_value(
-                            &IndexV2MetadataValue::LegacyVectorPhysicalReservation(
-                                source_reservation,
-                            ),
-                        ),
-                    )?;
-                    return Ok(VectorStepResult::vector_writes(
-                        progressed_cleanup(
-                            ends,
-                            VectorCleanupProgress::DeleteDeltas(PrefixScanProgress {
-                                cursor: None,
-                                counters,
-                            }),
-                        ),
-                        measured,
-                    ));
+                    .await;
                 }
                 // A drop or abort that will leave a dropped-generation entry
                 // at `Finalize` deletes only the rows no compaction filter
@@ -1923,39 +1856,25 @@ async fn step_cleanup<D: Distance>(
             // adopted legacy generation.
             let rows = match authority.layout() {
                 VectorPhysicalLayout::Unpartitioned { physical_index_id } => {
-                    match (
-                        super::super::repository::load_legacy_vector_physical_reservation(
-                            transaction,
-                            physical_index_id,
-                        )
-                        .await?,
-                        ends,
-                    ) {
+                    match super::super::repository::load_legacy_vector_physical_reservation(
+                        transaction,
+                        physical_index_id,
+                    )
+                    .await?
+                    {
                         // An adopted legacy generation: this catalog did not
-                        // allocate its physical id, so it gets no entry. The
-                        // steps before this one deleted every row of a drop;
-                        // an abort handed the legacy rows back with their
-                        // reservation.
-                        (Some(_), CleanupEnd::BuildAbort) => None,
-                        (Some(reservation), CleanupEnd::Drop) => {
-                            if !reservation
-                                .is_owned_by(operation.index_id(), operation.generation())
-                            {
-                                return Err(corruption(
-                                    "vector drop found a reservation owned by another generation",
-                                ));
-                            }
-                            transaction.delete(
-                                IndexKey::Global {
-                                    kind: GlobalKey::LegacyVectorPhysicalReservation(
-                                        physical_index_id,
-                                    ),
-                                }
-                                .to_bytes(),
+                        // allocate its physical id, so it gets no entry.
+                        Some(reservation) => {
+                            legacy::finalize_adopted(
+                                transaction,
+                                operation,
+                                physical_index_id,
+                                reservation,
+                                ends,
                             )?;
                             None
                         }
-                        (None, CleanupEnd::Drop | CleanupEnd::BuildAbort) => {
+                        None => {
                             Some(DroppedGenerationRows::UnpartitionedVector { physical_index_id })
                         }
                     }
@@ -2779,7 +2698,7 @@ async fn step_build<D: Distance>(
     };
     match stage {
         VectorBuildStage::AdoptLegacy(progress) => {
-            adopt_legacy::<D>(
+            legacy::adopt_legacy::<D>(
                 transaction,
                 scope,
                 operation,
@@ -2791,7 +2710,7 @@ async fn step_build<D: Distance>(
             .await
         }
         VectorBuildStage::ValidateAdoptedDirectory(progress) => {
-            validate_adopted_directory::<D>(
+            legacy::validate_adopted_directory::<D>(
                 transaction,
                 scope,
                 operation,
@@ -2821,19 +2740,7 @@ async fn step_build<D: Distance>(
             .await
         }
         VectorBuildStage::CatchUp(progress) => {
-            // Only builds started before operations were queued persist this
-            // stage; queued builds go from Scan to ValidateDescriptor.
-            if has_pre_queue_deltas(transaction, scope, operation).await? {
-                return Ok(VectorStepResult::ordinary(
-                    IndexOperationStepResult::Blocked(IndexOperationBlocker::InvariantViolation),
-                ));
-            }
-            Ok(VectorStepResult::ordinary(progressed_build(
-                VectorBuildStage::ValidateDescriptor(PrefixScanProgress {
-                    cursor: None,
-                    counters: progress.counters,
-                }),
-            )))
+            legacy::catch_up(transaction, scope, operation, progress).await
         }
         VectorBuildStage::ValidateDescriptor(progress) => Ok(VectorStepResult::ordinary(
             validate_descriptor::<D>(
@@ -2855,137 +2762,26 @@ async fn step_build<D: Distance>(
                     "vector activation is not bound to a physical generation",
                 ));
             };
-            let physical_index_id = match layout {
-                VectorPhysicalLayout::Unpartitioned { physical_index_id } => {
-                    Some(*physical_index_id)
-                }
-                VectorPhysicalLayout::Partitioned => None,
-            };
-            if let Some((physical_index_id, reservation)) = match physical_index_id {
-                Some(physical_index_id) => {
+            if let VectorPhysicalLayout::Unpartitioned { physical_index_id } = layout
+                && let Some(reservation) =
                     super::super::repository::load_legacy_vector_physical_reservation(
                         transaction,
-                        physical_index_id,
+                        *physical_index_id,
                     )
                     .await?
-                    .map(|reservation| (physical_index_id, reservation))
-                }
-                None => None,
-            } {
-                let Some(active_reservation) = reservation.activate(
-                    operation.index_id(),
-                    operation.generation(),
-                    operation.operation_id(),
-                ) else {
-                    return Err(corruption(
-                        "vector activation found a non-adoptable physical reservation",
-                    ));
-                };
-                if generation_has_rows(
+            {
+                return legacy::activate_adopted::<D>(
                     transaction,
                     scope,
-                    RecordKind::BuildDelta,
-                    operation.index_id(),
-                    operation.generation(),
-                )
-                .await?
-                    || generation_has_rows(
-                        transaction,
-                        scope,
-                        RecordKind::AppliedState,
-                        operation.index_id(),
-                        operation.generation(),
-                    )
-                    .await?
-                {
-                    return Err(corruption(
-                        "legacy vector adoption unexpectedly produced graph build rows",
-                    ));
-                }
-                let source = crate::migrations::legacy_vector_adoption_source(
-                    transaction,
-                    scope,
-                    definition,
-                )
-                .await?;
-                if crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
-                    source.physical_name(),
-                ) != physical_index_id.get()
-                {
-                    return Err(corruption(
-                        "legacy vector activation source differs from its reserved namespace",
-                    ));
-                }
-                let handle = ValidatedVectorBuildGenerationHandle::try_from_building::<D>(
-                    scope,
+                    operation,
                     record,
-                    operation.operation_id(),
-                    physical_index_id,
+                    definition,
+                    *physical_index_id,
+                    reservation,
                 )
-                .map_err(|error| corruption(error.to_string()))?;
-                let legacy = vector::VectorRowKeyspace::from_legacy_name(
-                    source.physical_name().to_string(),
-                    scope,
-                );
-                #[cfg(test)]
-                crate::migrations::await_held_legacy_vector_preflight().await;
-                #[cfg(test)]
-                crate::migrations::trip_migration_failpoint(
-                    crate::migrations::MigrationFailpoint::LegacyVectorMetadataPublicationBefore,
-                )?;
-                let measurement = vector::VectorRows::new(transaction, &legacy)
-                    .transcode_legacy_metadata(definition, handle.generation().physical_name())
-                    .await?;
-                if measurement.operations() != 1 {
-                    return Err(corruption(
-                        "legacy vector activation did not transcode exactly one metadata row",
-                    ));
-                }
-                #[cfg(test)]
-                crate::migrations::trip_migration_failpoint(
-                    crate::migrations::MigrationFailpoint::LegacyVectorMetadataPublicationAfter,
-                )?;
-                #[cfg(test)]
-                crate::migrations::trip_migration_failpoint(
-                    crate::migrations::MigrationFailpoint::LegacyVectorReservationTransitionBefore,
-                )?;
-                Mutation::put(
-                    transaction,
-                    IndexKey::Global {
-                        kind: GlobalKey::LegacyVectorPhysicalReservation(physical_index_id),
-                    }
-                    .to_bytes(),
-                    encode_metadata_value(&IndexV2MetadataValue::LegacyVectorPhysicalReservation(
-                        active_reservation,
-                    )),
-                )?;
-                #[cfg(test)]
-                crate::migrations::trip_migration_failpoint(
-                    crate::migrations::MigrationFailpoint::LegacyVectorReservationTransitionAfter,
-                )?;
-                #[cfg(test)]
-                crate::migrations::trip_migration_failpoint(
-                    crate::migrations::MigrationFailpoint::LegacyDefinitionRetirementBefore,
-                )?;
-                transaction.delete(source.storage_key())?;
-                #[cfg(test)]
-                crate::migrations::trip_migration_failpoint(
-                    crate::migrations::MigrationFailpoint::LegacyDefinitionRetirementAfter,
-                )?;
-                tracing::info!(
-                    operation_id = %operation.operation_id().as_uuid(),
-                    physical_index_id = physical_index_id.get(),
-                    metadata_output_bytes = measurement.encoded_bytes(),
-                    "adopted legacy vector namespace without rebuilding HNSW rows"
-                );
-                return Ok(VectorStepResult::vector_writes(
-                    IndexOperationStepResult::Completed(IndexOperationOutcome::Build(
-                        BuildOperationOutcome::Succeeded,
-                    )),
-                    measurement,
-                ));
+                .await;
             }
-            if has_pre_queue_deltas(transaction, scope, operation).await? {
+            if legacy::has_pre_queue_deltas(transaction, scope, operation).await? {
                 return Ok(VectorStepResult::ordinary(
                     IndexOperationStepResult::Blocked(IndexOperationBlocker::InvariantViolation),
                 ));
@@ -3014,422 +2810,6 @@ async fn step_build<D: Distance>(
             ))
         }
     }
-}
-
-/// Detects build deltas written before vector operations were queued.
-///
-/// Queued builds never write `BuildDelta` rows: writes during a build enqueue
-/// complete operations that the publisher applies after activation. Rows left
-/// by an in-flight pre-queue build are not replayed, so that build blocks
-/// until it is aborted and the index is created again.
-async fn has_pre_queue_deltas(
-    transaction: &DbTransaction,
-    scope: DataScope,
-    operation: &IndexOperationRecord,
-) -> Result<bool> {
-    let found = generation_has_rows(
-        transaction,
-        scope,
-        RecordKind::BuildDelta,
-        operation.index_id(),
-        operation.generation(),
-    )
-    .await?;
-    if found {
-        tracing::error!(
-            operation_id = %operation.operation_id().as_uuid(),
-            "vector build holds pre-queue build deltas; abort it and create the index again"
-        );
-    }
-    Ok(found)
-}
-
-async fn adopt_legacy<D: Distance>(
-    transaction: &DbTransaction,
-    scope: DataScope,
-    operation: &IndexOperationRecord,
-    record: &IndexRecordV2,
-    definition: &ValidatedVectorIndexDefinition,
-    progress: &LegacyVectorValidationProgress,
-    limits: SearchIndexBatchLimits,
-) -> Result<VectorStepResult> {
-    let Some(PhysicalGeneration::Vector {
-        layout: VectorPhysicalLayout::Unpartitioned { physical_index_id },
-        descriptor,
-        ..
-    }) = record.state().physical()
-    else {
-        return Err(corruption(
-            "legacy vector adoption is not bound to one unpartitioned physical namespace",
-        ));
-    };
-    let Some(reservation) = super::super::repository::load_legacy_vector_physical_reservation(
-        transaction,
-        *physical_index_id,
-    )
-    .await?
-    else {
-        return Err(corruption(
-            "legacy vector adoption lost its physical reservation",
-        ));
-    };
-    if reservation
-        != (LegacyVectorPhysicalReservation::AdoptionBuilding {
-            index_id: operation.index_id(),
-            generation: operation.generation(),
-            operation_id: operation.operation_id(),
-        })
-    {
-        return Err(corruption(
-            "legacy vector adoption reservation belongs to another generation",
-        ));
-    }
-    let runtime = definition.to_runtime();
-    let legacy_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
-        runtime.element_type(),
-        runtime.label(),
-        runtime.property(),
-    );
-    if crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&legacy_name)
-        != physical_index_id.get()
-    {
-        return Err(corruption(
-            "legacy vector adoption physical ID differs from its deterministic name",
-        ));
-    }
-    let started = std::time::Instant::now();
-    let legacy = vector::VectorRowKeyspace::from_legacy_name(legacy_name, scope);
-    #[cfg(test)]
-    crate::migrations::trip_migration_failpoint(
-        crate::migrations::MigrationFailpoint::LegacyVectorValidationCheckpointBefore,
-    )?;
-    let outcome = vector::VectorRows::new(transaction, &legacy)
-        .validate_legacy_physical::<D>(
-            progress.lane,
-            progress
-                .cursor
-                .as_ref()
-                .map(|cursor| cursor.as_bytes().as_ref()),
-            definition,
-            match descriptor.routing_layout() {
-                VectorRoutingLayoutV2::LegacyHnsw => vector::LegacyVectorValidationMode::ReadOnly,
-                VectorRoutingLayoutV2::SimHashDirectoryV1 => {
-                    vector::LegacyVectorValidationMode::BackfillSimHashDirectory {
-                        max_output_operations: limits.max_output_operations(),
-                        max_output_bytes: limits.max_output_bytes(),
-                    }
-                }
-            },
-            limits.max_entities().get(),
-            limits.max_input_bytes().get(),
-        )
-        .await?;
-    let (last_key, rows, input_bytes, exhausted, directory_entries, predicted_directory_writes) =
-        match outcome {
-            vector::LegacyVectorValidationOutcome::Valid {
-                last_key,
-                rows,
-                input_bytes,
-                exhausted,
-                directory_entries,
-                predicted_directory_writes,
-            } => (
-                last_key,
-                rows,
-                input_bytes,
-                exhausted,
-                directory_entries,
-                predicted_directory_writes,
-            ),
-            vector::LegacyVectorValidationOutcome::Oversized { observed, limit } => {
-                return Ok(VectorStepResult::ordinary(
-                    IndexOperationStepResult::Blocked(IndexOperationBlocker::OversizedEntity {
-                        entity_kind: definition.element_kind(),
-                        entity_id: IndexEntityId::initial(),
-                        observed,
-                        limit,
-                    }),
-                ));
-            }
-            vector::LegacyVectorValidationOutcome::Invalid { reason } => {
-                tracing::error!(
-                    operation_id = %operation.operation_id().as_uuid(),
-                    lane = ?progress.lane,
-                    reason,
-                    "legacy vector physical validation failed"
-                );
-                return Ok(VectorStepResult::ordinary(
-                    IndexOperationStepResult::Blocked(IndexOperationBlocker::InvalidLegacyPhysical),
-                ));
-            }
-        };
-    #[cfg(test)]
-    crate::migrations::trip_migration_failpoint(
-        crate::migrations::MigrationFailpoint::LegacyVectorValidationCheckpointAfter,
-    )?;
-    let recorder = VectorWriteRecorder::new();
-    let measured_transaction = recorder.bind(transaction);
-    for entry in &directory_entries {
-        vector::VectorWriteRows::new(&measured_transaction, &legacy)
-            .put_simhash_directory_entry(entry)?;
-    }
-    let actual_directory_writes = measured_transaction
-        .measurement()
-        .map_err(|error| corruption(format!("directory write measurement failed: {error}")))?;
-    if actual_directory_writes != predicted_directory_writes {
-        return Err(corruption(
-            "typed legacy directory writes differ from their admitted prediction",
-        ));
-    }
-    let counters = OperationCounters {
-        entities: checked_add(
-            progress.counters.entities,
-            rows,
-            "legacy validation entities",
-        )?,
-        input_bytes: checked_add(
-            progress.counters.input_bytes,
-            input_bytes,
-            "legacy validation input bytes",
-        )?,
-        output_operations: checked_add(
-            progress.counters.output_operations,
-            actual_directory_writes.operations(),
-            "legacy directory output operations",
-        )?,
-        output_bytes: checked_add(
-            progress.counters.output_bytes,
-            actual_directory_writes.encoded_bytes(),
-            "legacy directory output bytes",
-        )?,
-    };
-    tracing::info!(
-        operation_id = %operation.operation_id().as_uuid(),
-        lane = ?progress.lane,
-        rows,
-        marker_count = actual_directory_writes.operations(),
-        input_bytes,
-        output_bytes = actual_directory_writes.encoded_bytes(),
-        cursor = ?last_key,
-        exhausted,
-        elapsed_millis = started.elapsed().as_millis(),
-        "validated legacy vector physical checkpoint"
-    );
-    let next = if exhausted {
-        match progress.lane.next() {
-            Some(lane) => VectorBuildStage::AdoptLegacy(LegacyVectorValidationProgress {
-                lane,
-                cursor: None,
-                counters,
-            }),
-            None => match descriptor.routing_layout() {
-                VectorRoutingLayoutV2::LegacyHnsw => {
-                    VectorBuildStage::Activate(NoCursorProgress { counters })
-                }
-                VectorRoutingLayoutV2::SimHashDirectoryV1 => {
-                    VectorBuildStage::ValidateAdoptedDirectory(
-                        LegacyVectorDirectoryValidationProgress::initial(
-                            counters.output_operations,
-                            counters,
-                        ),
-                    )
-                }
-            },
-        }
-    } else {
-        let Some(last_key) = last_key else {
-            return Err(corruption(
-                "non-exhausted legacy validation batch has no completed cursor",
-            ));
-        };
-        VectorBuildStage::AdoptLegacy(LegacyVectorValidationProgress {
-            lane: progress.lane,
-            cursor: Some(IndexCursor::try_new(last_key).map_err(operation_error)?),
-            counters,
-        })
-    };
-    Ok(VectorStepResult::vector_writes(
-        progressed_build(next),
-        actual_directory_writes,
-    ))
-}
-
-async fn validate_adopted_directory<D: Distance>(
-    transaction: &DbTransaction,
-    scope: DataScope,
-    operation: &IndexOperationRecord,
-    record: &IndexRecordV2,
-    definition: &ValidatedVectorIndexDefinition,
-    progress: &LegacyVectorDirectoryValidationProgress,
-    limits: SearchIndexBatchLimits,
-) -> Result<VectorStepResult> {
-    let Some(PhysicalGeneration::Vector {
-        layout: VectorPhysicalLayout::Unpartitioned { physical_index_id },
-        descriptor,
-        ..
-    }) = record.state().physical()
-    else {
-        return Err(corruption(
-            "legacy directory validation is not bound to one unpartitioned namespace",
-        ));
-    };
-    if descriptor.routing_layout() != VectorRoutingLayoutV2::SimHashDirectoryV1 {
-        return Err(corruption(
-            "legacy directory validation is bound to a non-directory descriptor",
-        ));
-    }
-    if progress.expected_markers != progress.counters.output_operations
-        || progress.verified_markers > progress.expected_markers
-    {
-        return Err(corruption(
-            "legacy directory validation counters disagree with marker writes",
-        ));
-    }
-    let Some(reservation) = super::super::repository::load_legacy_vector_physical_reservation(
-        transaction,
-        *physical_index_id,
-    )
-    .await?
-    else {
-        return Err(corruption(
-            "legacy directory validation lost its physical reservation",
-        ));
-    };
-    if reservation
-        != (LegacyVectorPhysicalReservation::AdoptionBuilding {
-            index_id: operation.index_id(),
-            generation: operation.generation(),
-            operation_id: operation.operation_id(),
-        })
-    {
-        return Err(corruption(
-            "legacy directory validation reservation belongs to another generation",
-        ));
-    }
-    let runtime = definition.to_runtime();
-    let legacy_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
-        runtime.element_type(),
-        runtime.label(),
-        runtime.property(),
-    );
-    if crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&legacy_name)
-        != physical_index_id.get()
-    {
-        return Err(corruption(
-            "legacy directory validation physical ID differs from its deterministic name",
-        ));
-    }
-    let started = std::time::Instant::now();
-    let legacy = vector::VectorRowKeyspace::from_legacy_name(legacy_name, scope);
-    let outcome = vector::VectorRows::new(transaction, &legacy)
-        .validate_simhash_directory::<D>(
-            progress
-                .cursor
-                .as_ref()
-                .map(|cursor| cursor.as_bytes().as_ref()),
-            definition,
-            vector::SimHashDirectoryValidationMode::FinalLegacyWithEntryPoint,
-            limits.max_entities().get(),
-            limits.max_input_bytes().get(),
-        )
-        .await?;
-    let (last_key, markers, input_bytes, exhausted) = match outcome {
-        vector::SimHashDirectoryValidationOutcome::Valid {
-            last_key,
-            markers,
-            input_bytes,
-            exhausted,
-        } => (last_key, markers, input_bytes, exhausted),
-        vector::SimHashDirectoryValidationOutcome::Oversized { observed, limit } => {
-            return Ok(VectorStepResult::ordinary(
-                IndexOperationStepResult::Blocked(IndexOperationBlocker::OversizedEntity {
-                    entity_kind: definition.element_kind(),
-                    entity_id: IndexEntityId::initial(),
-                    observed,
-                    limit,
-                }),
-            ));
-        }
-        vector::SimHashDirectoryValidationOutcome::Invalid { reason } => {
-            tracing::error!(
-                operation_id = %operation.operation_id().as_uuid(),
-                reason,
-                "legacy vector directory validation failed"
-            );
-            return Ok(VectorStepResult::ordinary(
-                IndexOperationStepResult::Blocked(IndexOperationBlocker::InvalidLegacyPhysical),
-            ));
-        }
-    };
-    let verified_markers = checked_add(
-        progress.verified_markers,
-        markers,
-        "verified legacy directory markers",
-    )?;
-    if verified_markers > progress.expected_markers {
-        tracing::error!(
-            operation_id = %operation.operation_id().as_uuid(),
-            expected_markers = progress.expected_markers,
-            verified_markers,
-            "legacy vector directory contains extra markers"
-        );
-        return Ok(VectorStepResult::ordinary(
-            IndexOperationStepResult::Blocked(IndexOperationBlocker::InvalidLegacyPhysical),
-        ));
-    }
-    let counters = OperationCounters {
-        entities: checked_add(
-            progress.counters.entities,
-            markers,
-            "legacy directory validation entities",
-        )?,
-        input_bytes: checked_add(
-            progress.counters.input_bytes,
-            input_bytes,
-            "legacy directory validation input bytes",
-        )?,
-        output_operations: progress.counters.output_operations,
-        output_bytes: progress.counters.output_bytes,
-    };
-    tracing::info!(
-        operation_id = %operation.operation_id().as_uuid(),
-        stage = "validate_adopted_directory",
-        markers,
-        input_bytes,
-        cursor = ?last_key,
-        exhausted,
-        verified_markers,
-        expected_markers = progress.expected_markers,
-        elapsed_millis = started.elapsed().as_millis(),
-        "validated legacy vector directory checkpoint"
-    );
-    let next = if exhausted {
-        if verified_markers != progress.expected_markers {
-            tracing::error!(
-                operation_id = %operation.operation_id().as_uuid(),
-                expected_markers = progress.expected_markers,
-                verified_markers,
-                "legacy vector directory marker count is incomplete"
-            );
-            return Ok(VectorStepResult::ordinary(
-                IndexOperationStepResult::Blocked(IndexOperationBlocker::InvalidLegacyPhysical),
-            ));
-        }
-        VectorBuildStage::Activate(NoCursorProgress { counters })
-    } else {
-        let Some(last_key) = last_key else {
-            return Err(corruption(
-                "non-exhausted legacy directory batch has no completed cursor",
-            ));
-        };
-        VectorBuildStage::ValidateAdoptedDirectory(LegacyVectorDirectoryValidationProgress {
-            cursor: Some(IndexCursor::try_new(last_key).map_err(operation_error)?),
-            expected_markers: progress.expected_markers,
-            verified_markers,
-            counters,
-        })
-    };
-    Ok(VectorStepResult::ordinary(progressed_build(next)))
 }
 
 /// Runs one bounded build `Scan` step over source rows after `progress`.
@@ -4331,7 +3711,7 @@ async fn validate_descriptor<D: Distance>(
     limits: SearchIndexBatchLimits,
     simhasher_registry: Arc<vector::SimHasherRegistry>,
 ) -> Result<IndexOperationStepResult> {
-    if has_pre_queue_deltas(transaction, scope, operation).await? {
+    if legacy::has_pre_queue_deltas(transaction, scope, operation).await? {
         return Ok(IndexOperationStepResult::Blocked(
             IndexOperationBlocker::InvariantViolation,
         ));
@@ -5218,6 +4598,7 @@ mod tests {
     use crate::encoding::property::property_value::PropertyValue;
     use crate::encoding::property::Property;
     use crate::encoding::v2::keys::indexes::vector::VectorStorageLane;
+    use crate::encoding::v2::keys::GlobalKey;
     use crate::encoding::v2::values::property::encode_properties;
     use crate::index_lifecycle::lifecycle::{
         create_legacy_vector_adoption_operation, drop_index_operation,
@@ -5228,7 +4609,7 @@ mod tests {
     };
     use crate::index_lifecycle::{
         ActiveIndexHandle, ClaimSequence, IndexDdlReceipt, IndexOperationId, IndexScopeGates,
-        IndexStateV2, WriterEpoch,
+        IndexStateV2, LegacyVectorPhysicalReservation, LegacyVectorValidationProgress, WriterEpoch,
     };
     use crate::migrations::startup::bootstrap_writer;
     use crate::search::vector::{
