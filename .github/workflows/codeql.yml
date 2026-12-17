@@ -8,7 +8,9 @@ name: CodeQL
 on:
   push:
     branches: [main]
+  # Like default setup: only PRs into main, not stacked PRs.
   pull_request:
+    branches: [main]
   schedule:
     - cron: "37 3 * * 1"
   workflow_dispatch:
@@ -42,14 +44,17 @@ jobs:
         run: |
           set -euo pipefail
           # Fail closed: Rust is analyzed unless the PR's complete file list
-          # (old and new names of renames) has no Rust input.
+          # (old and new names of renames) has no Rust input. grep reads all
+          # input (no -q): under pipefail, an early grep -q exit would SIGPIPE
+          # tr and flip a match into "no Rust".
           rust=true
           if [[ "$EVENT_NAME" == pull_request ]] \
             && files=$(gh api --paginate "repos/$REPOSITORY/pulls/$PULL_REQUEST/files" \
               --jq '.[] | [.filename, .previous_filename // ""] | @tsv') \
             && [[ "$(grep -c . <<<"$files")" == "$CHANGED_FILES" ]] \
-            && ! tr '\t' '\n' <<<"$files" | grep -qE \
-              '^(crates|bindings|sdks/rust|tools)/|^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.github/workflows/codeql\.yml)$'; then
+            && ! tr '\t' '\n' <<<"$files" | grep -E \
+              '^(crates|bindings|sdks/rust|tools)/|^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.github/workflows/codeql\.yml)$' \
+              >/dev/null; then
             rust=false
           fi
           include='{"language":"actions","build-mode":"none"},{"language":"go","build-mode":"autobuild"},{"language":"javascript-typescript","build-mode":"none"},{"language":"python","build-mode":"none"}'
