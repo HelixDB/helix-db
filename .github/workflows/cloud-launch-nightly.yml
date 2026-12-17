@@ -32,6 +32,8 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run complete normalized planner shard
         env:
           HELIX_PLANNER_SHARD_COUNT: "4"
@@ -180,6 +182,8 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Oversized V4 bitmap cleanup and reopen
         run: >-
           cargo test -p db
@@ -198,6 +202,8 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Writers, readers, builds, and publication under compaction and restarts
         env:
           SOAK_SEEDS: "4"
@@ -228,6 +234,8 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Public vector create, search, drop, and residue contract
         run: >-
           cargo test --release -p db --features production-scale
