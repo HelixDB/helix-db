@@ -4207,36 +4207,45 @@ async fn adoption_and_activation_guards_fail_closed() {
         generation,
         operation_id: build_id,
     };
-    let corrupt = |result: Result<VectorStepResult>| {
-        matches!(result, Err(HelixDbError::IndexCatalogCorruption(_)))
+    let corruption = |result: Result<VectorStepResult>| match result {
+        Err(HelixDbError::IndexCatalogCorruption(message)) => Some(message),
+        Ok(_) | Err(_) => None,
     };
 
     // A partitioned generation is never a legacy adoption.
     let transaction = partitioned_db.begin(IsolationLevel::Snapshot).unwrap();
-    assert!(corrupt(
-        adopt_legacy::<vector::distance::Euclidean>(
-            &transaction,
-            scope,
-            &partitioned_operation,
-            &partitioned_record,
-            vector_definition,
-            &adopt,
-            limits,
+    assert_eq!(
+        corruption(
+            adopt_legacy::<vector::distance::Euclidean>(
+                &transaction,
+                scope,
+                &partitioned_operation,
+                &partitioned_record,
+                vector_definition,
+                &adopt,
+                limits,
+            )
+            .await
         )
-        .await
-    ));
-    assert!(corrupt(
-        validate_adopted_directory::<vector::distance::Euclidean>(
-            &transaction,
-            scope,
-            &partitioned_operation,
-            &partitioned_record,
-            vector_definition,
-            &directory(0),
-            limits,
+        .as_deref(),
+        Some("legacy vector adoption is not bound to one unpartitioned physical namespace")
+    );
+    assert_eq!(
+        corruption(
+            validate_adopted_directory::<vector::distance::Euclidean>(
+                &transaction,
+                scope,
+                &partitioned_operation,
+                &partitioned_record,
+                vector_definition,
+                &directory(0),
+                limits,
+            )
+            .await
         )
-        .await
-    ));
+        .as_deref(),
+        Some("legacy directory validation is not bound to one unpartitioned namespace")
+    );
     drop(transaction);
     partitioned_db
         .close()
@@ -4245,7 +4254,18 @@ async fn adoption_and_activation_guards_fail_closed() {
 
     // Adoption and directory validation require their own reservation and
     // consistent marker counters.
-    for reservation in [None, Some(foreign)] {
+    for (reservation, adoption_message, directory_message) in [
+        (
+            None,
+            "legacy vector adoption lost its physical reservation",
+            "legacy directory validation lost its physical reservation",
+        ),
+        (
+            Some(foreign),
+            "legacy vector adoption reservation belongs to another generation",
+            "legacy directory validation reservation belongs to another generation",
+        ),
+    ] {
         let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         if let Some(reservation) = reservation {
             transaction
@@ -4257,68 +4277,92 @@ async fn adoption_and_activation_guards_fail_closed() {
                 )
                 .unwrap();
         }
-        assert!(corrupt(
-            adopt_legacy::<vector::distance::Euclidean>(
-                &transaction,
-                scope,
-                &operation,
-                &record,
-                vector_definition,
-                &adopt,
-                limits,
+        assert_eq!(
+            corruption(
+                adopt_legacy::<vector::distance::Euclidean>(
+                    &transaction,
+                    scope,
+                    &operation,
+                    &record,
+                    vector_definition,
+                    &adopt,
+                    limits,
+                )
+                .await
             )
-            .await
-        ));
-        assert!(corrupt(
+            .as_deref(),
+            Some(adoption_message)
+        );
+        assert_eq!(
+            corruption(
+                validate_adopted_directory::<vector::distance::Euclidean>(
+                    &transaction,
+                    scope,
+                    &operation,
+                    &record,
+                    vector_definition,
+                    &directory(0),
+                    limits,
+                )
+                .await
+            )
+            .as_deref(),
+            Some(directory_message)
+        );
+    }
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    assert_eq!(
+        corruption(
             validate_adopted_directory::<vector::distance::Euclidean>(
                 &transaction,
                 scope,
                 &operation,
                 &record,
                 vector_definition,
-                &directory(0),
+                &directory(1),
                 limits,
             )
             .await
-        ));
-    }
-    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-    assert!(corrupt(
-        validate_adopted_directory::<vector::distance::Euclidean>(
-            &transaction,
-            scope,
-            &operation,
-            &record,
-            vector_definition,
-            &directory(1),
-            limits,
         )
-        .await
-    ));
+        .as_deref(),
+        Some("legacy directory validation counters disagree with marker writes")
+    );
     drop(transaction);
 
     // Activation rejects another family's record, a reservation it cannot
     // activate, and graph rows beside an adoption, and returns to validation
     // while applied state remains.
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-    assert!(corrupt(
-        activation_result(
-            &db,
-            &transaction,
-            &operation,
-            &text_record,
-            vector_definition
+    assert_eq!(
+        corruption(
+            activation_result(
+                &db,
+                &transaction,
+                &operation,
+                &text_record,
+                vector_definition
+            )
+            .await
         )
-        .await
-    ));
+        .as_deref(),
+        Some("vector activation is not bound to a physical generation")
+    );
     drop(transaction);
     let entity = IndexEntity {
         kind: IndexElementKind::Node,
         id: IndexEntityId::new(0),
     };
-    for (reservation, delta) in [
-        (LegacyVectorPhysicalReservation::LegacySource, false),
-        (owned, true),
+    for (reservation, delta, message) in [
+        (
+            LegacyVectorPhysicalReservation::LegacySource,
+            false,
+            "vector activation found a non-adoptable physical reservation",
+        ),
+        (
+            owned,
+            true,
+            "legacy vector adoption unexpectedly produced graph build rows",
+        ),
     ] {
         let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction
@@ -4350,9 +4394,13 @@ async fn adoption_and_activation_guards_fail_closed() {
                 )
                 .unwrap();
         }
-        assert!(corrupt(
-            activation_result(&db, &transaction, &operation, &record, vector_definition).await
-        ));
+        assert_eq!(
+            corruption(
+                activation_result(&db, &transaction, &operation, &record, vector_definition).await
+            )
+            .as_deref(),
+            Some(message)
+        );
     }
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
