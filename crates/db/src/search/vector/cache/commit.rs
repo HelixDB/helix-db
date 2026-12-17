@@ -37,9 +37,8 @@ use crate::search::vector::{PlannedVectorMutation, ValidatedVectorGenerationHand
 ///
 /// `on_applied` sees the apply outcome right after the fences resolve and
 /// before the durability wait, on the same task, so the publisher records its
-/// acknowledgement in the shared search views
-/// ([`crate::index_lifecycle::queue::shared`]) at the moment snapshots can
-/// see it. A commit without fences runs it inline; dropping that commit
+/// acknowledgement in its shared search views at the moment snapshots can see
+/// it. A commit without fences runs it inline; dropping that commit
 /// future drops it unrun.
 pub(crate) async fn commit_fenced(
     transaction: slatedb::DbTransaction,
