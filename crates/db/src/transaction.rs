@@ -17,6 +17,7 @@ mod call;
 pub(crate) mod merges;
 mod read_tracking;
 mod reads;
+pub(crate) mod recording;
 #[cfg(test)]
 mod tests;
 
@@ -197,7 +198,7 @@ impl crate::index_lifecycle::repository::LayoutView for Owned {
 
 impl sealed::Sealed for Owned {}
 impl sealed::Sealed for View<'_> {}
-impl sealed::Sealed for crate::search::vector::MeasuredVectorTransaction<'_> {}
+impl<H: recording::Hooks> sealed::Sealed for recording::Recording<'_, H> {}
 
 /// Opaque read authority consumed only by the admitted storage adapter. A native
 /// read wrapper can return this context without exposing writes or lifecycle.

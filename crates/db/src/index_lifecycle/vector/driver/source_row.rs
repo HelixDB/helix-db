@@ -16,7 +16,7 @@ use crate::index_lifecycle::{
     IndexElementKind, IndexEntityId, IndexOperationBlocker, OperationCounters, PrefixScanProgress,
     ValidatedVectorIndexDefinition, VectorBuildStage,
 };
-use crate::search::vector::VectorWriteMeasurement;
+use crate::transaction::recording;
 
 use super::VectorBatchAccounting;
 
@@ -90,7 +90,7 @@ pub(super) fn admission(
     entity_kind: IndexElementKind,
     entity_id: IndexEntityId,
     entity_bytes: u64,
-    cumulative: VectorWriteMeasurement,
+    cumulative: recording::WriteMeasurement,
     lifecycle_operations: u64,
     lifecycle_bytes: u64,
 ) -> Admission {

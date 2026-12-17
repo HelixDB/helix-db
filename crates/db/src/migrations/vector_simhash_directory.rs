@@ -27,9 +27,8 @@ use crate::index_lifecycle::{
 };
 #[cfg(test)]
 use crate::search::vector::VectorIndex;
-use crate::search::vector::{
-    self, Distance, ValidatedVectorGenerationHandle, VectorWriteMeasurement, VectorWriteRecorder,
-};
+use crate::search::vector::{self, Distance, ValidatedVectorGenerationHandle, VectorWriteRecorder};
+use crate::transaction::recording;
 use crate::transaction::Mutation;
 
 use super::{
@@ -59,7 +58,7 @@ impl MigrationCounters {
         canonical_payloads: u64,
         marker_count: u64,
         input_bytes: u64,
-        writes: VectorWriteMeasurement,
+        writes: recording::WriteMeasurement,
     ) -> Result<Self> {
         Ok(Self {
             validated_rows: self
@@ -420,7 +419,7 @@ async fn select_target(
         0,
         0,
         input_bytes,
-        VectorWriteMeasurement::zero(),
+        recording::WriteMeasurement::zero(),
     )?;
     let target_selected = selected.is_some();
     let has_cursor = last_key.is_some();
@@ -553,7 +552,7 @@ async fn preflight<D: Distance>(
         0,
         markers,
         input_bytes,
-        VectorWriteMeasurement::zero(),
+        recording::WriteMeasurement::zero(),
     )?;
     job.state = if exhausted {
         MigrationState::Backfill {
@@ -587,7 +586,7 @@ async fn preflight<D: Distance>(
         markers,
         markers,
         input_bytes,
-        VectorWriteMeasurement::zero(),
+        recording::WriteMeasurement::zero(),
         exhausted,
         cursor.is_some(),
         started,
@@ -765,7 +764,7 @@ async fn verify<D: Distance>(
         0,
         markers,
         input_bytes,
-        VectorWriteMeasurement::zero(),
+        recording::WriteMeasurement::zero(),
     )?;
     job.state = if exhausted {
         if verified_markers != canonical_vectors {
@@ -804,7 +803,7 @@ async fn verify<D: Distance>(
         markers,
         markers,
         input_bytes,
-        VectorWriteMeasurement::zero(),
+        recording::WriteMeasurement::zero(),
         exhausted,
         cursor.is_some(),
         started,
@@ -868,7 +867,7 @@ async fn publish(db: &Db, scope: DataScope, mut job: MigrationJob) -> Result<()>
         .ok_or_else(|| overflow("completed target count"))?;
     job.counters = job
         .counters
-        .checked_add(0, 0, 0, 0, VectorWriteMeasurement::zero())?;
+        .checked_add(0, 0, 0, 0, recording::WriteMeasurement::zero())?;
     job.state = MigrationState::SelectTarget {
         after_index_key: Some(target.index_key.clone()),
     };
@@ -1155,7 +1154,7 @@ fn log_batch(
     validated_rows: u64,
     marker_count: u64,
     input_bytes: u64,
-    writes: VectorWriteMeasurement,
+    writes: recording::WriteMeasurement,
     exhausted: bool,
     resumed_from_cursor: bool,
     started: std::time::Instant,

@@ -186,9 +186,12 @@ pub use result::{
 pub(crate) use result::{SearchResult, TypedVectorSearchResult};
 pub use simhash::{SimHash, SimHashCache, SimHasher, DEFAULT_SIMHASH_COLLISION_THRESHOLD};
 pub(crate) use simhash::{SimHashIdentity, SimHasherRegistry, SimHasherRegistryLimits};
-pub(crate) use storage::transaction::{
-    MeasuredVectorTransaction, PlannedVectorMutation, VectorWriteMeasurement, VectorWriteRecorder,
-};
+/// A transaction recording its vector writes, whose storage calls run the
+/// vector seam.
+pub(crate) type MeasuredVectorTransaction<'txn> =
+    crate::transaction::recording::Recording<'txn, seam::VectorSeam>;
+/// Vector write state shared by every binding of one planning transaction.
+pub(crate) type VectorWriteRecorder = crate::transaction::recording::Recorder<seam::VectorSeam>;
 pub(crate) use storage::{
     CanonicalVectorDirectoryBackfillOutcome, LegacyVectorValidationMode,
     LegacyVectorValidationOutcome, SimHashDirectoryValidationMode,
