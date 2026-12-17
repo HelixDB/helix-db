@@ -8,10 +8,10 @@ use std::sync::Arc;
 use slatedb::object_store::memory::InMemory;
 use slatedb::IsolationLevel;
 
+use super::super::contract_tests::legacy_definition;
 use super::super::tests::database;
 use super::super::VectorRowKeyspace;
 use super::*;
-use crate::config::VectorIndexDefinition;
 use crate::encoding::keys::scope::DataScope;
 use crate::encoding::v2::keys::indexes::vector::names::index_id_from_name;
 use crate::encoding::v2::keys::indexes::vector::{
@@ -24,22 +24,7 @@ use crate::encoding::v2::values::indexes::vector::{
     markers::encode_empty_marker, metadata::encode_metadata, neighbors::encode_upper_neighbors,
     simhash::encode_simhash,
 };
-use crate::index_lifecycle::ValidatedDynamicIndexDefinition;
-use crate::search::vector::{
-    distance, Item, VectorDistanceMetric, VectorIndexConfig, VectorIndexMetadata,
-};
-
-fn legacy_definition() -> ValidatedVectorIndexDefinition {
-    let definition: ValidatedDynamicIndexDefinition =
-        VectorIndexDefinition::new_node("Document", "embedding", 3, VectorDistanceMetric::Cosine)
-            .unwrap()
-            .try_into()
-            .unwrap();
-    let ValidatedDynamicIndexDefinition::Vector(definition) = definition else {
-        unreachable!("vector definition validates as vector")
-    };
-    definition
-}
+use crate::search::vector::{distance, Item, VectorIndexConfig, VectorIndexMetadata};
 
 fn legacy_metadata_bytes(
     definition: &ValidatedVectorIndexDefinition,

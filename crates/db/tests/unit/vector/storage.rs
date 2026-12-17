@@ -28,7 +28,7 @@ use crate::search::vector::{
     distance, encode_item, Item, VectorDimension, VectorDistanceMetric, VectorIndexConfig,
 };
 
-fn legacy_definition() -> ValidatedVectorIndexDefinition {
+pub(super) fn legacy_definition() -> ValidatedVectorIndexDefinition {
     let definition: ValidatedDynamicIndexDefinition =
         VectorIndexDefinition::new_node("Document", "embedding", 3, VectorDistanceMetric::Cosine)
             .unwrap()
