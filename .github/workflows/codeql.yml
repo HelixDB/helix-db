@@ -44,16 +44,17 @@ jobs:
         run: |
           set -euo pipefail
           # Fail closed: Rust is analyzed unless the PR's complete file list
-          # (old and new names of renames) has no Rust input. grep reads all
-          # input (no -q): under pipefail, an early grep -q exit would SIGPIPE
-          # tr and flip a match into "no Rust".
+          # (old and new names of renames) has no Rust input: nothing under a
+          # Rust directory, no Cargo/toolchain file, and no .rs file anywhere.
+          # grep reads all input (no -q): under pipefail, an early grep -q
+          # exit would SIGPIPE tr and flip a match into "no Rust".
           rust=true
           if [[ "$EVENT_NAME" == pull_request ]] \
             && files=$(gh api --paginate "repos/$REPOSITORY/pulls/$PULL_REQUEST/files" \
               --jq '.[] | [.filename, .previous_filename // ""] | @tsv') \
             && [[ "$(grep -c . <<<"$files")" == "$CHANGED_FILES" ]] \
             && ! tr '\t' '\n' <<<"$files" | grep -E \
-              '^(crates|bindings|sdks/rust|tools)/|^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.github/workflows/codeql\.yml)$' \
+              '^(crates|bindings|sdks/rust|tools)/|^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.github/workflows/codeql\.yml)$|\.rs$' \
               >/dev/null; then
             rust=false
           fi
