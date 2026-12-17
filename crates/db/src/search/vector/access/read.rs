@@ -14,9 +14,9 @@ use slatedb::DbReadOps;
 use crate::error::HelixDbError;
 use crate::search::vector::cache::registry::{VectorCacheReadGuard, VectorCacheRegistry};
 use crate::search::vector::{
-    Distance, ProvenVectorMetadata, RestrictedVectorCandidates, SearchParams, SearchResult,
-    SimHasherRegistry, ValidatedVectorGenerationHandle, VectorGenerationValidationError,
-    VectorIndex,
+    Distance, RestrictedVectorCandidates, SearchParams, SearchResult, SimHasherRegistry,
+    ValidatedVectorGenerationHandle, VectorGenerationValidationError, VectorIndex,
+    VectorMetadataOpen,
 };
 
 /// Storage visibility evidence available to a vector read factory.
@@ -28,14 +28,15 @@ pub(crate) enum VectorReadVisibility {
     Unavailable,
 }
 
-/// Vector search façade bound to one physical identity and cache read guard.
-pub(crate) struct ValidatedVectorReadIndex<D: Distance> {
+/// Vector search façade bound to one physical generation and cache read guard.
+pub(crate) struct ValidatedVectorReadIndex<'g, D: Distance> {
+    generation: &'g ValidatedVectorGenerationHandle,
     index: VectorIndex<D>,
     /// Retains active-reader ownership for the lifetime of the bound facade.
     _cache_read_guard: Option<VectorCacheReadGuard>,
 }
 
-impl<D: Distance> ValidatedVectorReadIndex<D> {
+impl<'g, D: Distance> ValidatedVectorReadIndex<'g, D> {
     /// Constructs a managed reader from one validated descriptor handle.
     ///
     /// A ready resident snapshot is attached when its full identity matches
@@ -44,7 +45,7 @@ impl<D: Distance> ValidatedVectorReadIndex<D> {
     /// entries are safe storage fallbacks. The retained guard fences cache
     /// retirement until this façade is dropped.
     pub(crate) fn managed(
-        handle: &ValidatedVectorGenerationHandle,
+        handle: &'g ValidatedVectorGenerationHandle,
         registry: &VectorCacheRegistry,
         simhasher_registry: Arc<SimHasherRegistry>,
         visibility: VectorReadVisibility,
@@ -64,6 +65,7 @@ impl<D: Distance> ValidatedVectorReadIndex<D> {
             )?;
         }
         Ok(Self {
+            generation: handle,
             index,
             _cache_read_guard: cache_read_guard,
         })
@@ -79,36 +81,48 @@ impl<D: Distance> ValidatedVectorReadIndex<D> {
         self
     }
 
-    /// Runs HNSW search while retaining any exact-generation cache guard.
+    /// Opens the generation's metadata row through `read` and returns its `k`
+    /// nearest vectors, only among `candidates` when given.
     ///
-    /// `metadata` is this generation's metadata row as opened through `read`;
-    /// the search runs against it and does not read the row again.
+    /// The metadata row is read once. It is proven against the generation's
+    /// descriptor before the result count is checked or any vector row is
+    /// read, and the search then runs against that same row. A missing row
+    /// or a row of another contract is an invariant violation: the caller
+    /// resolved this generation from an Active record that owns it.
     pub(crate) async fn search(
         &self,
         read: &(impl DbReadOps + Send + Sync),
-        metadata: &ProvenVectorMetadata,
         query: &[f32],
-        params: &SearchParams,
+        k: usize,
+        candidates: Option<&RestrictedVectorCandidates>,
     ) -> Result<Vec<SearchResult>, HelixDbError> {
-        self.index
-            .search_proven(read, metadata, query, params)
-            .await
-    }
-
-    /// Ranks only IDs produced by an upstream graph traversal.
-    ///
-    /// `metadata` is this generation's metadata row as opened through `read`.
-    pub(crate) async fn search_restricted(
-        &self,
-        read: &(impl DbReadOps + Send + Sync),
-        metadata: &ProvenVectorMetadata,
-        query: &[f32],
-        params: &SearchParams,
-        candidates: &RestrictedVectorCandidates,
-    ) -> Result<Vec<SearchResult>, HelixDbError> {
-        self.index
-            .search_restricted_proven(read, metadata, query, params, candidates)
-            .await
+        let metadata = match self.generation.open(read).await? {
+            VectorMetadataOpen::Proven(metadata) => metadata,
+            VectorMetadataOpen::Missing => {
+                return Err(HelixDbError::InvariantViolation(
+                    "managed vector ownership references missing physical metadata".to_string(),
+                ));
+            }
+            VectorMetadataOpen::AnotherContract { .. } => {
+                return Err(HelixDbError::InvariantViolation(
+                    "managed vector descriptor and physical metadata contract mismatch".to_string(),
+                ));
+            }
+        };
+        let params = SearchParams::new(k)
+            .map_err(|error| HelixDbError::InvalidVectorConfig(error.into()))?;
+        match candidates {
+            Some(candidates) => {
+                self.index
+                    .search_restricted_proven(read, &metadata, query, &params, candidates)
+                    .await
+            }
+            None => {
+                self.index
+                    .search_proven(read, &metadata, query, &params)
+                    .await
+            }
+        }
     }
 
     #[cfg(test)]
