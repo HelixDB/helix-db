@@ -93,11 +93,7 @@ jobs:
           file: Dockerfile
           platforms: linux/${{ matrix.architecture }}
           tags: ${{ env.HELIX_IMAGE_REF }}
-          # PR images skip the shipped profile's thin LTO to build faster;
-          # pushes to main and releases build the `dist` binary they ship.
-          build-args: |
-            HELIX_BUILD_COMMIT=${{ github.sha }}
-            HELIX_CARGO_PROFILE=${{ github.event_name == 'pull_request' && 'release' || 'dist' }}
+          build-args: HELIX_BUILD_COMMIT=${{ github.sha }}
           load: true
           push: false
           provenance: false
