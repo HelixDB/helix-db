@@ -64,7 +64,7 @@ enum VectorSearchTarget {
     NoPartition,
     /// The selected tenant partition has no physical namespace yet; only its
     /// pending vectors can match.
-    PendingOnly(TextPartition),
+    PendingOnly(VectorTenantPartition),
     /// The physical generation that holds the partition's published rows.
     Generation {
         physical: ValidatedVectorGenerationHandle,
@@ -228,7 +228,7 @@ impl<'db> ExecutionContext<'db> {
         } = *request;
         let (partition, physical) = match target {
             VectorSearchTarget::NoPartition => return Ok(Vec::new()),
-            VectorSearchTarget::PendingOnly(partition) => (partition, None),
+            VectorSearchTarget::PendingOnly(partition) => (partition.as_partition(), None),
             VectorSearchTarget::Generation {
                 physical,
                 partition,
@@ -381,11 +381,10 @@ async fn resolve_target<D: Distance>(
                 &partition,
             )
             .await?;
-            let partition = partition.as_partition().clone();
             let Some(physical_index_id) = mapped else {
                 return Ok(VectorSearchTarget::PendingOnly(partition));
             };
-            (physical_index_id, partition)
+            (physical_index_id, partition.as_partition().clone())
         }
         (VectorPhysicalLayout::Partitioned, RequestedVectorPartition::Absent) => {
             return Ok(VectorSearchTarget::NoPartition);
@@ -763,7 +762,7 @@ mod tests {
         assert!(matches!(
             unmapped,
             VectorSearchTarget::PendingOnly(partition)
-                if partition == TextPartition::try_tenant_value(
+                if partition == VectorTenantPartition::try_new(
                     encode_index_partition_value(&missing)
                 )
                 .unwrap()
@@ -1180,7 +1179,9 @@ mod tests {
         for (target, pending_ids) in [
             (VectorSearchTarget::NoPartition, Vec::new()),
             (
-                VectorSearchTarget::PendingOnly(tenant_partition()),
+                VectorSearchTarget::PendingOnly(
+                    VectorTenantPartition::try_from_partition(tenant_partition()).unwrap(),
+                ),
                 vec![11, 22, 33, 44, 55],
             ),
         ] {
