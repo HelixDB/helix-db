@@ -7458,6 +7458,127 @@ mod tests {
         db.close().await.unwrap();
     }
 
+    /// The writer refreshes its vector memory stores on its poll interval:
+    /// a generation activated after open is hydrated without a manual
+    /// refresh, and `close()` stops the loop.
+    #[tokio::test]
+    async fn writer_refreshes_vector_memory_on_its_interval() {
+        use bytes::Bytes;
+        use slatedb::IsolationLevel;
+
+        use crate::encoding::v2::keys::indexes::vector::{VectorKey, VectorUpperVectorKey};
+        use crate::encoding::v2::keys::ScopedKey;
+        use crate::encoding::v2::keys::{DataKey, DataKeyKind};
+        use crate::encoding::v2::values::encode_index_record;
+
+        let config = DbConfig::new();
+        let config = config.clone().with_cache(
+            config.cache().clone().with_vector_memory(
+                config::VectorMemorySettings::try_new(
+                    config::VectorMemoryBudget::bounded(64 * 1024 * 1024).unwrap(),
+                    1,
+                )
+                .unwrap(),
+            ),
+        );
+        let db = HelixDB::open_with_object_store_and_config(
+            "writer-vector-refresh-interval",
+            Arc::new(InMemory::new()),
+            config,
+        )
+        .await
+        .expect("writer opens");
+        db.wait_for_startup_cache_warm().await;
+
+        let scope = DataScope::LegacyUnscoped;
+        let definition = ValidatedDynamicIndexDefinition::try_from(
+            config::VectorIndexDefinition::new_node(
+                "Document",
+                "embedding",
+                3,
+                search::vector::VectorDistanceMetric::Euclidean,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let ValidatedDynamicIndexDefinition::Vector(vector) = &definition else {
+            unreachable!("the fixture constructs a vector definition")
+        };
+        let descriptor = index_lifecycle::VectorGenerationDescriptor::for_definition(vector);
+        let physical_index_id = index_lifecycle::VectorPhysicalIndexId::new(708).unwrap();
+        let record = index_lifecycle::IndexRecordV2::building(
+            index_lifecycle::IndexId::new(71).unwrap(),
+            definition,
+            index_lifecycle::IndexRevision::initial(),
+            index_lifecycle::PhysicalGeneration::Vector {
+                generation: index_lifecycle::IndexGenerationId::initial(),
+                layout: index_lifecycle::VectorPhysicalLayout::Unpartitioned { physical_index_id },
+                descriptor,
+            },
+            index_lifecycle::IndexOperationId::new_v4(),
+        )
+        .unwrap()
+        .transition(index_lifecycle::IndexStateTransition::Activate)
+        .unwrap();
+        let active = index_lifecycle::ActiveIndexHandle::try_from_record(scope, &record).unwrap();
+        let generation = search::vector::ValidatedVectorGenerationHandle::try_from_active_current(
+            &active,
+            physical_index_id,
+        )
+        .unwrap();
+        let HelixStorage::Writer(writer) = db.storage() else {
+            unreachable!("the fixture opens writer storage")
+        };
+        let transaction = writer.db().begin(IsolationLevel::Snapshot).unwrap();
+        transaction
+            .put(
+                crate::encoding::v2::keys::ManagedIndexKey::Data {
+                    scope,
+                    kind: ScopedKey::index_record(record.identity().clone()),
+                }
+                .to_bytes(),
+                encode_index_record(&record),
+            )
+            .unwrap();
+        transaction
+            .put(
+                DataKey::Data {
+                    scope,
+                    kind: DataKeyKind::Vector(VectorKey::UpperVector(VectorUpperVectorKey::new(
+                        physical_index_id.get(),
+                        7,
+                    ))),
+                }
+                .to_bytes(),
+                Bytes::from_static(b"interval"),
+            )
+            .unwrap();
+        // Published like a real activation, under the scope's exclusive
+        // lifecycle permit, so the refresh's catalog load observes it.
+        let publication = db.inner.index_scope_gates.lifecycle_permit(scope).await;
+        transaction.commit().await.unwrap();
+        drop(publication);
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let guard = loop {
+            let Ok(guard) = db.vector_cache_registry().resident_guard_for(&generation) else {
+                assert!(
+                    Instant::now() < deadline,
+                    "the writer's refresh loop never hydrated the generation"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            break guard;
+        };
+        assert_eq!(
+            guard.store().get_upper_vector(7).as_deref(),
+            Some(b"interval".as_slice())
+        );
+        drop(guard);
+        db.close().await.unwrap();
+    }
+
     /// A planning load from older canonical rows never replaces a newer
     /// cached load, but still serves the request that made it.
     #[test]

@@ -1105,3 +1105,158 @@ async fn vector_search_answers_only_from_an_active_canonical_record() {
         );
     }
 }
+
+/// A vector search reads through the view its request owns. A context
+/// without a view reads the writer or reader handle directly (test builds
+/// only), and with strict request views it fails closed before reading the
+/// canonical record. A read view attaches a cached store published at its
+/// exact sequence. A write request reads its own transaction, rows it has not
+/// committed included, and never the cache.
+#[tokio::test]
+async fn vector_search_reads_through_the_view_its_request_owns() {
+    let definition = config::VectorIndexDefinition::new_node(
+        "CanonicalDoc",
+        "embedding",
+        2,
+        search::vector::VectorDistanceMetric::Cosine,
+    )
+    .unwrap();
+    let scope = crate::encoding::v2::keys::scope::DataScope::LegacyUnscoped;
+    let token = crate::ProcessLocalDatabaseToken::new("access-vector-request-views").unwrap();
+    let db = HelixDB::open_with_process_local_token_for_tests(token.clone())
+        .await
+        .unwrap();
+    let generation =
+        seed_vector_index::<search::vector::distance::Cosine>(&db, &definition, &[]).await;
+    let index = search::vector::VectorIndex::<search::vector::distance::Cosine>::from_generation(
+        &generation,
+        Arc::default(),
+    );
+    // Entity 7 sits on layer 1, so a search reads its upper-layer vector.
+    let transaction = db
+        .inner_db()
+        .begin(slatedb::IsolationLevel::Snapshot)
+        .unwrap();
+    search::vector::test_support::upsert(
+        &index,
+        &search::vector::MeasuredVectorTransaction::new(&transaction),
+        7,
+        &[1.0, 0.0],
+        Some(1),
+    )
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    db.refresh_runtime_catalog(scope).await.unwrap();
+    let new_context = |db| {
+        crate::execution::interpreter::ExecutionContext::new(db, context::ParamBindings::default())
+    };
+
+    let direct = new_context(&db);
+    for candidates in [
+        None,
+        Some(&search::vector::RestrictedVectorCandidates::from_ids([7]).unwrap()),
+    ] {
+        assert_eq!(
+            search_canonical_doc(&direct, &[1.0, 0.0], 1, candidates)
+                .await
+                .unwrap(),
+            vec![7]
+        );
+    }
+    {
+        let _strict = crate::execution::interpreter::StrictRequestViews::hold();
+        let result = search_canonical_doc(&direct, &[1.0, 0.0], 1, None).await;
+        assert!(
+            matches!(
+                &result,
+                Err(crate::error::HelixDbError::InvariantViolation(message))
+                    if message == "vector generation resolution escaped its request read view"
+            ),
+            "{result:?}"
+        );
+    }
+
+    let mut write = new_context(&db);
+    write.enable_request_write_scope().await.unwrap();
+    search::vector::test_support::upsert(
+        &index,
+        &search::vector::MeasuredVectorTransaction::new(&write.active_write_tx().unwrap().txn),
+        8,
+        &[0.0, 1.0],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        search_canonical_doc(&write, &[0.0, 1.0], 1, None)
+            .await
+            .unwrap(),
+        vec![8]
+    );
+    write.abort_request_write_scope();
+
+    // A store cached at the current sequence whose row for entity 7 cannot
+    // be read.
+    let snapshot = db.inner_db().snapshot().unwrap();
+    let mut store = search::vector::VectorMemoryStoreBuilder::new(
+        scope,
+        generation.physical_index_id(),
+        snapshot.seq(),
+    );
+    store.insert_upper_vector(7, bytes::Bytes::from_static(b"invalid cached vector row"));
+    assert!(
+        db.vector_cache_registry()
+            .publish_hydrated(&generation, store.build())
+            .await
+    );
+    drop(snapshot);
+    let mut read = new_context(&db);
+    read.enable_request_read_view().await.unwrap();
+    let result = search_canonical_doc(&read, &[1.0, 0.0], 1, None).await;
+    assert!(
+        matches!(
+            &result,
+            Err(crate::error::HelixDbError::InvalidVectorItem(_))
+        ),
+        "{result:?}"
+    );
+    drop(read);
+    let mut write = new_context(&db);
+    write.enable_request_write_scope().await.unwrap();
+    assert_eq!(
+        search_canonical_doc(&write, &[1.0, 0.0], 1, None)
+            .await
+            .unwrap(),
+        vec![7]
+    );
+    write.abort_request_write_scope();
+    assert_eq!(
+        search_canonical_doc(&new_context(&db), &[1.0, 0.0], 1, None)
+            .await
+            .unwrap(),
+        vec![7]
+    );
+
+    db.inner_db().flush().await.unwrap();
+    let reader = HelixDB::open_reader(crate::HelixDbSource::InMemoryToken { token })
+        .await
+        .unwrap();
+    assert_eq!(
+        search_canonical_doc(&new_context(&reader), &[1.0, 0.0], 1, None)
+            .await
+            .unwrap(),
+        vec![7]
+    );
+    let mut reader_view = new_context(&reader);
+    reader_view.enable_request_read_view().await.unwrap();
+    assert_eq!(
+        search_canonical_doc(&reader_view, &[1.0, 0.0], 1, None)
+            .await
+            .unwrap(),
+        vec![7]
+    );
+    drop(reader_view);
+    reader.close().await.unwrap();
+    db.close().await.unwrap();
+}
