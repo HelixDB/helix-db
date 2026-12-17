@@ -12,6 +12,7 @@ use slatedb::{DbReadOps, DbTransaction};
 use crate::error::{HelixDbError, Result};
 use crate::query_resources;
 
+pub(crate) mod applied;
 mod call;
 pub(crate) mod merges;
 mod read_tracking;

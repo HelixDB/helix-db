@@ -74,9 +74,10 @@ use crate::index_lifecycle::{
     IndexStateV2,
 };
 use crate::search::vector::{self, SimHasherRegistry, VectorCacheRegistry};
+use crate::transaction::applied;
 
 use super::backlog::{Admission, IndexOperationBacklog};
-use super::shared::{self, QueueChanges};
+use super::shared::QueueChanges;
 use super::storage::{QueueStore, StagedAcknowledgement, StoredQueue};
 use super::{OutputBudget, QueueTarget};
 
@@ -1091,7 +1092,7 @@ impl QueuePublisher {
             &discarded,
         )?;
         let queue = self.store.shared().begin_commit(changes);
-        match shared::commit_recorded(transaction, queue).await {
+        match applied::commit(transaction, queue).await {
             Ok(_) => {}
             // A definite conflict committed nothing.
             Err(error) if error.kind() == slatedb::ErrorKind::Transaction => {
@@ -1395,14 +1396,10 @@ impl QueuePublisher {
         let pending_cache = cache_effects
             .iter()
             .filter_map(|write| self.vector.cache_registry.prepare_commit(write))
-            .collect::<Vec<_>>();
+            .collect::<vector::VectorCacheFences>();
         let fenced = !pending_cache.is_empty();
         let queue = self.store.shared().begin_commit(changes);
-        let committed = match vector::commit_fenced(transaction, pending_cache, move |applied| {
-            shared::record_applied(queue, applied)
-        })
-        .await
-        {
+        let committed = match applied::commit(transaction, (pending_cache, queue)).await {
             Ok(committed) => {
                 self.metrics.drained_queue_deletes.fetch_add(
                     u64::from(staged == StagedAcknowledgement::QueueDelete),
@@ -2193,7 +2190,7 @@ impl QueuePublisher {
             }
         }
         let queue = self.store.shared().begin_commit(changes);
-        match shared::commit_recorded(transaction, queue).await {
+        match applied::commit(transaction, queue).await {
             Ok(_) => {}
             // A definite conflict committed nothing.
             Err(error) if error.kind() == slatedb::ErrorKind::Transaction => {

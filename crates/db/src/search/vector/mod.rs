@@ -134,7 +134,7 @@ pub use benchmarks::{
 pub use cache::benchmark::{
     VectorMemoryBenchmarkFixture, VectorMemoryBenchmarkShape, VectorMemoryBenchmarkStore,
 };
-pub(crate) use cache::commit::{commit_fenced, VectorCacheWriteSet};
+pub(crate) use cache::commit::{VectorCacheFences, VectorCacheWriteSet};
 pub(crate) use cache::hydration::{
     hydrate_targets, VectorCacheHydrationBudget, VectorCacheHydrationOutcome,
     VectorCacheSnapshotSource,

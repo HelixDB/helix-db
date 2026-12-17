@@ -1162,7 +1162,7 @@ async fn enqueue_recorded(
             operations,
         )
         .unwrap();
-    commit_recorded(transaction, store.shared().begin_commit(changes))
+    applied::commit(transaction, store.shared().begin_commit(changes))
         .await
         .unwrap()
         .unwrap()
@@ -1607,7 +1607,7 @@ async fn real_commits_resolve_their_queue_changes_by_outcome() {
     // Applied: recorded at its sequence.
     let applied = begin().await;
     applied.put(b"a", b"value").unwrap();
-    let handle = commit_recorded(
+    let handle = applied::commit(
         applied,
         shared.begin_commit(enqueue(target(), &[operation(1, 1, 4)])),
     )
@@ -1623,7 +1623,7 @@ async fn real_commits_resolve_their_queue_changes_by_outcome() {
     loser.get(b"b").await.unwrap();
     loser.put(b"b", b"loser").unwrap();
     db.put(b"b", b"winner").await.unwrap();
-    let error = commit_recorded(
+    let error = applied::commit(
         loser,
         shared.begin_commit(enqueue(target(), &[operation(2, 2, 4)])),
     )
@@ -1638,7 +1638,7 @@ async fn real_commits_resolve_their_queue_changes_by_outcome() {
     let pending = begin().await;
     pending.put(b"c", b"value").unwrap();
     db.close().await.unwrap();
-    let error = commit_recorded(
+    let error = applied::commit(
         pending,
         shared.begin_commit(enqueue(target(), &[operation(3, 3, 4)])),
     )
@@ -1651,8 +1651,8 @@ async fn real_commits_resolve_their_queue_changes_by_outcome() {
     ));
 }
 
-#[test]
-fn every_error_but_a_conflict_leaves_the_outcome_unknown() {
+#[tokio::test]
+async fn every_error_but_a_conflict_leaves_the_outcome_unknown() {
     for (error, unknown) in [
         (slatedb::Error::transaction("conflict".to_string()), false),
         (slatedb::Error::internal("lost".to_string()), true),
@@ -1660,10 +1660,11 @@ fn every_error_but_a_conflict_leaves_the_outcome_unknown() {
     ] {
         let shared = Arc::new(SharedQueues::default());
         build(&shared, target(), 1, &[]);
-        record_applied(
+        applied::Participant::resolve(
             shared.begin_commit(enqueue(target(), &[operation(1, 1, 4)])),
-            &Err(error),
-        );
+            applied::ApplyOutcome::of(&Err(error)),
+        )
+        .await;
         assert_eq!(
             matches!(plan_now(&shared, target(), 1), Plan::Fallback),
             unknown
@@ -1692,7 +1693,7 @@ async fn a_queue_commit_records_once_applied_and_returns_once_durable() {
         .unwrap();
     transaction.put(b"a", b"value").unwrap();
     gate.hold();
-    let mut commit = Box::pin(commit_recorded(
+    let mut commit = Box::pin(applied::commit(
         transaction,
         shared.begin_commit(enqueue(target(), &[operation(1, 1, 4)])),
     ));
@@ -1752,7 +1753,7 @@ async fn an_empty_queue_commit_applies_nothing_and_aborts_its_changes() {
     let transaction = db
         .begin(slatedb::IsolationLevel::SerializableSnapshot)
         .unwrap();
-    assert!(commit_recorded(
+    assert!(applied::commit(
         transaction,
         shared.begin_commit(enqueue(target(), &[operation(1, 1, 4)])),
     )

@@ -957,7 +957,7 @@ async fn an_enqueue_racing_a_draining_delete_is_never_hidden_and_nothing_removed
     ));
     assert_eq!(drained_deletes(&db), 2);
     let mut between = read_context(&db).await;
-    crate::index_lifecycle::queue::shared::commit_recorded(
+    crate::transaction::applied::commit(
         producer,
         db.index_queue_store().shared().begin_commit(changes),
     )

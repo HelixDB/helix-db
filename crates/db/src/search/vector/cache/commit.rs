@@ -3,9 +3,9 @@
 //! [`VectorCacheWriteSet`] groups the one post-commit cache effect for each
 //! complete validated generation identity. Ordinary writes track dirty rows;
 //! physical partition reclamation replaces that effect with exact retirement.
-//! The set itself performs no shared-cache mutation. [`commit_fenced`] commits
-//! storage and resolves the dirty-row fences from the storage outcome, while
-//! abort drops the set.
+//! The set itself performs no shared-cache mutation. A commit's
+//! [`VectorCacheFences`] resolve the dirty-row fences from the storage
+//! outcome, while abort drops the set.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,71 +17,62 @@ use super::store::VectorMemoryDirtyRows;
 use crate::encoding::v2::keys::indexes::vector::VectorKey;
 use crate::error::HelixDbError;
 use crate::search::vector::{PlannedVectorMutation, ValidatedVectorGenerationHandle};
+use crate::transaction::applied;
 
-/// Commits one storage transaction and resolves its vector cache fences.
+/// The vector cache fences one storage commit holds, resolved from its apply
+/// outcome by [`crate::transaction::applied::commit`].
 ///
 /// SlateDB applies a batch it has accepted even when the caller drops the
-/// commit future, so a commit carrying fences runs on a detached task that
-/// keeps them pending until the storage outcome is known. A definite pre-apply
-/// rejection (a transaction conflict or an empty batch) releases them
-/// unchanged; every other outcome, including an error returned after the batch
-/// may have been applied, evicts their dirty rows. Commits without fences run
-/// inline.
+/// commit future, so a commit carrying fences resolves them on a detached
+/// task that keeps them pending until the storage outcome is known. A
+/// definite pre-apply rejection (a transaction conflict or an empty batch)
+/// releases them unchanged; every other outcome, including an error returned
+/// after the batch may have been applied, evicts their dirty rows. Commits
+/// without fences resolve inline.
 ///
 /// The fences resolve as soon as the batch is applied and visible, before its
 /// WAL upload is durable: request snapshots read the memtable, so holding the
 /// fence through the flush would only detach the store from every newer
-/// snapshot for that long. The caller still returns only once the write is
-/// durable, and a durability failure after the fences resolved is reported
-/// like any other post-apply error, whose rows were already evicted.
-///
-/// `on_applied` sees the apply outcome right after the fences resolve and
-/// before the durability wait, on the same task, so the publisher records its
-/// acknowledgement in its shared search views at the moment snapshots can see
-/// it. A commit without fences runs it inline; dropping that commit
-/// future drops it unrun.
-pub(crate) async fn commit_fenced(
-    transaction: slatedb::DbTransaction,
-    fences: Vec<VectorCachePendingCommit>,
-    on_applied: impl FnOnce(&Result<Option<slatedb::WriteHandle>, slatedb::Error>) + Send + 'static,
-) -> Result<Option<slatedb::WriteHandle>, slatedb::Error> {
-    let fenced = !fences.is_empty();
-    let commit = async move {
-        let applied = transaction
-            .commit_with_options(&slatedb::config::WriteOptions {
-                await_durable: false,
-                ..slatedb::config::WriteOptions::default()
-            })
-            .await;
-        let outcome = match &applied {
-            Ok(Some(_)) => VectorCacheCommitOutcome::MaybeApplied,
-            Ok(None) => VectorCacheCommitOutcome::Rejected,
-            Err(error) if error.kind() == slatedb::ErrorKind::Transaction => {
-                VectorCacheCommitOutcome::Rejected
+/// snapshot for that long. A durability failure after the fences resolved is
+/// reported like any other post-apply error, whose rows were already evicted.
+/// A participant paired after the fences resolves after them, on the same
+/// task, so the publisher records its acknowledgement in its shared search
+/// views once the cache can no longer serve the rows it replaced.
+#[derive(Default)]
+pub(crate) struct VectorCacheFences(Vec<VectorCachePendingCommit>);
+
+impl VectorCacheFences {
+    /// Whether this commit holds no fence.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl FromIterator<VectorCachePendingCommit> for VectorCacheFences {
+    fn from_iter<I: IntoIterator<Item = VectorCachePendingCommit>>(fences: I) -> Self {
+        Self(fences.into_iter().collect())
+    }
+}
+
+impl applied::Participant for VectorCacheFences {
+    fn settling(&self) -> applied::Settling {
+        if self.0.is_empty() {
+            applied::Settling::Inline
+        } else {
+            applied::Settling::Detached
+        }
+    }
+
+    async fn resolve(self, outcome: applied::ApplyOutcome) {
+        let outcome = match outcome {
+            applied::ApplyOutcome::Rejected => VectorCacheCommitOutcome::Rejected,
+            applied::ApplyOutcome::Applied(_) | applied::ApplyOutcome::Uncertain => {
+                VectorCacheCommitOutcome::MaybeApplied
             }
-            Err(_) => VectorCacheCommitOutcome::MaybeApplied,
         };
-        for fence in fences {
+        for fence in self.0 {
             fence.resolve(outcome).await;
         }
-        on_applied(&applied);
-        let Ok(Some(handle)) = applied else {
-            return applied;
-        };
-        handle.await_durable().await.map(|()| Some(handle))
-    };
-    if !fenced {
-        return commit.await;
-    }
-    let commit = tokio::spawn(commit);
-    match commit.await {
-        Ok(committed) => committed,
-        Err(error) => match error.try_into_panic() {
-            Ok(panic) => std::panic::resume_unwind(panic),
-            Err(error) => Err(slatedb::Error::internal(format!(
-                "vector cache commit task stopped before resolving its fences: {error}"
-            ))),
-        },
     }
 }
 
@@ -274,7 +265,9 @@ mod tests {
     use slatedb::{DbTransaction, IsolationLevel};
 
     use super::super::registry::{VectorCacheRegistry, VectorCacheRole};
-    use super::super::store::{VectorMemoryStore, VectorMemoryStoreBuilder};
+    use super::super::store::{
+        VectorMemoryPendingDirtyRows, VectorMemoryStore, VectorMemoryStoreBuilder,
+    };
     use super::*;
     use crate::encoding::keys::scope::DataScope;
     use crate::search::vector::distance::Cosine;
@@ -501,7 +494,7 @@ mod tests {
             .put(b"inline-key", Bytes::from_static(b"value"))
             .unwrap();
 
-        assert!(commit_fenced(transaction, Vec::new(), |_| {})
+        assert!(applied::commit(transaction, VectorCacheFences::default())
             .await
             .unwrap()
             .is_some());
@@ -514,7 +507,7 @@ mod tests {
         let writer = FencedWriter::open("fenced-commit-durable").await;
         let (transaction, fences) = writer.fenced_transaction().await;
         writer.gate.hold();
-        let mut commit = Box::pin(commit_fenced(transaction, fences, |_| {}));
+        let mut commit = Box::pin(applied::commit(transaction, VectorCacheFences(fences)));
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 tokio::select! {
@@ -556,7 +549,7 @@ mod tests {
         let writer = FencedWriter::open("fenced-commit-cancelled").await;
         let (transaction, fences) = writer.fenced_transaction().await;
         writer.gate.hold();
-        let mut commit = Box::pin(commit_fenced(transaction, fences, |_| {}));
+        let mut commit = Box::pin(applied::commit(transaction, VectorCacheFences(fences)));
         assert!(futures::poll!(commit.as_mut()).is_pending());
         drop(commit);
 
@@ -586,7 +579,7 @@ mod tests {
         let (transaction, fences) = writer.fenced_transaction().await;
         writer.gate.fail();
 
-        let error = commit_fenced(transaction, fences, |_| {})
+        let error = applied::commit(transaction, VectorCacheFences(fences))
             .await
             .unwrap_err();
 
@@ -613,7 +606,7 @@ mod tests {
             .await
             .unwrap();
 
-        let error = commit_fenced(transaction, fences, |_| {})
+        let error = applied::commit(transaction, VectorCacheFences(fences))
             .await
             .unwrap_err();
 
@@ -637,14 +630,29 @@ mod tests {
     /// counted an unresolved commit, then the applied sequence, if any.
     type Observed = Arc<Mutex<Option<(bool, Option<u64>)>>>;
 
+    /// An apply participant that records what it saw into its slot.
+    struct Observer {
+        fence: Arc<VectorMemoryPendingDirtyRows>,
+        slot: Observed,
+    }
+
+    impl applied::Participant for Observer {
+        fn settling(&self) -> applied::Settling {
+            applied::Settling::Inline
+        }
+
+        async fn resolve(self, outcome: applied::ApplyOutcome) {
+            let sequence = match outcome {
+                applied::ApplyOutcome::Applied(sequence) => Some(sequence),
+                applied::ApplyOutcome::Rejected | applied::ApplyOutcome::Uncertain => None,
+            };
+            *self.slot.lock() = Some((self.fence.has_pending_commits(), sequence));
+        }
+    }
+
     impl FencedWriter {
         /// An apply observer recording what it saw into the returned slot.
-        fn observer(
-            &self,
-        ) -> (
-            Observed,
-            impl FnOnce(&Result<Option<slatedb::WriteHandle>, slatedb::Error>) + Send + 'static,
-        ) {
+        fn observer(&self) -> (Observed, Observer) {
             let observed = Observed::default();
             let fence = Arc::clone(
                 self.registry
@@ -653,13 +661,7 @@ mod tests {
                     .pending_dirty(),
             );
             let slot = Arc::clone(&observed);
-            (observed, move |applied| {
-                let sequence = match applied {
-                    Ok(Some(handle)) => Some(handle.seqnum()),
-                    Ok(None) | Err(_) => None,
-                };
-                *slot.lock() = Some((fence.has_pending_commits(), sequence));
-            })
+            (observed, Observer { fence, slot })
         }
     }
 
@@ -671,7 +673,10 @@ mod tests {
         let (transaction, fences) = writer.fenced_transaction().await;
         let (observed, observer) = writer.observer();
         writer.gate.hold();
-        let mut commit = Box::pin(commit_fenced(transaction, fences, observer));
+        let mut commit = Box::pin(applied::commit(
+            transaction,
+            (VectorCacheFences(fences), observer),
+        ));
         let seen = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 tokio::select! {
@@ -711,7 +716,10 @@ mod tests {
         let (transaction, fences) = writer.fenced_transaction().await;
         let (observed, observer) = writer.observer();
         writer.gate.hold();
-        let mut commit = Box::pin(commit_fenced(transaction, fences, observer));
+        let mut commit = Box::pin(applied::commit(
+            transaction,
+            (VectorCacheFences(fences), observer),
+        ));
         assert!(futures::poll!(commit.as_mut()).is_pending());
         drop(commit);
 
@@ -747,10 +755,12 @@ mod tests {
         let transaction = writer.db.begin(IsolationLevel::Snapshot).unwrap();
         let (observed, observer) = writer.observer();
 
-        assert!(commit_fenced(transaction, fences, observer)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            applied::commit(transaction, (VectorCacheFences(fences), observer))
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         assert_eq!(*observed.lock(), Some((false, None)));
         assert!(writer.resident.get_upper_vector(7).is_some());
@@ -776,7 +786,7 @@ mod tests {
             .unwrap();
         let (observed, observer) = writer.observer();
 
-        let error = commit_fenced(transaction, fences, observer)
+        let error = applied::commit(transaction, (VectorCacheFences(fences), observer))
             .await
             .unwrap_err();
 
