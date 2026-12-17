@@ -508,6 +508,20 @@ async fn concurrent_create(store: &dyn ObjectStore, dir: &Path) -> Verdict {
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
+    let stored = read(store, &path).await?;
+    // A client retry of a winning put whose response was lost reports
+    // AlreadyExists for its own write, so no writer saw Ok. The stored bytes
+    // still name exactly one writer, which is the property that matters.
+    let retried_winner = std::str::from_utf8(&stored)
+        .ok()
+        .and_then(|stored| stored.parse::<usize>().ok())
+        .filter(|writer| winners.is_empty() && *writer < CONCURRENT_CREATES);
+    if let Some(writer) = retried_winner {
+        return Ok(format!(
+            "no racing create-only put reported success, but the stored object is writer \
+             {writer}'s: a client retry masked its win"
+        ));
+    }
     let [winner] = winners[..] else {
         return Err(format!(
             "{} of {CONCURRENT_CREATES} racing create-only puts on one key succeeded; exactly one \
@@ -515,7 +529,6 @@ async fn concurrent_create(store: &dyn ObjectStore, dir: &Path) -> Verdict {
             winners.len()
         ));
     };
-    let stored = read(store, &path).await?;
     if stored != winner.to_string() {
         return Err(format!(
             "racing put {winner} won but the stored object is {stored:?}"

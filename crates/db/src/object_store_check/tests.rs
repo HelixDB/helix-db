@@ -38,6 +38,9 @@ enum Fault {
     DeleteFails,
     /// Every delete reports NotFound, as when another replica swept first.
     DeleteNotFound,
+    /// The racing creates' winning response is lost and the client's retry
+    /// gets AlreadyExists for its own write.
+    LostRaceResponse,
     /// The store's clock is this far from the host's.
     Clock(chrono::TimeDelta),
 }
@@ -77,7 +80,8 @@ impl Faulty {
                 | Fault::PutsFail
                 | Fault::ListFails
                 | Fault::DeleteFails
-                | Fault::DeleteNotFound => None,
+                | Fault::DeleteNotFound
+                | Fault::LostRaceResponse => None,
             })
             .unwrap_or_default()
     }
@@ -121,7 +125,15 @@ impl ObjectStore for Faulty {
             | object_store::PutMode::Create
             | object_store::PutMode::Update(_)) => mode,
         };
+        let racing = matches!(opts.mode, object_store::PutMode::Create)
+            && location.filename() == Some("concurrent-create");
         match self.inner.put_opts(location, payload.clone(), opts).await {
+            Ok(_) if racing && self.has(Fault::LostRaceResponse) => {
+                Err(object_store::Error::AlreadyExists {
+                    path: location.to_string(),
+                    source: "retried after a lost response".into(),
+                })
+            }
             Ok(put) if self.has(Fault::NoVersion) => Ok(object_store::PutResult {
                 e_tag: None,
                 version: None,
@@ -304,6 +316,21 @@ async fn a_conforming_store_passes_every_check_and_leaves_nothing_behind() {
     assert!(!report.prefix_has_data);
     assert_eq!(report.stale_probes_swept, 0);
     assert!(keys(store.as_ref(), &prefix()).await.is_empty());
+}
+
+/// A retried winning put reports AlreadyExists for its own write; the stored
+/// bytes still name one writer, so the check passes instead of aborting an
+/// install on a flaky network.
+#[tokio::test]
+async fn a_retry_masking_the_race_winner_passes() {
+    let report = run(
+        Faulty::new([Fault::LostRaceResponse]),
+        ClockSkewPolicy::Fail,
+    )
+    .await;
+
+    assert!(report.passed(), "{report:?}");
+    assert!(detail(&report, CheckName::ConcurrentCreate).contains("client retry"));
 }
 
 #[tokio::test]
@@ -574,14 +601,18 @@ async fn fresh_probes_of_another_replica_are_not_swept() {
     assert_eq!(keys(store.as_ref(), &prefix()).await, [other.to_string()]);
 }
 
-#[tokio::test]
-async fn replicas_starting_together_both_pass() {
+/// Three replicas (the StatefulSet size), each on its own task of a
+/// multi-thread runtime so their sweeps, probes and cleanups interleave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn replicas_starting_together_all_pass() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let (first, second) = futures::join!(
-        run(Arc::clone(&store), ClockSkewPolicy::Warn),
-        run(Arc::clone(&store), ClockSkewPolicy::Warn),
-    );
-    assert!(first.passed() && second.passed(), "{first:?} {second:?}");
+    let replicas = (0..3)
+        .map(|_| tokio::spawn(run(Arc::clone(&store), ClockSkewPolicy::Warn)))
+        .collect::<Vec<_>>();
+    for replica in futures::future::join_all(replicas).await {
+        let report = replica.expect("replica task");
+        assert!(report.passed(), "{report:?}");
+    }
     assert!(keys(store.as_ref(), &prefix()).await.is_empty());
 }
 
