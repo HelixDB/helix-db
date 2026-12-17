@@ -8,15 +8,9 @@
 //! generation and published only after activation, by the same planner
 //! ([`planner::plan_and_apply`], see [`super::publication`]).
 //!
-//! The decoded rows planning reads are kept in one bounded
-//! [`VectorBuildSession`] per build, and one per queue publication target,
-//! that outlives its step or attempt only after that commits: see
-//! [`planning_cache::RetainedVectorBuild`] and
-//! [`planning_cache::VectorPublicationCheckpoint`] for why a
-//! matching checkpoint proves the cached rows still equal the committed rows
-//! of a generation its owner writes exclusively. Every retained and
-//! checked-out session shares one budget
-//! ([`planning_cache::VectorBuildCache`]).
+//! The decoded rows planning reads are kept in one bounded session per build,
+//! and one per queue publication target, under one budget
+//! ([`planning_cache`]).
 //!
 //! The source scan of an unpartitioned generation that fits the bulk-build
 //! memory budget links its whole graph in memory and stores each row once

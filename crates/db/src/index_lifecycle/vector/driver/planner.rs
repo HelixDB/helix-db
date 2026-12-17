@@ -43,8 +43,10 @@ use super::source_row;
 ///
 /// Either owner is the only writer of the generation's physical rows while it
 /// plans, so planning may read committed rows outside the transaction that
-/// commits the plan: [`RetainedVectorBuild`] states the build's exclusivity and
-/// [`VectorPublicationCheckpoint`] the publisher's.
+/// commits the plan: `RetainedVectorBuild` ([`super::planning_cache`]) states
+/// the build's exclusivity and
+/// [`VectorPublicationCheckpoint`](super::planning_cache::VectorPublicationCheckpoint)
+/// the publisher's.
 pub(in crate::index_lifecycle::vector) struct VectorPlanTarget<'a> {
     scope: DataScope,
     index_id: IndexId,
