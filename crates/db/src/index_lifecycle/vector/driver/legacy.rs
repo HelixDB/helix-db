@@ -10,9 +10,11 @@
 //! - Builds started before operations were queued: their `CatchUp` stage
 //!   ([`catch_up`]) and their `BuildDelta` rows ([`has_pre_queue_deltas`]).
 //!
-//! This is the only vector lifecycle file that imports `crate::migrations`:
-//! adoption reads its legacy source there, and the `#[cfg(test)]` migration
-//! failpoints belong to the crate-wide migration recovery harness.
+//! This is the only production vector lifecycle file that imports
+//! `crate::migrations`: adoption reads its legacy source there, and the
+//! `#[cfg(test)]` migration failpoints belong to the crate-wide migration
+//! recovery harness. Test code elsewhere in the tree still uses its startup
+//! helpers (`bootstrap_writer`, the label timeline harness).
 
 use slatedb::DbTransaction;
 
