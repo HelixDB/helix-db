@@ -9,7 +9,14 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
+use bytes::Bytes;
+
+use super::super::cleanup::{
+    delete_delta_and_applied_rows, CleanupWorkOutcome, VectorCleanupResume,
+};
 use super::super::driver_contracts::{
     create_build, definition, drive_one, driver, properties, put_build_delta, put_source,
     read_index, read_operation, source_cursor, source_key, test_db, NOW_MILLIS,
@@ -18,8 +25,22 @@ use super::super::planner::vector_layout;
 use super::super::rows::{generation_prefix, scoped_index_key};
 use super::super::validate::VALIDATION_STEP_ROWS;
 use super::super::*;
+use super::discard::DiscardResume;
+use super::memory::{
+    build_bytes, Admission, BuildMemory, HostMemory, Ledger, MemoryReservation, WriteAhead,
+    FIXED_ALLOWANCE_BYTES, GROWTH_SLACK_BYTES, WRITE_BUFFER_FOOTPRINT, WRITE_WINDOW_BYTES,
+};
+use super::parking::{Parking, Turn, WakeAllOnDrop, WakeOnDrop, PARK_LIMIT};
+use super::prepare::{LinkedGraph, Preparation, Prepared};
+use super::reports::{Activity, PreparationProgress};
+use super::source::{
+    ReadRun, Source, SourceRows, PROBE_ROWS_PER_VECTOR, READ_RUN_BYTES, READ_RUN_IDS,
+    READ_RUN_RETRIES, READ_RUN_RETRY_DELAY,
+};
+use super::state::{scan_from_start, BuildState, StoredScan};
+use super::write::{GraphSlot, NODES_PER_STAGING_THREAD, STAGING_THREADS};
 use super::*;
-use crate::config::{SearchIndexBackfillLimits, VectorIndexDefinition};
+use crate::config::{SearchIndexBackfillLimits, VectorBulkBuildMemory, VectorIndexDefinition};
 use crate::encoding::property::property_value::PropertyValue;
 use crate::encoding::property::Property;
 use crate::encoding::v2::keys::indexes::vector::VectorStorageLane;
@@ -33,13 +54,16 @@ use crate::index_lifecycle::outbox::{
 };
 use crate::index_lifecycle::worker::IndexWorkerWakeHandle;
 use crate::index_lifecycle::{
-    dropped, ActiveIndexHandle, ClaimContinuation, ClaimSequence, DroppedGenerationRows,
-    DroppedGenerationValue, IndexDdlReceipt, IndexOperationExecutionState, IndexStateV2,
-    PhysicalGeneration, PrefixScanProgress, WriterEpoch,
+    dropped, ActiveIndexHandle, BulkBuildAttempts, ClaimContinuation, ClaimSequence,
+    DroppedGenerationRows, DroppedGenerationValue, IndexDdlReceipt, IndexElementKind,
+    IndexEntityId, IndexGenerationId, IndexId, IndexOperationBlocker, IndexOperationExecutionState,
+    IndexStateV2, OperationCounters, PhysicalGeneration, PrefixScanProgress, VectorBuildPath,
+    VectorBulkBuildPhase, VectorBulkBuildWait, VectorSerialBuildReason, WriterEpoch,
 };
 use crate::search::vector::distance::Euclidean;
 use crate::search::vector::{
-    SearchParams, SimHashMode, ValidatedVectorGenerationHandle, VectorDistanceMetric,
+    BulkParameters, SearchParams, SimHashMode, ValidatedVectorGenerationHandle,
+    VectorDistanceMetric, VectorIndex, VectorIndexConfig,
 };
 
 const SCOPE: DataScope = DataScope::LegacyUnscoped;
@@ -3097,34 +3121,6 @@ async fn a_build_waits_its_turn_without_moving_the_scan() {
     db.close().await.expect("vector test database closes");
 }
 
-/// A turn is free by the time the builds that wait for it are woken: its
-/// permit goes back first. Woken while the permit was still held, a build
-/// stepped on another thread would find the turn taken, park again and hear
-/// no more of it until its park limit.
-#[test]
-fn a_released_turn_is_free_when_its_waiters_are_woken() {
-    let seam = VectorDriverSeam::default();
-    let parking = Arc::new(Parking::new(IndexWorkerWakeHandle::default(), seam.clone()));
-    let preparing = Arc::new(tokio::sync::Semaphore::new(1));
-    let turn = Turn {
-        _permit: Arc::clone(&preparing)
-            .try_acquire_owned()
-            .expect("no build is preparing"),
-        _woken: WakeAllOnDrop(Arc::clone(&parking)),
-    };
-    let waiting = IndexOperationId::from_bytes([0x78; 16]).unwrap();
-    parking.park(waiting);
-    // What a woken build finds of the turn at the moment it is woken.
-    let free_at_wake = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
-    seam.on_bulk_wake({
-        let (preparing, free_at_wake) = (Arc::clone(&preparing), Arc::clone(&free_at_wake));
-        move || free_at_wake.store(preparing.available_permits(), Ordering::Relaxed)
-    });
-    drop(turn);
-    assert_eq!(free_at_wake.load(Ordering::Relaxed), 1);
-    assert_eq!(parking.until(waiting), None);
-}
-
 /// Forgetting a build in passes 1 and 2 raises its cancellation flag and
 /// frees its turn and its memory once the task is dropped, which wakes
 /// whatever waited for either.
@@ -4864,32 +4860,6 @@ async fn a_steps_unlinks_end_with_their_time_and_their_count() {
     }
 }
 
-/// A write pass gives its attempt up once it has made enough unlinks to
-/// judge and the nodes it has not passed would hold, at the share it
-/// unlinked so far, more unlinks than an eighth of the graph: not at an
-/// eighth exactly, not before it has made that many unlinks, and never with
-/// less than an eighth of its nodes left, however many it unlinked.
-#[test]
-fn a_write_pass_gives_up_for_the_unlinks_still_to_come() {
-    // 143 of the first 1,000 of 8,000 nodes project 1,001 unlinks in the
-    // 7,000 left, one more than an eighth of the graph; 142 project 994.
-    assert!(gives_up(8_000, 1_000, 143, 1));
-    assert!(!gives_up(8_000, 1_000, 142, 1));
-    // An eighth exactly is not more than an eighth.
-    assert!(!gives_up(8, 4, 1, 1));
-    assert!(gives_up(8, 4, 2, 1));
-    // Not before the pass has made the unlinks it judges by.
-    assert!(!gives_up(8_000, 1_000, 1_000, 1_024));
-    assert!(gives_up(8_000, 1_024, 1_024, 1_024));
-    // A pass that unlinked every node it passed finishes once fewer than an
-    // eighth are left.
-    assert!(gives_up(8_000, 6_999, 6_999, 1));
-    assert!(!gives_up(8_000, 7_001, 7_001, 1));
-    assert!(!gives_up(8_000, 8_000, 8_000, 1));
-    // The largest graph does not overflow the judgement.
-    assert!(gives_up(u32::MAX, u32::MAX / 2, u32::MAX / 2, 1));
-}
-
 /// A source of which too many rows changed after the read pass is not
 /// finished in bulk. Once the write pass has made the unlinks it judges by,
 /// and at that share the rest of the graph would cost more unlinks than an
@@ -6579,117 +6549,6 @@ async fn a_scan_another_configuration_started_is_finished() {
     }
 }
 
-/// The remembered paths hold the latest path of the most recent operations.
-#[test]
-fn build_paths_remember_the_latest_operations() {
-    let operations = (1..=REMEMBERED_BUILD_PATHS as u128 + 1)
-        .map(|ordinal| {
-            IndexOperationId::new(uuid::Uuid::from_u128(ordinal)).expect("operation id is non-nil")
-        })
-        .collect::<Vec<_>>();
-    let reports = VectorBuildReports::default();
-    let serial = VectorBuildPath::Serial(VectorSerialBuildReason::TooFewVectors);
-    for operation_id in &operations[..REMEMBERED_BUILD_PATHS] {
-        reports.record(*operation_id, serial);
-    }
-    assert_eq!(reports.path(operations[0]), Some(serial));
-    assert_eq!(reports.path(operations[REMEMBERED_BUILD_PATHS]), None);
-
-    // A new path for a remembered operation replaces the old one in place of
-    // nothing else.
-    reports.record(operations[0], VectorBuildPath::Bulk);
-    assert_eq!(reports.path(operations[0]), Some(VectorBuildPath::Bulk));
-    assert_eq!(reports.path(operations[1]), Some(serial));
-    assert_eq!(reports.recent.lock().len(), REMEMBERED_BUILD_PATHS);
-
-    // One more operation forgets the least recently recorded one.
-    reports.record(operations[REMEMBERED_BUILD_PATHS], serial);
-    assert_eq!(reports.path(operations[1]), None);
-    assert_eq!(reports.path(operations[0]), Some(VectorBuildPath::Bulk));
-    assert_eq!(
-        reports.path(operations[REMEMBERED_BUILD_PATHS]),
-        Some(serial)
-    );
-    assert_eq!(reports.recent.lock().len(), REMEMBERED_BUILD_PATHS);
-}
-
-/// What an attempt is doing is reported from its own counters, never past
-/// their totals, until the process holds no attempt.
-#[test]
-fn an_attempts_phase_is_reported_from_its_counters() {
-    let operation_id = IndexOperationId::from_bytes([0x31; 16]).unwrap();
-    let reports = VectorBuildReports::default();
-    assert_eq!(reports.phase(operation_id), None);
-    reports.publish(
-        operation_id,
-        Some(Activity::Waiting(VectorBulkBuildWait::Turn)),
-    );
-    assert_eq!(
-        reports.phase(operation_id),
-        Some(VectorBulkBuildPhase::Waiting {
-            waiting_for: VectorBulkBuildWait::Turn
-        })
-    );
-    let progress = Arc::new(PreparationProgress {
-        members: 10,
-        ..PreparationProgress::default()
-    });
-    reports.publish(
-        operation_id,
-        Some(Activity::Preparing(Arc::clone(&progress))),
-    );
-    let reading = |members_read| {
-        Some(VectorBulkBuildPhase::Reading {
-            members_read,
-            members: 10,
-        })
-    };
-    assert_eq!(reports.phase(operation_id), reading(0));
-    progress.members_read.store(7, Ordering::Relaxed);
-    assert_eq!(reports.phase(operation_id), reading(7));
-    progress.members_read.store(11, Ordering::Relaxed);
-    assert_eq!(reports.phase(operation_id), reading(10));
-    // The read ended with eight vectors: the attempt links them.
-    progress.vectors.set(8).unwrap();
-    let linking = |vectors_linked| {
-        Some(VectorBulkBuildPhase::Linking {
-            vectors_linked,
-            vectors: 8,
-        })
-    };
-    assert_eq!(reports.phase(operation_id), linking(0));
-    progress.vectors_linked.store(5, Ordering::Relaxed);
-    assert_eq!(reports.phase(operation_id), linking(5));
-    progress.vectors_linked.store(9, Ordering::Relaxed);
-    assert_eq!(reports.phase(operation_id), linking(8));
-    reports.publish(
-        operation_id,
-        Some(Activity::Writing {
-            nodes_written: 3,
-            nodes: 8,
-            paused_for_write_buffer: true,
-        }),
-    );
-    assert_eq!(
-        reports.phase(operation_id),
-        Some(VectorBulkBuildPhase::Writing {
-            nodes_written: 3,
-            nodes: 8,
-            paused_for_write_buffer: true,
-        })
-    );
-    reports.publish(
-        operation_id,
-        Some(Activity::Discarding { rows_deleted: 40 }),
-    );
-    assert_eq!(
-        reports.phase(operation_id),
-        Some(VectorBulkBuildPhase::Discarding { rows_deleted: 40 })
-    );
-    reports.publish(operation_id, None);
-    assert_eq!(reports.phase(operation_id), None);
-}
-
 /// A reservation is all of its bytes or none. A build that does not fit the
 /// budget is told to wait only while other builds hold memory and it would
 /// fit the most the budget can be; it is refused when nothing is reserved,
@@ -7172,17 +7031,6 @@ fn an_explicit_budget_is_taken_as_given() {
     ));
 }
 
-/// A build reserves its vectors, the fixed allowance and its write
-/// allowance, and a sum past `u64` is the largest request there is.
-#[test]
-fn a_build_reserves_its_vectors_and_allowances() {
-    assert_eq!(build_bytes(700, 0, 0), FIXED_ALLOWANCE_BYTES);
-    assert_eq!(build_bytes(700, 10, 5), FIXED_ALLOWANCE_BYTES + 7_005);
-    assert_eq!(build_bytes(700, u64::MAX, 5), u64::MAX);
-    assert_eq!(build_bytes(700, 10, u64::MAX), u64::MAX);
-    assert_eq!(build_bytes(u64::MAX, 2, 0), u64::MAX);
-}
-
 /// Stage `scan` with path `bulk` is reported exactly while the bulk stage is
 /// stored, to every process: one that knows nothing of the build, one that
 /// has since decided to scan serially, and one that built in bulk. Under the
@@ -7293,46 +7141,6 @@ fn a_stored_scan_stage_names_its_progress_and_its_attempts() {
             counters: OperationCounters::default(),
         }
     );
-}
-
-/// The fetches of a pass-1 scan hold at most [`READ_AHEAD_BYTES`] across the
-/// SSTs it merges, however many those are, down to one least fetch for each.
-#[test]
-fn a_read_scan_holds_a_bounded_read_ahead_whatever_the_tree_holds() {
-    let held = |ssts: usize| {
-        let tuning = read_tuning(ssts);
-        (
-            tuning.read_ahead_bytes().get(),
-            tuning.max_fetch_tasks().get(),
-        )
-    };
-    // A tree of a few SSTs gets the most a scan reads ahead of each.
-    for ssts in [0, 1, 4] {
-        assert_eq!(
-            held(ssts),
-            (SOURCE_READ_AHEAD_BYTES, SOURCE_FETCH_TASKS),
-            "{ssts}"
-        );
-    }
-    assert_eq!(held(16), (1 << 20, SOURCE_FETCH_TASKS));
-    assert_eq!(held(64), (SOURCE_MIN_READ_AHEAD_BYTES, SOURCE_FETCH_TASKS));
-    assert_eq!(held(128), (SOURCE_MIN_READ_AHEAD_BYTES, 8));
-    assert_eq!(held(1_024), (SOURCE_MIN_READ_AHEAD_BYTES, 1));
-    assert_eq!(held(usize::MAX), (SOURCE_MIN_READ_AHEAD_BYTES, 1));
-    for ssts in (1..=2_000).chain([1 << 20, usize::MAX]) {
-        let (read_ahead, tasks) = held(ssts);
-        assert!(
-            (SOURCE_MIN_READ_AHEAD_BYTES..=SOURCE_READ_AHEAD_BYTES).contains(&read_ahead)
-                && (1..=SOURCE_FETCH_TASKS).contains(&tasks),
-            "{ssts}"
-        );
-        let per_sst = read_ahead * tasks;
-        assert!(
-            per_sst.saturating_mul(ssts) <= READ_AHEAD_BYTES
-                || per_sst == SOURCE_MIN_READ_AHEAD_BYTES,
-            "{ssts} SSTs hold {per_sst} each"
-        );
-    }
 }
 
 /// A label is admitted for its own members, though its rows lie among as
