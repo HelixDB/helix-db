@@ -45,7 +45,8 @@ jobs:
     name: Build fuzz targets in ${{ matrix.fuzz_dir }}
     runs-on: ubuntu-24.04-arm
     # ~12-14 min on 4 jobs on EC2 (c8g/m8g), peak rustc RSS ~13.6 GB.
-    timeout-minutes: 45
+    # This runner has 16 GB, so the build runs 2 jobs (see below).
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -74,7 +75,15 @@ jobs:
         working-directory: ${{ matrix.fuzz_dir }}
         env:
           RUSTFLAGS: -Clinker-features=+lld -Clink-self-contained=+linker -Zunstable-options
+          # One rustc peaked at ~13.6 GB; 2 jobs keeps it from overlapping
+          # other large compiles or links on the 16 GB runner.
+          CARGO_BUILD_JOBS: "2"
         run: cargo fuzz build
+      - name: Report memory and disk headroom
+        if: always()
+        run: |
+          free -h
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
       - name: Collect the fuzz binaries
         id: artifact
         working-directory: ${{ matrix.fuzz_dir }}
@@ -109,6 +118,8 @@ jobs:
         include:
           - fuzz_dir: crates/db-testkit/fuzz
             target: query_json
+          - fuzz_dir: crates/db-testkit/fuzz
+            target: query_json_arena
           - fuzz_dir: crates/db-testkit/fuzz
             target: planner_context_ast
           - fuzz_dir: crates/db-testkit/fuzz
