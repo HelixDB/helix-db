@@ -59,15 +59,15 @@ use crate::search::vector::{
 use super::super::queue::publication::VectorPublicationResources;
 use super::super::queue::storage::AcknowledgementOutput;
 use super::super::queue::QueueTarget;
-use super::super::IndexGenerationPublicationPermit;
+use super::super::{
+    ActiveIndexHandle, IndexEntityId, IndexGenerationPublicationPermit, TextPartition,
+    ValidatedVectorIndexDefinition,
+};
 use super::driver::{
     plan_and_apply, EntityPlanOutcome, EntityTransition, OfferedVectorBuild, VectorBatchAccounting,
     VectorPlanTarget, VectorPlanner, VectorPublicationCheckpoint,
 };
-use super::{
-    corruption, ActiveIndexHandle, IndexEntityId, TextPartition, ValidatedVectorIndexDefinition,
-    VectorIndexedDocument,
-};
+use super::VectorIndexedDocument;
 
 /// One entity's collapsed queued effect.
 #[derive(Debug, Clone)]
@@ -363,4 +363,8 @@ pub(super) async fn stage_empty_tenant_reclamation(
     write.delete(metadata_key)?;
     write.delete(guard_key)?;
     Ok(true)
+}
+
+fn corruption(reason: impl Into<String>) -> HelixDbError {
+    HelixDbError::IndexCatalogCorruption(reason.into())
 }
