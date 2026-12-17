@@ -3126,6 +3126,8 @@ async fn source_scan_reads_only_its_label() {
         .await
         .unwrap();
         let member = |id: u64| members > 0 && id % 300 == 7;
+        // Each row waits for a WAL flush. Advance virtual time only during setup.
+        tokio::time::pause();
         for id in 0..3_000_u64 {
             let label = if member(id) { "Document" } else { "Other" };
             crate::index_lifecycle::label_source::testing::put_source_row(
@@ -3140,6 +3142,7 @@ async fn source_scan_reads_only_its_label() {
             )
             .await;
         }
+        tokio::time::resume();
         let operation = operation();
         let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         let source = db.begin(IsolationLevel::Snapshot).unwrap();

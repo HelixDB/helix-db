@@ -5648,6 +5648,8 @@ mod tests {
         let scope = DataScope::LegacyUnscoped;
         for (members, name) in [(0_u64, "vector-label-empty"), (10, "vector-label-small")] {
             let db = test_db(name).await;
+            // Each row waits for a WAL flush. Advance virtual time only during setup.
+            tokio::time::pause();
             for id in 0..3_000_u64 {
                 let mut row = properties([id as f32, 1.0, 0.0], None);
                 if !(members > 0 && id % 300 == 7) {
@@ -5655,6 +5657,7 @@ mod tests {
                 }
                 put_source(&db, scope, id, &row).await;
             }
+            tokio::time::resume();
             let definition = definition(None);
             let (build_id, _, _) = create_build(&db, scope, &definition, 2_999).await;
             let mut claim_sequence = 1;

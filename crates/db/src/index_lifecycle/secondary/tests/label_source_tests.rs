@@ -71,7 +71,10 @@ fn email_index() -> ValidatedDynamicIndexDefinition {
 #[tokio::test]
 async fn an_empty_label_among_many_rows_reaches_catch_up_in_one_step() {
     let db = test_db("label-source-empty-label").await;
+    // Each row waits for a WAL flush. Advance virtual time only during setup.
+    tokio::time::pause();
     let sources = seed(&db, 5_000, |_| false).await;
+    tokio::time::resume();
     let definition = email_index();
     let (operation_id, index_id, generation) =
         create_build(&db, DataScope::LegacyUnscoped, &definition, 4_999).await;
@@ -101,7 +104,10 @@ async fn an_empty_label_among_many_rows_reaches_catch_up_in_one_step() {
 #[tokio::test]
 async fn a_small_label_among_many_rows_scans_in_one_step() {
     let db = test_db("label-source-small-label").await;
+    // Each row waits for a WAL flush. Advance virtual time only during setup.
+    tokio::time::pause();
     let sources = seed(&db, 5_000, |id| id % 500 == 7).await;
+    tokio::time::resume();
     let definition = email_index();
     let (operation_id, index_id, generation) =
         create_build(&db, DataScope::LegacyUnscoped, &definition, 4_999).await;
