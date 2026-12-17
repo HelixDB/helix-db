@@ -22,11 +22,14 @@ enum Program<'a> {
 }
 
 /// The row path's ordered intersection of a node range `driver` with node
-/// bitmap filters, or `None` for any other intersection.
+/// bitmap and range filters, or `None` for any other intersection.
 ///
 /// It streams the range in index order and tests every filter before a row is
 /// verified against its record, so a window stops early and only matching
-/// rows are read.
+/// rows are read. Each range filter is read as
+/// [`exec::ExecNodeSecondaryRangePlan::read_as_filter`] says: without a
+/// window's limit, raced against the driver, so the count verifies the
+/// records of the smaller range.
 fn node_ordered_intersection(
     driver: &exec::ExecCountCursorPlan,
     rest: &ir::AtLeast<exec::ExecCountCursorPlan, 1>,
@@ -37,10 +40,20 @@ fn node_ordered_intersection(
     let filters = rest
         .iter()
         .map(|child| {
-            let exec::ExecCountCursorPlan::NodeBitmap(bitmap) = child else {
-                return None;
+            let exec::ExecCountCursorPlan::NodeRange(range) = child else {
+                let exec::ExecCountCursorPlan::NodeBitmap(bitmap) = child else {
+                    return None;
+                };
+                return Some(exec::ExecNodeSecondarySetPlan::Bitmap(bitmap.clone()));
             };
-            Some(exec::ExecNodeSecondarySetPlan::Bitmap(bitmap.clone()))
+            Some(exec::ExecNodeSecondarySetPlan::Range(
+                exec::ExecNodeSecondaryRangePlan {
+                    index: range.index.clone(),
+                    key: range.key.clone(),
+                    range: range.range.clone(),
+                    iteration: ir::RangeScanIteration::Forward,
+                },
+            ))
         })
         .collect::<Option<Vec<_>>>()?;
     Some(exec::ExecAccessPlan::Node(
@@ -69,10 +82,20 @@ fn edge_ordered_intersection(
     let filters = rest
         .iter()
         .map(|child| {
-            let exec::ExecCountCursorPlan::EdgeBitmap(bitmap) = child else {
-                return None;
+            let exec::ExecCountCursorPlan::EdgeRange(range) = child else {
+                let exec::ExecCountCursorPlan::EdgeBitmap(bitmap) = child else {
+                    return None;
+                };
+                return Some(exec::ExecEdgeSecondarySetPlan::Bitmap(bitmap.clone()));
             };
-            Some(exec::ExecEdgeSecondarySetPlan::Bitmap(bitmap.clone()))
+            Some(exec::ExecEdgeSecondarySetPlan::Range(
+                exec::ExecEdgeSecondaryRangePlan {
+                    index: range.index.clone(),
+                    key: range.key.clone(),
+                    range: range.range.clone(),
+                    iteration: ir::RangeScanIteration::Forward,
+                },
+            ))
         })
         .collect::<Option<Vec<_>>>()?;
     Some(exec::ExecAccessPlan::Edge(

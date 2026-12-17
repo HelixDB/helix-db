@@ -4967,7 +4967,8 @@ async fn authoritative_equality_matches(
 ///
 /// Validation and errors are those of the full row decoder, and both
 /// readers answer on the result exactly as on the complete row. A change to
-/// what they read must change this selection with it.
+/// what they read must change this selection with it, and the wider one
+/// [`authoritative_range_matches`] makes for its residual ranges.
 fn decode_indexed_source(
     definition: &ValidatedSecondaryIndexDefinition,
     bytes: &[u8],
@@ -5023,6 +5024,7 @@ pub(crate) async fn scan_active_range_generation(
         query,
         helix_planner::ir::RangeScanIteration::Forward,
         limit,
+        &[],
         &[],
         &exact::UnobservedRangeScan,
     )
@@ -5186,6 +5188,100 @@ fn secondary_range_query_matches(query: &SecondaryRangeQuery, value: &PropertyVa
     }
 }
 
+/// A range predicate on another property of a range scan's label, checked on
+/// each scanned row's authoritative record instead of read from its own index.
+///
+/// It admits exactly the rows that property's range index would serve for
+/// `query`: rows whose value the index can encode and `query` admits. A row
+/// without the property, or with a value of another domain, is never admitted.
+///
+/// [Raced](Self::raced), the scan also reads the property's own index in
+/// step with its own, so a scan without a limit reads the records of
+/// whichever of the two ranges ends first, never more.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ResidualRange {
+    property: String,
+    direction: StorageRangeIndexDirection,
+    query: Option<SecondaryRangeQuery>,
+    /// The property's own range index, when the scan races it.
+    index: Option<ActiveIndexHandle>,
+}
+
+impl ResidualRange {
+    /// The residual check of `query` on `property`, or `None` when the index
+    /// would serve no row for it: inverted bounds, or bounds it cannot encode
+    /// or order. An oversized bound is the error the index scan reports.
+    pub(crate) fn new(
+        property: String,
+        direction: StorageRangeIndexDirection,
+        query: Option<SecondaryRangeQuery>,
+    ) -> Result<Option<Self>> {
+        let servable = match &query {
+            Some(query) => secondary_range_scan_bounds(direction, query)?.is_some(),
+            None => true,
+        };
+        Ok(servable.then_some(Self {
+            property,
+            direction,
+            query,
+            index: None,
+        }))
+    }
+
+    /// The direction of the property's range index.
+    pub(crate) const fn direction(&self) -> StorageRangeIndexDirection {
+        self.direction
+    }
+
+    /// This check, raced against the scan that makes it on `index`, the
+    /// property's own range index; see [`scan_active_range_generation_ordered`].
+    ///
+    /// An index of another family, property or direction is corruption.
+    pub(crate) fn raced(self, index: ActiveIndexHandle) -> Result<Self> {
+        let Some(
+            definition @ (ValidatedSecondaryIndexDefinition::NodeRange { .. }
+            | ValidatedSecondaryIndexDefinition::EdgeRange { .. }),
+        ) = index.secondary_definition()
+        else {
+            return Err(corruption("a raced range check received a non-range index"));
+        };
+        let direction = match definition.direction() {
+            RangeIndexDirection::Asc => StorageRangeIndexDirection::Asc,
+            RangeIndexDirection::Desc => StorageRangeIndexDirection::Desc,
+        };
+        if definition.property().as_str() != self.property || direction != self.direction {
+            return Err(corruption(
+                "a raced range check received another property's index",
+            ));
+        }
+        Ok(Self {
+            index: Some(index),
+            ..self
+        })
+    }
+
+    /// Whether the first stored value of the property in `properties` is admitted.
+    fn admits(&self, properties: &[Property]) -> bool {
+        properties
+            .iter()
+            .find(|property| property.name == self.property)
+            .is_some_and(|property| {
+                matches!(
+                    project_range_value(&property.value, self.direction),
+                    RangeValueProjection::Indexed(_)
+                ) && self
+                    .query
+                    .as_ref()
+                    .is_none_or(|query| secondary_range_query_matches(query, &property.value))
+            })
+    }
+}
+
+/// Whether `entity_id`'s authoritative record still carries `key_value` for
+/// the scanned index, matches `query`, and is admitted by every `residual`.
+///
+/// One record read answers all of them: only the label, the scanned property
+/// and the residual properties are decoded.
 #[allow(clippy::too_many_arguments)]
 async fn authoritative_range_matches(
     reader: &(impl DbReadOps + Sync),
@@ -5195,6 +5291,7 @@ async fn authoritative_range_matches(
     direction: StorageRangeIndexDirection,
     key_value: &CanonicalRangeValue,
     query: Option<&SecondaryRangeQuery>,
+    residual: &[ResidualRange],
     progress: &dyn ExactRangeScanProgress,
 ) -> Result<bool> {
     let entity = IndexEntity {
@@ -5210,7 +5307,11 @@ async fn authoritative_range_matches(
         return Ok(false);
     };
     progress.authoritative_decode();
-    let properties = decode_indexed_source(definition, &bytes, &mut view::Scratch::new())?;
+    let properties = view::decode_selected(&bytes, &mut view::Scratch::new(), |name| {
+        name == "$label"
+            || name == definition.property().as_str()
+            || residual.iter().any(|residual| residual.property == name)
+    })?;
     if !properties_match_definition(definition, &properties) {
         return Ok(false);
     }
@@ -5228,7 +5329,10 @@ async fn authoritative_range_matches(
     if &authoritative != key_value {
         return Ok(false);
     }
-    Ok(query.is_none_or(|query| secondary_range_query_matches(query, &property.value)))
+    Ok(
+        query.is_none_or(|query| secondary_range_query_matches(query, &property.value))
+            && residual.iter().all(|residual| residual.admits(&properties)),
+    )
 }
 
 fn definition_lane(definition: &ValidatedSecondaryIndexDefinition) -> SecondaryEntryLane {
@@ -16163,6 +16267,7 @@ mod tests {
                 StorageRangeIndexDirection::Asc,
                 &range_a,
                 None,
+                &[],
                 &exact::UnobservedRangeScan,
             )
             .await
@@ -16187,6 +16292,7 @@ mod tests {
                 StorageRangeIndexDirection::Asc,
                 &range_a,
                 None,
+                &[],
                 &exact::UnobservedRangeScan,
             )
             .await,

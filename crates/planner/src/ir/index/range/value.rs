@@ -239,7 +239,7 @@ impl RangeIndexLiteral {
         }
     }
 
-    pub(super) fn partial_cmp_same_type(&self, other: &Self) -> Option<Ordering> {
+    pub(crate) fn partial_cmp_same_type(&self, other: &Self) -> Option<Ordering> {
         self.as_borrowed().compare(other.as_borrowed())
     }
 
