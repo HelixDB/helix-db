@@ -633,6 +633,159 @@ mod tests {
         writer.db.close().await.unwrap();
     }
 
+    /// What a fenced commit's apply observer saw: whether the fence still
+    /// counted an unresolved commit, then the applied sequence, if any.
+    type Observed = Arc<Mutex<Option<(bool, Option<u64>)>>>;
+
+    impl FencedWriter {
+        /// An apply observer recording what it saw into the returned slot.
+        fn observer(
+            &self,
+        ) -> (
+            Observed,
+            impl FnOnce(&Result<Option<slatedb::WriteHandle>, slatedb::Error>) + Send + 'static,
+        ) {
+            let observed = Observed::default();
+            let fence = Arc::clone(
+                self.registry
+                    .resident_guard_for(&self.handle)
+                    .unwrap()
+                    .pending_dirty(),
+            );
+            let slot = Arc::clone(&observed);
+            (observed, move |applied| {
+                let sequence = match applied {
+                    Ok(Some(handle)) => Some(handle.seqnum()),
+                    Ok(None) | Err(_) => None,
+                };
+                *slot.lock() = Some((fence.has_pending_commits(), sequence));
+            })
+        }
+    }
+
+    /// The apply observer runs once every fence resolved and before the
+    /// durability wait ends; the caller returns the handle it saw.
+    #[tokio::test]
+    async fn fenced_commit_observes_the_apply_after_its_fences_and_before_durability() {
+        let writer = FencedWriter::open("fenced-commit-observed").await;
+        let (transaction, fences) = writer.fenced_transaction().await;
+        let (observed, observer) = writer.observer();
+        writer.gate.hold();
+        let mut commit = Box::pin(commit_fenced(transaction, fences, observer));
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut commit => panic!("a held WAL upload cannot finish: {result:?}"),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                }
+                if let Some(seen) = *observed.lock() {
+                    break seen;
+                }
+            }
+        })
+        .await
+        .expect("the observer runs while the WAL upload is still held");
+        let applied_seq = writer.db.snapshot().unwrap().seq();
+        assert_eq!(seen, (false, Some(applied_seq)));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut commit)
+                .await
+                .is_err(),
+            "the caller still waits for the write to become durable"
+        );
+        writer.gate.release();
+        let handle = commit
+            .await
+            .unwrap()
+            .expect("a batch with writes has a handle");
+        assert_eq!(handle.seqnum(), applied_seq);
+        writer.db.close().await.unwrap();
+    }
+
+    /// A caller that drops a fenced commit still has its apply observed, on
+    /// the detached task that resolves the fences.
+    #[tokio::test]
+    async fn cancelled_fenced_commit_still_observes_its_apply() {
+        let writer = FencedWriter::open("fenced-commit-cancelled-observed").await;
+        let (transaction, fences) = writer.fenced_transaction().await;
+        let (observed, observer) = writer.observer();
+        writer.gate.hold();
+        let mut commit = Box::pin(commit_fenced(transaction, fences, observer));
+        assert!(futures::poll!(commit.as_mut()).is_pending());
+        drop(commit);
+
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(seen) = *observed.lock() {
+                    break seen;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the detached commit observes its apply after the caller is gone");
+        assert_eq!(seen, (false, Some(writer.db.snapshot().unwrap().seq())));
+        writer.gate.release();
+        writer.db.close().await.unwrap();
+    }
+
+    /// A fenced transaction with nothing to write applies nothing: no
+    /// handle, its fences released without eviction, and the observer told
+    /// nothing applied.
+    #[tokio::test]
+    async fn empty_fenced_commit_releases_its_fences_without_eviction() {
+        let writer = FencedWriter::open("fenced-commit-empty").await;
+        let writes = VectorCacheWriteSet::default();
+        writes.dirty_rows_for(&writer.handle).mark_node_dirty(7);
+        let fences = writes
+            .entries()
+            .iter()
+            .filter_map(|write| writer.registry.prepare_commit(write))
+            .collect::<Vec<_>>();
+        assert_eq!(fences.len(), 1);
+        let transaction = writer.db.begin(IsolationLevel::Snapshot).unwrap();
+        let (observed, observer) = writer.observer();
+
+        assert!(commit_fenced(transaction, fences, observer)
+            .await
+            .unwrap()
+            .is_none());
+
+        assert_eq!(*observed.lock(), Some((false, None)));
+        assert!(writer.resident.get_upper_vector(7).is_some());
+        let guard = writer
+            .registry
+            .read_guard_for(&writer.handle, u64::MAX)
+            .expect("an empty commit leaves the store current");
+        assert_eq!(guard.pending_dirty().generation(), 0);
+        drop(guard);
+        writer.db.close().await.unwrap();
+    }
+
+    /// A conflict applies nothing: the observer is told so once the fences
+    /// are released.
+    #[tokio::test]
+    async fn conflicting_fenced_commit_observes_nothing_applied() {
+        let writer = FencedWriter::open("fenced-commit-conflict-observed").await;
+        let (transaction, fences) = writer.fenced_transaction().await;
+        writer
+            .db
+            .put(b"fenced-key", Bytes::from_static(b"competing"))
+            .await
+            .unwrap();
+        let (observed, observer) = writer.observer();
+
+        let error = commit_fenced(transaction, fences, observer)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), slatedb::ErrorKind::Transaction);
+        assert_eq!(*observed.lock(), Some((false, None)));
+        assert!(writer.resident.get_upper_vector(7).is_some());
+        writer.db.close().await.unwrap();
+    }
+
     #[test]
     fn retirement_replaces_dirty_eviction_for_one_exact_generation() {
         let writes = VectorCacheWriteSet::default();
