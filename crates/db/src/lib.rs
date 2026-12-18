@@ -3239,15 +3239,20 @@ impl HelixDB {
     ///
     /// Label scans and index builds read a label's rows through its bitmap,
     /// so a row the bitmap lacks is invisible to both; see
-    /// [`index_lifecycle::LabelBitmapAudit`]. This reads every node and edge
-    /// row of `scope` once.
+    /// [`index_lifecycle::LabelBitmapAudit`]. [`index_lifecycle::LabelAuditScan::Full`]
+    /// reads every node and edge row of `scope` once;
+    /// [`index_lifecycle::LabelAuditScan::Sampled`] reads bounded windows of
+    /// them and every label bitmap once, so its time stays flat with the
+    /// store's size.
     ///
     /// ```
     /// # #![recursion_limit = "256"]
     /// # tokio_test::block_on(async {
     /// use db::encoding::v2::keys::scope::DataScope;
+    /// use db::index_lifecycle::{LabelAuditSample, LabelAuditScan};
     /// use db::{HelixDB, HelixDbSource};
     /// use helix_ast::{batch, query::QueryRequest, traversal, value::PropertyInput};
+    /// use std::num::{NonZeroU32, NonZeroU64};
     ///
     /// let db = HelixDB::open(HelixDbSource::InMemory {
     ///     database: "label-bitmap-audit-example".to_string(),
@@ -3260,25 +3265,44 @@ impl HelixDB {
     ///         )
     ///         .returning(["created"]),
     /// )).await.unwrap();
-    /// let audit = db.audit_label_bitmaps(DataScope::LegacyUnscoped).await.unwrap();
+    /// let audit = db
+    ///     .audit_label_bitmaps(DataScope::LegacyUnscoped, LabelAuditScan::Full)
+    ///     .await
+    ///     .unwrap();
     /// assert!(audit.is_complete());
     /// assert_eq!(audit.findings[0].label, "User");
-    /// assert_eq!(audit.findings[0].rows, 1);
+    /// assert_eq!((audit.findings[0].rows, audit.findings[0].members), (1, 1));
+    ///
+    /// // A sampled audit of so small a store reads every row too.
+    /// let sample = LabelAuditSample {
+    ///     seed: 1,
+    ///     windows: NonZeroU32::new(4).unwrap(),
+    ///     window_rows: NonZeroU32::new(64).unwrap(),
+    ///     window_bytes: NonZeroU64::new(1 << 20).unwrap(),
+    /// };
+    /// let sampled = db
+    ///     .audit_label_bitmaps(DataScope::LegacyUnscoped, LabelAuditScan::Sampled(sample))
+    ///     .await
+    ///     .unwrap();
+    /// assert!(sampled.is_complete());
+    /// assert_eq!(sampled.scan, LabelAuditScan::Sampled(sample));
+    /// assert_eq!((sampled.findings[0].rows, sampled.findings[0].members), (1, 1));
     /// db.close().await.unwrap();
     /// # });
     /// ```
     pub async fn audit_label_bitmaps(
         &self,
         scope: DataScope,
+        scan: index_lifecycle::LabelAuditScan,
     ) -> Result<index_lifecycle::LabelBitmapAudit> {
         match self.storage() {
             HelixStorage::Reader(reader) => {
                 let snapshot = reader.snapshot().await?;
-                index_lifecycle::label_audit::audit(snapshot.as_ref(), scope).await
+                index_lifecycle::label_audit::audit(snapshot.as_ref(), scope, scan).await
             }
             HelixStorage::Writer(writer) => {
                 let snapshot = writer.db().snapshot()?;
-                index_lifecycle::label_audit::audit(snapshot.as_ref(), scope).await
+                index_lifecycle::label_audit::audit(snapshot.as_ref(), scope, scan).await
             }
         }
     }
@@ -9095,7 +9119,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             while users(
                 &reader
-                    .audit_label_bitmaps(scope)
+                    .audit_label_bitmaps(scope, index_lifecycle::LabelAuditScan::Full)
                     .await
                     .expect("reader audits"),
             ) < 30
@@ -9132,7 +9156,7 @@ mod tests {
         let audits = async {
             for _ in 0..20 {
                 let audit = reader
-                    .audit_label_bitmaps(scope)
+                    .audit_label_bitmaps(scope, index_lifecycle::LabelAuditScan::Full)
                     .await
                     .expect("reader audits");
                 assert!(audit.is_complete(), "{audit:?}");
@@ -9141,7 +9165,7 @@ mod tests {
         };
         tokio::join!(writes, audits);
         assert!(writer
-            .audit_label_bitmaps(scope)
+            .audit_label_bitmaps(scope, index_lifecycle::LabelAuditScan::Full)
             .await
             .expect("writer audits")
             .is_complete());
