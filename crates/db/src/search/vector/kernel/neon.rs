@@ -7,6 +7,10 @@ use std::arch::aarch64::*;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 use std::ptr::read_unaligned;
 
+/// # Safety
+///
+/// The CPU must support NEON. The `cfg` compiles this only where `neon` is an
+/// enabled target feature, so every caller in such a build meets it.
 #[inline(always)]
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) unsafe fn euclid_similarity_neon(pair: SameDimensionPair<'_>) -> f32 {
@@ -53,6 +57,10 @@ pub(crate) unsafe fn euclid_similarity_neon(pair: SameDimensionPair<'_>) -> f32 
     }
 }
 
+/// # Safety
+///
+/// The CPU must support NEON. The `cfg` compiles this only where `neon` is an
+/// enabled target feature, so every caller in such a build meets it.
 #[inline(always)]
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) unsafe fn dot_similarity_neon(pair: SameDimensionPair<'_>) -> f32 {
@@ -92,6 +100,11 @@ pub(crate) unsafe fn dot_similarity_neon(pair: SameDimensionPair<'_>) -> f32 {
 
 /// Sum of squares in f64: each f32 lane is widened before an exact square is
 /// fused into one of eight f64x2 accumulators, sixteen components per step.
+///
+/// # Safety
+///
+/// The CPU must support NEON. The `cfg` compiles this only where `neon` is an
+/// enabled target feature, so every caller in such a build meets it.
 #[inline(always)]
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) unsafe fn squared_norm_neon(vector: &unaligned_vector::UnalignedVector) -> f64 {
@@ -152,17 +165,15 @@ mod tests {
         let v2 = UnalignedVector::from_slice(&v2[..]);
         let pair = SameDimensionPair::try_new(&v1, &v2).unwrap();
 
+        // SAFETY: the test compiles only with the `neon` target feature.
         let euclid_simd = unsafe { euclid_similarity_neon(pair) };
         let euclid = euclidean_distance_non_optimized(&v1, &v2);
         assert_eq!(euclid_simd, euclid);
 
+        // SAFETY: the test compiles only with the `neon` target feature.
         let dot_simd = unsafe { dot_similarity_neon(pair) };
         let dot = dot_product_non_optimized(&v1, &v2);
         assert_eq!(dot_simd, dot);
-
-        // let cosine_simd = unsafe { cosine_preprocess_neon(v1.clone()) };
-        // let cosine = cosine_preprocess(v1);
-        // assert_eq!(cosine_simd, cosine);
     }
 
     /// The fixed vectors above are small integers, so every intermediate is
@@ -189,6 +200,7 @@ mod tests {
                 let right = UnalignedVector::from_slice(&right_values[..]);
                 let pair = SameDimensionPair::try_new(&left, &right).unwrap();
 
+                // SAFETY: NEON was detected on this branch.
                 let euclid_kernel = unsafe { euclid_similarity_neon(pair) };
                 let euclid_scalar = euclidean_distance_non_optimized(&left, &right);
                 assert_agrees(
@@ -199,6 +211,7 @@ mod tests {
                     dimension,
                 );
 
+                // SAFETY: NEON was detected on this branch.
                 let dot_kernel = unsafe { dot_similarity_neon(pair) };
                 let dot_scalar = dot_product_non_optimized(&left, &right);
                 assert_agrees(
@@ -219,6 +232,7 @@ mod tests {
 
         if std::arch::is_aarch64_feature_detected!("neon") {
             assert_squared_norm_kernel(
+                // SAFETY: NEON was detected on this branch.
                 |vector| unsafe { super::squared_norm_neon(vector) },
                 "neon squared norm",
             );
