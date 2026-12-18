@@ -1,5 +1,6 @@
 use std::fmt;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -41,6 +42,9 @@ enum Fault {
     /// The racing creates' winning response is lost and the client's retry
     /// gets AlreadyExists for its own write.
     LostRaceResponse,
+    /// Every conditional put that lands answers 5xx, and the client's retry
+    /// of it is refused against its own write.
+    RetriedAfterLostResponse,
     /// The store's clock is this far from the host's.
     Clock(chrono::TimeDelta),
 }
@@ -50,14 +54,39 @@ enum Fault {
 struct Faulty {
     inner: InMemory,
     faults: Vec<Fault>,
+    /// Objects under these paths report a `Last-Modified` [`AGE`] older.
+    aged: Vec<Path>,
 }
+
+/// How much older than the store's clock an aged object looks.
+const AGE: chrono::TimeDelta = chrono::TimeDelta::hours(2);
+
+/// A probe directory a crashed run left behind.
+const CRASHED: &str = "tenant/db/probe/6f1c2a52-6d0e-4d7f-9b9e-0c6f6c1d2b3a";
 
 impl Faulty {
     fn new(faults: impl IntoIterator<Item = Fault>) -> Arc<Self> {
+        Self::aging(faults, [])
+    }
+
+    fn aging<'a>(
+        faults: impl IntoIterator<Item = Fault>,
+        aged: impl IntoIterator<Item = &'a str>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner: InMemory::new(),
             faults: faults.into_iter().collect(),
+            aged: aged.into_iter().map(Path::from).collect(),
         })
+    }
+
+    /// The `Last-Modified` offset of `location`.
+    fn offset(&self, location: &Path) -> chrono::TimeDelta {
+        let aged = self
+            .aged
+            .iter()
+            .any(|prefix| location.prefix_matches(prefix));
+        self.clock() - if aged { AGE } else { chrono::TimeDelta::zero() }
     }
 
     fn has(&self, fault: Fault) -> bool {
@@ -81,7 +110,8 @@ impl Faulty {
                 | Fault::ListFails
                 | Fault::DeleteFails
                 | Fault::DeleteNotFound
-                | Fault::LostRaceResponse => None,
+                | Fault::LostRaceResponse
+                | Fault::RetriedAfterLostResponse => None,
             })
             .unwrap_or_default()
     }
@@ -127,7 +157,12 @@ impl ObjectStore for Faulty {
         };
         let racing = matches!(opts.mode, object_store::PutMode::Create)
             && location.filename() == Some("concurrent-create");
+        let conditional = !matches!(opts.mode, object_store::PutMode::Overwrite);
+        let retry = opts.clone();
         match self.inner.put_opts(location, payload.clone(), opts).await {
+            Ok(_) if conditional && self.has(Fault::RetriedAfterLostResponse) => {
+                self.inner.put_opts(location, payload, retry).await
+            }
             Ok(_) if racing && self.has(Fault::LostRaceResponse) => {
                 Err(object_store::Error::AlreadyExists {
                     path: location.to_string(),
@@ -180,7 +215,7 @@ impl ObjectStore for Faulty {
             return Err(generic("head"));
         }
         let mut got = self.inner.get_opts(location, options).await?;
-        got.meta.last_modified += self.clock();
+        got.meta.last_modified += self.offset(location);
         Ok(got)
     }
 
@@ -222,10 +257,14 @@ impl ObjectStore for Faulty {
             return stream::once(async { Err(generic("list")) }).boxed();
         }
         let clock = self.clock();
+        let aged = self.aged.clone();
         self.inner
             .list(prefix)
             .map_ok(move |mut meta| {
-                meta.last_modified += clock;
+                let old = aged
+                    .iter()
+                    .any(|prefix| meta.location.prefix_matches(prefix));
+                meta.last_modified += clock - if old { AGE } else { chrono::TimeDelta::zero() };
                 meta
             })
             .boxed()
@@ -515,8 +554,9 @@ async fn clock_skew_fails_at_install_and_warns_at_startup() {
         assert_eq!(json["checks"][6]["status"], "warn");
     }
 
+    // The limit counts a second of `Last-Modified` resolution against the skew.
     let within = run(
-        Faulty::new([Fault::Clock(chrono::TimeDelta::seconds(59))]),
+        Faulty::new([Fault::Clock(chrono::TimeDelta::seconds(58))]),
         ClockSkewPolicy::Fail,
     )
     .await;
@@ -589,36 +629,211 @@ async fn the_bucket_root_can_be_the_prefix() {
 
 #[tokio::test]
 async fn stale_probes_are_swept_and_nothing_else_is_touched() {
-    let store = Faulty::new([Fault::Clock(-chrono::TimeDelta::hours(2))]);
+    // Everything under `probe/` is old, but only probe-shaped keys are probes.
+    let store = Faulty::aging(
+        [],
+        [
+            CRASHED,
+            "tenant/db/probe/crashed",
+            "tenant/db/probe/loose",
+            "tenant/db/manifest",
+        ],
+    );
     let data = Path::from("tenant/db/manifest/00000000000000000001.manifest");
-    store.put(&data, "x".into()).await.expect("seeds");
-    for object in [
+    let not_probes = [
         "tenant/db/probe/crashed/clock",
-        "tenant/db/probe/crashed/metadata",
-    ] {
+        format!("{CRASHED}/unknown-name").as_str(),
+        format!("{CRASHED}/clock/nested").as_str(),
+        "tenant/db/probe/loose",
+    ]
+    .map(Path::from);
+    for object in not_probes.iter().chain([&data]) {
+        store.put(object, "x".into()).await.expect("seeds");
+    }
+    for object in [format!("{CRASHED}/clock"), format!("{CRASHED}/metadata")] {
         store
             .put(&Path::from(object), "x".into())
             .await
             .expect("seeds");
     }
 
-    let report = run(store.clone(), ClockSkewPolicy::Warn).await;
+    let report = run(store.clone(), ClockSkewPolicy::Fail).await;
 
+    assert!(report.passed(), "{report:?}");
     assert_eq!(report.stale_probes_swept, 2);
     assert!(report.prefix_has_data);
-    assert_eq!(keys(store.as_ref(), &prefix()).await, [data.to_string()]);
+    let mut left = not_probes
+        .iter()
+        .chain([&data])
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    left.sort();
+    assert_eq!(keys(store.as_ref(), &prefix()).await, left);
+}
+
+/// With the bucket root as the prefix, a customer's own `probe/` directory is
+/// not Helix's: nothing in it is deleted, however old.
+#[tokio::test]
+async fn a_bucket_root_prefix_never_sweeps_a_foreign_probe_directory() {
+    let store = Faulty::aging([], ["probe/results"]);
+    let foreign = Path::from("probe/results/2024.csv");
+    store.put(&foreign, "x".into()).await.expect("seeds");
+
+    let report = super::run(store.clone(), &Path::default(), CheckOptions::default())
+        .await
+        .expect("runs");
+
+    assert!(report.passed(), "{report:?}");
+    assert_eq!(report.stale_probes_swept, 0);
+    assert_eq!(
+        keys(store.as_ref(), &Path::default()).await,
+        [foreign.to_string()]
+    );
 }
 
 #[tokio::test]
 async fn fresh_probes_of_another_replica_are_not_swept() {
     let store = Arc::new(InMemory::new());
-    let other = Path::from("tenant/db/probe/other-replica/clock");
+    let other = Path::from(format!("{CRASHED}/clock"));
     store.put(&other, "x".into()).await.expect("seeds");
 
     let report = run(store.clone(), ClockSkewPolicy::Fail).await;
 
     assert_eq!(report.stale_probes_swept, 0);
     assert_eq!(keys(store.as_ref(), &prefix()).await, [other.to_string()]);
+}
+
+/// A host whose clock is hours ahead of the store sees every fresh probe as
+/// old by its own clock. The sweep ages probes by the store's clock, so the
+/// other replica's in-flight probes survive while this host's skew fails.
+#[tokio::test]
+async fn a_host_clock_ahead_of_the_store_does_not_sweep_fresh_probes() {
+    let store = Faulty::new([Fault::Clock(-AGE)]);
+    let other = Path::from(format!("{CRASHED}/clock"));
+    store.put(&other, "x".into()).await.expect("seeds");
+
+    let report = run(store.clone(), ClockSkewPolicy::Warn).await;
+
+    assert_eq!(failures(&report), [CheckName::ClockSkew]);
+    assert_eq!(report.stale_probes_swept, 0);
+    assert_eq!(keys(store.as_ref(), &prefix()).await, [other.to_string()]);
+}
+
+/// A failed clock probe leaves no store clock to age probes by, so nothing is
+/// swept.
+#[tokio::test]
+async fn no_sweep_without_a_store_clock() {
+    let store = Faulty::aging([Fault::StaleHead], [CRASHED]);
+    let crashed = Path::from(format!("{CRASHED}/clock"));
+    store.put(&crashed, "x".into()).await.expect("seeds");
+
+    let report = run(store.clone(), ClockSkewPolicy::Warn).await;
+
+    assert_eq!(report.clock_skew_ms, None);
+    assert_eq!(report.stale_probes_swept, 0);
+    assert_eq!(keys(store.as_ref(), &prefix()).await, [crashed.to_string()]);
+}
+
+/// Conditional puts that land but answer 5xx are retried by the client and
+/// refused against their own writes; the bytes read back prove they landed,
+/// so a compliant store still passes.
+#[tokio::test]
+async fn conditional_puts_retried_after_a_lost_response_pass() {
+    let report = run(
+        Faulty::new([Fault::RetriedAfterLostResponse]),
+        ClockSkewPolicy::Fail,
+    )
+    .await;
+
+    assert!(report.passed(), "{report:?}");
+}
+
+/// A store that refuses a first create-only put and holds other bytes did not
+/// take this run's write.
+#[tokio::test]
+async fn a_create_refused_over_other_bytes_fails() {
+    let store = Arc::new(InMemory::new());
+    let path = Path::from(format!("{CRASHED}/create-only"));
+    store.put(&path, "theirs".into()).await.expect("seeds");
+
+    let created = super::create(
+        store.as_ref(),
+        &path,
+        "first",
+        object_store::Attributes::new(),
+    )
+    .await;
+
+    assert!(
+        created
+            .as_ref()
+            .is_err_and(|detail| detail.contains("create-only put of a new key failed")),
+        "{created:?}"
+    );
+}
+
+/// A host clock that reports each PUT as `slow` seconds long for the samples
+/// `slow_samples` selects, and counts its calls.
+fn host_clock(
+    calls: &AtomicUsize,
+    slow: i64,
+    slow_samples: fn(usize) -> bool,
+) -> impl Fn() -> chrono::DateTime<chrono::Utc> + Sync + '_ {
+    move || {
+        let call = calls.fetch_add(1, Ordering::SeqCst);
+        let before = call.is_multiple_of(2);
+        let now = chrono::Utc::now();
+        match (before, slow_samples(call / 2)) {
+            (true, true) => now - chrono::TimeDelta::seconds(slow),
+            (true, false) | (false, _) => now,
+        }
+    }
+}
+
+/// A PUT retried for 100 s that lands near its end, on a store 90 s behind:
+/// the midpoint alone reads about -40 s and would pass. Counting the round
+/// trip as uncertainty fails it, after every sample stayed slow.
+#[tokio::test]
+async fn a_slow_put_cannot_hide_clock_skew() {
+    let store = Faulty::new([Fault::Clock(-chrono::TimeDelta::seconds(90))]);
+    let calls = AtomicUsize::new(0);
+
+    let sample = super::clock_skew(
+        store.as_ref(),
+        &Path::from(CRASHED),
+        ClockSkewPolicy::Fail,
+        &host_clock(&calls, 100, |_| true),
+    )
+    .await;
+
+    assert_eq!(sample.check.status, Status::Fail, "{:?}", sample.check);
+    assert!(
+        sample.check.detail.contains("round trip"),
+        "{:?}",
+        sample.check
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2 * super::CLOCK_SAMPLES);
+    let skew = sample.skew_ms.expect("measured");
+    assert!((-41_000..=-39_000).contains(&skew), "{skew}");
+}
+
+/// One slow sample is taken again; a fast one decides.
+#[tokio::test]
+async fn a_slow_clock_sample_is_taken_again() {
+    let store = Arc::new(InMemory::new());
+    let calls = AtomicUsize::new(0);
+
+    let sample = super::clock_skew(
+        store.as_ref(),
+        &Path::from(CRASHED),
+        ClockSkewPolicy::Fail,
+        &host_clock(&calls, 100, |sample| sample == 0),
+    )
+    .await;
+
+    assert_eq!(sample.check.status, Status::Pass, "{:?}", sample.check);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert!(sample.skew_ms.expect("measured").abs() < 1_000);
 }
 
 /// Three replicas (the StatefulSet size), each on its own task of a
@@ -646,19 +861,16 @@ async fn an_unlistable_store_is_an_error() {
     .await
     .expect_err("cannot list");
     assert!(
-        matches!(&error, CheckError::List { prefix, .. } if prefix.as_ref() == "tenant/db/probe"),
+        matches!(&error, CheckError::List { prefix, .. } if prefix.as_ref() == "tenant/db"),
         "{error}"
     );
 }
 
 #[tokio::test]
 async fn a_stale_probe_that_cannot_be_deleted_is_an_error() {
-    let store = Faulty::new([
-        Fault::DeleteFails,
-        Fault::Clock(-chrono::TimeDelta::hours(2)),
-    ]);
+    let store = Faulty::aging([Fault::DeleteFails], [CRASHED]);
     store
-        .put(&Path::from("tenant/db/probe/crashed/clock"), "x".into())
+        .put(&Path::from(format!("{CRASHED}/clock")), "x".into())
         .await
         .expect("seeds");
 
@@ -670,12 +882,9 @@ async fn a_stale_probe_that_cannot_be_deleted_is_an_error() {
 
 #[tokio::test]
 async fn a_stale_probe_another_replica_already_swept_is_not_an_error() {
-    let store = Faulty::new([
-        Fault::DeleteNotFound,
-        Fault::Clock(-chrono::TimeDelta::hours(2)),
-    ]);
+    let store = Faulty::aging([Fault::DeleteNotFound], [CRASHED]);
     store
-        .put(&Path::from("tenant/db/probe/crashed/clock"), "x".into())
+        .put(&Path::from(format!("{CRASHED}/clock")), "x".into())
         .await
         .expect("seeds");
 
@@ -692,9 +901,17 @@ async fn failing_cleanup_still_reports_and_leaves_probes_for_the_next_sweep() {
     let report = run(store.clone(), ClockSkewPolicy::Fail).await;
 
     assert!(report.passed(), "{report:?}");
-    assert!(!keys(store.as_ref(), &prefix().join(super::PROBE_DIR))
-        .await
-        .is_empty());
+    let probe_root = prefix().join(super::PROBE_DIR);
+    let left = keys(store.as_ref(), &probe_root).await;
+    // Every probe name but `if-match-missing`, which a compliant store never
+    // creates.
+    assert_eq!(left.len(), super::PROBE_NAMES.len() - 1, "{left:?}");
+    // Everything a run leaves is something the next run's sweep recognises.
+    assert!(
+        left.iter()
+            .all(|key| super::is_probe_object(&probe_root, &Path::from(key.as_str()))),
+        "{left:?}"
+    );
 }
 
 #[test]

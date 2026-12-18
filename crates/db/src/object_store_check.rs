@@ -10,11 +10,19 @@
 //!
 //! # Contract
 //!
-//! - Every probe object lives under `<prefix>/probe/<uuid>/`, so replicas that
-//!   start together never touch each other's keys. [`run`] deletes its own
-//!   directory when it finishes, and first sweeps any `probe/*` object older
-//!   than [`STALE_PROBE_AGE`] that a crashed run left behind. Nothing outside
-//!   `<prefix>/probe/` is ever written or deleted.
+//! - Every probe object lives at `<prefix>/probe/<uuid>/<probe name>`, so
+//!   replicas that start together never touch each other's keys. [`run`]
+//!   deletes its own directory when it finishes, and sweeps probe objects that
+//!   a crashed run left behind: only keys of exactly that shape, and only when
+//!   they are older than [`STALE_PROBE_AGE`] by the store's own clock (the
+//!   `Last-Modified` of this run's clock probe), so a host whose clock is off
+//!   cannot sweep another replica's fresh probes. Nothing else under the
+//!   prefix is ever written or deleted, even when the prefix is the bucket
+//!   root and the customer has an unrelated `probe/` directory.
+//! - A client retry of a conditional put that landed but whose response was
+//!   lost (a 5xx, then `AlreadyExists` or `Precondition` for its own write) is
+//!   recognised by reading the object back: every probe key is unique to this
+//!   run, so bytes that match were written by this run.
 //! - A store that behaves wrongly fails a check; [`run`] still returns `Ok`
 //!   with [`CheckReport::passed`] false. `Err` ([`CheckError`]) means the
 //!   check could not run at all: the prefix cannot be listed, or stale probes
@@ -68,13 +76,37 @@ pub const MAX_CLOCK_SKEW: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
 /// under [`ClockSkewPolicy::Warn`].
 ///
 /// Kept below the garbage collector's 300 s `min_age`, so a pod whose clock
-/// has drifted far enough to let it delete files a writer still needs, or to
-/// sweep other replicas' fresh probes, refuses to start instead.
+/// has drifted far enough to let it delete files a writer still needs refuses
+/// to start instead.
 pub const MAX_STARTUP_CLOCK_SKEW: chrono::TimeDelta = chrono::TimeDelta::seconds(240);
 
-/// Probe objects older than this, by this host's clock, are left over from a
-/// run that crashed and are swept at the start of the next one.
+/// Probe objects older than this, by the store's clock, are left over from a
+/// run that crashed and are swept by the next one.
 pub const STALE_PROBE_AGE: chrono::TimeDelta = chrono::TimeDelta::hours(1);
+
+/// The file names a run writes under its `probe/<uuid>/` directory. The sweep
+/// deletes only keys of that exact shape.
+pub const PROBE_NAMES: [&str; 8] = [
+    "create-only",
+    "if-match",
+    "if-match-source",
+    "if-match-missing",
+    "concurrent-create",
+    "metadata",
+    "head-after-put",
+    "clock",
+];
+
+/// How many clock samples [`run`] takes at most, keeping the one with the
+/// shortest PUT round trip.
+pub const CLOCK_SAMPLES: usize = 3;
+
+/// A clock sample whose PUT round trip is at most this long is kept without
+/// taking another.
+pub const GOOD_CLOCK_SAMPLE_RTT: chrono::TimeDelta = chrono::TimeDelta::seconds(2);
+
+/// How coarse a store's `Last-Modified` can be: S3 truncates it to the second.
+const LAST_MODIFIED_RESOLUTION: chrono::TimeDelta = chrono::TimeDelta::seconds(1);
 
 /// The put-ID metadata key SlateDB stamps on every conditional put.
 const PUT_ID_METADATA: &str = "slatedbputid";
@@ -118,7 +150,8 @@ pub enum CheckName {
     MetadataRoundTrip,
     /// HEAD straight after a PUT sees the new object.
     HeadAfterPut,
-    /// The store's clock is within [`MAX_CLOCK_SKEW`] of this host's.
+    /// The store's clock is within [`MAX_CLOCK_SKEW`] of this host's, counting
+    /// the PUT round trip and `Last-Modified` resolution as uncertainty.
     ClockSkew,
 }
 
@@ -171,13 +204,15 @@ impl Serialize for Check {
 pub struct CheckReport {
     /// Every check, in [`CheckName`] order.
     pub checks: Vec<Check>,
-    /// The store's clock minus this host's, or `None` when the probe object's
-    /// timestamp could not be read (the `clock_skew` check then fails).
+    /// The store's clock minus this host's (the middle of the measured range),
+    /// or `None` when the probe object's timestamp could not be read (the
+    /// `clock_skew` check then fails).
     pub clock_skew_ms: Option<i64>,
     /// Whether any object exists under the prefix outside `probe/`: a virgin
     /// recovery anchor must not be seeded over it.
     pub prefix_has_data: bool,
-    /// How many stale probe objects were deleted before the checks ran.
+    /// How many stale probe objects were deleted. Zero when the clock probe
+    /// failed, because the sweep then has no store clock to age them by.
     pub stale_probes_swept: usize,
 }
 
@@ -230,9 +265,10 @@ pub enum CheckError {
 
 /// Runs every [`CheckName`] against `store` under `<prefix>/probe/<uuid>/`.
 ///
-/// Sweeps stale probes and reports whether `prefix` already holds data first,
-/// then runs the checks one after another, then deletes its own probe
-/// directory. Failing to delete it only logs: the next run sweeps it.
+/// Reports whether `prefix` already holds data first, then runs the checks
+/// one after another, then sweeps stale probes by the store's clock, then
+/// deletes its own probe directory. Failing to delete it only logs: the next
+/// run sweeps it.
 ///
 /// # Errors
 ///
@@ -244,34 +280,6 @@ pub async fn run(
     opts: CheckOptions,
 ) -> Result<CheckReport, CheckError> {
     let probe_root = prefix.clone().join(PROBE_DIR);
-
-    let cutoff = chrono::Utc::now() - STALE_PROBE_AGE;
-    let stale = store
-        .list(Some(&probe_root))
-        .try_filter_map(|meta| {
-            future::ready(Ok((meta.last_modified < cutoff).then_some(meta.location)))
-        })
-        .try_collect::<Vec<_>>()
-        .await
-        .map_err(|source| CheckError::List {
-            prefix: probe_root.clone(),
-            source,
-        })?;
-    let stale_probes_swept = stale.len();
-    store
-        .delete_stream(stream::iter(stale).map(Ok).boxed())
-        // A replica starting alongside may sweep the same object first.
-        .map(|deleted| match deleted {
-            Ok(path) => Ok(path),
-            Err(object_store::Error::NotFound { path, .. }) => Ok(Path::from(path)),
-            Err(error) => Err(error),
-        })
-        .try_collect::<Vec<_>>()
-        .await
-        .map_err(|source| CheckError::Sweep {
-            prefix: probe_root.clone(),
-            source,
-        })?;
 
     let top_level = store
         .list_with_delimiter(Some(prefix))
@@ -322,8 +330,21 @@ pub async fn run(
         },
     })
     .collect::<Vec<_>>();
-    let (clock_skew_ms, clock_check) = clock_skew(store, &dir, opts.clock_skew).await;
-    checks.push(clock_check);
+    let clock = clock_skew(store, &dir, opts.clock_skew, &chrono::Utc::now).await;
+    checks.push(clock.check);
+
+    // Aged by the store's own clock, so a host whose clock is ahead of the
+    // store cannot mistake another replica's in-flight probes for stale ones.
+    let stale_probes_swept = match clock.store_now {
+        Some(store_now) => sweep(store, &probe_root, store_now - STALE_PROBE_AGE).await?,
+        None => {
+            tracing::warn!(
+                %probe_root,
+                "object store check skipped the stale probe sweep: the clock probe failed"
+            );
+            0
+        }
+    };
 
     store
         .delete_stream(store.list(Some(&dir)).map_ok(|meta| meta.location).boxed())
@@ -341,10 +362,61 @@ pub async fn run(
         );
     Ok(CheckReport {
         checks,
-        clock_skew_ms,
+        clock_skew_ms: clock.skew_ms,
         prefix_has_data,
         stale_probes_swept,
     })
+}
+
+/// Whether `location` is a probe object some run wrote: exactly
+/// `<probe_root>/<uuid>/<one of PROBE_NAMES>`.
+fn is_probe_object(probe_root: &Path, location: &Path) -> bool {
+    let Some(parts) = location.prefix_match(probe_root) else {
+        return false;
+    };
+    let parts = parts.collect::<Vec<_>>();
+    let [run, name] = &parts[..] else {
+        return false;
+    };
+    uuid::Uuid::parse_str(run.as_ref()).is_ok() && PROBE_NAMES.contains(&name.as_ref())
+}
+
+/// Deletes every probe object under `probe_root` last modified before
+/// `cutoff`, returning how many it deleted.
+async fn sweep(
+    store: &dyn ObjectStore,
+    probe_root: &Path,
+    cutoff: chrono::DateTime<chrono::Utc>,
+) -> Result<usize, CheckError> {
+    let stale = store
+        .list(Some(probe_root))
+        .try_filter_map(|meta| {
+            future::ready(Ok((meta.last_modified < cutoff
+                && is_probe_object(probe_root, &meta.location))
+            .then_some(meta.location)))
+        })
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(|source| CheckError::List {
+            prefix: probe_root.clone(),
+            source,
+        })?;
+    let swept = stale.len();
+    store
+        .delete_stream(stream::iter(stale).map(Ok).boxed())
+        // A replica starting alongside may sweep the same object first.
+        .map(|deleted| match deleted {
+            Ok(path) => Ok(path),
+            Err(object_store::Error::NotFound { path, .. }) => Ok(Path::from(path)),
+            Err(error) => Err(error),
+        })
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(|source| CheckError::Sweep {
+            prefix: probe_root.clone(),
+            source,
+        })?;
+    Ok(swept)
 }
 
 /// A check's verdict: `Ok` with what passed, `Err` with what broke.
@@ -356,12 +428,51 @@ async fn read(store: &dyn ObjectStore, path: &Path) -> Result<bytes::Bytes, Stri
         .map_err(|error: object_store::Error| format!("reading {path} back failed: {error}"))
 }
 
+/// A create-only put of a key only this run writes, returning the version the
+/// store gave it.
+///
+/// A put that landed but whose response was lost (a 5xx) is retried by the
+/// client and refused with `AlreadyExists` for its own write. The key is under
+/// this run's fresh UUID directory, so stored bytes equal to `bytes` prove the
+/// first attempt landed, and that counts as created.
+async fn create(
+    store: &dyn ObjectStore,
+    path: &Path,
+    bytes: &'static str,
+    attributes: object_store::Attributes,
+) -> Result<object_store::UpdateVersion, String> {
+    let opts = object_store::PutOptions {
+        mode: object_store::PutMode::Create,
+        attributes,
+        ..Default::default()
+    };
+    match store.put_opts(path, bytes.into(), opts).await {
+        Ok(put) => Ok(object_store::UpdateVersion {
+            e_tag: put.e_tag,
+            version: put.version,
+        }),
+        Err(refused @ object_store::Error::AlreadyExists { .. }) => {
+            let landed = async {
+                let got = store.get(path).await?;
+                let meta = got.meta.clone();
+                Ok::<_, object_store::Error>((meta, got.bytes().await?))
+            }
+            .await;
+            match landed {
+                Ok((meta, stored)) if stored == bytes => Ok(object_store::UpdateVersion {
+                    e_tag: meta.e_tag,
+                    version: meta.version,
+                }),
+                Ok(_) | Err(_) => Err(format!("a create-only put of a new key failed: {refused}")),
+            }
+        }
+        Err(error) => Err(format!("a create-only put of a new key failed: {error}")),
+    }
+}
+
 async fn create_only_twice(store: &dyn ObjectStore, dir: &Path) -> Verdict {
     let path = dir.clone().join("create-only");
-    store
-        .put_opts(&path, "first".into(), object_store::PutMode::Create.into())
-        .await
-        .map_err(|error| format!("a create-only put of a new key failed: {error}"))?;
+    create(store, &path, "first", object_store::Attributes::new()).await?;
     match store
         .put_opts(&path, "second".into(), object_store::PutMode::Create.into())
         .await
@@ -391,26 +502,35 @@ async fn create_only_twice(store: &dyn ObjectStore, dir: &Path) -> Verdict {
 
 async fn stale_if_match(store: &dyn ObjectStore, dir: &Path) -> Verdict {
     let path = dir.clone().join("if-match");
-    let created = store
-        .put_opts(&path, "v1".into(), object_store::PutMode::Create.into())
-        .await
-        .map_err(|error| format!("a create-only put of a new key failed: {error}"))?;
-    if created.e_tag.is_none() && created.version.is_none() {
+    // S3 and Azure match the ETag, GCS the generation in `version`.
+    let first = create(store, &path, "v1", object_store::Attributes::new()).await?;
+    if first.e_tag.is_none() && first.version.is_none() {
         return Err("the store returned neither an ETag nor a version for a put".to_string());
     }
-    // S3 and Azure match the ETag, GCS the generation in `version`.
-    let first = object_store::UpdateVersion {
-        e_tag: created.e_tag,
-        version: created.version,
-    };
-    store
+    match store
         .put_opts(
             &path,
             "v2".into(),
             object_store::PutMode::Update(first.clone()).into(),
         )
         .await
-        .map_err(|error| format!("an overwrite matching the current version failed: {error}"))?;
+    {
+        Ok(_) => {}
+        // A client retry of an overwrite that landed is refused against its
+        // own write; the stored bytes show whether it landed.
+        Err(refused @ object_store::Error::Precondition { .. }) => {
+            if read(store, &path).await.ok().as_deref() != Some(b"v2".as_slice()) {
+                return Err(format!(
+                    "an overwrite matching the current version failed: {refused}"
+                ));
+            }
+        }
+        Err(error) => {
+            return Err(format!(
+                "an overwrite matching the current version failed: {error}"
+            ));
+        }
+    }
     match store
         .put_opts(
             &path,
@@ -444,19 +564,8 @@ async fn stale_if_match(store: &dyn ObjectStore, dir: &Path) -> Verdict {
 
 async fn if_match_missing_key(store: &dyn ObjectStore, dir: &Path) -> Verdict {
     let source = dir.clone().join("if-match-source");
-    let created = store
-        .put_opts(
-            &source,
-            "source".into(),
-            object_store::PutMode::Create.into(),
-        )
-        .await
-        .map_err(|error| format!("a create-only put of a new key failed: {error}"))?;
+    let version = create(store, &source, "source", object_store::Attributes::new()).await?;
     let missing = dir.clone().join("if-match-missing");
-    let version = object_store::UpdateVersion {
-        e_tag: created.e_tag,
-        version: created.version,
-    };
     match store
         .put_opts(
             &missing,
@@ -554,16 +663,7 @@ async fn metadata_round_trip(store: &dyn ObjectStore, dir: &Path) -> Verdict {
     let put_id = uuid::Uuid::new_v4().to_string();
     let mut attributes = object_store::Attributes::new();
     attributes.insert(key.clone(), put_id.clone().into());
-    store
-        .put_opts(
-            &path,
-            "metadata".into(),
-            object_store::PutOptions {
-                mode: object_store::PutMode::Create,
-                attributes,
-                ..Default::default()
-            },
-        )
+    create(store, &path, "metadata", attributes)
         .await
         .map_err(|error| format!("a put with custom metadata failed: {error}"))?;
     let head = store
@@ -608,55 +708,101 @@ async fn head_after_put(store: &dyn ObjectStore, dir: &Path) -> Verdict {
     }
 }
 
+/// What [`clock_skew`] measured.
+struct ClockSample {
+    /// The `clock_skew` check.
+    check: Check,
+    /// The middle of the measured skew range, in milliseconds.
+    skew_ms: Option<i64>,
+    /// The store's clock when the probe landed: its `Last-Modified`.
+    store_now: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// Measures the store's clock against this host's from a fresh object's
 /// `Last-Modified`, which S3 reports to the second.
+///
+/// The store stamped the object at some point between this host's `before`
+/// and `after`, which a slow or retried PUT can push minutes apart, and
+/// `Last-Modified` may be truncated by up to a second. So the skew is only
+/// known to lie in `[last_modified - after, last_modified + 1 s - before]`.
+/// Up to [`CLOCK_SAMPLES`] samples are taken, stopping at the first whose
+/// round trip is at most [`GOOD_CLOCK_SAMPLE_RTT`], and the narrowest range is
+/// judged by its worst end, so a slow PUT can never hide a skew past the
+/// limit. `now` is this host's clock.
 async fn clock_skew(
     store: &dyn ObjectStore,
     dir: &Path,
     policy: ClockSkewPolicy,
-) -> (Option<i64>, Check) {
-    let check = |status, detail| Check {
-        name: CheckName::ClockSkew,
-        status,
-        detail,
+    now: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Sync),
+) -> ClockSample {
+    let failed = |detail| ClockSample {
+        check: Check {
+            name: CheckName::ClockSkew,
+            status: Status::Fail,
+            detail,
+        },
+        skew_ms: None,
+        store_now: None,
     };
     let path = dir.clone().join("clock");
-    let before = chrono::Utc::now();
-    let measured = async {
-        store
-            .put(&path, "clock".into())
-            .await
-            .map_err(|error| format!("a put failed: {error}"))?;
-        let after = chrono::Utc::now();
-        let meta = store
-            .head(&path)
-            .await
-            .map_err(|error| format!("HEAD after a put failed: {error}"))?;
-        Ok((after, meta.last_modified))
+    // (before, after, last_modified) of the sample with the shortest round trip.
+    let mut best: Option<[chrono::DateTime<chrono::Utc>; 3]> = None;
+    for _ in 0..CLOCK_SAMPLES {
+        let before = now();
+        match store.put(&path, "clock".into()).await {
+            Ok(_) => {}
+            Err(error) => return failed(format!("a put failed: {error}")),
+        }
+        let after = now();
+        let last_modified = match store.head(&path).await {
+            Ok(meta) => meta.last_modified,
+            Err(error) => return failed(format!("HEAD after a put failed: {error}")),
+        };
+        best = Some(match best {
+            Some(kept @ [kept_before, kept_after, _])
+                if kept_after - kept_before <= after - before =>
+            {
+                kept
+            }
+            Some(_) | None => [before, after, last_modified],
+        });
+        if after - before <= GOOD_CLOCK_SAMPLE_RTT {
+            break;
+        }
     }
-    .await;
-    let (after, last_modified) = match measured {
-        Ok(measured) => measured,
-        Err(detail) => return (None, check(Status::Fail, detail)),
-    };
-    let skew = last_modified - (before + (after - before) / 2);
-    let skew_ms = skew.num_milliseconds();
+    let [before, after, last_modified] =
+        best.expect("CLOCK_SAMPLES is at least one, and every failed sample returned");
+    let low = last_modified - after;
+    let high = last_modified + LAST_MODIFIED_RESOLUTION - before;
+    let skew = low + (high - low) / 2;
+    let worst = low.abs().max(high.abs());
     let limit = match policy {
         ClockSkewPolicy::Fail => MAX_CLOCK_SKEW,
         ClockSkewPolicy::Warn => MAX_STARTUP_CLOCK_SKEW,
     };
-    let status = match (skew.abs() <= MAX_CLOCK_SKEW, skew.abs() <= limit) {
+    let status = match (worst <= MAX_CLOCK_SKEW, worst <= limit) {
         (true, _) => Status::Pass,
         (false, true) => Status::Warn,
         (false, false) => Status::Fail,
     };
     let detail = format!(
-        "the store's clock is {skew_ms} ms from this host's (pass up to {} ms, fail above {} \
-         ms); SlateDB's garbage collector compares the two",
+        "the store's clock is {} to {} ms from this host's (PUT round trip {} ms; pass up to \
+         {} ms, fail above {} ms); SlateDB's garbage collector compares the two",
+        low.num_milliseconds(),
+        high.num_milliseconds(),
+        (after - before).num_milliseconds(),
         MAX_CLOCK_SKEW.num_milliseconds(),
         limit.num_milliseconds()
     );
-    (Some(skew_ms), check(status, detail))
+    ClockSample {
+        check: Check {
+            name: CheckName::ClockSkew,
+            status,
+            detail,
+        },
+        skew_ms: Some(skew.num_milliseconds()),
+        store_now: Some(last_modified),
+    }
 }
 
 #[cfg(test)]
