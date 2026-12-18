@@ -112,29 +112,62 @@ pub(crate) trait Reclaim: Send + Sync {
     fn reclaim(&self);
 }
 struct State {
-    limit: usize,
-    used: AtomicUsize,
-    peak: AtomicUsize,
+    memory: Memory,
     point_gets: AtomicUsize,
     multi_get_batches: AtomicUsize,
     multi_get_keys: AtomicUsize,
     scans: AtomicUsize,
     scan_rows: AtomicUsize,
-    reclaim: parking_lot::Mutex<Option<std::sync::Weak<dyn Reclaim>>>,
+}
+/// Whether a budget charges the allocations it admits.
+enum Memory {
+    /// Admission fails once the live total would pass `limit`.
+    Metered {
+        limit: usize,
+        used: AtomicUsize,
+        peak: AtomicUsize,
+        reclaim: parking_lot::Mutex<Option<std::sync::Weak<dyn Reclaim>>>,
+    },
+    /// Every allocation is admitted and none is counted: the budget only
+    /// records reads.
+    Unmetered,
 }
 impl Budget {
     pub fn new(limit: usize) -> Self {
-        Self(Arc::new(State {
+        Self::with_memory(Memory::Metered {
             limit,
             used: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
+            reclaim: parking_lot::Mutex::new(None),
+        })
+    }
+
+    /// A budget that records reads and admits every allocation without
+    /// counting it, for work whose memory the request does not bound.
+    ///
+    /// Its reservations hold no charge, so an owner may drop them while it
+    /// keeps what they admitted ([`bitmap::Bitmap::into_unbudgeted`]).
+    pub(crate) fn reads_only() -> Self {
+        Self::with_memory(Memory::Unmetered)
+    }
+
+    fn with_memory(memory: Memory) -> Self {
+        Self(Arc::new(State {
+            memory,
             point_gets: AtomicUsize::new(0),
             multi_get_batches: AtomicUsize::new(0),
             multi_get_keys: AtomicUsize::new(0),
             scans: AtomicUsize::new(0),
             scan_rows: AtomicUsize::new(0),
-            reclaim: parking_lot::Mutex::new(None),
         }))
+    }
+
+    /// Whether its reservations charge the request.
+    pub(crate) fn is_metered(&self) -> bool {
+        match self.0.memory {
+            Memory::Metered { .. } => true,
+            Memory::Unmetered => false,
+        }
     }
     pub(crate) fn reserve(&self, bytes: usize) -> Result<Reservation> {
         let mut reservation = Reservation {
@@ -163,30 +196,44 @@ impl Budget {
     /// Existing owners retain their guards; evaluation only records high-water
     /// admission and never retains a reservation after its values are consumed.
     pub(crate) fn evaluation_memory(&self) -> r::EvaluationMemory<'_> {
-        r::EvaluationMemory::observed(
-            self.0.limit,
-            self.0.used.load(Ordering::Relaxed),
-            &self.0.peak,
-        )
-        .expect("request reservations remain within their budget")
+        let Memory::Metered {
+            limit, used, peak, ..
+        } = &self.0.memory
+        else {
+            return r::EvaluationMemory::new(usize::MAX);
+        };
+        r::EvaluationMemory::observed(*limit, used.load(Ordering::Relaxed), peak)
+            .expect("request reservations remain within their budget")
     }
 
     pub(crate) fn available(&self) -> usize {
-        self.0
-            .limit
-            .saturating_sub(self.0.used.load(Ordering::Relaxed))
+        let Memory::Metered { limit, used, .. } = &self.0.memory else {
+            return usize::MAX;
+        };
+        limit.saturating_sub(used.load(Ordering::Relaxed))
     }
     /// Keep only a weak callback: retained buffers themselves own budget guards.
+    /// An unmetered budget never runs short, so it keeps none.
     pub(crate) fn set_reclaimer(&self, reclaim: std::sync::Weak<dyn Reclaim>) {
-        let mut current = self.0.reclaim.lock();
+        let Memory::Metered {
+            reclaim: current, ..
+        } = &self.0.memory
+        else {
+            return;
+        };
+        let mut current = current.lock();
         assert!(current
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
             .is_none());
         *current = Some(reclaim);
     }
+    /// The highest live total, or 0 for an unmetered budget.
     pub(crate) fn peak(&self) -> usize {
-        self.0.peak.load(Ordering::Relaxed)
+        let Memory::Metered { peak, .. } = &self.0.memory else {
+            return 0;
+        };
+        peak.load(Ordering::Relaxed)
     }
 
     pub(crate) fn record_reads(&self, reads: StorageReadUsage) {
@@ -312,38 +359,38 @@ impl Reservation {
             bytes <= self.bytes,
             "released bytes exceed their reservation"
         );
-        self.budget.0.used.fetch_sub(bytes, Ordering::Relaxed);
         self.bytes -= bytes;
+        let Memory::Metered { used, .. } = &self.budget.0.memory else {
+            return;
+        };
+        used.fetch_sub(bytes, Ordering::Relaxed);
     }
 
     pub fn resize(&mut self, bytes: usize) -> Result<()> {
+        let Memory::Metered {
+            limit,
+            used,
+            peak,
+            reclaim,
+        } = &self.budget.0.memory
+        else {
+            self.bytes = bytes;
+            return Ok(());
+        };
         if bytes <= self.bytes {
-            self.budget
-                .0
-                .used
-                .fetch_sub(self.bytes - bytes, Ordering::Relaxed);
+            used.fetch_sub(self.bytes - bytes, Ordering::Relaxed);
             self.bytes = bytes;
             return Ok(());
         }
         let additional = bytes - self.bytes;
         let admit = || {
-            self.budget
-                .0
-                .used
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                    used.checked_add(additional)
-                        .filter(|total| *total <= self.budget.0.limit)
-                })
+            used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(additional).filter(|total| total <= limit)
+            })
         };
         let previous = admit()
             .or_else(|used| {
-                let reclaim = self
-                    .budget
-                    .0
-                    .reclaim
-                    .lock()
-                    .as_ref()
-                    .and_then(std::sync::Weak::upgrade);
+                let reclaim = reclaim.lock().as_ref().and_then(std::sync::Weak::upgrade);
                 let Some(reclaim) = reclaim else {
                     return Err(used);
                 };
@@ -351,17 +398,17 @@ impl Reservation {
                 admit()
             })
             .map_err(|_| HelixDbError::QueryMemoryLimitExceeded)?;
-        self.budget
-            .0
-            .peak
-            .fetch_max(previous + additional, Ordering::Relaxed);
+        peak.fetch_max(previous + additional, Ordering::Relaxed);
         self.bytes = bytes;
         Ok(())
     }
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.budget.0.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        let Memory::Metered { used, .. } = &self.budget.0.memory else {
+            return;
+        };
+        used.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 
@@ -394,6 +441,10 @@ impl Budget {
     }
 
     fn read_owner(&self, len: usize, bytes: impl FnOnce() -> Bytes) -> Result<Bytes> {
+        // A reads-only budget charges nothing, so the read needs no owner.
+        if !self.is_metered() {
+            return Ok(bytes());
+        }
         // Besides the owner/refcount, reserve room for byte handles in a growing
         // read-result vector. Sharing or slicing the admitted Bytes keeps the
         // entire original read charged until its final reference is released.
@@ -624,5 +675,44 @@ mod tests {
         assert!(budget.available() < 4096);
         drop(empty);
         assert_eq!(budget.available(), 4096);
+    }
+
+    /// A reads-only budget counts reads like any other, admits every
+    /// allocation and keeps no live total or peak.
+    #[test]
+    fn a_reads_only_budget_records_reads_and_charges_nothing() {
+        struct Never;
+        impl Reclaim for Never {
+            fn reclaim(&self) {
+                unreachable!("an unmetered budget never runs short");
+            }
+        }
+        let budget = Budget::reads_only();
+        assert!(!budget.is_metered());
+        assert!(Budget::new(1).is_metered());
+        let never: Arc<dyn Reclaim> = Arc::new(Never);
+        budget.set_reclaimer(Arc::downgrade(&never));
+        let mut held = budget.reserve(usize::MAX).unwrap();
+        let split = held.split(10);
+        held.shrink_to(1);
+        held.resize(usize::MAX).unwrap();
+        held.release(usize::MAX);
+        let retained = budget.retain_read(Bytes::from(vec![7; 2048])).unwrap();
+        budget.record_reads(StorageReadUsage {
+            point_gets: 2,
+            scans: 1,
+            ..StorageReadUsage::default()
+        });
+        assert_eq!((budget.available(), budget.peak()), (usize::MAX, 0));
+        assert_eq!(budget.evaluation_memory().available(), usize::MAX);
+        assert_eq!(
+            budget.reads(),
+            StorageReadUsage {
+                point_gets: 2,
+                scans: 1,
+                ..StorageReadUsage::default()
+            }
+        );
+        assert_eq!((held.bytes(), split.bytes(), retained.len()), (0, 10, 2048));
     }
 }
