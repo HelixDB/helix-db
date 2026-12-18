@@ -1006,14 +1006,6 @@ async fn legacy_rows_block_adoption_validation() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-fn exact_limit(metric: VectorDistanceMetric, dimension: usize) -> f64 {
-    match metric {
-        VectorDistanceMetric::Euclidean => (f64::from(f32::MAX) / (8.0 * dimension as f64)).sqrt(),
-        VectorDistanceMetric::Manhattan => f64::from(f32::MAX) / (4.0 * dimension as f64),
-        VectorDistanceMetric::Cosine => unreachable!("cosine has no magnitude limit"),
-    }
-}
-
 #[test]
 fn limits_round_down_for_every_boundary_dimension() {
     for dimension in [1_usize, 15, 16, 17, 31, 32, 33, 1536, u32::MAX as usize] {
@@ -1025,7 +1017,7 @@ fn limits_round_down_for_every_boundary_dimension() {
             let limit = VectorComponentLimit::try_new(metric, dimension)
                 .unwrap()
                 .unwrap();
-            let exact = exact_limit(metric, dimension.get());
+            let exact = magnitude_oracle::exact_limit(metric, dimension.get()).unwrap();
             assert_eq!(limit.metric(), metric);
             assert_eq!(limit.dimension(), dimension);
             assert!(limit.inclusive_maximum().is_finite());
