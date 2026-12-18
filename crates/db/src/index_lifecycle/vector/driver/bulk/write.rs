@@ -73,7 +73,6 @@ pub(super) enum GraphSlot {
 /// Pass 3 of one build.
 pub(super) struct Writing {
     pub(super) graph: GraphSlot,
-    /// Nodes the graph was linked with.
     pub(super) nodes: u32,
     /// Link changes of unlinked nodes not yet confirmed stored, oldest first.
     pub(super) journal: Vec<LinkChange>,

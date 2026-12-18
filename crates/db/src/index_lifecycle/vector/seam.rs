@@ -353,7 +353,6 @@ impl VectorDriverSeam {
             .store(true, Ordering::Relaxed);
     }
 
-    /// Entries publication planning evicted from its sessions.
     pub(crate) fn publication_evictions(&self) -> u64 {
         self.armed_hooks()
             .publication_evictions

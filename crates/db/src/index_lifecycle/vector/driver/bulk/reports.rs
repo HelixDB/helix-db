@@ -79,7 +79,6 @@ impl VectorBuildReports {
         self.seam.before_status_records().await;
     }
 
-    /// The seam of the driver whose builds these are.
     #[cfg(test)]
     pub(crate) fn seam(&self) -> &VectorDriverSeam {
         &self.seam

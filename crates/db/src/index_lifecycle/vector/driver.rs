@@ -280,7 +280,6 @@ impl VectorIndexDriver {
         self.build_cache.forget_all().await;
     }
 
-    /// Bytes the bulk builds of this driver reserve together.
     #[cfg(test)]
     pub(crate) fn bulk_reserved_bytes(&self) -> u64 {
         self.bulk.reserved_bytes()

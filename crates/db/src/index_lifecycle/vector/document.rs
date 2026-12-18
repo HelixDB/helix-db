@@ -23,12 +23,10 @@ pub(crate) struct VectorIndexedDocument {
 }
 
 impl VectorIndexedDocument {
-    /// Borrows the canonical partition used by mapping and applied-state rows.
     pub(crate) const fn partition(&self) -> &TextPartition {
         &self.partition
     }
 
-    /// Borrows the exact validated f32 vector staged into HNSW.
     pub(crate) fn vector(&self) -> &[f32] {
         &self.vector
     }
