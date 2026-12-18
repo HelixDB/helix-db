@@ -1,6 +1,6 @@
 //! A lowered count's native program runs under the request's deadline, like the
-//! row-mode MATCH it replaces, but outside its row budget, like the same count
-//! on the native frontend.
+//! row-mode MATCH it replaces, but outside its row memory budget, like the same
+//! count on the native frontend. Its reads count toward the request's.
 use super::super::*;
 use crate::execution::interpreter::test_support;
 use helix_planner::context;
@@ -73,10 +73,11 @@ async fn every_deadline_check_of_a_lowered_count_stops_it() {
     db.close().await.unwrap();
 }
 
-/// The native program runs outside the request's row budget, as the same
-/// count does on the native frontend: `memory_bytes` does not bound it, and
-/// `peak_memory_bytes` and `reads` report only the count row. A label of 2000
-/// nodes and a missing label report the same usage.
+/// The native program runs outside the request's row memory budget, as the
+/// same count does on the native frontend: `memory_bytes` does not bound it,
+/// and `peak_memory_bytes` reports only the count row. Its reads are reported:
+/// a label count reads its label's bitmap, so a label of 2000 nodes and a
+/// missing label report the same usage.
 #[tokio::test]
 async fn lowered_counts_run_outside_the_row_budget() {
     let db = test_support::open_db("native-count-memory").await;
@@ -116,7 +117,8 @@ async fn lowered_counts_run_outside_the_row_budget() {
         full.resources.peak_memory_bytes,
         empty.resources.peak_memory_bytes
     );
-    assert_eq!(
+    assert_eq!(full.resources.reads, empty.resources.reads);
+    assert_ne!(
         full.resources.reads,
         crate::cypher::StorageReadUsage::default()
     );
@@ -127,5 +129,37 @@ async fn lowered_counts_run_outside_the_row_budget() {
     )
     .await;
     assert_eq!(limited.rows, vec![vec![json!(2000)]]);
+    db.close().await.unwrap();
+}
+
+/// The reads-only budget that reports a native program's reads bounds none of
+/// its batches: an expansion count reads its anchors' edges together, as it
+/// does on the native frontend. Read one anchor at a time, 2000 anchors take
+/// 2000 multi-gets and twice as many point gets.
+#[tokio::test]
+async fn lowered_expansion_counts_read_their_anchors_together() {
+    let db = test_support::open_db("native-count-batches").await;
+    db.cypher(crate::cypher::Request::new(
+        "UNWIND range(1, 2000) AS i CREATE (:User)-[:FOLLOWS]->(:Other)",
+    ))
+    .await
+    .unwrap();
+    let text = "MATCH (a:User)-[:FOLLOWS]->(b:Other) RETURN count(*)";
+    let plan = r::plan(
+        helix_cypher::compile(text).unwrap(),
+        &db.planner_context(context::ParamBindings::default()),
+    )
+    .unwrap();
+    assert!(plan.native_counts().is_some(), "{text}");
+    let response = Interpreter::new(&db, context::ParamBindings::default())
+        .execute_rows(&plan, &BTreeMap::new(), Limits::default())
+        .await
+        .unwrap();
+    assert_eq!(response.rows, vec![vec![json!(2000)]]);
+    let reads = response.resources.reads;
+    assert!(
+        reads.point_gets < 16 && reads.multi_get_batches < 16 && reads.scans > 0,
+        "{reads:?}"
+    );
     db.close().await.unwrap();
 }
