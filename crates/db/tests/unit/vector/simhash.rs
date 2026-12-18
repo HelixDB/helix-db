@@ -14,7 +14,8 @@ use slatedb::{Db, IsolationLevel};
 
 use super::*;
 use crate::encoding::keys::scope::{DataScope, TenantId};
-use crate::search::vector::{self, SimHasherRegistryLimits, VectorDimension, VectorDistanceMetric};
+use crate::search::vector::simhash::SimHasherRegistryLimits;
+use crate::search::vector::{self, VectorDimension, VectorDistanceMetric};
 
 /// Verifies every fallible cache-construction and descriptor-identity boundary.
 #[test]

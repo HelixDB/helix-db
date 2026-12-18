@@ -141,8 +141,8 @@ mod tests {
 
     use super::*;
     use crate::encoding::keys::scope::DataScope;
+    use crate::search::vector::cache::registry::VectorCacheRole;
     use crate::search::vector::distance::{Cosine, Euclidean};
-    use crate::search::vector::VectorCacheRole;
     use crate::search::vector::{
         VectorDimension, VectorGenerationIdentity, VectorMemoryStoreBuilder,
     };

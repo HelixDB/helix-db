@@ -13,6 +13,8 @@
 
 use super::domain::VectorMagnitudeDomainError;
 use super::*;
+use crate::encoding::v2::values::indexes::vector as vector_values;
+use crate::error::HelixDbError;
 use crate::query_service::QueryServiceError;
 
 /// Everything a caller can observe about one database error.

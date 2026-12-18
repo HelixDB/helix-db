@@ -206,7 +206,10 @@ fn run_cache_contracts<D: Distance>() {
     assert!(cache.simhashes.oldest().is_none());
     cache.put_item(0, 7, None, 3);
     cache.put_item(0, 7, None, 5);
-    cache.put_simhash(7, Some(crate::search::vector::SimHash::from_bits(7)));
+    cache.put_simhash(
+        7,
+        Some(crate::search::vector::simhash::SimHash::from_bits(7)),
+    );
     cache.put_simhash(7, None);
     assert!(matches!(cache.item(0, 7), Some(None)));
     assert!(cache.evict_oldest_item());
@@ -1054,7 +1057,7 @@ async fn run_graph_delete_contracts(db: &Db) {
     let rows = VectorWriteRows::new(&measured, index.row_keyspace());
     let simhash_cache = index.simhash_cache(3).unwrap();
     simhash_cache
-        .set(&txn, 997, vector::SimHash::from_bits(997))
+        .set(&txn, 997, vector::simhash::SimHash::from_bits(997))
         .unwrap();
     rows.put_layer0_neighbors(997, &[2, 3]).unwrap();
     let identity = index.build_session_identity().clone();
@@ -1081,7 +1084,7 @@ async fn run_graph_delete_contracts(db: &Db) {
     session.flush_all(&measured).unwrap();
 
     simhash_cache
-        .set(&txn, 998, vector::SimHash::from_bits(998))
+        .set(&txn, 998, vector::simhash::SimHash::from_bits(998))
         .unwrap();
     rows.put_layer0_neighbors(998, &[1, 2]).unwrap();
     let mut existing_link = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
@@ -1224,10 +1227,10 @@ async fn run_graph_delete_contracts(db: &Db) {
     rows.put_reverse_locator(4, 0, 99).unwrap();
     let simhash_cache = index.simhash_cache(3).unwrap();
     simhash_cache
-        .set(&txn, 98, vector::SimHash::from_bits(98))
+        .set(&txn, 98, vector::simhash::SimHash::from_bits(98))
         .unwrap();
     simhash_cache
-        .set(&txn, 99, vector::SimHash::from_bits(99))
+        .set(&txn, 99, vector::simhash::SimHash::from_bits(99))
         .unwrap();
     rows.put_upper_neighbors(3, 97, &[4]).unwrap();
     rows.put_reverse_locator(4, 3, 97).unwrap();

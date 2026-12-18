@@ -20,6 +20,7 @@ use super::*;
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
+use crate::search::vector::hnsw::model::Candidate;
 use crate::search::vector::hnsw::mutation::{
     FreshVectorBuildProof, MutationOpCache, MutationScratch,
 };
@@ -27,7 +28,7 @@ use crate::search::vector::hnsw::mutation::{InsertQuery, MutationContext};
 use crate::search::vector::storage::VectorRows;
 use crate::search::vector::VectorDimension;
 use crate::search::vector::{
-    self, Candidate, SearchParams, ValidatedVectorGenerationHandle, VectorBuildSession,
+    self, SearchParams, ValidatedVectorGenerationHandle, VectorBuildSession,
     VectorGenerationIdentity,
 };
 
@@ -294,7 +295,7 @@ proptest! {
             .iter()
             .map(|(distance, node)| Candidate::try_new(NodeId::from(*node), distance.get()).unwrap())
             .collect::<Vec<_>>();
-        let serial = vector::select_diverse(
+        let serial = vector::hnsw::neighbor_set::select_diverse(
             reference,
             candidates
                 .iter()

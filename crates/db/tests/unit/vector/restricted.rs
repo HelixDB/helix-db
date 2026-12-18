@@ -1325,10 +1325,13 @@ async fn directoryless_bridge_corrupt_simhash_fails_closed() {
 
 #[test]
 fn bridge_enqueue_prefers_known_ranks_and_queues_each_node_once() {
-    let query_hash = crate::search::vector::SimHash::from_bits(0);
+    let query_hash = crate::search::vector::simhash::SimHash::from_bits(0);
     let mut bridge_state = RestrictedBridgeState {
         simhash_cache: HashMap::from([
-            (1, Some(crate::search::vector::SimHash::from_bits(0b111))),
+            (
+                1,
+                Some(crate::search::vector::simhash::SimHash::from_bits(0b111)),
+            ),
             (2, None),
         ]),
         known_hamming: HashMap::from([(2, 5)]),
@@ -1363,11 +1366,11 @@ fn bridge_enqueue_prefers_known_ranks_and_queues_each_node_once() {
 fn estimated_bridges_keep_their_lowest_rediscovered_estimate() {
     // Node 1 has rank 4. Node 7 is first reached from a far row and node 8
     // from a row whose estimate ties node 1's rank.
-    let query_hash = crate::search::vector::SimHash::from_bits(0);
+    let query_hash = crate::search::vector::simhash::SimHash::from_bits(0);
     let mut bridge_state = RestrictedBridgeState {
         simhash_cache: HashMap::from([(
             1,
-            Some(crate::search::vector::SimHash::from_bits(0b1111)),
+            Some(crate::search::vector::simhash::SimHash::from_bits(0b1111)),
         )]),
         known_hamming: HashMap::new(),
         queue: BridgeQueue::default(),

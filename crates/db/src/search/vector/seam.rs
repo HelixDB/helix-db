@@ -403,3 +403,10 @@ impl VectorSeam {
             .store(successful_reads, Ordering::Release);
     }
 }
+
+/// A transaction recording its vector writes, whose storage calls run the
+/// vector seam.
+pub(crate) type MeasuredVectorTransaction<'txn> =
+    crate::transaction::recording::Recording<'txn, VectorSeam>;
+/// Vector write state shared by every binding of one planning transaction.
+pub(crate) type VectorWriteRecorder = crate::transaction::recording::Recorder<VectorSeam>;

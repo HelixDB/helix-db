@@ -9,9 +9,10 @@ use crate::encoding::v2::values::indexes::vector::encode_layer0_neighbors;
 use crate::search::vector::cache::store::{VectorMemoryDirtyRows, VectorMemoryStoreBuilder};
 use crate::search::vector::distance::{Cosine, Euclidean};
 use crate::search::vector::hnsw::mutation::{InsertQuery, MutationContext};
+use crate::search::vector::simhash::SimHash;
 use crate::search::vector::test_support;
 use crate::search::vector::test_support::{create_test_vector_index, test_inner_db};
-use crate::search::vector::{self, SimHash, VectorConfigError, VectorDimensionError};
+use crate::search::vector::{self, VectorConfigError, VectorDimensionError};
 
 #[test]
 fn simhash_cache_is_bound_once_to_the_handle_dimension() {

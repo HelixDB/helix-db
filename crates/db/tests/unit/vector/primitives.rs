@@ -9,8 +9,11 @@ use std::borrow::{Borrow, Cow};
 use std::cell::Cell;
 use std::num::NonZeroUsize;
 
+use super::hnsw::randomness::select_layer_from_uniform;
 use super::hnsw::{model, randomness};
+use super::item::decode_item_borrowed;
 use super::*;
+use crate::encoding::v2::values::indexes::vector as vector_values;
 use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS;
 use crate::encoding::v2::values::indexes::vector::{ActiveScoreSemantic, VectorEntityKind};
 

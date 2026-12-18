@@ -45,7 +45,8 @@ use crate::error::HelixDbError;
 use crate::index_lifecycle::{ValidatedVectorIndexDefinition, VectorPhysicalIndexId};
 
 use super::configuration::{ProvenVectorMetadata, VectorIndexState, VectorMetadataContractError};
-use super::{MeasuredVectorTransaction, SimHash, VectorIndexMetadata};
+use super::simhash::SimHash;
+use super::{MeasuredVectorTransaction, VectorIndexMetadata};
 
 /// Bytes one [`VectorRows::warm_object_store_parts`] pass charged: each
 /// range's key and value bytes rounded up to whole object-store parts, the

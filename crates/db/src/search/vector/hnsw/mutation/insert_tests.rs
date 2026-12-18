@@ -19,8 +19,8 @@ use crate::search::vector::unaligned_vector::UnalignedVector;
 /// 0 alone below an upper layer, then beams over `0..=node_layer.min(top)`.
 #[test]
 fn insert_descent_follows_the_serial_schedule() {
-    for node_layer in 0..=crate::search::vector::MAX_SELECTED_LAYER {
-        for top in 0..=crate::search::vector::MAX_SELECTED_LAYER {
+    for node_layer in 0..=crate::search::vector::hnsw::randomness::MAX_SELECTED_LAYER {
+        for top in 0..=crate::search::vector::hnsw::randomness::MAX_SELECTED_LAYER {
             let wide = InsertDescent::new(node_layer, top);
             let narrow = InsertDescent::new(
                 u8::try_from(node_layer).unwrap(),

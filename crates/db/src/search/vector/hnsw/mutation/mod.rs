@@ -27,9 +27,10 @@ use crate::search::vector::item::Item;
 use crate::search::vector::seam;
 use crate::search::vector::unaligned_vector::UnalignedVector;
 use crate::search::vector::{
-    Connections, Layer0Connections, MeasuredVectorTransaction, ValidatedMetricVector,
-    VectorDimension, VectorIndexConfig, VectorIndexMetadata,
+    Connections, MeasuredVectorTransaction, ValidatedMetricVector, VectorDimension,
+    VectorIndexConfig, VectorIndexMetadata,
 };
+use crate::vector_model::parameters::Layer0Connections;
 
 mod cache;
 mod delete;

@@ -70,7 +70,7 @@ impl<'a> SameDimensionPair<'a> {
     /// Validate both vectors and bind their shared dimension.
     ///
     /// ```
-    /// use db::search::vector::SameDimensionPair;
+    /// use db::search::vector::dimension::SameDimensionPair;
     /// use db::search::vector::unaligned_vector::UnalignedVector;
     ///
     /// let left = UnalignedVector::from_slice(&[1.0_f32, 2.0]);

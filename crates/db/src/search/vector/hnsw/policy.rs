@@ -9,8 +9,9 @@
 
 use std::num::NonZeroUsize;
 
+use crate::search::vector::simhash::SimHash;
 use crate::search::vector::{
-    CollisionThreshold, DistanceScore, FailureProbability, SearchBeamWidth, SimHash, SimHashMode,
+    CollisionThreshold, DistanceScore, FailureProbability, SearchBeamWidth, SimHashMode,
     UnitInterval, VectorDistanceMetric,
 };
 

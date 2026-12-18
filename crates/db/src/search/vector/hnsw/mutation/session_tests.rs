@@ -281,7 +281,7 @@ async fn build_session_budget_charges_entry_overhead_and_evicts_least_recent() {
     for node_id in 1..=5 {
         cache.put_simhash(
             node_id,
-            Some(crate::search::vector::SimHash::from_bits(node_id)),
+            Some(crate::search::vector::simhash::SimHash::from_bits(node_id)),
         );
     }
     // Touching node 1 leaves nodes 2 and 3 as the least recently used.
@@ -334,7 +334,7 @@ async fn build_session_class_counts_scale_with_the_budget() {
         for node_id in 0..u64::try_from(entries).unwrap() {
             cache.put_simhash(
                 node_id,
-                Some(crate::search::vector::SimHash::from_bits(node_id)),
+                Some(crate::search::vector::simhash::SimHash::from_bits(node_id)),
             );
         }
         session.restore_cache(identity.clone(), cache);
@@ -763,7 +763,7 @@ async fn build_session_evicts_global_lru_across_namespaces_and_drops_emptied_one
         let mut cache = session.take_cache(identity, 8, 4).unwrap();
         cache.put_simhash(
             node_id,
-            Some(crate::search::vector::SimHash::from_bits(node_id)),
+            Some(crate::search::vector::simhash::SimHash::from_bits(node_id)),
         );
         session.restore_cache(identity.clone(), cache);
     }
@@ -816,7 +816,10 @@ async fn build_session_keeps_only_budgeted_namespaces_of_many_partitions() {
     for id in 0..TENANTS {
         let identity = tenant(id);
         let mut cache = session.take_cache(&identity, 8, 4).unwrap();
-        cache.put_simhash(1, Some(crate::search::vector::SimHash::from_bits(1)));
+        cache.put_simhash(
+            1,
+            Some(crate::search::vector::simhash::SimHash::from_bits(1)),
+        );
         session.restore_cache(identity, cache);
         session.enforce_limits(&measured).unwrap();
     }
@@ -905,7 +908,7 @@ proptest! {
                             mutate_session_namespace(&mut session, namespace, node_id, |cache| {
                                 cache.put_simhash(
                                     node_id,
-                                    Some(crate::search::vector::SimHash::from_bits(node_id)),
+                                    Some(crate::search::vector::simhash::SimHash::from_bits(node_id)),
                                 );
                             });
                         }

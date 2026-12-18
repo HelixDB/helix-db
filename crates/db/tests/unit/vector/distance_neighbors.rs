@@ -6,6 +6,7 @@
 //! reserved codec and proves canonical runtime state still enters the existing
 //! neighbor value encoders unchanged.
 
+use super::hnsw::neighbor_set::select_diverse;
 use super::hnsw::{model, neighbor_set};
 use super::*;
 use crate::encoding::v2::values::indexes::vector::{

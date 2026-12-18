@@ -21,9 +21,10 @@ use super::super::session::VectorBuildSession;
 use super::*;
 use crate::search::vector::distance::{Cosine, Euclidean};
 use crate::search::vector::hnsw::model::Candidate;
+use crate::search::vector::hnsw::neighbor_set::select_diverse;
 use crate::search::vector::storage::VectorWriteRows;
 use crate::search::vector::test_support;
-use crate::search::vector::{select_diverse, VectorIndexConfig};
+use crate::search::vector::VectorIndexConfig;
 
 /// First ID of nodes that appear in rows but have no vector.
 const GHOST: NodeId = 1_000;

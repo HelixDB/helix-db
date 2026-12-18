@@ -527,7 +527,7 @@ async fn identity_hydration_and_read_guard_contracts() {
         let identity = VectorCacheIdentity::from_validated(&handle);
         let mut builder =
             VectorMemoryStoreBuilder::new(identity.scope(), identity.physical_index_id(), 0);
-        builder.insert_simhash(7, crate::search::vector::SimHash::from_bits(11));
+        builder.insert_simhash(7, crate::search::vector::simhash::SimHash::from_bits(11));
         builder.insert_upper_vector(7, Bytes::from_static(b"vector"));
         assert!(registry.publish_hydrated(&handle, builder.build()).await);
         let store = resident(&registry, &handle);
@@ -558,7 +558,7 @@ async fn identity_hydration_and_read_guard_contracts() {
         let identity = VectorCacheIdentity::from_validated(&handle);
         let mut builder =
             VectorMemoryStoreBuilder::new(identity.scope(), identity.physical_index_id(), 0);
-        builder.insert_simhash(7, crate::search::vector::SimHash::from_bits(11));
+        builder.insert_simhash(7, crate::search::vector::simhash::SimHash::from_bits(11));
         builder.insert_upper_vector(7, Bytes::from_static(b"vector"));
         builder.insert_upper_neighbors(2, 9, &[7]).unwrap();
         assert!(registry.publish_hydrated(&handle, builder.build()).await);

@@ -21,7 +21,8 @@ use super::registry::{VectorCacheRegistry, VectorCacheRole};
 use crate::config;
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::error::{HelixDbError, Result};
-use crate::search::vector::{SimHasherRegistry, SimHasherRegistryLimits};
+use crate::search::vector::simhash::SimHasherRegistryLimits;
+use crate::search::vector::SimHasherRegistry;
 
 /// What one refresh pass reads from the node that owns the index catalog.
 pub(crate) trait VectorCacheCatalog: Sync {

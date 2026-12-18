@@ -25,13 +25,15 @@ use super::index::VectorIndex;
 use super::model::Candidate;
 use super::search;
 use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS;
+use crate::search::vector::configuration::ProvenVectorMetadata;
 use crate::search::vector::configuration::VectorIndexState;
 use crate::search::vector::distance::Distance;
+use crate::search::vector::item::decode_item_borrowed;
 use crate::search::vector::item::Item;
 use crate::search::vector::storage::{CanonicalVectorRowKey, SimHashDirectoryEntry, VectorRows};
 use crate::search::vector::{
-    decode_item_borrowed, ProvenVectorMetadata, ResultCount, SearchParams, SearchResult,
-    ValidatedMetricVector, VectorDimension, VectorParameterError,
+    ResultCount, SearchParams, SearchResult, ValidatedMetricVector, VectorDimension,
+    VectorParameterError,
 };
 
 const MAX_RESTRICTED_CANDIDATES: u64 = 1_000_000;
@@ -410,7 +412,7 @@ impl BridgeQueue {
 }
 
 struct RestrictedBridgeState {
-    simhash_cache: HashMap<NodeId, Option<crate::search::vector::SimHash>>,
+    simhash_cache: HashMap<NodeId, Option<crate::search::vector::simhash::SimHash>>,
     /// Query Hamming ranks known without a SimHash row (directory seeds).
     known_hamming: HashMap<NodeId, u32>,
     queue: BridgeQueue,
@@ -418,7 +420,11 @@ struct RestrictedBridgeState {
 
 impl RestrictedBridgeState {
     /// Query Hamming rank of an already resolved node, if known.
-    fn hamming(&self, node_id: NodeId, query_hash: crate::search::vector::SimHash) -> Option<u32> {
+    fn hamming(
+        &self,
+        node_id: NodeId,
+        query_hash: crate::search::vector::simhash::SimHash,
+    ) -> Option<u32> {
         match self.simhash_cache.get(&node_id) {
             Some(Some(simhash)) => Some(simhash.hamming_distance(&query_hash)),
             Some(None) | None => self.known_hamming.get(&node_id).copied(),
@@ -429,7 +435,7 @@ impl RestrictedBridgeState {
     /// their SimHash rows.
     fn enqueue(
         &mut self,
-        query_hash: crate::search::vector::SimHash,
+        query_hash: crate::search::vector::simhash::SimHash,
         candidates: impl IntoIterator<Item = (NodeId, u32)>,
         stats: &mut RestrictedSearchStats,
     ) {
@@ -791,7 +797,7 @@ impl<D: Distance> VectorIndex<D> {
         &self,
         read: &(impl DbReadOps + Send + Sync),
         ids: &[NodeId],
-        simhash_cache: &mut HashMap<NodeId, Option<crate::search::vector::SimHash>>,
+        simhash_cache: &mut HashMap<NodeId, Option<crate::search::vector::simhash::SimHash>>,
         context: &'static str,
         stats: &mut RestrictedSearchStats,
     ) -> Result<Vec<(NodeId, CanonicalVectorRowKey)>, HelixDbError> {
@@ -886,7 +892,7 @@ impl<D: Distance> VectorIndex<D> {
     async fn restricted_rank_bridges(
         &self,
         read: &(impl DbReadOps + Send + Sync),
-        query_hash: crate::search::vector::SimHash,
+        query_hash: crate::search::vector::simhash::SimHash,
         node_ids: Vec<NodeId>,
         bridge_state: &mut RestrictedBridgeState,
         stats: &mut RestrictedSearchStats,
@@ -931,7 +937,7 @@ impl<D: Distance> VectorIndex<D> {
     async fn restricted_select_bridges(
         &self,
         read: &(impl DbReadOps + Send + Sync),
-        query_hash: crate::search::vector::SimHash,
+        query_hash: crate::search::vector::simhash::SimHash,
         count: usize,
         bridge_state: &mut RestrictedBridgeState,
         stats: &mut RestrictedSearchStats,

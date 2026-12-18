@@ -1017,7 +1017,7 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
     let rows = VectorWriteRows::new(&measured, index.row_keyspace());
     let missing_hash_key = index.canonical_vector_key_from_simhash(
         missing_hash_node,
-        crate::search::vector::SimHash::from_bits(0xDEAD),
+        crate::search::vector::simhash::SimHash::from_bits(0xDEAD),
     );
     rows.put_canonical_vector(
         &missing_hash_key,
@@ -1123,8 +1123,9 @@ async fn policy_fixture_index<D: Distance + 'static>(
         .await
         .unwrap();
     txn.commit().await.unwrap();
-    let ml =
-        crate::vector_model::parameters::default_ml_for_m(crate::search::vector::DEFAULT_HNSW_M);
+    let ml = crate::vector_model::parameters::default_ml_for_m(
+        crate::search::vector::configuration::DEFAULT_HNSW_M,
+    );
     let node_ids = (1..=POLICY_FIXTURE_NODES).collect::<Vec<_>>();
     for chunk in node_ids.chunks(50) {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -1141,9 +1142,9 @@ async fn policy_fixture_index<D: Distance + 'static>(
                 &measured,
                 node_id,
                 &policy_fixture_vector(node_id),
-                Some(crate::search::vector::select_layer_from_uniform(
-                    ml, uniform,
-                )),
+                Some(
+                    crate::search::vector::hnsw::randomness::select_layer_from_uniform(ml, uniform),
+                ),
             )
             .await
             .unwrap();

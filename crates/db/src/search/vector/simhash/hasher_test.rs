@@ -227,7 +227,7 @@ mod tests {
     fn test_simhash_filtering_performance() {
         // Test that SimHash actually filters effectively
         let hasher = SimHasher::new(128);
-        let threshold = crate::search::vector::DEFAULT_SIMHASH_COLLISION_THRESHOLD;
+        let threshold = crate::search::vector::simhash::DEFAULT_SIMHASH_COLLISION_THRESHOLD;
 
         let query = vec![1.0; 128];
         let query_unaligned = UnalignedVector::from_slice(&query);

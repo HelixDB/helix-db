@@ -16,14 +16,16 @@ use crate::encoding::v2::keys::indexes::vector::names::index_id_from_name;
 use crate::encoding::NodeId;
 use crate::error::HelixDbError;
 use crate::index_lifecycle::IndexElementKind;
+use crate::search::vector::configuration::ProvenVectorMetadata;
 use crate::search::vector::distance::{Cosine, Distance};
 use crate::search::vector::hnsw::mutation::{FreshVectorBuildProof, VectorInsertContract};
 use crate::search::vector::hnsw::restricted::{RestrictedSearchStats, FILTERED_BEAM_PERCENT};
+use crate::search::vector::hnsw::search::SearchStats;
 use crate::search::vector::hnsw::search::{SearchObserver, SearchSession};
 use crate::search::vector::{
-    generation, MeasuredVectorTransaction, ProvenVectorMetadata, RestrictedVectorCandidates,
-    SearchParams, SearchResult, SearchStats, ValidatedVectorGenerationHandle, VectorBuildSession,
-    VectorDimension, VectorGenerationIdentity, VectorIndex, VectorIndexConfig, VectorMetadataOpen,
+    generation, MeasuredVectorTransaction, RestrictedVectorCandidates, SearchParams, SearchResult,
+    ValidatedVectorGenerationHandle, VectorBuildSession, VectorDimension, VectorGenerationIdentity,
+    VectorIndex, VectorIndexConfig, VectorMetadataOpen,
 };
 
 /// Retained bytes no test graph reaches, so a session never evicts.

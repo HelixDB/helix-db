@@ -10,6 +10,7 @@ use slatedb::object_store::memory::InMemory;
 use slatedb::{Db, DbReadOps, IsolationLevel};
 
 use super::distance::{Cosine, Distance, Euclidean, Manhattan};
+use super::item::decode_item_borrowed;
 use super::magnitude_oracle;
 use super::storage::migration::{LegacyVectorValidationMode, LegacyVectorValidationOutcome};
 use super::storage::{VectorRowKeyspace, VectorRows};
@@ -21,6 +22,7 @@ use crate::encoding::v2::keys::indexes::vector::{
     VectorIndexMetadataKey, VectorItemKey, VectorKey, VectorSimHashKey, VectorStorageLane,
 };
 use crate::encoding::v2::values::indexes::vector::simhash::encode_simhash;
+use crate::error::HelixDbError;
 use crate::index_lifecycle::{ValidatedDynamicIndexDefinition, ValidatedVectorIndexDefinition};
 
 const DIMENSION: usize = 2;

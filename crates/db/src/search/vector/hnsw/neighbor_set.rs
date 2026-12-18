@@ -12,6 +12,10 @@
 use std::num::NonZeroUsize;
 
 use crate::encoding::NodeId;
+use crate::error::HelixDbError;
+use crate::search::vector::distance::Distance;
+use crate::search::vector::hnsw::model::Candidate;
+use crate::search::vector::item::Item;
 
 /// Positive maximum number of neighbors allowed for one HNSW layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,9 +283,68 @@ pub(crate) enum NeighborSetError {
     DegreeLimitMismatch,
 }
 
+/// HNSW Algorithm 4: select up to `m` diverse neighbors.
+///
+/// `candidates` must be sorted by distance to `ref_item` (closest first), each
+/// with its Item for inter-candidate distance checks, or none when it has no
+/// item. Falls back to the closest remaining candidates with an item if
+/// diversity filtering yields fewer than `m` results. Missing item rows are
+/// never persisted as new graph neighbors.
+pub(crate) fn select_diverse<'a, D: Distance>(
+    ref_item: &Item<'_, D>,
+    candidates: impl Iterator<Item = (Candidate, Option<&'a Item<'static, D>>)> + Clone,
+    m: usize,
+) -> Result<Vec<NodeId>, HelixDbError> {
+    let _ = ref_item; // ref_item context is captured in candidate distances
+    let mut selected: Vec<NodeId> = Vec::with_capacity(m);
+    let mut selected_items: Vec<&'a Item<'static, D>> = Vec::with_capacity(m);
+
+    for (c, c_item) in candidates.clone() {
+        if selected.len() >= m {
+            break;
+        }
+        let Some(c_item) = c_item else {
+            continue;
+        };
+
+        let mut is_diverse = true;
+        for selected_item in &selected_items {
+            let pair_distance =
+                Candidate::try_new(c.node_id, D::distance(c_item, selected_item))?.score();
+            if pair_distance < c.score() {
+                is_diverse = false;
+                break;
+            }
+        }
+        if is_diverse {
+            selected.push(c.node_id);
+            selected_items.push(c_item);
+        }
+    }
+
+    // Backfill with closest remaining if diversity was too aggressive. The
+    // at most `m` selected nodes are scanned rather than kept in a hashed set.
+    if selected.len() < m {
+        for (c, c_item) in candidates {
+            if selected.len() >= m {
+                break;
+            }
+            if c_item.is_some() && !selected.contains(&c.node_id) {
+                selected.push(c.node_id);
+            }
+        }
+    }
+    Ok(selected)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+
     use super::*;
+    use crate::search::vector::distance;
+    use crate::search::vector::unaligned_vector;
 
     fn limit(value: usize) -> NeighborDegreeLimit {
         NeighborDegreeLimit::try_new(value).unwrap()
@@ -467,5 +530,81 @@ mod tests {
             crate::encoding::v2::values::indexes::vector::encode_layer0_neighbors(set.as_slice()),
             crate::encoding::v2::values::indexes::vector::encode_layer0_neighbors(&nodes),
         );
+    }
+
+    fn euclidean_item(value: f32) -> Item<'static, distance::Euclidean> {
+        let vector = unaligned_vector::UnalignedVector::from_vec(vec![value]);
+        Item::<distance::Euclidean> {
+            header: distance::Euclidean::new_header(&vector),
+            vector: Cow::Owned(vector.into_owned()),
+        }
+    }
+
+    #[test]
+    fn test_select_diverse_prefers_separated_candidates() {
+        let query = euclidean_item(0.0);
+
+        let mut item_map: HashMap<NodeId, Item<'static, distance::Euclidean>> = HashMap::new();
+        item_map.insert(1, euclidean_item(1.0));
+        item_map.insert(2, euclidean_item(1.1));
+        item_map.insert(3, euclidean_item(-10.0));
+        item_map.insert(4, euclidean_item(20.0));
+
+        let mut candidates = [
+            Candidate::try_new(
+                1,
+                distance::Euclidean::distance(&query, item_map.get(&1).unwrap()),
+            )
+            .unwrap(),
+            Candidate::try_new(
+                2,
+                distance::Euclidean::distance(&query, item_map.get(&2).unwrap()),
+            )
+            .unwrap(),
+            Candidate::try_new(
+                3,
+                distance::Euclidean::distance(&query, item_map.get(&3).unwrap()),
+            )
+            .unwrap(),
+            Candidate::try_new(
+                4,
+                distance::Euclidean::distance(&query, item_map.get(&4).unwrap()),
+            )
+            .unwrap(),
+        ];
+        candidates.sort();
+
+        let selected = select_diverse(
+            &query,
+            candidates
+                .iter()
+                .map(|&candidate| (candidate, item_map.get(&candidate.node_id))),
+            2,
+        )
+        .unwrap();
+        assert_eq!(selected, vec![1, 3]);
+    }
+
+    #[test]
+    fn test_select_diverse_skips_missing_items_and_backfills() {
+        let query = euclidean_item(0.0);
+        let mut item_map: HashMap<NodeId, Item<'static, distance::Euclidean>> = HashMap::new();
+        item_map.insert(1, euclidean_item(1.0));
+        item_map.insert(2, euclidean_item(1.1));
+        let candidates = [
+            Candidate::try_new(99, 0.5).unwrap(),
+            Candidate::try_new(1, 1.0).unwrap(),
+            Candidate::try_new(2, 1.1).unwrap(),
+        ];
+
+        let selected = select_diverse(
+            &query,
+            candidates
+                .iter()
+                .map(|&candidate| (candidate, item_map.get(&candidate.node_id))),
+            2,
+        )
+        .unwrap();
+        assert_eq!(selected, vec![1, 2]);
     }
 }

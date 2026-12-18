@@ -23,13 +23,14 @@ use crate::index_lifecycle::ValidatedVectorIndexDefinition;
 use crate::search::vector::cache::store::VectorMemoryStoreBuilder;
 use crate::search::vector::distance::{self, Cosine};
 use crate::search::vector::read_fault::{FaultingRead, ReadFault};
+use crate::search::vector::simhash::SimHasherRegistryLimits;
 use crate::search::vector::test_support;
 use crate::search::vector::VectorBuildSession;
 use crate::search::vector::{
     encode_item, CanonicalVectorDirectoryBackfillOutcome, Item, LegacyVectorValidationMode,
     LegacyVectorValidationOutcome, SimHashDirectoryValidationMode,
-    SimHashDirectoryValidationOutcome, SimHashMode, SimHasherRegistry, SimHasherRegistryLimits,
-    VectorDistanceMetric, VectorMetadataEncoding, VectorMetadataOpen,
+    SimHashDirectoryValidationOutcome, SimHashMode, SimHasherRegistry, VectorDistanceMetric,
+    VectorMetadataEncoding, VectorMetadataOpen,
 };
 
 /// Verifies handle identity, projection binding, and the fixed dimension.
@@ -712,7 +713,11 @@ async fn run_row_contracts(db: &Db) {
     index
         .simhash_cache(3)
         .unwrap()
-        .set(&txn, 78, crate::search::vector::SimHash::from_bits(0x77))
+        .set(
+            &txn,
+            78,
+            crate::search::vector::simhash::SimHash::from_bits(0x77),
+        )
         .unwrap();
     let mut missing_payload = MutationOpCache::<Cosine>::default();
     let mut missing = ItemBatch::default();

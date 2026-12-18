@@ -25,17 +25,18 @@ use super::policy::{
     AdaptiveBypassObservation, AdaptiveBypassPolicy, AdaptiveBypassState, Layer0Policy,
     Layer0Query, SamplingDecision, SimHashContext, SimHashDecision,
 };
+use crate::search::vector::configuration::ProvenVectorMetadata;
 use crate::search::vector::distance::Distance;
+use crate::search::vector::item::decode_item_borrowed;
 use crate::search::vector::item::Item;
+use crate::search::vector::simhash::SimHash;
 use crate::search::vector::storage::{EntryCandidateLayerRow, VectorRows};
 use crate::search::vector::unaligned_vector::UnalignedVector;
 use crate::search::vector::{
-    decode_item_borrowed, CollisionThreshold, DistanceScore, FailureProbability, SearchParams,
-    SearchResult, SearchStats, SimHash, UnitInterval, ValidatedMetricVector,
+    CollisionThreshold, DistanceScore, FailureProbability, SearchParams, SearchResult,
+    UnitInterval, ValidatedMetricVector,
 };
-use crate::search::vector::{
-    ProvenVectorMetadata, VectorDimension, VectorIndexConfig, VectorIndexState,
-};
+use crate::search::vector::{VectorDimension, VectorIndexConfig, VectorIndexState};
 
 const LAYER0_NEIGHBOR_PREFETCH_MAX_PER_STEP: usize = 2;
 const LAYER0_NEIGHBOR_PREFETCH_MIN_TARGETS: usize = 2;
@@ -264,7 +265,7 @@ impl<D: Distance> VectorIndex<D> {
         sampling_ratio: f32,
         adaptive_enabled: bool,
         adaptive_failure_prob: f32,
-    ) -> Result<(Vec<SearchResult>, crate::search::vector::SearchStats), HelixDbError> {
+    ) -> Result<(Vec<SearchResult>, SearchStats), HelixDbError> {
         let mut visited = HashSet::new();
         let mut candidates = BinaryHeap::new(); // nearest candidate via Reverse
         let mut w = BinaryHeap::new(); // farthest retained result
@@ -272,8 +273,10 @@ impl<D: Distance> VectorIndex<D> {
         let mut prefetched_neighbor_cache: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
         let mut remaining_neighbor_prefetch_budget = LAYER0_NEIGHBOR_PREFETCH_MAX_PER_QUERY;
         let mut vector_cache: HashMap<NodeId, bytes::Bytes> = HashMap::new();
-        let mut simhash_local_cache: HashMap<NodeId, Option<crate::search::vector::SimHash>> =
-            HashMap::new();
+        let mut simhash_local_cache: HashMap<
+            NodeId,
+            Option<crate::search::vector::simhash::SimHash>,
+        > = HashMap::new();
         let k = params.k();
         let ef = params.ef();
         let base_sampling_ratio = params.simhash_sampling_ratio_override.unwrap_or(
@@ -439,7 +442,7 @@ impl<D: Distance> VectorIndex<D> {
                 .saturating_add(_txn_multi_get_calls_simhash_key_derivation);
             let simhash_fetch_ns =
                 _simhash_fetch_ns_filter.saturating_add(_simhash_fetch_ns_key_derivation);
-            let stats = crate::search::vector::SearchStats {
+            let stats = SearchStats {
                 txn_get_total: _txn_get_total,
                 txn_get_neighbors: _txn_get_neighbors,
                 txn_get_simhash,
@@ -459,7 +462,7 @@ impl<D: Distance> VectorIndex<D> {
                 vector_fetch_ns: _vector_fetch_ns,
                 distance_compute_ns: _distance_compute_ns,
                 distance_computations: _distance_computations,
-                ..crate::search::vector::SearchStats::default()
+                ..SearchStats::default()
             };
             return Ok((Vec::new(), stats));
         };
@@ -987,7 +990,7 @@ impl<D: Distance> VectorIndex<D> {
         let simhash_fetch_ns =
             _simhash_fetch_ns_filter.saturating_add(_simhash_fetch_ns_key_derivation);
 
-        let stats = crate::search::vector::SearchStats {
+        let stats = SearchStats {
             expansion_steps: _expansion_steps,
             neighbors_examined: _neighbors_examined,
             simhash_filtered: _simhash_filtered,
@@ -1206,6 +1209,85 @@ where
         self.observer.publish(stats);
         Ok(results.into_iter().take(params.k()).collect())
     }
+}
+
+/// Diagnostics from a layer-0 search pass.
+#[derive(Debug, Default, Clone)]
+#[allow(
+    dead_code,
+    reason = "search updates a closed diagnostic snapshot; unit tests, rather than every build mode, observe every counter"
+)]
+pub(crate) struct SearchStats {
+    /// Number of candidate-pop expansion iterations in layer-0 traversal.
+    pub expansion_steps: usize,
+    /// Number of layer-0 neighbor IDs examined before filtering.
+    pub neighbors_examined: usize,
+    /// Number of neighbors rejected by SimHash thresholding.
+    pub simhash_filtered: usize,
+    /// Number of neighbors evaluated against SimHash thresholding.
+    pub simhash_examined: usize,
+    /// Number of neighbors missing SimHash value when SimHash was expected.
+    pub simhash_missing_hash: usize,
+    /// Number of neighbors that passed SimHash threshold before sampling.
+    pub simhash_passed_before_sampling: usize,
+    /// Number of neighbors retained after sampling.
+    pub simhash_passed_after_sampling: usize,
+    /// Number of vectors materialized for distance scoring.
+    pub vectors_loaded: usize,
+    /// Total transactional point reads (`txn.get`) performed.
+    pub txn_get_total: usize,
+    /// Transactional reads initiated by neighbor-list fetch phase.
+    pub txn_get_neighbors: usize,
+    /// Transactional reads initiated by SimHash fetch phase.
+    pub txn_get_simhash: usize,
+    /// Transactional reads initiated by SimHash filtering fetches.
+    pub txn_get_simhash_filter: usize,
+    /// Transactional reads initiated by canonical-key derivation from SimHash.
+    pub txn_get_simhash_key_derivation: usize,
+    /// Transactional reads initiated by vector fetch phase.
+    pub txn_get_vectors: usize,
+    /// Number of `txn.multi_get` API calls issued during this query.
+    pub txn_multi_get_calls_total: usize,
+    /// Number of `txn.multi_get` API calls issued during SimHash fetch.
+    pub txn_multi_get_calls_simhash: usize,
+    /// Number of `txn.multi_get` API calls issued for SimHash filtering fetches.
+    pub txn_multi_get_calls_simhash_filter: usize,
+    /// Number of `txn.multi_get` API calls issued for SimHash key-derivation fetches.
+    pub txn_multi_get_calls_simhash_key_derivation: usize,
+    /// Number of `txn.multi_get` API calls issued during vector fetch.
+    pub txn_multi_get_calls_vectors: usize,
+    /// Time spent in neighbor-list fetch phase (nanoseconds).
+    pub neighbors_fetch_ns: u64,
+    /// Time spent in SimHash fetch phase (nanoseconds).
+    pub simhash_fetch_ns: u64,
+    /// Time spent fetching SimHash for filtering (nanoseconds).
+    pub simhash_fetch_ns_filter: u64,
+    /// Time spent fetching SimHash for canonical-key derivation (nanoseconds).
+    pub simhash_fetch_ns_key_derivation: u64,
+    /// Time spent in vector fetch phase (nanoseconds).
+    pub vector_fetch_ns: u64,
+    /// Time spent in distance computation phase (nanoseconds).
+    pub distance_compute_ns: u64,
+    /// Number of distance computations performed.
+    pub distance_computations: usize,
+    /// Number of expansions where SimHash stage was bypassed.
+    pub simhash_bypass_expansions: usize,
+    /// Number of candidates that skipped SimHash reads due to bypass.
+    pub simhash_skipped_candidates: usize,
+    /// Number of candidates kept after pre-SimHash sampling.
+    pub pre_simhash_sample_kept: usize,
+    /// Number of candidates dropped by pre-SimHash sampling.
+    pub pre_simhash_sample_dropped: usize,
+    /// Number of adaptive bypass activations caused by read-budget exhaustion.
+    pub simhash_bypass_trigger_budget: usize,
+    /// Number of adaptive bypass activations caused by low filter-yield.
+    pub simhash_bypass_trigger_low_yield: usize,
+    /// Average active SimHash threshold (bits) used during query traversal.
+    pub avg_active_simhash_threshold: f32,
+    /// Average active sampling ratio used during query traversal.
+    pub avg_active_sampling_ratio: f32,
+    /// Average effective beam length (`w.len + virtual_fill_slots`) during traversal.
+    pub avg_effective_beam_len: f32,
 }
 
 /// Optional diagnostics destination for one vector-search invocation.
