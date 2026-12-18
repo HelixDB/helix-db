@@ -30,6 +30,7 @@ use db::{HelixDB, HelixDbSource, ProcessLocalDatabaseToken, PublicationLagHistog
 use helix_ast::error_code::QueryErrorCode;
 use helix_ast::error_code::QueryFailureClass;
 use helix_ast::graph::NodeRef;
+use helix_ast::hybrid::{HybridTextArm, HybridVectorArm, RrfK};
 use helix_ast::query::{QueryRequest, SearchConsistency};
 use helix_ast::value::PropertyInput;
 use helix_ast::{batch, traversal};
@@ -672,6 +673,229 @@ async fn strong_vector_searches_past_their_bound_fail_until_publication() {
         .await
         .expect("a write's own changes never count");
     assert_eq!(hit_count(&written, "hits"), 5);
+    db.close().await.expect("fixture closes");
+}
+
+/// A hybrid search of documents near the origin matching `graph`.
+fn hybrid_search() -> traversal::Traversal<traversal::OnNodes> {
+    traversal::g().hybrid_search_nodes(
+        LABEL,
+        HybridVectorArm::new(EMBEDDING, vec![0.0, 0.0], 5),
+        HybridTextArm::new(BODY, "graph", 5),
+        10,
+        RrfK::DEFAULT,
+        None,
+    )
+}
+
+/// One read request at `consistency` running [`hybrid_search`] alone.
+fn hybrid_only(consistency: SearchConsistency) -> QueryRequest {
+    QueryRequest::read(
+        batch::read_batch()
+            .var_as("hybrid", hybrid_search())
+            .returning(["hybrid"]),
+    )
+    .with_search_consistency(consistency)
+    .expect("read requests accept any consistency")
+}
+
+/// One read request at `consistency` running [`hybrid_search`] and the two
+/// single searches it fuses.
+fn hybrid_and_arms(consistency: SearchConsistency) -> QueryRequest {
+    QueryRequest::read(
+        batch::read_batch()
+            .var_as("hybrid", hybrid_search())
+            .var_as(
+                "vector",
+                traversal::g().vector_search_nodes(LABEL, EMBEDDING, vec![0.0, 0.0], 5, None),
+            )
+            .var_as(
+                "text",
+                traversal::g().text_search_nodes(LABEL, BODY, "graph", 5, None),
+            )
+            .returning(["hybrid", "vector", "text"]),
+    )
+    .with_search_consistency(consistency)
+    .expect("read requests accept any consistency")
+}
+
+/// The IDs a hybrid search over `result`'s `vector` and `text` rows returns:
+/// each scores `1 / (60 + rank)` per arm that ranks it, best first, ties by
+/// ID.
+fn fused_ids(result: &serde_json::Value) -> Vec<u64> {
+    let mut scores = std::collections::BTreeMap::<u64, f64>::new();
+    for arm in ["vector", "text"] {
+        let rows = result[arm]
+            .as_array()
+            .unwrap_or_else(|| panic!("{arm} rows: {result}"));
+        for (row, rank) in rows.iter().zip(1_u32..) {
+            let id = row["$id"].as_u64().expect("row ID");
+            *scores.entry(id).or_default() += 1.0 / f64::from(60 + rank);
+        }
+    }
+    let mut fused = scores.into_iter().collect::<Vec<_>>();
+    fused.sort_by(|(left_id, left), (right_id, right)| {
+        right.total_cmp(left).then(left_id.cmp(right_id))
+    });
+    fused.into_iter().map(|(id, _)| id).collect()
+}
+
+/// The hybrid IDs of `result`, asserted to be the fusion of its arms.
+fn hybrid_ids(result: &serde_json::Value) -> Vec<u64> {
+    let hybrid = result["hybrid"]
+        .as_array()
+        .unwrap_or_else(|| panic!("hybrid rows: {result}"))
+        .iter()
+        .map(|row| row["$id"].as_u64().expect("row ID"))
+        .collect::<Vec<_>>();
+    assert_eq!(hybrid, fused_ids(result), "{result}");
+    hybrid
+}
+
+/// Strong hybrid searches overlay every queued write in both arms. Past
+/// either arm's strong bound they fail, in read and write requests, with that
+/// arm's retryable backpressure, the vector arm's when both are past, every
+/// time. Eventual hybrid searches keep answering, and publication clears the
+/// condition.
+#[tokio::test]
+async fn strong_hybrid_searches_fail_with_the_backpressure_of_the_arm_past_its_bound() {
+    use IndexBackpressureResource::{PendingTextAnalysisBytes, PendingVectorBytes};
+    let name = "queue-strong-hybrid-bounds";
+    let store = fixture(name, vec![vector_definition(), text_definition()]).await;
+    let db = open(
+        name,
+        &store,
+        IndexOperationQueueTuning::default(),
+        LifecycleTestScheduling::Explicit,
+    )
+    .await;
+    let doc = |body: &str, position: f32| {
+        traversal::g().add_n(
+            LABEL,
+            vec![
+                (BODY, PropertyInput::from(body.to_owned())),
+                (EMBEDDING, PropertyInput::from(vec![position, 0.0])),
+            ],
+        )
+    };
+    db.query(QueryRequest::write(
+        batch::write_batch()
+            .var_as("first", doc("graph databases", 1.0))
+            .var_as("second", doc("vector search", 2.0))
+            .var_as("third", doc("graph graph graph", 3.0)),
+    ))
+    .await
+    .expect("documents queue");
+    assert!(db.index_operation_queue_stats().pending_operations > 0);
+    let queued = db
+        .query(hybrid_and_arms(SearchConsistency::Strong))
+        .await
+        .expect("strong reads overlay queued writes");
+    let expected = hybrid_ids(&queued);
+    assert_eq!(expected.len(), 3, "{queued}");
+    db.close().await.expect("fixture closes");
+
+    let one_byte = nonzero(1);
+    let tuning = IndexOperationQueueTuning::default;
+    for (shape, tuning, resource) in [
+        (
+            "vector",
+            tuning().with_strong_vector_search_max_pending_bytes(one_byte),
+            PendingVectorBytes,
+        ),
+        (
+            "text",
+            tuning().with_strong_text_search_max_analysis_bytes(one_byte),
+            PendingTextAnalysisBytes,
+        ),
+        (
+            "both",
+            tuning()
+                .with_strong_vector_search_max_pending_bytes(one_byte)
+                .with_strong_text_search_max_analysis_bytes(one_byte),
+            PendingVectorBytes,
+        ),
+    ] {
+        let db = Arc::new(open(name, &store, tuning, LifecycleTestScheduling::Explicit).await);
+        for _ in 0..20 {
+            let error = db
+                .query(hybrid_only(SearchConsistency::Strong))
+                .await
+                .expect_err("an arm past its bound fails the read");
+            assert!(
+                matches!(
+                    error,
+                    HelixDbError::IndexBackpressure { resource: found, .. } if found == resource
+                ),
+                "{shape}: {error}"
+            );
+            assert_eq!(error.error_code(), QueryErrorCode::IndexBackpressure);
+        }
+        let error = HelixQueryService::new(Arc::clone(&db))
+            .execute_query(hybrid_only(SearchConsistency::Strong))
+            .await
+            .expect_err("still past the bound");
+        assert_eq!(error.classify(), QueryFailureClass::Backpressure, "{shape}");
+
+        // The write's own document has no body and so charges neither bound:
+        // only the committed queue fails it.
+        let error = db
+            .query(QueryRequest::write(
+                batch::write_batch()
+                    .var_as(
+                        "created",
+                        traversal::g().add_n(
+                            LABEL,
+                            vec![(EMBEDDING, PropertyInput::from(vec![0.5_f32, 0.0]))],
+                        ),
+                    )
+                    .var_as("hits", hybrid_search())
+                    .returning(["hits"]),
+            ))
+            .await
+            .expect_err("a write's hybrid search sees the same committed work");
+        assert!(
+            matches!(
+                error,
+                HelixDbError::IndexBackpressure { resource: found, .. } if found == resource
+            ),
+            "{shape}: {error}"
+        );
+        assert_eq!(
+            document_count(&db).await,
+            3,
+            "{shape}: the write rolled back"
+        );
+
+        let eventual = db
+            .query(hybrid_and_arms(SearchConsistency::Eventual))
+            .await
+            .expect("eventual hybrid searches keep answering");
+        assert_eq!(hybrid_ids(&eventual), expected, "{shape}");
+        db.close().await.expect("fixture closes");
+    }
+
+    let db = open(
+        name,
+        &store,
+        tuning()
+            .with_strong_vector_search_max_pending_bytes(one_byte)
+            .with_strong_text_search_max_analysis_bytes(one_byte),
+        LifecycleTestScheduling::Explicit,
+    )
+    .await;
+    assert!(
+        db.publish_index_queues_for_lifecycle_testing()
+            .await
+            .expect("publication drains")
+            > 0
+    );
+    assert_eq!(db.index_operation_queue_stats().pending_operations, 0);
+    let published = db
+        .query(hybrid_and_arms(SearchConsistency::Strong))
+        .await
+        .expect("nothing is pending");
+    assert_eq!(hybrid_ids(&published), expected);
     db.close().await.expect("fixture closes");
 }
 
