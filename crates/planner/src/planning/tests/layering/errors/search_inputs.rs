@@ -421,3 +421,50 @@ fn search_index_fields_reject_empty_names_from_raw_ast() {
         );
     }
 }
+
+/// Temporary guard: the front end classifies the hybrid steps, but no source
+/// or pipeline lowering accepts them yet, so planning rejects them as an
+/// unsupported shape instead of misplanning them.
+#[test]
+fn hybrid_search_steps_are_not_planned_yet() {
+    let context = ctx(builtin_label_indexes()
+        .with_vector(
+            SearchIndexKey::try_new(ElementKind::Node, "Doc", "embedding").unwrap(),
+            SearchIndexScope::Unscoped,
+        )
+        .with_text(
+            SearchIndexKey::try_new(ElementKind::Node, "Doc", "body").unwrap(),
+            SearchIndexScope::Unscoped,
+        )
+        .with_vector(
+            SearchIndexKey::try_new(ElementKind::Edge, "MENTIONS", "embedding").unwrap(),
+            SearchIndexScope::Unscoped,
+        )
+        .with_text(
+            SearchIndexKey::try_new(ElementKind::Edge, "MENTIONS", "body").unwrap(),
+            SearchIndexScope::Unscoped,
+        ));
+    let vector = helix_ast::hybrid::HybridVectorArm::new("embedding", vec![1.0], 2);
+    let text = helix_ast::hybrid::HybridTextArm::new("body", "graph", 2);
+    let rrf_k = helix_ast::hybrid::RrfK::DEFAULT;
+    let roots = [
+        g().hybrid_search_nodes("Doc", vector.clone(), text.clone(), 2, rrf_k, None)
+            .into_ast(),
+        g().hybrid_search_edges("MENTIONS", vector.clone(), text.clone(), 2, rrf_k, None)
+            .into_ast(),
+        g().n(NodeRef::all())
+            .hybrid_search("Doc", vector.clone(), text.clone(), 2, rrf_k, None)
+            .into_ast(),
+        g().e(EdgeRef::all())
+            .hybrid_search("MENTIONS", vector, text, 2, rrf_k, None)
+            .into_ast(),
+    ];
+
+    for root in roots {
+        let error = plan_read_checked(&raw_read(root.clone()), &context).unwrap_err();
+        assert!(
+            matches!(error, PlannerError::UnsupportedCascadesPlan { .. }),
+            "{root:?}: {error:?}"
+        );
+    }
+}

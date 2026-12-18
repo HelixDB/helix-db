@@ -1528,7 +1528,31 @@ fn id_point_reads_replace_the_scan_within_the_union_budget() {
                     exec::KvReadPlan::RangeScan { .. } | exec::KvReadPlan::PrefixScan { .. },
                 ) => "Scan",
                 exec::ExecOp::Access { .. } => "Empty",
-                op => panic!("{text}: {op:?}"),
+                op @ (exec::ExecOp::Count { .. }
+                | exec::ExecOp::Expand { .. }
+                | exec::ExecOp::VectorSearch { .. }
+                | exec::ExecOp::TextSearch { .. }
+                | exec::ExecOp::Filter { .. }
+                | exec::ExecOp::Grep { .. }
+                | exec::ExecOp::IndexMembership { .. }
+                | exec::ExecOp::Limit { .. }
+                | exec::ExecOp::Skip { .. }
+                | exec::ExecOp::Range { .. }
+                | exec::ExecOp::Distinct
+                | exec::ExecOp::Order { .. }
+                | exec::ExecOp::Project { .. }
+                | exec::ExecOp::Aggregate { .. }
+                | exec::ExecOp::Variable { .. }
+                | exec::ExecOp::Branch { .. }
+                | exec::ExecOp::Repeat { .. }
+                | exec::ExecOp::ShortestPath { .. }
+                | exec::ExecOp::Mutation { .. }
+                | exec::ExecOp::IndexDdl { .. }
+                | exec::ExecOp::Merge { .. }
+                | exec::ExecOp::Reserved { .. }
+                | exec::ExecOp::ForEach { .. }
+                | exec::ExecOp::Barrier { .. }
+                | exec::ExecOp::Noop) => panic!("{text}: {op:?}"),
             })
             .collect::<BTreeSet<_>>()
     };

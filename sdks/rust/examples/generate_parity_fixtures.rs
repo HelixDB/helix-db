@@ -678,6 +678,27 @@ fn visit_grep_pattern(pattern: &GrepPattern, coverage: &mut FixtureCoverage) {
     visit_property_input(text, coverage);
 }
 
+/// One hybrid step's inputs: its tenant, both arms' queries and counts, and
+/// its limit. The caller visits a prefiltered step's input.
+fn visit_hybrid_search(
+    name: &'static str,
+    tenant_value: Option<&PropertyInput>,
+    vector: &HybridVectorArm,
+    text: &HybridTextArm,
+    limit: &StreamBound,
+    coverage: &mut FixtureCoverage,
+) {
+    coverage.ast_nodes.insert(name);
+    tenant_value
+        .into_iter()
+        .for_each(|value| visit_property_input(value, coverage));
+    visit_property_input(&vector.query_vector, coverage);
+    visit_stream_bound(&vector.k, coverage);
+    visit_property_input(&text.query_text, coverage);
+    visit_stream_bound(&text.k, coverage);
+    visit_stream_bound(limit, coverage);
+}
+
 fn visit_ast_node(node: &AstNode, coverage: &mut FixtureCoverage) {
     match node {
         AstNode::Context => {
@@ -810,6 +831,70 @@ fn visit_ast_node(node: &AstNode, coverage: &mut FixtureCoverage) {
             }
             visit_property_input(query_text, coverage);
             visit_stream_bound(k, coverage);
+        }
+        AstNode::HybridSearchNodes {
+            tenant_value,
+            vector,
+            text,
+            limit,
+            ..
+        } => visit_hybrid_search(
+            "HybridSearchNodes",
+            tenant_value.as_ref(),
+            vector,
+            text,
+            limit,
+            coverage,
+        ),
+        AstNode::HybridSearchEdges {
+            tenant_value,
+            vector,
+            text,
+            limit,
+            ..
+        } => visit_hybrid_search(
+            "HybridSearchEdges",
+            tenant_value.as_ref(),
+            vector,
+            text,
+            limit,
+            coverage,
+        ),
+        AstNode::HybridSearchNodesWithin {
+            input,
+            tenant_value,
+            vector,
+            text,
+            limit,
+            ..
+        } => {
+            visit_ast_node(input, coverage);
+            visit_hybrid_search(
+                "HybridSearchNodesWithin",
+                tenant_value.as_ref(),
+                vector,
+                text,
+                limit,
+                coverage,
+            );
+        }
+        AstNode::HybridSearchEdgesWithin {
+            input,
+            tenant_value,
+            vector,
+            text,
+            limit,
+            ..
+        } => {
+            visit_ast_node(input, coverage);
+            visit_hybrid_search(
+                "HybridSearchEdgesWithin",
+                tenant_value.as_ref(),
+                vector,
+                text,
+                limit,
+                coverage,
+            );
         }
         AstNode::GrepNodesWithin { input, pattern, .. } => {
             coverage.ast_nodes.insert("GrepNodesWithin");

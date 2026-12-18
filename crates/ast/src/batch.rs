@@ -337,6 +337,7 @@ mod tests {
     use super::*;
     use crate::expr::Predicate;
     use crate::graph::{EdgeRef, NodeRef};
+    use crate::hybrid::{HybridTextArm, HybridVectorArm, RrfK};
     use crate::index::IndexSpec;
     use crate::traversal::{EmitBehavior, RepeatConfig, SubTraversal};
     use crate::value::PropertyInput;
@@ -358,6 +359,18 @@ mod tests {
     fn branch(root: AstNode) -> SubTraversal {
         SubTraversal {
             root: Box::new(root),
+        }
+    }
+
+    fn hybrid_within(input: AstNode) -> AstNode {
+        AstNode::HybridSearchNodesWithin {
+            input: Box::new(input),
+            label: "Doc".to_owned(),
+            tenant_value: None,
+            vector: HybridVectorArm::new("embedding", vec![1.0], 1),
+            text: HybridTextArm::new("body", "graph", 1),
+            rrf_k: RrfK::DEFAULT,
+            limit: 1_usize.into(),
         }
     }
 
@@ -460,6 +473,7 @@ mod tests {
                     input: Box::new(mutation.clone()),
                 },
             ),
+            ("hybrid_search_input", hybrid_within(mutation.clone())),
             (
                 "repeat_body",
                 AstNode::Repeat {
@@ -579,11 +593,12 @@ mod tests {
                 param: "items".to_owned(),
                 body: vec![query(nodes())],
             },
+            query(hybrid_within(nodes())),
         ];
 
         let batch = ReadBatch::try_from_parts(entries, vec!["result".to_owned()])
             .expect("read-only recursive positions should be accepted");
-        assert_eq!(batch.entries().len(), 6);
+        assert_eq!(batch.entries().len(), 7);
         assert_eq!(batch.returns(), ["result"]);
     }
 }

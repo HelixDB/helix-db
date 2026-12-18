@@ -271,6 +271,30 @@ fn ast_samples_match_the_old_pipeline() {
     testing::index_specs().iter().for_each(assert_equivalent);
 }
 
+/// A hybrid step's query vector, query text and tenant literals are
+/// redacted; its structure, `rrf_k`, arm counts and limit stay readable, as a
+/// search's `k` does.
+#[test]
+fn hybrid_search_redacts_arm_queries_but_keeps_counts() {
+    let step = g()
+        .hybrid_search_nodes(
+            "Doc",
+            HybridVectorArm::new("embedding", vec![0.125, -0.5], 50),
+            HybridTextArm::new("body", "secret words", 40),
+            10,
+            RrfK::new(7).unwrap(),
+            Some(PropertyInput::from("tenant-secret")),
+        )
+        .into_ast();
+    assert_equivalent(&step);
+    assert_eq!(
+        CanonicalQuery::from_telemetry_serializable(&step)
+            .unwrap()
+            .to_string(),
+        r#"{"hybrid_search_nodes":{"label":"Doc","limit":{"literal":10},"rrf_k":7,"tenant_value":{"value":{"redacted_property_value":"string"}},"text":{"k":{"literal":40},"property":"body","query_text":{"value":{"redacted_property_value":"string"}}},"vector":{"k":{"literal":50},"property":"embedding","query_vector":{"value":{"redacted_property_value":"f32_array"}}}}}"#
+    );
+}
+
 #[test]
 fn requests_match_the_old_pipeline() {
     on_large_stack(|| {

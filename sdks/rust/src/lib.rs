@@ -1505,8 +1505,10 @@ mod tests {
     }
 
     #[query]
-    #[allow(unused_variables)] // `for_each_param` names the parameter rather than reading it
     fn q_rows(rows: Vec<ParamObject>) {
+        // `for_each_param` names the parameter rather than reading its
+        // binding, and `#[query]` does not carry attributes onto the body.
+        let _ = rows;
         write_batch().for_each_param(
             "rows",
             write_batch().var_as(
