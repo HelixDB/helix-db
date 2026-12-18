@@ -8,6 +8,14 @@ pub(super) mod kv;
 mod membership;
 mod params;
 mod range;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the hybrid search executor calls it from the next layer"
+    )
+)]
+mod rank_fusion;
 mod restricted_text;
 mod restricted_vector;
 mod rows;

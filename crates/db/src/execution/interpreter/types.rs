@@ -202,6 +202,19 @@ impl RowVirtualProperties {
     pub(super) fn insert(&mut self, name: ir::NonEmptyString, value: DbPropertyValue) {
         self.values.insert(name, value);
     }
+
+    /// Removes one runtime-only property, so a step that recomputes an
+    /// annotation cannot leave a stale upstream value behind.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the hybrid search executor calls it from the next layer"
+        )
+    )]
+    pub(super) fn remove(&mut self, name: &ir::NonEmptyString) {
+        self.values.remove(name);
+    }
 }
 
 impl Eq for RowVirtualProperties {}
@@ -610,6 +623,28 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    #[test]
+    fn virtual_properties_remove_only_the_named_annotation() {
+        let name = |value: &str| ir::NonEmptyString::new(value).unwrap();
+        let mut properties =
+            RowVirtualProperties::from_one(name("$distance"), DbPropertyValue::F64(0.5));
+        properties.insert(name("$score"), DbPropertyValue::F64(2.0));
+
+        properties.remove(&name("$rrf_score"));
+        assert!(properties.contains(&name("$distance")));
+        assert!(properties.contains(&name("$score")));
+
+        properties.remove(&name("$distance"));
+        assert!(!properties.contains(&name("$distance")));
+        assert_eq!(
+            properties.get(&name("$score")),
+            Some(DbPropertyValue::F64(2.0))
+        );
+
+        properties.remove(&name("$score"));
+        assert!(properties.is_empty());
+    }
 
     #[test]
     fn execution_value_len_and_empty_are_shape_aware() {

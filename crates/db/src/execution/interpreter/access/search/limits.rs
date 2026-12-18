@@ -98,7 +98,7 @@ impl<'db> ExecutionContext<'db> {
 /// the entire index with a single large `k`. Mirrors the value the
 /// restricted vector-search path already enforces unconditionally via
 /// `MAX_RESTRICTED_RESULT_COUNT` in `crate::search::vector::hnsw::restricted`.
-const DEFAULT_MAX_SEARCH_RESULT_COUNT: usize = 800;
+const DEFAULT_MAX_SEARCH_RESULT_COUNT: usize = ir::MAX_SEARCH_RESULT_COUNT;
 
 /// Most physical results superseded by committed but unpublished work that
 /// one overlaid search may skip.
