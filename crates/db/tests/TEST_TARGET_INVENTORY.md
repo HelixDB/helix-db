@@ -88,7 +88,7 @@ recreate). It is run manually against a copy of a preserved fixture.
 
 The vector library also owns the ignored, release-only diagnostic
 `vector_search_scale_gate_reports_recall_and_median_throughput` contract in
-`search/vector/hnsw/scale_contracts.rs`. It is not a separate Cargo target. Because it constructs a raw
+`tests/unit/vector/index.rs` (the test module of `search/vector/hnsw/index.rs`). It is not a separate Cargo target. Because it constructs a raw
 `VectorIndex` and writes physical rows directly, it is retained only as a
 search-kernel regression and does not satisfy a V2 production lifecycle or
 primary scale contract. It measures deterministic 10k and 100k current-f32

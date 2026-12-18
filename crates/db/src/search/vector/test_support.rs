@@ -5,6 +5,11 @@
 //! and admits the entity. Each write here is that sequence for one entity in
 //! a session of its own.
 
+#[path = "../../../tests/unit/vector/magnitude_oracle.rs"]
+pub(crate) mod magnitude_oracle;
+#[path = "../../../tests/unit/vector/read_fault.rs"]
+pub(crate) mod read_fault;
+
 use std::num::NonZeroU64;
 use std::sync::Arc;
 

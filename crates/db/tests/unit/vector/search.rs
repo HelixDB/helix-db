@@ -17,12 +17,12 @@ use crate::encoding::v2::keys::indexes::vector::{
     VectorEntryCandidateNodeKey, VectorKey, VectorLayer0NeighborsKey, VectorSimHashKey,
 };
 use crate::encoding::v2::values::indexes::vector::entry_candidate::encode_entry_candidate_layer;
+use crate::search::vector;
 use crate::search::vector::distance::Cosine;
-use crate::search::vector::read_fault::{FaultingRead, ReadFault};
 use crate::search::vector::storage::{VectorRows, VectorWriteRows};
-use crate::search::vector::test_support;
+use crate::search::vector::test_support::read_fault::{FaultingRead, ReadFault};
 use crate::search::vector::{
-    self, encode_item, Item, MeasuredVectorTransaction, SimHashMode, VectorIndexConfig,
+    encode_item, test_support, Item, MeasuredVectorTransaction, SimHashMode, VectorIndexConfig,
 };
 
 /// Verifies deterministic prefetch ranking and deferred visited-state ownership.
@@ -1058,6 +1058,87 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
         entry
     );
     txn.rollback();
+}
+
+#[test]
+fn collecting_observer_publishes_while_disabled_observer_discards() {
+    let mut destination = SearchStats::default();
+    let completed = SearchStats {
+        expansion_steps: 7,
+        ..SearchStats::default()
+    };
+
+    SearchObserver::disabled().publish(completed.clone());
+    assert_eq!(destination.expansion_steps, 0);
+
+    SearchObserver::collecting(&mut destination).publish(completed);
+    assert_eq!(destination.expansion_steps, 7);
+}
+
+#[test]
+fn test_mark_sampled_neighbors_visited_allows_deferred_reconsideration() {
+    let mut visited = HashSet::new();
+    visited.insert(1);
+
+    // First encounter: neighbor 2 is deferred (not sampled), so it must remain unvisited.
+    let first_pass = mark_sampled_neighbors_visited(&mut visited, vec![]);
+    assert!(first_pass.is_empty());
+    assert!(!visited.contains(&2));
+
+    // Later encounter: neighbor 2 is sampled and should now be accepted.
+    let second_pass = mark_sampled_neighbors_visited(&mut visited, vec![(2, 60)]);
+    assert_eq!(second_pass, vec![(2, 60)]);
+    assert!(visited.contains(&2));
+}
+
+#[test]
+fn test_mark_sampled_neighbors_visited_deduplicates_with_existing_visited() {
+    let mut visited = HashSet::new();
+    visited.insert(3);
+
+    let accepted = mark_sampled_neighbors_visited(&mut visited, vec![(3, 58), (4, 59), (4, 59)]);
+    assert_eq!(accepted, vec![(4, 59)]);
+}
+
+#[test]
+fn test_select_layer0_neighbor_prefetch_targets_prefers_closest_uncached_nodes() {
+    let admitted = vec![(14u64, 0.05), (12u64, 0.10), (13u64, 0.22), (11u64, 0.31)];
+
+    let mut neighbor_cache = HashMap::new();
+    neighbor_cache.insert(14u64, vec![1, 2]);
+
+    let mut prefetched_neighbor_cache = HashMap::new();
+    prefetched_neighbor_cache.insert(13u64, vec![3, 4]);
+
+    let targets = select_layer0_neighbor_prefetch_targets(
+        &admitted,
+        &neighbor_cache,
+        &prefetched_neighbor_cache,
+        8,
+    );
+
+    assert_eq!(targets, vec![12u64, 11u64]);
+}
+
+#[test]
+fn test_select_layer0_neighbor_prefetch_targets_respects_minimum_and_budget() {
+    let single_admitted = vec![(5u64, 0.2)];
+    let empty_cache = HashMap::new();
+    let empty_prefetched = HashMap::new();
+
+    let skipped = select_layer0_neighbor_prefetch_targets(
+        &single_admitted,
+        &empty_cache,
+        &empty_prefetched,
+        8,
+    );
+    assert!(skipped.is_empty());
+
+    let admitted = vec![(5u64, 0.2), (2u64, 0.1), (8u64, 0.4)];
+    let budget_limited =
+        select_layer0_neighbor_prefetch_targets(&admitted, &empty_cache, &empty_prefetched, 1);
+
+    assert_eq!(budget_limited, vec![2u64]);
 }
 
 /// Stored vectors in the layer-zero policy fixture graphs.

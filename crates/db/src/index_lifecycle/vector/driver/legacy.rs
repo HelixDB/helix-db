@@ -837,12 +837,12 @@ mod tests {
             crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&physical_name),
         )
         .expect("legacy fixture physical ID is nonzero");
-        let limit = crate::search::vector::magnitude_oracle::inclusive_limit(
+        let limit = crate::search::vector::test_support::magnitude_oracle::inclusive_limit(
             VectorDistanceMetric::Euclidean,
             3,
         )
         .unwrap();
-        let outside = crate::search::vector::magnitude_oracle::next_up(limit);
+        let outside = crate::search::vector::test_support::magnitude_oracle::next_up(limit);
         let mut metadata = crate::search::vector::VectorIndexMetadata::new(
             VectorIndexConfig::from_v2_definition(vector_definition, &physical_name),
         );

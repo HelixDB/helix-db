@@ -1501,12 +1501,12 @@ mod tests {
         let db = test_db("vector-driver-magnitude-source-attribution").await;
         let scope = DataScope::LegacyUnscoped;
         let definition = definition(None);
-        let limit = crate::search::vector::magnitude_oracle::inclusive_limit(
+        let limit = crate::search::vector::test_support::magnitude_oracle::inclusive_limit(
             VectorDistanceMetric::Euclidean,
             3,
         )
         .unwrap();
-        let outside = crate::search::vector::magnitude_oracle::next_up(limit);
+        let outside = crate::search::vector::test_support::magnitude_oracle::next_up(limit);
         let entity_id = 7;
         put_source(
             &db,

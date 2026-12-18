@@ -305,10 +305,6 @@ impl Default for SimHasherRegistry {
     }
 }
 
-#[cfg(test)]
-#[path = "../../../../tests/unit/vector/simhash_registry.rs"]
-mod contract_tests;
-
 /// Failure to validate limits, reserve a candidate, or construct projections.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum SimHasherRegistryError {
@@ -333,98 +329,5 @@ pub(crate) enum SimHasherRegistryError {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Barrier;
-    use std::thread;
-
-    use super::*;
-
-    fn identity(dimension: usize, seed: u64) -> SimHashIdentity {
-        SimHashIdentity::new(NonZeroUsize::new(dimension).unwrap(), seed, NonZeroU16::MIN)
-    }
-
-    #[test]
-    fn exact_limits_evict_lru_and_recreation_is_deterministic() {
-        let bytes = SimHasher::allocation_bytes(3).unwrap();
-        let registry =
-            SimHasherRegistry::new(SimHasherRegistryLimits::try_new(bytes * 2, 2).unwrap());
-        let first = registry.get(identity(3, 42)).unwrap();
-        let expected = first.hash_from_slice(&[1.0, 2.0, 3.0]).unwrap();
-        registry.get(identity(3, 43)).unwrap();
-        registry.get(identity(3, 44)).unwrap();
-        assert_eq!(registry.retained_usage(), (bytes * 2, 2));
-
-        let recreated = registry.get(identity(3, 42)).unwrap();
-        assert!(!Arc::ptr_eq(&first, &recreated));
-        assert_eq!(
-            recreated.hash_from_slice(&[1.0, 2.0, 3.0]).unwrap(),
-            expected
-        );
-        assert_eq!(expected.bits(), 0x6d91_a757_8862_6786);
-    }
-
-    #[test]
-    fn rejects_oversized_candidate_before_construction() {
-        let bytes = SimHasher::allocation_bytes(3).unwrap();
-        let registry =
-            SimHasherRegistry::new(SimHasherRegistryLimits::try_new(bytes - 1, 1).unwrap());
-        assert!(matches!(
-            registry.get(identity(3, 42)),
-            Err(SimHasherRegistryError::CandidateExceedsByteLimit { .. })
-        ));
-        assert_eq!(registry.retained_usage(), (0, 0));
-    }
-
-    #[test]
-    fn dimension_validation_accepts_exact_byte_boundary_and_rejects_next() {
-        let bytes = SimHasher::allocation_bytes(3).unwrap();
-        let registry = SimHasherRegistry::new(SimHasherRegistryLimits::try_new(bytes, 1).unwrap());
-        assert!(registry.validate_dimension(3).is_ok());
-        assert!(matches!(
-            registry.validate_dimension(4),
-            Err(SimHasherRegistryError::CandidateExceedsByteLimit { .. })
-        ));
-        assert_eq!(registry.retained_usage(), (0, 0));
-    }
-
-    #[test]
-    fn unknown_algorithm_identity_fails_before_allocation() {
-        let registry = SimHasherRegistry::default();
-        let unknown_version =
-            crate::encoding::v2::values::indexes::vector::simhash::CURRENT_SIMHASH_ALGORITHM_VERSION
-                + 1;
-        let unknown = SimHashIdentity::new(
-            NonZeroUsize::MIN,
-            42,
-            NonZeroU16::new(unknown_version).unwrap(),
-        );
-        assert_eq!(
-            registry.get(unknown).unwrap_err(),
-            SimHasherRegistryError::UnsupportedAlgorithmVersion(unknown_version)
-        );
-        assert_eq!(registry.retained_usage(), (0, 0));
-    }
-
-    #[test]
-    fn concurrent_miss_publishes_one_shared_instance() {
-        let registry = Arc::new(SimHasherRegistry::default());
-        let barrier = Arc::new(Barrier::new(8));
-        let handles = (0..8)
-            .map(|_| {
-                let registry = Arc::clone(&registry);
-                let barrier = Arc::clone(&barrier);
-                thread::spawn(move || {
-                    barrier.wait();
-                    registry.get(identity(256, 42)).unwrap()
-                })
-            })
-            .collect::<Vec<_>>();
-        let hashers = handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap())
-            .collect::<Vec<_>>();
-        assert!(hashers[1..]
-            .iter()
-            .all(|hasher| Arc::ptr_eq(&hashers[0], hasher)));
-    }
-}
+#[path = "../../../../tests/unit/vector/simhash_registry.rs"]
+mod tests;

@@ -3,8 +3,17 @@
 //! The contracts exercise the real Active-generation loader using current V1
 //! vector and Index V2 mapping rows and change no persisted representation.
 
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use bytes::Bytes;
+use futures::stream::BoxStream;
 use slatedb::object_store::memory::InMemory;
+use slatedb::object_store::path::Path;
+use slatedb::object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as ObjectStoreResult,
+};
 use slatedb::{Db, IsolationLevel};
 
 use super::*;
@@ -15,33 +24,23 @@ use crate::encoding::v2::keys::indexes::vector::{
     VectorUpperVectorKey,
 };
 use crate::encoding::v2::keys::scope::{DataScope, TenantId};
-use crate::encoding::v2::keys::ManagedIndexKey as IndexKey;
-use crate::encoding::v2::keys::ScopedKey;
-use crate::encoding::v2::keys::SecondaryEntryLane;
-use crate::encoding::v2::keys::VectorPartitionMappingKey;
-use crate::encoding::v2::keys::{DataKey as GraphKey, DataKeyKind};
+use crate::encoding::v2::keys::{
+    DataKey as GraphKey, DataKeyKind, ManagedIndexKey as IndexKey, ScopedKey, SecondaryEntryLane,
+    VectorPartitionMappingKey,
+};
 use crate::encoding::v2::values::{encode_partition_mapping, encode_secondary_entry};
 use crate::index_lifecycle::vector::hydrate_active_generations;
 use crate::index_lifecycle::work::{
     SecondaryEntryValue, VectorPartitionMappingValue, VectorTenantPartition,
 };
-use crate::index_lifecycle::ValidatedVectorIndexDefinition;
 use crate::index_lifecycle::{
     ActiveIndexHandle, IndexEntityId, IndexGenerationId, IndexId, IndexOperationId, IndexRecordV2,
     IndexRevision, IndexStateTransition, PhysicalGeneration, ValidatedDynamicIndexDefinition,
-    VectorGenerationDescriptor, VectorPhysicalIndexId, VectorPhysicalLayout,
+    ValidatedVectorIndexDefinition, VectorGenerationDescriptor, VectorPhysicalIndexId,
+    VectorPhysicalLayout,
 };
 use crate::search::vector::storage::PartWarm;
 use crate::search::vector::VectorDistanceMetric;
-
-use futures::stream::BoxStream;
-use slatedb::object_store::{
-    path::Path, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    Result as ObjectStoreResult,
-};
-use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Default)]
 struct CountingObjectStore {
@@ -1642,9 +1641,9 @@ async fn part_warm_contracts() {
     .await;
     assert_eq!(summary.read, PartWarm::BudgetExhausted(hot_bytes));
     assert_eq!((summary.warmed_targets, summary.failed_targets), (0, 1));
-    let unreadable = crate::search::vector::read_fault::FaultingRead::new(
+    let unreadable = crate::search::vector::test_support::read_fault::FaultingRead::new(
         &db,
-        crate::search::vector::read_fault::ReadFault::Scan,
+        crate::search::vector::test_support::read_fault::ReadFault::Scan,
     );
     let summary = crate::search::vector::warm_object_store_parts(
         &unreadable,
@@ -1656,4 +1655,612 @@ async fn part_warm_contracts() {
     assert_eq!(summary.read, PartWarm::Complete(0));
     assert_eq!((summary.warmed_targets, summary.failed_targets), (0, 2));
     db.close().await.expect("warm fixture closes");
+}
+
+#[tokio::test]
+async fn active_hydration_publishes_exact_snapshot_and_refreshes_immutably() {
+    let db = raw_db("vector-cache-active-hydration").await;
+    let scope = crate::encoding::v2::keys::scope::DataScope::LegacyUnscoped;
+    let physical_index_id = 71;
+    let (active, handle) = active_vector(scope, 7, physical_index_id, false);
+    let first_key = DataKey::Data {
+        scope,
+        kind: DataKeyKind::Vector(VectorKey::UpperVector(VectorUpperVectorKey::new(
+            physical_index_id,
+            1,
+        ))),
+    }
+    .to_bytes();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    transaction
+        .put(first_key, Bytes::from_static(b"first"))
+        .unwrap();
+    transaction.commit().await.unwrap();
+
+    let registry = VectorCacheRegistry::default();
+    let first_snapshot = db.snapshot().unwrap();
+    hydrate_active_generations(
+        VectorCacheSnapshotSource::Writer(&db),
+        scope,
+        vec![active.clone()],
+        &registry,
+        VectorCacheHydrationBudget::Unbounded,
+        None,
+    )
+    .await
+    .unwrap();
+    let first_guard = registry.resident_guard_for(&handle).unwrap();
+    assert_eq!(first_guard.store().visible_seq(), first_snapshot.seq());
+    assert_eq!(
+        first_guard.store().get_upper_vector(1).as_deref(),
+        Some(b"first".as_slice())
+    );
+
+    let second_key = DataKey::Data {
+        scope,
+        kind: DataKeyKind::Vector(VectorKey::UpperVector(VectorUpperVectorKey::new(
+            physical_index_id,
+            2,
+        ))),
+    }
+    .to_bytes();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    transaction
+        .put(second_key, Bytes::from_static(b"second"))
+        .unwrap();
+    transaction.commit().await.unwrap();
+    let second_snapshot = db.snapshot().unwrap();
+    hydrate_active_generations(
+        VectorCacheSnapshotSource::Writer(&db),
+        scope,
+        vec![active.clone()],
+        &registry,
+        VectorCacheHydrationBudget::Unbounded,
+        None,
+    )
+    .await
+    .unwrap();
+    let second_guard = registry.resident_guard_for(&handle).unwrap();
+    assert_eq!(second_guard.store().visible_seq(), second_snapshot.seq());
+    assert!(second_guard.store().get_upper_vector(2).is_some());
+    assert!(first_guard.store().get_upper_vector(2).is_none());
+
+    hydrate_active_generations(
+        VectorCacheSnapshotSource::Writer(&db),
+        scope,
+        vec![active],
+        &registry,
+        VectorCacheHydrationBudget::Bounded(0),
+        None,
+    )
+    .await
+    .unwrap();
+    let empty_guard = registry.resident_guard_for(&handle).unwrap();
+    assert_eq!(empty_guard.store().estimated_bytes(), 0);
+    assert!(empty_guard.store().get_upper_vector(1).is_none());
+    assert!(empty_guard.store().get_upper_vector(2).is_none());
+    assert!(second_guard.store().get_upper_vector(2).is_some());
+}
+
+#[tokio::test]
+async fn reader_hydration_publishes_exact_reader_sequences_and_sweeps_inactive_entries() {
+    let object_store: Arc<dyn slatedb::object_store::ObjectStore> = Arc::new(InMemory::new());
+    let db = Db::builder("vector-cache-reader-hydration", Arc::clone(&object_store))
+        .build()
+        .await
+        .unwrap();
+    let scope = DataScope::LegacyUnscoped;
+    let (active, handle) = active_vector(scope, 7, 71, false);
+    let (inactive, inactive_handle) = active_vector(scope, 8, 81, false);
+    let upper_vector = |physical_index_id, node_id| {
+        DataKey::Data {
+            scope,
+            kind: DataKeyKind::Vector(VectorKey::UpperVector(VectorUpperVectorKey::new(
+                physical_index_id,
+                node_id,
+            ))),
+        }
+        .to_bytes()
+    };
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    transaction
+        .put(upper_vector(71, 1), Bytes::from_static(b"first"))
+        .unwrap();
+    transaction
+        .put(upper_vector(81, 1), Bytes::from_static(b"inactive"))
+        .unwrap();
+    transaction.commit().await.unwrap();
+    db.flush().await.unwrap();
+    let reader = slatedb::DbReader::open(
+        "vector-cache-reader-hydration",
+        object_store,
+        slatedb::DbReaderMode::ManagedCheckpoint,
+        slatedb::config::DbReaderOptions {
+            manifest_poll_interval: std::time::Duration::from_millis(10),
+            wal_poll_interval: std::time::Duration::from_millis(10),
+            ..slatedb::config::DbReaderOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let registry = VectorCacheRegistry::default();
+
+    hydrate_active_generations(
+        VectorCacheSnapshotSource::Reader(&reader),
+        scope,
+        vec![active.clone(), inactive.clone()],
+        &registry,
+        VectorCacheHydrationBudget::Unbounded,
+        None,
+    )
+    .await
+    .unwrap();
+    let first_seq = reader.snapshot().await.unwrap().seq();
+    let first = registry.resident_guard_for(&handle).unwrap();
+    assert_eq!(first.store().visible_seq(), first_seq);
+    assert_eq!(
+        first.store().get_upper_vector(1).as_deref(),
+        Some(b"first".as_slice())
+    );
+    assert!(registry.resident_guard_for(&inactive_handle).is_ok());
+    hydrate_active_generations(
+        VectorCacheSnapshotSource::Reader(&reader),
+        scope,
+        vec![active.clone(), inactive],
+        &registry,
+        VectorCacheHydrationBudget::Unbounded,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        Arc::ptr_eq(
+            first.store(),
+            registry.resident_guard_for(&handle).unwrap().store()
+        ),
+        "an unchanged reader sequence retains the published store"
+    );
+
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    transaction
+        .put(upper_vector(71, 2), Bytes::from_static(b"second"))
+        .unwrap();
+    transaction.commit().await.unwrap();
+    db.flush().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while reader.snapshot().await.unwrap().seq() == first_seq {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reader applies the writer commit");
+    hydrate_active_generations(
+        VectorCacheSnapshotSource::Reader(&reader),
+        scope,
+        vec![active],
+        &registry,
+        VectorCacheHydrationBudget::Unbounded,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let second = registry.resident_guard_for(&handle).unwrap();
+    assert_eq!(
+        second.store().visible_seq(),
+        reader.snapshot().await.unwrap().seq()
+    );
+    assert!(second.store().visible_seq() > first_seq);
+    assert_eq!(
+        second.store().get_upper_vector(2).as_deref(),
+        Some(b"second".as_slice())
+    );
+    assert!(
+        first.store().get_upper_vector(2).is_none(),
+        "a retained guard keeps its immutable older snapshot"
+    );
+    assert!(
+        matches!(
+            registry.resident_guard_for(&inactive_handle),
+            Err(super::super::registry::VectorCacheReadGuardError::Absent)
+        ),
+        "readers release generations that left the Active inventory"
+    );
+    drop((first, second));
+    reader.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn commit_fenced_hydration_retains_across_unfenced_sequences_and_rescans_after_commits() {
+    let db = raw_db("vector-cache-commit-fenced-hydration").await;
+    let scope = DataScope::LegacyUnscoped;
+    let (active, handle) = active_vector(scope, 7, 71, false);
+    let upper_vector = |node_id| {
+        DataKey::Data {
+            scope,
+            kind: DataKeyKind::Vector(VectorKey::UpperVector(VectorUpperVectorKey::new(
+                71, node_id,
+            ))),
+        }
+        .to_bytes()
+    };
+    db.put(upper_vector(1), Bytes::from_static(b"first"))
+        .await
+        .unwrap();
+    let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
+    let hydrate = || {
+        hydrate_active_generations(
+            VectorCacheSnapshotSource::Writer(&db),
+            scope,
+            vec![active.clone()],
+            &registry,
+            VectorCacheHydrationBudget::Unbounded,
+            None,
+        )
+    };
+    hydrate().await.unwrap();
+    let first = registry.resident_guard_for(&handle).unwrap();
+
+    db.put(b"unrelated-graph-row", Bytes::from_static(b"row"))
+        .await
+        .unwrap();
+    let newer_seq = db.snapshot().unwrap().seq();
+    assert!(newer_seq > first.store().visible_seq());
+    hydrate().await.unwrap();
+    assert!(
+        Arc::ptr_eq(
+            first.store(),
+            registry.resident_guard_for(&handle).unwrap().store()
+        ),
+        "an unfenced sequence advance does not rescan a commit-fenced store"
+    );
+    assert!(registry.read_guard_for(&handle, newer_seq).is_ok());
+
+    let writes = super::super::commit::VectorCacheWriteSet::default();
+    writes.dirty_rows_for(&handle).mark_node_dirty(2);
+    let fences = writes
+        .entries()
+        .iter()
+        .filter_map(|write| registry.prepare_commit(write))
+        .collect::<super::super::commit::VectorCacheFences>();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    transaction
+        .put(upper_vector(2), Bytes::from_static(b"second"))
+        .unwrap();
+    crate::transaction::applied::commit(transaction, fences)
+        .await
+        .unwrap();
+    hydrate().await.unwrap();
+
+    let rescanned = registry.resident_guard_for(&handle).unwrap();
+    assert!(!Arc::ptr_eq(first.store(), rescanned.store()));
+    assert_eq!(
+        rescanned.store().get_upper_vector(2).as_deref(),
+        Some(b"second".as_slice())
+    );
+    assert!(first.store().get_upper_vector(2).is_none());
+    drop((first, rescanned));
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn hydration_rejects_an_active_generation_from_another_scope() {
+    let db = raw_db("vector-cache-foreign-scope").await;
+    let (foreign, handle) = active_vector(DataScope::Tenant(TenantId::from_u128(9)), 5, 55, false);
+    let registry = VectorCacheRegistry::default();
+
+    let error = hydrate_active_generations(
+        VectorCacheSnapshotSource::Writer(&db),
+        DataScope::LegacyUnscoped,
+        vec![foreign],
+        &registry,
+        VectorCacheHydrationBudget::Unbounded,
+        None,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(matches!(error, HelixDbError::InvariantViolation(_)));
+    assert!(registry.resident_guard_for(&handle).is_err());
+}
+
+#[tokio::test]
+async fn partitioned_hydration_requires_a_cross_checked_v2_mapping() {
+    let db = raw_db("vector-cache-partitioned-hydration").await;
+    let scope = crate::encoding::v2::keys::scope::DataScope::LegacyUnscoped;
+    let index_id = IndexId::new(9).unwrap();
+    let physical_index_id = VectorPhysicalIndexId::new(91).unwrap();
+    let (active, handle) = active_vector(scope, index_id.get(), physical_index_id.get(), true);
+    let partition = VectorTenantPartition::try_new(Bytes::from_static(b"tenant-a")).unwrap();
+    let mapping_key = IndexKey::Data {
+        scope,
+        kind: ScopedKey::VectorPartitionMapping(VectorPartitionMappingKey {
+            index_id,
+            generation: IndexGenerationId::initial(),
+            partition: partition.fingerprint(),
+        }),
+    }
+    .to_bytes();
+    let mapping = encode_partition_mapping(&VectorPartitionMappingValue {
+        index_id,
+        generation: IndexGenerationId::initial(),
+        partition,
+        physical_index_id,
+    });
+    let vector_key = DataKey::Data {
+        scope,
+        kind: DataKeyKind::Vector(VectorKey::UpperVector(VectorUpperVectorKey::new(
+            physical_index_id.get(),
+            3,
+        ))),
+    }
+    .to_bytes();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    transaction.put(mapping_key, mapping).unwrap();
+    transaction
+        .put(vector_key, Bytes::from_static(b"partitioned"))
+        .unwrap();
+    transaction.commit().await.unwrap();
+
+    let registry = VectorCacheRegistry::default();
+    hydrate_active_generations(
+        VectorCacheSnapshotSource::Writer(&db),
+        scope,
+        vec![active],
+        &registry,
+        VectorCacheHydrationBudget::Unbounded,
+        None,
+    )
+    .await
+    .unwrap();
+    let guard = registry.resident_guard_for(&handle).unwrap();
+    assert_eq!(
+        guard.store().get_upper_vector(3).as_deref(),
+        Some(b"partitioned".as_slice())
+    );
+}
+
+#[tokio::test]
+async fn hydration_sorts_targets_before_dividing_the_budget() {
+    let db = raw_db("vector-cache-fair-hydration").await;
+    let scope = DataScope::LegacyUnscoped;
+    let low_physical_id = 101;
+    let high_physical_id = 202;
+    let (low_active, low_handle) = active_vector(scope, 10, low_physical_id, false);
+    let (high_active, high_handle) = active_vector(scope, 20, high_physical_id, false);
+    let low_key = DataKey::Data {
+        scope,
+        kind: DataKeyKind::Vector(VectorKey::UpperVector(VectorUpperVectorKey::new(
+            low_physical_id,
+            1,
+        ))),
+    }
+    .to_bytes();
+    let high_key = DataKey::Data {
+        scope,
+        kind: DataKeyKind::Vector(VectorKey::UpperVector(VectorUpperVectorKey::new(
+            high_physical_id,
+            1,
+        ))),
+    }
+    .to_bytes();
+    let value = Bytes::from_static(b"equal-size");
+    assert_eq!(low_key.len(), high_key.len());
+    let row_bytes = super::super::store::isolated_upper_row_admission_bytes(
+        u64::try_from(value.len()).unwrap(),
+    );
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    transaction.put(low_key, value.clone()).unwrap();
+    transaction.put(high_key, value.clone()).unwrap();
+    transaction.commit().await.unwrap();
+
+    let registry = VectorCacheRegistry::default();
+    hydrate_active_generations(
+        VectorCacheSnapshotSource::Writer(&db),
+        scope,
+        vec![high_active, low_active],
+        &registry,
+        VectorCacheHydrationBudget::Bounded(row_bytes * 2 - 1),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let low = registry.resident_guard_for(&low_handle).unwrap();
+    assert_eq!(low.store().estimated_bytes(), row_bytes);
+    assert_eq!(low.store().get_upper_vector(1).as_deref(), Some(&value[..]));
+    assert_eq!(
+        registry
+            .resident_guard_for(&high_handle)
+            .unwrap()
+            .store()
+            .estimated_bytes(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn the_same_physical_id_is_valid_in_distinct_scopes() {
+    let db = raw_db("vector-cache-scoped-physical-id").await;
+    let first_scope = DataScope::Tenant(TenantId::from_u128(1));
+    let second_scope = DataScope::Tenant(TenantId::from_u128(2));
+    let physical_index_id = 303;
+    let (first_active, first_handle) = active_vector(first_scope, 30, physical_index_id, false);
+    let (second_active, second_handle) = active_vector(second_scope, 30, physical_index_id, false);
+    let first_key = DataKey::Data {
+        scope: first_scope,
+        kind: DataKeyKind::Vector(VectorKey::UpperVector(VectorUpperVectorKey::new(
+            physical_index_id,
+            1,
+        ))),
+    }
+    .to_bytes();
+    let second_key = DataKey::Data {
+        scope: second_scope,
+        kind: DataKeyKind::Vector(VectorKey::UpperVector(VectorUpperVectorKey::new(
+            physical_index_id,
+            1,
+        ))),
+    }
+    .to_bytes();
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    transaction
+        .put(first_key, Bytes::from_static(b"first-scope"))
+        .unwrap();
+    transaction
+        .put(second_key, Bytes::from_static(b"second-scope"))
+        .unwrap();
+    transaction.commit().await.unwrap();
+
+    let registry = VectorCacheRegistry::default();
+    for (scope, active) in [(second_scope, second_active), (first_scope, first_active)] {
+        hydrate_active_generations(
+            VectorCacheSnapshotSource::Writer(&db),
+            scope,
+            vec![active],
+            &registry,
+            VectorCacheHydrationBudget::Unbounded,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    let first = registry.resident_guard_for(&first_handle).unwrap();
+    let second = registry.resident_guard_for(&second_handle).unwrap();
+    assert_eq!(
+        first.store().get_upper_vector(1).as_deref(),
+        Some(b"first-scope".as_slice())
+    );
+    assert_eq!(
+        second.store().get_upper_vector(1).as_deref(),
+        Some(b"second-scope".as_slice())
+    );
+}
+
+#[tokio::test]
+async fn duplicate_physical_ids_in_one_scope_fail_before_publication() {
+    let db = raw_db("vector-cache-duplicate-physical-id").await;
+    let scope = DataScope::LegacyUnscoped;
+    let (first_active, first_handle) = active_vector(scope, 40, 404, false);
+    let (second_active, second_handle) = active_vector(scope, 41, 404, false);
+    let registry = VectorCacheRegistry::default();
+
+    let error = hydrate_active_generations(
+        VectorCacheSnapshotSource::Writer(&db),
+        scope,
+        vec![first_active, second_active],
+        &registry,
+        VectorCacheHydrationBudget::Unbounded,
+        None,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(matches!(error, HelixDbError::IndexCatalogCorruption(_)));
+    assert!(registry.resident_guard_for(&first_handle).is_err());
+    assert!(registry.resident_guard_for(&second_handle).is_err());
+}
+
+#[tokio::test]
+async fn mismatched_partition_mapping_fails_before_publication() {
+    let db = raw_db("vector-cache-mismatched-partition").await;
+    let scope = DataScope::LegacyUnscoped;
+    let index_id = IndexId::new(50).unwrap();
+    let physical_index_id = VectorPhysicalIndexId::new(505).unwrap();
+    let (active, handle) = active_vector(scope, index_id.get(), physical_index_id.get(), true);
+    let key_partition = VectorTenantPartition::try_new(Bytes::from_static(b"tenant-key")).unwrap();
+    let value_partition =
+        VectorTenantPartition::try_new(Bytes::from_static(b"tenant-value")).unwrap();
+    let mapping_key = IndexKey::Data {
+        scope,
+        kind: ScopedKey::VectorPartitionMapping(VectorPartitionMappingKey {
+            index_id,
+            generation: IndexGenerationId::initial(),
+            partition: key_partition.fingerprint(),
+        }),
+    }
+    .to_bytes();
+    let mapping = encode_partition_mapping(&VectorPartitionMappingValue {
+        index_id,
+        generation: IndexGenerationId::initial(),
+        partition: value_partition,
+        physical_index_id,
+    });
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    transaction.put(mapping_key, mapping).unwrap();
+    transaction.commit().await.unwrap();
+
+    let registry = VectorCacheRegistry::default();
+    let error = hydrate_active_generations(
+        VectorCacheSnapshotSource::Writer(&db),
+        scope,
+        vec![active],
+        &registry,
+        VectorCacheHydrationBudget::Unbounded,
+        None,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(matches!(error, HelixDbError::IndexCatalogCorruption(_)));
+    assert!(registry.resident_guard_for(&handle).is_err());
+}
+
+#[tokio::test]
+async fn reader_advance_resolves_only_above_the_current_sequence() {
+    let (status, mut observed) = watch::channel((5_u64, 0_u64));
+    assert_eq!(
+        reader_advances_past(&mut observed, |(sequence, _)| *sequence, 4).await,
+        5,
+        "a sequence already above the bound resolves at once"
+    );
+
+    let mut advance = Box::pin(reader_advances_past(
+        &mut observed,
+        |(sequence, _)| *sequence,
+        5,
+    ));
+    for manifest in 1..=3 {
+        status.send_replace((5, manifest));
+        assert!(
+            futures::poll!(advance.as_mut()).is_pending(),
+            "a manifest-only status change keeps the sequence"
+        );
+    }
+    status.send_replace((7, 3));
+    assert_eq!(advance.await, 7);
+}
+
+#[tokio::test]
+async fn reader_advance_never_resolves_after_its_status_channel_closes() {
+    let (status, mut observed) = watch::channel(5_u64);
+    drop(status);
+
+    let mut advance = Box::pin(reader_advances_past(&mut observed, |sequence| *sequence, 5));
+    assert!(futures::poll!(advance.as_mut()).is_pending());
+    assert!(futures::poll!(advance.as_mut()).is_pending());
+}
+
+#[tokio::test]
+async fn shutdown_before_hydration_publishes_nothing() {
+    let db = raw_db("vector-cache-shutdown-hydration").await;
+    let scope = DataScope::LegacyUnscoped;
+    let (active, handle) = active_vector(scope, 60, 606, false);
+    let registry = VectorCacheRegistry::default();
+    let (_shutdown_tx, mut shutdown_rx) = watch::channel(true);
+
+    hydrate_active_generations(
+        VectorCacheSnapshotSource::Writer(&db),
+        scope,
+        vec![active],
+        &registry,
+        VectorCacheHydrationBudget::Unbounded,
+        Some(&mut shutdown_rx),
+    )
+    .await
+    .unwrap();
+
+    assert!(registry.resident_guard_for(&handle).is_err());
 }

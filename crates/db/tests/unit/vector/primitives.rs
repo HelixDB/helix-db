@@ -9,13 +9,17 @@ use std::borrow::{Borrow, Cow};
 use std::cell::Cell;
 use std::num::NonZeroUsize;
 
-use super::hnsw::randomness::select_layer_from_uniform;
-use super::hnsw::{model, randomness};
-use super::item::decode_item_borrowed;
 use super::*;
 use crate::encoding::v2::values::indexes::vector as vector_values;
 use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS;
 use crate::encoding::v2::values::indexes::vector::{ActiveScoreSemantic, VectorEntityKind};
+use crate::search::vector::dimension::VectorDimensionMismatch;
+use crate::search::vector::distance::{Cosine, Distance};
+use crate::search::vector::domain::VectorValidationError;
+use crate::search::vector::hnsw::randomness::select_layer_from_uniform;
+use crate::search::vector::hnsw::{model, randomness};
+use crate::search::vector::item::decode_item_borrowed;
+use crate::search::vector::{distance, *};
 
 /// Exercises every typed vector-item decoder result.
 #[test]
@@ -334,4 +338,98 @@ fn active_primitive_contracts() {
         assert_eq!(actual_index, expected_index);
         assert!(actual_index < 11);
     }
+}
+
+#[test]
+fn item_new_clone_debug_and_into_owned_preserve_vector_and_header() {
+    let item = Item::<Cosine>::new(vec![3.0, 4.0]);
+    assert_eq!(item.vector.to_vec(), vec![3.0, 4.0]);
+    assert_eq!(Cosine::norm(&item), 5.0);
+
+    let cloned = item.clone();
+    assert_eq!(cloned.vector.to_vec(), vec![3.0, 4.0]);
+    assert_eq!(Cosine::distance(&item, &cloned), 0.0);
+    assert!(format!("{:?}", cloned).contains("Item"));
+
+    let owned = cloned.into_owned();
+    assert_eq!(owned.vector.to_vec(), vec![3.0, 4.0]);
+    assert_eq!(Cosine::norm(&owned), 5.0);
+}
+
+#[test]
+fn item_decoder_rejects_a_short_header() {
+    assert!(matches!(
+        decode_item::<distance::Cosine>(&[0; 3], VectorDimension::try_new(8).unwrap()),
+        Err(VectorItemDecodeError::HeaderTooShort { .. })
+    ));
+}
+
+#[test]
+fn test_item_encoding_roundtrip_f32_codec() {
+    let vector = unaligned_vector::UnalignedVector::from_slice(&[1.0, -2.0, 0.5, 3.25]);
+    let item = Item::<distance::Cosine> {
+        header: distance::Cosine::new_header(&vector),
+        vector: std::borrow::Cow::Owned(vector.into_owned()),
+    };
+
+    let encoded = encode_item(&item);
+    let decoded =
+        decode_item::<distance::Cosine>(&encoded, VectorDimension::try_new(4).unwrap()).unwrap();
+
+    assert_eq!(
+        distance::Cosine::stored_header(&decoded.header).to_bits(),
+        distance::Cosine::stored_header(&item.header).to_bits()
+    );
+    assert_eq!(decoded.vector.as_bytes(), item.vector.as_bytes());
+}
+
+#[test]
+fn item_decoder_rejects_dimension_finiteness_header_and_trailing_payload_corruption() {
+    let vector = unaligned_vector::UnalignedVector::from_slice(&[1.0, 2.0, 3.0]);
+    let item = Item::<distance::Cosine> {
+        header: distance::Cosine::new_header(&vector),
+        vector,
+    };
+    let encoded = encode_item(&item);
+    let dimension = VectorDimension::try_new(3).unwrap();
+
+    assert!(matches!(
+        decode_item::<distance::Cosine>(&encoded, VectorDimension::try_new(2).unwrap()),
+        Err(VectorItemDecodeError::InvalidVector(
+            VectorValidationError::DimensionMismatch(VectorDimensionMismatch {
+                expected: 2,
+                actual: 3
+            })
+        ))
+    ));
+
+    let mut trailing = encoded.to_vec();
+    trailing.extend_from_slice(&4.0_f32.to_ne_bytes());
+    assert!(matches!(
+        decode_item::<distance::Cosine>(&trailing, dimension),
+        Err(VectorItemDecodeError::InvalidVector(
+            VectorValidationError::DimensionMismatch(VectorDimensionMismatch {
+                expected: 3,
+                actual: 4
+            })
+        ))
+    ));
+
+    let mut non_finite = encoded.to_vec();
+    let first_component = vector_values::item::HEADER_LEN
+        ..vector_values::item::HEADER_LEN + vector_values::item::COMPONENT_LEN;
+    non_finite[first_component].copy_from_slice(&f32::NAN.to_ne_bytes());
+    assert!(matches!(
+        decode_item::<distance::Cosine>(&non_finite, dimension),
+        Err(VectorItemDecodeError::InvalidVector(
+            VectorValidationError::NonFiniteComponent { index: 0 }
+        ))
+    ));
+
+    let mut wrong_header = encoded.to_vec();
+    wrong_header[0] ^= 1;
+    assert!(matches!(
+        decode_item::<distance::Cosine>(&wrong_header, dimension),
+        Err(VectorItemDecodeError::HeaderMismatch)
+    ));
 }

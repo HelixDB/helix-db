@@ -30,17 +30,14 @@ use std::sync::{Arc, OnceLock};
 use bytes::Bytes;
 #[cfg(test)]
 use slatedb::DbTransaction;
-#[cfg(test)]
-use slatedb::IsolationLevel;
 
 use crate::encoding::keys::scope::DataScope;
 #[cfg(test)]
 use crate::encoding::v2::keys::indexes::vector::VectorKey;
 #[cfg(test)]
 use crate::encoding::v2::keys::indexes::vector::{
-    VectorEntryCandidateKey, VectorEntryCandidateNodeKey, VectorIndexMetadataKey,
-    VectorL0PrefixKey, VectorLayer0NeighborsKey, VectorMemoryPrefixKey, VectorReverseEdgeKey,
-    VectorReverseEdgePrefixKey, VectorSimHashKey, VectorUpperVectorKey,
+    VectorEntryCandidateKey, VectorEntryCandidateNodeKey, VectorL0PrefixKey, VectorMemoryPrefixKey,
+    VectorReverseEdgeKey, VectorReverseEdgePrefixKey, VectorUpperVectorKey,
 };
 #[cfg(test)]
 use crate::encoding::v2::legacy::vector::transaction_guard::LegacyVectorTxnGuardKey as VectorTxnGuardKey;
@@ -61,8 +58,6 @@ use super::randomness::ScriptedLayerSelectorError;
 use super::search::{SearchObserver, SearchSession};
 #[cfg(test)]
 use crate::encoding::v2::keys::indexes::vector::names::index_id_from_name;
-#[cfg(test)]
-use crate::encoding::v2::values::indexes::vector::metadata::encode_metadata;
 use crate::search::vector::cache::store::{
     VectorMemoryAccess, VectorMemoryPendingDirtyRows, VectorMemoryStore,
 };
@@ -75,8 +70,6 @@ use crate::search::vector::{
     decode_item, MeasuredVectorTransaction, SearchParams, SearchResult, VectorIndexConfig,
     VectorIndexMetadata,
 };
-#[cfg(test)]
-use crate::search::vector::{encode_item, SimHashMode};
 
 /// Read accounting for one canonical vector payload lookup.
 #[derive(Debug, Default, Clone, Copy)]
@@ -597,11 +590,4 @@ const fn scale_result_id(result: &SearchResult) -> NodeId {
 
 #[cfg(test)]
 #[path = "../../../../tests/unit/vector/index.rs"]
-mod contract_tests;
-
-#[cfg(test)]
-#[path = "scale_contracts.rs"]
-mod scale_contracts;
-
-#[cfg(test)]
 mod tests;

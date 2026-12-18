@@ -68,26 +68,11 @@ mod cache;
 mod configuration;
 pub mod dimension;
 pub mod distance;
-#[cfg(test)]
-#[path = "../../../tests/unit/vector/distance_neighbors.rs"]
-mod distance_neighbor_tests;
 mod domain;
 mod generation;
 mod hnsw;
 pub mod item;
 pub mod kernel;
-#[cfg(test)]
-#[path = "../../../tests/unit/vector/magnitude_oracle.rs"]
-pub(crate) mod magnitude_oracle;
-#[cfg(test)]
-#[path = "../../../tests/unit/vector/magnitude_regressions.rs"]
-mod magnitude_tests;
-#[cfg(test)]
-#[path = "../../../tests/unit/vector/primitives.rs"]
-mod primitive_tests;
-#[cfg(test)]
-#[path = "../../../tests/unit/vector/read_fault.rs"]
-pub(crate) mod read_fault;
 mod result;
 pub(crate) mod seam;
 mod search_params;
@@ -96,9 +81,6 @@ mod storage;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod unaligned_vector;
-#[cfg(test)]
-#[path = "../../../tests/unit/vector/validation_error_contracts.rs"]
-mod validation_error_contract_tests;
 
 pub(crate) use crate::encoding::v2::values::indexes::vector::metadata::{
     VectorIndexConfig, VectorIndexMetadata,
