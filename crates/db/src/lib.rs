@@ -720,18 +720,43 @@ pub(crate) struct HelixWriter {
     label_rows_published: std::sync::atomic::AtomicBool,
     /// The dropped generations whose rows this writer's compactions discard.
     dropped: Arc<index_lifecycle::dropped::Registry>,
+    /// Single-flight foreground WAL flusher when `WalFlushMode::Coalesced` is enabled.
+    foreground_wal_flush: Option<transaction::wal_flush::ForegroundWalFlusher>,
 }
 
 impl HelixWriter {
     /// Writer state over `db`. `dropped` is the registry behind the
     /// compaction filter supplier `db` was built with, or a fresh one when
     /// `db` runs no compactor of this process.
+    #[cfg(any(test, feature = "production-scale"))]
     pub(crate) fn new(
         db: Arc<Db>,
         lease_size: u64,
         refill_threshold: u64,
         dropped: Arc<index_lifecycle::dropped::Registry>,
     ) -> Self {
+        Self::new_with_wal_flush_mode(
+            db,
+            lease_size,
+            refill_threshold,
+            dropped,
+            config::WalFlushMode::Interval,
+        )
+    }
+
+    pub(crate) fn new_with_wal_flush_mode(
+        db: Arc<Db>,
+        lease_size: u64,
+        refill_threshold: u64,
+        dropped: Arc<index_lifecycle::dropped::Registry>,
+        wal_flush_mode: config::WalFlushMode,
+    ) -> Self {
+        let foreground_wal_flush = match wal_flush_mode {
+            config::WalFlushMode::Interval => None,
+            config::WalFlushMode::Coalesced => {
+                Some(transaction::wal_flush::ForegroundWalFlusher::start(&db))
+            }
+        };
         Self {
             dropped,
             db: Arc::clone(&db),
@@ -746,11 +771,28 @@ impl HelixWriter {
                 refill_threshold,
             )),
             label_rows_published: std::sync::atomic::AtomicBool::new(false),
+            foreground_wal_flush,
         }
     }
 
     pub(crate) fn db(&self) -> &Db {
         self.db.as_ref()
+    }
+
+    /// Waits until every commit at or below `sequence` is durable, coalescing
+    /// a foreground WAL flush request first when `WalFlushMode::Coalesced` is
+    /// active. Always checks SlateDB's `durable_seq` and `close_reason`.
+    pub(crate) async fn await_durable_through(
+        &self,
+        sequence: u64,
+    ) -> std::result::Result<(), slatedb::Error> {
+        if sequence > 0
+            && self.db.status().durable_seq < sequence
+            && let Some(flusher) = &self.foreground_wal_flush
+        {
+            flusher.request_flush_through(sequence);
+        }
+        transaction::await_durable_through(self.db(), sequence).await
     }
 
     pub(crate) fn dropped(&self) -> &index_lifecycle::dropped::Registry {
@@ -793,8 +835,15 @@ impl HelixWriter {
     }
 
     async fn close(&self) -> Result<()> {
+        if let Some(flusher) = &self.foreground_wal_flush {
+            flusher.begin_shutdown();
+        }
         tokio::join!(self.node_ids.shutdown(), self.edge_ids.shutdown());
-        self.db.close().await?;
+        let close_result = self.db.close().await;
+        if let Some(flusher) = &self.foreground_wal_flush {
+            flusher.join().await;
+        }
+        close_result?;
         Ok(())
     }
 
@@ -1742,11 +1791,12 @@ impl HelixDB {
         // Built before the storage checks so every failure below closes
         // storage: an unclosed Db keeps its tasks running, and polling the
         // object store, for the life of the runtime.
-        let writer = HelixWriter::new(
+        let writer = HelixWriter::new_with_wal_flush_mode(
             Arc::clone(&db),
             config.id_lease_size(),
             config.id_lease_refill_threshold(),
             dropped,
+            config.wal_flush_mode(),
         );
         let runtime_inputs: Result<_> = async {
             let stage_started = Instant::now();
@@ -2967,7 +3017,8 @@ impl HelixDB {
             .snapshot()
             .map_err(HelixDbError::from_storage_commit)?
             .seq();
-        transaction::await_durable_through(writer.db(), sequence)
+        writer
+            .await_durable_through(sequence)
             .await
             .map_err(HelixDbError::from_storage_commit)
     }

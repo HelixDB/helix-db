@@ -168,6 +168,32 @@ impl HelixConfig {
     }
 }
 
+/// How durable write requests wait for their WAL upload to reach storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WalFlushMode {
+    /// Wait for SlateDB's periodic WAL flush interval (`flush_interval`).
+    #[default]
+    Interval,
+    /// Coalesce foreground WAL flush requests at the durability boundary so at
+    /// most one immediate WAL flush is in flight at a time while waiting on the
+    /// same `durable_seq` and close/error checks.
+    Coalesced,
+}
+
+impl std::str::FromStr for WalFlushMode {
+    type Err = ConfigError;
+
+    fn from_str(value: &str) -> ConfigResult<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "interval" => Ok(Self::Interval),
+            "coalesced" => Ok(Self::Coalesced),
+            _ => Err(ConfigError::new(format!(
+                "invalid WAL flush mode `{value}`: expected interval or coalesced"
+            ))),
+        }
+    }
+}
+
 /// Embedded query telemetry is inherited only when explicitly allowed by this
 /// policy. Disabling it takes precedence over persisted and environment settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,6 +243,9 @@ pub struct DbConfig {
     /// SlateDB runtime settings.
     slate: SlateRuntimeConfig,
 
+    /// How durable writes reach their WAL durability boundary.
+    wal_flush_mode: WalFlushMode,
+
     /// Runtime cache settings.
     cache: CacheConfig,
 
@@ -254,6 +283,7 @@ impl DbConfig {
                 .expect("default lease size is nonzero"),
             id_lease_refill_threshold: DEFAULT_LEASE_REFILL_THRESHOLD,
             slate: SlateRuntimeConfig::new(),
+            wal_flush_mode: WalFlushMode::Interval,
             cache: CacheConfig::default(),
             secondary_index_lifecycle: SecondaryIndexLifecycleTuning::default(),
             search_index_backfill: SearchIndexBackfillLimits::default(),
@@ -363,6 +393,11 @@ impl DbConfig {
     /// SlateDB runtime settings.
     pub const fn slate(&self) -> &SlateRuntimeConfig {
         &self.slate
+    }
+
+    /// How durable write requests reach their WAL durability boundary.
+    pub const fn wal_flush_mode(&self) -> WalFlushMode {
+        self.wal_flush_mode
     }
 
     /// Runtime cache settings.
@@ -569,6 +604,30 @@ impl DbConfig {
     /// ```
     pub fn with_wal_flush_interval_ms(mut self, interval: NonZeroU64) -> Self {
         self.slate = self.slate.with_wal_flush_interval_ms(interval);
+        self
+    }
+
+    /// Set how durable write requests trigger WAL flushes.
+    ///
+    /// Defaults to [`WalFlushMode::Interval`], which observes the durable
+    /// sequence without requesting an early upload. [`WalFlushMode::Coalesced`]
+    /// coalesces foreground flush requests into one in-flight WAL flush at a
+    /// time while keeping the same durable-sequence, close, error, and timeout
+    /// checks.
+    ///
+    /// ```
+    /// use db::config::{DbConfig, WalFlushMode};
+    ///
+    /// assert_eq!(DbConfig::new().wal_flush_mode(), WalFlushMode::Interval);
+    /// assert_eq!(
+    ///     DbConfig::new()
+    ///         .with_wal_flush_mode(WalFlushMode::Coalesced)
+    ///         .wal_flush_mode(),
+    ///     WalFlushMode::Coalesced
+    /// );
+    /// ```
+    pub const fn with_wal_flush_mode(mut self, mode: WalFlushMode) -> Self {
+        self.wal_flush_mode = mode;
         self
     }
 

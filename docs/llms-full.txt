@@ -5183,6 +5183,56 @@ is prepared for that user, including when initializing a new Docker named volume
 If you use a bind mount or an existing volume, its directory must be writable by
 that user.
 
+### Low-latency local-disk profile (opt-in)
+
+By default, durable writes wait for SlateDB's periodic WAL flush (`HELIX_WAL_FLUSH_INTERVAL_MS`,
+100 ms). That groups concurrent commits into fewer fsyncs or object-store PUTs, at the
+cost of up to ~100 ms of wait on serial interactive writes. Do not switch to
+`X-Helix-Await-Durable: false` when acknowledged writes must survive a crash: applied-only
+writes can be lost before the next WAL flush.
+
+For interactive durable writes on `HELIX_DATA_DIR`, choose one of two opt-in profiles:
+
+- **Lower WAL flush interval (bounded fsync rate):** set `HELIX_WAL_FLUSH_INTERVAL_MS=20`
+  (or `5` for tighter latency). This keeps the passive interval flush path and caps WAL
+  fsyncs at `1000 / interval` per second while cutting serial durable write latency to
+  roughly one interval:
+
+```bash
+docker run --rm --name helixdb \
+  -p 127.0.0.1:6969:8080 \
+  -e HELIX_DATA_DIR=/var/lib/helix \
+  -e HELIX_WAL_FLUSH_INTERVAL_MS=20 \
+  --mount type=volume,source=helixdb-data,target=/var/lib/helix \
+  ghcr.io/helixdb/helixdb:v0.0.22
+```
+
+- **Coalesced foreground flush (local disks only):** set
+  `HELIX_WAL_FLUSH_MODE=coalesced` and leave `HELIX_WAL_FLUSH_INTERVAL_MS` at its default
+  (100 ms, which startup bootstrap and ID-lease updates still use). Durable writes trigger
+  at most one in-flight WAL flush at a time and coalesce concurrent commits into the next
+  WAL file, while keeping the same `durable_seq`, close/error, and timeout checks:
+
+```bash
+docker run --rm --name helixdb \
+  -p 127.0.0.1:6969:8080 \
+  -e HELIX_DATA_DIR=/var/lib/helix \
+  -e HELIX_WAL_FLUSH_MODE=coalesced \
+  --mount type=volume,source=helixdb-data,target=/var/lib/helix \
+  ghcr.io/helixdb/helixdb:v0.0.22
+```
+
+`HELIX_WAL_FLUSH_MODE=coalesced` is for local disks (`HELIX_DATA_DIR`). On local SSDs with
+fsync enabled, it cuts serial durable write p50 to a few milliseconds at the cost of a
+higher fsync rate under continuous writes. Do not use `coalesced` on object storage
+(`S3_BUCKET`, `GCS_BUCKET`, `AZURE_CONTAINER_NAME`): on simulated S3 (25 ms PUT RTT),
+`coalesced` is slower than `HELIX_WAL_FLUSH_INTERVAL_MS=20` on concurrent and mixed-batch
+workloads because immediate foreground flushes split concurrent bursts across alternating
+uploads. Keep the defaults (`HELIX_WAL_FLUSH_MODE=interval`, 100 ms) for object storage.
+
+These WAL flush settings only affect durable write waits; they do not change bulk-load or
+index rebuild and backfill work (such as text-index backfill after a bulk load).
+
 ## Run with SeaweedFS persistence
 
 This Compose configuration runs SeaweedFS as a single-node S3 store with a
@@ -5304,7 +5354,8 @@ SeaweedFS 4.09 or later enforce both.
 | `AWS_ALLOW_HTTP` | Set to `true` or `1` to permit an HTTP endpoint |
 | `HELIX_STRONG_VECTOR_SEARCH_MAX_PENDING_BYTES` | Most unpublished vector work, in bytes, one `strong` vector search scores before it fails with `index_backpressure`; defaults to the index's retained-byte limit (1,000,000,000), which writes reach first. See [Search consistency](/database/helix-db/query-guides/search-consistency#searches-behind-unpublished-changes) |
 | `HELIX_STRONG_TEXT_SEARCH_MAX_ANALYSIS_BYTES` | Most unpublished text, in analysis bytes, one `strong` text search includes per partition before it fails with `index_backpressure`; defaults to 512 MiB (536,870,912). See [Search consistency](/database/helix-db/query-guides/search-consistency#searches-behind-unpublished-changes) |
-| `HELIX_WAL_FLUSH_INTERVAL_MS` | Milliseconds between WAL uploads, from 1 to 60000; defaults to 100. A durable write waits for the next upload, so a lower value cuts write latency, and each interval with new writes costs one object-store PUT |
+| `HELIX_WAL_FLUSH_INTERVAL_MS` | Milliseconds between WAL uploads, from 1 to 60000; defaults to 100. A durable write waits for the next upload, so a lower value cuts write latency, and each interval with new writes costs one object-store PUT or local fsync |
+| `HELIX_WAL_FLUSH_MODE` | How durable writes reach WAL durability: `interval` (the default, waits for `HELIX_WAL_FLUSH_INTERVAL_MS`) or `coalesced` (coalesces foreground WAL flush requests into one in-flight flush at a time, preserving `durable_seq`, close/error, and timeout checks). `coalesced` is for local disks (`HELIX_DATA_DIR`); on simulated S3 it is slower than `HELIX_WAL_FLUSH_INTERVAL_MS=20` on concurrent and mixed workloads, so keep `interval` for object storage. Affects durable write WAL waits only, not index rebuilds or backfills |
 | `HELIX_SST_COMPRESSION` | Block codec of the files the server writes: `none` (the default) or `zstd`. Existing files stay readable after a change, and compaction rewrites them with the new codec |
 | `HELIX_VECTOR_BULK_BUILD_MEMORY_BYTES` | Turns in-memory vector index builds on, which are off when it is unset or `0`: `auto` gives them what the memory limit leaves beside the configured caches and write buffers, and a byte count exactly that much. A vector index that does not fit, or any while they are off, is built one vector at a time, which is much slower. Turning them off moves a build that is in progress to the serial path. Set it only once every server that can become the writer runs a release with in-memory builds: see [How an index is built](/database/helix-db/query-guides/vector-indexes#how-an-index-is-built), also before rolling back to an earlier release |
 | `HELIX_HTTP_ADDR` | HTTP listen address inside the container; defaults to `0.0.0.0:8080` |
