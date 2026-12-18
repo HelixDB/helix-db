@@ -56,6 +56,17 @@ const VECTOR_RECALL_FLOOR_8K: f64 = 0.75;
 /// Lowest mean recall@10 the 100k vector contract accepts (measured 0.246 on
 /// 2026-12-18); see [`VECTOR_RECALL_FLOOR_8K`].
 const VECTOR_RECALL_FLOOR_100K: f64 = 0.20;
+/// Stored vectors, spread evenly over the IDs from 0, that the vector
+/// contract searches for at k = 1 and expects back as the top hit.
+const VECTOR_SELF_HIT_SAMPLES: u64 = 100;
+/// Share of sampled stored vectors the 8k contract must find first: every
+/// one (measured 100 of 100 on 2026-12-18).
+const VECTOR_SELF_HIT_FLOOR_8K: f64 = 1.0;
+/// Share of sampled stored vectors the 100k contract must find first.
+/// Measured 85 of 100 on 2026-12-18: some stored vectors miss themselves in
+/// a 100k index (the "vector self-search misses" bug candidate, to be filed,
+/// not fixed here). Raise to 1.0 once that is fixed.
+const VECTOR_SELF_HIT_FLOOR_100K: f64 = 0.80;
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 const TRAVERSAL_OPERATION_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 const TRAVERSAL_1M_OPERATION_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -1441,7 +1452,12 @@ pub(super) async fn run_text_drop_multi_split_smoke() {
 }
 
 /// Runs one positive 128D f32 vector lifecycle shape and brute-force oracle.
-async fn run_vector_fixture(database: &str, entity_count: NonZeroUsize, recall_floor: f64) {
+async fn run_vector_fixture(
+    database: &str,
+    entity_count: NonZeroUsize,
+    recall_floor: f64,
+    self_hit_floor: f64,
+) {
     assert_eq!(
         VECTOR_DIMENSION, 128,
         "vector release shape must remain fixed"
@@ -1515,6 +1531,35 @@ async fn run_vector_fixture(database: &str, entity_count: NonZeroUsize, recall_f
         "recall@{VECTOR_RECALL_K} {recall:.4} over {entity_count} vectors is below {recall_floor}"
     );
 
+    // The held-out floor is low enough to pass with stored vectors that no
+    // longer find themselves, so sampled ones must come back first: vector 0
+    // always (the contract's original check), the rest above the floor.
+    let mut self_misses = Vec::new();
+    for entity_id in
+        (0..VECTOR_SELF_HIT_SAMPLES).map(|sample| sample * entity_count / VECTOR_SELF_HIT_SAMPLES)
+    {
+        let returned = projected_node_ids(
+            db.execute(
+                &vector_search_plan(vector(entity_id), NonZeroUsize::MIN),
+                context::ParamBindings::default(),
+            )
+            .await
+            .expect("128D scale self search succeeds"),
+        );
+        if returned != [entity_id] {
+            self_misses.push((entity_id, returned));
+        }
+    }
+    let self_hits = VECTOR_SELF_HIT_SAMPLES - self_misses.len() as u64;
+    eprintln!(
+        "index_lifecycle_scale name=vector_self_hits entities={entity_count} self_hits={self_hits} of {VECTOR_SELF_HIT_SAMPLES}"
+    );
+    assert!(
+        self_misses.iter().all(|(entity_id, _)| *entity_id != 0)
+            && self_hits as f64 >= self_hit_floor * VECTOR_SELF_HIT_SAMPLES as f64,
+        "{self_hits} of {VECTOR_SELF_HIT_SAMPLES} stored vectors found themselves (floor {self_hit_floor}, vector 0 required); misses (entity, returned): {self_misses:?}"
+    );
+
     let lanes_before_drop = vector_lane_rows(&db, DataScope::LegacyUnscoped).await;
     assert!(
         lanes_before_drop > 0,
@@ -1568,6 +1613,7 @@ pub(super) async fn run_vector() {
         "index-lifecycle-production-vector-scale",
         NonZeroUsize::new(ENTITY_COUNT).expect("release entity count is positive"),
         VECTOR_RECALL_FLOOR_100K,
+        VECTOR_SELF_HIT_FLOOR_100K,
     )
     .await;
 }
@@ -1582,6 +1628,7 @@ pub(super) async fn run_vector_ci() {
         "index-lifecycle-production-vector-ci",
         NonZeroUsize::new(CI_VECTOR_ENTITY_COUNT).expect("CI entity count is positive"),
         VECTOR_RECALL_FLOOR_8K,
+        VECTOR_SELF_HIT_FLOOR_8K,
     )
     .await;
 }
