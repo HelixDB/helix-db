@@ -77,6 +77,7 @@ mod domain;
 mod generation;
 mod hnsw;
 pub mod item;
+pub mod kernel;
 #[cfg(test)]
 #[path = "../../../tests/unit/vector/magnitude_oracle.rs"]
 pub(crate) mod magnitude_oracle;
@@ -92,7 +93,6 @@ pub(crate) mod read_fault;
 mod result;
 pub(crate) mod seam;
 pub mod simhash;
-pub mod spaces;
 mod storage;
 #[cfg(test)]
 pub(crate) mod test_support;

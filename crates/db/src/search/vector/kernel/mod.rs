@@ -1,27 +1,44 @@
-//! Checked active-f32 scalar and architecture-dispatched arithmetic.
+//! Architecture-dispatched vector arithmetic kernels.
 //!
-//! Every entrypoint first proves equal non-zero dimensions, then selects the
-//! best available kernel for the current architecture. Scalar reference paths
-//! remain available for equivalence tests. The `force-vector-scalar-kernel`
-//! feature selects that reference path without disabling mandatory CPU features
-//! for unrelated dependencies.
+//! Every entrypoint first proves equal non-zero dimensions, then runs the
+//! kernel `float_simd` picked once for this process: the one selection point.
+//! The scalar reference kernels in `scalar` stay available for equivalence
+//! tests. The `sse`, `avx` and `neon` kernels are private dispatch targets and
+//! do not define persistence or descriptor identity. The
+//! `force-vector-scalar-kernel` feature selects the reference path without
+//! disabling mandatory CPU features for unrelated dependencies.
+
+mod scalar;
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub(super) mod sse;
+
+#[cfg(target_arch = "x86_64")]
+pub(super) mod avx;
+
+#[cfg(target_arch = "aarch64")]
+pub(super) mod neon;
+
+#[cfg(test)]
+pub(super) mod agreement;
 
 use crate::search::vector::{dimension::SameDimensionPair, unaligned_vector::UnalignedVector};
+use scalar::{dot_product_scalar, euclidean_distance_scalar, squared_l2_norm_scalar};
 use std::sync::OnceLock;
 
 #[cfg(all(target_arch = "x86_64", not(feature = "force-vector-scalar-kernel")))]
-use super::simple_avx::*;
+use avx::*;
 #[cfg(all(
     target_arch = "aarch64",
     target_feature = "neon",
     not(feature = "force-vector-scalar-kernel")
 ))]
-use super::simple_neon::*;
+use neon::*;
 #[cfg(all(
     any(target_arch = "x86", target_arch = "x86_64"),
     not(feature = "force-vector-scalar-kernel")
 ))]
-use super::simple_sse::*;
+use sse::*;
 
 #[cfg(all(target_arch = "x86_64", not(feature = "force-vector-scalar-kernel")))]
 const MIN_DIM_SIZE_AVX: usize = 32;
@@ -186,7 +203,7 @@ pub fn dot_product_non_optimized(u: &UnalignedVector, v: &UnalignedVector) -> f3
 /// the cosine norm does. An empty vector sums to `+0.0`.
 ///
 /// ```
-/// use db::search::vector::spaces::simple::squared_l2_norm;
+/// use db::search::vector::kernel::squared_l2_norm;
 /// use db::search::vector::unaligned_vector::UnalignedVector;
 ///
 /// let vector = UnalignedVector::from_slice(&[3.0_f32, -4.0]);
@@ -220,17 +237,6 @@ pub fn squared_l2_norm(vector: &UnalignedVector) -> f64 {
     }
 }
 
-/// Scalar reference for [`squared_l2_norm`]: sequential f64 accumulation.
-///
-/// Folds from `+0.0` rather than using `Sum`, which starts from `-0.0`, so an
-/// empty vector yields `+0.0` like the SIMD kernels.
-pub(super) fn squared_l2_norm_scalar(vector: &UnalignedVector) -> f64 {
-    vector.iter().fold(0.0, |sum, component| {
-        let component = f64::from(component);
-        sum + component * component
-    })
-}
-
 /// Return the Manhattan distance after proving both inputs have one non-zero dimension.
 pub(crate) fn manhattan_distance(u: &UnalignedVector, v: &UnalignedVector) -> f32 {
     let pair = SameDimensionPair::try_new(u, v)
@@ -250,45 +256,13 @@ pub(crate) fn manhattan_distance(u: &UnalignedVector, v: &UnalignedVector) -> f3
     distance
 }
 
-fn euclidean_distance_scalar(pair: SameDimensionPair<'_>) -> f32 {
-    let mut left = pair.left().values().iter();
-    let mut right = pair.right().values().iter();
-    let mut distance = 0.0;
-    for _ in 0..pair.dimension().get() {
-        let left = left
-            .next()
-            .expect("checked left vector has exact dimension");
-        let right = right
-            .next()
-            .expect("checked right vector has exact dimension");
-        distance += (left - right) * (left - right);
-    }
-    distance
-}
-
-fn dot_product_scalar(pair: SameDimensionPair<'_>) -> f32 {
-    let mut left = pair.left().values().iter();
-    let mut right = pair.right().values().iter();
-    let mut product = 0.0;
-    for _ in 0..pair.dimension().get() {
-        let left = left
-            .next()
-            .expect("checked left vector has exact dimension");
-        let right = right
-            .next()
-            .expect("checked right vector has exact dimension");
-        product += left * right;
-    }
-    product
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn squared_l2_norm_dispatch_agrees_with_scalar_reference() {
-        use crate::search::vector::spaces::kernel_agreement::assert_squared_norm_kernel;
+        use crate::search::vector::kernel::agreement::assert_squared_norm_kernel;
 
         assert_squared_norm_kernel(squared_l2_norm, "dispatched squared norm");
         assert_eq!(

@@ -324,7 +324,7 @@ pub(crate) unsafe fn squared_norm_avx_fma(vector: &unaligned_vector::UnalignedVe
 
 #[cfg(test)]
 mod tests {
-    use crate::search::vector::spaces::simple::{
+    use crate::search::vector::kernel::{
         dot_product_non_optimized, euclidean_distance_non_optimized,
     };
     use crate::search::vector::unaligned_vector::UnalignedVector;
@@ -394,7 +394,7 @@ mod tests {
     #[test]
     fn avx_kernels_agree_with_scalar_on_rounding_sensitive_input() {
         use super::*;
-        use crate::search::vector::spaces::kernel_agreement::{
+        use crate::search::vector::kernel::agreement::{
             assert_agrees, dot_scale, TestRng, AGREEMENT_DIMENSIONS,
         };
 
@@ -454,9 +454,7 @@ mod tests {
     #[test]
     fn avx_squared_norms_agree_with_scalar_reference_and_each_other() {
         use super::*;
-        use crate::search::vector::spaces::kernel_agreement::{
-            assert_squared_norm_kernel, TestRng,
-        };
+        use crate::search::vector::kernel::agreement::{assert_squared_norm_kernel, TestRng};
 
         if !is_x86_feature_detected!("avx") {
             return;

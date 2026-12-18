@@ -4,7 +4,7 @@ use crate::encoding::v2::values::indexes::vector as vector_values;
 use crate::search::vector::{
     distance::{ActiveVectorSemantics, Distance},
     item::Item,
-    spaces::simple::{dot_product, euclidean_distance},
+    kernel::{dot_product, euclidean_distance},
     unaligned_vector::UnalignedVector,
     VectorDistanceMetric,
 };
