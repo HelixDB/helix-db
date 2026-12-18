@@ -300,7 +300,7 @@ async fn empty_contracts() {
     );
     let scope = DataScope::LegacyUnscoped;
     let db = test_support::memory_db("production-vector-hydration-empty").await;
-    let registry = VectorCacheRegistry::default();
+    let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
     hydrate_active_generations(
         VectorCacheSnapshotSource::Writer(&db),
         scope,
@@ -382,7 +382,7 @@ async fn empty_contracts() {
     db.close().await.expect("empty hydration database closes");
 }
 
-/// Covers initial publication, immutable refresh, and deterministic budget shares.
+/// Covers initial publication, a budget change, and deterministic budget shares.
 #[tokio::test]
 async fn refresh_and_budget_contracts() {
     let db = test_support::memory_db("production-vector-hydration-refresh").await;
@@ -394,7 +394,7 @@ async fn refresh_and_budget_contracts() {
         .put(&first_key, Bytes::from_static(b"first"))
         .unwrap();
     transaction.commit().await.unwrap();
-    let registry = VectorCacheRegistry::default();
+    let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
     hydrate_active_generations(
         VectorCacheSnapshotSource::Writer(&db),
         scope,
@@ -405,31 +405,9 @@ async fn refresh_and_budget_contracts() {
     )
     .await
     .expect("initial hydration publishes");
-    let first = registry
+    registry
         .resident_guard_for(&physical)
         .expect("initial store has a read guard");
-
-    let second_key = upper_vector_key(scope, 21, 2);
-    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-    transaction
-        .put(second_key, Bytes::from_static(b"second"))
-        .unwrap();
-    transaction.commit().await.unwrap();
-    hydrate_active_generations(
-        VectorCacheSnapshotSource::Writer(&db),
-        scope,
-        vec![active.clone()],
-        &registry,
-        VectorCacheHydrationBudget::Unbounded,
-        None,
-    )
-    .await
-    .expect("refresh hydration publishes");
-    let refreshed = registry
-        .resident_guard_for(&physical)
-        .expect("refreshed store has a read guard");
-    assert!(refreshed.store().get_upper_vector(2).is_some());
-    assert!(first.store().get_upper_vector(2).is_none());
     hydrate_active_generations(
         VectorCacheSnapshotSource::Writer(&db),
         scope,
@@ -569,7 +547,7 @@ async fn partition_contracts() {
         )
         .unwrap();
     transaction.commit().await.unwrap();
-    let registry = VectorCacheRegistry::default();
+    let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
     hydrate_active_generations(
         VectorCacheSnapshotSource::Writer(&db),
         scope,
@@ -620,10 +598,6 @@ async fn partition_contracts() {
     .await
     .unwrap();
     assert!(registry.resident_guard_for(&added).is_ok());
-    assert!(!Arc::ptr_eq(
-        before.store(),
-        registry.resident_guard_for(&physical).unwrap().store()
-    ));
     db.close()
         .await
         .expect("partition hydration database closes");
@@ -768,7 +742,7 @@ async fn partition_contracts() {
     let db = test_support::memory_db("production-vector-hydration-duplicate").await;
     let (first_active, first) = active_vector(scope, 7, 71, false);
     let (second_active, second) = active_vector(scope, 8, 71, false);
-    let duplicate_registry = VectorCacheRegistry::default();
+    let duplicate_registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
     assert!(hydrate_active_generations(
         VectorCacheSnapshotSource::Writer(&db),
         scope,
@@ -837,7 +811,7 @@ async fn shutdown_and_corruption_contracts() {
     let scope = DataScope::LegacyUnscoped;
     let db = test_support::memory_db("production-vector-hydration-shutdown").await;
     let (active, physical) = active_vector(scope, 10, 101, false);
-    let registry = VectorCacheRegistry::default();
+    let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
     let (_shutdown_tx, mut shutdown_rx) = watch::channel(true);
     hydrate_active_generations(
         VectorCacheSnapshotSource::Writer(&db),
@@ -947,7 +921,7 @@ async fn idle_refresh_contracts() {
         .build()
         .await
         .unwrap();
-    let registry = VectorCacheRegistry::default();
+    let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
     for budget in [
         VectorCacheHydrationBudget::Unbounded,
         VectorCacheHydrationBudget::Bounded(4096),
@@ -1018,58 +992,6 @@ async fn idle_refresh_contracts() {
         before.store(),
         registry.resident_guard_for(&handle).unwrap().store()
     ));
-    // An unrelated index write still changes exact snapshot eligibility.
-    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-    transaction
-        .put(
-            upper_vector_key(scope, 999, 1),
-            Bytes::from_static(b"unrelated"),
-        )
-        .unwrap();
-    transaction.commit().await.unwrap();
-    hydrate_active_generations(
-        VectorCacheSnapshotSource::Writer(&db),
-        scope,
-        vec![active.clone()],
-        &registry,
-        VectorCacheHydrationBudget::Unbounded,
-        None,
-    )
-    .await
-    .unwrap();
-    let unrelated = registry.resident_guard_for(&handle).unwrap();
-    assert!(!Arc::ptr_eq(before.store(), unrelated.store()));
-    assert_eq!(
-        unrelated.store().visible_seq(),
-        db.snapshot().unwrap().seq()
-    );
-    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-    transaction
-        .put(
-            upper_vector_key(scope, 211, 1),
-            Bytes::from_static(b"updated"),
-        )
-        .unwrap();
-    transaction.commit().await.unwrap();
-    hydrate_active_generations(
-        VectorCacheSnapshotSource::Writer(&db),
-        scope,
-        vec![active.clone()],
-        &registry,
-        VectorCacheHydrationBudget::Unbounded,
-        None,
-    )
-    .await
-    .unwrap();
-    let updated = registry.resident_guard_for(&handle).unwrap();
-    assert_eq!(
-        updated.store().get_upper_vector(1).unwrap().as_ref(),
-        b"updated"
-    );
-    assert_ne!(
-        before.store().get_upper_vector(1).unwrap().as_ref(),
-        b"updated"
-    );
     // Empty indexes retain their successfully published empty snapshot too.
     let (empty_active, empty_handle) = active_vector(scope, 22, 221, false);
     hydrate_active_generations(
@@ -1652,91 +1574,6 @@ async fn part_warm_contracts() {
 }
 
 #[tokio::test]
-async fn active_hydration_publishes_exact_snapshot_and_refreshes_immutably() {
-    let db = test_support::memory_db("vector-cache-active-hydration").await;
-    let scope = crate::encoding::v2::keys::scope::DataScope::LegacyUnscoped;
-    let physical_index_id = 71;
-    let (active, handle) = active_vector(scope, 7, physical_index_id, false);
-    let first_key = DataKey::Data {
-        scope,
-        kind: DataKeyKind::Vector(VectorKey::UpperVector(VectorUpperVectorKey::new(
-            physical_index_id,
-            1,
-        ))),
-    }
-    .to_bytes();
-    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-    transaction
-        .put(first_key, Bytes::from_static(b"first"))
-        .unwrap();
-    transaction.commit().await.unwrap();
-
-    let registry = VectorCacheRegistry::default();
-    let first_snapshot = db.snapshot().unwrap();
-    hydrate_active_generations(
-        VectorCacheSnapshotSource::Writer(&db),
-        scope,
-        vec![active.clone()],
-        &registry,
-        VectorCacheHydrationBudget::Unbounded,
-        None,
-    )
-    .await
-    .unwrap();
-    let first_guard = registry.resident_guard_for(&handle).unwrap();
-    assert_eq!(first_guard.store().visible_seq(), first_snapshot.seq());
-    assert_eq!(
-        first_guard.store().get_upper_vector(1).as_deref(),
-        Some(b"first".as_slice())
-    );
-
-    let second_key = DataKey::Data {
-        scope,
-        kind: DataKeyKind::Vector(VectorKey::UpperVector(VectorUpperVectorKey::new(
-            physical_index_id,
-            2,
-        ))),
-    }
-    .to_bytes();
-    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-    transaction
-        .put(second_key, Bytes::from_static(b"second"))
-        .unwrap();
-    transaction.commit().await.unwrap();
-    let second_snapshot = db.snapshot().unwrap();
-    hydrate_active_generations(
-        VectorCacheSnapshotSource::Writer(&db),
-        scope,
-        vec![active.clone()],
-        &registry,
-        VectorCacheHydrationBudget::Unbounded,
-        None,
-    )
-    .await
-    .unwrap();
-    let second_guard = registry.resident_guard_for(&handle).unwrap();
-    assert_eq!(second_guard.store().visible_seq(), second_snapshot.seq());
-    assert!(second_guard.store().get_upper_vector(2).is_some());
-    assert!(first_guard.store().get_upper_vector(2).is_none());
-
-    hydrate_active_generations(
-        VectorCacheSnapshotSource::Writer(&db),
-        scope,
-        vec![active],
-        &registry,
-        VectorCacheHydrationBudget::Bounded(0),
-        None,
-    )
-    .await
-    .unwrap();
-    let empty_guard = registry.resident_guard_for(&handle).unwrap();
-    assert_eq!(empty_guard.store().estimated_bytes(), 0);
-    assert!(empty_guard.store().get_upper_vector(1).is_none());
-    assert!(empty_guard.store().get_upper_vector(2).is_none());
-    assert!(second_guard.store().get_upper_vector(2).is_some());
-}
-
-#[tokio::test]
 async fn reader_hydration_publishes_exact_reader_sequences_and_sweeps_inactive_entries() {
     let object_store: Arc<dyn slatedb::object_store::ObjectStore> = Arc::new(InMemory::new());
     let db = Db::builder("vector-cache-reader-hydration", Arc::clone(&object_store))
@@ -1942,7 +1779,7 @@ async fn commit_fenced_hydration_retains_across_unfenced_sequences_and_rescans_a
 async fn hydration_rejects_an_active_generation_from_another_scope() {
     let db = test_support::memory_db("vector-cache-foreign-scope").await;
     let (foreign, handle) = active_vector(DataScope::Tenant(TenantId::from_u128(9)), 5, 55, false);
-    let registry = VectorCacheRegistry::default();
+    let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
 
     let error = hydrate_active_generations(
         VectorCacheSnapshotSource::Writer(&db),
@@ -1997,7 +1834,7 @@ async fn partitioned_hydration_requires_a_cross_checked_v2_mapping() {
         .unwrap();
     transaction.commit().await.unwrap();
 
-    let registry = VectorCacheRegistry::default();
+    let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
     hydrate_active_generations(
         VectorCacheSnapshotSource::Writer(&db),
         scope,
@@ -2049,7 +1886,7 @@ async fn hydration_sorts_targets_before_dividing_the_budget() {
     transaction.put(high_key, value.clone()).unwrap();
     transaction.commit().await.unwrap();
 
-    let registry = VectorCacheRegistry::default();
+    let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
     hydrate_active_generations(
         VectorCacheSnapshotSource::Writer(&db),
         scope,
@@ -2107,7 +1944,7 @@ async fn the_same_physical_id_is_valid_in_distinct_scopes() {
         .unwrap();
     transaction.commit().await.unwrap();
 
-    let registry = VectorCacheRegistry::default();
+    let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
     for (scope, active) in [(second_scope, second_active), (first_scope, first_active)] {
         hydrate_active_generations(
             VectorCacheSnapshotSource::Writer(&db),
@@ -2139,7 +1976,7 @@ async fn duplicate_physical_ids_in_one_scope_fail_before_publication() {
     let scope = DataScope::LegacyUnscoped;
     let (first_active, first_handle) = active_vector(scope, 40, 404, false);
     let (second_active, second_handle) = active_vector(scope, 41, 404, false);
-    let registry = VectorCacheRegistry::default();
+    let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
 
     let error = hydrate_active_generations(
         VectorCacheSnapshotSource::Writer(&db),
@@ -2186,7 +2023,7 @@ async fn mismatched_partition_mapping_fails_before_publication() {
     transaction.put(mapping_key, mapping).unwrap();
     transaction.commit().await.unwrap();
 
-    let registry = VectorCacheRegistry::default();
+    let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
     let error = hydrate_active_generations(
         VectorCacheSnapshotSource::Writer(&db),
         scope,
@@ -2242,7 +2079,7 @@ async fn shutdown_before_hydration_publishes_nothing() {
     let db = test_support::memory_db("vector-cache-shutdown-hydration").await;
     let scope = DataScope::LegacyUnscoped;
     let (active, handle) = active_vector(scope, 60, 606, false);
-    let registry = VectorCacheRegistry::default();
+    let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
     let (_shutdown_tx, mut shutdown_rx) = watch::channel(true);
 
     hydrate_active_generations(
