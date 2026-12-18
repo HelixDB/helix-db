@@ -25,6 +25,9 @@ mod test_isolation;
 
 pub mod backup;
 mod batch_reads;
+#[cfg(any(test, feature = "bench-internals"))]
+#[doc(hidden)]
+pub mod bench_internals;
 #[cfg(feature = "async-index-benchmark")]
 #[doc(hidden)]
 pub mod benchmark;
@@ -57,36 +60,6 @@ mod vector_model;
 mod write_runtime;
 
 pub use runtime_dependencies::{IndexRuntimeReadiness, ProcessLocalDatabaseToken};
-
-/// Internal fixtures driven by the `db` benchmarks.
-///
-/// Benchmarks are separate crates and cannot reach `cfg(test)` code, so the
-/// `bench-internals` feature exposes exactly the fixtures they measure. It is
-/// not part of the supported API and no production build enables it.
-#[cfg(feature = "bench-internals")]
-#[doc(hidden)]
-pub mod bench_internals {
-    #[cfg(feature = "index-lifecycle-testing")]
-    pub use crate::execution::interpreter::text_transaction_benchmark::{
-        run_text_transaction_batch_benchmark_sample, TextTransactionBatchBenchmarkCase,
-        TextTransactionBatchBenchmarkSample,
-    };
-    pub use crate::index_lifecycle::secondary::hot_path_benchmark::{
-        benchmark_million_sequential_id_bitmap, SecondaryEqualityHotPathFixture,
-        SecondaryEqualityInsertMode, SecondaryEqualityInsertSample, SecondaryEqualityInspection,
-        SecondaryEqualityLookupInspection, SecondaryEqualityMillionBitmapSample,
-        SecondaryEqualityReadMode, SecondaryEqualityReadSample,
-    };
-    pub use crate::search::text::{
-        FtsPrefilterBenchmarkCase, FtsPrefilterBenchmarkFixture, FtsPrefilterBenchmarkLayout,
-        FtsPrefilterBenchmarkSample, FtsPrefilterBenchmarkStrategy,
-    };
-    pub use crate::search::vector::{
-        VectorBatchBenchmarkCacheLimits, VectorBatchBenchmarkCase, VectorBatchBenchmarkFixture,
-        VectorBatchBenchmarkSample, VectorBatchBenchmarkWorkload, VectorMemoryBenchmarkFixture,
-        VectorMemoryBenchmarkShape, VectorMemoryBenchmarkStore,
-    };
-}
 
 /// Release-scale soak entry points, compiled only with `production-scale`.
 #[cfg(feature = "production-scale")]

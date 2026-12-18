@@ -14,7 +14,6 @@ use slatedb::config::Settings;
 use slatedb::object_store::local::LocalFileSystem;
 use slatedb::{Db, WriteBatch};
 
-use super::store::{VectorMemoryAdmissionBudget, VectorMemoryStore};
 use crate::encoding::keys::scope::DataScope;
 use crate::encoding::keys::{DataKey, DataKeyKind};
 use crate::encoding::v2::keys::indexes::vector::{
@@ -27,6 +26,7 @@ use crate::encoding::v2::values::indexes::vector::neighbors::encode_upper_neighb
 use crate::encoding::v2::values::indexes::vector::simhash::encode_simhash;
 use crate::encoding::NodeId;
 use crate::error::HelixDbError;
+use crate::search::vector::{VectorMemoryAdmissionBudget, VectorMemoryStore};
 
 /// Rows written per SlateDB batch while building the fixture.
 const BUILD_BATCH_ROWS: usize = 8_192;

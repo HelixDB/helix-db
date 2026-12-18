@@ -64,8 +64,6 @@
 //! ```
 
 mod access;
-#[cfg(feature = "bench-internals")]
-mod benchmarks;
 mod cache;
 mod configuration;
 pub mod dimension;
@@ -114,26 +112,6 @@ use crate::encoding::NodeId;
 pub use crate::vector_model::parameters;
 pub use crate::vector_model::{VectorDistanceMetric, VectorItemDecodeError};
 pub(crate) use access::read::{ValidatedVectorReadIndex, VectorReadVisibility};
-#[cfg(feature = "bench-internals")]
-pub(crate) use benchmarks::{
-    observe_retained_payload as observe_benchmark_retained_payload,
-    record_cache_stats as record_benchmark_cache_stats, record_delete as record_benchmark_delete,
-    record_multi_get as record_benchmark_multi_get, record_point_get as record_benchmark_point_get,
-    record_put as record_benchmark_put, record_scan as record_benchmark_scan,
-    reset as reset_benchmark_telemetry, snapshot as benchmark_telemetry_snapshot,
-    VectorMutationBenchmarkTelemetry,
-};
-#[cfg(feature = "bench-internals")]
-#[doc(hidden)]
-pub use benchmarks::{
-    VectorBatchBenchmarkCacheLimits, VectorBatchBenchmarkCase, VectorBatchBenchmarkFixture,
-    VectorBatchBenchmarkSample, VectorBatchBenchmarkWorkload,
-};
-#[cfg(feature = "bench-internals")]
-#[doc(hidden)]
-pub use cache::benchmark::{
-    VectorMemoryBenchmarkFixture, VectorMemoryBenchmarkShape, VectorMemoryBenchmarkStore,
-};
 pub(crate) use cache::commit::{VectorCacheFences, VectorCacheWriteSet};
 pub(crate) use cache::hydration::{
     hydrate_targets, VectorCacheHydrationBudget, VectorCacheHydrationOutcome,
@@ -147,7 +125,9 @@ pub(crate) use cache::registry::VectorCacheRole;
 pub(crate) use cache::runtime::StartedTasks;
 pub(crate) use cache::runtime::{VectorCacheCatalog, VectorMemoryRuntime};
 #[cfg(test)]
-pub(crate) use cache::store::{VectorMemoryStore, VectorMemoryStoreBuilder};
+pub(crate) use cache::store::VectorMemoryStoreBuilder;
+#[cfg(any(test, feature = "bench-internals"))]
+pub(crate) use cache::store::{VectorMemoryAdmissionBudget, VectorMemoryStore};
 pub use configuration::VectorConfigError;
 pub(crate) use configuration::{
     ProvenVectorMetadata, VectorIndexState, VectorMetadataContractError,

@@ -246,7 +246,7 @@ async fn native_read_telemetry_counts_each_entry_once() {
     let keys = [&key, &key];
     let read = config::ReadOptions::default();
     let scan = config::ScanOptions::default();
-    crate::search::vector::reset_benchmark_telemetry();
+    crate::bench_internals::vector::telemetry::reset();
     macro_rules! check {
         ($call:expr) => {{
             measured.fail_read_after(0);
@@ -268,7 +268,7 @@ async fn native_read_telemetry_counts_each_entry_once() {
     assert!(crate::transaction::is_admission_failure(
         &measured.get(&key).await.unwrap_err()
     ));
-    let counts = crate::search::vector::benchmark_telemetry_snapshot();
+    let counts = crate::bench_internals::vector::telemetry::snapshot();
     assert_eq!(counts.point_get_calls, 4);
     assert_eq!(counts.multi_get_calls, 2);
     assert_eq!(counts.multi_get_keys, 4);

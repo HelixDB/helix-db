@@ -356,7 +356,7 @@ impl<D: Distance> MutationOpCache<D> {
             .max_retained_payload_bytes
             .max(u64::try_from(retained_payload_bytes).unwrap_or(u64::MAX));
         #[cfg(feature = "bench-internals")]
-        crate::search::vector::observe_benchmark_retained_payload(
+        crate::bench_internals::vector::telemetry::observe_retained_payload(
             u64::try_from(retained_payload_bytes).unwrap_or(u64::MAX),
         );
         Ok(())
