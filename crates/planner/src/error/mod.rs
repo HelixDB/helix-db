@@ -76,7 +76,8 @@ pub enum PlannerError {
         /// Debug rendering of the non-literal expression.
         expression: String,
     },
-    /// An equality parameter was not bound when its algorithm had to be selected.
+    /// Reserved. An equality parameter without a value plans as a lookup that
+    /// reads it at run time.
     #[error("missing planning equality parameter `{param}`")]
     MissingPlanningEqualityParameter {
         /// Missing parameter name.
