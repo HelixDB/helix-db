@@ -17,7 +17,6 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use slatedb::object_store::memory::InMemory;
 use slatedb::Db;
 
 use super::*;
@@ -44,6 +43,7 @@ use crate::search::vector::cache::registry::{
 };
 use crate::search::vector::cache::store::VectorMemoryAdmissionBudget;
 use crate::search::vector::distance::Cosine;
+use crate::search::vector::test_support;
 use crate::search::vector::{
     ValidatedVectorCleanupAuthority, ValidatedVectorGenerationHandle, VectorDimension,
     VectorDistanceMetric, VectorGenerationIdentity,
@@ -938,13 +938,6 @@ async fn identity_hydration_and_read_guard_contracts() {
 
 const SCOPE: DataScope = DataScope::LegacyUnscoped;
 
-async fn raw_db(name: &str) -> Db {
-    Db::builder(name, Arc::new(InMemory::new()))
-        .build()
-        .await
-        .expect("pin database opens")
-}
-
 /// Matching Active and physical handles of one unpartitioned generation.
 fn active_vector(
     index_id: u64,
@@ -1036,7 +1029,7 @@ fn reserve(registry: &VectorCacheRegistry, handle: &ValidatedVectorGenerationHan
 
 #[tokio::test]
 async fn a_held_reservation_makes_passes_skip_its_identity() {
-    let db = raw_db("cache-entry-pins-reservations").await;
+    let db = test_support::memory_db("cache-entry-pins-reservations").await;
     let registry = VectorCacheRegistry::default();
     let (active, handle) = active_vector(1, 11);
     put_upper_vector(&db, 11, 1, b"first").await;
@@ -1111,7 +1104,7 @@ async fn a_held_reservation_makes_passes_skip_its_identity() {
 
 #[tokio::test]
 async fn retirement_drains_the_reservation_and_every_reader_then_tombstones() {
-    let db = raw_db("cache-entry-pins-retirement").await;
+    let db = test_support::memory_db("cache-entry-pins-retirement").await;
     let registry = VectorCacheRegistry::default();
     let (active, handle) = active_vector(2, 21);
     put_upper_vector(&db, 21, 1, b"cached").await;
@@ -1180,7 +1173,7 @@ async fn retirement_drains_the_reservation_and_every_reader_then_tombstones() {
 
 #[tokio::test]
 async fn retirement_waits_for_readers_after_the_reservation_drains() {
-    let db = raw_db("cache-entry-pins-retirement-order").await;
+    let db = test_support::memory_db("cache-entry-pins-retirement-order").await;
     let registry = VectorCacheRegistry::default();
     let (active, handle) = active_vector(3, 31);
     put_upper_vector(&db, 31, 1, b"cached").await;
@@ -1205,7 +1198,7 @@ async fn retirement_waits_for_readers_after_the_reservation_drains() {
 
 #[tokio::test]
 async fn a_cancelled_retirement_stays_retiring_and_a_retry_closes() {
-    let db = raw_db("cache-entry-pins-cancelled-retirement").await;
+    let db = test_support::memory_db("cache-entry-pins-cancelled-retirement").await;
     let registry = VectorCacheRegistry::default();
     let (active, handle) = active_vector(4, 41);
     put_upper_vector(&db, 41, 1, b"cached").await;
@@ -1237,7 +1230,7 @@ async fn a_cancelled_retirement_stays_retiring_and_a_retry_closes() {
 
 #[tokio::test]
 async fn concurrent_retirements_both_close_once_the_reader_drains() {
-    let db = raw_db("cache-entry-pins-concurrent-retirement").await;
+    let db = test_support::memory_db("cache-entry-pins-concurrent-retirement").await;
     let registry = VectorCacheRegistry::default();
     let (active, handle) = active_vector(5, 51);
     put_upper_vector(&db, 51, 1, b"cached").await;
@@ -1258,7 +1251,7 @@ async fn concurrent_retirements_both_close_once_the_reader_drains() {
 
 #[tokio::test]
 async fn a_retiring_store_still_evicts_resolved_commits() {
-    let db = raw_db("cache-entry-pins-retiring-eviction").await;
+    let db = test_support::memory_db("cache-entry-pins-retiring-eviction").await;
     let registry = VectorCacheRegistry::default();
     let (active, handle) = active_vector(6, 61);
     put_upper_vector(&db, 61, 7, b"dirty").await;
@@ -1329,7 +1322,7 @@ async fn vacant_hydrating_and_unseen_identities_retire() {
 /// bounded pass admits the longest scan prefix (SimHashes first) that fits.
 #[tokio::test]
 async fn a_load_charges_rows_index_entries_and_opened_chunks() {
-    let db = raw_db("cache-entry-pins-charges").await;
+    let db = test_support::memory_db("cache-entry-pins-charges").await;
     let (active, handle) = active_vector(12, 121);
     let simhash = DataKey::Data {
         scope: SCOPE,
@@ -1383,7 +1376,7 @@ async fn a_load_charges_rows_index_entries_and_opened_chunks() {
 /// last outside holder frees it.
 #[tokio::test]
 async fn replaced_and_retired_stores_are_released_by_the_registry() {
-    let db = raw_db("cache-entry-pins-release").await;
+    let db = test_support::memory_db("cache-entry-pins-release").await;
     let registry = VectorCacheRegistry::default();
     let (active, handle) = active_vector(13, 131);
     put_upper_vector(&db, 131, 1, b"first").await;
@@ -1408,7 +1401,7 @@ async fn replaced_and_retired_stores_are_released_by_the_registry() {
 /// sorted after it are not hydrated in that pass.
 #[tokio::test]
 async fn a_load_error_ends_the_pass_before_later_targets() {
-    let db = raw_db("cache-entry-pins-load-error").await;
+    let db = test_support::memory_db("cache-entry-pins-load-error").await;
     let registry = VectorCacheRegistry::default();
     let (corrupt_active, corrupt) = active_vector(10, 101);
     let (later_active, later) = active_vector(11, 111);

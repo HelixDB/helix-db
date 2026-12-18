@@ -347,9 +347,25 @@ pub(crate) async fn delete<D: Distance>(
     Ok(())
 }
 
+/// Advances a SplitMix64 state and returns its next output: a
+/// dependency-free generator, so a seed replays the same fixture.
+pub(crate) fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut mixed = *state;
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    mixed ^ (mixed >> 31)
+}
+
+/// Opens an empty database on an in-memory object store.
+pub(crate) async fn memory_db(name: &str) -> slatedb::Db {
+    slatedb::Db::open(name, Arc::new(InMemory::new()))
+        .await
+        .expect("in-memory test database opens")
+}
+
 pub(crate) async fn test_inner_db(name: &str) -> Arc<slatedb::Db> {
-    let object_store = Arc::new(InMemory::new());
-    Arc::new(slatedb::Db::open(name, object_store).await.unwrap())
+    Arc::new(memory_db(name).await)
 }
 
 pub(crate) async fn create_test_vector_index(

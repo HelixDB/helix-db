@@ -6,10 +6,7 @@
 //! every refused inventory, so the function can change owner without changing
 //! what either caller sees.
 
-use std::sync::Arc;
-
 use bytes::Bytes;
-use slatedb::object_store::memory::InMemory;
 use slatedb::{Db, IsolationLevel};
 
 use super::active_vector_targets;
@@ -26,14 +23,8 @@ use crate::index_lifecycle::{
     IndexRevision, IndexStateTransition, PhysicalGeneration, ValidatedDynamicIndexDefinition,
     VectorGenerationDescriptor, VectorPhysicalIndexId, VectorPhysicalLayout,
 };
+use crate::search::vector::test_support;
 use crate::search::vector::VectorDistanceMetric;
-
-async fn raw_db(name: &str) -> Db {
-    Db::builder(name, Arc::new(InMemory::new()))
-        .build()
-        .await
-        .expect("target pin database opens")
-}
 
 /// An Active vector handle: unpartitioned on `physical_index_id`, or
 /// partitioned when it is `None`.
@@ -225,7 +216,7 @@ async fn listed(
 #[tokio::test]
 async fn targets_are_sorted_and_other_families_skipped() {
     let scope = DataScope::Tenant(TenantId::from_u128(3));
-    let db = raw_db("vector-target-pins-order").await;
+    let db = test_support::memory_db("vector-target-pins-order").await;
     put_valid_mapping(&db, scope, 3, b"tenant-z", 35).await;
     put_valid_mapping(&db, scope, 3, b"tenant-a", 33).await;
     put_valid_mapping(&db, scope, 3, b"tenant-m", 34).await;
@@ -287,7 +278,7 @@ async fn targets_are_sorted_and_other_families_skipped() {
 async fn refused_inventories_keep_their_errors() {
     let scope = DataScope::LegacyUnscoped;
     let other_scope = DataScope::Tenant(TenantId::from_u128(9));
-    let db = raw_db("vector-target-pins-refusals").await;
+    let db = test_support::memory_db("vector-target-pins-refusals").await;
 
     // A vector generation of another scope, even after a valid one.
     assert_eq!(

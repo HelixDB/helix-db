@@ -34,16 +34,8 @@ use crate::encoding::v2::keys::scope::TenantId;
 use crate::encoding::v2::values::indexes::vector::neighbors::encode_upper_neighbors;
 use crate::encoding::v2::values::indexes::vector::simhash::encode_simhash;
 use crate::search::vector::storage::VectorRowKeyspace;
+use crate::search::vector::test_support;
 use crate::search::vector::test_support::read_fault::{FaultingRead, ReadFault};
-
-/// Opens an isolated in-memory SlateDB for cache and hydration contracts.
-async fn test_db(name: &str) -> Arc<Db> {
-    Arc::new(
-        Db::open(name, Arc::new(InMemory::new()))
-            .await
-            .expect("vector-memory contract database opens"),
-    )
-}
 
 /// Writes one current-format row through a keyspace-bound production key.
 fn put_row(
@@ -139,7 +131,7 @@ async fn capability_and_fence_contracts() {
 /// Verifies managed cache hits, misses, dirty bypass, and corrupt SimHash rows.
 #[tokio::test]
 async fn managed_lookup_contracts() {
-    let db = test_db("production_vector_memory_managed_lookup").await;
+    let db = test_support::test_inner_db("production_vector_memory_managed_lookup").await;
     let keyspace = VectorRowKeyspace::new(
         "vector:memory:resident-snapshot".to_string(),
         DataScope::Tenant(TenantId::from_u128(7)),
@@ -405,7 +397,7 @@ async fn managed_lookup_contracts() {
 /// Verifies strict, bounded, and shutdown hydration outcomes.
 #[tokio::test]
 async fn hydration_contracts() {
-    let db = test_db("production_vector_memory_hydration").await;
+    let db = test_support::test_inner_db("production_vector_memory_hydration").await;
     let keyspace = VectorRowKeyspace::new(
         "vector:memory:hydration".to_string(),
         DataScope::LegacyUnscoped,
@@ -476,7 +468,7 @@ async fn hydration_contracts() {
     .await
     .is_err());
 
-    let bounded_db = test_db("production_vector_memory_bounded").await;
+    let bounded_db = test_support::test_inner_db("production_vector_memory_bounded").await;
     let bounded_keyspace = VectorRowKeyspace::new(
         "vector:memory:bounded".to_string(),
         DataScope::LegacyUnscoped,
@@ -685,7 +677,7 @@ async fn hydration_contracts() {
     .await
     .is_err());
 
-    let malformed_db = test_db("production_vector_memory_malformed_key").await;
+    let malformed_db = test_support::test_inner_db("production_vector_memory_malformed_key").await;
     let malformed_keyspace = VectorRowKeyspace::new(
         "vector:memory:malformed-key".to_string(),
         DataScope::LegacyUnscoped,
@@ -818,7 +810,7 @@ async fn slab_layout_contracts() {
 
     // Exact load charges, including budgets that refuse an index entry or a
     // SimHash.
-    let db = test_db("production_vector_memory_slab_charges").await;
+    let db = test_support::test_inner_db("production_vector_memory_slab_charges").await;
     let keyspace = VectorRowKeyspace::new(
         "vector:memory:slab-charges".to_string(),
         DataScope::LegacyUnscoped,
@@ -931,11 +923,7 @@ struct SplitMix(u64);
 
 impl SplitMix {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        test_support::splitmix64(&mut self.0)
     }
 
     fn bytes(&mut self, len: usize) -> Bytes {
@@ -1503,7 +1491,7 @@ fn memory_access_reads_pending_dirty_rows() {
 
 #[tokio::test]
 async fn descriptor_bound_load_hydrates_supported_rows() {
-    let db = test_db("memory_store_hydrates_rows").await;
+    let db = test_support::test_inner_db("memory_store_hydrates_rows").await;
     let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
         "memory_store_hydrates_rows_idx",
     );
@@ -1580,7 +1568,7 @@ async fn descriptor_bound_load_hydrates_supported_rows() {
 
 #[tokio::test]
 async fn descriptor_bound_load_rejects_malformed_rows() {
-    let db = test_db("memory_store_skips_invalid_rows").await;
+    let db = test_support::test_inner_db("memory_store_skips_invalid_rows").await;
     let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
         "memory_store_skips_invalid_rows_idx",
     );
@@ -1645,7 +1633,7 @@ async fn descriptor_bound_load_rejects_malformed_rows() {
 
 #[tokio::test]
 async fn descriptor_bound_load_exits_before_scan_when_shutdown_is_signaled() {
-    let db = test_db("memory_store_shutdown_short_circuit").await;
+    let db = test_support::test_inner_db("memory_store_shutdown_short_circuit").await;
     let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
         "memory_store_shutdown_short_circuit_idx",
     );
@@ -1686,7 +1674,7 @@ async fn descriptor_bound_load_exits_before_scan_when_shutdown_is_signaled() {
 
 #[tokio::test]
 async fn bounded_load_stops_before_the_first_row_that_exceeds_admission() {
-    let db = test_db("memory_store_incremental_admission").await;
+    let db = test_support::test_inner_db("memory_store_incremental_admission").await;
     let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
         "memory_store_incremental_admission_idx",
     );
@@ -2034,7 +2022,7 @@ fn sealing_copies_partly_filled_chunks_into_exact_allocations() {
 /// index entry; a budget equal to that charge admits every row.
 #[tokio::test]
 async fn load_charges_exact_slab_and_index_bytes() {
-    let db = test_db("memory_store_exact_charge").await;
+    let db = test_support::test_inner_db("memory_store_exact_charge").await;
     let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
         "memory_store_exact_charge_idx",
     );
@@ -2120,7 +2108,7 @@ async fn load_charges_exact_slab_and_index_bytes() {
 /// modelled row by row, fits its budget, and charges that prefix exactly.
 #[tokio::test]
 async fn bounded_loads_admit_the_longest_prefix_whose_charge_fits() {
-    let db = test_db("memory_store_prefix_charges").await;
+    let db = test_support::test_inner_db("memory_store_prefix_charges").await;
     let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
         "memory_store_prefix_charges_idx",
     );

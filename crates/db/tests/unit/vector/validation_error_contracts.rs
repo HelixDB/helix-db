@@ -1014,10 +1014,6 @@ fn exact_limit(metric: VectorDistanceMetric, dimension: usize) -> f64 {
     }
 }
 
-fn next_up(value: f32) -> f32 {
-    f32::from_bits(value.to_bits() + 1)
-}
-
 #[test]
 fn limits_round_down_for_every_boundary_dimension() {
     for dimension in [1_usize, 15, 16, 17, 31, 32, 33, 1536, u32::MAX as usize] {
@@ -1035,7 +1031,7 @@ fn limits_round_down_for_every_boundary_dimension() {
             assert!(limit.inclusive_maximum().is_finite());
             assert!(limit.inclusive_maximum() > 0.0);
             assert!(f64::from(limit.inclusive_maximum()) <= exact);
-            assert!(f64::from(next_up(limit.inclusive_maximum())) > exact);
+            assert!(f64::from(magnitude_oracle::next_up(limit.inclusive_maximum())) > exact);
         }
     }
     assert_eq!(
@@ -1064,7 +1060,7 @@ fn exact_limits_are_accepted_and_adjacent_values_are_rejected() {
                 .unwrap();
             assert!(matches!(
                 ValidatedMetricVector::try_from_vec(
-                    vec![next_up(limit); dimension.get()],
+                    vec![magnitude_oracle::next_up(limit); dimension.get()],
                     metric,
                     dimension
                 ),
@@ -1073,7 +1069,7 @@ fn exact_limits_are_accepted_and_adjacent_values_are_rejected() {
                     observed_magnitude,
                     inclusive_maximum,
                     ..
-                }) if observed_magnitude == next_up(limit) && inclusive_maximum == limit
+                }) if observed_magnitude == magnitude_oracle::next_up(limit) && inclusive_maximum == limit
             ));
         }
     }

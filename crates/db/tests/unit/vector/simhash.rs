@@ -17,6 +17,7 @@ use crate::encoding::keys::scope::{DataScope, TenantId};
 use crate::encoding::v2::keys::indexes::vector::{VectorKey, VectorSimHashKey};
 use crate::search::vector;
 use crate::search::vector::simhash::SimHasherRegistryLimits;
+use crate::search::vector::test_support;
 use crate::search::vector::{VectorDimension, VectorDistanceMetric};
 
 /// Verifies every fallible cache-construction and descriptor-identity boundary.
@@ -177,14 +178,6 @@ async fn transaction_contracts() {
     txn.rollback();
 }
 
-async fn test_db(name: &str) -> Arc<Db> {
-    Arc::new(
-        Db::open(name, Arc::new(InMemory::new()))
-            .await
-            .expect("test db should open"),
-    )
-}
-
 #[test]
 fn simhash_cache_reuses_shared_hasher_per_dimension() {
     let registry = SimHasherRegistry::default();
@@ -221,7 +214,7 @@ fn simhash_cache_builds_legacy_and_tenant_scoped_keys() {
 
 #[tokio::test]
 async fn simhash_cache_computes_reads_and_deletes_transactional_rows() {
-    let db = test_db("simhash_cache_lifecycle").await;
+    let db = test_support::test_inner_db("simhash_cache_lifecycle").await;
     let txn = db
         .begin(IsolationLevel::Snapshot)
         .expect("transaction should open");
@@ -252,7 +245,7 @@ async fn simhash_cache_computes_reads_and_deletes_transactional_rows() {
 
 #[tokio::test]
 async fn simhash_cache_rejects_malformed_persisted_values() {
-    let db = test_db("simhash_cache_malformed_value").await;
+    let db = test_support::test_inner_db("simhash_cache_malformed_value").await;
     let txn = db
         .begin(IsolationLevel::Snapshot)
         .expect("transaction should open");

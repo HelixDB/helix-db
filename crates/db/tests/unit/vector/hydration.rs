@@ -40,6 +40,7 @@ use crate::index_lifecycle::{
     VectorPhysicalLayout,
 };
 use crate::search::vector::storage::PartWarm;
+use crate::search::vector::test_support;
 use crate::search::vector::VectorDistanceMetric;
 
 #[derive(Debug, Default)]
@@ -123,14 +124,6 @@ impl ObjectStore for CountingObjectStore {
     ) -> ObjectStoreResult<()> {
         self.inner.copy_opts(from, to, options).await
     }
-}
-
-/// Opens one isolated database for a hydration contract.
-async fn raw_db(name: &str) -> Db {
-    Db::builder(name, Arc::new(InMemory::new()))
-        .build()
-        .await
-        .expect("hydration contract database opens")
 }
 
 /// Constructs matching Active and physical handles without bypassing V2 validation.
@@ -306,7 +299,7 @@ async fn empty_contracts() {
         None
     );
     let scope = DataScope::LegacyUnscoped;
-    let db = raw_db("production-vector-hydration-empty").await;
+    let db = test_support::memory_db("production-vector-hydration-empty").await;
     let registry = VectorCacheRegistry::default();
     hydrate_active_generations(
         VectorCacheSnapshotSource::Writer(&db),
@@ -392,7 +385,7 @@ async fn empty_contracts() {
 /// Covers initial publication, immutable refresh, and deterministic budget shares.
 #[tokio::test]
 async fn refresh_and_budget_contracts() {
-    let db = raw_db("production-vector-hydration-refresh").await;
+    let db = test_support::memory_db("production-vector-hydration-refresh").await;
     let scope = DataScope::LegacyUnscoped;
     let (active, physical) = active_vector(scope, 2, 21, false);
     let first_key = upper_vector_key(scope, 21, 1);
@@ -554,7 +547,7 @@ async fn refresh_and_budget_contracts() {
 #[tokio::test]
 async fn partition_contracts() {
     let scope = DataScope::LegacyUnscoped;
-    let db = raw_db("production-vector-hydration-partition").await;
+    let db = test_support::memory_db("production-vector-hydration-partition").await;
     let index_id = IndexId::new(5).unwrap();
     let physical_id = VectorPhysicalIndexId::new(51).unwrap();
     let (active, physical) = active_vector(scope, index_id.get(), physical_id.get(), true);
@@ -635,7 +628,8 @@ async fn partition_contracts() {
         .await
         .expect("partition hydration database closes");
 
-    let db = raw_db("production-vector-hydration-partition-descriptor-mismatch").await;
+    let db =
+        test_support::memory_db("production-vector-hydration-partition-descriptor-mismatch").await;
     let index_id = IndexId::new(17).unwrap();
     let physical_id = VectorPhysicalIndexId::new(171).unwrap();
     let (active, _) = active_vector(scope, index_id.get(), physical_id.get(), true);
@@ -665,7 +659,7 @@ async fn partition_contracts() {
         .await
         .expect("partition descriptor-mismatch database closes");
 
-    let db = raw_db("production-vector-hydration-partition-mismatch").await;
+    let db = test_support::memory_db("production-vector-hydration-partition-mismatch").await;
     let index_id = IndexId::new(6).unwrap();
     let physical_id = VectorPhysicalIndexId::new(61).unwrap();
     let (active, physical) = active_vector(scope, index_id.get(), physical_id.get(), true);
@@ -696,7 +690,7 @@ async fn partition_contracts() {
         .await
         .expect("mismatch hydration database closes");
 
-    let db = raw_db("production-vector-hydration-wrong-value-kind").await;
+    let db = test_support::memory_db("production-vector-hydration-wrong-value-kind").await;
     let index_id = IndexId::new(13).unwrap();
     let physical_id = VectorPhysicalIndexId::new(131).unwrap();
     let (active, _) = active_vector(scope, index_id.get(), physical_id.get(), true);
@@ -733,7 +727,7 @@ async fn partition_contracts() {
         .await
         .expect("wrong-kind hydration database closes");
 
-    let db = raw_db("production-vector-hydration-partition-duplicate").await;
+    let db = test_support::memory_db("production-vector-hydration-partition-duplicate").await;
     let index_id = IndexId::new(14).unwrap();
     let physical_id = VectorPhysicalIndexId::new(141).unwrap();
     let (active, _) = active_vector(scope, index_id.get(), physical_id.get(), true);
@@ -771,7 +765,7 @@ async fn partition_contracts() {
         .await
         .expect("duplicate partition database closes");
 
-    let db = raw_db("production-vector-hydration-duplicate").await;
+    let db = test_support::memory_db("production-vector-hydration-duplicate").await;
     let (first_active, first) = active_vector(scope, 7, 71, false);
     let (second_active, second) = active_vector(scope, 8, 71, false);
     let duplicate_registry = VectorCacheRegistry::default();
@@ -841,7 +835,7 @@ async fn partition_contracts() {
 #[tokio::test]
 async fn shutdown_and_corruption_contracts() {
     let scope = DataScope::LegacyUnscoped;
-    let db = raw_db("production-vector-hydration-shutdown").await;
+    let db = test_support::memory_db("production-vector-hydration-shutdown").await;
     let (active, physical) = active_vector(scope, 10, 101, false);
     let registry = VectorCacheRegistry::default();
     let (_shutdown_tx, mut shutdown_rx) = watch::channel(true);
@@ -860,7 +854,7 @@ async fn shutdown_and_corruption_contracts() {
         .await
         .expect("shutdown hydration database closes");
 
-    let db = raw_db("production-vector-hydration-closed-shutdown").await;
+    let db = test_support::memory_db("production-vector-hydration-closed-shutdown").await;
     let (active, physical) = active_vector(scope, 15, 151, false);
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     transaction
@@ -887,7 +881,7 @@ async fn shutdown_and_corruption_contracts() {
         .await
         .expect("closed-shutdown hydration database closes");
 
-    let db = raw_db("production-vector-hydration-corrupt").await;
+    let db = test_support::memory_db("production-vector-hydration-corrupt").await;
     let (active, physical) = active_vector(scope, 11, 111, false);
     let mut malformed = GraphKey::Data {
         scope,
@@ -1441,7 +1435,7 @@ impl slatedb::DbReadOps for ScanRecorder<'_> {
 #[tokio::test]
 async fn part_warm_contracts() {
     let scope = DataScope::LegacyUnscoped;
-    let db = raw_db("vector-part-warm-contract").await;
+    let db = test_support::memory_db("vector-part-warm-contract").await;
     let (_, first) = active_vector(scope, 1, 11, false);
     let (_, second) = active_vector(scope, 2, 12, false);
     let (_, legacy) = active_vector_described(
@@ -1659,7 +1653,7 @@ async fn part_warm_contracts() {
 
 #[tokio::test]
 async fn active_hydration_publishes_exact_snapshot_and_refreshes_immutably() {
-    let db = raw_db("vector-cache-active-hydration").await;
+    let db = test_support::memory_db("vector-cache-active-hydration").await;
     let scope = crate::encoding::v2::keys::scope::DataScope::LegacyUnscoped;
     let physical_index_id = 71;
     let (active, handle) = active_vector(scope, 7, physical_index_id, false);
@@ -1873,7 +1867,7 @@ async fn reader_hydration_publishes_exact_reader_sequences_and_sweeps_inactive_e
 
 #[tokio::test]
 async fn commit_fenced_hydration_retains_across_unfenced_sequences_and_rescans_after_commits() {
-    let db = raw_db("vector-cache-commit-fenced-hydration").await;
+    let db = test_support::memory_db("vector-cache-commit-fenced-hydration").await;
     let scope = DataScope::LegacyUnscoped;
     let (active, handle) = active_vector(scope, 7, 71, false);
     let upper_vector = |node_id| {
@@ -1946,7 +1940,7 @@ async fn commit_fenced_hydration_retains_across_unfenced_sequences_and_rescans_a
 
 #[tokio::test]
 async fn hydration_rejects_an_active_generation_from_another_scope() {
-    let db = raw_db("vector-cache-foreign-scope").await;
+    let db = test_support::memory_db("vector-cache-foreign-scope").await;
     let (foreign, handle) = active_vector(DataScope::Tenant(TenantId::from_u128(9)), 5, 55, false);
     let registry = VectorCacheRegistry::default();
 
@@ -1967,7 +1961,7 @@ async fn hydration_rejects_an_active_generation_from_another_scope() {
 
 #[tokio::test]
 async fn partitioned_hydration_requires_a_cross_checked_v2_mapping() {
-    let db = raw_db("vector-cache-partitioned-hydration").await;
+    let db = test_support::memory_db("vector-cache-partitioned-hydration").await;
     let scope = crate::encoding::v2::keys::scope::DataScope::LegacyUnscoped;
     let index_id = IndexId::new(9).unwrap();
     let physical_index_id = VectorPhysicalIndexId::new(91).unwrap();
@@ -2023,7 +2017,7 @@ async fn partitioned_hydration_requires_a_cross_checked_v2_mapping() {
 
 #[tokio::test]
 async fn hydration_sorts_targets_before_dividing_the_budget() {
-    let db = raw_db("vector-cache-fair-hydration").await;
+    let db = test_support::memory_db("vector-cache-fair-hydration").await;
     let scope = DataScope::LegacyUnscoped;
     let low_physical_id = 101;
     let high_physical_id = 202;
@@ -2082,7 +2076,7 @@ async fn hydration_sorts_targets_before_dividing_the_budget() {
 
 #[tokio::test]
 async fn the_same_physical_id_is_valid_in_distinct_scopes() {
-    let db = raw_db("vector-cache-scoped-physical-id").await;
+    let db = test_support::memory_db("vector-cache-scoped-physical-id").await;
     let first_scope = DataScope::Tenant(TenantId::from_u128(1));
     let second_scope = DataScope::Tenant(TenantId::from_u128(2));
     let physical_index_id = 303;
@@ -2141,7 +2135,7 @@ async fn the_same_physical_id_is_valid_in_distinct_scopes() {
 
 #[tokio::test]
 async fn duplicate_physical_ids_in_one_scope_fail_before_publication() {
-    let db = raw_db("vector-cache-duplicate-physical-id").await;
+    let db = test_support::memory_db("vector-cache-duplicate-physical-id").await;
     let scope = DataScope::LegacyUnscoped;
     let (first_active, first_handle) = active_vector(scope, 40, 404, false);
     let (second_active, second_handle) = active_vector(scope, 41, 404, false);
@@ -2165,7 +2159,7 @@ async fn duplicate_physical_ids_in_one_scope_fail_before_publication() {
 
 #[tokio::test]
 async fn mismatched_partition_mapping_fails_before_publication() {
-    let db = raw_db("vector-cache-mismatched-partition").await;
+    let db = test_support::memory_db("vector-cache-mismatched-partition").await;
     let scope = DataScope::LegacyUnscoped;
     let index_id = IndexId::new(50).unwrap();
     let physical_index_id = VectorPhysicalIndexId::new(505).unwrap();
@@ -2245,7 +2239,7 @@ async fn reader_advance_never_resolves_after_its_status_channel_closes() {
 
 #[tokio::test]
 async fn shutdown_before_hydration_publishes_nothing() {
-    let db = raw_db("vector-cache-shutdown-hydration").await;
+    let db = test_support::memory_db("vector-cache-shutdown-hydration").await;
     let scope = DataScope::LegacyUnscoped;
     let (active, handle) = active_vector(scope, 60, 606, false);
     let registry = VectorCacheRegistry::default();

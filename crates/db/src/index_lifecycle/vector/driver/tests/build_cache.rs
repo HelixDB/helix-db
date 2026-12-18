@@ -51,18 +51,10 @@ const EUCLIDEAN_GOLDEN_DIGEST: &str =
 /// Physical row count of [`euclidean_golden_fixture`].
 const EUCLIDEAN_GOLDEN_ROWS: usize = 11_686;
 
-/// Deterministic 64-bit mixer used to derive fixture components.
-fn splitmix64(state: u64) -> u64 {
-    let mut mixed = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    mixed ^ (mixed >> 31)
-}
-
 /// Returns one fixture component seed for an entity and dimension.
 fn component_seed(entity_id: u64, component: usize) -> u64 {
-    splitmix64(
-        entity_id
+    crate::search::vector::test_support::splitmix64(
+        &mut entity_id
             .wrapping_mul(1_000_003)
             .wrapping_add(component as u64),
     )
