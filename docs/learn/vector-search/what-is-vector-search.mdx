@@ -172,9 +172,9 @@ searchable.
 - Search can run inside an exact candidate set defined by a graph traversal, such as the
   documents a user can read, and then never returns results outside that set.
 - Within one request, graph traversals, vector search, and text search run in the same
-  ACID transaction, so they all read one committed snapshot of the data. HelixDB has no
-  built-in rank fusion (merging ranked lists into one), so the application combines
-  vector and BM25 results.
+  ACID transaction, so they all read one committed snapshot of the data. A
+  [hybrid search](/database/helix-db/query-guides/hybrid-search) step merges one vector and one BM25 ranking into one list with
+  reciprocal rank fusion.
 
 Keeping all three kinds of search in one place is the idea behind
 [one database for graph, vector, and text](/learn/database-architecture/one-database-for-graph-vector-and-text).

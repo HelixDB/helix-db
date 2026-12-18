@@ -235,8 +235,9 @@ edges in one [labeled property graph](/database/helix-db/core-concepts/data-mode
   edges, and the old version's invalidation consistent. See
   [guarantees](/database/helix-cloud/operate/guarantees).
 
-The application fuses vector and BM25 results, because HelixDB has no built-in rank
-fusion.
+A [hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses the vector and BM25 recall with
+reciprocal rank fusion inside the request. Salience, recency, and relationship
+reranking stay in the application.
 
 ## Frequently asked questions
 

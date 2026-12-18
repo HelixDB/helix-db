@@ -201,9 +201,9 @@ search, so a RAG index can live in one labeled
   snapshot, and a write batch commits or rolls back as a whole, so replacing a document's
   chunks in one batch applies completely or not at all.
 
-The application computes embeddings, and HelixDB stores and indexes the vectors. HelixDB
-has no built-in rank fusion or reranking, so the application fuses vector and BM25 results
-and applies any reranking.
+The application computes embeddings, and HelixDB stores and indexes the vectors. A
+[hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses one vector and one BM25 search with reciprocal rank
+fusion inside the request; the application applies any reranking.
 
 ## Frequently asked questions
 

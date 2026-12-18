@@ -199,8 +199,8 @@ nodes (entities) and edges (relationships):
   such as "documents this user can read." A result outside that candidate set is never
   returned, and BM25 statistics still come from the full tenant partition.
 - Within one request, text search runs in the same ACID transaction (an all-or-nothing,
-  isolated unit of work) as graph traversals, vector search, and index lookups. There
-  is no built-in rank fusion, so the application combines BM25 and vector results.
+  isolated unit of work) as graph traversals, vector search, and index lookups. A
+  [hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses BM25 and vector results with reciprocal rank fusion.
 
 To create and query a text index, see
 [Text indexes](/database/helix-db/query-guides/text-indexes) and
