@@ -218,6 +218,291 @@ for the conditions that keep an index in use.
 On a server, `GET /v2/diagnostics` lists recent queries that need an index
 (`queries.missing_indexes`) and unbounded scans (`queries.unbounded_scans`).
 
+## Indexed stable-key lookups
+
+A common multi-tenant lookup pattern scopes by a label and filters by both a
+`namespace` property and a high-selectivity `stableKey` property (either one key
+with `.has(...)` or a batch of keys with `isIn` / `isInParam`). Consecutive
+`.has(...)` and `.where(...)` steps immediately after `eWithLabel` (or
+`nWithLabel` for nodes) canonicalize into one conjunction, so an active equality
+index on `stableKey` drives the access while `namespace = ?` is checked as a
+residual predicate on only the matching candidates.
+
+### Single-key and membership lookups
+
+Create an edge equality index on `("REL", "stableKey")` (`IndexSpec.edgeEquality("REL", "stableKey")` or `IndexSpec::edge_equality("REL", "stableKey")`), wait for its build operation to reach `succeeded`, then query by `namespace` and `stableKey`:
+
+<CodeGroup>
+
+```rust Rust
+read_batch()
+    .var_as(
+        "one",
+        g().e_with_label("REL")
+            .has("namespace", "ns-alpha")
+            .has("stableKey", "k-1"),
+    )
+    .var_as(
+        "many",
+        g().e_with_label("REL")
+            .has("namespace", "ns-alpha")
+            .where_(Predicate::is_in_param("stableKey", "keys")),
+    )
+    .returning(["one", "many"]);
+```
+
+```ts TypeScript
+readBatch()
+  .varAs(
+    "one",
+    g().eWithLabel("REL").has("namespace", "ns-alpha").has("stableKey", "k-1"),
+  )
+  .varAs(
+    "many",
+    g()
+      .eWithLabel("REL")
+      .has("namespace", "ns-alpha")
+      .where(Predicate.isInParam("stableKey", "keys")),
+  )
+  .returning(["one", "many"]);
+```
+
+```go Go
+helix.ReadQuery("stable_key_lookup").
+	VarAs(
+		"one",
+		helix.G().
+			EWithLabel("REL").
+			Has("namespace", "ns-alpha").
+			Has("stableKey", "k-1"),
+	).
+	VarAs(
+		"many",
+		helix.G().
+			EWithLabel("REL").
+			Has("namespace", "ns-alpha").
+			Where(helix.PredIsIn("stableKey", helix.ExprParam("keys"))),
+	).
+	Returning("one", "many")
+```
+
+```python Python
+(
+    read_batch()
+    .var_as(
+        "one",
+        g()
+        .e_with_label("REL")
+        .has("namespace", "ns-alpha")
+        .has("stableKey", "k-1"),
+    )
+    .var_as(
+        "many",
+        g()
+        .e_with_label("REL")
+        .has("namespace", "ns-alpha")
+        .where(Predicate.is_in_param("stableKey", "keys")),
+    )
+    .returning(["one", "many"])
+)
+```
+
+```json JSON
+{
+  "request_type": "read",
+  "parameters": { "keys": ["k-1", "k-2"] },
+  "query": {
+    "read": {
+      "entries": [
+        {
+          "query": {
+            "name": "one",
+            "root": {
+              "has": {
+                "input": {
+                  "has": {
+                    "input": {
+                      "edges_where": {
+                        "predicate": {
+                          "eq": {
+                            "left": { "property": "$label" },
+                            "right": { "constant": { "string": "REL" } }
+                          }
+                        }
+                      }
+                    },
+                    "property": "namespace",
+                    "value": { "string": "ns-alpha" }
+                  }
+                },
+                "property": "stableKey",
+                "value": { "string": "k-1" }
+              }
+            }
+          }
+        },
+        {
+          "query": {
+            "name": "many",
+            "root": {
+              "where": {
+                "input": {
+                  "has": {
+                    "input": {
+                      "edges_where": {
+                        "predicate": {
+                          "eq": {
+                            "left": { "property": "$label" },
+                            "right": { "constant": { "string": "REL" } }
+                          }
+                        }
+                      }
+                    },
+                    "property": "namespace",
+                    "value": { "string": "ns-alpha" }
+                  }
+                },
+                "predicate": {
+                  "is_in": {
+                    "value": { "property": "stableKey" },
+                    "values": { "param": "keys" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "returns": ["one", "many"]
+    }
+  }
+}
+```
+
+</CodeGroup>
+
+The same rules apply to `.count()` terminals and to `nWithLabel(...)` node
+lookups. Literal `isIn` and parameterized `isInParam` both use the equality
+index once the index is active.
+
+### Diagnose indexed plans and residual predicates
+
+Send the same `QueryRequest` to `POST /v2/query/explain` (or call
+`client.explainQuery(request)` in TypeScript, `client.explain_query(request)` in
+Rust, `ExplainQuery` over gRPC, or `HelixDB::explain_query` in embedded Rust) to
+inspect the chosen plan without executing it. Every predicate literal and
+parameter is redacted to `?`.
+
+Check `accesses` to distinguish a scan from an indexed lookup and see which
+predicates remain residual:
+
+#### Unindexed scan
+
+No active index on `REL.stableKey` (or `REL.namespace`). `strategy` is
+`"label_scan"`, `indexes` is omitted, and both predicates stay in
+`residual_predicates`:
+
+```json
+{
+  "accesses": [
+    {
+      "element": "edge",
+      "label": "REL",
+      "strategy": "label_scan",
+      "bounded": false,
+      "residual_predicates": ["namespace = ?", "stableKey = ?"],
+      "residual_properties": ["namespace", "stableKey"]
+    }
+  ],
+  "statistics": { "edge_scans": 1, "index_lookups": 0 }
+}
+```
+
+#### Non-unique equality index
+
+Active `edgeEquality("REL", "stableKey")` index. `strategy` becomes
+`"equality_index"`, `indexes` lists `stableKey` with `"unique": false`, and only
+`"namespace = ?"` remains residual:
+
+```json
+{
+  "accesses": [
+    {
+      "element": "edge",
+      "label": "REL",
+      "strategy": "equality_index",
+      "bounded": false,
+      "indexes": [{ "kind": "equality", "property": "stableKey", "unique": false }],
+      "residual_predicates": ["namespace = ?"],
+      "residual_properties": ["namespace"]
+    }
+  ],
+  "statistics": { "edge_scans": 0, "index_lookups": 1 }
+}
+```
+
+#### Unique equality index
+
+Active `edgeUniqueEquality("REL", "stableKey")` index. `strategy` becomes
+`"unique_equality_index"` with `"unique": true`, and `"namespace = ?"` remains
+residual (the unique owner lookup drives alone even if `namespace` also has a
+non-unique index):
+
+```json
+{
+  "accesses": [
+    {
+      "element": "edge",
+      "label": "REL",
+      "strategy": "unique_equality_index",
+      "bounded": false,
+      "indexes": [{ "kind": "equality", "property": "stableKey", "unique": true }],
+      "residual_predicates": ["namespace = ?"],
+      "residual_properties": ["namespace"]
+    }
+  ],
+  "statistics": { "edge_scans": 0, "index_lookups": 1 }
+}
+```
+
+If you also index `namespace` alongside a *non-unique* `stableKey` index, the
+planner intersects both indexes (`"strategy": "index_intersection"`) with no
+residual predicate. For low-cardinality `namespace` values, indexing only
+`stableKey` avoids reading the wide `namespace` bitmap while keeping `namespace`
+verification cheap per candidate row.
+
+### Non-unique vs. unique indexes
+
+| Choice | When to use it | Guarantees and trade-offs |
+| --- | --- | --- |
+| Non-unique equality (`edgeEquality` / `nodeEquality`) | Default choice for lookup performance; required whenever duplicate `stableKey` values can exist within or across namespaces, or when you must keep index storage on version 8 or 9. | Preserves exact multiset results (including duplicate keys) and namespace isolation; adds no write-time uniqueness rejection; leaves the storage format version unchanged. |
+| Unique equality (`edgeUniqueEquality` / `nodeUniqueEquality`) | When each live edge or node of the label must own a distinct `stableKey` and you want write-time idempotency / deduplication (`unique_constraint_violation`). | Enforces at most one live element per value across the **entire label** (not per `namespace` — include the namespace in the key, e.g. `ns-alpha::k-1`, if uniqueness is per namespace). Plans verified single-owner lookups. Creating the first unique edge index triggers a **one-way v8/v9 → v10 storage format upgrade** (see [Storage version](#storage-version) below). |
+
+### Semantics and scaling
+
+An active equality index does not change query semantics: present keys, absent
+keys, cross-namespace misses, `isIn` / `isInParam` batches, duplicate keys, and
+`.count()` terminals return the same multiset and namespace isolation as an
+unindexed label scan.
+
+- **Lookup scaling:** Unindexed label scans grow linearly with the number of
+  edges carrying the label, whereas both non-unique and unique equality lookups
+  stay near-constant as the label grows (for both single-key `.has(...)` and
+  parameterized `isInParam` batches).
+- **Index build time:** Backfill scans only the target label's membership set,
+  so build time scales linearly with the number of existing rows of that label.
+- **Mutation cost:** Active equality indexes maintain one index entry per
+  indexed property on edge/node insert, key update, and delete; unique indexes
+  additionally verify the owner claim on write.
+
+To verify equivalence and measure lookup scaling, backfill time, and mutation
+cost on your own hardware, run the local-disk example or differential test suite:
+
+```bash
+cargo run --release -p db --example stable_key_indexed_lookups
+cargo test -p db --test stable_key_indexed_lookups
+```
+
 ## Range indexes
 
 Create an ascending range index on `Post.created_at`:

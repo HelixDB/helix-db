@@ -1,5 +1,6 @@
 //! Diagnostics contract coverage split by public boundary.
 
+mod access;
 mod api;
 mod insights;
 mod missing_indexes;

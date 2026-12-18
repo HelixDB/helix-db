@@ -1,4 +1,5 @@
 import {
+  AccessDiagnostic,
   BindingProjection,
   Client,
   CypherExplanation,
@@ -6,9 +7,11 @@ import {
   DateTime,
   GrepPattern,
   ParamSchema,
+  QueryExplanation,
   QueryParamType,
   QueryRequest,
   ReadBatch,
+  SelectedIndex,
   SqlMappings,
   StatementRequest,
   Traversal,
@@ -145,6 +148,19 @@ QueryRequest.read(writeBatch());
 
 // @ts-expect-error write requests require a nominal write batch
 QueryRequest.write(readBatch());
+
+export async function queryExplainApi(client: Client) {
+  const request = QueryRequest.read(
+    readBatch().varAs("edges", g().eWithLabel("REL").has("namespace", "ns").has("stableKey", "k1")).returning(["edges"]),
+  );
+  const explanation: QueryExplanation = await client.explainQuery(request);
+  const accesses: AccessDiagnostic[] | undefined = explanation.accesses;
+  const firstIndex: SelectedIndex | undefined = accesses?.[0]?.indexes?.[0];
+  const warmed: QueryExplanation | undefined = await client.requestBuilder().warmOnly().query(request).explain();
+  // @ts-expect-error builder explanations must be checked before use
+  const unchecked: QueryExplanation = await client.requestBuilder().query(request).explain();
+  return { explanation, accesses, firstIndex, warmed, unchecked };
+}
 
 export async function cypherApi(client: Client) {
   const request: StatementRequest = client.requestBuilder().writerOnly().shouldAwaitDurability(false).cypher("RETURN $x AS x", { x: 1n });

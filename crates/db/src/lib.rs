@@ -3856,6 +3856,51 @@ impl HelixDB {
         .map_err(HelixDbError::from)
     }
 
+    /// Plan an SDK-built query without executing it, returning value-free planner diagnostics.
+    pub async fn explain_query(
+        &self,
+        request: QueryRequest,
+    ) -> Result<helix_planner::diagnostics::PlannerDiagnostics> {
+        self.explain_query_scoped(request, DataScope::LegacyUnscoped)
+            .await
+    }
+
+    /// Plan an SDK-built query in a request storage namespace without executing it.
+    pub async fn explain_query_scoped(
+        &self,
+        request: QueryRequest,
+        tenant_scope: DataScope,
+    ) -> Result<helix_planner::diagnostics::PlannerDiagnostics> {
+        query_service::explain_query_on_scoped_controlled(
+            self,
+            request,
+            tenant_scope,
+            execution_control::ExecutionControl::unlimited(),
+        )
+        .await
+        .map_err(HelixDbError::from)
+    }
+
+    /// Plan an SDK-built query encoded as JSON bytes without executing it.
+    pub async fn explain_query_json(&self, request_json: &[u8]) -> Result<Vec<u8>> {
+        self.explain_query_json_scoped(request_json, DataScope::LegacyUnscoped)
+            .await
+    }
+
+    /// Plan an SDK-built query encoded as JSON bytes in a request storage namespace without executing it.
+    pub async fn explain_query_json_scoped(
+        &self,
+        request_json: &[u8],
+        tenant_scope: DataScope,
+    ) -> Result<Vec<u8>> {
+        let request = QueryRequest::from_json_slice(request_json)
+            .map_err(|error| HelixDbError::InvalidQueryJson(error.to_string()))?;
+        let diagnostics = self.explain_query_scoped(request, tenant_scope).await?;
+        serde_json::to_vec(&diagnostics).map_err(|error| {
+            HelixDbError::from(query_service::QueryServiceError::JsonSerialize(error))
+        })
+    }
+
     /// Cancels owned tasks and idempotently closes the underlying storage.
     ///
     /// Concurrent callers elect one owned close task or wait for that attempt.
