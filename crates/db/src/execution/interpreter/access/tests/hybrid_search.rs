@@ -1,8 +1,10 @@
-//! Hybrid search sources end to end: each returns exactly the reciprocal rank
-//! fusion of the vector and text searches it names, as those searches answer
-//! in the same request. Downstream windows only take a prefix of the fused
-//! list, parameter-bound counts are checked when they are read, and the
-//! request's consistency applies to both arms.
+//! Hybrid search sources and prefiltered steps end to end: each returns
+//! exactly the reciprocal rank fusion of the vector and text searches it
+//! names, as those searches answer in the same request. Downstream windows
+//! only take a prefix of the fused list, parameter-bound counts are checked
+//! when they are read, and the request's consistency applies to both arms.
+//! A prefiltered step ranks only its input's elements and keeps the first
+//! input row of each.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
@@ -1243,6 +1245,697 @@ async fn hybrid_rows_are_deterministic() {
     add_docs(&db, &mixed_docs(|_| "t0")).await;
     let run = || async {
         let [hybrid, ..] = doc_searches(QUERY_TEXT, [6, 6, 12], 60, None);
+        query_hits(&db, hybrid, query::SearchConsistency::Strong, &[])
+            .await
+            .unwrap()
+    };
+    let first = run().await;
+    for _ in 0..20 {
+        assert_eq!(run().await, first);
+    }
+    db.close().await.unwrap();
+}
+
+/// The prefiltered hybrid search of `input`'s `Doc` nodes and the
+/// prefiltered single searches it fuses.
+fn doc_within(
+    input: impl Fn() -> traversal::Traversal<traversal::OnNodes>,
+    [vector_k, text_k, limit]: [usize; 3],
+    rrf_k: u32,
+    tenant: Option<&str>,
+) -> [traversal::Traversal<traversal::OnNodes>; 3] {
+    let tenant = || tenant.map(value::PropertyInput::from);
+    [
+        input().hybrid_search(
+            "Doc",
+            vector_arm(vector_k),
+            text_arm(QUERY_TEXT, text_k),
+            limit,
+            RrfK::new(rrf_k).unwrap(),
+            tenant(),
+        ),
+        input().vector_search_with(
+            "Doc",
+            "embedding",
+            QUERY_VECTOR.to_vec(),
+            vector_k,
+            tenant(),
+        ),
+        input().text_search_with("Doc", "body", QUERY_TEXT, text_k, tenant()),
+    ]
+}
+
+/// The prefiltered hybrid search of `input`'s `CITES` edges and the
+/// prefiltered single searches it fuses.
+fn cites_within(
+    input: impl Fn() -> traversal::Traversal<traversal::OnEdges>,
+    [vector_k, text_k, limit]: [usize; 3],
+    rrf_k: u32,
+    tenant: Option<&str>,
+) -> [traversal::Traversal<traversal::OnEdges>; 3] {
+    let tenant = || tenant.map(value::PropertyInput::from);
+    [
+        input().hybrid_search(
+            "CITES",
+            vector_arm(vector_k),
+            text_arm(QUERY_TEXT, text_k),
+            limit,
+            RrfK::new(rrf_k).unwrap(),
+            tenant(),
+        ),
+        input().vector_search_with(
+            "CITES",
+            "embedding",
+            QUERY_VECTOR.to_vec(),
+            vector_k,
+            tenant(),
+        ),
+        input().text_search_with("CITES", "body", QUERY_TEXT, text_k, tenant()),
+    ]
+}
+
+/// Node and edge prefiltered rows are the fusion of the prefiltered single
+/// searches over the same input, contain only input elements, and shorten
+/// to a prefix with `limit`, whether the writes are published or queued.
+#[tokio::test]
+async fn within_rows_fuse_the_restricted_searches_of_the_same_request() {
+    for published in [false, true] {
+        let nodes = open(
+            &format!("hybrid-within-nodes-{published}"),
+            config::IndexOperationQueueTuning::default(),
+            properties::ElementKind::Node,
+            None,
+        )
+        .await;
+        let node_ids = add_docs(&nodes, &mixed_docs(|_| "t0")).await;
+        let edges = open(
+            &format!("hybrid-within-edges-{published}"),
+            config::IndexOperationQueueTuning::default(),
+            properties::ElementKind::Edge,
+            None,
+        )
+        .await;
+        let edge_ids = add_cites(&edges, &mixed_docs(|_| "t0")).await;
+        if published {
+            for db in [&nodes, &edges] {
+                publish(db, QueueFamily::Vector).await;
+                publish(db, QueueFamily::Text).await;
+            }
+        }
+        // Leave out the best document of both arms.
+        let node_candidates = node_ids[1..].to_vec();
+        let edge_candidates = edge_ids[1..].to_vec();
+        let node_input = || traversal::g().n(node_candidates.clone());
+        let edge_input =
+            || traversal::g().e(helix_ast::graph::EdgeRef::ids(edge_candidates.clone()));
+
+        for consistency in CONSISTENCIES {
+            for rrf_k in [60, 1] {
+                let mut longest = Vec::new();
+                for limit in (1..=8).rev() {
+                    let fused = assert_fuses_its_arms(
+                        &nodes,
+                        doc_within(node_input, [4, 4, limit], rrf_k, None),
+                        consistency,
+                        &[],
+                        (rrf_k, limit),
+                    )
+                    .await;
+                    assert!(
+                        fused.iter().all(|hit| node_candidates.contains(&hit.0)),
+                        "{fused:?}"
+                    );
+                    if limit == 8 {
+                        assert!(fused.len() > 4, "{fused:?}");
+                        assert!(fused.iter().any(|hit| hit.2.is_none()), "{fused:?}");
+                        assert!(fused.iter().any(|hit| hit.3.is_none()), "{fused:?}");
+                        longest = fused;
+                    } else {
+                        assert_eq!(fused, longest[..fused.len()], "limit {limit}");
+                    }
+                }
+                let fused = assert_fuses_its_arms(
+                    &edges,
+                    cites_within(edge_input, [4, 4, 8], rrf_k, None),
+                    consistency,
+                    &[],
+                    (rrf_k, 8),
+                )
+                .await;
+                assert!(fused.len() > 4, "{fused:?}");
+                assert!(
+                    fused.iter().all(|hit| edge_candidates.contains(&hit.0)),
+                    "{fused:?}"
+                );
+            }
+        }
+        nodes.close().await.unwrap();
+        edges.close().await.unwrap();
+    }
+}
+
+/// Each output row is the first input row of its element, with its
+/// bindings, and only this step's annotations: an upstream search's
+/// `$distance` or `$score` never survives on a row the arm did not find.
+#[tokio::test]
+async fn within_rows_keep_the_first_input_row_and_fresh_annotations() {
+    let db = open(
+        "hybrid-within-rows",
+        config::IndexOperationQueueTuning::default(),
+        properties::ElementKind::Node,
+        None,
+    )
+    .await;
+    let [a, _, x, topic] = seed_tie(&db).await;
+    let created = write(
+        &db,
+        batch::write_batch()
+            .var_as(
+                "other",
+                traversal::g().add_n("Topic", Vec::<(&str, value::PropertyInput)>::new()),
+            )
+            .returning(["other"]),
+    )
+    .await;
+    let other = created["other"][0]["$id"].as_u64().unwrap();
+    write(
+        &db,
+        batch::write_batch()
+            .var_as(
+                "x",
+                traversal::g().n(x).add_e(
+                    "ABOUT",
+                    other,
+                    Vec::<(&str, value::PropertyInput)>::new(),
+                ),
+            )
+            .var_as(
+                "a",
+                traversal::g().n(a).add_e(
+                    "ABOUT",
+                    other,
+                    Vec::<(&str, value::PropertyInput)>::new(),
+                ),
+            ),
+    )
+    .await;
+
+    // `X` arrives from both topics, `A` only from the second.
+    let projected = query_hits(
+        &db,
+        traversal::g()
+            .n(vec![topic, other])
+            .bind("topic")
+            .in_(Some("ABOUT"))
+            .hybrid_search(
+                "Doc",
+                vector_arm(2usize),
+                text_arm(QUERY_TEXT, 2usize),
+                4usize,
+                RrfK::DEFAULT,
+                None,
+            )
+            .project_bindings(vec![
+                helix_ast::projection::BindingProjection::binding("topic", "$id", "topic"),
+                helix_ast::projection::BindingProjection::current("$id", "id"),
+            ]),
+        query::SearchConsistency::Strong,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        projected,
+        serde_json::json!([
+            {"topic": topic, "id": x},
+            {"topic": other, "id": a},
+        ]),
+        "B is not an input row; X keeps its first row"
+    );
+
+    // Rows reaching the step carry an upstream search's annotations; the
+    // fusion only keeps those of its own arms.
+    for consistency in CONSISTENCIES {
+        let vector_input = || {
+            traversal::g().vector_search_nodes("Doc", "embedding", QUERY_VECTOR.to_vec(), 8, None)
+        };
+        let text_input = || traversal::g().text_search_nodes("Doc", "body", QUERY_TEXT, 8, None);
+        let fused = assert_fuses_its_arms(
+            &db,
+            doc_within(vector_input, [1, 3, 4], 60, None),
+            consistency,
+            &[],
+            (60, 4),
+        )
+        .await;
+        assert!(fused.iter().any(|hit| hit.2.is_none()), "{fused:?}");
+        let fused = assert_fuses_its_arms(
+            &db,
+            doc_within(text_input, [3, 1, 4], 60, None),
+            consistency,
+            &[],
+            (60, 4),
+        )
+        .await;
+        assert!(fused.iter().any(|hit| hit.3.is_none()), "{fused:?}");
+    }
+    db.close().await.unwrap();
+}
+
+/// Downstream windows, counts and traversals over a prefiltered step read a
+/// prefix of its fused list: `limit(1)` returns `X`, not either arm's best.
+#[tokio::test]
+async fn downstream_steps_read_the_best_fused_input_rows() {
+    let db = open(
+        "hybrid-within-downstream",
+        config::IndexOperationQueueTuning::default(),
+        properties::ElementKind::Node,
+        None,
+    )
+    .await;
+    let [a, b, x, topic] = seed_tie(&db).await;
+    let strong = query::SearchConsistency::Strong;
+    let ids =
+        |rows: serde_json::Value| hits(&rows).into_iter().map(|hit| hit.0).collect::<Vec<_>>();
+    let tie = || {
+        let [hybrid, ..] = doc_within(|| traversal::g().n_with_label("Doc"), [2, 2, 4], 60, None);
+        hybrid
+    };
+
+    for (shape, search, expected) in [
+        ("all", tie(), vec![x, a, b]),
+        ("limit", tie().limit(1usize), vec![x]),
+        ("skip-limit", tie().skip(0usize).limit(1usize), vec![x]),
+        ("range", tie().range(1usize, 3usize), vec![a, b]),
+        ("skip", tie().skip(2usize), vec![b]),
+        (
+            "order-elided",
+            tie().order_by("$rrf_score", traversal::Order::Desc),
+            vec![x, a, b],
+        ),
+        (
+            "order-ascending",
+            tie().order_by("$rrf_score", traversal::Order::Asc),
+            vec![a, b, x],
+        ),
+    ] {
+        assert_eq!(
+            ids(query_hits(&db, search, strong, &[]).await.unwrap()),
+            expected,
+            "{shape}"
+        );
+    }
+    assert_eq!(
+        query_hits(&db, tie().limit(1usize).out(None::<&str>), strong, &[])
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["$id"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [topic]
+    );
+    for (shape, counted, expected) in [
+        ("count", tie().count(), serde_json::json!(3)),
+        (
+            "limit-count",
+            tie().limit(2usize).count(),
+            serde_json::json!(2),
+        ),
+        (
+            "out-count",
+            tie().out(None::<&str>).count(),
+            serde_json::json!(1),
+        ),
+        ("exists", tie().exists(), serde_json::json!(true)),
+    ] {
+        assert_eq!(
+            query_hits(&db, counted, strong, &[]).await.unwrap(),
+            expected,
+            "{shape}"
+        );
+    }
+    db.close().await.unwrap();
+}
+
+/// An empty input returns no rows without reading a parameter, as the single
+/// prefiltered searches do; a non-empty one checks its counts when read.
+#[tokio::test]
+async fn within_parameters_are_read_only_for_a_non_empty_input() {
+    let db = open(
+        "hybrid-within-params",
+        config::IndexOperationQueueTuning::default(),
+        properties::ElementKind::Node,
+        None,
+    )
+    .await;
+    add_docs(&db, &mixed_docs(|_| "t0")).await;
+    let search = |input: traversal::Traversal<traversal::OnNodes>| {
+        input.hybrid_search(
+            "Doc",
+            vector_arm(helix_ast::expr::Expr::param("vk")),
+            text_arm(QUERY_TEXT, helix_ast::expr::Expr::param("tk")),
+            helix_ast::expr::Expr::param("limit"),
+            RrfK::DEFAULT,
+            None,
+        )
+    };
+    let docs = || traversal::g().n_with_label("Doc");
+    let none = || {
+        traversal::g()
+            .n_with_label("Doc")
+            .where_(helix_ast::expr::Predicate::eq("body", "no such body"))
+    };
+    let int = |value| query::QueryValue::I64(value);
+    let strong = query::SearchConsistency::Strong;
+
+    for params in [
+        Vec::new(),
+        vec![("vk", int(801)), ("tk", int(0)), ("limit", int(5000))],
+    ] {
+        assert_eq!(
+            query_hits(&db, search(none()), strong, &params)
+                .await
+                .unwrap(),
+            serde_json::json!([])
+        );
+    }
+
+    let [literal, ..] = doc_within(docs, [3, 4, 5], 60, None);
+    assert_eq!(
+        query_hits(
+            &db,
+            search(docs()),
+            strong,
+            &[("vk", int(3)), ("tk", int(4)), ("limit", int(5))]
+        )
+        .await
+        .unwrap(),
+        query_hits(&db, literal, strong, &[]).await.unwrap()
+    );
+    for (shape, params) in [
+        (
+            "vector k above 800",
+            [("vk", int(801)), ("tk", int(4)), ("limit", int(5))],
+        ),
+        (
+            "zero k",
+            [("vk", int(3)), ("tk", int(0)), ("limit", int(1))],
+        ),
+        (
+            "limit above the arms",
+            [("vk", int(3)), ("tk", int(4)), ("limit", int(8))],
+        ),
+        (
+            "non-integer k",
+            [
+                ("vk", query::QueryValue::String("3".into())),
+                ("tk", int(4)),
+                ("limit", int(5)),
+            ],
+        ),
+    ] {
+        let error = query_hits(&db, search(docs()), strong, &params)
+            .await
+            .expect_err(shape);
+        assert!(
+            matches!(error, HelixDbError::Query(_)),
+            "{shape}: {error:?}"
+        );
+    }
+    let error = query_hits(
+        &db,
+        search(docs()),
+        strong,
+        &[("vk", int(3)), ("tk", int(4))],
+    )
+    .await
+    .expect_err("an unbound limit");
+    assert!(
+        matches!(error, HelixDbError::UnboundParameter { .. }),
+        "{error:?}"
+    );
+
+    let wrong_dimension = docs().hybrid_search(
+        "Doc",
+        HybridVectorArm::new("embedding", vec![1.0, 0.0, 0.0], 3),
+        text_arm(QUERY_TEXT, 3usize),
+        3usize,
+        RrfK::DEFAULT,
+        None,
+    );
+    let error = query_hits(&db, wrong_dimension, strong, &[])
+        .await
+        .expect_err("a query vector of the wrong dimension");
+    assert!(
+        matches!(error, HelixDbError::InvalidDimension { .. }),
+        "{error:?}"
+    );
+    db.close().await.unwrap();
+}
+
+/// An edge step over node rows (only reachable from a hand-built plan) fails
+/// before any arm runs.
+#[tokio::test]
+async fn within_edges_over_node_rows_fail_with_a_query_error() {
+    let db = open(
+        "hybrid-within-kind",
+        config::IndexOperationQueueTuning::default(),
+        properties::ElementKind::Node,
+        None,
+    )
+    .await;
+    add_docs(&db, &mixed_docs(|_| "t0")).await;
+    let catalog = catalog::IndexCatalogSnapshot::default()
+        .with_vector(
+            catalog::SearchIndexKey::try_new(catalog::ElementKind::Edge, "CITES", "embedding")
+                .unwrap(),
+            catalog::SearchIndexScope::Unscoped,
+        )
+        .with_text(
+            catalog::SearchIndexKey::try_new(catalog::ElementKind::Edge, "CITES", "body").unwrap(),
+            catalog::SearchIndexScope::Unscoped,
+        );
+    let vector = vector_arm(2usize);
+    let text = text_arm(QUERY_TEXT, 2usize);
+    let plan = helix_planner::planning::search::edge_hybrid_search(
+        &catalog,
+        helix_planner::planning::search::HybridSearchAst {
+            label: "CITES",
+            tenant_value: None,
+            vector: &vector,
+            text: &text,
+            rrf_k: RrfK::DEFAULT,
+            limit: &StreamBound::Literal(2),
+        },
+    )
+    .unwrap();
+    let executable = test_support::executable(
+        ir::PlanKind::Read,
+        vec![
+            test_support::step(
+                1,
+                Vec::new(),
+                exec::ExecOp::Access {
+                    plan: Box::new(exec::ExecAccessPlan::Node(
+                        exec::ExecNodeAccessPlan::LabelScan {
+                            label: test_support::name("Doc"),
+                        },
+                    )),
+                },
+            ),
+            test_support::step(
+                2,
+                vec![exec::ExecStepId::new(1).unwrap()],
+                exec::ExecOp::HybridSearch {
+                    plan: Box::new(ir::RestrictedHybridSearchPlan::Edges(plan)),
+                },
+            ),
+        ],
+        2,
+    );
+    let error = db
+        .execute(&executable, context::ParamBindings::default())
+        .await
+        .expect_err("edge ranking rejects node rows");
+    assert_eq!(
+        error.to_string(),
+        HelixDbError::Query("hybrid_search index kind does not match the input stream".into())
+            .to_string()
+    );
+    db.close().await.unwrap();
+}
+
+/// A tenant, written or bound through a parameter, scopes both arms of node
+/// and edge prefiltered steps; the other partition's rows never rank.
+#[tokio::test]
+async fn tenants_scope_both_within_arms() {
+    let tenant = |rank: usize| if rank.is_multiple_of(2) { "t0" } else { "t9" };
+    let nodes = open(
+        "hybrid-within-tenant-nodes",
+        config::IndexOperationQueueTuning::default(),
+        properties::ElementKind::Node,
+        Some("tenant"),
+    )
+    .await;
+    let node_ids = add_docs(&nodes, &mixed_docs(tenant)).await;
+    let edges = open(
+        "hybrid-within-tenant-edges",
+        config::IndexOperationQueueTuning::default(),
+        properties::ElementKind::Edge,
+        Some("tenant"),
+    )
+    .await;
+    let edge_ids = add_cites(&edges, &mixed_docs(tenant)).await;
+    let node_input = || traversal::g().n(node_ids.clone());
+    let edge_input = || traversal::g().e(helix_ast::graph::EdgeRef::ids(edge_ids.clone()));
+
+    for consistency in CONSISTENCIES {
+        for scope in ["t0", "t9"] {
+            let in_scope = |ids: &[u64]| {
+                ids.iter()
+                    .enumerate()
+                    .filter(|(rank, _)| tenant(*rank) == scope)
+                    .map(|(_, id)| *id)
+                    .collect::<Vec<_>>()
+            };
+            let fused = assert_fuses_its_arms(
+                &nodes,
+                doc_within(node_input, [4, 4, 8], 60, Some(scope)),
+                consistency,
+                &[],
+                (60, 8),
+            )
+            .await;
+            assert!(!fused.is_empty());
+            assert!(
+                fused.iter().all(|hit| in_scope(&node_ids).contains(&hit.0)),
+                "{scope}"
+            );
+            let bound = node_input().hybrid_search(
+                "Doc",
+                vector_arm(4usize),
+                text_arm(QUERY_TEXT, 4usize),
+                8usize,
+                RrfK::DEFAULT,
+                Some(value::PropertyInput::param("tenant")),
+            );
+            assert_eq!(
+                hits(
+                    &query_hits(
+                        &nodes,
+                        bound,
+                        consistency,
+                        &[("tenant", query::QueryValue::String(scope.to_string()))],
+                    )
+                    .await
+                    .unwrap()
+                ),
+                fused
+            );
+
+            let fused = assert_fuses_its_arms(
+                &edges,
+                cites_within(edge_input, [4, 4, 8], 60, Some(scope)),
+                consistency,
+                &[],
+                (60, 8),
+            )
+            .await;
+            assert!(!fused.is_empty());
+            assert!(
+                fused.iter().all(|hit| in_scope(&edge_ids).contains(&hit.0)),
+                "{scope}"
+            );
+        }
+    }
+    nodes.close().await.unwrap();
+    edges.close().await.unwrap();
+}
+
+/// Past both arms' strong byte limits a prefiltered step fails with the
+/// vector arm's retryable backpressure every time; an eventual read answers.
+#[tokio::test]
+async fn within_strong_byte_limits_fail_with_the_vector_arm_first() {
+    let one_byte = NonZeroU64::new(1).unwrap();
+    let db = open(
+        "hybrid-within-strong-bytes",
+        config::IndexOperationQueueTuning::default()
+            .with_strong_vector_search_max_pending_bytes(one_byte)
+            .with_strong_text_search_max_analysis_bytes(one_byte),
+        properties::ElementKind::Node,
+        None,
+    )
+    .await;
+    add_docs(&db, &mixed_docs(|_| "t0")).await;
+    let docs = || traversal::g().n_with_label("Doc");
+    for _ in 0..20 {
+        let [hybrid, ..] = doc_within(docs, [3, 3, 6], 60, None);
+        let error = query_hits(&db, hybrid, query::SearchConsistency::Strong, &[])
+            .await
+            .expect_err("both arms past their byte limits fail the read");
+        assert!(
+            matches!(
+                error,
+                HelixDbError::IndexBackpressure {
+                    resource: IndexBackpressureResource::PendingVectorBytes,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+    assert!(!assert_fuses_its_arms(
+        &db,
+        doc_within(docs, [3, 3, 6], 60, None),
+        query::SearchConsistency::Eventual,
+        &[],
+        (60, 6),
+    )
+    .await
+    .is_empty());
+    db.close().await.unwrap();
+}
+
+/// A write batch's prefiltered step ranks documents created earlier in the
+/// batch, and the same read returns the same rows every time.
+#[tokio::test]
+async fn within_steps_rank_batch_writes_and_are_deterministic() {
+    let db = open(
+        "hybrid-within-write-batch",
+        config::IndexOperationQueueTuning::default(),
+        properties::ElementKind::Node,
+        None,
+    )
+    .await;
+    seed_tie(&db).await;
+    add_docs(&db, &mixed_docs(|_| "t0")).await;
+    let docs = || traversal::g().n_with_label("Doc");
+    let [hybrid, vector, text] = doc_within(docs, [3, 3, 6], 60, None);
+    let result = write(
+        &db,
+        batch::write_batch()
+            .var_as(
+                "added",
+                traversal::g().add_n("Doc", doc("graph graph graph", Some([1.0, 0.0]), "t0")),
+            )
+            .var_as("hybrid", hybrid)
+            .var_as("vector", vector)
+            .var_as("text", text)
+            .returning(["added", "hybrid", "vector", "text"]),
+    )
+    .await;
+    let fused = hits(&result["hybrid"]);
+    assert_eq!(
+        fused,
+        fusion(&result["vector"], &result["text"], 60, 6),
+        "{result}"
+    );
+    assert_eq!(fused[0].0, result["added"][0]["$id"].as_u64().unwrap());
+
+    let run = || async {
+        let [hybrid, ..] = doc_within(docs, [6, 6, 12], 60, None);
         query_hits(&db, hybrid, query::SearchConsistency::Strong, &[])
             .await
             .unwrap()

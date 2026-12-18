@@ -1532,6 +1532,7 @@ fn id_point_reads_replace_the_scan_within_the_union_budget() {
                 | exec::ExecOp::Expand { .. }
                 | exec::ExecOp::VectorSearch { .. }
                 | exec::ExecOp::TextSearch { .. }
+                | exec::ExecOp::HybridSearch { .. }
                 | exec::ExecOp::Filter { .. }
                 | exec::ExecOp::Grep { .. }
                 | exec::ExecOp::IndexMembership { .. }

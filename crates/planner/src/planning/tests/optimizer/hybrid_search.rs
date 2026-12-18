@@ -1,4 +1,5 @@
-//! End-to-end planning of hybrid search sources.
+//! End-to-end planning of hybrid search sources and prefiltered hybrid
+//! search steps.
 
 use helix_ast::hybrid::{HybridTextArm, HybridVectorArm, RrfK};
 use helix_ast::traversal::{OnEdges, OnNodes};
@@ -495,4 +496,303 @@ fn diagnostics_count_one_vector_and_one_text_search_per_hybrid_access() {
         assert_eq!(searched.text_searches, 1, "{diagnostics:?}");
         assert_eq!(other.vector_searches + other.text_searches, 0);
     }
+}
+
+/// `Doc` nodes reached by a label scan, ranked by a prefiltered hybrid step
+/// with both arms at `k` and the given fused limit.
+fn docs_within(
+    k: impl Into<StreamBound> + Clone,
+    limit: impl Into<StreamBound>,
+) -> Traversal<OnNodes> {
+    g().n_with_label("Doc").hybrid_search(
+        "Doc",
+        vector(k.clone()),
+        text(k),
+        limit,
+        RrfK::DEFAULT,
+        None,
+    )
+}
+
+fn mentions_within(k: usize, limit: usize) -> Traversal<OnEdges> {
+    g().e_with_label("MENTIONS").hybrid_search(
+        "MENTIONS",
+        vector(k),
+        text(k),
+        limit,
+        RrfK::DEFAULT,
+        None,
+    )
+}
+
+fn hybrid_step(plan: &ExecutablePlan) -> (&exec::ExecStep, &ir::RestrictedHybridSearchPlan) {
+    plan.steps()
+        .iter()
+        .find_map(|step| match &step.op {
+            ExecOp::HybridSearch { plan } => Some((step, plan.as_ref())),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected a hybrid search step: {:?}", plan.steps()))
+}
+
+/// The steps that read `id`'s rows, directly or through other steps.
+fn downstream_of(plan: &ExecutablePlan, id: exec::ExecStepId) -> Vec<&exec::ExecStep> {
+    let mut reached = vec![id];
+    plan.steps()
+        .iter()
+        .filter(|step| {
+            let reads = step
+                .dependencies
+                .iter()
+                .any(|dependency| reached.contains(dependency));
+            if reads {
+                reached.push(step.id);
+            }
+            reads
+        })
+        .collect()
+}
+
+#[test]
+fn within_steps_lower_to_a_full_input_hybrid_barrier_over_the_input() {
+    let nodes = plan_of(docs_within(7, 5));
+    let (step, within) = hybrid_step(&nodes);
+    let ir::RestrictedHybridSearchPlan::Nodes(plan) = within else {
+        panic!("node input ranks nodes: {within:?}");
+    };
+    assert_eq!(step.schedule, exec::ExecSchedule::Barrier);
+    assert_eq!(
+        exec::ExecPullCapability::of(&step.op),
+        exec::ExecPullCapability::FullInput
+    );
+    assert_eq!(plan.label().as_ref(), "Doc");
+    assert_untouched(plan, 7, 5);
+    // The label scan stays the input: a covering source is not rewritten
+    // into a hybrid source.
+    assert!(matches!(
+        first_exec_access(&nodes),
+        ExecAccessPlan::Node(ExecNodeAccessPlan::LabelScan { .. })
+    ));
+    assert!(step.dependencies.iter().all(|dependency| nodes
+        .steps()
+        .iter()
+        .any(|input| input.id == *dependency && matches!(input.op, ExecOp::Access { .. }))));
+    assert_no_exec_op_family(&nodes, ExecOpFamily::Order);
+
+    let edges = plan_of(mentions_within(4, 6));
+    let (step, within) = hybrid_step(&edges);
+    let ir::RestrictedHybridSearchPlan::Edges(plan) = within else {
+        panic!("edge input ranks edges: {within:?}");
+    };
+    assert_eq!(step.schedule, exec::ExecSchedule::Barrier);
+    assert_eq!(plan.label().as_ref(), "MENTIONS");
+    assert_untouched(plan, 4, 6);
+
+    let scoped = plan_of(g().n_with_label("Org").hybrid_search(
+        "Org",
+        vector(3),
+        text(3),
+        3,
+        RrfK::new(10).unwrap(),
+        Some(PropertyInput::from("acme")),
+    ));
+    let plan = hybrid_step(&scoped).1.plan();
+    assert_eq!(plan.rrf_k(), RrfK::new(10).unwrap());
+    let [ir::RankArmRef::Vector(vector_arm), ir::RankArmRef::Text(text_arm)] = plan.arms() else {
+        panic!("arms are [vector, text]: {plan:?}");
+    };
+    assert_eq!(vector_arm.index.tenant, text_arm.index.tenant);
+    assert!(
+        matches!(&vector_arm.index.tenant, SearchTenantPlan::ScopedValue { property, .. } if property.as_ref() == "org"),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn downstream_windows_never_reach_within_arms() {
+    for plan in [
+        plan_of(docs_within(10, 10).limit(2usize)),
+        plan_of(docs_within(10, 10).range(0usize, 2usize)),
+        plan_of(docs_within(10, 10).skip(1usize).limit(1usize)),
+        plan_of(mentions_within(10, 10).limit(2usize)),
+    ] {
+        let (step, within) = hybrid_step(&plan);
+        assert_untouched(within.plan(), 10, 10);
+        assert!(
+            downstream_of(&plan, step.id).iter().any(|consumer| [
+                ExecOpFamily::Limit,
+                ExecOpFamily::Skip,
+                ExecOpFamily::Range
+            ]
+            .into_iter()
+            .any(|family| family.matches(&consumer.op))),
+            "the window stays after the fused rows: {:?}",
+            plan.steps()
+        );
+    }
+
+    let exists = plan_of(docs_within(10, 10).exists());
+    assert_untouched(hybrid_step(&exists).1.plan(), 10, 10);
+}
+
+/// Only an access source's delivered order elides a sort, as for the single
+/// prefiltered searches: every order after a prefiltered step stays an
+/// explicit sort of its at most `limit` rows.
+#[test]
+fn orders_after_a_within_step_stay_explicit_sorts() {
+    for plan in [
+        plan_of(docs_within(5, 5).order_by("$rrf_score", Order::Desc)),
+        plan_of(docs_within(5, 5).order_by("$rrf_score", Order::Asc)),
+        plan_of(docs_within(5, 5).order_by("name", Order::Asc)),
+    ] {
+        let (step, _) = hybrid_step(&plan);
+        assert!(
+            downstream_of(&plan, step.id)
+                .iter()
+                .any(|consumer| ExecOpFamily::Order.matches(&consumer.op)),
+            "{:?}",
+            plan.steps()
+        );
+    }
+}
+
+#[test]
+fn filters_never_cross_a_within_step() {
+    for predicate in [
+        Predicate::gt("$rrf_score", 0.01),
+        Predicate::eq("name", "graph"),
+    ] {
+        let plan = plan_of(docs_within(5, 5).where_(predicate.clone()));
+        let (step, within) = hybrid_step(&plan);
+        assert_untouched(within.plan(), 5, 5);
+        assert!(
+            downstream_of(&plan, step.id)
+                .iter()
+                .any(|consumer| ExecOpFamily::Filter.matches(&consumer.op)),
+            "{predicate:?} filters the fused rows: {:?}",
+            plan.steps()
+        );
+    }
+
+    // A filter before the step narrows its candidates and stays before it.
+    let plan = plan_of(
+        g().n_with_label("Doc")
+            .where_(Predicate::eq("name", "graph"))
+            .hybrid_search("Doc", vector(5), text(5), 5, RrfK::DEFAULT, None),
+    );
+    let (step, _) = hybrid_step(&plan);
+    assert!(
+        !downstream_of(&plan, step.id)
+            .iter()
+            .any(|consumer| ExecOpFamily::Filter.matches(&consumer.op)),
+        "the filter must not move after the fused rows: {:?}",
+        plan.steps()
+    );
+}
+
+#[test]
+fn within_counts_materialize_the_fused_rows() {
+    for plan in [
+        plan_of(docs_within(5, 5).count()),
+        plan_of(docs_within(5, 5).limit(3usize).count()),
+        plan_of(docs_within(5, 5).out(None::<&str>).count()),
+        plan_of(mentions_within(5, 5).count()),
+        plan_of(
+            g().n(NodeRef::ids([1, 2]))
+                .out(Some("CITES"))
+                .hybrid_search("Doc", vector(5), text(5), 5, RrfK::DEFAULT, None)
+                .count(),
+        ),
+    ] {
+        assert!(
+            matches!(count_plan(&plan), ExecCountPlan::InputRows { .. }),
+            "{:?}",
+            plan.steps()
+        );
+        assert_untouched(hybrid_step(&plan).1.plan(), 5, 5);
+    }
+}
+
+#[test]
+fn invalid_within_steps_fail_planning_with_the_arm_or_fusion_code() {
+    use helix_ast::error_code::QueryErrorCode as Code;
+
+    let plan = |traversal: Traversal<OnNodes>| {
+        let batch = read_batch()
+            .var_as("result", traversal)
+            .returning(["result"]);
+        crate::planning::plan_read_batch(&batch, &ctx(hybrid_indexes()))
+            .expect_err("invalid hybrid search must not plan")
+    };
+    let within = |label: &str, vector, text, limit, tenant: Option<&str>| {
+        g().n_with_label(label).hybrid_search(
+            label,
+            vector,
+            text,
+            limit,
+            RrfK::DEFAULT,
+            tenant.map(PropertyInput::from),
+        )
+    };
+    assert_eq!(
+        plan(within("Doc", vector(5), text(5), 11, None)),
+        PlannerError::InvalidHybridSearch(ir::HybridSearchPlanError::LimitExceedsArms {
+            limit: 11,
+            arms: 10,
+        })
+    );
+    for (error, code) in [
+        (
+            plan(within("Doc", vector(801), text(5), 5, None)),
+            Code::InvalidSearchResultCount,
+        ),
+        (
+            plan(within("Doc", vector(5), text(0), 5, None)),
+            Code::InvalidSearchResultCount,
+        ),
+        (
+            plan(within("Mixed", vector(5), text(5), 5, Some("acme"))),
+            Code::InvalidSearchTenant,
+        ),
+        (
+            plan(within("Doc", vector(5), text(5), 5, Some("acme"))),
+            Code::InvalidSearchTenant,
+        ),
+        (
+            plan(within("Missing", vector(5), text(5), 5, None)),
+            Code::IndexNotFound,
+        ),
+    ] {
+        assert_eq!(error.error_code(), code, "{error:?}");
+    }
+
+    let edge_error = crate::planning::plan_read_batch(
+        &read_batch()
+            .var_as("result", mentions_within(5, 11))
+            .returning(["result"]),
+        &ctx(hybrid_indexes()),
+    )
+    .expect_err("an edge limit past its arms must not plan");
+    assert_eq!(edge_error.error_code(), Code::InvalidSearchResultCount);
+}
+
+#[test]
+fn within_parameter_counts_stay_expressions() {
+    let plan = plan_of(docs_within(Expr::param("k"), Expr::param("limit")).skip(5000usize));
+    let (step, within) = hybrid_step(&plan);
+    assert_eq!(within.plan().hard_upper_bound(), None);
+    assert!(within
+        .plan()
+        .arms()
+        .iter()
+        .all(|arm| matches!(arm.k(), SearchLimitPlan::Expr(_))));
+    // No hard bound, so the window stays and the step validates its
+    // parameters at run time.
+    assert!(
+        downstream_of(&plan, step.id)
+            .iter()
+            .any(|consumer| ExecOpFamily::Skip.matches(&consumer.op)),
+        "{:?}",
+        plan.steps()
+    );
 }

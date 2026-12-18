@@ -6842,6 +6842,7 @@ async fn ordered_multi_range_intersections_match_explicit_sort_prefixes() {
                 | exec::ExecOp::Expand { .. }
                 | exec::ExecOp::VectorSearch { .. }
                 | exec::ExecOp::TextSearch { .. }
+                | exec::ExecOp::HybridSearch { .. }
                 | exec::ExecOp::Filter { .. }
                 | exec::ExecOp::IndexMembership { .. }
                 | exec::ExecOp::Grep { .. }

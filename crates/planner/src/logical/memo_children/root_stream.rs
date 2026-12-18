@@ -23,7 +23,7 @@ pub(super) fn project_children(project: &StreamProject) -> Vec<LogicalExpr> {
 /// a separately selected child root; every other access stays parent-local.
 pub(super) fn cardinality_children(cardinality: &StreamCardinality) -> Vec<LogicalExpr> {
     match cardinality.input() {
-        RootStream::Access(access) if access.access().reads_hybrid_search() => {
+        RootStream::Access(access) if access.reads_hybrid_search() => {
             vec![match access.clone() {
                 AccessStream::Path(path) => LogicalExpr::AccessPath(path),
                 AccessStream::Filter(filter) => LogicalExpr::AccessFilter(filter),

@@ -158,6 +158,58 @@ pub(super) fn pipeline_op_from_ast<'a>(
                 },
             ))
         }
+        AstNode::HybridSearchNodesWithin {
+            input,
+            label,
+            tenant_value,
+            vector,
+            text,
+            rrf_k,
+            limit,
+        } => NativePipelineOpMatch::Op(NativePipelineOp::new(
+            input,
+            logical::StreamPipelineOp::HybridSearch {
+                plan: Box::new(ir::RestrictedHybridSearchPlan::Nodes(
+                    planning::search::node_hybrid_search(
+                        &ctx.indexes,
+                        planning::search::HybridSearchAst {
+                            label,
+                            tenant_value: tenant_value.as_ref(),
+                            vector,
+                            text,
+                            rrf_k: *rrf_k,
+                            limit,
+                        },
+                    )?,
+                )),
+            },
+        )),
+        AstNode::HybridSearchEdgesWithin {
+            input,
+            label,
+            tenant_value,
+            vector,
+            text,
+            rrf_k,
+            limit,
+        } => NativePipelineOpMatch::Op(NativePipelineOp::new(
+            input,
+            logical::StreamPipelineOp::HybridSearch {
+                plan: Box::new(ir::RestrictedHybridSearchPlan::Edges(
+                    planning::search::edge_hybrid_search(
+                        &ctx.indexes,
+                        planning::search::HybridSearchAst {
+                            label,
+                            tenant_value: tenant_value.as_ref(),
+                            vector,
+                            text,
+                            rrf_k: *rrf_k,
+                            limit,
+                        },
+                    )?,
+                )),
+            },
+        )),
         _ => NativePipelineOpMatch::NotThisFamily,
     })
 }

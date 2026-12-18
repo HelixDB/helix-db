@@ -24,20 +24,29 @@
 //! - **Annotations.** Every row carries `$rrf_score`, plus `$distance` when the
 //!   vector arm found it and `$score` when the text arm found it. Stale
 //!   upstream values of the three are removed first.
+//!
+//! The source form ranks the whole index and drops hits whose record no
+//! longer exists before ranking. The prefiltered form ranks only the input's
+//! elements and keeps the first input row of each (its bindings, path and
+//! sack); its candidates are current upstream rows, so it needs no existence
+//! recheck. An empty input returns no rows without evaluating any parameter,
+//! like the single prefiltered searches.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use helix_planner::{ir, properties};
 
 use super::super::{ElementRef, ExecutionContext, ExecutionRow, ExecutionValue};
-use super::rank_fusion;
-use super::search::SearchReadLimit;
+use super::search::{RestrictedTextSearchRead, RestrictedVectorSearchRead, SearchReadLimit};
+use super::{rank_fusion, restricted_text};
 use crate::config::{TextElementType, VectorElementType};
 use crate::encoding::keys;
 use crate::encoding::property::property_value::PropertyValue as DbPropertyValue;
 use crate::error::{HelixDbError, Result};
-use crate::search::vector::{DistanceOutputVersion, VectorEntityId};
+use crate::search::text::{RestrictedTextCandidates, RestrictedTextCandidatesBuilder};
+use crate::search::vector::{DistanceOutputVersion, RestrictedVectorCandidates, VectorEntityId};
 
 /// One arm's final hits, best first, with the annotation each hit carries.
 struct ArmHits {
@@ -45,6 +54,18 @@ struct ArmHits {
     annotation: &'static str,
     /// Entity IDs with their annotation value.
     hits: Vec<(u64, f64)>,
+}
+
+/// What each arm ranks.
+#[derive(Clone, Copy)]
+enum ArmScope<'a> {
+    /// The whole index.
+    Index,
+    /// Only these exact candidates, the same IDs for both arms.
+    Candidates {
+        vector: &'a RestrictedVectorCandidates,
+        text: &'a Arc<RestrictedTextCandidates>,
+    },
 }
 
 /// A hybrid search's runtime bounds, each evaluated once.
@@ -72,8 +93,14 @@ impl ExecutionContext<'_> {
         let [vector, text] = plan.arms();
         let [vector_k, text_k] = &bounds.arm_ks;
         let (vector, text) = futures::join!(
-            Box::pin(self.hybrid_arm_hits(element, plan.label(), vector, vector_k)),
-            Box::pin(self.hybrid_arm_hits(element, plan.label(), text, text_k)),
+            Box::pin(self.hybrid_arm_hits(
+                element,
+                plan.label(),
+                vector,
+                vector_k,
+                ArmScope::Index
+            )),
+            Box::pin(self.hybrid_arm_hits(element, plan.label(), text, text_k, ArmScope::Index)),
         );
         let mut arms = [vector?, text?];
 
@@ -119,6 +146,75 @@ impl ExecutionContext<'_> {
         ))
     }
 
+    /// Run a hybrid search over the exact input stream.
+    ///
+    /// Both arms rank only the input's elements, with their own `k`; the
+    /// fused list is truncated to `limit`. Each output row is the first input
+    /// row of its element, re-annotated. Input rows of the other element kind
+    /// fail with [`HelixDbError::Query`].
+    pub(in crate::execution::interpreter) async fn restricted_hybrid_search(
+        &self,
+        input: ExecutionValue,
+        plan: &ir::RestrictedHybridSearchPlan,
+    ) -> Result<ExecutionValue> {
+        let ExecutionValue::Stream(rows) = input else {
+            return Err(HelixDbError::Query(
+                "hybrid_search expected an element stream input".to_string(),
+            ));
+        };
+        if rows.is_empty() {
+            return Ok(ExecutionValue::Stream(Vec::new()));
+        }
+        let (element, text_element) = match plan {
+            ir::RestrictedHybridSearchPlan::Nodes(_) => {
+                (properties::ElementKind::Node, TextElementType::Node)
+            }
+            ir::RestrictedHybridSearchPlan::Edges(_) => {
+                (properties::ElementKind::Edge, TextElementType::Edge)
+            }
+        };
+        let plan = plan.plan();
+        let restricted_text::RestrictedTextRows {
+            mut rows_by_id,
+            candidates,
+        } = restricted_text::unique_restricted_rows(
+            rows,
+            text_element,
+            RestrictedTextCandidatesBuilder::new(),
+            "hybrid_search",
+        )?;
+        let vector_candidates = RestrictedVectorCandidates::from_ids(rows_by_id.keys().copied())?;
+        let text_candidates = Arc::new(candidates);
+        let scope = ArmScope::Candidates {
+            vector: &vector_candidates,
+            text: &text_candidates,
+        };
+
+        let bounds = self.hybrid_search_bounds(plan).await?;
+        let [vector, text] = plan.arms();
+        let [vector_k, text_k] = &bounds.arm_ks;
+        let (vector, text) = futures::join!(
+            Box::pin(self.hybrid_arm_hits(element, plan.label(), vector, vector_k, scope)),
+            Box::pin(self.hybrid_arm_hits(element, plan.label(), text, text_k, scope)),
+        );
+        let arms = [vector?, text?];
+
+        fuse(&arms, plan.rrf_k(), bounds.limit)?
+            .into_iter()
+            .map(|hit| {
+                let Some(mut row) = rows_by_id.remove(&hit.id) else {
+                    return Err(HelixDbError::InvariantViolation(format!(
+                        "restricted hybrid search returned entity {} outside its candidates",
+                        hit.id
+                    )));
+                };
+                annotate(&mut row, &hit, &arms);
+                Ok(row)
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(ExecutionValue::Stream)
+    }
+
     /// Evaluate each arm `k` and the fused `limit` once, in arm order then the
     /// limit, so the first invalid value is reported.
     async fn hybrid_search_bounds(
@@ -157,13 +253,14 @@ impl ExecutionContext<'_> {
         Ok(NonZeroUsize::new(k).expect("search limits are positive"))
     }
 
-    /// Run one arm over the whole index with no downstream demand.
+    /// Run one arm over `scope` with no downstream demand.
     async fn hybrid_arm_hits(
         &self,
         element: properties::ElementKind,
         label: &ir::NonEmptyString,
         arm: ir::RankArmRef<'_>,
         k: &ir::SearchLimitPlan,
+        scope: ArmScope<'_>,
     ) -> Result<ArmHits> {
         match arm {
             ir::RankArmRef::Vector(arm) => {
@@ -171,16 +268,31 @@ impl ExecutionContext<'_> {
                     properties::ElementKind::Node => VectorElementType::Node,
                     properties::ElementKind::Edge => VectorElementType::Edge,
                 };
-                let results = self
-                    .vector_search_results(
-                        element_type,
-                        label,
-                        &arm.property,
-                        &arm.index,
-                        &arm.query_vector,
-                        SearchReadLimit::new(k, None),
-                    )
-                    .await?;
+                let limit = SearchReadLimit::new(k, None);
+                let results = match scope {
+                    ArmScope::Index => {
+                        self.vector_search_results(
+                            element_type,
+                            label,
+                            &arm.property,
+                            &arm.index,
+                            &arm.query_vector,
+                            limit,
+                        )
+                        .await?
+                    }
+                    ArmScope::Candidates { vector, .. } => {
+                        self.restricted_vector_search_results(
+                            element_type,
+                            label,
+                            &arm.property,
+                            &arm.index,
+                            &arm.query_vector,
+                            RestrictedVectorSearchRead::new(limit, vector),
+                        )
+                        .await?
+                    }
+                };
                 let hits = results
                     .into_iter()
                     .map(|result| {
@@ -209,19 +321,34 @@ impl ExecutionContext<'_> {
                     properties::ElementKind::Node => TextElementType::Node,
                     properties::ElementKind::Edge => TextElementType::Edge,
                 };
-                let hits = self
-                    .text_search_hits(
-                        element_type,
-                        label,
-                        &arm.property,
-                        &arm.index,
-                        &arm.query_text,
-                        SearchReadLimit::new(k, None),
-                    )
-                    .await?
-                    .into_iter()
-                    .map(|hit| (hit.entity_id, f64::from(hit.score)))
-                    .collect();
+                let limit = SearchReadLimit::new(k, None);
+                let hits = match scope {
+                    ArmScope::Index => {
+                        self.text_search_hits(
+                            element_type,
+                            label,
+                            &arm.property,
+                            &arm.index,
+                            &arm.query_text,
+                            limit,
+                        )
+                        .await?
+                    }
+                    ArmScope::Candidates { text, .. } => {
+                        self.restricted_text_search_hits(
+                            element_type,
+                            label,
+                            &arm.property,
+                            &arm.index,
+                            &arm.query_text,
+                            RestrictedTextSearchRead::new(limit, Arc::clone(text)),
+                        )
+                        .await?
+                    }
+                }
+                .into_iter()
+                .map(|hit| (hit.entity_id, f64::from(hit.score)))
+                .collect();
                 Ok(ArmHits {
                     annotation: "$score",
                     hits,

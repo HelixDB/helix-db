@@ -184,6 +184,7 @@ impl<'a> Analyzer<'a> {
             | exec::ExecOp::Grep { .. }
             | exec::ExecOp::VectorSearch { .. }
             | exec::ExecOp::TextSearch { .. }
+            | exec::ExecOp::HybridSearch { .. }
             | exec::ExecOp::Project { .. }
             | exec::ExecOp::Aggregate { .. }
             | exec::ExecOp::Variable { .. }
@@ -838,6 +839,7 @@ fn traversal_depth_for_op(op: &exec::ExecOp, parent_depth: usize) -> usize {
         | exec::ExecOp::Count { .. }
         | exec::ExecOp::VectorSearch { .. }
         | exec::ExecOp::TextSearch { .. }
+        | exec::ExecOp::HybridSearch { .. }
         | exec::ExecOp::Limit { .. }
         | exec::ExecOp::Skip { .. }
         | exec::ExecOp::Range { .. }
@@ -1030,6 +1032,7 @@ impl<'s> StepLineages<'s> {
             | exec::ExecOp::Grep { .. }
             | exec::ExecOp::VectorSearch { .. }
             | exec::ExecOp::TextSearch { .. }
+            | exec::ExecOp::HybridSearch { .. }
             | exec::ExecOp::Limit { .. }
             | exec::ExecOp::Skip { .. }
             | exec::ExecOp::Range { .. }
@@ -1074,6 +1077,7 @@ fn unbounded_scan_scope(op: &exec::ExecOp) -> Option<AccessScope> {
         | exec::ExecOp::Count { .. }
         | exec::ExecOp::VectorSearch { .. }
         | exec::ExecOp::TextSearch { .. }
+        | exec::ExecOp::HybridSearch { .. }
         | exec::ExecOp::Filter { .. }
         | exec::ExecOp::IndexMembership { .. }
         | exec::ExecOp::Grep { .. }

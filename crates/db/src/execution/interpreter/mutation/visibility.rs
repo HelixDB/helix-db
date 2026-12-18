@@ -115,6 +115,7 @@ pub(in crate::execution::interpreter) fn required_for(
             }),
         exec::ExecOp::VectorSearch { .. }
         | exec::ExecOp::TextSearch { .. }
+        | exec::ExecOp::HybridSearch { .. }
         | exec::ExecOp::Filter { .. }
         | exec::ExecOp::Grep { .. }
         | exec::ExecOp::Limit { .. }

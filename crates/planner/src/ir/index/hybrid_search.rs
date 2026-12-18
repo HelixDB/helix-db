@@ -342,6 +342,50 @@ pub enum RestrictedHybridSearchPlan {
     Edges(HybridSearchPlan),
 }
 
+impl RestrictedHybridSearchPlan {
+    /// The fused search, whichever element kind it ranks.
+    ///
+    /// ```
+    /// use helix_ast::expr::StreamBound;
+    /// use helix_ast::hybrid::{HybridTextArm, HybridVectorArm, RrfK};
+    /// use helix_planner::catalog::{
+    ///     ElementKind, IndexCatalogSnapshot, SearchIndexKey, SearchIndexScope,
+    /// };
+    /// use helix_planner::{ir, planning};
+    ///
+    /// let indexes = IndexCatalogSnapshot::default()
+    ///     .with_vector(
+    ///         SearchIndexKey::try_new(ElementKind::Node, "Doc", "embedding").unwrap(),
+    ///         SearchIndexScope::Unscoped,
+    ///     )
+    ///     .with_text(
+    ///         SearchIndexKey::try_new(ElementKind::Node, "Doc", "body").unwrap(),
+    ///         SearchIndexScope::Unscoped,
+    ///     );
+    /// let plan = planning::search::node_hybrid_search(
+    ///     &indexes,
+    ///     planning::search::HybridSearchAst {
+    ///         label: "Doc",
+    ///         tenant_value: None,
+    ///         vector: &HybridVectorArm::new("embedding", vec![1.0, 0.0], 5),
+    ///         text: &HybridTextArm::new("body", "graph", 5),
+    ///         rrf_k: RrfK::DEFAULT,
+    ///         limit: &StreamBound::Literal(3),
+    ///     },
+    /// )
+    /// .unwrap();
+    ///
+    /// let within = ir::RestrictedHybridSearchPlan::Nodes(plan.clone());
+    /// assert_eq!(within.plan(), &plan);
+    /// assert_eq!(within.plan().hard_upper_bound(), Some(3));
+    /// ```
+    pub const fn plan(&self) -> &HybridSearchPlan {
+        match self {
+            Self::Nodes(plan) | Self::Edges(plan) => plan,
+        }
+    }
+}
+
 /// Invalid hybrid search plan.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HybridSearchPlanError {

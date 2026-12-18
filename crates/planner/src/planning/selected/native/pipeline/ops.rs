@@ -65,7 +65,9 @@ fn pipeline_op_family_from_ast<'a>(
         AstNode::VectorSearchNodesWithin { .. }
         | AstNode::VectorSearchEdgesWithin { .. }
         | AstNode::TextSearchNodesWithin { .. }
-        | AstNode::TextSearchEdgesWithin { .. } => search::pipeline_op_from_ast(ctx, root),
+        | AstNode::TextSearchEdgesWithin { .. }
+        | AstNode::HybridSearchNodesWithin { .. }
+        | AstNode::HybridSearchEdgesWithin { .. } => search::pipeline_op_from_ast(ctx, root),
         AstNode::GrepNodesWithin { .. } | AstNode::GrepEdgesWithin { .. } => {
             grep::pipeline_op_from_ast(ctx, root)
         }
