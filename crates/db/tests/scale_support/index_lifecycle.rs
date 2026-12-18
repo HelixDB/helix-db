@@ -45,6 +45,17 @@ const TRAVERSAL_ENTITY_COUNT: usize = 50_000;
 const TRAVERSAL_PREFILTER_COUNT: usize = 1_000;
 const TRAVERSAL_1M_ENTITY_COUNT: usize = 1_000_000;
 const SEED_BATCH_ROWS: usize = 512;
+/// Queries the vector contract compares with an exact scan.
+const VECTOR_RECALL_QUERIES: usize = 100;
+/// Neighbors each vector contract query asks for.
+const VECTOR_RECALL_K: usize = 10;
+/// Lowest mean recall@10 the 8k vector contract accepts (measured 0.819 on
+/// 2026-12-18). Uniform random 128D vectors have no structure for the graph
+/// to follow, so recall here is far below that of real embeddings.
+const VECTOR_RECALL_FLOOR_8K: f64 = 0.75;
+/// Lowest mean recall@10 the 100k vector contract accepts (measured 0.246 on
+/// 2026-12-18); see [`VECTOR_RECALL_FLOOR_8K`].
+const VECTOR_RECALL_FLOOR_100K: f64 = 0.20;
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 const TRAVERSAL_OPERATION_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 const TRAVERSAL_1M_OPERATION_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -165,8 +176,8 @@ fn equality_search_plan(
     )
 }
 
-/// Builds one top-one 128D vector lookup followed by an ID projection.
-fn vector_search_plan(query: Vec<f32>) -> exec::ExecutablePlan {
+/// Builds one top-`k` 128D vector lookup followed by an ID projection.
+fn vector_search_plan(query: Vec<f32>, k: NonZeroUsize) -> exec::ExecutablePlan {
     let access_id = exec::ExecStepId::new(1).expect("scale access id is positive");
     executable(
         ir::PlanKind::Read,
@@ -191,7 +202,7 @@ fn vector_search_plan(query: Vec<f32>) -> exec::ExecutablePlan {
                                 ir::SearchVector::new(query)
                                     .expect("scale query vector is non-empty and finite"),
                             ),
-                            k: ir::SearchLimitPlan::Literal(NonZeroUsize::MIN),
+                            k: ir::SearchLimitPlan::Literal(k),
                         },
                     )),
                 },
@@ -982,6 +993,36 @@ async fn assert_no_lifecycle_residue(db: &HelixDB, scopes: &[DataScope]) {
     }
 }
 
+/// Counts the rows of `scope` in every physical vector storage lane.
+///
+/// The fixture holds no secondary index, so the core lane's overlap with
+/// legacy secondary rows cannot add to the count.
+async fn vector_lane_rows(db: &HelixDB, scope: DataScope) -> usize {
+    let crate::HelixStorage::Writer(writer) = db.storage() else {
+        panic!("scale residue checks require writer storage");
+    };
+    let mut count = 0;
+    for lane in index_keys::indexes::vector::VectorStorageLane::ALL {
+        let mut rows = writer
+            .db()
+            .scan_prefix(
+                &DataKey::data_prefix(scope, lane.scan_prefix()),
+                (Bound::Unbounded, Bound::<bytes::Bytes>::Unbounded),
+            )
+            .await
+            .expect("vector lane remains readable");
+        while rows
+            .next()
+            .await
+            .expect("vector lane scan succeeds")
+            .is_some()
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Executes one CREATE and records its durable bounded-work counters.
 async fn build(
     db: &HelixDB,
@@ -1400,7 +1441,7 @@ pub(super) async fn run_text_drop_multi_split_smoke() {
 }
 
 /// Runs one positive 128D f32 vector lifecycle shape and brute-force oracle.
-async fn run_vector_fixture(database: &str, entity_count: NonZeroUsize) {
+async fn run_vector_fixture(database: &str, entity_count: NonZeroUsize, recall_floor: f64) {
     assert_eq!(
         VECTOR_DIMENSION, 128,
         "vector release shape must remain fixed"
@@ -1423,48 +1464,94 @@ async fn run_vector_fixture(database: &str, entity_count: NonZeroUsize) {
     )
     .await;
     reopen_process_local(&mut db, &token).await;
-    let query = vector(0);
-    let brute_force = (0..u64::try_from(entity_count.get()).expect("scale entity count fits u64"))
-        .min_by(|left, right| {
-            let left_distance = vector(*left)
-                .iter()
-                .zip(&query)
-                .map(|(candidate, query)| (candidate - query).powi(2))
-                .sum::<f32>();
-            let right_distance = vector(*right)
-                .iter()
-                .zip(&query)
-                .map(|(candidate, query)| (candidate - query).powi(2))
-                .sum::<f32>();
-            left_distance.total_cmp(&right_distance)
-        })
-        .expect("scale oracle contains entities");
-    assert_eq!(brute_force, 0);
-    assert_eq!(
-        projected_node_ids(
+    let entity_count = u64::try_from(entity_count.get()).expect("scale entity count fits u64");
+    let stored = (0..entity_count).map(vector).collect::<Vec<_>>();
+    let k = NonZeroUsize::new(VECTOR_RECALL_K).expect("recall k is positive");
+    let mut hits = 0_usize;
+    // Queries come from the same generator past the stored IDs: the same
+    // distribution, and none is a stored vector.
+    for query in (entity_count..entity_count + VECTOR_RECALL_QUERIES as u64).map(vector) {
+        let mut exact = stored
+            .iter()
+            .zip(0_u64..)
+            .map(|(candidate, entity_id)| {
+                let distance = candidate
+                    .iter()
+                    .zip(&query)
+                    .map(|(candidate, query)| (f64::from(*candidate) - f64::from(*query)).powi(2))
+                    .sum::<f64>();
+                (distance, entity_id)
+            })
+            .collect::<Vec<_>>();
+        exact.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)));
+        let exact = exact[..VECTOR_RECALL_K]
+            .iter()
+            .map(|(_, entity_id)| *entity_id)
+            .collect::<std::collections::HashSet<_>>();
+        let returned = projected_node_ids(
             db.execute(
-                &vector_search_plan(query),
+                &vector_search_plan(query, k),
                 context::ParamBindings::default(),
             )
             .await
             .expect("128D scale vector search succeeds"),
-        ),
-        vec![brute_force]
+        );
+        assert_eq!(
+            returned.len(),
+            VECTOR_RECALL_K,
+            "search returned {returned:?}"
+        );
+        hits += returned
+            .iter()
+            .filter(|entity_id| exact.contains(entity_id))
+            .count();
+    }
+    let recall = hits as f64 / (VECTOR_RECALL_QUERIES * VECTOR_RECALL_K) as f64;
+    eprintln!(
+        "index_lifecycle_scale name=vector_recall entities={entity_count} queries={VECTOR_RECALL_QUERIES} recall_at_{VECTOR_RECALL_K}={recall:.4}"
+    );
+    assert!(
+        recall >= recall_floor,
+        "recall@{VECTOR_RECALL_K} {recall:.4} over {entity_count} vectors is below {recall_floor}"
     );
 
+    let lanes_before_drop = vector_lane_rows(&db, DataScope::LegacyUnscoped).await;
+    assert!(
+        lanes_before_drop > 0,
+        "the residue check must see the active index's vector rows"
+    );
     drop_index(
         &db,
         DataScope::LegacyUnscoped,
         ir::IndexDdlDropSpec::NodeVector { key: property_key },
     )
     .await;
-    assert!(db
+    let error = db
         .execute(
-            &vector_search_plan(vector(0)),
+            &vector_search_plan(vector(0), k),
             context::ParamBindings::default(),
         )
         .await
-        .is_err());
+        .expect_err("a dropped index refuses searches");
+    assert_eq!(
+        error.index_error_code(),
+        Some("index_not_found"),
+        "search after DROP returned {error:?}"
+    );
+    crate::index_lifecycle::dropped::reclaim_fixture(&db).await;
+    // The writer stops reading the discarded rows at its next manifest poll.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let left = vector_lane_rows(&db, DataScope::LegacyUnscoped).await;
+        if left == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "DROP and compaction left {left} of {lanes_before_drop} vector rows behind"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_no_lifecycle_residue(&db, &[DataScope::LegacyUnscoped]).await;
     db.close()
         .await
@@ -1480,6 +1567,7 @@ pub(super) async fn run_vector() {
     run_vector_fixture(
         "index-lifecycle-production-vector-scale",
         NonZeroUsize::new(ENTITY_COUNT).expect("release entity count is positive"),
+        VECTOR_RECALL_FLOOR_100K,
     )
     .await;
 }
@@ -1493,6 +1581,7 @@ pub(super) async fn run_vector_ci() {
     run_vector_fixture(
         "index-lifecycle-production-vector-ci",
         NonZeroUsize::new(CI_VECTOR_ENTITY_COUNT).expect("CI entity count is positive"),
+        VECTOR_RECALL_FLOOR_8K,
     )
     .await;
 }
