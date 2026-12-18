@@ -367,6 +367,13 @@ impl<'a> Analyzer<'a> {
                             .text_searches
                             .saturating_add(1);
                     }
+                    // One vector and one text search, so diagnostics and
+                    // telemetry keep their shape.
+                    exec::ExecNodeAccessPlan::HybridSearch { .. } => {
+                        let accesses = &mut self.statistics.node_accesses;
+                        accesses.vector_searches = accesses.vector_searches.saturating_add(1);
+                        accesses.text_searches = accesses.text_searches.saturating_add(1);
+                    }
                     exec::ExecNodeAccessPlan::Empty
                     | exec::ExecNodeAccessPlan::FromParam { .. }
                     | exec::ExecNodeAccessPlan::FromVar { .. } => {}
@@ -449,6 +456,13 @@ impl<'a> Analyzer<'a> {
                             .edge_accesses
                             .text_searches
                             .saturating_add(1);
+                    }
+                    // One vector and one text search, so diagnostics and
+                    // telemetry keep their shape.
+                    exec::ExecEdgeAccessPlan::HybridSearch { .. } => {
+                        let accesses = &mut self.statistics.edge_accesses;
+                        accesses.vector_searches = accesses.vector_searches.saturating_add(1);
+                        accesses.text_searches = accesses.text_searches.saturating_add(1);
                     }
                     exec::ExecEdgeAccessPlan::Empty
                     | exec::ExecEdgeAccessPlan::FromParam { .. }
@@ -1119,7 +1133,8 @@ fn unbounded_access_scope(access: &exec::ExecAccessPlan) -> Option<AccessScope> 
             | exec::ExecNodeAccessPlan::SecondarySet { .. }
             | exec::ExecNodeAccessPlan::Substring { .. }
             | exec::ExecNodeAccessPlan::VectorSearch { .. }
-            | exec::ExecNodeAccessPlan::TextSearch { .. },
+            | exec::ExecNodeAccessPlan::TextSearch { .. }
+            | exec::ExecNodeAccessPlan::HybridSearch { .. },
         )
         | exec::ExecAccessPlan::Edge(
             exec::ExecEdgeAccessPlan::Empty
@@ -1134,7 +1149,8 @@ fn unbounded_access_scope(access: &exec::ExecAccessPlan) -> Option<AccessScope> 
             | exec::ExecEdgeAccessPlan::SecondarySet { .. }
             | exec::ExecEdgeAccessPlan::Substring { .. }
             | exec::ExecEdgeAccessPlan::VectorSearch { .. }
-            | exec::ExecEdgeAccessPlan::TextSearch { .. },
+            | exec::ExecEdgeAccessPlan::TextSearch { .. }
+            | exec::ExecEdgeAccessPlan::HybridSearch { .. },
         )
         | exec::ExecAccessPlan::Limited(_) => None,
     }
@@ -1196,14 +1212,16 @@ fn scope_for_access(access: &exec::ExecAccessPlan) -> Option<AccessScope> {
             | exec::ExecNodeAccessPlan::FromParam { .. }
             | exec::ExecNodeAccessPlan::FromVar { .. }
             | exec::ExecNodeAccessPlan::VectorSearch { .. }
-            | exec::ExecNodeAccessPlan::TextSearch { .. },
+            | exec::ExecNodeAccessPlan::TextSearch { .. }
+            | exec::ExecNodeAccessPlan::HybridSearch { .. },
         )
         | exec::ExecAccessPlan::Edge(
             exec::ExecEdgeAccessPlan::Empty
             | exec::ExecEdgeAccessPlan::FromParam { .. }
             | exec::ExecEdgeAccessPlan::FromVar { .. }
             | exec::ExecEdgeAccessPlan::VectorSearch { .. }
-            | exec::ExecEdgeAccessPlan::TextSearch { .. },
+            | exec::ExecEdgeAccessPlan::TextSearch { .. }
+            | exec::ExecEdgeAccessPlan::HybridSearch { .. },
         ) => None,
     }
 }
@@ -1237,7 +1255,8 @@ fn node_access_label(access: &exec::ExecAccessPlan) -> Option<&ir::NonEmptyStrin
         | exec::ExecNodeAccessPlan::FromVar { .. }
         | exec::ExecNodeAccessPlan::AllScan
         | exec::ExecNodeAccessPlan::VectorSearch { .. }
-        | exec::ExecNodeAccessPlan::TextSearch { .. } => None,
+        | exec::ExecNodeAccessPlan::TextSearch { .. }
+        | exec::ExecNodeAccessPlan::HybridSearch { .. } => None,
     }
 }
 
@@ -1270,7 +1289,8 @@ fn edge_access_label(access: &exec::ExecAccessPlan) -> Option<&ir::NonEmptyStrin
         | exec::ExecEdgeAccessPlan::FromVar { .. }
         | exec::ExecEdgeAccessPlan::AllScan
         | exec::ExecEdgeAccessPlan::VectorSearch { .. }
-        | exec::ExecEdgeAccessPlan::TextSearch { .. } => None,
+        | exec::ExecEdgeAccessPlan::TextSearch { .. }
+        | exec::ExecEdgeAccessPlan::HybridSearch { .. } => None,
     }
 }
 

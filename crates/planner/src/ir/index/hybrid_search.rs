@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{catalog, ir};
 
+/// Row annotation holding a hybrid search row's fused score.
+pub const RRF_SCORE_PROPERTY: &str = "$rrf_score";
+
 /// The vector arm of a hybrid search.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HybridVectorArmPlan {
@@ -50,6 +53,33 @@ pub enum RankArmRef<'a> {
     Vector(&'a HybridVectorArmPlan),
     /// The BM25 arm.
     Text(&'a HybridTextArmPlan),
+}
+
+impl<'a> RankArmRef<'a> {
+    /// The arm's search index kind.
+    pub const fn kind(self) -> catalog::SearchIndexKind {
+        match self {
+            Self::Vector(_) => catalog::SearchIndexKind::Vector,
+            Self::Text(_) => catalog::SearchIndexKind::Text,
+        }
+    }
+
+    /// How many results the arm ranks.
+    pub const fn k(self) -> &'a ir::SearchLimitPlan {
+        match self {
+            Self::Vector(arm) => &arm.k,
+            Self::Text(arm) => &arm.k,
+        }
+    }
+
+    /// Most results the arm can return: its literal `k`, or
+    /// [`ir::MAX_SEARCH_RESULT_COUNT`] for an expression `k`.
+    pub const fn result_ceiling(self) -> usize {
+        match self.k() {
+            ir::SearchLimitPlan::Literal(k) => k.get(),
+            ir::SearchLimitPlan::Expr(_) => ir::MAX_SEARCH_RESULT_COUNT,
+        }
+    }
 }
 
 /// Reciprocal rank fusion of exactly one vector and one BM25 search over one
@@ -204,7 +234,8 @@ impl HybridSearchPlan {
                 text: Box::new(text.index.tenant),
             });
         }
-        let arms = arm_ceiling(&vector.k) + arm_ceiling(&text.k);
+        let arms =
+            RankArmRef::Vector(&vector).result_ceiling() + RankArmRef::Text(&text).result_ceiling();
         match &limit {
             ir::SearchLimitPlan::Literal(limit) if limit.get() > arms => {
                 return Err(HybridSearchPlanError::LimitExceedsArms {
@@ -247,6 +278,25 @@ impl HybridSearchPlan {
         ]
     }
 
+    /// The order hybrid rows are delivered in: `$rrf_score` descending, then
+    /// `$id` ascending.
+    ///
+    /// ```
+    /// use helix_ast::traversal::Order;
+    /// use helix_planner::ir::{HybridSearchPlan, OrderKey, RRF_SCORE_PROPERTY};
+    ///
+    /// let order = HybridSearchPlan::output_order();
+    /// assert_eq!(order.as_ref()[0].property.as_ref(), RRF_SCORE_PROPERTY);
+    /// assert_eq!(order.as_ref()[0].order, Order::Desc);
+    /// assert_eq!(order.as_ref()[1], OrderKey::element_id_ascending());
+    /// ```
+    pub fn output_order() -> ir::OrderKeys {
+        ir::OrderKeys::with_ascending_id_ties(ir::OrderKey {
+            property: ir::NonEmptyString::from_static(RRF_SCORE_PROPERTY),
+            order: helix_ast::traversal::Order::Desc,
+        })
+    }
+
     /// `min(limit, k_vector + k_text)` when all three are literals, else
     /// `None`.
     ///
@@ -273,16 +323,12 @@ impl HybridSearchPlan {
             ir::SearchLimitPlan::Literal(limit) => limit.get(),
             ir::SearchLimitPlan::Expr(_) => 2 * ir::MAX_SEARCH_RESULT_COUNT,
         };
-        limit.min(arm_ceiling(&self.vector.k) + arm_ceiling(&self.text.k))
-    }
-}
-
-/// Most results an arm can return: its literal `k`, or the search ceiling for
-/// an expression.
-fn arm_ceiling(k: &ir::SearchLimitPlan) -> usize {
-    match k {
-        ir::SearchLimitPlan::Literal(k) => k.get(),
-        ir::SearchLimitPlan::Expr(_) => ir::MAX_SEARCH_RESULT_COUNT,
+        limit.min(
+            self.arms()
+                .into_iter()
+                .map(RankArmRef::result_ceiling)
+                .sum(),
+        )
     }
 }
 
@@ -375,6 +421,22 @@ impl std::fmt::Display for HybridSearchPlanError {
 }
 
 #[cfg(test)]
+impl HybridSearchPlan {
+    /// An unscoped plan over `Doc` `embedding` and `body` with these counts.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the counts are invalid.
+    pub(crate) fn doc_for_tests(
+        vector_k: ir::SearchLimitPlan,
+        text_k: ir::SearchLimitPlan,
+        limit: ir::SearchLimitPlan,
+    ) -> Self {
+        tests::plan(vector_k, text_k, limit).expect("valid hybrid test plan")
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
 
@@ -432,7 +494,7 @@ mod tests {
         }
     }
 
-    fn plan(
+    pub(super) fn plan(
         vector_k: ir::SearchLimitPlan,
         text_k: ir::SearchLimitPlan,
         limit: ir::SearchLimitPlan,
@@ -465,6 +527,22 @@ mod tests {
         };
         assert_eq!(first, &vector(count(3), ir::SearchTenantPlan::Unscoped));
         assert_eq!(second, &text(count(4), ir::SearchTenantPlan::Unscoped));
+    }
+
+    #[test]
+    fn arm_refs_expose_kind_count_and_result_ceiling() {
+        let plan = plan(count(3), param("k"), count(5)).unwrap();
+        let [vector, text] = plan.arms();
+        assert_eq!(vector.kind(), catalog::SearchIndexKind::Vector);
+        assert_eq!(text.kind(), catalog::SearchIndexKind::Text);
+        assert_eq!(vector.k(), &count(3));
+        assert_eq!(text.k(), &param("k"));
+        assert_eq!(vector.result_ceiling(), 3);
+        assert_eq!(text.result_ceiling(), ir::MAX_SEARCH_RESULT_COUNT);
+        assert_eq!(
+            HybridSearchPlan::doc_for_tests(count(3), param("k"), count(5)),
+            plan
+        );
     }
 
     #[test]

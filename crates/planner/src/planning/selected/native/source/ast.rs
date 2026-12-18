@@ -48,6 +48,10 @@ pub(in crate::planning::selected::native) enum NativeSourceAst<'a> {
         query_text: &'a PropertyInput,
         k: &'a StreamBound,
     },
+    /// Node hybrid-search source.
+    NodeHybridSearch(crate::planning::search::HybridSearchAst<'a>),
+    /// Edge hybrid-search source.
+    EdgeHybridSearch(crate::planning::search::HybridSearchAst<'a>),
 }
 
 /// Native source AST recognition result.
@@ -125,6 +129,40 @@ impl<'a> NativeSourceAst<'a> {
                 query_text,
                 k,
             }),
+            AstNode::HybridSearchNodes {
+                label,
+                tenant_value,
+                vector,
+                text,
+                rrf_k,
+                limit,
+            } => NativeSourceAstMatch::Source(Self::NodeHybridSearch(
+                crate::planning::search::HybridSearchAst {
+                    label,
+                    tenant_value: tenant_value.as_ref(),
+                    vector,
+                    text,
+                    rrf_k: *rrf_k,
+                    limit,
+                },
+            )),
+            AstNode::HybridSearchEdges {
+                label,
+                tenant_value,
+                vector,
+                text,
+                rrf_k,
+                limit,
+            } => NativeSourceAstMatch::Source(Self::EdgeHybridSearch(
+                crate::planning::search::HybridSearchAst {
+                    label,
+                    tenant_value: tenant_value.as_ref(),
+                    vector,
+                    text,
+                    rrf_k: *rrf_k,
+                    limit,
+                },
+            )),
             _ => NativeSourceAstMatch::NotSource,
         }
     }

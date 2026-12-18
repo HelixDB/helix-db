@@ -205,13 +205,6 @@ impl RowVirtualProperties {
 
     /// Removes one runtime-only property, so a step that recomputes an
     /// annotation cannot leave a stale upstream value behind.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the hybrid search executor calls it from the next layer"
-        )
-    )]
     pub(super) fn remove(&mut self, name: &ir::NonEmptyString) {
         self.values.remove(name);
     }

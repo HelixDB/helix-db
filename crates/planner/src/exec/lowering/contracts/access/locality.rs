@@ -15,6 +15,7 @@ pub(super) fn access_key_locality_from_node_access(
         | ir::NodeAccessPlan::AllScan
         | ir::NodeAccessPlan::VectorSearch { .. }
         | ir::NodeAccessPlan::TextSearch { .. }
+        | ir::NodeAccessPlan::HybridSearch { .. }
         | ir::NodeAccessPlan::PointIds { .. }
         | ir::NodeAccessPlan::Intersect(_)
         | ir::NodeAccessPlan::Union(_)
@@ -37,6 +38,7 @@ pub(super) fn access_key_locality_from_edge_access(
         | ir::EdgeAccessPlan::AllScan
         | ir::EdgeAccessPlan::VectorSearch { .. }
         | ir::EdgeAccessPlan::TextSearch { .. }
+        | ir::EdgeAccessPlan::HybridSearch { .. }
         | ir::EdgeAccessPlan::PointIds { .. }
         | ir::EdgeAccessPlan::Intersect(_)
         | ir::EdgeAccessPlan::Union(_)

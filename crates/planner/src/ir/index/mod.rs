@@ -18,7 +18,7 @@ pub use equality::{
 };
 pub use hybrid_search::{
     HybridSearchPlan, HybridSearchPlanError, HybridTextArmPlan, HybridVectorArmPlan, RankArmRef,
-    RestrictedHybridSearchPlan,
+    RestrictedHybridSearchPlan, RRF_SCORE_PROPERTY,
 };
 pub use range::{
     BoundInclusivity, IndexBetweenRange, IndexBound, IndexRange, RangeIndexF32, RangeIndexF64,

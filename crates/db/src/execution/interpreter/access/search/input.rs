@@ -49,7 +49,7 @@ impl<'db> ExecutionContext<'db> {
         }
     }
 
-    pub(in crate::execution::interpreter::access::search) async fn search_limit(
+    pub(in crate::execution::interpreter::access) async fn search_limit(
         &self,
         limit: &ir::SearchLimitPlan,
     ) -> Result<usize> {

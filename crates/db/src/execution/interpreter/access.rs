@@ -3,18 +3,12 @@ mod edge_candidates;
 pub(super) mod expand;
 pub(in crate::execution::interpreter) use edge_candidates::Cursor as EdgeCursor;
 pub(in crate::execution::interpreter) use edge_candidates::IdBatch as EdgeIdBatch;
+mod hybrid_search;
 mod indexes;
 pub(super) mod kv;
 mod membership;
 mod params;
 mod range;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the hybrid search executor calls it from the next layer"
-    )
-)]
 mod rank_fusion;
 mod restricted_text;
 mod restricted_vector;

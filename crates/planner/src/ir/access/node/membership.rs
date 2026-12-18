@@ -340,6 +340,7 @@ fn unservable_leaf(plan: &NodeAccessPlan) -> Option<NodeIndexMembershipError> {
         | NodeAccessPlan::EqualityIndex { .. }
         | NodeAccessPlan::VectorSearch { .. }
         | NodeAccessPlan::TextSearch { .. }
+        | NodeAccessPlan::HybridSearch { .. }
         | NodeAccessPlan::ScanThenFilter { .. }
         | NodeAccessPlan::SubstringFilter(_)
         | NodeAccessPlan::BranchResidualUnion(_) => None,

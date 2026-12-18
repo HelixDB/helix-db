@@ -40,6 +40,7 @@ fn node_source_is_duplicate_free(source: &ir::NodeAccessPlan) -> bool {
         | ir::NodeAccessPlan::FromVar { .. }
         | ir::NodeAccessPlan::VectorSearch { .. }
         | ir::NodeAccessPlan::TextSearch { .. }
+        | ir::NodeAccessPlan::HybridSearch { .. }
         | ir::NodeAccessPlan::Union(_)
         | ir::NodeAccessPlan::ScanThenFilter { .. }
         | ir::NodeAccessPlan::SubstringFilter(_)
@@ -70,6 +71,7 @@ fn edge_source_is_duplicate_free(source: &ir::EdgeAccessPlan) -> bool {
         | ir::EdgeAccessPlan::FromVar { .. }
         | ir::EdgeAccessPlan::VectorSearch { .. }
         | ir::EdgeAccessPlan::TextSearch { .. }
+        | ir::EdgeAccessPlan::HybridSearch { .. }
         | ir::EdgeAccessPlan::Union(_)
         | ir::EdgeAccessPlan::ScanThenFilter { .. }
         | ir::EdgeAccessPlan::SubstringFilter(_)

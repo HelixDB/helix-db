@@ -241,3 +241,35 @@ pub(super) fn search_contract(
         rows,
     )
 }
+
+/// Hybrid search source: both arms read concurrently, then one sort fuses
+/// their union. Rows and cost count an expression `k` as
+/// [`ir::MAX_SEARCH_RESULT_COUNT`]; the delivered cardinality only uses the
+/// all-literal [`ir::HybridSearchPlan::hard_upper_bound`].
+pub(super) fn hybrid_search_contract(
+    element: properties::ElementKind,
+    plan: &ir::HybridSearchPlan,
+    storage: &cost::StorageCostProfile,
+) -> AccessPhysicalContract {
+    let arm_rows = plan.arms().map(ir::RankArmRef::result_ceiling);
+    let reads = arm_rows.map(|rows| storage.range_scan(cost::EstimatedRows::rows(rows as u64)));
+    let fused = cost::EstimatedRows::rows(arm_rows.iter().sum::<usize>() as u64);
+    AccessPhysicalContract::new(
+        physical::PhysicalAccess::HybridSearch,
+        // Fusion ranks both arms' full lists before emitting any row.
+        properties::DeliveredProperties {
+            materialization: properties::Materialization::Materialized,
+            ..with_ordering(
+                access_delivered_with(
+                    element,
+                    properties::CardinalityBounds::zero_to(plan.hard_upper_bound()),
+                ),
+                properties::DeliveredOrdering::ByKeys(ir::HybridSearchPlan::output_order()),
+            )
+        },
+        storage
+            .parallel(&reads, properties::PositiveUsize::at_least_one(reads.len()))
+            .serial(storage.explicit_sort(fused)),
+        cost::EstimatedRows::rows(plan.estimated_rows() as u64),
+    )
+}
