@@ -1,57 +1,46 @@
 //! Independent test-only numeric oracle for active f32 vector metrics.
+//!
+//! The component limits are literals, not a second copy of the production
+//! formula, so a wrong factor or a wrong rounding direction in
+//! `VectorComponentLimit::try_new` fails against them.
 
 use crate::search::vector::VectorDistanceMetric;
 
-/// Returns the inclusive component limit proposed for one active metric.
-pub(crate) fn inclusive_limit(metric: VectorDistanceMetric, dimension: usize) -> Option<f32> {
-    assert!(dimension > 0, "oracle dimensions are non-zero");
-    let factor = match metric {
-        VectorDistanceMetric::Cosine => return None,
-        VectorDistanceMetric::Euclidean => 8_u64,
-        VectorDistanceMetric::Manhattan => 4_u64,
-    };
-    let dimension = u64::try_from(dimension).expect("oracle dimension fits u64");
-    let divisor = dimension
-        .checked_mul(factor)
-        .expect("oracle divisor arithmetic remains bounded");
-    let exact = match metric {
-        VectorDistanceMetric::Euclidean => (f64::from(f32::MAX) / divisor as f64).sqrt(),
-        VectorDistanceMetric::Manhattan => f64::from(f32::MAX) / divisor as f64,
-        VectorDistanceMetric::Cosine => unreachable!("cosine returned above"),
-    };
-    let rounded = exact as f32;
-    let downward = if f64::from(rounded) > exact {
-        f32::from_bits(
-            rounded
-                .to_bits()
-                .checked_sub(1)
-                .expect("positive finite f32 has a predecessor"),
-        )
-    } else {
-        rounded
-    };
-    assert!(downward.is_finite() && downward > 0.0);
-    assert!(f64::from(downward) <= exact);
-    Some(downward)
-}
+/// `(dimension, Euclidean limit bits, Manhattan limit bits)`.
+///
+/// Each limit is the largest positive f32 `l` with `8 * dimension * l * l <=
+/// f32::MAX` (Euclidean) or `4 * dimension * l <= f32::MAX` (Manhattan),
+/// found by a binary search over f32 bit patterns in exact rational
+/// arithmetic, outside Rust and with no floating-point rounding.
+const LIMIT_BITS: [(usize, u32, u32); 11] = [
+    (1, 0x5eb5_04f2, 0x7e7f_ffff),
+    (2, 0x5e7f_ffff, 0x7dff_ffff),
+    (3, 0x5e51_05eb, 0x7daa_aaaa),
+    (15, 0x5dba_f4b9, 0x7c88_8888),
+    (16, 0x5db5_04f2, 0x7c7f_ffff),
+    (17, 0x5daf_9d52, 0x7c70_f0f0),
+    (31, 0x5d82_0c51, 0x7c04_2107),
+    (32, 0x5d7f_ffff, 0x7bff_ffff),
+    (33, 0x5d7c_1763, 0x7bf8_3e0e),
+    (1536, 0x5c13_cd39, 0x792a_aaaa),
+    (u32::MAX as usize, 0x56b5_04f2, 0x6e7f_ffff),
+];
 
-/// Returns the exact unrounded f64 limit for rounding assertions.
-pub(crate) fn exact_limit(metric: VectorDistanceMetric, dimension: usize) -> Option<f64> {
-    assert!(dimension > 0, "oracle dimensions are non-zero");
-    let factor = match metric {
+/// Returns the inclusive component limit of one active metric, `None` for
+/// cosine, which has no limit.
+///
+/// Panics for a dimension outside [`LIMIT_BITS`].
+pub(crate) fn inclusive_limit(metric: VectorDistanceMetric, dimension: usize) -> Option<f32> {
+    let pick: fn(&(usize, u32, u32)) -> u32 = match metric {
         VectorDistanceMetric::Cosine => return None,
-        VectorDistanceMetric::Euclidean => 8_u64,
-        VectorDistanceMetric::Manhattan => 4_u64,
+        VectorDistanceMetric::Euclidean => |(_, euclidean, _)| *euclidean,
+        VectorDistanceMetric::Manhattan => |(_, _, manhattan)| *manhattan,
     };
-    let dimension = u64::try_from(dimension).expect("oracle dimension fits u64");
-    let divisor = dimension
-        .checked_mul(factor)
-        .expect("oracle divisor arithmetic remains bounded");
-    Some(match metric {
-        VectorDistanceMetric::Euclidean => (f64::from(f32::MAX) / divisor as f64).sqrt(),
-        VectorDistanceMetric::Manhattan => f64::from(f32::MAX) / divisor as f64,
-        VectorDistanceMetric::Cosine => unreachable!("cosine returned above"),
-    })
+    let row = LIMIT_BITS
+        .iter()
+        .find(|(known, _, _)| *known == dimension)
+        .unwrap_or_else(|| panic!("the oracle has no limit for dimension {dimension}"));
+    Some(f32::from_bits(pick(row)))
 }
 
 /// Returns the next representable f32 greater than one positive finite value.
