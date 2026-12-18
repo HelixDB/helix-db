@@ -2859,12 +2859,15 @@ fn exact_distance(metric: ir::VectorIndexMetric, left: &[f32], right: &[f32]) ->
 }
 
 /// Recall@10 of unrestricted search over the public API, per metric, on a
-/// small fixed-seed index: the PR-sized recall gate.
+/// small fixed-seed index: DDL backfill, each index's metric and search
+/// agree end to end with an exact scan in f64.
 ///
 /// Every node carries one vector under a property per metric, each indexed
-/// by DDL backfill. Each query's answer is compared with an exact scan in
-/// f64. The data is random in 8 dimensions, so distances do not tie, and
-/// 600 nodes is six times the search beam, so the walk cannot visit them all.
+/// by DDL backfill. The data is random in 8 dimensions, so distances do not
+/// tie. Public search keeps a beam of at least 100, which reaches nearly all
+/// of 600 nodes, so this catches a wrong metric or an unreachable part of
+/// the graph, not worse links: the graph-quality gate is
+/// `serial_build_keeps_recall_under_a_narrow_beam` in the unit tests.
 #[tokio::test]
 async fn public_vector_search_keeps_recall_for_every_metric() {
     let db = HelixDB::open(HelixDbSource::InMemoryToken {

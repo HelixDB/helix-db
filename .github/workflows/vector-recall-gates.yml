@@ -1,7 +1,9 @@
 name: Vector recall gates
 
-# The PR-sized recall gate (`public_vector_search_keeps_recall_for_every_metric`
-# in `production_vector_planner`) runs with every pull request in Rust CI.
+# The PR-sized recall gates run with every pull request in Rust CI:
+# `serial_build_keeps_recall_under_a_narrow_beam` (db unit tests) for graph
+# quality, `public_vector_search_keeps_recall_for_every_metric`
+# (`production_vector_planner`) for the public path end to end.
 # These are the large ones: too slow for a pull request, so they run nightly
 # and on demand.
 
