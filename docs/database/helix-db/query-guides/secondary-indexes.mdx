@@ -176,7 +176,9 @@ The two failures apply even with `createIndexIfNotExists`.
 Only a label-scoped source reads an index:
 `nWithLabelWhere("User", SourcePredicate.eq("status", "active"))` (or the
 language-equivalent builder), or a `.where(...)` directly after `nWithLabel("User")`. A
-source predicate without a label scans every node.
+`.where(...)` written after `dedup()` or `orderBy()` counts too: Helix runs the filter
+before those steps, so it reaches the source. A source predicate without a label
+scans every node.
 
 | Predicate | Index |
 | --- | --- |
