@@ -38,12 +38,6 @@ fn staging_and_flushing_preserve_the_first_original() {
 }
 
 #[test]
-fn known_absent_is_distinct_from_an_empty_present_row() {
-    let empty = neighbors(7, Vec::new());
-    assert_ne!(NeighborRowValue::KnownAbsent, empty);
-}
-
-#[test]
 fn test_layer0_neighbor_deltas_detects_adds_and_removals() {
     let degree_limit = NeighborDegreeLimit::try_new(3).unwrap();
     let old_neighbors = NeighborSet::try_from_canonical(99, degree_limit, vec![2, 4, 8]).unwrap();

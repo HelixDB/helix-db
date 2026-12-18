@@ -138,34 +138,31 @@ mod tests {
         };
         use crate::search::vector::unaligned_vector::UnalignedVector;
 
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            let v1: Vec<f32> = vec![
-                10., 11., 12., 13., 14., 15., 16., 17., 18., 19., 20., 21., 22., 23., 24., 25.,
-                26., 27., 28., 29., 30., 31.,
-            ];
-            let v2: Vec<f32> = vec![
-                40., 41., 42., 43., 44., 45., 46., 47., 48., 49., 50., 51., 52., 53., 54., 55.,
-                56., 57., 58., 59., 60., 61.,
-            ];
+        assert!(std::arch::is_aarch64_feature_detected!("neon"));
+        let v1: Vec<f32> = vec![
+            10., 11., 12., 13., 14., 15., 16., 17., 18., 19., 20., 21., 22., 23., 24., 25., 26.,
+            27., 28., 29., 30., 31.,
+        ];
+        let v2: Vec<f32> = vec![
+            40., 41., 42., 43., 44., 45., 46., 47., 48., 49., 50., 51., 52., 53., 54., 55., 56.,
+            57., 58., 59., 60., 61.,
+        ];
 
-            let v1 = UnalignedVector::from_slice(&v1[..]);
-            let v2 = UnalignedVector::from_slice(&v2[..]);
-            let pair = SameDimensionPair::try_new(&v1, &v2).unwrap();
+        let v1 = UnalignedVector::from_slice(&v1[..]);
+        let v2 = UnalignedVector::from_slice(&v2[..]);
+        let pair = SameDimensionPair::try_new(&v1, &v2).unwrap();
 
-            let euclid_simd = unsafe { euclid_similarity_neon(pair) };
-            let euclid = euclidean_distance_non_optimized(&v1, &v2);
-            assert_eq!(euclid_simd, euclid);
+        let euclid_simd = unsafe { euclid_similarity_neon(pair) };
+        let euclid = euclidean_distance_non_optimized(&v1, &v2);
+        assert_eq!(euclid_simd, euclid);
 
-            let dot_simd = unsafe { dot_similarity_neon(pair) };
-            let dot = dot_product_non_optimized(&v1, &v2);
-            assert_eq!(dot_simd, dot);
+        let dot_simd = unsafe { dot_similarity_neon(pair) };
+        let dot = dot_product_non_optimized(&v1, &v2);
+        assert_eq!(dot_simd, dot);
 
-            // let cosine_simd = unsafe { cosine_preprocess_neon(v1.clone()) };
-            // let cosine = cosine_preprocess(v1);
-            // assert_eq!(cosine_simd, cosine);
-        } else {
-            println!("neon test skipped");
-        }
+        // let cosine_simd = unsafe { cosine_preprocess_neon(v1.clone()) };
+        // let cosine = cosine_preprocess(v1);
+        // assert_eq!(cosine_simd, cosine);
     }
 
     /// The fixed vectors above are small integers, so every intermediate is
