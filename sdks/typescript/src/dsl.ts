@@ -754,6 +754,73 @@ export class GrepPattern implements Encodable {
   }
 }
 
+/** The default RRF constant `c` in `1 / (c + rank)`. */
+const DEFAULT_RRF_K = 60;
+
+/**
+ * The vector arm of a hybrid search: the `k` nearest `property` vectors to the
+ * query vector, ranked by distance. A vector index on the step's label must cover
+ * `property`. The server accepts `k` from 1 to 800.
+ */
+export class HybridVectorArm implements Encodable {
+  private constructor(
+    readonly property: string,
+    readonly queryVector: PropertyInput,
+    readonly k: StreamBound,
+  ) {}
+  /** An arm with a literal f32 query vector and a literal `k`. */
+  static of(property: string, queryVector: number[], k: number): HybridVectorArm {
+    return new HybridVectorArm(property, PropertyInput.value(PropertyValue.f32Array(queryVector)), StreamBound.from(k));
+  }
+  /** An arm whose query vector and `k` may be request parameters or expressions. */
+  static with(
+    property: string,
+    queryVector: PropertyInput | Expr | ParamRef | PropertyValueInput,
+    k: StreamBound | Expr | ParamRef | number | bigint,
+  ): HybridVectorArm {
+    return new HybridVectorArm(property, PropertyInput.from(queryVector as never), StreamBound.from(k));
+  }
+  toJSON(): JsonValue {
+    return { property: this.property, query_vector: this.queryVector, k: this.k };
+  }
+}
+
+/**
+ * The BM25 arm of a hybrid search: the `k` best `property` matches for the query
+ * text, ranked by score. A text index on the step's label must cover `property`.
+ * The server accepts `k` from 1 to 800.
+ */
+export class HybridTextArm implements Encodable {
+  private constructor(
+    readonly property: string,
+    readonly queryText: PropertyInput,
+    readonly k: StreamBound,
+  ) {}
+  /** An arm with a literal query text and a literal `k`. */
+  static of(property: string, queryText: string, k: number): HybridTextArm {
+    return new HybridTextArm(property, PropertyInput.value(PropertyValue.string(queryText)), StreamBound.from(k));
+  }
+  /** An arm whose query text and `k` may be request parameters or expressions. */
+  static with(
+    property: string,
+    queryText: PropertyInput | Expr | ParamRef | PropertyValueInput,
+    k: StreamBound | Expr | ParamRef | number | bigint,
+  ): HybridTextArm {
+    return new HybridTextArm(property, PropertyInput.from(queryText as never), StreamBound.from(k));
+  }
+  toJSON(): JsonValue {
+    return { property: this.property, query_text: this.queryText, k: this.k };
+  }
+}
+
+/** Optional inputs of a hybrid search step. */
+export interface HybridSearchOptions {
+  /** The positive RRF constant `c` in `1 / (c + rank)`. Defaults to 60. */
+  rrfK?: number;
+  /** The tenant both arms search; both indexes must partition by the same property. */
+  tenantValue?: PropertyInput | Expr | ParamRef | PropertyValueInput | null;
+}
+
 export class Predicate implements Encodable {
   private constructor(
     readonly variant: string,
@@ -1567,6 +1634,46 @@ export class Step implements Encodable {
   static grepEdgesWithin(label: string, property: string, pattern: GrepPattern): Step {
     return Step.struct("GrepEdgesWithin", { label, property, pattern });
   }
+  static hybridSearchNodes(
+    label: string,
+    vector: HybridVectorArm,
+    text: HybridTextArm,
+    limit: StreamBound,
+    rrfK: number,
+    tenantValue?: PropertyInput | null,
+  ): Step {
+    return Step.struct("HybridSearchNodes", { label, tenant_value: tenantValue ?? undefined, vector, text, rrf_k: rrfK, limit });
+  }
+  static hybridSearchEdges(
+    label: string,
+    vector: HybridVectorArm,
+    text: HybridTextArm,
+    limit: StreamBound,
+    rrfK: number,
+    tenantValue?: PropertyInput | null,
+  ): Step {
+    return Step.struct("HybridSearchEdges", { label, tenant_value: tenantValue ?? undefined, vector, text, rrf_k: rrfK, limit });
+  }
+  static hybridSearchNodesWithin(
+    label: string,
+    vector: HybridVectorArm,
+    text: HybridTextArm,
+    limit: StreamBound,
+    rrfK: number,
+    tenantValue?: PropertyInput | null,
+  ): Step {
+    return Step.struct("HybridSearchNodesWithin", { label, tenant_value: tenantValue ?? undefined, vector, text, rrf_k: rrfK, limit });
+  }
+  static hybridSearchEdgesWithin(
+    label: string,
+    vector: HybridVectorArm,
+    text: HybridTextArm,
+    limit: StreamBound,
+    rrfK: number,
+    tenantValue?: PropertyInput | null,
+  ): Step {
+    return Step.struct("HybridSearchEdgesWithin", { label, tenant_value: tenantValue ?? undefined, vector, text, rrf_k: rrfK, limit });
+  }
   static out(label?: string | null): Step {
     return Step.newtype("Out", label ?? null);
   }
@@ -1818,6 +1925,8 @@ export class Step implements Encodable {
       case "TextSearchNodes":
       case "VectorSearchEdges":
       case "TextSearchEdges":
+      case "HybridSearchNodes":
+      case "HybridSearchEdges":
         return astTag(this.variant, this.payload as Record<string, unknown>);
       case "VectorSearchNodesWithin":
       case "VectorSearchEdgesWithin":
@@ -1825,6 +1934,8 @@ export class Step implements Encodable {
       case "TextSearchEdgesWithin":
       case "GrepNodesWithin":
       case "GrepEdgesWithin":
+      case "HybridSearchNodesWithin":
+      case "HybridSearchEdgesWithin":
         return unary(this.variant, this.payload as Record<string, unknown>);
       case "Out":
       case "In":
@@ -2252,6 +2363,85 @@ export class Traversal<S extends TraversalState = "nodes", M extends MutationMod
     if (this.state !== "nodes" && this.state !== "edges") throw new TypeError("grep requires a node or edge traversal");
     const step = this.state === "nodes" ? Step.grepNodesWithin(label, property, pattern) : Step.grepEdgesWithin(label, property, pattern);
     return this.push(step, this.state, this.mode) as Traversal<T, M>;
+  }
+  /**
+   * Reciprocal rank fusion of one vector and one BM25 search over `label` nodes.
+   *
+   * Each arm ranks its own `k` results; IDs are scored `Σ 1 / (rrfK + rank)` with
+   * 1-based ranks, ordered by `$rrf_score` descending then `$id` ascending, and
+   * the fused list is cut to `limit` (at most the two arms' `k` summed). Rows carry
+   * `$rrf_score`, plus `$distance` / `$score` from the arms that found them. Bind
+   * after this step to keep them.
+   */
+  hybridSearchNodes(
+    label: string,
+    vector: HybridVectorArm,
+    text: HybridTextArm,
+    limit: StreamBound | Expr | ParamRef | number | bigint,
+    options: HybridSearchOptions = {},
+  ): Traversal<"nodes", M> {
+    return this.push(
+      Step.hybridSearchNodes(
+        label,
+        vector,
+        text,
+        StreamBound.from(limit),
+        options.rrfK ?? DEFAULT_RRF_K,
+        options.tenantValue == null ? null : PropertyInput.from(options.tenantValue as never),
+      ),
+      "nodes",
+      this.mode,
+    ) as Traversal<"nodes", M>;
+  }
+  /** Edge form of `hybridSearchNodes`: fuses one vector and one BM25 search over `label` edges. */
+  hybridSearchEdges(
+    label: string,
+    vector: HybridVectorArm,
+    text: HybridTextArm,
+    limit: StreamBound | Expr | ParamRef | number | bigint,
+    options: HybridSearchOptions = {},
+  ): Traversal<"edges", M> {
+    return this.push(
+      Step.hybridSearchEdges(
+        label,
+        vector,
+        text,
+        StreamBound.from(limit),
+        options.rrfK ?? DEFAULT_RRF_K,
+        options.tenantValue == null ? null : PropertyInput.from(options.tenantValue as never),
+      ),
+      "edges",
+      this.mode,
+    ) as Traversal<"edges", M>;
+  }
+  /**
+   * Fuse one vector and one BM25 search over the exact current node/edge stream:
+   * both arms rank only its IDs, and each output row keeps the first input row
+   * for its ID (bindings and path). Scoring, order and annotations match
+   * `hybridSearchNodes`; bind after this step to keep `$rrf_score`.
+   */
+  hybridSearch<T extends "nodes" | "edges">(
+    this: Traversal<T, M>,
+    label: string,
+    vector: HybridVectorArm,
+    text: HybridTextArm,
+    limit: StreamBound | Expr | ParamRef | number | bigint,
+    options: HybridSearchOptions = {},
+  ): Traversal<T, M> {
+    if (this.state !== "nodes" && this.state !== "edges") throw new TypeError("hybridSearch requires a node or edge traversal");
+    const step = this.state === "nodes" ? Step.hybridSearchNodesWithin : Step.hybridSearchEdgesWithin;
+    return this.push(
+      step(
+        label,
+        vector,
+        text,
+        StreamBound.from(limit),
+        options.rrfK ?? DEFAULT_RRF_K,
+        options.tenantValue == null ? null : PropertyInput.from(options.tenantValue as never),
+      ),
+      this.state,
+      this.mode,
+    ) as Traversal<T, M>;
   }
   textSearchEdges(
     label: string,

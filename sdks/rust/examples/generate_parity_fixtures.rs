@@ -120,7 +120,12 @@ async fn execute_embedded_fixtures(
         if disk_root.is_some() && fixture.name == "900-write-active-text-items" {
             client.close().await?;
             let reader = Client::open_reader_with_config(source(), config()).await?;
-            for search_name in ["025-read-text-search-nodes", "027-read-text-search-edges"] {
+            for search_name in [
+                "025-read-text-search-nodes",
+                "027-read-text-search-edges",
+                "028b-read-hybrid-search-nodes",
+                "028c-read-hybrid-search-edges",
+            ] {
                 let search = fixtures
                     .iter()
                     .find(|candidate| candidate.name == search_name)
@@ -163,7 +168,12 @@ async fn execute_embedded_fixtures(
             serde_json::to_vec(&response)?,
         )?;
     }
-    for search_name in ["025-read-text-search-nodes", "027-read-text-search-edges"] {
+    for search_name in [
+        "025-read-text-search-nodes",
+        "027-read-text-search-edges",
+        "028b-read-hybrid-search-nodes",
+        "028c-read-hybrid-search-edges",
+    ] {
         let search = fixtures
             .iter()
             .find(|candidate| candidate.name == search_name)
@@ -372,6 +382,10 @@ fn assert_complete_fixture_coverage(coverage: &FixtureCoverage) {
             "TextSearchEdgesWithin",
             "GrepNodesWithin",
             "GrepEdgesWithin",
+            "HybridSearchNodes",
+            "HybridSearchEdges",
+            "HybridSearchNodesWithin",
+            "HybridSearchEdgesWithin",
             "Out",
             "In",
             "Both",
@@ -2429,6 +2443,85 @@ fn runtime_fixtures() -> Vec<Fixture> {
             .expect("read requests accept eventual search"),
         ),
         runtime(
+            "028b-read-hybrid-search-nodes",
+            read_request(
+                read_batch()
+                    .var_as(
+                        "hybrid_hits",
+                        g().hybrid_search_nodes(
+                            "ParityUser",
+                            HybridVectorArm::new("embedding", vec![1.0, 0.0, 0.0], 3),
+                            HybridTextArm::new("bio", "graph", 5),
+                            4usize,
+                            RrfK::DEFAULT,
+                            None,
+                        )
+                        .project(vec![
+                            Projection::property("externalId", "externalId"),
+                            Projection::property("$rrf_score", "rrf"),
+                            Projection::property("$distance", "distance"),
+                        ]),
+                    )
+                    .returning(["hybrid_hits"]),
+            ),
+        ),
+        runtime(
+            "028c-read-hybrid-search-edges",
+            read_request(
+                read_batch()
+                    .var_as(
+                        "edge_hybrid_hits",
+                        g().hybrid_search_edges(
+                            "FOLLOWS",
+                            HybridVectorArm::new("embedding", vec![1.0, 0.0], 5),
+                            HybridTextArm::new("note", "follows", 5),
+                            3usize,
+                            RrfK::DEFAULT,
+                            None,
+                        )
+                        .project(vec![
+                            Projection::property("note", "note"),
+                            Projection::property("$rrf_score", "rrf"),
+                            Projection::property("$distance", "distance"),
+                        ]),
+                    )
+                    .returning(["edge_hybrid_hits"]),
+            ),
+        ),
+        runtime(
+            "028d-read-hybrid-search-within",
+            read_request(
+                read_batch()
+                    .var_as(
+                        "node_hybrid_hits",
+                        g().n_with_label("ParityUser")
+                            .hybrid_search(
+                                "ParityUser",
+                                HybridVectorArm::new("embedding", vec![1.0, 0.0, 0.0], 3),
+                                HybridTextArm::new("bio", "graph", 5),
+                                3usize,
+                                RrfK::new(10).expect("rrf_k is positive"),
+                                None,
+                            )
+                            .value_map(Some(vec!["externalId", "$rrf_score", "$distance"])),
+                    )
+                    .var_as(
+                        "edge_hybrid_hits",
+                        g().e_with_label("FOLLOWS")
+                            .hybrid_search(
+                                "FOLLOWS",
+                                HybridVectorArm::new("embedding", vec![1.0, 0.0], 5),
+                                HybridTextArm::new("note", "follows", 5),
+                                3usize,
+                                RrfK::new(10).expect("rrf_k is positive"),
+                                None,
+                            )
+                            .value_map(Some(vec!["note", "$rrf_score", "$distance"])),
+                    )
+                    .returning(["node_hybrid_hits", "edge_hybrid_hits"]),
+            ),
+        ),
+        runtime(
             "029-write-drop-temp-node",
             write_request(
                 write_batch()
@@ -3805,7 +3898,114 @@ fn json_only_fixtures() -> Vec<Fixture> {
         remaining_write_contract_fixture(),
         grep_contract_fixture(),
         substring_index_contract_fixture(),
+        hybrid_search_contract_fixture(),
     ]
+}
+
+fn hybrid_search_contract_fixture() -> Fixture {
+    json_only(
+        "917-hybrid-search-shapes",
+        with_params(
+            read_request(
+                read_batch()
+                    .var_as(
+                        "source_nodes",
+                        g().hybrid_search_nodes(
+                            "ParityUser",
+                            HybridVectorArm::with(
+                                "embedding",
+                                PropertyInput::param("query_vector"),
+                                Expr::param("k"),
+                            ),
+                            HybridTextArm::with(
+                                "bio",
+                                PropertyInput::param("query_text"),
+                                Expr::param("k"),
+                            ),
+                            Expr::param("limit"),
+                            RrfK::DEFAULT,
+                            Some(PropertyInput::param("tenant")),
+                        ),
+                    )
+                    .var_as(
+                        "source_edges",
+                        g().hybrid_search_edges(
+                            "FOLLOWS",
+                            HybridVectorArm::new("embedding", vec![1.0, 0.0], 5),
+                            HybridTextArm::new("note", "follows", 5),
+                            4usize,
+                            RrfK::new(10).expect("rrf_k is positive"),
+                            None,
+                        ),
+                    )
+                    .var_as(
+                        "within_nodes",
+                        g().n_with_label("ParityUser")
+                            .hybrid_search(
+                                "ParityUser",
+                                HybridVectorArm::with(
+                                    "embedding",
+                                    PropertyInput::param("query_vector"),
+                                    Expr::param("k"),
+                                ),
+                                HybridTextArm::with(
+                                    "bio",
+                                    PropertyInput::param("query_text"),
+                                    7usize,
+                                ),
+                                Expr::param("limit"),
+                                RrfK::new(1).expect("rrf_k is positive"),
+                                Some(PropertyInput::param("tenant")),
+                            )
+                            .bind("hit")
+                            .project_bindings(vec![BindingProjection::binding(
+                                "hit",
+                                "$rrf_score",
+                                "rrf",
+                            )]),
+                    )
+                    .var_as(
+                        "within_edges",
+                        g().e_with_label("FOLLOWS")
+                            .hybrid_search(
+                                "FOLLOWS",
+                                HybridVectorArm::new("embedding", vec![0.0, 1.0], 3),
+                                HybridTextArm::new("note", "follows", 3),
+                                2usize,
+                                RrfK::DEFAULT,
+                                Some(PropertyInput::from("tenant-a")),
+                            )
+                            .count(),
+                    )
+                    .returning([
+                        "source_nodes",
+                        "source_edges",
+                        "within_nodes",
+                        "within_edges",
+                    ]),
+            ),
+            vec![
+                (
+                    "query_vector",
+                    array(vec![f64_value(1.0), f64_value(0.0), f64_value(0.0)]),
+                ),
+                ("query_text", string("graph")),
+                ("k", i64_value(5)),
+                ("limit", i64_value(4)),
+                ("tenant", string("tenant-a")),
+            ],
+            vec![
+                (
+                    "query_vector",
+                    QueryParamType::Array(Box::new(QueryParamType::F64)),
+                ),
+                ("query_text", QueryParamType::String),
+                ("k", QueryParamType::I64),
+                ("limit", QueryParamType::I64),
+                ("tenant", QueryParamType::String),
+            ],
+        ),
+    )
 }
 
 fn substring_index_contract_fixture() -> Fixture {

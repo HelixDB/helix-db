@@ -79,11 +79,11 @@ func run() error {
 		}
 	}
 
-	if runtimeCount != 240 {
-		return fmt.Errorf("generated %d runtime fixtures, expected 240", runtimeCount)
+	if runtimeCount != 243 {
+		return fmt.Errorf("generated %d runtime fixtures, expected 243", runtimeCount)
 	}
-	if jsonOnlyCount != 17 {
-		return fmt.Errorf("generated %d json-only fixtures, expected 17", jsonOnlyCount)
+	if jsonOnlyCount != 18 {
+		return fmt.Errorf("generated %d json-only fixtures, expected 18", jsonOnlyCount)
 	}
 	if results := os.Getenv("HELIX_EMBEDDED_PARITY_RESULTS"); results != "" {
 		if err := executeEmbeddedFixtures(fixtures, results); err != nil {
@@ -155,6 +155,8 @@ func executeEmbeddedFixtures(fixtures []fixture, results string) error {
 			for _, searchName := range []string{
 				"025-read-text-search-nodes",
 				"027-read-text-search-edges",
+				"028b-read-hybrid-search-nodes",
+				"028c-read-hybrid-search-edges",
 			} {
 				search, err := requiredFixture(fixtures, searchName)
 				if err != nil {
@@ -203,6 +205,8 @@ func executeEmbeddedFixtures(fixtures []fixture, results string) error {
 	for _, searchName := range []string{
 		"025-read-text-search-nodes",
 		"027-read-text-search-edges",
+		"028b-read-hybrid-search-nodes",
+		"028c-read-hybrid-search-edges",
 	} {
 		search, err := requiredFixture(fixtures, searchName)
 		if err != nil {
@@ -575,6 +579,51 @@ func runtimeFixtures() []fixture {
 					helix.ProjectPropAs("$distance", "distance"),
 				)).
 				Returning("text_hits", "vector_hits"),
+		),
+		runtime(
+			"028b-read-hybrid-search-nodes",
+			read().VarAs("hybrid_hits", helix.G().HybridSearchNodes(
+				"ParityUser",
+				helix.VectorArm("embedding", []float32{1.0, 0.0, 0.0}, 3),
+				helix.TextArm("bio", "graph", 5),
+				4,
+			).Project(
+				helix.ProjectPropAs("externalId", "externalId"),
+				helix.ProjectPropAs("$rrf_score", "rrf"),
+				helix.ProjectPropAs("$distance", "distance"),
+			)).Returning("hybrid_hits"),
+		),
+		runtime(
+			"028c-read-hybrid-search-edges",
+			read().VarAs("edge_hybrid_hits", helix.G().HybridSearchEdges(
+				"FOLLOWS",
+				helix.VectorArm("embedding", []float32{1.0, 0.0}, 5),
+				helix.TextArm("note", "follows", 5),
+				3,
+			).Project(
+				helix.ProjectPropAs("note", "note"),
+				helix.ProjectPropAs("$rrf_score", "rrf"),
+				helix.ProjectPropAs("$distance", "distance"),
+			)).Returning("edge_hybrid_hits"),
+		),
+		runtime(
+			"028d-read-hybrid-search-within",
+			read().
+				VarAs("node_hybrid_hits", helix.G().NWithLabel("ParityUser").HybridSearchNodesWithin(
+					"ParityUser",
+					helix.VectorArm("embedding", []float32{1.0, 0.0, 0.0}, 3),
+					helix.TextArm("bio", "graph", 5),
+					3,
+					helix.HybridRRFK(10),
+				).ValueMap("externalId", "$rrf_score", "$distance")).
+				VarAs("edge_hybrid_hits", helix.G().EWithLabel("FOLLOWS").HybridSearchEdgesWithin(
+					"FOLLOWS",
+					helix.VectorArm("embedding", []float32{1.0, 0.0}, 5),
+					helix.TextArm("note", "follows", 5),
+					3,
+					helix.HybridRRFK(10),
+				).ValueMap("note", "$rrf_score", "$distance")).
+				Returning("node_hybrid_hits", "edge_hybrid_hits"),
 		),
 		runtime(
 			"029-write-drop-temp-node",
@@ -1020,6 +1069,7 @@ func jsonOnlyFixtures() []fixture {
 		fixtureRemainingWriteContract(),
 		fixtureGrepContract(),
 		fixtureSubstringIndexContract(),
+		fixtureHybridSearchContract(),
 	}
 }
 
@@ -1262,6 +1312,49 @@ func fixtureSubstringIndexContract() fixture {
 			VarAs("node_substring_all", helix.G().CreateIndexIfNotExists(helix.NodeSubstringAllStringsIndex("ParityUser"))).
 			VarAs("drop_edge_substring_all", helix.G().DropIndex(helix.EdgeSubstringAllStringsIndex("FOLLOWS"))).
 			Returning("node_substring", "edge_substring", "drop_node_substring", "node_substring_all", "drop_edge_substring_all"),
+	)
+}
+
+func fixtureHybridSearchContract() fixture {
+	q := read()
+	queryVector := q.ParamArray("query_vector", []float64{1.0, 0.0, 0.0}, helix.ParamTypeF64())
+	queryText := q.ParamString("query_text", "graph")
+	k := q.ParamI64("k", int64(5))
+	limit := q.ParamI64("limit", int64(4))
+	tenant := q.ParamString("tenant", "tenant-a")
+	return jsonOnly(
+		"917-hybrid-search-shapes",
+		q.
+			VarAs("source_nodes", helix.G().HybridSearchNodes(
+				"ParityUser",
+				helix.VectorArm("embedding", queryVector, k),
+				helix.TextArm("bio", queryText, k),
+				limit,
+				helix.HybridTenant(tenant),
+			)).
+			VarAs("source_edges", helix.G().HybridSearchEdges(
+				"FOLLOWS",
+				helix.VectorArm("embedding", []float32{1.0, 0.0}, 5),
+				helix.TextArm("note", "follows", 5),
+				4,
+				helix.HybridRRFK(10),
+			)).
+			VarAs("within_nodes", helix.G().NWithLabel("ParityUser").HybridSearchNodesWithin(
+				"ParityUser",
+				helix.VectorArm("embedding", queryVector, k),
+				helix.TextArm("bio", queryText, 7),
+				limit,
+				helix.HybridRRFK(1),
+				helix.HybridTenant(tenant),
+			).Bind("hit").ProjectBindings(helix.ProjectNamedBinding("hit", "$rrf_score", "rrf"))).
+			VarAs("within_edges", helix.G().EWithLabel("FOLLOWS").HybridSearchEdgesWithin(
+				"FOLLOWS",
+				helix.VectorArm("embedding", []float32{0.0, 1.0}, 3),
+				helix.TextArm("note", "follows", 3),
+				2,
+				helix.HybridTenant("tenant-a"),
+			).Count()).
+			Returning("source_nodes", "source_edges", "within_nodes", "within_edges"),
 	)
 }
 

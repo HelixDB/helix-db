@@ -5,6 +5,8 @@ import {
   DateTime,
   EdgeRef,
   GrepPattern,
+  HybridTextArm,
+  HybridVectorArm,
   QueryError,
   QueryValue,
   Expr,
@@ -408,6 +410,85 @@ assert.deepEqual(
   },
 );
 assert.deepEqual(GrepPattern.regexParam("p").toJSON(), { regex: { text: { expr: { param: "p" } }, case_insensitive: false } });
+
+// Hybrid search always emits `rrf_k` (60 unless set) and nests each arm's own inputs.
+const hybridNodes = readBatch().varAs(
+  "hits",
+  g().hybridSearchNodes("Doc", HybridVectorArm.of("embedding", [1, 0], 50), HybridTextArm.of("body", "graph", 50), 10),
+);
+assert.equal(
+  stringifyJson(parsed(hybridNodes).entries[0].query.root),
+  '{"hybrid_search_nodes":{"label":"Doc","vector":{"property":"embedding","query_vector":{"value":{"f32_array":[1,0]}},"k":{"literal":50}},"text":{"property":"body","query_text":{"value":{"string":"graph"}},"k":{"literal":50}},"rrf_k":60,"limit":{"literal":10}}}',
+);
+const hybridEdges = g().hybridSearchEdges(
+  "MENTIONS",
+  HybridVectorArm.with("embedding", PropertyInput.param("query_vector"), Expr.param("k")),
+  HybridTextArm.with("body", PropertyInput.param("query_text"), 5n),
+  Expr.param("limit"),
+  { rrfK: 10, tenantValue: PropertyInput.param("tenant") },
+);
+assert.equal(hybridEdges.state, "edges");
+assert.deepEqual(parsed(hybridEdges.intoAst()), {
+  hybrid_search_edges: {
+    label: "MENTIONS",
+    tenant_value: { expr: { param: "tenant" } },
+    vector: { property: "embedding", query_vector: { expr: { param: "query_vector" } }, k: { expr: { param: "k" } } },
+    text: { property: "body", query_text: { expr: { param: "query_text" } }, k: { literal: 5 } },
+    rrf_k: 10,
+    limit: { expr: { param: "limit" } },
+  },
+});
+assert.deepEqual(
+  parsed(
+    g()
+      .hybridSearchNodes("Doc", HybridVectorArm.of("embedding", [1], 1), HybridTextArm.of("body", "x", 1), 1, { tenantValue: "acme" })
+      .intoAst(),
+  ).hybrid_search_nodes.tenant_value,
+  { value: { string: "acme" } },
+);
+assert.equal(
+  "tenant_value" in
+    parsed(
+      g()
+        .hybridSearchNodes("Doc", HybridVectorArm.of("e", [1], 1), HybridTextArm.of("b", "x", 1), 1, { tenantValue: null })
+        .intoAst(),
+    ).hybrid_search_nodes,
+  false,
+);
+const hybridWithinNodes = parsed(
+  g()
+    .nWithLabel("Doc")
+    .hybridSearch("Doc", HybridVectorArm.of("embedding", [1, 0], 5), HybridTextArm.of("body", "graph", 5), 3, { rrfK: 1 })
+    .intoAst(),
+).hybrid_search_nodes_within;
+assert.deepEqual(Object.keys(hybridWithinNodes), ["input", "label", "vector", "text", "rrf_k", "limit"]);
+assert.equal("nodes_where" in hybridWithinNodes.input, true);
+assert.equal(hybridWithinNodes.rrf_k, 1);
+const hybridWithinEdges = g()
+  .e(EdgeRef.all())
+  .hybridSearch("MENTIONS", HybridVectorArm.of("embedding", [1, 0], 5), HybridTextArm.of("body", "graph", 5), 3);
+assert.equal(hybridWithinEdges.state, "edges");
+assert.equal(parsed(hybridWithinEdges.intoAst()).hybrid_search_edges_within.rrf_k, 60);
+assert.throws(
+  () =>
+    (g().n(NodeRef.all()).count() as unknown as Traversal<"nodes", "read">).hybridSearch(
+      "Doc",
+      HybridVectorArm.of("embedding", [1], 1),
+      HybridTextArm.of("body", "x", 1),
+      1,
+    ),
+  /hybridSearch requires a node or edge traversal/,
+);
+assert.throws(
+  () =>
+    (g() as unknown as Traversal<"nodes", "read">).hybridSearch(
+      "Doc",
+      HybridVectorArm.of("embedding", [1], 1),
+      HybridTextArm.of("body", "x", 1),
+      1,
+    ),
+  /hybridSearch requires a node or edge traversal/,
+);
 assert.throws(
   () => (g().n(NodeRef.all()).count() as unknown as Traversal<"nodes", "read">).grep("Doc", "body", GrepPattern.literal("x")),
   /node or edge traversal/,
@@ -855,6 +936,15 @@ assert.deepEqual(Object.keys(parsed(addedEdges.vectorSearch("LINKS_TO", "embeddi
   "vector_search_edges_within",
 ]);
 assert.deepEqual(Object.keys(parsed(addedEdges.textSearch("LINKS_TO", "note", "graph", 1).intoAst())), ["text_search_edges_within"]);
+const hybridAfterAddE = addedEdges.hybridSearch(
+  "LINKS_TO",
+  HybridVectorArm.of("embedding", [1, 0], 1),
+  HybridTextArm.of("note", "graph", 1),
+  1,
+);
+const hybridAfterAddEMode: "write" = hybridAfterAddE.mode;
+assert.equal(hybridAfterAddEMode, "write");
+assert.deepEqual(Object.keys(parsed(hybridAfterAddE.intoAst())), ["hybrid_search_edges_within"]);
 const edgeSetState: "edges" = g().e(1).setProperty("rank", 1).state;
 const edgeRemoveState: "edges" = g().e(1).removeProperty("rank").state;
 const addedEdgeSetState: "edges" = addedEdges.setProperty("rank", 1).removeProperty("rank").state;

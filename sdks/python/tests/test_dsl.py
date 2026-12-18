@@ -13,6 +13,8 @@ from helixdb import (
     EdgeRef,
     Expr,
     GrepPattern,
+    HybridTextArm,
+    HybridVectorArm,
     IndexSpec,
     NodeRef,
     ParamSchema,
@@ -81,6 +83,14 @@ class MutationStreamStateTests(unittest.TestCase):
             list(added.text_search("LINKS_TO", "note", "graph", 1).into_ast()),
             ["text_search_edges_within"],
         )
+        hybrid = added.hybrid_search(
+            "LINKS_TO",
+            HybridVectorArm.of("embedding", [1, 0], 1),
+            HybridTextArm.of("note", "graph", 1),
+            1,
+        )
+        self.assertEqual(hybrid.mode, "write")
+        self.assertEqual(list(hybrid.into_ast()), ["hybrid_search_edges_within"])
 
     def test_property_mutations_preserve_element_state(self):
         for mutate in (
@@ -461,9 +471,7 @@ class DslAstTests(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, r"parameter 'row\.a' must be string"):
             QueryRequest.read(read_batch()).with_typed_parameter(
                 "row",
-                QueryParamType.object(
-                    {"z": QueryParamType.string(), "a": QueryParamType.string()}
-                ),
+                QueryParamType.object({"z": QueryParamType.string(), "a": QueryParamType.string()}),
                 {"z": 1, "a": 1},
             )
         with self.assertRaisesRegex(TypeError, r"parameter 'row\.a' must be string"):
@@ -1359,6 +1367,124 @@ class DslAstTests(unittest.TestCase):
         self.assertEqual(bound.to_json(), {"literal": 10})
         with self.assertRaises(ValueError):
             StreamBound.literal(-1)
+
+
+class HybridSearchTests(unittest.TestCase):
+    """Hybrid steps always emit ``rrf_k`` (60 unless set) and nest each arm's inputs."""
+
+    def test_source_nodes_serialize_the_wire_shape(self):
+        request = read_batch().var_as(
+            "hits",
+            g().hybrid_search_nodes(
+                "Doc",
+                HybridVectorArm.of("embedding", [1, 0], 50),
+                HybridTextArm.of("body", "graph", 50),
+                10,
+            ),
+        )
+        self.assertEqual(
+            stringify_json(parsed(request)["entries"][0]["query"]["root"]),
+            '{"hybrid_search_nodes":{"label":"Doc","vector":{"property":"embedding",'
+            '"query_vector":{"value":{"f32_array":[1.0,0.0]}},"k":{"literal":50}},'
+            '"text":{"property":"body","query_text":{"value":{"string":"graph"}},'
+            '"k":{"literal":50}},"rrf_k":60,"limit":{"literal":10}}}',
+        )
+
+    def test_source_edges_take_runtime_inputs_and_options(self):
+        edges = g().hybrid_search_edges(
+            "MENTIONS",
+            HybridVectorArm.with_(
+                "embedding", PropertyInput.param("query_vector"), Expr.param("k")
+            ),
+            HybridTextArm.with_("body", PropertyInput.param("query_text"), 5),
+            Expr.param("limit"),
+            rrf_k=10,
+            tenant_value=PropertyInput.param("tenant"),
+        )
+        self.assertEqual(edges.state, "edges")
+        self.assertEqual(
+            parsed(edges.into_ast()),
+            {
+                "hybrid_search_edges": {
+                    "label": "MENTIONS",
+                    "tenant_value": {"expr": {"param": "tenant"}},
+                    "vector": {
+                        "property": "embedding",
+                        "query_vector": {"expr": {"param": "query_vector"}},
+                        "k": {"expr": {"param": "k"}},
+                    },
+                    "text": {
+                        "property": "body",
+                        "query_text": {"expr": {"param": "query_text"}},
+                        "k": {"literal": 5},
+                    },
+                    "rrf_k": 10,
+                    "limit": {"expr": {"param": "limit"}},
+                }
+            },
+        )
+        literal_tenant = g().hybrid_search_nodes(
+            "Doc",
+            HybridVectorArm.of("embedding", [1], 1),
+            HybridTextArm.of("body", "x", 1),
+            1,
+            tenant_value="acme",
+        )
+        self.assertEqual(
+            parsed(literal_tenant.into_ast())["hybrid_search_nodes"]["tenant_value"],
+            {"value": {"string": "acme"}},
+        )
+
+    def test_within_dispatches_on_the_stream_kind(self):
+        vector = HybridVectorArm.of("embedding", [1, 0], 5)
+        text = HybridTextArm.of("body", "graph", 5)
+        nodes = parsed(
+            g().n_with_label("Doc").hybrid_search("Doc", vector, text, 3, rrf_k=1).into_ast()
+        )["hybrid_search_nodes_within"]
+        self.assertEqual(list(nodes), ["input", "label", "vector", "text", "rrf_k", "limit"])
+        self.assertIn("nodes_where", nodes["input"])
+        self.assertEqual(nodes["rrf_k"], 1)
+        edges = g().e(EdgeRef.all()).hybrid_search("MENTIONS", vector, text, 3)
+        self.assertEqual(edges.state, "edges")
+        self.assertEqual(parsed(edges.into_ast())["hybrid_search_edges_within"]["rrf_k"], 60)
+
+    def test_within_rejects_empty_and_terminal_streams(self):
+        vector = HybridVectorArm.of("embedding", [1], 1)
+        text = HybridTextArm.of("body", "x", 1)
+        with self.assertRaisesRegex(TypeError, "hybrid_search requires a node or edge traversal"):
+            g().hybrid_search("Doc", vector, text, 1)
+        with self.assertRaisesRegex(TypeError, "hybrid_search requires a node or edge traversal"):
+            g().n(NodeRef.all()).count().hybrid_search("Doc", vector, text, 1)
+
+    def test_camel_case_aliases_and_frozen_arms(self):
+        vector = HybridVectorArm.of("embedding", [1], 1)
+        text = HybridTextArm.of("body", "x", 1)
+        traversal = g()
+        self.assertEqual(
+            traversal.hybridSearchNodes("Doc", vector, text, 1).into_ast(),
+            traversal.hybrid_search_nodes("Doc", vector, text, 1).into_ast(),
+        )
+        self.assertEqual(
+            traversal.hybridSearchEdges("E", vector, text, 1).into_ast(),
+            traversal.hybrid_search_edges("E", vector, text, 1).into_ast(),
+        )
+        nodes = g().n_with_label("Doc")
+        self.assertEqual(
+            nodes.hybridSearch("Doc", vector, text, 1).into_ast(),
+            nodes.hybrid_search("Doc", vector, text, 1).into_ast(),
+        )
+        self.assertEqual(
+            nodes.vectorSearch("Doc", "embedding", [1], 1).into_ast(),
+            nodes.vector_search("Doc", "embedding", [1], 1).into_ast(),
+        )
+        self.assertEqual(
+            nodes.vectorSearchWith("Doc", "embedding", PropertyInput.param("v"), 1).into_ast(),
+            nodes.vector_search_with("Doc", "embedding", PropertyInput.param("v"), 1).into_ast(),
+        )
+        with self.assertRaises(FrozenInstanceError):
+            vector.k = StreamBound.literal(2)  # type: ignore[misc]
+        with self.assertRaises(FrozenInstanceError):
+            text.property = "title"  # type: ignore[misc]
 
 
 if __name__ == "__main__":

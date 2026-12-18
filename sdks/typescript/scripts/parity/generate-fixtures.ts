@@ -10,6 +10,8 @@ import {
   EdgeRef,
   Expr,
   GrepPattern,
+  HybridTextArm,
+  HybridVectorArm,
   IndexSpec,
   NodeRef,
   Order,
@@ -542,6 +544,65 @@ export function runtimeFixtures(): Fixture[] {
           )
           .returning(["text_hits", "vector_hits"]),
       ).withSearchConsistency(SearchConsistency.Eventual),
+    ),
+    runtime(
+      "028b-read-hybrid-search-nodes",
+      QueryRequest.read(
+        readBatch()
+          .varAs(
+            "hybrid_hits",
+            g()
+              .hybridSearchNodes("ParityUser", HybridVectorArm.of("embedding", [1.0, 0.0, 0.0], 3), HybridTextArm.of("bio", "graph", 5), 4)
+              .project([
+                Projection.property("externalId", "externalId"),
+                Projection.property("$rrf_score", "rrf"),
+                Projection.property("$distance", "distance"),
+              ]),
+          )
+          .returning(["hybrid_hits"]),
+      ),
+    ),
+    runtime(
+      "028c-read-hybrid-search-edges",
+      QueryRequest.read(
+        readBatch()
+          .varAs(
+            "edge_hybrid_hits",
+            g()
+              .hybridSearchEdges("FOLLOWS", HybridVectorArm.of("embedding", [1.0, 0.0], 5), HybridTextArm.of("note", "follows", 5), 3)
+              .project([
+                Projection.property("note", "note"),
+                Projection.property("$rrf_score", "rrf"),
+                Projection.property("$distance", "distance"),
+              ]),
+          )
+          .returning(["edge_hybrid_hits"]),
+      ),
+    ),
+    runtime(
+      "028d-read-hybrid-search-within",
+      QueryRequest.read(
+        readBatch()
+          .varAs(
+            "node_hybrid_hits",
+            g()
+              .nWithLabel("ParityUser")
+              .hybridSearch("ParityUser", HybridVectorArm.of("embedding", [1.0, 0.0, 0.0], 3), HybridTextArm.of("bio", "graph", 5), 3, {
+                rrfK: 10,
+              })
+              .valueMap(["externalId", "$rrf_score", "$distance"]),
+          )
+          .varAs(
+            "edge_hybrid_hits",
+            g()
+              .eWithLabel("FOLLOWS")
+              .hybridSearch("FOLLOWS", HybridVectorArm.of("embedding", [1.0, 0.0], 5), HybridTextArm.of("note", "follows", 5), 3, {
+                rrfK: 10,
+              })
+              .valueMap(["note", "$rrf_score", "$distance"]),
+          )
+          .returning(["node_hybrid_hits", "edge_hybrid_hits"]),
+      ),
     ),
     runtime(
       "029-write-drop-temp-node",
@@ -1404,7 +1465,73 @@ function jsonOnlyFixtures(): Fixture[] {
     remainingWriteContractFixture(),
     grepContractFixture(),
     substringIndexContractFixture(),
+    hybridSearchContractFixture(),
   ];
+}
+
+function hybridSearchContractFixture(): Fixture {
+  return jsonOnly(
+    "917-hybrid-search-shapes",
+    withParams(
+      QueryRequest.read(
+        readBatch()
+          .varAs(
+            "source_nodes",
+            g().hybridSearchNodes(
+              "ParityUser",
+              HybridVectorArm.with("embedding", PropertyInput.param("query_vector"), Expr.param("k")),
+              HybridTextArm.with("bio", PropertyInput.param("query_text"), Expr.param("k")),
+              Expr.param("limit"),
+              { tenantValue: PropertyInput.param("tenant") },
+            ),
+          )
+          .varAs(
+            "source_edges",
+            g().hybridSearchEdges("FOLLOWS", HybridVectorArm.of("embedding", [1.0, 0.0], 5), HybridTextArm.of("note", "follows", 5), 4, {
+              rrfK: 10,
+            }),
+          )
+          .varAs(
+            "within_nodes",
+            g()
+              .nWithLabel("ParityUser")
+              .hybridSearch(
+                "ParityUser",
+                HybridVectorArm.with("embedding", PropertyInput.param("query_vector"), Expr.param("k")),
+                HybridTextArm.with("bio", PropertyInput.param("query_text"), 7),
+                Expr.param("limit"),
+                { rrfK: 1, tenantValue: PropertyInput.param("tenant") },
+              )
+              .bind("hit")
+              .projectBindings([BindingProjection.binding("hit", "$rrf_score", "rrf")]),
+          )
+          .varAs(
+            "within_edges",
+            g()
+              .eWithLabel("FOLLOWS")
+              .hybridSearch("FOLLOWS", HybridVectorArm.of("embedding", [0.0, 1.0], 3), HybridTextArm.of("note", "follows", 3), 2, {
+                tenantValue: "tenant-a",
+              })
+              .count(),
+          )
+          .returning(["source_nodes", "source_edges", "within_nodes", "within_edges"]),
+      ),
+      [
+        ["query_vector", [1.0, 0.0, 0.0]],
+        ["query_text", "graph"],
+        ["k", 5],
+        ["limit", 4],
+        ["tenant", "tenant-a"],
+      ],
+      [
+        ["query_vector", QueryParamType.array(QueryParamType.f64())],
+        ["query_text", QueryParamType.string()],
+        ["k", QueryParamType.i64()],
+        ["limit", QueryParamType.i64()],
+        ["tenant", QueryParamType.string()],
+      ],
+    ),
+  );
 }
 
 function substringIndexContractFixture(): Fixture {
