@@ -1,13 +1,15 @@
 //! Counts over an equality index planned before their parameter has a value.
 //!
 //! The plan reads the parameter when it runs, so one plan counts every value,
-//! and a request that never supplies the value fails by naming it.
+//! and a request that never supplies the value fails by naming it. Whatever the
+//! plan knew, a count keeps the rows its query keeps, so a step that keeps the
+//! first rows does not change what a later step counts.
 
-use db::execution::interpreter::ExecutionValue;
+use db::execution::interpreter::{ExecutionScalar, ExecutionValue};
 use db::{HelixDB, HelixDbSource};
 use helix_ast::batch::{self, ReadBatch};
 use helix_ast::error_code::QueryErrorCode;
-use helix_ast::expr::Predicate;
+use helix_ast::expr::{Expr, Predicate};
 use helix_ast::graph::NodeRef;
 use helix_ast::index::IndexSpec;
 use helix_ast::query::{QueryRequest, QueryValue};
@@ -396,6 +398,426 @@ async fn counts_of_an_unbound_parameter_and_a_range_keep_the_rows_their_query_ke
                     );
                 }
             }
+        }
+    }
+    db.close().await.expect("count fixture closes");
+}
+
+#[tokio::test]
+async fn counts_after_first_rows_keep_the_rows_their_query_keeps() {
+    // Ages and scores fall as IDs rise, and only the highest IDs are `late`: a
+    // window over a range keeps late rows, and one over IDs in order keeps none.
+    let properties = (0..8_i64)
+        .map(|index| {
+            vec![
+                ("tenant", "a".into()),
+                ("code", format!("c{index}").into()),
+                ("age", (80 - index).into()),
+                ("score", (40 - index).into()),
+                ("plain", true.into()),
+                ("body", "hello world".into()),
+                // The last user has no edge, so the two last edges are those of
+                // users five and six.
+                ("late", (index >= 5).into()),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let range = |property| {
+        [
+            IndexSpec::node_range("User", property),
+            IndexSpec::edge_range("FOLLOWS", property),
+        ]
+    };
+    let db = followed_users(
+        "production-first-row-counts",
+        &properties,
+        [
+            IndexSpec::node_equality("User", "tenant"),
+            IndexSpec::edge_equality("FOLLOWS", "tenant"),
+            IndexSpec::node_equality("User", "missing"),
+            IndexSpec::edge_equality("FOLLOWS", "missing"),
+            IndexSpec::node_unique_equality("User", "code"),
+            IndexSpec::edge_unique_equality("FOLLOWS", "code"),
+            IndexSpec::edge_text("FOLLOWS", "body", None::<String>),
+        ]
+        .into_iter()
+        .chain(range("age"))
+        .chain(range("score")),
+    )
+    .await;
+
+    // Teams are late and come after every user in ID order.
+    db.query(QueryRequest::write((0..3).fold(
+        batch::write_batch(),
+        |write, index| {
+            write.var_as(
+                &format!("t{index}"),
+                traversal::g().add_n("Team", vec![("late", PropertyInput::from(true))]),
+            )
+        },
+    )))
+    .await
+    .expect("teams commit");
+
+    let tenant = || Predicate::eq_param("tenant", "t");
+    let age = || Predicate::gt("age", 0_i64);
+    let score = || Predicate::gt("score", 0_i64);
+    let codes = || PropertyValue::StringArray((0..8).map(|index| format!("c{index}")).collect());
+    let nan = || PropertyValue::F64(f64::NAN);
+    let bindings = context::ParamBindings::default()
+        .with_value(
+            ir::NonEmptyString::new("t").expect("parameter name is non-empty"),
+            "a",
+        )
+        .with_value(
+            ir::NonEmptyString::new("code").expect("parameter name is non-empty"),
+            "c6",
+        )
+        .with_value(
+            ir::NonEmptyString::new("tenants").expect("parameter name is non-empty"),
+            PropertyValue::StringArray(vec!["a".to_owned(), "b".to_owned()]),
+        )
+        .with_value(
+            ir::NonEmptyString::new("l").expect("parameter name is non-empty"),
+            2_i64,
+        );
+    // Each filter with the late rows among its first two, and the late users at
+    // the other end of the edges of every row: in age order the last user
+    // claims the last edge first, and in ID order the user before does.
+    let cases = [
+        (vec![tenant(), age()], 2, 2),
+        (vec![age(), tenant()], 2, 2),
+        (vec![tenant(), age(), score()], 2, 2),
+        (vec![Predicate::eq("tenant", "a"), age()], 2, 2),
+        (vec![Predicate::eq("tenant", "a"), age(), score()], 2, 2),
+        (vec![Predicate::eq_param("code", "code"), age()], 1, 2),
+        // Unique owners are read first and the range filters them, in ID order.
+        (vec![Predicate::is_in("code", codes()), age()], 0, 3),
+        (
+            vec![Predicate::is_in_param("tenant", "tenants"), age()],
+            2,
+            2,
+        ),
+        (
+            vec![Predicate::eq("missing", PropertyValue::Null), age()],
+            2,
+            2,
+        ),
+        (
+            vec![
+                Predicate::or(vec![tenant(), Predicate::eq("code", "c1")]),
+                age(),
+            ],
+            2,
+            2,
+        ),
+        (
+            vec![
+                Predicate::or(vec![
+                    Predicate::and(vec![tenant(), score()]),
+                    Predicate::eq("code", "c1"),
+                ]),
+                age(),
+            ],
+            2,
+            2,
+        ),
+        (vec![Predicate::eq("tenant", nan()), age()], 0, 0),
+        // A branch nothing matches leaves the range to drive, alone or not.
+        (
+            vec![
+                tenant(),
+                Predicate::or(vec![Predicate::eq("code", nan()), age()]),
+            ],
+            2,
+            2,
+        ),
+        (
+            vec![Predicate::or(vec![Predicate::eq("code", nan()), age()])],
+            2,
+            2,
+        ),
+        // Without a range to follow, indexes yield IDs in order.
+        (vec![tenant(), Predicate::is_in("code", codes())], 0, 3),
+        (
+            vec![Predicate::or(vec![Predicate::eq("code", "c6"), tenant()])],
+            0,
+            3,
+        ),
+        // A branch with an unindexed conjunct makes the union yield IDs in
+        // order, though its first branch holds a late row.
+        (
+            vec![Predicate::or(vec![
+                Predicate::and(vec![
+                    Predicate::eq("code", "c6"),
+                    Predicate::eq("plain", true),
+                ]),
+                tenant(),
+            ])],
+            0,
+            3,
+        ),
+    ];
+    let late = || Predicate::eq("late", true);
+    let read = |query| {
+        batch::read_batch()
+            .var_as("read", query)
+            .returning(["read"])
+    };
+    let mut first_rows = Vec::new();
+    let mut whole = Vec::new();
+    for (mut predicates, kept, others) in cases {
+        let predicate = match predicates.len() {
+            1 => predicates.remove(0),
+            _ => Predicate::and(predicates),
+        };
+        let users = || {
+            traversal::g()
+                .n_with_label("User")
+                .where_(predicate.clone())
+        };
+        let follows = || {
+            traversal::g()
+                .e_with_label("FOLLOWS")
+                .where_(predicate.clone())
+        };
+        let other_users = || {
+            users()
+                .both_e(Some("FOLLOWS"))
+                .dedup()
+                .other_n()
+                .where_(late())
+        };
+        // A text search over the edges keeps the first row of each edge too.
+        let searched_users = || {
+            users()
+                .both_e(Some("FOLLOWS"))
+                .text_search("FOLLOWS", "body", "hello", 100, None)
+                .other_n()
+                .where_(late())
+        };
+        first_rows.extend([
+            (
+                read(users().limit(2_usize).where_(late()).count()),
+                read(users().limit(2_usize).where_(late()).id()),
+                Some(kept),
+            ),
+            (
+                read(follows().limit(2_usize).where_(late()).count()),
+                read(follows().limit(2_usize).where_(late()).id()),
+                Some(kept),
+            ),
+            (
+                read(other_users().count()),
+                read(other_users().id()),
+                Some(others),
+            ),
+            (
+                read(searched_users().count()),
+                read(searched_users().id()),
+                Some(others),
+            ),
+        ]);
+        // Every other window or dedup a later step reads counts the rows its
+        // query returns.
+        first_rows.extend(
+            [
+                (
+                    users().skip(6_usize).where_(late()).count(),
+                    users().skip(6_usize).where_(late()).id(),
+                ),
+                (
+                    users().range(1_usize, 3_usize).where_(late()).count(),
+                    users().range(1_usize, 3_usize).where_(late()).id(),
+                ),
+                (
+                    users().limit(Expr::param("l")).where_(late()).count(),
+                    users().limit(Expr::param("l")).where_(late()).id(),
+                ),
+                (
+                    users()
+                        .order_by("score", traversal::Order::Asc)
+                        .limit(2_usize)
+                        .where_(late())
+                        .count(),
+                    users()
+                        .order_by("score", traversal::Order::Asc)
+                        .limit(2_usize)
+                        .where_(late())
+                        .id(),
+                ),
+                (
+                    users()
+                        .skip(1_usize)
+                        .where_(late())
+                        .order_by("code", traversal::Order::Desc)
+                        .count(),
+                    users()
+                        .skip(1_usize)
+                        .where_(late())
+                        .order_by("code", traversal::Order::Desc)
+                        .id(),
+                ),
+                (
+                    users()
+                        .both_e(Some("FOLLOWS"))
+                        .dedup()
+                        .limit(3_usize)
+                        .other_n()
+                        .count(),
+                    users()
+                        .both_e(Some("FOLLOWS"))
+                        .dedup()
+                        .limit(3_usize)
+                        .other_n()
+                        .id(),
+                ),
+            ]
+            .map(|(count, rows)| (read(count), read(rows), None)),
+        );
+        first_rows.push((
+            read(follows().limit(2_usize).out_n().where_(late()).count()),
+            read(follows().limit(2_usize).out_n().where_(late()).id()),
+            None,
+        ));
+        whole.extend([read(users().count()), read(follows().count())]);
+    }
+    // Point IDs keep the order they were given in, late rows first.
+    let everyone = read(traversal::g().n_with_label("User").id());
+    let everyone = planning::plan_read_batch(&everyone, &context::PlannerContext::default())
+        .expect("every user plans");
+    let everyone = db
+        .execute(&everyone, context::ParamBindings::default())
+        .await
+        .expect("every user is read");
+    let Some(ExecutionValue::Scalars(everyone)) = everyone.last else {
+        panic!("user IDs are scalars: {:?}", everyone.last);
+    };
+    let mut descending = everyone
+        .iter()
+        .map(|id| {
+            let ExecutionScalar::NodeId(id) = id else {
+                panic!("a user ID: {id:?}");
+            };
+            *id
+        })
+        .collect::<Vec<_>>();
+    descending.sort_unstable_by(|left, right| right.cmp(left));
+    let picked = || {
+        traversal::g()
+            .n(NodeRef::ids(descending.clone()))
+            .where_(tenant())
+    };
+    first_rows.push((
+        read(picked().limit(2_usize).where_(late()).count()),
+        read(picked().limit(2_usize).where_(late()).id()),
+        Some(2),
+    ));
+    whole.push(read(picked().count()));
+
+    // Labels are read one after the other, as listed.
+    for (labels, kept) in [(["Team", "User"], 2), (["User", "Team"], 0)] {
+        let labelled = || {
+            traversal::g().n_where(Predicate::is_in(
+                "$label",
+                PropertyValue::StringArray(labels.map(str::to_owned).into()),
+            ))
+        };
+        first_rows.push((
+            read(labelled().limit(2_usize).where_(late()).count()),
+            read(labelled().limit(2_usize).where_(late()).id()),
+            Some(kept),
+        ));
+        whole.push(read(labelled().count()));
+    }
+
+    for (count, rows, kept) in &first_rows {
+        for planned in [context::ParamBindings::default(), bindings.clone()] {
+            let planned = db.planner_context(planned);
+            let [counted, queried] = [count, rows].map(|read| {
+                planning::plan_read_batch(read, &planned)
+                    .unwrap_or_else(|error| panic!("{error}: {read:?}"))
+            });
+            let queried = db
+                .execute(&queried, bindings.clone())
+                .await
+                .expect("first rows execute");
+            let Some(ExecutionValue::Scalars(queried)) = queried.last else {
+                panic!("first rows are scalars: {:?}", queried.last);
+            };
+            assert!(
+                kept.is_none_or(|kept| queried.len() == kept),
+                "{} rows: {rows:?}",
+                queried.len()
+            );
+            let counted = db
+                .execute(&counted, bindings.clone())
+                .await
+                .expect("count of first rows executes");
+            assert_eq!(
+                counted.last,
+                Some(ExecutionValue::Count(queried.len())),
+                "{count:?}"
+            );
+        }
+    }
+    // A stream saved before or after the window, which a later entry reads,
+    // keeps every row it saw, and the count keeps the rows its query keeps.
+    let first = || {
+        traversal::g()
+            .n_with_label("User")
+            .where_(Predicate::and(vec![tenant(), age()]))
+    };
+    let saved = db
+        .query(
+            QueryRequest::read(
+                batch::read_batch()
+                    .var_as(
+                        "before",
+                        first().as_("all").limit(2_usize).where_(late()).count(),
+                    )
+                    .var_as(
+                        "after",
+                        first().limit(2_usize).where_(late()).as_("kept").count(),
+                    )
+                    .var_as("all_ids", traversal::g().n(NodeRef::var("all")).id())
+                    .var_as("kept_ids", traversal::g().n(NodeRef::var("kept")).id())
+                    .returning(["before", "after", "all_ids", "kept_ids"]),
+            )
+            .with_parameter_value("t", QueryValue::String("a".to_owned())),
+        )
+        .await
+        .expect("saved streams run");
+    assert_eq!(saved["before"].as_u64(), Some(2), "{saved}");
+    assert_eq!(saved["after"].as_u64(), Some(2), "{saved}");
+    assert_eq!(
+        saved["all_ids"].as_array().map(Vec::len),
+        Some(8),
+        "{saved}"
+    );
+    assert_eq!(
+        saved["kept_ids"].as_array().map(Vec::len),
+        Some(2),
+        "{saved}"
+    );
+
+    // Where every row is kept the order does not matter, and the count matches a
+    // filter over every row.
+    for count in &whole {
+        let filtered = planning::plan_read_batch(count, &context::PlannerContext::default())
+            .expect("unindexed count plans");
+        let filtered = db
+            .execute(&filtered, bindings.clone())
+            .await
+            .expect("unindexed count executes");
+        for planned in [context::ParamBindings::default(), bindings.clone()] {
+            let counted = planning::plan_read_batch(count, &db.planner_context(planned))
+                .expect("indexed count plans");
+            let counted = db
+                .execute(&counted, bindings.clone())
+                .await
+                .expect("indexed count executes");
+            assert_eq!(counted.last, filtered.last, "{count:?}");
         }
     }
     db.close().await.expect("count fixture closes");
