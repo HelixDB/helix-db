@@ -103,7 +103,6 @@ impl<D: Distance> BulkVectors<D> {
         }
     }
 
-    /// Number of vectors held.
     pub(crate) fn len(&self) -> usize {
         self.entity_ids.len()
     }

@@ -80,7 +80,6 @@ impl VectorCacheIdentity {
         }
     }
 
-    /// Returns the exact data scope bound by the validated generation.
     pub(crate) const fn scope(&self) -> DataScope {
         self.scope
     }
@@ -90,13 +89,11 @@ impl VectorCacheIdentity {
         self.physical_index_id.get()
     }
 
-    /// Returns the non-zero lifecycle generation in this complete identity.
     #[cfg(test)]
     pub(crate) const fn generation(&self) -> crate::index_lifecycle::IndexGenerationId {
         self.generation
     }
 
-    /// Returns the stable logical index owning this cache entry.
     #[cfg(test)]
     pub(crate) const fn index_id(&self) -> crate::index_lifecycle::IndexId {
         self.index_id
@@ -519,13 +516,11 @@ pub(crate) struct VectorCacheReadGuard {
 }
 
 impl VectorCacheReadGuard {
-    /// Returns the exact identity whose reader lease this guard holds.
     #[cfg(test)]
     pub(crate) fn identity(&self) -> &VectorCacheIdentity {
         self.entry.identity()
     }
 
-    /// Returns the resident store while retaining active-reader ownership.
     pub(crate) fn store(&self) -> &Arc<VectorMemoryStore> {
         &self.store
     }

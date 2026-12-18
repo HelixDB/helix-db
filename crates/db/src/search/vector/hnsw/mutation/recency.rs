@@ -15,7 +15,6 @@ impl CacheSequence {
 
 /// A cached value stamped with the touch that last used it.
 pub(super) trait Touched {
-    /// Returns the touch that last used this value.
     fn last_touch(&self) -> CacheSequence;
 
     /// Stamps this value as used by `touch`.
@@ -63,12 +62,10 @@ impl<K: Copy + Ord + core::hash::Hash, V: Touched> RecencyMap<K, V> {
         self.values.get(key)
     }
 
-    /// Returns whether `key` is cached.
     pub(super) fn contains_key(&self, key: &K) -> bool {
         self.values.contains_key(key)
     }
 
-    /// Returns the number of cached values.
     pub(super) fn len(&self) -> usize {
         self.values.len()
     }
@@ -132,7 +129,6 @@ impl<K: Copy + Ord + core::hash::Hash, V: Touched> RecencyMap<K, V> {
         replaced
     }
 
-    /// Removes the cached value of `key`.
     pub(super) fn remove(&mut self, key: &K) -> Option<V> {
         let removed = self.values.remove(key)?;
         self.settle(*key);

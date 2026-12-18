@@ -30,18 +30,15 @@ impl UnalignedVector {
         unsafe { transmute(bytes) }
     }
 
-    /// Returns the original raw slice of bytes.
     #[inline]
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.vector
     }
 
-    /// Returns wether it is empty or not.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.vector.is_empty()
     }
-    /// Returns the raw pointer to the start of this slice.
     #[inline]
     pub(crate) fn as_ptr(&self) -> *const u8 {
         self.vector.as_ptr()

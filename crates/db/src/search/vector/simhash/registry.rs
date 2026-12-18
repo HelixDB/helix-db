@@ -37,12 +37,10 @@ impl SimHashIdentity {
         }
     }
 
-    /// Returns the projection dimension used for checked allocation.
     pub(crate) const fn dimension(self) -> NonZeroUsize {
         self.dimension
     }
 
-    /// Returns the deterministic random seed bound by the descriptor.
     pub(crate) const fn seed(self) -> u64 {
         self.seed
     }

@@ -87,7 +87,6 @@ pub(crate) fn default_presearch_workers() -> Option<NonZeroUsize> {
 pub(crate) struct PresearchJob {
     /// The inserted entity.
     pub(crate) node_id: NodeId,
-    /// Its vector.
     pub(crate) vector: Vec<f32>,
     /// Its deterministic layer.
     pub(crate) layer: u16,
@@ -243,26 +242,22 @@ impl<D: Distance> Default for SharedGraph<D> {
 }
 
 impl<D: Distance> SharedGraph<D> {
-    /// Returns one retained item.
     pub(super) fn item(&self, layer: u16, node_id: NodeId) -> Option<&SharedItem<D>> {
         let item = self.items.get(&(layer, node_id))?;
         mark_referenced(&item.referenced);
         Some(item)
     }
 
-    /// Returns whether a neighbor row is retained.
     pub(super) fn holds_neighbors(&self, row: NeighborRowId) -> bool {
         self.neighbors.contains_key(&row)
     }
 
-    /// Returns one retained neighbor row.
     pub(super) fn neighbors(&self, row: NeighborRowId) -> Option<&NeighborRowValue> {
         let shared = self.neighbors.get(&row)?;
         mark_referenced(&shared.referenced);
         Some(&shared.value)
     }
 
-    /// Returns the bytes charged to the session budget.
     pub(super) const fn charged_bytes(&self) -> usize {
         self.charged_bytes
     }

@@ -88,7 +88,6 @@ const UPPER_LAYER_SLOT_BYTES: u64 = core::mem::size_of::<(u16, SlabRow)>() as u6
 /// Summary returned after hydrating a vector memory store.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VectorMemoryStoreLoadSummary {
-    /// Number of vector-hot rows loaded into the memory store.
     pub(crate) loaded_entries: usize,
     /// Approximate resident bytes admitted by the loaded rows.
     pub(crate) estimated_bytes: u64,
@@ -228,7 +227,6 @@ pub(crate) enum VectorMemoryAccess {
 }
 
 impl VectorMemoryAccess {
-    /// Constructs a handle with no shared cache capability.
     pub(crate) const fn uncached() -> Self {
         Self::Uncached
     }
@@ -241,7 +239,6 @@ impl VectorMemoryAccess {
         Self::ReadSnapshot { store, pending }
     }
 
-    /// Returns the resident store available to this handle, when one exists.
     pub(crate) const fn store(&self) -> Option<&Arc<VectorMemoryStore>> {
         match self {
             Self::ReadSnapshot { store, .. } => Some(store),
@@ -915,7 +912,6 @@ impl VectorMemoryStore {
         Ok((builder.build(), summary))
     }
 
-    /// Return the index id for this store.
     pub fn index_id(&self) -> u64 {
         self.index_id
     }
@@ -953,40 +949,33 @@ impl VectorMemoryStore {
         self.estimated_bytes
     }
 
-    /// SimHash lookup.
     pub fn get_simhash(&self, node_id: NodeId) -> Option<SimHash> {
         self.simhashes.get(&node_id).map(|entry| *entry)
     }
 
-    /// Remove SimHash entry.
     pub fn remove_simhash(&self, node_id: NodeId) {
         self.simhashes.remove(&node_id);
     }
 
-    /// Upper-neighbor raw-bytes lookup.
     pub fn get_upper_neighbors_bytes(&self, layer: u16, node_id: NodeId) -> Option<Bytes> {
         let row = self.upper_nodes.get(&node_id)?.neighbors.get(layer)?;
         self.chunks.read(row)
     }
 
-    /// Remove one upper-neighbor row.
     pub fn remove_upper_neighbors(&self, layer: u16, node_id: NodeId) {
         self.update_upper_node(node_id, |rows| rows.neighbors.remove(layer));
     }
 
-    /// Upper-vector raw-bytes lookup.
     pub fn get_upper_vector(&self, node_id: NodeId) -> Option<Bytes> {
         let row = self.upper_nodes.get(&node_id)?.vector?;
         self.chunks.read(row)
     }
 
-    /// Remove upper-vector row.
     #[cfg(test)]
     pub fn remove_upper_vector(&self, node_id: NodeId) {
         self.update_upper_node(node_id, |rows| rows.vector = None);
     }
 
-    /// Remove all cache rows for one node.
     pub fn remove_node(&self, node_id: NodeId) {
         self.remove_simhash(node_id);
         self.upper_nodes.remove(&node_id);

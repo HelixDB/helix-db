@@ -213,7 +213,6 @@ impl VectorRowKeyspace {
         self
     }
 
-    /// Returns the complete physical name bound to this row namespace.
     pub(crate) fn physical_name(&self) -> &str {
         &self.physical_name
     }
@@ -499,7 +498,6 @@ impl SimHashDirectoryWindow {
         &self.entries
     }
 
-    /// Consumes the window and returns its validated entries.
     pub(crate) fn into_entries(self) -> Vec<SimHashDirectoryEntry> {
         self.entries
     }
@@ -1311,7 +1309,6 @@ impl<'a, 'txn> VectorWriteRows<'a, 'txn> {
         Ok(())
     }
 
-    /// Returns whether the deployed metadata row already exists.
     pub(crate) async fn metadata_exists(&self) -> Result<bool, HelixDbError> {
         let key = self
             .keyspace
@@ -1359,7 +1356,6 @@ impl<'a, 'txn> VectorWriteRows<'a, 'txn> {
         Ok(())
     }
 
-    /// Deletes one deployed layer-0 neighbor row by typed node identity.
     pub(crate) fn delete_layer0_neighbors(&self, node_id: NodeId) -> Result<(), HelixDbError> {
         let key = self
             .keyspace
@@ -1446,7 +1442,6 @@ impl<'a, 'txn> VectorWriteRows<'a, 'txn> {
         Ok(())
     }
 
-    /// Deletes one deployed upper-layer neighbor row by typed layer and node.
     pub(crate) fn delete_upper_neighbors(
         &self,
         layer: u16,
@@ -1463,7 +1458,6 @@ impl<'a, 'txn> VectorWriteRows<'a, 'txn> {
         Ok(())
     }
 
-    /// Deletes one deployed upper-vector hot row by typed node identity.
     pub(crate) fn delete_upper_vector(&self, node_id: NodeId) -> Result<(), HelixDbError> {
         let key = self
             .keyspace
@@ -1475,7 +1469,6 @@ impl<'a, 'txn> VectorWriteRows<'a, 'txn> {
         Ok(())
     }
 
-    /// Deletes one deployed SimHash row by typed node identity.
     pub(crate) fn delete_simhash(&self, node_id: NodeId) -> Result<(), HelixDbError> {
         let key = self.keyspace.key(VectorKey::SimHash(VectorSimHashKey::new(
             self.keyspace.index_id(),
@@ -1594,7 +1587,6 @@ impl<'a, 'txn> VectorWriteRows<'a, 'txn> {
         Ok(())
     }
 
-    /// Deletes the node-to-layer row for one candidate.
     pub(crate) fn delete_entry_candidate_node(&self, node_id: NodeId) -> Result<(), HelixDbError> {
         let key = self.keyspace.key(VectorKey::EntryCandidateNode(
             VectorEntryCandidateNodeKey::new(self.keyspace.index_id(), node_id),
@@ -1636,7 +1628,6 @@ impl<'a, 'txn> VectorWriteRows<'a, 'txn> {
         Ok(())
     }
 
-    /// Deletes one reverse locator by its typed graph identity.
     pub(crate) fn delete_reverse_locator(
         &self,
         target_node_id: NodeId,

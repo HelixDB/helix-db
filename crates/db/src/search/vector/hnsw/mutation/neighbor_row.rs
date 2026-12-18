@@ -31,7 +31,6 @@ impl HnswLayer {
         Self(layer)
     }
 
-    /// Returns the deployed layer number.
     pub(in crate::search::vector) const fn number(self) -> u16 {
         self.0
     }
@@ -50,13 +49,11 @@ impl NeighborRowId {
         Self { layer, entity }
     }
 
-    /// Returns the row's physical layer.
     #[cfg(test)]
     pub(in crate::search::vector) const fn layer(self) -> HnswLayer {
         self.layer
     }
 
-    /// Returns the row's descriptor-proven entity identity.
     #[cfg(test)]
     pub(in crate::search::vector) const fn entity(self) -> VectorEntityId {
         self.entity
@@ -129,7 +126,6 @@ impl CachedNeighbor {
         }
     }
 
-    /// Returns whether this row has a pending staged value.
     pub(in crate::search::vector) const fn is_dirty(&self) -> bool {
         matches!(self.state, NeighborCacheState::Dirty { .. })
     }
@@ -174,7 +170,6 @@ impl CachedNeighbor {
         };
     }
 
-    /// Returns the touch that last used this row.
     pub(in crate::search::vector) const fn last_touch(&self) -> CacheSequence {
         self.last_touch
     }

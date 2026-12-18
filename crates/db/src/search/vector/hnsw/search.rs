@@ -497,7 +497,6 @@ impl<D: Distance> VectorIndex<D> {
         // always contains real distance-scored candidates.
         let mut simhash_fill_slots: usize = 0;
 
-        // Statistics for monitoring
         let mut _neighbors_examined = 0;
         let mut _simhash_filtered = 0;
         let mut _vectors_loaded = 0;
@@ -519,7 +518,6 @@ impl<D: Distance> VectorIndex<D> {
                 break;
             }
 
-            // Load neighbors from layer 0
             let neighbors = if let Some(cached) = neighbor_cache.get(&current.node_id) {
                 cached.clone()
             } else if let Some(prefetched) = prefetched_neighbor_cache.remove(&current.node_id) {
@@ -956,7 +954,6 @@ impl<D: Distance> VectorIndex<D> {
             debug_assert!(w.len().saturating_add(simhash_fill_slots) <= ef);
         }
 
-        // Convert to results
         let mut results: Vec<SearchResult> = w
             .into_iter()
             .map(|candidate| SearchResult::new(candidate.node_id, candidate.distance()))

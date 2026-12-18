@@ -36,7 +36,6 @@ pub(crate) enum VectorCacheSnapshotSource<'a> {
 }
 
 impl VectorCacheSnapshotSource<'_> {
-    /// The cache role of the node whose storage this is.
     pub(crate) const fn role(self) -> VectorCacheRole {
         match self {
             Self::Writer(_) => VectorCacheRole::Writer,
@@ -110,7 +109,6 @@ impl VectorCacheHydrationBudget {
         }
     }
 
-    /// Returns the bounded byte ceiling, when one exists.
     const fn bytes(self) -> Option<u64> {
         match self {
             Self::Bounded(bytes) => Some(bytes),
