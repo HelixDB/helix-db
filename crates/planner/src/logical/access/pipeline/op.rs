@@ -182,6 +182,42 @@ impl StreamPipelineOp {
         }
     }
 
+    /// Whether a count takes this operator into its window when only such
+    /// operators follow it: a window, `limit`, `skip` or `range` cuts the
+    /// rows to a number of them, and `orderBy` keeps them all, so the order
+    /// they arrive in does not change how many are counted. The count
+    /// terminal and the count rule read a pipeline's trailing window from
+    /// this alone, so they agree on where it starts.
+    ///
+    /// ```
+    /// use helix_planner::ir::StreamBoundPlan;
+    /// use helix_planner::logical::StreamPipelineOp;
+    ///
+    /// let limit = StreamPipelineOp::Limit {
+    ///     count: StreamBoundPlan::Literal(2),
+    /// };
+    /// assert!(limit.ends_as_count_window());
+    /// assert!(!StreamPipelineOp::Distinct.ends_as_count_window());
+    /// ```
+    pub const fn ends_as_count_window(&self) -> bool {
+        match self {
+            Self::Window { .. }
+            | Self::Limit { .. }
+            | Self::Skip { .. }
+            | Self::Range { .. }
+            | Self::Order { .. } => true,
+            Self::Filter { .. }
+            | Self::IndexMembership { .. }
+            | Self::Expand { .. }
+            | Self::VectorSearch { .. }
+            | Self::TextSearch { .. }
+            | Self::Grep { .. }
+            | Self::Variable { .. }
+            | Self::VariableWrite { .. }
+            | Self::Distinct => false,
+        }
+    }
+
     /// What this operator does to the rows that reach it.
     ///
     /// Rewrites that move an operator across another, such as a filter

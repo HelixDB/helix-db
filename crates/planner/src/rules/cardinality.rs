@@ -228,16 +228,7 @@ fn trailing_count_window(
 ) -> Result<(&[logical::StreamPipelineOp], exec::ExecCountWindowPlan), RuleRejection> {
     let suffix_start = ops
         .iter()
-        .rposition(|op| {
-            !matches!(
-                op,
-                logical::StreamPipelineOp::Window { .. }
-                    | logical::StreamPipelineOp::Limit { .. }
-                    | logical::StreamPipelineOp::Skip { .. }
-                    | logical::StreamPipelineOp::Range { .. }
-                    | logical::StreamPipelineOp::Order { .. }
-            )
-        })
+        .rposition(|op| !op.ends_as_count_window())
         .map_or(0, |position| position.saturating_add(1));
     let window = ops[suffix_start..]
         .iter()
@@ -3604,19 +3595,17 @@ mod tests {
             ),
         )
         .unwrap();
-        let [plan] = plans(apply(
-            logical::RootStream::Access(logical::AccessStream::Pipeline(positioned)),
-            context::ParamBindings::default(),
-            BTreeSet::new(),
-        ))
-        .try_into()
-        .unwrap();
+        // The filter reads the rows the limit keeps, so the count counts the
+        // IDs the query's own plan returns.
         assert!(matches!(
-            plan,
-            exec::ExecCountPlan::Stream(exec::ExecCountStreamPlan {
-                cursor: exec::ExecCountCursorPlan::Filter { input, .. },
-                ..
-            }) if matches!(input.as_ref(), exec::ExecCountCursorPlan::Window { .. })
+            plans(apply(
+                logical::RootStream::Access(logical::AccessStream::Pipeline(positioned)),
+                context::ParamBindings::default(),
+                BTreeSet::new(),
+            ))
+            .as_slice(),
+            [exec::ExecCountPlan::InputScalars { window }]
+                if *window == exec::ExecCountWindowPlan::identity()
         ));
 
         let distinct = logical::AccessDistinct::new(node_path(ir::NodeAccessPlan::AllScan));
