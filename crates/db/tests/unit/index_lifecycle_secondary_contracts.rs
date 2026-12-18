@@ -1017,10 +1017,20 @@ async fn authoritative_equality_and_range_verification_reject_every_stale_shape(
     // Residual ranges on other properties are checked on the same record
     // read: each admits exactly what that property's range index serves.
     let age = |query| {
-        ResidualRange::new("age".to_string(), StorageRangeIndexDirection::Asc, query)
-            .unwrap()
-            .expect("servable residual")
+        ResidualCheck::Range(
+            ResidualRange::new("age".to_string(), StorageRangeIndexDirection::Asc, query)
+                .unwrap()
+                .expect("servable residual"),
+        )
     };
+    // So are equalities whose value no equality index holds: a missing
+    // property reads as null.
+    let age_equals = |value| {
+        ResidualCheck::Equality(
+            ResidualEquality::new("age", value).expect("no index holds the value"),
+        )
+    };
+    let mixed = || PropertyValue::Array(vec![PropertyValue::from("a"), PropertyValue::I64(1)]);
     let age_between = |lower: i64, upper: i64| {
         age(Some(SecondaryRangeQuery::Between {
             lower: PropertyValue::I64(lower),
@@ -1055,6 +1065,35 @@ async fn authoritative_equality_and_range_verification_reject_every_stale_shape(
         (Some(PropertyValue::F64(f64::NAN)), vec![age(None)], false),
         (None, vec![age(None)], false),
         (None, Vec::new(), true),
+        (None, vec![age_equals(PropertyValue::Null)], true),
+        (
+            Some(PropertyValue::Null),
+            vec![age_equals(PropertyValue::Null)],
+            true,
+        ),
+        (
+            Some(PropertyValue::I64(3)),
+            vec![age_equals(PropertyValue::Null)],
+            false,
+        ),
+        (
+            Some(PropertyValue::F64(f64::NAN)),
+            vec![age_equals(PropertyValue::Null)],
+            false,
+        ),
+        (Some(mixed()), vec![age_equals(mixed())], true),
+        (
+            Some(PropertyValue::I64(3)),
+            vec![age_equals(mixed())],
+            false,
+        ),
+        (None, vec![age_equals(mixed())], false),
+        // Every check must admit the row.
+        (
+            Some(PropertyValue::I64(3)),
+            vec![age(None), age_equals(PropertyValue::Null)],
+            false,
+        ),
     ] {
         db.put(
             authoritative_property_key(scope, entity),
@@ -1086,6 +1125,58 @@ async fn authoritative_equality_and_range_verification_reject_every_stale_shape(
             .unwrap(),
             admitted,
             "{age_value:?} {residual:?}"
+        );
+    }
+    // Only the first stored value of the property is compared.
+    for (ages, admitted) in [
+        ([PropertyValue::Null, PropertyValue::I64(3)], true),
+        ([PropertyValue::I64(3), PropertyValue::Null], false),
+    ] {
+        db.put(
+            authoritative_property_key(scope, entity),
+            crate::encoding::property::encode_properties(
+                &[
+                    Property::string("$label", "User"),
+                    Property::new("score", PropertyValue::I64(7)),
+                ]
+                .into_iter()
+                .chain(ages.clone().map(|value| Property::new("age", value)))
+                .collect::<Vec<_>>(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            authoritative_range_matches(
+                &db,
+                scope,
+                &range_definition,
+                entity_id,
+                StorageRangeIndexDirection::Asc,
+                &key_value,
+                None,
+                &[age_equals(PropertyValue::Null)],
+                &exact::UnobservedRangeScan,
+            )
+            .await
+            .unwrap(),
+            admitted,
+            "{ages:?}"
+        );
+    }
+    // A value an equality index holds, or a NaN, is read from the index and is
+    // never a residual. Of the rest, only a value the index cannot encode is
+    // one writes reject.
+    for value in [PropertyValue::I64(3), PropertyValue::F64(f64::NAN)] {
+        assert_eq!(ResidualEquality::new("age", value), None);
+    }
+    for (value, rejected) in [(PropertyValue::Null, false), (mixed(), true)] {
+        assert_eq!(
+            ResidualEquality::new("age", value.clone())
+                .expect("no index holds the value")
+                .rejected_by_index(),
+            rejected,
+            "{value:?}"
         );
     }
     // A residual the index would serve no row for is no residual at all.

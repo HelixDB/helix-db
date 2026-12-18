@@ -31,7 +31,11 @@ enum Program<'a> {
 ///
 /// It streams the range in index order and tests every filter before a row is
 /// verified against its record, so a window stops early and only matching
-/// rows are read. Each range filter is read as
+/// rows are read. An equality whose value no index holds, such as a null, is
+/// instead checked on that record, so it reads the records of the rows the
+/// other filters keep and no other row of the label.
+///
+/// Each range filter is read as
 /// [`exec::ExecNodeSecondaryRangePlan::read_as_filter`] says: without a
 /// window's limit, raced against the driver, so the count verifies the
 /// records of the smaller range.
