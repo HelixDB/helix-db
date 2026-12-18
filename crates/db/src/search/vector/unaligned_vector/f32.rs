@@ -11,10 +11,10 @@
 
 use std::{borrow::Cow, mem::size_of};
 
-use bytemuck::{cast_slice, try_cast_slice};
+use bytemuck::cast_slice;
 use byteorder::{ByteOrder, NativeEndian};
 
-use super::{SimHash, SimHashError, SimHasher, SizeMismatch, UnalignedVector};
+use super::{SizeMismatch, UnalignedVector};
 
 impl UnalignedVector {
     /// Creates an unaligned vector from a slice of bytes.
@@ -68,22 +68,5 @@ impl UnalignedVector {
     /// Returns true if all the elements in the vector are equal to 0.
     pub fn is_zero(&self) -> bool {
         self.iter().all(|v| v == 0.0)
-    }
-
-    /// Computes the SimHash of this vector using the provided hasher.
-    ///
-    /// Aligned bytes are hashed as an `f32` slice. Unaligned bytes are hashed
-    /// through a repeatable iterator in the same accumulation order, so both
-    /// paths give the same bits without copying the vector.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SimHashError::DimensionMismatch`] when the vector length
-    /// differs from the dimension bound to `hasher`.
-    pub fn compute_simhash(&self, hasher: &SimHasher) -> Result<SimHash, SimHashError> {
-        let Ok(values) = try_cast_slice::<u8, f32>(self.as_bytes()) else {
-            return hasher.hash_from_repeated_iter(|| self.iter());
-        };
-        hasher.hash_from_slice(values)
     }
 }

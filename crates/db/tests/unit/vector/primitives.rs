@@ -84,7 +84,7 @@ fn simhash_byte_view_contracts() {
         1.0,
         -1.0,
     ];
-    let hasher = unaligned_vector::SimHasher::new_with_seed(values.len(), 42);
+    let hasher = simhash::SimHasher::new_with_seed(values.len(), 42);
     let expected = hasher.hash_from_slice(&values).unwrap();
 
     let aligned = unaligned_vector::UnalignedVector::from_slice(&values);
@@ -106,7 +106,7 @@ fn simhash_byte_view_contracts() {
 
     assert_eq!(
         hasher.hash_from_repeated_iter(|| values[..values.len() - 1].iter().copied()),
-        Err(unaligned_vector::SimHashError::DimensionMismatch {
+        Err(simhash::SimHashError::DimensionMismatch {
             expected: values.len(),
             actual: values.len() - 1,
         })
@@ -122,7 +122,7 @@ fn simhash_byte_view_contracts() {
                 values[..values.len() - 1].iter().copied()
             }
         }),
-        Err(unaligned_vector::SimHashError::DimensionMismatch {
+        Err(simhash::SimHashError::DimensionMismatch {
             expected: values.len(),
             actual: values.len() - 1,
         })
@@ -233,7 +233,7 @@ fn active_primitive_contracts() {
     let other_tail = unaligned_vector::UnalignedVector::from_vec(vec![1.0; 12]);
     assert!(format!("{:?}", &*other_tail).contains("other ..."));
 
-    let hasher = unaligned_vector::SimHasher::new_with_seed(3, 42);
+    let hasher = simhash::SimHasher::new_with_seed(3, 42);
     assert_eq!(hasher.dimension(), 3);
     assert_eq!(hasher.hyperplanes().len(), 64 * 3);
     let from_slice = hasher.hash_from_slice(&[1.0, 2.0, 3.0]).unwrap();
@@ -242,7 +242,7 @@ fn active_primitive_contracts() {
     assert!(from_slice.passes_threshold(&from_slice, 64));
     assert!(matches!(
         hasher.hash_from_slice(&[1.0, 2.0]),
-        Err(unaligned_vector::SimHashError::DimensionMismatch {
+        Err(simhash::SimHashError::DimensionMismatch {
             expected: 3,
             actual: 2
         })
@@ -250,7 +250,7 @@ fn active_primitive_contracts() {
     assert_eq!(borrowed.compute_simhash(&hasher).unwrap(), from_slice);
     assert!(matches!(
         owned.compute_simhash(&hasher),
-        Err(unaligned_vector::SimHashError::DimensionMismatch {
+        Err(simhash::SimHashError::DimensionMismatch {
             expected: 3,
             actual: 2
         })
@@ -317,7 +317,7 @@ fn active_primitive_contracts() {
     assert!(DistanceScore::try_new(f32::NAN).is_err());
 
     assert!(crate::search::vector::select_layer(f32::NAN, &mut rand::rng()) <= 63);
-    let query = unaligned_vector::SimHash::from_bits(0x0123_4567_89AB_CDEF);
+    let query = simhash::SimHash::from_bits(0x0123_4567_89AB_CDEF);
     let mut actual = randomness::SearchSession::for_query(&query, 42, 128);
     let seed = query.bits() ^ 42_u64.rotate_left(17) ^ 128_u64.rotate_left(7);
     let mut expected = randomness::SearchSession::seeded(seed);

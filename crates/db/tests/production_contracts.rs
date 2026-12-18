@@ -15,7 +15,7 @@ use db::execution::interpreter::{
     ElementRef, ExecutionResult, ExecutionScalar, ExecutionValue, ReturnedValue,
 };
 use db::search::vector::distance::{Cosine, Distance, Euclidean, Manhattan};
-use db::search::vector::unaligned_vector::SimHashError;
+use db::search::vector::simhash::SimHashError;
 use db::search::vector::{Item, SimHasher, VectorDistanceMetric};
 use db::{HelixDB, HelixDbSource, ProcessLocalDatabaseToken};
 use helix_ast::batch::{self, BatchEntry, NamedQuery, ReadBatch};
