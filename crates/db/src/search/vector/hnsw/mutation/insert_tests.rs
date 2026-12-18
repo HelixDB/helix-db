@@ -5,7 +5,7 @@ use std::sync::Arc;
 use slatedb::IsolationLevel;
 
 use super::super::session::VectorBuildSession;
-use super::super::test_fixtures::{session_identity, session_test_db};
+use super::super::test_fixtures::session_identity;
 use super::super::FreshVectorBuildProof;
 use super::*;
 use crate::encoding::v2::keys::indexes::vector::{VectorEntryCandidateNodeKey, VectorKey};
@@ -94,7 +94,7 @@ async fn replay_graph(
         )
         .unwrap();
     let index = VectorIndex::<Euclidean>::from_generation(&handle, Arc::default());
-    let db = session_test_db(name).await;
+    let db = test_support::test_inner_db(name).await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     index

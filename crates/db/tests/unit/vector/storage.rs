@@ -2620,12 +2620,11 @@ async fn batch_read_contracts() {
 }
 
 pub(super) async fn database(label: &str) -> slatedb::Db {
-    slatedb::Db::open(
-        format!("vector-storage-{label}-{}", uuid::Uuid::new_v4()),
-        Arc::new(InMemory::new()),
-    )
+    crate::search::vector::test_support::memory_db(&format!(
+        "vector-storage-{label}-{}",
+        uuid::Uuid::new_v4()
+    ))
     .await
-    .expect("vector storage test database opens")
 }
 
 #[test]

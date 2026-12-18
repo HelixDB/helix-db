@@ -336,9 +336,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
 
-    use slatedb::object_store::memory::InMemory;
-    use slatedb::Db;
-
     use super::*;
     use crate::encoding::v2::keys::scope::TenantId;
 
@@ -412,13 +409,6 @@ mod tests {
             config::VectorMemorySettings::default(),
             VectorCacheRole::Writer,
         )
-    }
-
-    async fn writer_db(name: &str) -> Db {
-        Db::builder(name, Arc::new(InMemory::new()))
-            .build()
-            .await
-            .unwrap()
     }
 
     #[tokio::test]
@@ -556,7 +546,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_writer_warms_parts_after_its_first_pass_and_keeps_refreshing() {
-        let db = writer_db("vector-runtime-writer").await;
+        let db = crate::search::vector::test_support::memory_db("vector-runtime-writer").await;
         let runtime = runtime();
         assert_eq!(runtime.started_tasks().await, StartedTasks::None);
         runtime.wait_for_startup_warm().await;
@@ -632,7 +622,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_loop_whose_database_is_gone_releases_its_waiters() {
-        let db = writer_db("vector-runtime-gone").await;
+        let db = crate::search::vector::test_support::memory_db("vector-runtime-gone").await;
         let runtime = runtime();
         let warmed = Arc::new(AtomicUsize::new(0));
         let warm = {
@@ -663,7 +653,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_aborts_an_unfinished_part_warm() {
-        let db = writer_db("vector-runtime-abort").await;
+        let db = crate::search::vector::test_support::memory_db("vector-runtime-abort").await;
         let runtime = runtime();
         runtime
             .start(

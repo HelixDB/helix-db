@@ -1313,10 +1313,6 @@ fn session_identity(
     .unwrap()
 }
 
-async fn session_test_db(name: &str) -> Arc<Db> {
-    Arc::new(Db::open(name, Arc::new(InMemory::new())).await.unwrap())
-}
-
 fn run_build_session_identity_contract<D: Distance>() {
     use crate::encoding::v2::keys::scope::{DataScope, TenantId};
 
@@ -1376,7 +1372,7 @@ async fn run_build_session_limit_contract<D: Distance>() {
     }
     session.restore_cache(identity, cache);
 
-    let db = session_test_db(&format!(
+    let db = test_support::test_inner_db(&format!(
         "production-vector-build-session-limits-{}",
         D::SEMANTICS.metric().as_str()
     ))
@@ -1443,7 +1439,7 @@ async fn run_build_session_flush_recovery_contract<D: Distance>() {
         .unwrap();
     session.restore_cache(identity.clone(), cache);
 
-    let db = session_test_db(&format!(
+    let db = test_support::test_inner_db(&format!(
         "production-vector-build-session-flush-failure-{}",
         D::SEMANTICS.metric().as_str()
     ))
@@ -1479,7 +1475,7 @@ async fn run_build_session_flush_edge_contract<D: Distance>() {
     use crate::encoding::v2::keys::scope::DataScope;
 
     let identity = session_identity(DataScope::LegacyUnscoped, 52);
-    let db = session_test_db(&format!(
+    let db = test_support::test_inner_db(&format!(
         "production-vector-build-session-flush-edges-{}",
         D::SEMANTICS.metric().as_str()
     ))
@@ -1531,7 +1527,7 @@ async fn build_session_reuse_contract() {
         crate::search::vector::ValidatedVectorGenerationHandle::create_current::<Cosine>(identity)
             .unwrap();
     let index = VectorIndex::<Cosine>::from_generation(&handle, Arc::default());
-    let db = session_test_db("production-vector-build-session-traversal-reuse").await;
+    let db = test_support::test_inner_db("production-vector-build-session-traversal-reuse").await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     let mut session = VectorBuildSession::new(NonZeroU64::new(64 * 1024).unwrap());
