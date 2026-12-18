@@ -8830,7 +8830,9 @@ The two failures apply even with `createIndexIfNotExists`.
 Only a label-scoped source reads an index:
 `nWithLabelWhere("User", SourcePredicate.eq("status", "active"))` (or the
 language-equivalent builder), or a `.where(...)` directly after `nWithLabel("User")`. A
-source predicate without a label scans every node.
+`.where(...)` written after `dedup()` or `orderBy()` counts too: Helix runs the filter
+before those steps, so it reaches the source. A source predicate without a label
+scans every node.
 
 | Predicate | Index |
 | --- | --- |
@@ -11200,11 +11202,14 @@ A [range index](/database/helix-db/query-guides/secondary-indexes#range-indexes)
 sort property removes the sort: rows come back in index order, and a following `limit`
 stops the scan early. A native query reads the index in order only when:
 
-- The sort uses one property: `orderBy`, not `orderByMultiple`.
+- The sort uses one property with `orderBy`, or `orderByMultiple` with that property
+  followed by `$id` ascending. Any other `orderByMultiple` list, such as one ending in
+  `$id` descending or naming a second property, still sorts.
 - The traversal starts from a label-scoped source that filters the same property with
   `gt`, `gte`, `lt`, `lte`, or `between`. An `eq` with a literal value qualifies when the
   property has a range index and no equality index.
-- `orderBy` follows that source directly, with only filters in between.
+- Only filters, `within`, `without`, and `dedup()` come between that source and the
+  sort. A `limit`, `skip`, `range`, or traversal step before the sort keeps the sort.
 
 A native query reads an ascending index backwards for a descending sort, so one index
 serves both directions. Cypher and SQL read it only in its own direction; see
