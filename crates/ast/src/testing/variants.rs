@@ -305,6 +305,9 @@ pub fn ast_nodes() -> Vec<AstNode> {
                 direction: RangeIndexDirection::Desc,
             },
         },
+        AstNode::GetIndexBuild {
+            spec: IndexSpec::node_equality("User", "email"),
+        },
         AstNode::GetIndexOperation {
             operation_id: String::from("00000000-0000-0000-0000-000000000001"),
         },
@@ -743,6 +746,7 @@ variant_guard!(ast_variant, AST_VARIANTS, AstNode, {
     AstNode::EdgeProperties { .. } => "edge_properties",
     AstNode::CreateIndex { .. } => "create_index",
     AstNode::DropIndex { .. } => "drop_index",
+    AstNode::GetIndexBuild { .. } => "get_index_build",
     AstNode::GetIndexOperation { .. } => "get_index_operation",
     AstNode::RetryIndexOperation { .. } => "retry_index_operation",
     AstNode::AbortIndexOperation { .. } => "abort_index_operation",

@@ -167,6 +167,7 @@ macro_rules! step_parts {
             | AstNode::TextSearchEdges { .. }
             | AstNode::CreateIndex { .. }
             | AstNode::DropIndex { .. }
+            | AstNode::GetIndexBuild { .. }
             | AstNode::GetIndexOperation { .. }
             | AstNode::RetryIndexOperation { .. }
             | AstNode::AbortIndexOperation { .. } => (None, Vec::new(), [None, None]),

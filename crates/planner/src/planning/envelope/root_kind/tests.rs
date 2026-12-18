@@ -326,6 +326,12 @@ fn ast_root_kind_names_are_stable_for_all_ast_variants() {
             "drop_index",
         ),
         (
+            AstNode::GetIndexBuild {
+                spec: IndexSpec::node_equality("User", "email"),
+            },
+            "get_index_build",
+        ),
+        (
             AstNode::GetIndexOperation {
                 operation_id: "018f0c58-6bc7-7c56-8d3d-9c5f18a0f001".to_owned(),
             },

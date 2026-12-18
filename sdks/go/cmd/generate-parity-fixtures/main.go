@@ -1040,7 +1040,8 @@ func fixtureRawReadSteps() fixture {
 			)).
 			VarAs("raw_edges", helix.G().E(helix.EdgeParam("edge_ids")).Where(helix.PredOr(helix.PredHasKey("since"), helix.PredStartsWith("note", "Alice"))).EdgeHas("weight", helix.F64(1.0)).EdgeHasLabel("FOLLOWS").OrderBy("weight", helix.OrderDesc).EdgeProperties()).
 			VarAs("index_operation", helix.G().GetIndexOperation("018f0c58-6bc7-7c56-8d3d-9c5f18a0f001")).
-			Returning("raw_nodes", "raw_edges", "index_operation"),
+			VarAs("index_build", helix.G().GetIndexBuild(helix.NodeEqualityIndex("ParityUser", "externalId"))).
+			Returning("raw_nodes", "raw_edges", "index_operation", "index_build"),
 	)
 }
 

@@ -9,7 +9,7 @@
 //! uniqueness constraints, range, vector and full-text indexes become their
 //! Helix counterparts. Vector and text indexes are built after the bulk load
 //! because their asynchronous publishers would otherwise backpressure it.
-//! Their builds are recorded in the checkpoint and [`watch`]ed by every run
+//! Their builds are recorded in the checkpoint and watched by every run
 //! until they finish; replay does not wait for them.
 
 use std::collections::BTreeSet;
@@ -19,10 +19,11 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 use helix_ast::prelude::{IndexSpec, VectorDistanceMetric};
 use serde_json::Value;
+use tokio::time::Instant;
 
 use crate::model::NEO4J_ID;
 use crate::requests::{self, HEARTBEAT_LABEL, LEASE_LABEL, STATE_KEY, STATE_LABEL};
-use crate::sink::Sink;
+use crate::sink::{SendError, Sink};
 use crate::source::SourceIndex;
 use crate::state::{IndexMirror, MirroredBuild};
 
@@ -45,11 +46,27 @@ pub async fn create(sink: &Sink, spec: IndexSpec) -> anyhow::Result<Option<Strin
         .send(&requests::create_index(spec.clone()), true)
         .await
         .with_context(|| format!("creating index {spec:?}"))?;
-    Ok(find_str(&response, "operation_id").map(str::to_string))
+    match find_str(&response, "operation_id") {
+        Some(id) => Ok(Some(id.to_owned())),
+        None if find_str(&response, "kind") == Some("already_active") => Ok(None),
+        None => bail!("missing index receipt for {spec:?}: {response}"),
+    }
 }
 
 /// Wait until an index build succeeds; fails if it blocks or aborts.
 pub async fn wait(sink: &Sink, operation_id: &str) -> anyhow::Result<()> {
+    wait_for(sink, operation_id, None).await
+}
+
+/// A uniqueness conversion has no mirrored operation ID in the checkpoint.
+/// Requeue a blocked build once per finalize invocation, at its durable
+/// position. Persistent bad data must return control to the operator.
+async fn wait_for(
+    sink: &Sink,
+    operation_id: &str,
+    unique: Option<&IndexSpec>,
+) -> anyhow::Result<()> {
+    let mut retried = false;
     let mut delay = Duration::from_millis(50);
     loop {
         let response = sink
@@ -57,8 +74,28 @@ pub async fn wait(sink: &Sink, operation_id: &str) -> anyhow::Result<()> {
             .await?;
         match find_str(&response, "status") {
             Some("succeeded") => return Ok(()),
-            Some("blocked" | "aborted") => {
-                bail!("index operation {operation_id} stopped: {response}")
+            Some(status @ ("blocked" | "aborted")) => {
+                let Some(index) = unique else {
+                    bail!("index operation {operation_id} stopped: {response}")
+                };
+                let problem = |reason: &str| {
+                    BuildError::Incomplete(format!(
+                        "{index:?} (operation {operation_id}): {status}. {reason} \
+                         Check constraint values, repeat verification and rerun `finalize`."
+                    ))
+                };
+                if status == "aborted" || retried {
+                    return Err(problem(
+                        find_str(&response, "message")
+                            .or_else(|| find_str(&response, "blocker_code"))
+                            .unwrap_or("Uniqueness could not be enforced."),
+                    )
+                    .into());
+                }
+                retried = true;
+                sink.send(&requests::retry_index_operation(operation_id), true)
+                    .await
+                    .map_err(|err| problem(&format!("retry failed: {err}")))?;
             }
             _ => {}
         }
@@ -167,72 +204,430 @@ pub fn mirror_spec(index: &SourceIndex) -> Option<IndexSpec> {
     }
 }
 
-/// How often [`watch`] polls mirrored builds.
+/// How often to check builds while replay is active or a command is waiting.
 pub const WATCH_EVERY: Duration = Duration::from_secs(10);
 
-/// One status pass over mirrored builds; returns those still running.
-///
-/// A finished build (succeeded, aborted, or no longer retained by Helix) is
-/// logged and dropped. A build blocked by source data (data Neo4j accepts but
-/// the Helix index refuses, e.g. a wrong-length vector) is aborted, so its
-/// queue cannot backpressure replay forever; it stays in the result until
-/// the abort finishes. So does a build whose status is unavailable.
-pub async fn poll(sink: &Sink, builds: Vec<MirroredBuild>) -> Vec<MirroredBuild> {
-    let mut running = Vec::with_capacity(builds.len());
-    for build in builds {
-        let (index, id) = (&build.index, build.operation_id.as_str());
-        let status = match sink.send(&requests::index_operation(id), false).await {
-            Ok(response) => find_str(&response, "status").map(str::to_string),
+/// A timeout is resumable. Incomplete builds require inspection before cutover.
+#[derive(Debug, thiserror::Error)]
+pub enum BuildError {
+    #[error("index wait timed out. Retry with the same checkpoint. Outstanding operations: {0}")]
+    Timeout(String),
+    #[error("index finalization incomplete. {0}")]
+    Incomplete(String),
+}
+
+/// A build stays pending across retries, including while abort cleanup runs.
+/// Expired history alone cannot establish whether an index is active.
+enum Status {
+    Pending(String),
+    Active,
+    Aborted,
+    Unverified,
+}
+
+struct Tracked {
+    build: MirroredBuild,
+    status: Status,
+}
+
+impl Tracked {
+    fn new(build: MirroredBuild) -> Self {
+        Self {
+            build,
+            status: Status::Pending("awaiting status".into()),
+        }
+    }
+
+    async fn poll(&mut self, sink: &Sink) {
+        let Status::Pending(last) = &mut self.status else {
+            return;
+        };
+        let (index, id) = (&self.build.index, self.build.operation_id.as_str());
+        let response = match sink.send(&requests::index_operation(id), false).await {
+            Ok(value) => value,
             Err(err) if err.code() == Some("index_operation_not_found") => {
                 tracing::info!(
                     ?index,
                     operation = id,
-                    "mirrored index build no longer retained"
+                    "mirrored index operation no longer retained"
                 );
-                continue;
+                self.status = Status::Unverified;
+                return;
             }
             Err(err) => {
-                tracing::warn!(%err, ?index, "index status unavailable");
-                None
+                tracing::warn!(%err, operation = id, "index status unavailable");
+                *last = err.to_string();
+                return;
             }
         };
-        match status.as_deref() {
-            Some("succeeded") => tracing::info!(?index, "mirrored index active"),
-            Some("aborted") => tracing::warn!(?index, "mirrored index build aborted"),
+        match find_str(&response, "status") {
+            Some("succeeded") => {
+                tracing::info!(?index, operation = id, "mirrored index active");
+                self.status = Status::Active;
+            }
+            Some("aborted") => {
+                tracing::warn!(?index, operation = id, "mirrored index build aborted");
+                self.status = Status::Aborted;
+            }
             Some("blocked") => {
+                // Free the queue so replay can continue. Even a successful
+                // abort request needs a later poll to confirm completion.
                 tracing::error!(
                     ?index,
                     operation = id,
-                    "mirrored index build blocked by source data; aborting it"
+                    "mirrored index blocked by source data; aborting"
                 );
-                // Watched until its abort cleanup finishes; a failed abort is
-                // retried on the next pass.
-                let _ = sink
-                    .send(&requests::abort_index_operation(id), true)
-                    .await
-                    .inspect_err(|err| {
-                        tracing::error!(%err, operation = id, "aborting blocked index build failed");
-                    });
-                running.push(build);
+                *last = "blocked, abort requested".into();
+                let abort = requests::abort_index_operation(id);
+                let _ = sink.send(&abort, true).await.inspect_err(|err| {
+                    tracing::error!(%err, operation = id, "aborting blocked index build failed");
+                    *last = format!("abort failed: {err}");
+                });
             }
-            _ => running.push(build),
+            other => *last = other.unwrap_or("missing status").to_owned(),
         }
     }
-    running
+
+    fn issue(&self) -> Option<String> {
+        let reason = match &self.status {
+            Status::Pending(last) => last.as_str(),
+            Status::Active => return None,
+            Status::Aborted => "aborted",
+            Status::Unverified => "operation no longer retained, index unverified",
+        };
+        Some(format!(
+            "{:?} (operation {}): {reason}",
+            self.build.index, self.build.operation_id
+        ))
+    }
 }
 
-/// Every `every`, [`poll`] the builds until none is running.
-pub async fn watch(sink: Sink, mut builds: Vec<MirroredBuild>, every: Duration) {
-    while !builds.is_empty() {
-        tokio::time::sleep(every).await;
-        builds = poll(&sink, builds).await;
+/// An expired operation can still have a matching, active index.
+enum BuildLookup {
+    Missing,
+    Retained(String),
+    Expired,
+    Unsupported,
+}
+
+async fn lookup_build(
+    sink: &Sink,
+    index: &IndexSpec,
+    deadline: Instant,
+) -> anyhow::Result<BuildLookup> {
+    let request = requests::index_build(index.clone());
+    let response = tokio::time::timeout_at(deadline, sink.send(&request, false))
+        .await
+        .map_err(|_| BuildError::Timeout(format!("looking up index build {index:?}")))?;
+    match response {
+        Ok(value) => {
+            let id = find_str(&value, "operation_id")
+                .with_context(|| format!("missing build ID for {index:?}"))?;
+            Ok(BuildLookup::Retained(id.to_owned()))
+        }
+        Err(err) if err.code() == Some("index_not_found") => Ok(BuildLookup::Missing),
+        Err(err) if err.code() == Some("index_operation_not_found") => Ok(BuildLookup::Expired),
+        Err(SendError::Rejected {
+            status: 400,
+            code,
+            message,
+        }) if code == "invalid_query_json"
+            && message.contains("unknown variant `get_index_build`") =>
+        {
+            Ok(BuildLookup::Unsupported)
+        }
+        Err(err) => Err(err).with_context(|| format!("looking up index build {index:?}")),
+    }
+}
+
+/// Keep progress in place across awaits so a timeout mid-request can report
+/// every outstanding operation. A restart reads the same IDs from Helix.
+#[derive(Default)]
+pub struct Builds {
+    tracked: Vec<Tracked>,
+    // A crash can leave only the intent, without the create receipts.
+    planned: Vec<IndexSpec>,
+    // Preserve the part of an interrupted plan an older server couldn't
+    // resolve even when mirroring is disabled.
+    unresolved: Vec<IndexSpec>,
+}
+
+impl Builds {
+    pub fn new(mirror: &IndexMirror) -> Self {
+        match mirror {
+            IndexMirror::Pending | IndexMirror::Disabled => Self::default(),
+            IndexMirror::Starting { specs } => Self {
+                planned: specs.clone(),
+                ..Self::default()
+            },
+            IndexMirror::DisabledWithBuilds { builds, unresolved } => Self {
+                tracked: builds.iter().cloned().map(Tracked::new).collect(),
+                unresolved: unresolved.clone(),
+                ..Self::default()
+            },
+            IndexMirror::Started { builds } => Self {
+                tracked: builds.iter().cloned().map(Tracked::new).collect(),
+                ..Self::default()
+            },
+        }
+    }
+
+    fn pending(&self) -> impl Iterator<Item = &MirroredBuild> {
+        self.tracked
+            .iter()
+            .filter(|t| matches!(t.status, Status::Pending(_)))
+            .map(|t| &t.build)
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending().next().is_some()
+    }
+
+    /// Skip new creates without losing the IDs of running builds, including
+    /// those with an unconfirmed abort or temporarily unavailable status.
+    pub(crate) fn disabled_checkpoint(&self) -> IndexMirror {
+        let builds: Vec<_> = self.pending().cloned().collect();
+        if builds.is_empty() && self.unresolved.is_empty() {
+            IndexMirror::Disabled
+        } else {
+            IndexMirror::DisabledWithBuilds {
+                builds,
+                unresolved: self.unresolved.clone(),
+            }
+        }
+    }
+
+    /// An interrupted plan can contain both submitted and unsubmitted
+    /// definitions. Only read here. In particular, a new definition may
+    /// now occupy the same label and property as a superseded one.
+    async fn recover_receipts(&mut self, sink: &Sink, deadline: Instant) -> anyhow::Result<()> {
+        let deferred = std::mem::take(&mut self.unresolved);
+        let mut specs = self.planned.iter().chain(&deferred);
+        while let Some(index) = specs.next() {
+            match lookup_build(sink, index, deadline).await? {
+                BuildLookup::Retained(operation_id) => {
+                    self.tracked.push(Tracked::new(MirroredBuild {
+                        index: index.clone(),
+                        operation_id,
+                    }))
+                }
+                BuildLookup::Missing | BuildLookup::Expired => {}
+                BuildLookup::Unsupported => {
+                    self.unresolved.push(index.clone());
+                    self.unresolved.extend(specs.cloned());
+                    tracing::warn!(
+                        "upgrade Helix to recover interrupted builds by definition. \
+                         Builds without operation IDs cannot be monitored."
+                    );
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// An opt-out can discard receipts after a partial finalize. Never
+    /// replace an already unique index with its temporary plain form.
+    /// A genuine range index conflict must still reach the operator.
+    pub(crate) async fn preserve_conversions(
+        &self,
+        sink: &Sink,
+        indexes: &[SourceIndex],
+        specs: &mut Vec<IndexSpec>,
+        deadline: Instant,
+    ) -> anyhow::Result<()> {
+        for source in indexes {
+            let SourceIndex::Unique { label, property } = source else {
+                continue;
+            };
+            let property = crate::model::helix_property_name(property);
+            let plain = IndexSpec::node_equality(label, &property);
+            if !specs.contains(&plain) {
+                continue;
+            }
+            let unique = IndexSpec::node_unique_equality(label, property);
+            match lookup_build(sink, &unique, deadline).await? {
+                BuildLookup::Missing => continue,
+                BuildLookup::Retained(_) | BuildLookup::Expired => {
+                    tracing::info!(?unique, "preserving uniqueness conversion for finalize");
+                }
+                BuildLookup::Unsupported => {
+                    // Interrupted creates need an idempotent resubmission
+                    // for their receipts. An opt-out has no saved plan, so
+                    // apply the same uniqueness rule as a normal retry.
+                    if self.planned.is_empty() {
+                        tracing::warn!("Helix cannot check converted constraints. Deferring uniqueness to finalize");
+                        *specs = self.retry_specs(indexes);
+                    }
+                    break;
+                }
+            }
+            specs.retain(|spec| spec != &plain);
+        }
+        Ok(())
+    }
+
+    async fn poll(&mut self, sink: &Sink) {
+        for tracked in &mut self.tracked {
+            tracked.poll(sink).await;
+        }
+    }
+
+    fn outstanding(&self) -> String {
+        self.tracked
+            .iter()
+            .filter_map(Tracked::issue)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Poll once before replay to unblock writes. Charge the time to the
+    /// same budget as the final wait, excluding time spent replaying CDC.
+    pub(crate) async fn reattach(
+        &mut self,
+        sink: &Sink,
+        budget: Duration,
+    ) -> anyhow::Result<Duration> {
+        let started = Instant::now();
+        let deadline = started + budget;
+        self.recover_receipts(sink, deadline).await?;
+        tokio::time::timeout_at(deadline, self.poll(sink))
+            .await
+            .map_err(|_| BuildError::Timeout(self.outstanding()))?;
+        Ok(budget.saturating_sub(started.elapsed()))
+    }
+
+    /// Replay can tail indefinitely. Drive the watcher alongside replay and
+    /// keep its progress when replay ends, without spawning a detached task.
+    pub(crate) async fn during_replay<T>(
+        &mut self,
+        sink: &Sink,
+        replay: impl Future<Output = T>,
+    ) -> T {
+        tokio::pin!(replay);
+        tokio::select! {
+            result = &mut replay => result,
+            () = self.watch(sink, WATCH_EVERY) => replay.await,
+        }
+    }
+
+    async fn watch(&mut self, sink: &Sink, every: Duration) {
+        while self.has_pending() {
+            tokio::time::sleep(every).await;
+            self.poll(sink).await;
+        }
+    }
+
+    /// A cutover stop leaves long builds to `finalize`. Make one best-effort
+    /// pass without delaying shutdown for a full network retry budget.
+    pub(crate) async fn handoff(&mut self, sink: &Sink) {
+        let _ = tokio::time::timeout(WATCH_EVERY, self.poll(sink)).await;
+        let operations = self.outstanding();
+        if !operations.is_empty() {
+            tracing::warn!(%operations, "check mirrored indexes with `finalize`");
+        }
+    }
+
+    /// A finite wait includes status requests, aborts, retries and sleeps.
+    pub async fn wait(
+        &mut self,
+        sink: &Sink,
+        budget: Duration,
+        every: Duration,
+    ) -> Result<(), BuildError> {
+        // A short configured wait must allow another observation even
+        // when it is shorter than the usual polling interval.
+        tokio::time::timeout(budget, async {
+            self.poll(sink).await;
+            self.watch(sink, every.min(budget / 4)).await;
+        })
+        .await
+        .map_err(|_| BuildError::Timeout(self.outstanding()))
+    }
+
+    /// Dropping a temporary equality index also retires its operation.
+    /// Never recreate that plain index over a unique one on retry. The
+    /// matching conversion in `finalize` ensures the unique index is active.
+    fn required<'a>(&'a self, indexes: &'a [SourceIndex]) -> impl Iterator<Item = &'a Tracked> {
+        let replacements: BTreeSet<_> = indexes
+            .iter()
+            .filter_map(|index| {
+                let SourceIndex::Unique { label, property } = index else {
+                    return None;
+                };
+                Some((label, crate::model::helix_property_name(property)))
+            })
+            .collect();
+        self.tracked.iter().filter(move |tracked| {
+            !matches!((&tracked.status, &tracked.build.index),
+                (Status::Unverified, IndexSpec::NodeEquality { label, property, unique: false })
+                    if replacements.contains(&(label, property.clone())))
+        })
+    }
+
+    /// Retry from the current Neo4j definitions after old operations have
+    /// settled. Removed definitions fall out of the checkpoint. Changed or
+    /// newly discovered ones use create-if-absent. A plain index backing a
+    /// constraint may already have been upgraded by a previous finalize.
+    pub(crate) fn retry_specs(&self, indexes: &[SourceIndex]) -> Vec<IndexSpec> {
+        assert!(
+            !self.has_pending(),
+            "wait for old builds to settle before planning retries"
+        );
+        indexes
+            .iter()
+            .filter_map(|source| {
+                let spec = mirror_spec(source)?;
+                let previous = self.tracked.iter().find(|t| t.build.index == spec);
+                match previous.map(|t| &t.status) {
+                    Some(Status::Active) => None,
+                    Some(Status::Aborted) => Some(spec),
+                    None if self.planned.contains(&spec) => Some(spec),
+                    _ if matches!(source, SourceIndex::Unique { .. }) => None,
+                    _ => Some(spec),
+                }
+            })
+            .collect()
+    }
+
+    /// Replay can continue after an abort. Cutover cannot.
+    pub(crate) fn ensure_complete(&self, indexes: &[SourceIndex]) -> Result<(), BuildError> {
+        let issues = self
+            .required(indexes)
+            .filter_map(Tracked::issue)
+            .collect::<Vec<_>>();
+        if issues.is_empty() {
+            return Ok(());
+        }
+        Err(BuildError::Incomplete(format!(
+            "Inspect the data and Neo4j definitions, use `run --retry-indexes`, then repeat verification and `finalize`. {}",
+            issues.join(", ")
+        )))
     }
 }
 
 /// Make mirrored uniqueness constraints unique, once replay is finished and
 /// the source is read-only: drop each non-unique equality index and build
 /// the unique one, waiting for it. Fails if the data has duplicates.
-pub async fn finalize(sink: &Sink, indexes: &[SourceIndex]) -> anyhow::Result<()> {
+pub async fn finalize(
+    sink: &Sink,
+    builds: &Builds,
+    indexes: &[SourceIndex],
+    deadline: Instant,
+) -> anyhow::Result<()> {
+    builds.ensure_complete(indexes)?;
+    // A uniqueness conversion may start several new operations. Share the
+    // original deadline across the requests and all of their status polls.
+    async fn bounded<T>(
+        deadline: Instant,
+        pending: &impl std::fmt::Debug,
+        work: impl Future<Output = T>,
+    ) -> Result<T, BuildError> {
+        tokio::time::timeout_at(deadline, work)
+            .await
+            .map_err(|_| BuildError::Timeout(format!("{pending:?}")))
+    }
+
     for index in indexes {
         let SourceIndex::Unique { label, property } = index else {
             continue;
@@ -245,12 +640,17 @@ pub async fn finalize(sink: &Sink, indexes: &[SourceIndex]) -> anyhow::Result<()
         };
         // Rerunnable: after a crash between the drop and the build, the plain
         // index is already gone.
-        match sink.send(&requests::drop_index(plain), true).await {
-            Ok(response) => {
-                if let Some(op) = find_str(&response, "operation_id") {
-                    wait(sink, op).await?;
-                }
-            }
+        match bounded(
+            deadline,
+            index,
+            sink.send(&requests::drop_index(plain), true),
+        )
+        .await?
+        {
+            Ok(response) => match find_str(&response, "operation_id") {
+                Some(op) => bounded(deadline, &op, wait(sink, op)).await??,
+                None => tracing::debug!(?index, "no drop operation to wait for"),
+            },
             Err(err) if err.code() == Some("index_not_found") => {}
             Err(err) => return Err(err.into()),
         }
@@ -260,41 +660,44 @@ pub async fn finalize(sink: &Sink, indexes: &[SourceIndex]) -> anyhow::Result<()
             property,
             unique: true,
         };
-        if let Some(op) = create(sink, unique.clone()).await? {
-            wait(sink, &op)
-                .await
-                .with_context(|| format!("building {unique:?}"))?;
-        }
+        let Some(op) = bounded(deadline, &unique, create(sink, unique.clone())).await?? else {
+            tracing::info!(?unique, "uniqueness constraint already active");
+            continue;
+        };
+        bounded(deadline, &op, wait_for(sink, &op, Some(&unique)))
+            .await?
+            .with_context(|| format!("building {unique:?}"))?;
         tracing::info!(?unique, "uniqueness constraint active");
     }
     Ok(())
 }
 
-/// Watch the builds an earlier run started, before this run replays: a
-/// build blocked by source data refuses replay's writes once its queue
-/// fills, so one [`poll`] runs (and aborts it) now; the rest are [`watch`]ed
-/// on `watcher`.
-pub async fn reattach(
+/// Submit a freshly reconciled plan after catch-up. A timeout or stop
+/// can lose a response, so the plan must already be durable.
+pub(crate) async fn start_builds(
     sink: &Sink,
-    mirror: &IndexMirror,
-    watcher: &mut tokio::task::JoinSet<()>,
-    every: Duration,
-) {
-    let IndexMirror::Started { builds } = mirror else {
-        return;
-    };
-    let running = poll(sink, builds.clone()).await;
-    watcher.spawn(watch(sink.clone(), running, every));
-}
-
-/// Create every mirrored index; returns the builds not active yet.
-///
-/// Rerunnable: an index still building converges on its running build, whose
-/// operation id is returned again.
-pub async fn mirror(sink: &Sink, indexes: &[SourceIndex]) -> anyhow::Result<Vec<MirroredBuild>> {
+    specs: impl IntoIterator<Item = IndexSpec>,
+    deadline: Instant,
+) -> anyhow::Result<Vec<MirroredBuild>> {
     let mut builds = Vec::new();
-    for index in indexes.iter().filter_map(mirror_spec) {
-        let operation = create(sink, index.clone()).await?;
+    for index in specs {
+        let result = tokio::time::timeout_at(deadline, create(sink, index.clone()))
+            .await
+            .map_err(|_| BuildError::Timeout(format!("creating {index:?}")))?;
+        let operation = match result {
+            Err(err)
+                if err.downcast_ref::<SendError>().and_then(SendError::code)
+                    == Some("index_definition_conflict") =>
+            {
+                return Err(BuildError::Incomplete(format!(
+                    "{index:?} conflicts with an existing Helix index. Compare the definitions, \
+                     reconcile the conflict and use `run --retry-indexes`, or resume with \
+                     `run --no-mirror-indexes` to skip mirroring. {err:#}"
+                ))
+                .into());
+            }
+            other => other?,
+        };
         tracing::info!(?index, ?operation, "mirrored index created");
         let Some(operation_id) = operation else {
             continue;

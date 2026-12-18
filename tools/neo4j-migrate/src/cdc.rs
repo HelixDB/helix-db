@@ -533,6 +533,25 @@ impl Applier<'_> {
     }
 }
 
+/// Keep tailing until an index wait completes. Drain the writer even on a
+/// timeout or a stop request before replacing the checkpoint or releasing
+/// the lease. A replay failure cancels the wait immediately.
+pub(crate) async fn follow_during<T, Replay>(
+    follow: impl FnOnce(tokio::sync::watch::Receiver<bool>) -> Replay,
+    work: impl Future<Output = T>,
+) -> anyhow::Result<(String, T)>
+where
+    Replay: Future<Output = anyhow::Result<String>>,
+{
+    let (done, stop) = tokio::sync::watch::channel(false);
+    let finish = async {
+        let result = work.await;
+        done.send_replace(true);
+        anyhow::Ok(result)
+    };
+    futures::try_join!(follow(stop), finish)
+}
+
 impl Replayer<'_> {
     fn applier(&self) -> Applier<'_> {
         Applier {
@@ -929,6 +948,38 @@ mod tests {
         assert!(err.to_string().contains("FULL"));
     }
 
+    #[tokio::test]
+    async fn retry_waits_keep_tailing_and_drain_the_last_batch_even_on_timeout() {
+        let (read, batch) = tokio::sync::oneshot::channel();
+        let work = async {
+            batch.await.unwrap();
+            Err::<(), _>("index timeout")
+        };
+        let (cursor, result) = follow_during(
+            |mut stop| async move {
+                assert!(!*stop.borrow());
+                read.send(()).unwrap();
+                stop.wait_for(|stop| *stop).await.unwrap();
+                // The writer commits even the batch read just before stop.
+                tokio::task::yield_now().await;
+                Ok("cursor-2".into())
+            },
+            work,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cursor, "cursor-2");
+        assert_eq!(result, Err("index timeout"));
+
+        let failure = follow_during(
+            |_| async { bail!("replay failed") },
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.to_string(), "replay failed");
+    }
+
     #[test]
     fn only_value_errors_are_dead_lettered() {
         let rejected = |code: &str| SendError::Rejected {
@@ -938,6 +989,7 @@ mod tests {
         };
         assert!(dead_letterable(&rejected("invalid_vector_dimension")));
         assert!(!dead_letterable(&rejected("storage_error")));
+        assert!(!dead_letterable(&rejected("unique_constraint_violation")));
         assert!(!dead_letterable(&rejected("lease_lost")));
         assert!(!dead_letterable(&SendError::OutcomeUnknown("x".into())));
     }
