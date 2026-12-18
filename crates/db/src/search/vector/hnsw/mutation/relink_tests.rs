@@ -142,3 +142,53 @@ async fn relink_skips_candidates_without_an_item() {
         Some(vec![2])
     );
 }
+
+#[tokio::test]
+async fn an_overfull_relink_drops_neighbors_without_an_item() {
+    // Deleting node 1 leaves node 2 with the dangling node 60 and offers it
+    // nodes 3 and 4: three neighbors for a limit of two, so the row is
+    // selected again from the neighbors that still have an item.
+    let (db, index) = upper_layer_fixture(
+        "relink-overfull-dangling",
+        &[
+            (1, [1.0, 0.0]),
+            (2, [0.9, 0.1]),
+            (3, [0.0, 1.0]),
+            (4, [0.5, 0.5]),
+        ],
+        &[(1, &[2, 3]), (2, &[1, 60]), (3, &[1, 4])],
+    )
+    .await;
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+    let measured = MeasuredVectorTransaction::new(&txn);
+    let identity = index.build_session_identity().clone();
+    let mut session = VectorBuildSession::<Cosine>::new(NonZeroU64::new(1 << 34).unwrap());
+    let mut cache = session.take_cache(&identity, 4, 2).unwrap();
+
+    index
+        .delete_from_layer(
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut cache,
+                scratch: &mut MutationScratch::default(),
+            },
+            1,
+            1,
+            2,
+            &[],
+        )
+        .await
+        .unwrap();
+    session.restore_cache(identity, cache);
+    session.flush_all(&measured).unwrap();
+    let relinked = index
+        .load_upper_neighbors(&txn, 1, 2)
+        .await
+        .unwrap()
+        .expect("node 2 keeps a row");
+    assert_eq!(
+        relinked.iter().copied().collect::<HashSet<_>>(),
+        HashSet::from([3, 4]),
+        "node 2 relinked to {relinked:?}"
+    );
+}
