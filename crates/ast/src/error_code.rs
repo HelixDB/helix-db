@@ -36,7 +36,8 @@ pub enum QueryErrorCode {
     UnsupportedEdgeAllTarget,
     /// An index expression was not a literal or parameter.
     NonLiteralIndexExpression,
-    /// A parameter required to select an equality algorithm was not bound.
+    /// Reserved. A query that reads an unbound parameter fails with
+    /// [`Self::UnboundParameter`] when it runs.
     MissingPlanningEqualityParameter,
     /// A bound equality parameter cannot be represented by an index literal.
     UnsupportedPlanningEqualityParameter,

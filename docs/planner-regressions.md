@@ -92,7 +92,10 @@ cargo run --release -p db --example cypher_scaling > target/cypher-scaling.json
 
 That executable asserts result/resource contracts and records logical reads,
 foreground object-store reads, query admission peaks, planner work and elapsed
-time separately. Keep the same cases and sizes in before/after comparisons.
+time separately. It stops at the first exceeded guard, so its own test runs
+every case at size 200 in CI. When a change moves reads on purpose, such as from
+multi-gets to point gets, update the guard with it. Keep the same cases and
+sizes in before/after comparisons.
 Logical KV reads are not necessarily remote requests, and admission peaks do not
 include all native buffers or allocator overhead. Timing requires repeated runs
 under comparable cache and storage conditions; do not infer a latency improvement

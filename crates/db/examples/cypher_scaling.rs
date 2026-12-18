@@ -11,20 +11,6 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn main() -> Result<()> {
-    // Match the existing index lifecycle integration suite's stack allowance.
-    std::thread::Builder::new()
-        .name("cypher-scaling".into())
-        .stack_size(16 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(run())
-        })?
-        .join()
-        .expect("benchmark thread did not panic")
-}
-async fn run() -> Result<()> {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     let sizes = if arguments.is_empty() {
         vec![64, 512, 4096]
@@ -34,8 +20,32 @@ async fn run() -> Result<()> {
             .map(|value| value.parse())
             .collect::<std::result::Result<Vec<usize>, _>>()?
     };
-    if sizes.iter().any(|n| !(3..=100_000).contains(n)) {
-        return Err("benchmark sizes must be between 3 and 100000".into());
+    println!("{}", serde_json::to_string_pretty(&report(sizes)?)?);
+    Ok(())
+}
+
+/// Measures every case at each size, failing on the first wrong result or
+/// exceeded guard.
+fn report(sizes: Vec<usize>) -> Result<serde_json::Value> {
+    // Match the existing index lifecycle integration suite's stack allowance.
+    std::thread::Builder::new()
+        .name("cypher-scaling".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(run(sizes))
+        })?
+        .join()
+        .expect("benchmark thread did not panic")
+}
+
+async fn run(sizes: Vec<usize>) -> Result<serde_json::Value> {
+    // `composed_window_limit` expects three rows past a skip of two, and by
+    // 36,000 creating the fixture exceeds the query memory budget.
+    if sizes.iter().any(|n| !(5..=32_768).contains(n)) {
+        return Err("benchmark sizes must be between 5 and 32768".into());
     }
     let mut reports = Vec::new();
     for size in sizes {
@@ -59,16 +69,12 @@ async fn run() -> Result<()> {
         reports.extend(measure_duplicate_join(size).await?);
         reports.extend(measure_product(size).await?);
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "schema_version":1,"storage":"local_disk","debug_build":cfg!(debug_assertions),
-            "memory_measurement":"query admission estimate; excludes unintegrated native buffers",
-            "storage_measurement":"foreground object-store reads and cache accesses from SlateDB task-scoped observer",
-            "samples":reports
-        }))?
-    );
-    Ok(())
+    Ok(json!({
+        "schema_version":1,"storage":"local_disk","debug_build":cfg!(debug_assertions),
+        "memory_measurement":"query admission estimate; excludes unintegrated native buffers",
+        "storage_measurement":"foreground object-store reads and cache accesses from SlateDB task-scoped observer",
+        "samples":reports
+    }))
 }
 
 async fn fixture(db: &HelixDB, size: usize) -> Result<()> {
@@ -579,14 +585,16 @@ async fn measure_cases(
                 .into());
             }
             // A limit across a pure OPTIONAL MATCH expands only demanded
-            // parents, and stops a hub parent after one correlated batch.
+            // parents, and stops a hub parent after one correlated batch: 170
+            // edge pairs, each one point get and two multi-get keys.
             if (case == "optional_limit"
-                && (response.resources.reads.point_gets > 4
+                && (response.resources.reads.scans != 0
+                    || response.resources.reads.point_gets > 4
                     || response.resources.reads.multi_get_keys > 16))
                 || (case == "optional_hub_limit"
-                    && (response.resources.reads.point_gets > 4
-                        // Smaller hubs fit one correlated batch either way.
-                        || (size > 512 && response.resources.reads.multi_get_keys > 1536)))
+                    && (response.resources.reads.scans != 0
+                        || response.resources.reads.point_gets > 180
+                        || response.resources.reads.multi_get_keys > 360))
             {
                 return Err(format!(
                     "{case} expanded beyond its demanded parents at size {size}: {:?}",
@@ -712,23 +720,46 @@ async fn measure_cases(
                     response.resources.peak_memory_bytes, response.resources.reads,
                 ).into());
             }
-            if matches!(
-                case,
-                "correlated_index_chain"
-                    | "correlated_index_product"
-                    | "correlated_index_join"
-                    | "barrier_distinct_product"
-                    | "barrier_sorted_top_k"
-                    | "barrier_aggregate_star"
-            ) && (response.resources.peak_memory_bytes > 2 * 1024 * 1024 + 64 * size
-                || response.resources.reads.scans != 0
-                || response.resources.reads.point_gets > 12 * size + 2)
-            {
+            // Every probe is one point get for its index entry, and every match
+            // one for its owner's record. An expanded match adds one for its
+            // neighbor row and one for the pair row of each edge. The chain and
+            // the join probe 4 * size rows, the star one key, and the others
+            // `probes` keys. Multi-gets read endpoints and properties: two
+            // batches for an expanded probe, one for a joined probe, and shared
+            // batches for the rest.
+            let probes = size.min(64);
+            let indexed_reads = match case {
+                "correlated_index_chain" => Some((16 * size, 9 * size + 8)),
+                "correlated_index_join" => Some((8 * size, 5 * size + 8)),
+                "correlated_index_product" | "barrier_distinct_product" => {
+                    Some((2 * probes + 1, (probes + 1) * size.div_ceil(128) + 8))
+                }
+                "barrier_sorted_top_k" => Some((4 * probes, 2 * probes + 8)),
+                "barrier_aggregate_star" => Some((size + 1, 8 * size.div_ceil(256) + 8)),
+                _ => None,
+            };
+            // The join retains its build side in a table that doubles, so a row
+            // costs up to 2 * 8/7 buckets of 145 bytes just after it grows.
+            let indexed_memory = match case {
+                "correlated_index_join" => 1024 * 1024 + 352 * size,
+                _ => 2 * 1024 * 1024 + 64 * size,
+            };
+            if indexed_reads.is_some_and(|(point_gets, multi_get_batches)| {
+                response.resources.peak_memory_bytes > indexed_memory
+                    || response.resources.reads.scans != 0
+                    || response.resources.reads.point_gets > point_gets
+                    || response.resources.reads.multi_get_batches > multi_get_batches
+            }) {
                 return Err(format!("{case} exceeded its indexed pattern memory/read guard at size {size}: peak={}, reads={:?}",response.resources.peak_memory_bytes,response.resources.reads).into());
             }
-            if case == "star_limit" && response.resources.reads.multi_get_keys > 16 {
+            if case == "star_limit"
+                && (response.resources.reads.scans != 0
+                    || response.resources.reads.point_gets > 4
+                    || response.resources.reads.multi_get_keys > 16)
+            {
                 return Err(format!(
-                    "limited graph expansion read the whole neighborhood at size {size}"
+                    "{case} read beyond its demanded edge at size {size}: {:?}",
+                    response.resources.reads,
                 )
                 .into());
             }
@@ -743,11 +774,13 @@ async fn measure_cases(
             }
             if case == "bound_chain"
                 && (response.resources.reads.scans != 0
-                    || response.resources.reads.point_gets > 2 * size + 1
-                    || response.resources.reads.multi_get_batches > 7 * size + 64)
+                    || response.resources.reads.point_gets > 4 * size + 1
+                    || response.resources.reads.multi_get_batches
+                        > 4 * size + 2 * size.div_ceil(512) + 8)
             {
-                // The two expansions retain per-parent topology reads. Final
-                // pattern metadata must share batches across those parents.
+                // The two expansions retain per-parent topology reads: a
+                // neighbor row and the pair row of its one edge. Final pattern
+                // metadata must share batches across those parents.
                 return Err(format!(
                     "bound-chain property hydration regressed at size {size}: {:?}",
                     response.resources.reads,
@@ -759,7 +792,8 @@ async fn measure_cases(
                     || response.resources.reads.multi_get_batches > 6 * size.div_ceil(512) + 4)
             {
                 return Err(format!(
-                    "star expansion failed to batch edge-pair reads at size {size}"
+                    "{case} exceeded its edge read guard at size {size}: {:?}",
+                    response.resources.reads,
                 )
                 .into());
             }
@@ -770,12 +804,28 @@ async fn measure_cases(
                     format!("UNWIND failed to batch input property reads at size {size}").into(),
                 );
             }
-            if matches!(case, "chain" | "cycle")
-                && response.resources.reads.multi_get_batches
-                    > 2 * size + 10 * (3 * size).div_ceil(512) + 8
-            {
+            // Each hop reads its parents' neighbor rows again, one point get
+            // each, while an edge's pair row is read once and then reused from
+            // the request's read cache. The cycle looks up the pair of each
+            // closing edge too. The chain's last parent ends on its first edge,
+            // whose pair row a full cache has evicted. Endpoints and properties
+            // share batches.
+            let batches = size.div_ceil(512);
+            let expansion_reads = match case {
+                "chain" => Some((3 * size + 2, 10 * batches + 2)),
+                "cycle" => Some((4 * size + 1, 10 * batches + 2)),
+                "skew" => Some((3 * size, 5 * batches + 4)),
+                "optional" => Some((size + 1, batches + 1)),
+                _ => None,
+            };
+            if expansion_reads.is_some_and(|(point_gets, multi_get_batches)| {
+                response.resources.reads.scans != 0
+                    || response.resources.reads.point_gets > point_gets
+                    || response.resources.reads.multi_get_batches > multi_get_batches
+            }) {
                 return Err(format!(
-                    "{case} failed to batch endpoint reads across parents at size {size}"
+                    "{case} exceeded its expansion read guard at size {size}: {:?}",
+                    response.resources.reads,
                 )
                 .into());
             }
@@ -788,4 +838,42 @@ async fn measure_cases(
         }
     }
     Ok(measurements)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Reads do not depend on timing or the build profile, so a change that
+    /// moves a case past its read guard fails here. The hub has 198 edges,
+    /// more than the 170 of one correlated batch, so reading it whole shows.
+    /// The join's hash table comes near its memory guard at this size too; the
+    /// other memory guards need larger ones.
+    ///
+    /// A guard finds its case by name, so a renamed case would lose it.
+    #[test]
+    fn every_case_stays_within_its_read_guards() {
+        let report = super::report(vec![200]).unwrap();
+        let samples = report["samples"].as_array().unwrap();
+        for guarded in [
+            "bound_chain",
+            "chain",
+            "cycle",
+            "skew",
+            "optional",
+            "optional_limit",
+            "optional_hub_limit",
+            "star",
+            "star_limit",
+            "correlated_index_chain",
+            "correlated_index_join",
+            "correlated_index_product",
+            "barrier_distinct_product",
+            "barrier_sorted_top_k",
+            "barrier_aggregate_star",
+        ] {
+            assert!(
+                samples.iter().any(|sample| sample["case"] == guarded),
+                "{guarded} ran"
+            );
+        }
+    }
 }

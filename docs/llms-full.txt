@@ -8830,7 +8830,9 @@ The two failures apply even with `createIndexIfNotExists`.
 Only a label-scoped source reads an index:
 `nWithLabelWhere("User", SourcePredicate.eq("status", "active"))` (or the
 language-equivalent builder), or a `.where(...)` directly after `nWithLabel("User")`. A
-source predicate without a label scans every node.
+`.where(...)` written after `dedup()` or `orderBy()` counts too: Helix runs the filter
+before those steps, so it reaches the source. A source predicate without a label
+scans every node.
 
 | Predicate | Index |
 | --- | --- |
@@ -11200,11 +11202,14 @@ A [range index](/database/helix-db/query-guides/secondary-indexes#range-indexes)
 sort property removes the sort: rows come back in index order, and a following `limit`
 stops the scan early. A native query reads the index in order only when:
 
-- The sort uses one property: `orderBy`, not `orderByMultiple`.
+- The sort uses one property with `orderBy`, or `orderByMultiple` with that property
+  followed by `$id` ascending. Any other `orderByMultiple` list, such as one ending in
+  `$id` descending or naming a second property, still sorts.
 - The traversal starts from a label-scoped source that filters the same property with
   `gt`, `gte`, `lt`, `lte`, or `between`. An `eq` with a literal value qualifies when the
   property has a range index and no equality index.
-- `orderBy` follows that source directly, with only filters in between.
+- Only filters, `within`, `without`, and `dedup()` come between that source and the
+  sort. A `limit`, `skip`, `range`, or traversal step before the sort keeps the sort.
 
 A native query reads an ascending index backwards for a descending sort, so one index
 serves both directions. Cypher and SQL read it only in its own direction; see
@@ -13641,11 +13646,18 @@ request stays well inside them. Parallel batches can conflict; resend a `409` wi
 Pass the IDs as a list parameter. Up to 256 IDs read those nodes directly, with or
 without a label:
 
-```cypher
-MATCH (n:Person)
-WHERE id(n) IN $ids
-RETURN n
+```json
+{
+  "query": "MATCH (n:Person) WHERE id(n) IN $ids RETURN n",
+  "parameters": { "ids": [7, 9, 12] }
+}
 ```
+
+Send the IDs as integers. Results carry node IDs as decimal strings, and an integer
+never equals a string, so `"ids": ["7", "9"]` matches no node. Convert each ID to an
+integer first; send one outside the JavaScript safe range as a
+[tagged integer](#values-and-parameters) (`{"$type":"integer","value":"..."}`), or as a
+`bigint` in TypeScript.
 
 A list parameter with more than 256 IDs, or an ID from a variable
 (`UNWIND $ids AS i MATCH (n) WHERE id(n) = i`), scans the label, or every node when
@@ -14950,7 +14962,7 @@ to address the failure. Each code has one HTTP status at every boundary, except
 | `invalid_index_operation_id` | An index lifecycle operation ID is invalid. | 400 | After fixing the ID | Yes |
 | `unsupported_edge_all_target` | An all-edges reference was used as a finite mutation target. | 400 | After changing the traversal | Yes |
 | `non_literal_index_expression` | An index operation expression is not a literal or parameter. | 400 | After changing the expression | Yes |
-| `missing_planning_equality_parameter` | A parameter needed to plan an equality lookup is not bound. | 400 | After binding the parameter | Yes |
+| `missing_planning_equality_parameter` | Reserved; no query returns it. A query that reads an unbound parameter returns `unbound_parameter`. | 400 | After binding the parameter | Yes |
 | `unsupported_planning_equality_parameter` | An equality parameter cannot be represented by the selected index. | 400 | After changing the parameter value | Yes |
 | `invalid_search_tenant` | A tenant was supplied for an unscoped search index. | 400 | After fixing tenant usage | Yes |
 | `invalid_search_tenant_value` | A search tenant value has the wrong shape. | 400 | After fixing the value | Yes |

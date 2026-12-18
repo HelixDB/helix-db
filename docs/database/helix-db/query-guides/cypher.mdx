@@ -606,11 +606,18 @@ request stays well inside them. Parallel batches can conflict; resend a `409` wi
 Pass the IDs as a list parameter. Up to 256 IDs read those nodes directly, with or
 without a label:
 
-```cypher
-MATCH (n:Person)
-WHERE id(n) IN $ids
-RETURN n
+```json
+{
+  "query": "MATCH (n:Person) WHERE id(n) IN $ids RETURN n",
+  "parameters": { "ids": [7, 9, 12] }
+}
 ```
+
+Send the IDs as integers. Results carry node IDs as decimal strings, and an integer
+never equals a string, so `"ids": ["7", "9"]` matches no node. Convert each ID to an
+integer first; send one outside the JavaScript safe range as a
+[tagged integer](#values-and-parameters) (`{"$type":"integer","value":"..."}`), or as a
+`bigint` in TypeScript.
 
 A list parameter with more than 256 IDs, or an ID from a variable
 (`UNWIND $ids AS i MATCH (n) WHERE id(n) = i`), scans the label, or every node when
