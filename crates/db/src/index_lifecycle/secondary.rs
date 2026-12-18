@@ -42,7 +42,7 @@ use crate::encoding::v2::keys::{
 #[cfg(test)]
 use crate::encoding::v2::values::id_allocation::IdAllocationWatermarkValue;
 use crate::encoding::v2::values::property::equality_index_value::{
-    project_equality_value, EqualityValueProjection,
+    prepare_equality_value, project_equality_value, EqualityValueProjection,
 };
 use crate::encoding::v2::values::property::range_index_value::{
     project_range_value, CanonicalRangeValue, RangeValueProjection,
@@ -5277,6 +5277,92 @@ impl ResidualRange {
     }
 }
 
+/// An equality on another property of a range scan's label whose value no
+/// equality index holds (a null, or a value the index cannot encode), checked
+/// on each scanned row's authoritative record.
+///
+/// It admits a row whose first stored value of the property equals the value,
+/// a missing property reading as null. Those are the rows a read of the
+/// label's rows outside the equality index admits, without reading them: an
+/// indexed row holds a value the index can encode, which equals neither a
+/// null nor a value the index cannot encode. That rests on writes rejecting
+/// values the index cannot encode, and on parameters arriving with a nonempty
+/// list of datetimes as [`PropertyValue::DateTimeArray`], never as the generic
+/// array that equals it. An empty list arrives as the generic array, which
+/// equals an empty [`PropertyValue::DateTimeArray`]; no write stores one, so
+/// no row holds a value it equals.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ResidualEquality {
+    property: String,
+    value: PropertyValue,
+}
+
+impl ResidualEquality {
+    /// The residual check that `property` equals `value`, or `None` when an
+    /// equality index holds `value` (an indexed or non-reflexive one), which is
+    /// read from the index instead.
+    pub(crate) fn new(property: &str, value: PropertyValue) -> Option<Self> {
+        match prepare_equality_value(&value) {
+            EqualityValueProjection::Indexed(_) | EqualityValueProjection::NonReflexive => None,
+            EqualityValueProjection::AuthoritativeNull
+            | EqualityValueProjection::Unsupported(_)
+            | EqualityValueProjection::Oversized { .. } => Some(Self {
+                property: property.to_owned(),
+                value,
+            }),
+        }
+    }
+
+    /// Whether the value is one an equality index rejects on write. Writes and
+    /// backfill reject such a value, so no row of a label whose index on the
+    /// property is Active holds it, and the check admits none of them. A null
+    /// is not one: every row without the property holds it.
+    pub(crate) fn rejected_by_index(&self) -> bool {
+        matches!(
+            prepare_equality_value(&self.value),
+            EqualityValueProjection::Unsupported(_) | EqualityValueProjection::Oversized { .. }
+        )
+    }
+
+    /// Whether the first stored value of the property in `properties` equals
+    /// the value, a missing property reading as null.
+    fn admits(&self, properties: &[Property]) -> bool {
+        properties
+            .iter()
+            .find(|property| property.name == self.property)
+            .map_or(&PropertyValue::Null, |property| &property.value)
+            .eq_value(&self.value)
+    }
+}
+
+/// A check a range scan makes on each row's authoritative record, beside the
+/// scanned property's own.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ResidualCheck {
+    /// A range on another property, which the scan may race.
+    Range(ResidualRange),
+    /// An equality on another property whose value no index holds.
+    Equality(ResidualEquality),
+}
+
+impl ResidualCheck {
+    /// The property the check reads.
+    fn property(&self) -> &str {
+        match self {
+            Self::Range(range) => &range.property,
+            Self::Equality(equality) => &equality.property,
+        }
+    }
+
+    /// Whether the record's decoded `properties` pass the check.
+    fn admits(&self, properties: &[Property]) -> bool {
+        match self {
+            Self::Range(range) => range.admits(properties),
+            Self::Equality(equality) => equality.admits(properties),
+        }
+    }
+}
+
 /// Whether `entity_id`'s authoritative record still carries `key_value` for
 /// the scanned index, matches `query`, and is admitted by every `residual`.
 ///
@@ -5291,7 +5377,7 @@ async fn authoritative_range_matches(
     direction: StorageRangeIndexDirection,
     key_value: &CanonicalRangeValue,
     query: Option<&SecondaryRangeQuery>,
-    residual: &[ResidualRange],
+    residual: &[ResidualCheck],
     progress: &dyn ExactRangeScanProgress,
 ) -> Result<bool> {
     let entity = IndexEntity {
@@ -5310,7 +5396,7 @@ async fn authoritative_range_matches(
     let properties = view::decode_selected(&bytes, &mut view::Scratch::new(), |name| {
         name == "$label"
             || name == definition.property().as_str()
-            || residual.iter().any(|residual| residual.property == name)
+            || residual.iter().any(|residual| residual.property() == name)
     })?;
     if !properties_match_definition(definition, &properties) {
         return Ok(false);

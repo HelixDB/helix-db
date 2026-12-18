@@ -277,6 +277,51 @@ impl<'db> ExecutionContext<'db> {
         )
     }
 
+    /// Whether `key`'s equality index has an Active generation in the view
+    /// this request reads: its write transaction's catalog, its prepared
+    /// catalog, or else the index record read from its view. Writes and
+    /// backfill reject a value the index cannot encode, so then no row of the
+    /// label holds one. Outside a request view it answers `false`.
+    pub(in crate::execution::interpreter) async fn equality_index_is_active(
+        &self,
+        element_kind: crate::index_lifecycle::IndexElementKind,
+        key: &catalog::ScopedPropertyKey,
+    ) -> Result<bool> {
+        let identity = secondary_identity(
+            crate::index_lifecycle::IndexIdentityFamily::SecondaryEquality,
+            element_kind,
+            key.label.as_ref(),
+            key.property.as_ref(),
+        )?;
+        Ok(
+            match (
+                self.active_write_tx(),
+                self.request_read_index_catalog(),
+                self.request_read_view(),
+            ) {
+                (Some(active), _, _) => active.index_context.active_handle(&identity).is_some(),
+                (None, Some(catalog), _) => catalog.handle(&identity).is_some(),
+                (None, None, Some(view)) => {
+                    crate::index_lifecycle::secondary::record_equality_point_read();
+                    crate::index_lifecycle::repository::load_index_record(
+                        view.reads(),
+                        self.tenant_scope,
+                        &identity,
+                    )
+                    .await?
+                    .and_then(|record| {
+                        crate::index_lifecycle::ActiveIndexHandle::try_from_record(
+                            self.tenant_scope,
+                            &record,
+                        )
+                    })
+                    .is_some()
+                }
+                (None, None, None) => false,
+            },
+        )
+    }
+
     /// Rows of `key.label` whose `key.property` is missing or null, narrowed
     /// to `within` when it is given; see [`Self::unindexed_label_rows`].
     pub(in crate::execution::interpreter) async fn null_equality_rows(

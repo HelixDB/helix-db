@@ -403,6 +403,156 @@ async fn counts_of_an_unbound_parameter_and_a_range_keep_the_rows_their_query_ke
     db.close().await.expect("count fixture closes");
 }
 
+/// A value no index holds, beside a range that keeps more than a thousand
+/// rows, is checked on the records the range scan reads, and a count keeps the
+/// rows its query keeps, with and without a limit. Without the range's own
+/// parameter, a count and its rows agree: a null, which rows hold, fails both,
+/// while a value no row can hold (one the index cannot encode, or an indexed
+/// one no row has) leaves both empty.
+#[tokio::test]
+async fn counts_of_an_unindexed_value_beside_a_wide_range_keep_the_rows_their_query_keeps() {
+    // Each tenth user has no tenant, so a null tenant matches 110 users, and
+    // every range below keeps more than 1024 of the 1100 users.
+    let properties = (0..1100_i64)
+        .map(|index| {
+            std::iter::once(("age", PropertyValue::from(index)))
+                .chain((index % 10 != 0).then(|| ("tenant", PropertyValue::from("a"))))
+                .collect()
+        })
+        .collect::<Vec<_>>();
+    let db = followed_users(
+        "production-unindexed-value-wide-range-counts",
+        &properties,
+        [
+            IndexSpec::node_equality("User", "tenant"),
+            IndexSpec::edge_equality("FOLLOWS", "tenant"),
+            IndexSpec::node_range("User", "age"),
+            IndexSpec::edge_range("FOLLOWS", "age"),
+        ],
+    )
+    .await;
+    let param = ir::NonEmptyString::new("t").expect("parameter name is non-empty");
+    let read = |query| {
+        batch::read_batch()
+            .var_as("read", query)
+            .returning(["read"])
+    };
+    for (from, value, users, follows) in [
+        (0_i64, PropertyValue::Null, 110, 110),
+        (50, PropertyValue::Null, 105, 105),
+        (
+            0,
+            PropertyValue::Array(vec!["a".into(), 1_i64.into()]),
+            0,
+            0,
+        ),
+    ] {
+        let predicate = Predicate::and(vec![
+            Predicate::eq_param("tenant", "t"),
+            Predicate::gte("age", from),
+        ]);
+        let users_where = || {
+            traversal::g()
+                .n_with_label("User")
+                .where_(predicate.clone())
+        };
+        let follows_where = || {
+            traversal::g()
+                .e_with_label("FOLLOWS")
+                .where_(predicate.clone())
+        };
+        let bindings = context::ParamBindings::default().with_value(param.clone(), value);
+        for (count, rows, expected) in [
+            (read(users_where().count()), read(users_where().id()), users),
+            (
+                read(follows_where().count()),
+                read(follows_where().id()),
+                follows,
+            ),
+            (
+                read(users_where().limit(5_usize).count()),
+                read(users_where().limit(5_usize).id()),
+                users.min(5),
+            ),
+        ] {
+            let unbound = db.planner_context(context::ParamBindings::default());
+            // A `for_each` body may shadow a supplied value.
+            let mut late_bound = db.planner_context(bindings.clone());
+            late_bound.late_bound_params.insert(param.clone());
+            for planned in [unbound, late_bound] {
+                let [counted, queried] = [&count, &rows].map(|read| {
+                    planning::plan_read_batch(read, &planned)
+                        .unwrap_or_else(|error| panic!("{error}: {read:?}"))
+                });
+                let queried = db
+                    .execute(&queried, bindings.clone())
+                    .await
+                    .expect("rows execute");
+                let Some(ExecutionValue::Scalars(queried)) = queried.last else {
+                    panic!("row IDs are scalars: {:?}", queried.last);
+                };
+                assert_eq!(queried.len(), expected, "{bindings:?}: {rows:?}");
+                let counted = db
+                    .execute(&counted, bindings.clone())
+                    .await
+                    .expect("count executes");
+                assert_eq!(
+                    counted.last,
+                    Some(ExecutionValue::Count(expected)),
+                    "{bindings:?}: {count:?}"
+                );
+            }
+        }
+    }
+    let unbound_range = Predicate::and(vec![
+        Predicate::eq_param("tenant", "t"),
+        Predicate::gte_param("age", "from"),
+    ]);
+    let users_where = || {
+        traversal::g()
+            .n_with_label("User")
+            .where_(unbound_range.clone())
+    };
+    for (value, fails) in [
+        (PropertyValue::Null, true),
+        (PropertyValue::Array(vec!["a".into(), 1_i64.into()]), false),
+        (PropertyValue::from("absent"), false),
+    ] {
+        let bindings = context::ParamBindings::default().with_value(param.clone(), value);
+        for (read, empty) in [
+            (read(users_where().count()), ExecutionValue::Count(0)),
+            (
+                read(users_where().id()),
+                ExecutionValue::Scalars(Vec::new()),
+            ),
+        ] {
+            let plan = planning::plan_read_batch(
+                &read,
+                &db.planner_context(context::ParamBindings::default()),
+            )
+            .unwrap_or_else(|error| panic!("{error}: {read:?}"));
+            let result = db.execute(&plan, bindings.clone()).await;
+            match fails {
+                true => assert_eq!(
+                    result
+                        .expect_err("a read without its range parameter fails")
+                        .error_code(),
+                    QueryErrorCode::UnboundParameter,
+                    "{bindings:?} {read:?}"
+                ),
+                false => assert_eq!(
+                    result
+                        .unwrap_or_else(|error| panic!("{error}: {bindings:?} {read:?}"))
+                        .last,
+                    Some(empty),
+                    "{bindings:?} {read:?}"
+                ),
+            }
+        }
+    }
+    db.close().await.expect("count fixture closes");
+}
+
 #[tokio::test]
 async fn counts_after_first_rows_keep_the_rows_their_query_keeps() {
     // Ages and scores fall as IDs rise, and only the highest IDs are `late`: a

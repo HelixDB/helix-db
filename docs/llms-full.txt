@@ -14952,7 +14952,7 @@ to address the failure. Each code has one HTTP status at every boundary, except
 | `unsupported_edge_all_target` | An all-edges reference was used as a finite mutation target. | 400 | After changing the traversal | Yes |
 | `non_literal_index_expression` | An index operation expression is not a literal or parameter. | 400 | After changing the expression | Yes |
 | `missing_planning_equality_parameter` | Reserved; no query returns it. A query that reads an unbound parameter returns `unbound_parameter`. | 400 | After binding the parameter | Yes |
-| `unsupported_planning_equality_parameter` | An equality parameter cannot be represented by the selected index. | 400 | After changing the parameter value | Yes |
+| `unsupported_planning_equality_parameter` | Reserved; no query returns it. An equality parameter whose value no index can represent matches the rows equal to it. | 400 | After changing the parameter value | Yes |
 | `invalid_search_tenant` | A tenant was supplied for an unscoped search index. | 400 | After fixing tenant usage | Yes |
 | `invalid_search_tenant_value` | A search tenant value has the wrong shape. | 400 | After fixing the value | Yes |
 | `invalid_search_result_count` | A search result count is zero. | 400 | After using a positive count | Yes |

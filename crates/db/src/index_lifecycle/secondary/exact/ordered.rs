@@ -183,7 +183,7 @@ impl DriverRows {
         &mut self,
         reader: &(impl DbReadOps + Sync),
         driver: Lane<'_>,
-        residual: &[ResidualRange],
+        residual: &[ResidualCheck],
         progress: &dyn ExactRangeScanProgress,
     ) -> Result<Option<bitmap::Bitmap>> {
         if self.live.is_none() {
@@ -192,6 +192,10 @@ impl DriverRows {
         let budget = progress.budget();
         let mut raced = Vec::new();
         for residual in residual {
+            // An equality has no index to race: it is only checked on records.
+            let ResidualCheck::Range(residual) = residual else {
+                continue;
+            };
             let Some(handle) = &residual.index else {
                 continue;
             };
@@ -263,7 +267,7 @@ struct RangeScan<'a, R> {
     direction: StorageRangeIndexDirection,
     lane: SecondaryEntryLane,
     query: Option<&'a SecondaryRangeQuery>,
-    residual: &'a [ResidualRange],
+    residual: &'a [ResidualCheck],
     membership: Membership<'a>,
     progress: &'a dyn ExactRangeScanProgress,
 }
@@ -382,7 +386,7 @@ pub(crate) async fn scan_active_range_generation_ordered(
     iteration: RangeScanIteration,
     limit: Option<usize>,
     membership: &[&roaring::RoaringTreemap],
-    residual: &[ResidualRange],
+    residual: &[ResidualCheck],
     progress: &dyn ExactRangeScanProgress,
 ) -> Result<Vec<u64>> {
     progress.checkpoint()?;
@@ -563,7 +567,7 @@ pub(crate) struct OrderedRangeCursor {
     pending: Vec<CheckedEntry>,
     lookahead: Option<CheckedEntry>,
     membership: Vec<bitmap::Bitmap>,
-    residual: Vec<ResidualRange>,
+    residual: Vec<ResidualCheck>,
 }
 
 impl OrderedRangeCursor {
@@ -579,10 +583,12 @@ impl OrderedRangeCursor {
 
     /// Accept only rows every `residual` admits, checked on the record read
     /// that verifies each scanned entry. The first [`Self::next`] races the
-    /// [raced](ResidualRange::raced) ones, as
+    /// [raced](ResidualRange::raced) ranges, as
     /// [`scan_active_range_generation_ordered`] does.
-    pub(crate) fn with_residual(mut self, residual: Vec<ResidualRange>) -> Self {
-        self.race = residual.iter().any(|residual| residual.index.is_some());
+    pub(crate) fn with_residual(mut self, residual: Vec<ResidualCheck>) -> Self {
+        self.race = residual.iter().any(
+            |residual| matches!(residual, ResidualCheck::Range(range) if range.index.is_some()),
+        );
         self.residual = residual;
         self
     }

@@ -371,23 +371,34 @@ async fn scan_managed_range_in_view(
     .await
 }
 
-/// The checks of `residual`, each raced one on its index's Active handle in
+/// The checks of `residual`, each raced range on its index's Active handle in
 /// `reader`, the view the driver scan reads.
 async fn residual_in_view(
     context: &ExecutionContext<'_>,
     reader: &(impl DbReadOps + Send + Sync),
     residual: &[super::OrderedResidual],
-) -> Result<Vec<crate::index_lifecycle::secondary::ResidualRange>> {
+) -> Result<Vec<crate::index_lifecycle::secondary::ResidualCheck>> {
+    use crate::index_lifecycle::secondary;
     use futures::{StreamExt, TryStreamExt};
     futures::stream::iter(residual)
         .then(|residual| async move {
-            let Some(identity) = &residual.raced else {
-                return Ok(residual.range.clone());
-            };
-            residual.range.clone().raced(
-                active_range_handle_in_view(context, reader, identity, residual.range.direction())
-                    .await?,
-            )
+            match residual {
+                super::OrderedResidual::Equality(equality) => {
+                    Ok(secondary::ResidualCheck::Equality(equality.clone()))
+                }
+                super::OrderedResidual::Range { range, raced: None } => Ok(
+                    secondary::ResidualCheck::Range(secondary::ResidualRange::clone(range)),
+                ),
+                super::OrderedResidual::Range {
+                    range,
+                    raced: Some(identity),
+                } => secondary::ResidualRange::clone(range)
+                    .raced(
+                        active_range_handle_in_view(context, reader, identity, range.direction())
+                            .await?,
+                    )
+                    .map(secondary::ResidualCheck::Range),
+            }
         })
         .try_collect()
         .await
