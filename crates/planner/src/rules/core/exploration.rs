@@ -5,7 +5,6 @@ mod pipeline;
 mod predicate;
 
 pub use self::{
-    filter::{FilterMergeRule, FilterPushdownRule},
-    pipeline::PurePipelineSimplificationRule,
+    filter::FilterMergeRule, pipeline::PurePipelineSimplificationRule,
     predicate::StaticPredicateSimplificationRule,
 };

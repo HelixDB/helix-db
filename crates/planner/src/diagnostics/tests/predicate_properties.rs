@@ -322,6 +322,7 @@ fn nested_branch_repeat_and_foreach_subplans_collect_properties_independently() 
         },
         emit: ir::RepeatEmitPlan::None,
         max_depth: NonZeroUsize::MIN,
+        frontier: exec::ExecRepeatFrontier::Walks,
     };
     let diagnostics = diagnostics_for_ops([
         exec::ExecOp::Noop,

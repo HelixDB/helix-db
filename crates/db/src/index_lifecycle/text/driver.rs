@@ -2576,7 +2576,7 @@ fn decode_entity_state(
 /// Validation and errors are those of [`property::decode_properties`], and
 /// [`super::projection::project`] answers on the result exactly as on the
 /// complete row, since it reads only first matches of these names.
-fn decode_source(
+pub(super) fn decode_source(
     definition: &ValidatedTextIndexDefinition,
     value: &[u8],
     scratch: &mut property::view::Scratch,

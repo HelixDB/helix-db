@@ -650,6 +650,7 @@ fn cascades_optimizer_implements_empty_input_root_repeat_after_exploration_budge
             stop: ir::RepeatStopPlan::MaxDepthOnly,
             emit: ir::RepeatEmitPlan::None,
             max_depth: std::num::NonZeroUsize::new(2).unwrap(),
+            consumer: ir::RepeatConsumerPlan::Rows,
         },
     ));
 
@@ -746,9 +747,12 @@ fn cascades_optimizer_collapses_adjacent_distinct_pipeline_root_after_exploratio
     // removes one redundant distinct per firing. Three distincts need two
     // firings, each re-queued into the same group, before the implementation
     // rule accepts the pipeline; the whole chain must run after the budget.
+    // Parameter IDs may repeat, so one distinct must stay.
     let root = logical::LogicalExpr::AccessPipeline(
         logical::AccessPipeline::new(
-            support::node_access_path(ir::NodeAccessPlan::AllScan),
+            support::node_access_path(ir::NodeAccessPlan::FromParam {
+                param: ir::NonEmptyString::new("ids").unwrap(),
+            }),
             ir::AtLeast::<_, 1>::from_one_and_rest(
                 logical::StreamPipelineOp::Distinct,
                 vec![

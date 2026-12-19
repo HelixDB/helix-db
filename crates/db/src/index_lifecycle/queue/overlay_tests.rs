@@ -918,7 +918,7 @@ async fn overlay_widening_is_bounded_and_past_its_suppression_limit_only_eventua
     );
 
     // A delete past the limit keeps its published row, whose deleted node is
-    // not returned.
+    // not returned. Text search widens past it to fill `k`.
     delete(&db, ids[SUPPRESSION_LIMIT + 1]).await;
     strong_fails().await;
     assert_eq!(
@@ -927,7 +927,7 @@ async fn overlay_widening_is_bounded_and_past_its_suppression_limit_only_eventua
     );
     assert_eq!(
         nearest(text_search(&db, "alpha", 2, None, SearchConsistency::Eventual).await),
-        [ids[SUPPRESSION_LIMIT]]
+        [ids[SUPPRESSION_LIMIT], ids[SUPPRESSION_LIMIT + 2]]
     );
 
     // Once published, both consistencies agree on the fresh answer.

@@ -15,6 +15,10 @@ pub(crate) trait ExactRangeScanProgress: Sync {
     fn stale_candidate(&self) {}
     fn fallback_scan(&self) {}
     fn retained_ids(&self, _count: usize) {}
+    /// The request's memory budget, which admits what a scan buffers.
+    fn budget(&self) -> Option<&query_resources::Budget> {
+        None
+    }
 }
 
 pub(crate) struct UnobservedRangeScan;
@@ -38,21 +42,20 @@ enum Membership<'a> {
     Owned(&'a [bitmap::Bitmap]),
 }
 
-/// All phases, including stale-entry recovery, share this exact read view.
-struct RangeScan<'a, R> {
-    reader: &'a R,
+/// One index's serving lane, which parses and checks its entries.
+#[derive(Clone, Copy)]
+struct Lane<'a> {
     handle: &'a ActiveIndexHandle,
-    definition: &'a ValidatedSecondaryIndexDefinition,
-    direction: StorageRangeIndexDirection,
     lane: SecondaryEntryLane,
-    query: Option<&'a SecondaryRangeQuery>,
-    membership: Membership<'a>,
-    progress: &'a dyn ExactRangeScanProgress,
 }
 
-impl<R: DbReadOps + Sync> RangeScan<'_, R> {
-    fn checked_entry(&self, row: slatedb::KeyValue) -> Result<CheckedEntry> {
-        self.progress.entry_visited();
+impl Lane<'_> {
+    fn checked_entry(
+        self,
+        row: slatedb::KeyValue,
+        progress: &dyn ExactRangeScanProgress,
+    ) -> Result<CheckedEntry> {
+        progress.entry_visited();
         let IndexKey::Data {
             kind: ScopedKey::SecondaryEntry(key),
             ..
@@ -93,6 +96,190 @@ impl<R: DbReadOps + Sync> RangeScan<'_, R> {
         })
     }
 
+    /// This lane's entries within `bounds`, in `order`.
+    async fn scan(
+        self,
+        reader: &(impl DbReadOps + Sync),
+        bounds: (Bound<Bytes>, Bound<Bytes>),
+        order: slatedb::IterationOrder,
+    ) -> Result<slatedb::DbIterator> {
+        let prefix = IndexKey::data_prefix(
+            self.handle.scope(),
+            ScopedKey::secondary_lane_prefix(
+                self.handle.index_id(),
+                self.handle.generation(),
+                self.lane,
+            ),
+        );
+        Ok(reader
+            .scan_prefix_with_options(
+                prefix,
+                bounds,
+                &slatedb::config::ScanOptions::default().with_order(order),
+            )
+            .await?)
+    }
+}
+
+/// A driver range's index entries: those a [race](Self::race) buffered,
+/// then the rest of its scan.
+struct DriverRows {
+    buffered: VecDeque<CheckedEntry>,
+    /// Admits `buffered` until it drains.
+    memory: Option<query_resources::Reservation>,
+    live: Option<slatedb::DbIterator>,
+}
+
+impl DriverRows {
+    fn new(live: Option<slatedb::DbIterator>) -> Self {
+        Self {
+            buffered: VecDeque::new(),
+            memory: None,
+            live,
+        }
+    }
+
+    /// Yield no further entry.
+    fn end(&mut self) {
+        *self = Self::new(None);
+    }
+
+    async fn next(
+        &mut self,
+        lane: Lane<'_>,
+        progress: &dyn ExactRangeScanProgress,
+    ) -> Result<Option<CheckedEntry>> {
+        let Some(entry) = self.buffered.pop_front() else {
+            let Some(rows) = &mut self.live else {
+                return Ok(None);
+            };
+            let Some(row) = rows.next().await? else {
+                self.live = None;
+                return Ok(None);
+            };
+            return lane.checked_entry(row, progress).map(Some);
+        };
+        if self.buffered.is_empty() {
+            self.memory = None;
+        }
+        Ok(Some(entry))
+    }
+
+    /// Read the driver's entries in step with the entries of every raced
+    /// `residual` range's own index, one entry of each per round, until one
+    /// of them ends; the driver's entries read are buffered, in order, for
+    /// [`Self::next`].
+    ///
+    /// Returns the owners of the raced index that ended first, or `None`
+    /// when the driver ended first or no range is raced. Either way every
+    /// index read at most one entry more than the smaller of the driver and
+    /// the raced index that ended, and the scan then verifies at most that
+    /// many records: the driver's buffered entries, or the driver entries
+    /// whose owners the returned set holds. The set's owners are unverified,
+    /// so the caller keeps checking the residual on each record. Without
+    /// statistics, this bounds an unlimited intersection's record reads by
+    /// its smaller range, whichever the plan made the driver.
+    async fn race(
+        &mut self,
+        reader: &(impl DbReadOps + Sync),
+        driver: Lane<'_>,
+        residual: &[ResidualRange],
+        progress: &dyn ExactRangeScanProgress,
+    ) -> Result<Option<bitmap::Bitmap>> {
+        if self.live.is_none() {
+            return Ok(None);
+        }
+        let budget = progress.budget();
+        let mut raced = Vec::new();
+        for residual in residual {
+            let Some(handle) = &residual.index else {
+                continue;
+            };
+            let definition = handle
+                .secondary_definition()
+                .expect("a raced index is validated as a range index");
+            let lane = Lane {
+                handle,
+                lane: definition_lane(definition),
+            };
+            let bounds = match &residual.query {
+                Some(query) => secondary_range_scan_bounds(residual.direction, query)?,
+                None => Some((Bound::Unbounded, Bound::Unbounded)),
+            };
+            let Some(bounds) = bounds else {
+                return Ok(Some(bitmap::Bitmap::empty(budget)?));
+            };
+            progress.checkpoint()?;
+            raced.push((
+                lane,
+                lane.scan(reader, bounds, slatedb::IterationOrder::Ascending)
+                    .await?,
+                bitmap::Builder::new(budget)?,
+            ));
+        }
+        if raced.is_empty() {
+            return Ok(None);
+        }
+        let mut memory = budget.map(|budget| budget.reserve(0)).transpose()?;
+        loop {
+            progress.checkpoint()?;
+            let Some(rows) = &mut self.live else {
+                break;
+            };
+            let Some(row) = rows.next().await? else {
+                self.live = None;
+                break;
+            };
+            let entry = driver.checked_entry(row, progress)?;
+            memory
+                .as_mut()
+                .map(|memory| {
+                    memory.resize(
+                        memory.bytes() + size_of::<CheckedEntry>() + entry.value.encoded().len(),
+                    )
+                })
+                .transpose()?;
+            self.buffered.push_back(entry);
+            for position in 0..raced.len() {
+                progress.checkpoint()?;
+                let (lane, rows, owners) = &mut raced[position];
+                let Some(row) = rows.next().await? else {
+                    self.memory = memory;
+                    return Ok(Some(raced.swap_remove(position).2.finish()));
+                };
+                owners.insert(lane.checked_entry(row, progress)?.owner.get())?;
+            }
+        }
+        self.memory = memory;
+        Ok(None)
+    }
+}
+
+/// All phases, including stale-entry recovery, share this exact read view.
+struct RangeScan<'a, R> {
+    reader: &'a R,
+    handle: &'a ActiveIndexHandle,
+    definition: &'a ValidatedSecondaryIndexDefinition,
+    direction: StorageRangeIndexDirection,
+    lane: SecondaryEntryLane,
+    query: Option<&'a SecondaryRangeQuery>,
+    residual: &'a [ResidualRange],
+    membership: Membership<'a>,
+    progress: &'a dyn ExactRangeScanProgress,
+}
+
+impl<R: DbReadOps + Sync> RangeScan<'_, R> {
+    fn lane(&self) -> Lane<'_> {
+        Lane {
+            handle: self.handle,
+            lane: self.lane,
+        }
+    }
+
+    fn checked_entry(&self, row: slatedb::KeyValue) -> Result<CheckedEntry> {
+        self.lane().checked_entry(row, self.progress)
+    }
+
     fn contains(&self, owner: IndexEntityId) -> bool {
         match self.membership {
             Membership::Borrowed(bitmaps) => {
@@ -112,6 +299,7 @@ impl<R: DbReadOps + Sync> RangeScan<'_, R> {
             self.direction,
             value,
             self.query,
+            self.residual,
             self.progress,
         )
         .await?;
@@ -179,6 +367,13 @@ impl<R: DbReadOps + Sync> RangeScan<'_, R> {
 /// Serve an ordered range without changing its physical lane or persisted data.
 /// Reverse scans retain at most the remaining result count in each tie group.
 /// The count bounds accepted rows, never the number of scanned physical entries.
+/// A row is accepted only when it is in every `membership` set and every
+/// `residual` admits its authoritative record.
+///
+/// A [raced](ResidualRange::raced) residual's own index is first read in
+/// step with the driver until one ends (see [`DriverRows::race`]), so an
+/// unlimited scan reads the records of its smaller range. A limited scan
+/// stops at its limit, so callers race nothing then.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn scan_active_range_generation_ordered(
     reader: &(impl DbReadOps + Sync),
@@ -187,6 +382,7 @@ pub(crate) async fn scan_active_range_generation_ordered(
     iteration: RangeScanIteration,
     limit: Option<usize>,
     membership: &[&roaring::RoaringTreemap],
+    residual: &[ResidualRange],
     progress: &dyn ExactRangeScanProgress,
 ) -> Result<Vec<u64>> {
     progress.checkpoint()?;
@@ -220,28 +416,42 @@ pub(crate) async fn scan_active_range_generation_ordered(
     if limit == Some(0) || membership.iter().any(|bitmap| bitmap.is_empty()) {
         return Ok(Vec::new());
     }
+    let lane = Lane {
+        handle,
+        lane: definition_lane(definition),
+    };
+    progress.checkpoint()?;
+    let mut rows = DriverRows::new(Some(
+        lane.scan(
+            reader,
+            bounds,
+            match iteration {
+                RangeScanIteration::Forward => slatedb::IterationOrder::Ascending,
+                RangeScanIteration::Reverse => slatedb::IterationOrder::Descending,
+            },
+        )
+        .await?,
+    ));
+    let raced = rows.race(reader, lane, residual, progress).await?;
+    if raced.as_ref().is_some_and(|raced| raced.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let membership = membership
+        .iter()
+        .copied()
+        .chain(raced.as_deref())
+        .collect::<Vec<_>>();
     let scan = RangeScan {
         reader,
         handle,
         definition,
         direction,
-        lane: definition_lane(definition),
+        lane: lane.lane,
         query,
-        membership: Membership::Borrowed(membership),
+        residual,
+        membership: Membership::Borrowed(&membership),
         progress,
     };
-    let prefix = IndexKey::data_prefix(
-        handle.scope(),
-        ScopedKey::secondary_lane_prefix(handle.index_id(), handle.generation(), scan.lane),
-    );
-    let options = slatedb::config::ScanOptions::default().with_order(match iteration {
-        RangeScanIteration::Forward => slatedb::IterationOrder::Ascending,
-        RangeScanIteration::Reverse => slatedb::IterationOrder::Descending,
-    });
-    progress.checkpoint()?;
-    let mut rows = reader
-        .scan_prefix_with_options(prefix, bounds, &options)
-        .await?;
     let mut accepted = Vec::new();
     let mut group_value = None;
     let mut retained = VecDeque::new();
@@ -250,10 +460,9 @@ pub(crate) async fn scan_active_range_generation_ordered(
     loop {
         // Check before each storage read, including long runs of non-members.
         progress.checkpoint()?;
-        let Some(row) = rows.next().await? else {
+        let Some(entry) = rows.next(lane, progress).await? else {
             break;
         };
-        let entry = scan.checked_entry(row)?;
         if iteration == RangeScanIteration::Forward {
             if scan.contains(entry.owner) && scan.verify(entry.owner, &entry.value).await? {
                 accepted.push(entry.owner.get());
@@ -348,20 +557,33 @@ pub(crate) struct OrderedRangeCursor {
     handle: ActiveIndexHandle,
     query: Option<SecondaryRangeQuery>,
     iteration: RangeScanIteration,
-    rows: Option<slatedb::DbIterator>,
+    rows: DriverRows,
+    /// Whether the first [`Self::next`] still has to race a residual's index.
+    race: bool,
     pending: Vec<CheckedEntry>,
     lookahead: Option<CheckedEntry>,
     membership: Vec<bitmap::Bitmap>,
+    residual: Vec<ResidualRange>,
 }
 
 impl OrderedRangeCursor {
     pub(crate) fn with_membership(mut self, membership: Vec<bitmap::Bitmap>) -> Self {
         if membership.iter().any(|bitmap| bitmap.is_empty()) {
-            self.rows = None;
+            self.rows.end();
             self.pending.clear();
             self.lookahead = None;
         }
         self.membership = membership;
+        self
+    }
+
+    /// Accept only rows every `residual` admits, checked on the record read
+    /// that verifies each scanned entry. The first [`Self::next`] races the
+    /// [raced](ResidualRange::raced) ones, as
+    /// [`scan_active_range_generation_ordered`] does.
+    pub(crate) fn with_residual(mut self, residual: Vec<ResidualRange>) -> Self {
+        self.race = residual.iter().any(|residual| residual.index.is_some());
+        self.residual = residual;
         self
     }
 
@@ -417,10 +639,12 @@ impl OrderedRangeCursor {
             handle,
             query,
             iteration,
-            rows,
+            rows: DriverRows::new(rows),
+            race: false,
             pending: Vec::new(),
             lookahead: None,
             membership: Vec::new(),
+            residual: Vec::new(),
         })
     }
 
@@ -433,6 +657,22 @@ impl OrderedRangeCursor {
             .handle
             .secondary_definition()
             .expect("range definition validated on open");
+        let lane = Lane {
+            handle: &self.handle,
+            lane: definition_lane(definition),
+        };
+        if std::mem::take(&mut self.race) {
+            // The set of the raced index that ended first is one more
+            // membership; an empty one ends the scan.
+            let raced = self
+                .rows
+                .race(reader, lane, &self.residual, progress)
+                .await?;
+            if raced.as_ref().is_some_and(|raced| raced.is_empty()) {
+                self.rows.end();
+            }
+            self.membership.extend(raced);
+        }
         let direction = match definition.direction() {
             RangeIndexDirection::Asc => StorageRangeIndexDirection::Asc,
             RangeIndexDirection::Desc => StorageRangeIndexDirection::Desc,
@@ -442,8 +682,9 @@ impl OrderedRangeCursor {
             handle: &self.handle,
             definition,
             direction,
-            lane: definition_lane(definition),
+            lane: lane.lane,
             query: self.query.as_ref(),
+            residual: &self.residual,
             membership: Membership::Owned(&self.membership),
             progress,
         };
@@ -458,14 +699,10 @@ impl OrderedRangeCursor {
             let first = match self.lookahead.take() {
                 Some(entry) => entry,
                 None => {
-                    let Some(rows) = &mut self.rows else {
+                    let Some(entry) = self.rows.next(lane, progress).await? else {
                         return Ok(None);
                     };
-                    let Some(row) = rows.next().await? else {
-                        self.rows = None;
-                        return Ok(None);
-                    };
-                    scan.checked_entry(row)?
+                    entry
                 }
             };
             if self.iteration == RangeScanIteration::Forward {
@@ -477,14 +714,9 @@ impl OrderedRangeCursor {
             self.pending.push(first);
             loop {
                 progress.checkpoint()?;
-                let Some(rows) = &mut self.rows else {
+                let Some(entry) = self.rows.next(lane, progress).await? else {
                     break;
                 };
-                let Some(row) = rows.next().await? else {
-                    self.rows = None;
-                    break;
-                };
-                let entry = scan.checked_entry(row)?;
                 if self.pending[0].value != entry.value {
                     self.lookahead = Some(entry);
                     break;

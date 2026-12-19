@@ -96,6 +96,7 @@ fn repeat_plan_uses_positive_depth_and_iteration_counts() {
         stop: RepeatStopPlan::MaxDepthOnly,
         emit: RepeatEmitPlan::None,
         max_depth: NonZeroUsize::new(2).unwrap(),
+        consumer: RepeatConsumerPlan::Rows,
     };
     let mut serialized = serde_json::to_value(&plan).unwrap();
     serialized["max_depth"] = serde_json::json!(0);

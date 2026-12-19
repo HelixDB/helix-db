@@ -56,6 +56,8 @@ use crate::encoding::v2::legacy::index_catalog::{
     LegacyTextAnalyzer, LegacyTextElementType, LegacyTextIndexDefinition, LegacyVectorElementType,
     LegacyVectorIndexDefinition, LegacyVectorMetric,
 };
+use crate::encoding::v2::legacy::merge_operands;
+use crate::encoding::v2::values::edge_endpoints;
 use crate::encoding::{EdgeId, NodeId};
 use crate::error::{HelixDbError, Result};
 use crate::search;
@@ -3767,8 +3769,12 @@ async fn rebuild_edge_endpoint_batch(
                 "edge endpoint migration scan returned a different key kind".to_string(),
             ));
         };
-        let (from, to) = decode_edge_endpoints(&value)?;
-        rows.push((endpoint_key.edge_id(), from, to));
+        let endpoints = edge_endpoints::EdgeEndpointsValue::decode(&value)?;
+        rows.push((
+            endpoint_key.edge_id(),
+            endpoints.source(),
+            endpoints.target(),
+        ));
     }
     let property_keys = rows
         .iter()
@@ -4033,7 +4039,9 @@ async fn mark_legacy_edge_equivalents(
         let Some(endpoint_value) = endpoint_value else {
             continue;
         };
-        if decode_edge_endpoints(&endpoint_value)? != (rows[*row_index].from, rows[*row_index].to) {
+        let endpoints = edge_endpoints::EdgeEndpointsValue::decode(&endpoint_value)?;
+        if (endpoints.source(), endpoints.target()) != (rows[*row_index].from, rows[*row_index].to)
+        {
             continue;
         }
         let properties = match property_value {
@@ -4099,17 +4107,11 @@ fn add_adjacency(
         kind: DataKeyKind::Adjacency(AdjacencyKey::new(node)),
     }
     .to_bytes();
-    const ADD_OUT: u8 = 0x00;
-    const ADD_IN: u8 = 0x02;
-    const OP_LEN: usize = core::mem::size_of::<u8>();
-    const NODE_ID_LEN: usize = core::mem::size_of::<NodeId>();
-    let mut operand = Vec::with_capacity(OP_LEN + NODE_ID_LEN);
-    operand.push(match direction {
-        EdgeAdjacencyDirection::Out => ADD_OUT,
-        EdgeAdjacencyDirection::In => ADD_IN,
-    });
-    operand.extend_from_slice(&neighbor.to_be_bytes());
-    txn.merge(&key, Bytes::from(operand))?;
+    let delta = match direction {
+        EdgeAdjacencyDirection::Out => merge_operands::EdgeDelta::AddOut(neighbor),
+        EdgeAdjacencyDirection::In => merge_operands::EdgeDelta::AddIn(neighbor),
+    };
+    txn.merge(&key, delta.encode())?;
     Ok(())
 }
 
@@ -4290,29 +4292,6 @@ fn label_of(properties: &[Property]) -> Option<&str> {
         .and_then(|property| property.value.as_str())
 }
 
-fn decode_edge_endpoints(value: &[u8]) -> Result<(NodeId, NodeId)> {
-    const NODE_ID_LEN: usize = core::mem::size_of::<NodeId>();
-    if value.len() < NODE_ID_LEN + NODE_ID_LEN {
-        return Err(HelixDbError::Encoding(
-            crate::encoding::error::EncodingError::BufferTooShort {
-                expected: NODE_ID_LEN + NODE_ID_LEN,
-                actual: value.len(),
-            },
-        ));
-    }
-    let from = NodeId::from_be_bytes(
-        value[0..NODE_ID_LEN]
-            .try_into()
-            .expect("from node id slice is 8 bytes"),
-    );
-    let to = NodeId::from_be_bytes(
-        value[NODE_ID_LEN..NODE_ID_LEN + NODE_ID_LEN]
-            .try_into()
-            .expect("to node id slice is 8 bytes"),
-    );
-    Ok((from, to))
-}
-
 fn scoped_metadata_key(scope: DataScope, name: &[u8]) -> Bytes {
     Key::Data {
         scope,
@@ -4329,22 +4308,10 @@ fn scan_bounds_for_prefix(
         Some(key) => Bound::Excluded(Bytes::copy_from_slice(key.as_bytes())),
         None => Bound::Included(Bytes::copy_from_slice(prefix)),
     };
-    let end = increment_prefix(prefix)
+    let end = crate::encoding::v2::keys::indexes::prefix::exclusive_prefix_end_bound(prefix)
         .map(Bound::Excluded)
         .unwrap_or(Bound::Unbounded);
     (start, end)
-}
-
-fn increment_prefix(prefix: &[u8]) -> Option<Bytes> {
-    let mut upper = prefix.to_vec();
-    for index in (0..upper.len()).rev() {
-        if upper[index] != u8::MAX {
-            upper[index] += 1;
-            upper.truncate(index + 1);
-            return Some(Bytes::from(upper));
-        }
-    }
-    None
 }
 
 fn encode_json<T: Serialize>(value: &T) -> Result<Bytes> {
@@ -4403,12 +4370,6 @@ mod tests {
             collected.push((row.key, row.value));
         }
         collected
-    }
-
-    fn edge_delta(op: u8, node_id: NodeId) -> Bytes {
-        let mut bytes = vec![op];
-        bytes.extend_from_slice(&node_id.to_be_bytes());
-        Bytes::from(bytes)
     }
 
     #[tokio::test]
@@ -5352,9 +5313,12 @@ mod tests {
         )
         .await
         .expect("existing pair index writes");
-        raw.merge(&from_adjacency_key, edge_delta(0x00, existing_neighbor))
-            .await
-            .expect("existing adjacency merge writes");
+        raw.merge(
+            &from_adjacency_key,
+            merge_operands::EdgeDelta::AddOut(existing_neighbor).encode(),
+        )
+        .await
+        .expect("existing adjacency merge writes");
         raw.close().await.expect("raw db closes");
 
         let db = HelixDB::open_with_object_store_and_config(

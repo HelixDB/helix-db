@@ -64,12 +64,13 @@ fn merge_range_sources(
     match (left.as_ref(), right.as_ref()) {
         (
             ir::EdgeAccessPlan::RangeIndex {
-                iteration: _,
+                iteration: left_iteration,
                 index,
                 key,
                 range: left_range,
             },
             ir::EdgeAccessPlan::RangeIndex {
+                iteration: right_iteration,
                 key: right_key,
                 range: right_range,
                 ..
@@ -77,7 +78,14 @@ fn merge_range_sources(
         ) if key == right_key => match left_range.intersect(right_range) {
             Some(range) => merge::RangeSourceMerge::Merged(
                 ir::EdgeAccessSourcePlan::from_unfiltered(ir::EdgeAccessPlan::RangeIndex {
-                    iteration: crate::ir::RangeScanIteration::Forward,
+                    // Only an ordering reverses a scan; the merged range
+                    // keeps it.
+                    iteration: match left_iteration {
+                        crate::ir::RangeScanIteration::Forward => *right_iteration,
+                        crate::ir::RangeScanIteration::Reverse => {
+                            crate::ir::RangeScanIteration::Reverse
+                        }
+                    },
                     index: index.clone(),
                     key: key.clone(),
                     range,

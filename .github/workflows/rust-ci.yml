@@ -145,15 +145,25 @@ jobs:
           --partition hash:${{ matrix.partition }}/8
 
   feature-contracts:
-    name: DB feature-gated contracts
+    name: DB feature-gated contracts (partition ${{ matrix.partition }}/3)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
+    # One test binary (production_substring_differential) is most of the
+    # run, so the tests split three ways. Each leg compiles the feature
+    # build itself: an archive would drop the --test names the
+    # target-reference validator checks.
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2, 3]
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
+      # The legs build the same thing and share the job's one cache entry
+      # (the key names the job, not the matrix), so only the first saves it.
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.partition == 1 }}
       - uses: taiki-e/install-action@nextest
       # The archive skips targets whose required features are off. List every
       # db test target that requires `index-lifecycle-testing` (but not
@@ -173,6 +183,7 @@ jobs:
           --test production_text_queue_contracts
           --test production_substring_differential
           -E 'kind(test) or test(/::lifecycle_testing_tests::/)'
+          --partition hash:${{ matrix.partition }}/3
 
   doctests:
     name: Doctests and planner corpus
@@ -208,6 +219,7 @@ jobs:
           --bench projection_materialization --bench response_encoding
           --bench property_row_reads --bench write_path_mutations
           --bench edge_insert_existence
+          --bench shortest_path_reach
           --bench planner_scalability --bench v2_plan_quality
           --bench graph_algorithms
           --bench ast_memory --bench ast_parse --bench ast_rss

@@ -288,6 +288,31 @@ class CargoTargetReferenceTests(unittest.TestCase):
             ["cargo test -p db --test valid_contracts"],
         )
 
+    def test_fuzz_matrices_name_existing_workspaces_and_targets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "fuzz").mkdir()
+            (root / "fuzz" / "Cargo.toml").write_text("")
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            # Run legs execute prebuilt binaries, so no `cargo fuzz run` text.
+            (workflows / "nightly.yml").write_text(
+                "matrix:\n"
+                "  fuzz_dir: [fuzz]\n"
+                "  include:\n"
+                "    - fuzz_dir: fuzz\n"
+                "      target: valid_binary\n"
+                "    - fuzz_dir: missing\n"
+                "      target: removed_binary\n"
+            )
+            self.assertEqual(
+                MODULE.validate_fuzz_matrices(root, self.catalog),
+                [
+                    ".github/workflows/nightly.yml: fuzz workspace 'missing' has no Cargo.toml",
+                    ".github/workflows/nightly.yml: unknown Cargo fuzz target 'removed_binary'",
+                ],
+            )
+
     def test_codec_boundary_rules_accept_typed_v2_and_reject_obsolete_dispatch(self):
         self.assertEqual(
             MODULE.forbidden_codec_source(

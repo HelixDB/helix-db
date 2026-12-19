@@ -54,6 +54,7 @@ pub(super) fn repeat_plan() -> ir::RepeatPlan<logical::LogicalExpr> {
         stop: ir::RepeatStopPlan::MaxDepthOnly,
         emit: ir::RepeatEmitPlan::None,
         max_depth: NonZeroUsize::new(2).unwrap(),
+        consumer: ir::RepeatConsumerPlan::Rows,
     }
 }
 

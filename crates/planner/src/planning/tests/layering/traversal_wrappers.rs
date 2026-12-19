@@ -43,9 +43,10 @@ fn variable_filters_wrap_label_indexed_sources() {
 
 #[test]
 fn variable_ops_lower_store_and_source_inject_shapes() {
-    let stored = executable_traversal(
+    let stored = executable_traversal_keeping(
         g().n_with_label("User").store("users"),
         ctx(builtin_label_indexes()),
+        &["users"],
     );
     let injected = executable_traversal(g().inject("users"), PlannerContext::default());
 

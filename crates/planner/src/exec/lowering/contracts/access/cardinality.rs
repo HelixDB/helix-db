@@ -80,46 +80,6 @@ pub(in crate::exec) fn edge_access_hard_upper_bound(plan: &ir::EdgeAccessPlan) -
     }
 }
 
-pub(super) fn node_access_exact_cardinality(plan: &ir::NodeAccessPlan) -> Option<usize> {
-    match plan {
-        ir::NodeAccessPlan::Empty => Some(0),
-        ir::NodeAccessPlan::PointIds { ids } => Some(ids.as_ref().len()),
-        ir::NodeAccessPlan::FromParam { .. }
-        | ir::NodeAccessPlan::FromVar { .. }
-        | ir::NodeAccessPlan::AllScan
-        | ir::NodeAccessPlan::LabelScan { .. }
-        | ir::NodeAccessPlan::EqualityIndex { .. }
-        | ir::NodeAccessPlan::RangeIndex { .. }
-        | ir::NodeAccessPlan::VectorSearch { .. }
-        | ir::NodeAccessPlan::TextSearch { .. }
-        | ir::NodeAccessPlan::Intersect(_)
-        | ir::NodeAccessPlan::Union(_)
-        | ir::NodeAccessPlan::ScanThenFilter { .. }
-        | ir::NodeAccessPlan::SubstringFilter(_)
-        | ir::NodeAccessPlan::BranchResidualUnion(_) => None,
-    }
-}
-
-pub(super) fn edge_access_exact_cardinality(plan: &ir::EdgeAccessPlan) -> Option<usize> {
-    match plan {
-        ir::EdgeAccessPlan::Empty => Some(0),
-        ir::EdgeAccessPlan::PointIds { ids } => Some(ids.as_ref().len()),
-        ir::EdgeAccessPlan::FromParam { .. }
-        | ir::EdgeAccessPlan::FromVar { .. }
-        | ir::EdgeAccessPlan::AllScan
-        | ir::EdgeAccessPlan::LabelScan { .. }
-        | ir::EdgeAccessPlan::EqualityIndex { .. }
-        | ir::EdgeAccessPlan::RangeIndex { .. }
-        | ir::EdgeAccessPlan::VectorSearch { .. }
-        | ir::EdgeAccessPlan::TextSearch { .. }
-        | ir::EdgeAccessPlan::Intersect(_)
-        | ir::EdgeAccessPlan::Union(_)
-        | ir::EdgeAccessPlan::ScanThenFilter { .. }
-        | ir::EdgeAccessPlan::SubstringFilter(_)
-        | ir::EdgeAccessPlan::BranchResidualUnion(_) => None,
-    }
-}
-
 fn search_limit_hard_upper_bound(k: &ir::SearchLimitPlan) -> Option<usize> {
     match k {
         ir::SearchLimitPlan::Literal(k) => Some(k.get()),

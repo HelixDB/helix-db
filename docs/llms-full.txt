@@ -301,10 +301,10 @@ The sidebar is on every page. From the top:
 - The workspace menu, to switch workspaces.
 - The sections, by name: [**Founder**](/foundry/ask/founder),
   [**Dashboards**](/foundry/automate/dashboards),
-  [**Workflows**](/foundry/automate/workflows) and **Ontologies**.
+  [**Agents**](/foundry/automate/workflows) and **Ontologies**.
   The Explorer has no link of its own: open it from an ontology in the Ontologies panel.
 - What the open section adds below them: for Founder, **New chat**, your threads and any
-  **Earlier questions**; for Dashboards, its dashboards; for Workflows, while one is
+  **Earlier questions**; for Dashboards, its dashboards; for Agents, while one is
   open, the workflows.
 - Jobs in progress, while there are any, then **Connectors** and **Feedback**.
 - Your account menu, the **Founder** button (<kbd>⌘</kbd> <kbd>J</kbd>, <kbd>Ctrl</kbd>
@@ -1078,11 +1078,12 @@ When moving a document would cut someone off, Foundry lists who and asks first.
 
 Page type: Reference
 
-Foundry reads fourteen kinds of source, and takes data your apps and agents send to an
+Foundry reads thirty kinds of source, and takes data your apps and agents send to an
 [API source](/foundry/data/api-sources). Apps sync every table their credential can
-read; databases and Amazon S3 sync the tables you choose. Granola, Slack, Notion and
-Google Workspace also keep text as [documents](/foundry/data/documents) in sets of their
-own, which loads read with AI models. Every credential only needs read access, and
+read; databases, warehouses and Amazon S3 sync the tables you choose. Granola, Slack,
+Notion, Google Workspace, Attio, HubSpot, Atlassian, Microsoft 365 and SharePoint Server
+also keep text as [documents](/foundry/data/documents) in sets of their own, which loads
+read with AI models. Every credential only needs read access, and
 every plan offers every kind: plans differ in
 [how often they sync](/foundry/data/connect-data#syncs-on-a-schedule).
 
@@ -1096,12 +1097,29 @@ every plan offers every kind: plans differ in
 | [Cal.com](#cal-com) | API key (`cal_live_`) | Bookings, attendees, event types and schedules |
 | [Granola](#granola) | API key (`grn_`) | Meeting notes and attendees, kept as documents too |
 | [Slack](#slack) | An app's bot token (`xoxb-`) | Channels, members and messages, each channel's days kept as documents too |
-| [Notion](#notion) | Internal integration secret (`ntn_`) | Pages, databases and people, each page kept as a document too |
+| [Notion](#notion) | A connection's API token (`ntn_`) | Pages, databases and people, each page kept as a document too |
 | [Google Workspace](#google-workspace) | Service account JSON key with domain-wide delegation | Drive files, calendars, events and people; Google Docs, meeting transcripts and PDFs kept as documents too |
 | [Databuddy](#databuddy) | API key (`dbdy_`) | Websites' daily metrics, pages, referrers, custom events, sessions and visitors |
+| [Attio](#attio) | Access token | Records of every object, lists, notes and tasks, notes kept as documents too |
+| [HubSpot](#hubspot) | Service key, or a private app token (`pat-`) | Contacts, companies, deals, tickets, activities and custom objects, with activities kept as documents too |
+| [Salesforce](#salesforce) | An External Client App's consumer key and secret | Accounts, contacts, opportunities, cases and custom objects |
+| [Atlassian](#atlassian) | API token and the account's email | Jira projects, issues and comments, and Confluence pages, kept as documents too |
+| [Microsoft 365](#microsoft-365) | An Entra app's client secret | SharePoint and OneDrive files, lists, people and groups, with files kept as documents too |
+| [Microsoft Teams](#microsoft-teams) | The Microsoft 365 app, and the Teams package | Channels, messages and replies, kept as documents too |
+| [Power BI](#power-bi) | An Entra app's client secret | Semantic models' tables and measures |
 | [PostgreSQL](#postgresql) | Database user and password | The tables you choose |
 | [MySQL](#mysql) | Database user and password | The tables you choose |
+| [SQL Server](#sql-server) | Database user and password | The tables you choose |
+| [Snowflake](#snowflake) | Service user and key pair | The tables you choose |
+| [BigQuery](#bigquery) | Service account JSON key | The tables you choose |
+| [ClickHouse](#clickhouse) | Database user and password | The tables you choose |
+| [MongoDB](#mongodb) | Connection string | The collections you choose |
+| [Oracle](#oracle) | Database user and password | The tables you choose |
+| [Amazon Redshift](#amazon-redshift) | Database user and password, or an IAM role | The tables you choose |
+| [Databricks](#databricks) | Service principal, or a personal access token (`dapi`) | The tables you choose |
+| [SAP HANA](#sap-hana) | Database user and password | The tables you choose |
 | [Amazon S3](#amazon-s3) | IAM role, or an access key | Parquet, JSON and CSV files as tables |
+| [SharePoint Server](#sharepoint-server) | None: your Helix Gateway pushes | Document libraries, kept as documents too |
 | [API source](/foundry/data/api-sources) | None: senders use send tokens | The pieces your apps and agents send |
 
 ## Stripe
@@ -1134,8 +1152,9 @@ Syncs `organizations`, `users`, `organization_memberships`, `invitations`,
 ## PostHog
 
 In PostHog, open **Settings** → **Personal API keys** and select **Create personal API
-key**. Give it the **Query** and **Project** read scopes only, limited to the project you
-want to import.
+key**. Give it the **Query**, **Project** and **Group** read scopes only, limited to the
+project you want to import. Without **Group**, groups are read but their types show as
+`group_0`, `group_1` and so on.
 
 | Field | Notes |
 | --- | --- |
@@ -1238,22 +1257,25 @@ days are left out.
 
 ## Notion
 
-You need an internal Notion integration and its secret.
+You need a Notion connection with an API token.
 
-1. In [Integrations](https://www.notion.so/profile/integrations), select **New
-   integration** and make an **Internal** one named "Helix Foundry" for your workspace.
-2. Under **Capabilities**, keep **Read content** only, and choose **Read user
-   information including email addresses**.
-3. Copy the **Internal Integration Secret** (`ntn_…`) and paste it under **Integration
+1. As a Workspace Owner, open
+   [Developer connections](https://app.notion.com/developers/connections), select
+   **New connection**, name it "Helix Foundry", choose **API token** as its
+   **Authentication method** and select **Create connection**.
+2. On its **Configuration** tab, keep **Read content** only, and choose **User
+   information with email addresses**.
+3. Copy the **API token** (`ntn_…`) from the same tab and paste it under **Integration
    secret**.
-4. Share each page or database to sync with the integration, from its **•••** menu →
-   **Connections**. Sharing a page shares the pages under it.
+4. Give it each page or database to sync: on its **Content access** tab select **Edit
+   access**, or from the page's **•••** menu → **Connections** → **+ Add connection**.
+   Sharing a page shares the pages under it.
 
 Syncs:
 
-- `pages`: every page shared with the integration, database rows included;
+- `pages`: every page shared with the connection, database rows included;
 - a table per shared database, named after its title, with a column per property;
-- `users`, when the integration can read user information.
+- `users`, when the connection can read user information.
 
 Each shared page is also kept as a Markdown document in the connection's **Pages** set.
 
@@ -1303,6 +1325,161 @@ ones to sync. Databuddy shows the key once.
 Syncs `websites`, and `daily_metrics`, `pages`, `referrers`, `custom_events`, `sessions`
 and `profiles` for each website over the days of history.
 
+## Attio
+
+In Attio, open **Workspace settings** → **Developers** and select **New access
+token**. Only a workspace admin can. Name it "Helix Foundry" and give it **Read** on
+**Records**, **Object configuration**, **List entries**, **List configuration**,
+**Notes**, **Tasks** and **User management**. A table whose scope the token lacks isn't
+read. Attio tokens don't expire.
+
+Syncs `workspace_members`, `objects`, `lists`, `notes`, `tasks`, `task_assignees` and
+`task_records`, a table per object named after its slug, and a `list_<slug>` table per
+list. Each note is also kept as a Markdown document in the connection's **Notes** set.
+
+Every sync reads the whole workspace, so Attio syncs at most once a day on every plan:
+Attio's rate limits are shared by every app the workspace connects.
+
+## HubSpot
+
+In HubSpot, open **Development** → **Keys** → **Service keys** and create one named
+"Helix Foundry". Super admins and users with the Developer tools access permission
+can. An existing private app's access token (`pat-…`) works too. Give it these read
+scopes:
+
+```text
+crm.objects.contacts.read crm.objects.companies.read crm.objects.deals.read
+crm.objects.tickets.read crm.objects.owners.read sales-email-read
+crm.objects.products.read crm.objects.line_items.read crm.objects.quotes.read
+crm.schemas.custom.read crm.objects.custom.read
+```
+
+Notes, calls, meetings and tasks are read with the contacts scope; emails also need
+`sales-email-read`.
+
+Syncs `contacts`, `companies`, `deals`, `tickets`, `tasks`, `notes`, `emails`, `calls`,
+`meetings`, `products`, `line_items`, `quotes`, `owners`, `pipelines` and
+`pipeline_stages`, a table per custom object (custom objects need HubSpot Enterprise),
+and the associations between them, such as `contact_companies` and `deal_contacts`.
+Notes, emails, calls and meetings are also kept as documents, in sets of those names.
+
+On Pro and Max, syncs read only the records and associations that changed since the
+last sync; owners and pipelines are read in full.
+
+## Salesforce
+
+Foundry reads as an integration user through an External Client App with the client
+credentials flow. There is no sign-in.
+
+1. Create a user with the **Salesforce Integration** licence, the **Minimum Access - API
+   Only Integrations** profile and the **Salesforce API Integration** permission set
+   licence.
+2. Give it a permission set with **API Enabled** and, on each object to sync, **Read**,
+   **View All** and read access to its fields.
+3. Create an External Client App with the OAuth scope **Manage user data via APIs
+   (api)**, turn on **Enable Client Credentials Flow**, and set **Run As** to that user.
+
+| Field | Notes |
+| --- | --- |
+| My Domain URL | Required, such as `https://acme.my.salesforce.com`. |
+| Consumer key, Consumer secret | The External Client App's. |
+
+Syncs `Account`, `Contact`, `Lead`, `Opportunity`, `OpportunityContactRole`,
+`OpportunityLineItem`, `Case`, `CaseComment`, `User`, `Campaign`, `CampaignMember`,
+`Task`, `Event`, `Contract`, `Order`, `OrderItem`, `Product2`, `Pricebook2`,
+`PricebookEntry` and `Quote`, and every custom object (`…__c`) the user can query.
+
+On Pro and Max, syncs read only the records changed since the last sync, and the ones
+deleted. Each read leaves 10% of the org's daily API requests to your other
+integrations.
+
+## Atlassian
+
+Foundry reads Jira and Confluence Cloud with an API token and its account's email.
+Use an account that can browse only what Foundry should read; in Jira it also needs the
+**Browse users and groups** global permission. In your Atlassian account, open
+**Security** → **API tokens** and select **Create API token**, not **Create API token
+with scopes**. Tokens last at most a year.
+
+| Field | Notes |
+| --- | --- |
+| Site | Required, such as `https://acme.atlassian.net`. |
+| Account email, API token | The account's. |
+| Jira, Confluence | Both on by default. |
+| Jira projects, Confluence spaces | Optional: up to 100 keys, one per line. Blank reads every project or space the account can browse. |
+
+Syncs `projects`, `issues`, `issue_comments`, `issue_links` and `users` from Jira, and
+`spaces` and `pages` from Confluence. Each page is also kept as a document in the
+connection's **Pages** set.
+
+On Pro and Max, syncs read only the issues, comments, links and pages updated since the
+last sync. Deleted issues and archived pages drop out when Foundry next reads them in
+full, about once a day.
+
+## Microsoft 365
+
+Foundry reads SharePoint Online, OneDrive and Microsoft Teams with an app registration
+of your own in Microsoft Entra and its client secret. There is no sign-in.
+
+1. In the Entra admin center, register an app named "Helix Foundry" and add a client
+   secret.
+2. Add these Microsoft Graph application permissions and grant admin consent:
+   `Sites.Read.All` (or `Sites.Selected` when you list sites), `User.Read.All` and
+   `GroupMember.Read.All`, `Files.Read.All` with OneDrive on, and
+   `Team.ReadBasic.All` with Teams on.
+3. With `Sites.Selected`, a SharePoint admin grants the app `read` on each listed site.
+
+| Field | Notes |
+| --- | --- |
+| Directory (tenant) ID, Application (client) ID, Client secret value | The app's. |
+| Sites | Optional: one site address per line, up to 100. Blank reads every site, up to 2,000. |
+| OneDrive | Off by default. Reads every user's OneDrive. |
+| Microsoft Teams | Off by default. See [Microsoft Teams](#microsoft-teams). |
+
+Syncs `sites`, `drives`, `files`, `users`, `groups` and `group_members`, and each
+SharePoint list as a table of its own. Files are kept as documents in **Files** and
+**Text files** sets, and in **OneDrive** and **OneDrive text files** with OneDrive on.
+PDFs are kept up to 3 MiB; Office files up to 50 MiB are converted to PDF first.
+
+On Pro and Max, syncs read only the files that changed since the last sync; sites,
+lists, users and groups are read in full.
+
+## Microsoft Teams
+
+**Microsoft Teams** in **Add data** opens the Microsoft 365 form with Teams on. Teams
+needs the Microsoft 365 app above, and an app in Teams that reads the teams you add it
+to:
+
+1. Select **Download Teams package** and upload `helix-foundry-teams.zip` in the Teams
+   admin center.
+2. Add **Helix Foundry** to each team, and to each private or shared channel to read.
+   A team's owner may need to consent.
+
+Syncs `teams`, `team_members`, `channels`, `channel_members`, `messages` and
+`channel_days` for the last 90 days, and keeps each channel's days as documents in a
+**Teams conversations** set. Turning Teams on or off syncs the connection again in full.
+
+## Power BI
+
+Foundry runs DAX queries on your semantic models as a service principal: an app
+registration in Microsoft Entra with a client secret and no API permissions.
+
+1. Add the app to a security group.
+2. In the Fabric admin portal, turn on **Service principals can call Fabric public
+   APIs** for that group, and check that **Semantic Model Execute Queries REST API** is
+   on.
+3. Add the app to each workspace to read as a **Contributor**. A **Viewer** reads only
+   the models it has Build permission on, and not their measures' DAX.
+
+| Field | Notes |
+| --- | --- |
+| Directory (tenant) ID, Application (client) ID, Client secret value | The app's. |
+| Workspaces | Optional: blank reads every workspace the app is in. |
+
+Syncs each model's tables, named `<model>__<id>.<table>`, with `semantic_models` and
+`measures`. Models with row-level security can't be queried. Power BI has no change
+feed, so every sync reads every table in full, and syncs run at most once an hour.
+
 ## PostgreSQL
 
 Create a read-only user as an administrator, replacing the database name and password:
@@ -1330,6 +1507,14 @@ again.
 
 The same fields as PostgreSQL, with port `3306` and no schema: Foundry reads the
 database you name. Give the user `SELECT` on it only.
+
+## Hosted PostgreSQL and MySQL
+
+**Add data** also has cards for Supabase, Neon, Amazon RDS and Aurora, Google Cloud SQL
+and Azure Database. Each opens the PostgreSQL or MySQL form with that service's own
+guide: which host and port to use (Supabase's session pooler, Neon without pooling),
+which certificate to trust, and where to allow Helix's addresses. Foundry also
+recognizes these services, and PlanetScale, from the host you type.
 
 ## Amazon S3
 
@@ -1368,10 +1553,235 @@ The test lists each table with its format, files, size, columns and key, a previ
 its rows, and any file Foundry can't read. Choose the tables to sync; the form adds up
 their size, and a connection syncs at most 20 GiB.
 
+## SQL Server
+
+For SQL Server, Azure SQL Database, Azure SQL Managed Instance and Amazon RDS. Create a
+read-only login and user, replacing the database name and password:
+
+```sql
+CREATE LOGIN foundry_readonly WITH PASSWORD = 'choose-a-password';
+USE app;
+CREATE USER foundry_readonly FOR LOGIN foundry_readonly;
+GRANT SELECT ON SCHEMA::[dbo] TO foundry_readonly;
+```
+
+On Azure SQL Database, create a contained user in the database instead:
+`CREATE USER foundry_readonly WITH PASSWORD = '…'`, then the same `GRANT`.
+
+| Field | Default |
+| --- | --- |
+| Host, Database, Username, Password | Required. Give the TCP port, not a `host\instance` name. |
+| Port | `1433` (`3342` for a Managed Instance's public endpoint) |
+| Schema | `dbo` |
+| Encryption (under **Connection options**) | Require TLS with certificate verification, or no TLS but the login's. |
+| Cursor columns (under **Connection options**) | Optional: one table and its `rowversion` column per line, such as `orders rv`. |
+
+## Snowflake
+
+Foundry signs in as a service user with a key pair, and runs on a warehouse of its own.
+As an administrator, create an extra-small warehouse with `AUTO_SUSPEND = 60`, a role
+with `USAGE` on it, on the database and its schemas, and `SELECT` on their tables,
+including future, dynamic and Iceberg tables, and a user of `TYPE = SERVICE` with that
+role and your RSA public key.
+
+| Field | Notes |
+| --- | --- |
+| Account identifier | `orgname-account_name`. |
+| Username, Role | The service user, and optionally its role. |
+| Private key | Its unencrypted PKCS#8 private key, in PEM. |
+| Warehouse, Database | Required. |
+| Schemas | Optional: blank reads every schema the role can. |
+| Cursor columns | Optional: `SCHEMA.TABLE COLUMN`, one per line. The table needs a declared primary key. |
+
+Every read spends warehouse credits. A connection that reads any table in full syncs at
+most every 6 hours.
+
+## BigQuery
+
+Create a service account and a JSON key for it. Give it **BigQuery Job User** on the
+project, and **BigQuery Data Viewer** on each dataset to read, or on the project for
+every dataset. An organization policy may block key creation.
+
+| Field | Notes |
+| --- | --- |
+| Service account JSON key | Required. |
+| Project ID | Optional: the key's project by default. |
+| Datasets | Optional: blank reads every dataset the account can. |
+| Cursor columns | Optional: `dataset.table column`, a `TIMESTAMP`, `DATETIME`, `DATE` or `INT64` column. The table needs a primary key declared `NOT ENFORCED`. |
+
+BigQuery bills by the bytes a query scans, and the test reports what a full read
+scans. A table partitioned by its cursor column is read only from its recent
+partitions. Unless every chosen table has a cursor column, the connection syncs at most
+every 6 hours.
+
+## ClickHouse
+
+For ClickHouse and ClickHouse Cloud, over the HTTP interface. Create a read-only user:
+
+```sql
+CREATE USER foundry_reader IDENTIFIED BY 'choose-a-Long-password-1'
+  SETTINGS readonly = 2;
+GRANT SELECT ON analytics.* TO foundry_reader;
+```
+
+`readonly = 1` is refused.
+
+| Field | Notes |
+| --- | --- |
+| Host | A host name, or the Cloud service's HTTPS URL. |
+| Port | `8443` with TLS, `8123` without. |
+| Username, Password | Required. |
+| Databases | Optional: blank reads every database the user can. |
+| Key columns, Cursor columns (under **Connection options**) | Optional. |
+
+Views are read through their query, and a materialized view from its target table.
+Tables of a merging engine, such as `ReplacingMergeTree`, are read with `FINAL` and keyed
+by their sorting key. Other tables have no key, so they are read in full, unless you set
+key columns. Each sync wakes an idle Cloud service.
+
+## MongoDB
+
+For MongoDB and MongoDB Atlas. On Atlas, create a database user with
+`readAnyDatabase`, or `read` on each database. On your own server, create one in
+`admin` with `read` on each database and add `authSource=admin` to the connection
+string.
+
+| Field | Notes |
+| --- | --- |
+| Connection string | Required. Its password is taken out and stored apart. |
+| Password | Optional, if it isn't in the connection string. |
+| Databases | Optional: blank reads every database the user can. |
+| Cursor fields, Sample size (under **Connection options**) | Optional. Foundry samples 1,000 documents (100 to 10,000) for each collection's columns. |
+
+Each collection becomes a table keyed by `_id`. On Max, a replica set or sharded cluster
+(Atlas always is) is followed through change streams. On Pro, or on a standalone
+server, a collection with a cursor field reads only what changed. Otherwise every sync
+reads it in full.
+
+## Oracle
+
+For Oracle Database and Autonomous Database. Create a user with `CREATE SESSION`, then
+on 23ai and later `GRANT READ ANY TABLE ON SCHEMA app TO foundry`, or on earlier
+versions `READ` on each table. On Autonomous Database, add Helix's addresses to its
+access control list, turn off required mTLS and use port 1522.
+
+| Field | Notes |
+| --- | --- |
+| Host, Service name, Username, Password | Required. |
+| Port | `1521`; TCPS is often on `2484`. |
+| Schemas | Optional. |
+| Encryption (under **Connection options**) | TCPS with certificate verification, or no TLS: the password is never sent either way. |
+| Cursor columns (under **Connection options**) | Optional: `SCHEMA.TABLE` and a `DATE`, `TIMESTAMP` or `NUMBER` column. The table needs a primary key. |
+
+## Amazon Redshift
+
+For a provisioned cluster or a Serverless workgroup. Create a read-only user:
+
+```sql
+CREATE USER foundry_reader PASSWORD 'Choose-a-passw0rd';
+GRANT USAGE ON SCHEMA public TO foundry_reader;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO foundry_reader;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO foundry_reader;
+```
+
+Turn on **Publicly accessible** and allow port 5439 from Helix's addresses. Where Foundry
+offers it, an **IAM role** can sign in instead of a password, as with
+[Amazon S3](#amazon-s3); Redshift then reads as the database user `IAMR:<role name>`.
+Connections always use TLS, verified against Amazon's certificates.
+
+| Field | Notes |
+| --- | --- |
+| Endpoint | Pasting it fills the port and database. |
+| Database | Required. |
+| Schema | `public` by default. |
+| Username and Password, or Role ARN | As you chose under **Sign in**. |
+| Port, Cursor columns (under **Advanced**) | `5439`. A cursor column needs a declared primary key, and a timestamp cursor must hold UTC. |
+
+Serverless bills full reads as compute.
+
+## Databricks
+
+Foundry reads Unity Catalog tables through a SQL warehouse, as a service principal
+(OAuth, recommended) or with a personal access token (`dapi…`). Either needs the `sql`
+scope with **Read + Restricted query** access, **Can use** on the warehouse, and:
+
+```sql
+GRANT USE CATALOG ON CATALOG `main` TO `<principal>`;
+GRANT USE SCHEMA ON CATALOG `main` TO `<principal>`;
+GRANT SELECT ON CATALOG `main` TO `<principal>`;
+```
+
+| Field | Notes |
+| --- | --- |
+| Workspace URL, SQL warehouse ID | Required. The ID or the warehouse's HTTP path. |
+| Client ID and OAuth secret, or token | As you chose under **Sign in with**. |
+| Catalogs | Required. |
+| Schemas | Optional. |
+| Cursor columns | Optional: `catalog.schema.table column`. The table needs a primary key. |
+
+Views, materialized views and streaming tables are listed with the tables and read like
+them. Metric views are not listed, since a plain `SELECT` cannot read them.
+
+A stopped warehouse is started, and reads spend DBUs. Unless every chosen table has a
+cursor column, the connection syncs at most every 6 hours.
+
+## SAP HANA
+
+For SAP HANA and SAP HANA Cloud. Create a user that never has to change its password,
+and grant it `SELECT` on each schema to read:
+
+```sql
+CREATE USER FOUNDRY PASSWORD "Choose-a-password1" NO FORCE_FIRST_PASSWORD_CHANGE;
+ALTER USER FOUNDRY DISABLE PASSWORD LIFETIME;
+GRANT SELECT ON SCHEMA SALES TO FOUNDRY;
+```
+
+For an HDI container, grant through its `GRANT_CONTAINER_SCHEMA_PRIVILEGES` procedure.
+On HANA Cloud, copy the host from **Copy SQL Endpoint** and allow Helix's addresses
+under **Allow specific IP addresses and IP ranges (in addition to BTP)**.
+
+| Field | Notes |
+| --- | --- |
+| Host, Username, Password | Required. |
+| Port | `443` for HANA Cloud; on premises, the tenant's SQL port `3<instance>15`. |
+| Schemas | Optional: blank reads every schema but SAP's own. |
+| Encryption (under **Connection options**) | TLS is required for HANA Cloud. |
+| Cursor columns (under **Connection options**) | Optional: a timestamp, integer, ABAP timestamp or `NVARCHAR(8)` date column. The table needs a primary key. |
+
+## Tables you choose
+
+After the test of a database or warehouse, choose the tables to sync. They are named
+after their schema, dataset or database where the source has several, such as
+`SALES.ORDERS`. Views are not synced, except as ClickHouse and Databricks say above.
+
+On Pro and Max, a table with a cursor column, a column that grows whenever a row
+changes, reads only the rows changed since the last sync. Without one, every sync reads
+the table in full. Rows deleted since are found when Foundry next reads the table in
+full, about once a day.
+
+## SharePoint Server
+
+Foundry reads document libraries on SharePoint Server 2016, 2019 and Subscription
+Edition through a Helix Gateway that you run beside the farm. Foundry never connects to
+the farm: the gateway pushes documents to it, every 15 minutes. The connection has no
+credential, only a name and a description. Ask your Helix contact for the gateway and
+its setup guide. Then:
+
+1. Add the Microsoft Graph application permissions `User.Read.All` and
+   `GroupMember.Read.All` to the gateway's Entra app, with admin consent.
+2. Give the gateway's service account a **Full Read** user policy.
+3. Allow outbound HTTPS to the ingest host the form shows,
+   `login.microsoftonline.com` and `graph.microsoft.com`.
+4. Create a send token for the connection, put it and the key the form shows in the
+   gateway's settings, and restart the gateway. Then select **Turn on sync**.
+
+Syncs a `documents` table and a **Documents** set, up to 1,000 documents, about a
+minute after the gateway sends them. **Sync now** doesn't make the gateway push.
+
 ## Network access for databases
 
-Foundry connects to a database over the internet from Helix's network, so the
-database must accept connections from outside your network. If it only accepts known
+Foundry connects to a database or warehouse over the internet from Helix's network, so
+it must accept connections from outside your network. If it only accepts known
 addresses, allow the outbound addresses the form lists, and select **Copy** to copy
 them.
 
@@ -1385,7 +1795,7 @@ redirects.
 | Rows per table | 2,000,000, and 2 GiB. A larger table fails the sync: for a database, leave it out; for PostHog, shorten the event history. |
 | Size of an S3 connection's tables, per sync | 20 GiB. Choose fewer tables, or a narrower folder. |
 | Documents a connection keeps, per set | The newest 1,000 |
-| Scheduled syncs | Free daily, Pro hourly, Max every 15 minutes; PostHog daily on every plan |
+| Scheduled syncs | Free daily, Pro hourly, Max every 15 minutes; PostHog and Attio daily on every plan, Power BI at most hourly, and Snowflake, BigQuery and Databricks at most every 6 hours while they read a table in full |
 | One sync attempt | 2 hours |
 | Attempts per sync | 3 |
 | Syncs running per connection | 1 |
@@ -1570,7 +1980,7 @@ and how it is read:
   documents in a set of the source's own, which loads read like any
   [document](/foundry/data/documents).
 
-A generation reads at most 50 tables and 20 document sets. A source read through
+A generation reads at most 200 tables and 20 document sets. A source read through
 structured mappings counts as one of the tables, and one read by entity extraction as one
 of the sets.
 
@@ -2771,13 +3181,14 @@ A snapshot past its size is refused: show fewer rows. All of Foundry's limits ar
 
 Page type: Guide
 
-A workflow is a set of steps that [Foundry](/foundry/start-here/introduction) runs
-for you. It runs on a schedule, or when a sync, a load, an upload or a draft ends. Its
-steps can sync a connection, load an ontology, have Founder check your data, and email
-you what Founder found. A workflow runs as the person who made it, with only what they
-may do, and nothing runs until they approve its steps.
+A workflow is a set of steps that [Foundry](/foundry/start-here/introduction) runs for
+you. It runs on a schedule, when a sync, a load, an upload or a draft ends, or when
+reviews wait in an ontology. Its steps can sync a connection, load an ontology, have
+Founder check your data, and email you what Founder found. A workflow runs as the person
+who made it, with only what they may do, and nothing runs until they approve its steps.
 
-**Workflows** is a section of the sidebar. Every member sees all the workspace's
+Workflows live in the **Agents** section of the sidebar, at `/agents`. Older
+`/workflows` and `/automations` links open it too. Every member sees all the workspace's
 workflows and can create their own. Members limited to
 [source grants](/foundry/workspace/access) don't see any. Workflows are on every plan.
 
@@ -2788,7 +3199,7 @@ workflows and can create their own. Members limited to
 
 ## Create a workflow
 
-Select **New workflow** on the Workflows page. You can start in three ways:
+Select **New agent** on the Agents page. You can start in three ways:
 
 - **Describe it.** Under **What should happen?**, say in your own words when the
   workflow starts and what it does. [Founder](/foundry/ask/founder) drafts the steps
@@ -2797,7 +3208,7 @@ Select **New workflow** on the Workflows page. You can start in three ways:
   your ontologies with a current version, or general examples when none has one.
   Select a suggestion to put it in the composer. If several ontologies have a current
   version, **Suggestions for** picks which one.
-- **Start from a template.** If the workspace has no workflows yet, the Workflows page
+- **Start from a template.** If the workspace has no workflows yet, the Agents page
   lists templates: **Weekly summary by email**, **Sync, then summarise**, **Load after
   every sync**, **Check new documents** and **Report on each new load**. You can change
   every step before it runs.
@@ -2818,11 +3229,12 @@ Each workflow has one trigger, the **When** step at the top of the canvas.
 | **When a load of an ontology is ready** | After a load of one ontology finishes, fully or partly |
 | **When documents arrive in a set** | After documents land in one document set, whether uploaded or written by a sync |
 | **When a draft of an ontology ends** | After a generation of one ontology succeeds, fails, or either. Version edits don't count. |
+| **When reviews wait in an ontology** | When at least the number of cards you set, up to 10,000, wait for review in one ontology's current load, including the load that is current when you turn it on. It runs again for a new load, or after the count drops below that number and rises past it again. |
 | **Only when I run it** | Never on its own. You run it from its page. |
 
-Foundry checks for finished work about every half minute. It starts a run a couple of
-minutes after the work ends. If several syncs or uploads end close together, they start
-one run.
+For a sync, load, upload or draft, Foundry checks for finished work about every half
+minute. It starts a run a couple of minutes after the work ends. If several syncs or
+uploads end close together, they start one run.
 
 You can run any approved workflow by hand, whatever its trigger.
 
@@ -2834,8 +3246,11 @@ After the trigger, add steps with **Add step** (or press `A`).
 | --- | --- |
 | **Ask Founder** | Gives Founder an instruction of up to 2,000 characters and runs it as you, like a message you send Founder. Write it as you would ask a colleague. To branch on the result, ask a yes-or-no question, or ask how many. |
 | **Sync, load or refresh** | Syncs a connection, loads an ontology's current version, or refreshes the public snapshot of a published [dashboard](/foundry/automate/dashboards). The step waits for the sync or load to finish. |
-| **Check an answer or a count** | Shown as **If**. It reads the step just before it: Founder's yes or no, or a count. The count can be Founder's, the documents that arrived, or the rows a sync wrote. It then goes the **When met** way or the **Otherwise** way. |
+| **Check an answer or a count** | Shown as **If**. It reads the step just before it: Founder's yes or no, or a count. The count can be Founder's, the documents that arrived, the rows a sync wrote, or the cards waiting for review. It then goes the **When met** way or the **Otherwise** way. |
 | **Email me** | Emails you what the Founder steps before it found, with a link to the run and any actions waiting for you. The subject is the workflow's name and the optional subject you set. Links are taken out of Founder's words. |
+
+  Foundry on your own computer sends no email. There an **Email me** step is recorded as
+  skipped, and the run's page holds what Founder found.
 
 A dashboard refresh only publishes the version of the dashboard that a person last
 published. Edits made since then are never published unattended. A load runs within
@@ -2893,9 +3308,9 @@ trigger then starts runs from that moment on.
 
 Foundry pauses a workflow by itself in two cases:
 
-- **Its runs fail 3 times in a row.** Foundry emails the owner with what the last run
-  said. Fix the cause, then resume the workflow. After each failed run, Foundry also
-  waits longer before the next run, up to a day.
+- **Its runs fail 3 times in a row.** Where Foundry sends email, it emails the owner
+  with what the last run said. Fix the cause, then resume the workflow. After each
+  failed run, Foundry also waits longer before the next run, up to a day.
 - **Its owner can no longer act in the workspace.**
 
 Deleting a workflow deletes its runs and stops a run that's still going. Nothing a run
@@ -2924,7 +3339,7 @@ steps share one conversation, which stays out of the owner's Founder threads. Th
 actions those steps left waiting appear on the run's page, and only the owner can run
 them. Foundry keeps runs for 90 days after they end.
 
-The Workflows page sums up the runs of the last 7 or 30 days: **Runs**, **Succeeded**,
+The Agents page sums up the runs of the last 7 or 30 days: **Runs**, **Succeeded**,
 **Failed**, **Waiting for someone** (actions their owners still have to run or
 dismiss) and **Spend**. Below that, it lists every workflow with its status (**Live**,
 **Paused**, **Paused after failures** or **Needs approval**), its runs, its last run and its last failed run.
@@ -3818,7 +4233,7 @@ The limits Foundry applies, by area. Each guide explains what happens when you r
 
 | Limit | Value |
 | --- | --- |
-| Scheduled syncs | Free once a day, Pro every hour, Max every 15 minutes; PostHog once a day on every plan |
+| Scheduled syncs | Free once a day, Pro every hour, Max every 15 minutes; PostHog and Attio once a day on every plan, Power BI at most every hour, and Snowflake, BigQuery and Databricks at most every 6 hours while they read a table in full |
 | Rows per table | 2,000,000, and 2 GiB |
 | One sync attempt | 2 hours |
 | Attempts per sync | 3 |
@@ -3873,7 +4288,7 @@ The limits Foundry applies, by area. Each guide explains what happens when you r
 | Limit | Value |
 | --- | --- |
 | Goal | 2,000 characters |
-| Tables per generation | 50: synced tables, table files and API sources read through structured mappings together |
+| Tables per generation | 200: synced tables, table files and API sources read through structured mappings together |
 | Document sets per generation | 20; each API source read by entity extraction counts as one |
 | Documents the agent reads | Up to 5 of the newest in each set |
 | Attempts per generation | 3 |
@@ -4221,7 +4636,7 @@ Find the message Foundry shows, then its cause and fix.
 | Retrying | An attempt failed for a passing reason and Foundry will try again; the page says why and when. Nothing to do. |
 | Failed | The generation failed for good. Open it from **Schema versions** and select **Try again** to reopen the form with the same goal, connectors and document sets; choosing fewer tables or a clearer goal helps. |
 | A generation reads at most 20 document sets | Untick a set to choose another. An API source read by entity extraction counts as a set. |
-| One generation covers at most 50 tables | Choose fewer connectors, sets or API sources: table files, and API sources read as tables, count as tables. |
+| One generation covers at most 200 tables | Choose fewer connectors, sets or API sources: table files, and API sources read as tables, count as tables. |
 | A workspace may start 10 ontology generations an hour | New generations are capped per workspace; version edits don't count. Try again later. |
 | Syncing… or Reading its files… you can continue once … | A connection you added is on its first sync, or an uploaded table file is still being read. Wait for it, or choose a source that's ready. |
 | … is used by …. Choose another. | A database holds one ontology. Choose another database, or create a new one. |
@@ -8415,7 +8830,9 @@ The two failures apply even with `createIndexIfNotExists`.
 Only a label-scoped source reads an index:
 `nWithLabelWhere("User", SourcePredicate.eq("status", "active"))` (or the
 language-equivalent builder), or a `.where(...)` directly after `nWithLabel("User")`. A
-source predicate without a label scans every node.
+`.where(...)` written after `dedup()` or `orderBy()` counts too: Helix runs the filter
+before those steps, so it reaches the source. A source predicate without a label
+scans every node.
 
 | Predicate | Index |
 | --- | --- |
@@ -10143,10 +10560,13 @@ is committed but not yet published. It applies to whole-index and
 | `eventual` | Each search includes up to 128 MiB of unpublished work, oldest first, and a text search analyzes at most as much of it as one text publication may (64 MiB of analysis by default). The rest is served as last published until the index worker publishes it. |
 
 Because the rest is served as last published, an `eventual` search, whole-index or
-prefiltered, can return a node or edge that has since moved to another tenant, changed
-label, or lost the indexed property, until the index worker publishes that change. A
-`strong` search never returns one. Search `strong` when every result must match the
-search's current tenant, label, and property.
+prefiltered, ranks those nodes and edges by their last published values until the index
+worker publishes the change. An `eventual` text search returns only nodes and edges that
+still match the index's label, property and searched tenant, and fills its limit past
+the rest. An `eventual` vector search can return a node or edge that has since moved to
+another tenant, changed label, or lost the indexed property. A `strong` search never
+returns one. Search `strong` when every result must match the search's current tenant,
+label, and property.
 
 Vector and text search are native-only: Cypher and SQL have no search syntax, so
 search consistency applies only to native queries. The
@@ -10782,11 +11202,14 @@ A [range index](/database/helix-db/query-guides/secondary-indexes#range-indexes)
 sort property removes the sort: rows come back in index order, and a following `limit`
 stops the scan early. A native query reads the index in order only when:
 
-- The sort uses one property: `orderBy`, not `orderByMultiple`.
+- The sort uses one property with `orderBy`, or `orderByMultiple` with that property
+  followed by `$id` ascending. Any other `orderByMultiple` list, such as one ending in
+  `$id` descending or naming a second property, still sorts.
 - The traversal starts from a label-scoped source that filters the same property with
   `gt`, `gte`, `lt`, `lte`, or `between`. An `eq` with a literal value qualifies when the
   property has a range index and no equality index.
-- `orderBy` follows that source directly, with only filters in between.
+- Only filters, `within`, `without`, and `dedup()` come between that source and the
+  sort. A `limit`, `skip`, `range`, or traversal step before the sort keeps the sort.
 
 A native query reads an ascending index backwards for a descending sort, so one index
 serves both directions. Cypher and SQL read it only in its own direction; see
@@ -12411,9 +12834,15 @@ In Go, the configuration builders are `helix.Repeat(sub)`, `WithTimes`, `UntilPr
 - **Depth cap.** `maxDepth` defaults to 100 and stops the loop without an error. With
   `times`, the loop runs at most `min(times, maxDepth)` passes. `times(0)` and
   `maxDepth(0)` fail with `invalid_repeat_count`.
-- **No deduplication.** Each pass works on every row the previous pass produced, so
-  cycles revisit nodes and the row count can grow with each hop. Add `dedup()` after the
-  repeat, and keep the depth small on dense graphs.
+- **One row per walk.** Each pass works on every row the previous pass produced, so
+  cycles revisit nodes and the row count can grow with each hop. `count()`, `limit()`,
+  and `path()` after the repeat see every walk. Add `dedup()` when you need each node
+  once, and keep the depth small on dense graphs.
+- **Repeats read by `dedup()` or `exists()`.** When the repeat feeds `dedup()` or
+  `exists()` and its body is a chain of hops and property filters, Helix keeps only the
+  first row of each node in a pass. When the emit mode returns more than the last pass,
+  it keeps only the first row of each node across all passes. The result is the same,
+  and the work grows with the number of distinct nodes instead of the number of walks.
 
 | Emit mode | Returns, for `times(2)` on the chain `a → b → c` |
 | --- | --- |
@@ -12608,9 +13037,15 @@ parameter, in read and write batches. See
 
 Recursive and fan-out operations must have application-level bounds. Prefer explicit
 depth, candidate, and response limits. A response `limit` does not necessarily bound
-all work performed before that operation: `orderBy` reads its whole input, and each
-`repeat` pass works on the whole previous pass. With an emit mode, rows a pass emits can
-satisfy a later `limit` before the next pass starts.
+all work performed before that operation: `orderBy` reads its whole input. A `repeat`
+whose body is a chain of hops, filters and path steps can stop early: with `times` (or
+only `maxDepth`) and no emit mode, a later `limit` or `exists()` reads only as many
+rows per pass as it needs, for up to 64 passes; past 64, every pass but the last runs
+whole, as a deeper chain of partial passes would hold too much. Of chained repeats,
+only the one nearest the `limit` or `exists()` reads partially; each repeat before it
+reads its input whole first. Rows an emit mode returns can satisfy it partway through
+a pass. With `until`, every pass runs whole except one that `times` or `maxDepth`
+ends, because `until` checks the whole pass.
 
 ## Next steps
 
@@ -14516,7 +14951,7 @@ to address the failure. Each code has one HTTP status at every boundary, except
 | `invalid_index_operation_id` | An index lifecycle operation ID is invalid. | 400 | After fixing the ID | Yes |
 | `unsupported_edge_all_target` | An all-edges reference was used as a finite mutation target. | 400 | After changing the traversal | Yes |
 | `non_literal_index_expression` | An index operation expression is not a literal or parameter. | 400 | After changing the expression | Yes |
-| `missing_planning_equality_parameter` | A parameter needed to plan an equality lookup is not bound. | 400 | After binding the parameter | Yes |
+| `missing_planning_equality_parameter` | Reserved; no query returns it. A query that reads an unbound parameter returns `unbound_parameter`. | 400 | After binding the parameter | Yes |
 | `unsupported_planning_equality_parameter` | An equality parameter cannot be represented by the selected index. | 400 | After changing the parameter value | Yes |
 | `invalid_search_tenant` | A tenant was supplied for an unscoped search index. | 400 | After fixing tenant usage | Yes |
 | `invalid_search_tenant_value` | A search tenant value has the wrong shape. | 400 | After fixing the value | Yes |
@@ -14879,6 +15314,199 @@ See [local development](/database/helix-db/start-here/local-development/local-se
 Capture the SDK version, request JSON with secrets removed, complete error, operation
 ID for lifecycle failures, and deployment mode. Include them when contacting
 [founders@helix-db.com](mailto:founders@helix-db.com).
+
+# Migrate from Neo4j
+
+Page type: Guide
+
+`helix-neo4j-migrate` moves a live Neo4j database into HelixDB. It copies a parallel
+snapshot of your nodes and relationships, then replays Neo4j CDC (change data capture)
+until you switch over. Neo4j keeps taking writes until cutover.
+
+The migrator runs as one stateless container. All progress lives in a checkpoint in the
+target Helix database, so a killed or rescheduled run resumes where it stopped. It talks to
+Helix only through `/v2/query`, so the same image works against a self-hosted Helix server
+or a Helix Cloud gateway.
+
+A run works in four steps:
+
+1. Capture the Neo4j CDC cursor before reading any data.
+2. Snapshot nodes, then relationships, checkpointing each range in Helix.
+3. Replay CDC from the captured cursor. Each replay transaction also moves the cursor, so every change is applied exactly once.
+4. Mirror Neo4j indexes in Helix, and keep tailing changes until cutover when you pass `--follow`.
+
+## Requirements
+
+- Neo4j 5.13 or later, Enterprise or Aura, with CDC in `FULL` mode. Run this on the `system` database before you start:
+
+  ```cypher
+  ALTER DATABASE neo4j SET OPTION txLogEnrichment "FULL"
+  ```
+
+  Set `db.tx_log.rotation.retention_policy` to cover the snapshot time plus any planned pause.
+- Neo4j Community edition has no CDC. Run with `--no-cdc` while the source is read-only, which makes the migration offline.
+- Helix v0.0.19 or later.
+
+## Build the image
+
+Build the image from the root of the [helix-db repository](https://github.com/HelixDB/helix-db):
+
+```bash
+docker build -f tools/neo4j-migrate/Dockerfile -t helix-neo4j-migrate .
+```
+
+The image runs `run --follow` when you pass no arguments.
+
+## Run the migration
+
+Against a self-hosted Helix server, use `--fast-bulk` to skip the WAL durability wait during the snapshot:
+
+```bash
+docker run --rm \
+  -e NEO4J_URI=neo4j-host:7687 -e NEO4J_USER=neo4j -e NEO4J_PASSWORD=... \
+  -e HELIX_URL=http://helix:8080 \
+  helix-neo4j-migrate run --fast-bulk --follow
+```
+
+Against Helix Cloud, pass your API key and database ID, gzip request bodies, and keep requests under the 2 MiB gateway limit:
+
+```bash
+docker run --rm \
+  -e NEO4J_URI=... -e NEO4J_PASSWORD=... \
+  -e HELIX_URL=https://<gateway> -e HELIX_API_KEY=... -e HELIX_DATABASE_ID=... \
+  -e HELIX_GZIP=true -e BATCH_BYTES=1500000 \
+  helix-neo4j-migrate run --follow
+```
+
+`--fast-bulk` is for self-hosted Helix only. Replay writes always wait for durability.
+
+### Run as a Kubernetes Job
+
+On Kubernetes, or a Helix Cloud cluster, run the migrator as a Job next to the database. Every restart resumes from the checkpoint:
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata: {name: neo4j-migration}
+spec:
+  parallelism: 1
+  backoffLimit: 100
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: migrate
+          image: helix-neo4j-migrate
+          args: ["run", "--follow"]
+          envFrom: [{secretRef: {name: neo4j-migration}}]  # NEO4J_*, HELIX_*
+```
+
+`run` exits `0` only when the migration is finished. Without `--follow`, that means caught up with every mirrored index build finished. With `--follow`, it means stopped after cutover. Any earlier stop, such as a SIGTERM from a node drain, exits `75` so the Job restarts it.
+
+Only one migrator per `--state-key` writes at a time. A lease stored next to the checkpoint names the owner, and a second migrator waits until the owner's heartbeat is 180 seconds old or the lease is released.
+
+## Cut over
+
+These steps apply to a migration with CDC. For an offline migration with `--no-cdc`, see [Offline cutover](#offline-cutover).
+
+1. Wait until the progress log shows `cdc_caught_up=true`.
+2. Set Neo4j read-only:
+
+   ```cypher
+   ALTER DATABASE neo4j SET ACCESS READ ONLY
+   ```
+
+3. Run `helix-neo4j-migrate status` until `pending_cdc_events` is `0`. Then stop the migrator with SIGTERM or Ctrl+C. It finishes the current batch, checks that the source is read-only with nothing pending, releases its lease, and exits `0` (otherwise `75`).
+4. Run `helix-neo4j-migrate verify --full`, or `verify --sample N` on very large graphs. `verify` checks counts per label and relationship type, compares properties and endpoints exactly, and fails if any event was dead-lettered. It exits non-zero on any difference.
+5. Run `helix-neo4j-migrate finalize`. It waits for the mirrored index builds, then makes mirrored uniqueness constraints unique. During replay they are non-unique indexes, because one Neo4j transaction can move a unique value between nodes. You can rerun `finalize` safely.
+6. Point your application at Helix. Keep Neo4j read-only as the rollback.
+
+### Offline cutover
+
+With `--no-cdc`, the checkpoint has no CDC cursor, so `status` reports `pending_cdc_events` as `null` and the migrator ignores `--follow`.
+
+1. Keep Neo4j unchanged for the whole run.
+2. Wait for `run` to exit `0`. It exits once the snapshot is done and every mirrored index build has finished.
+3. Run `helix-neo4j-migrate verify --full`, or `verify --sample N` on very large graphs.
+4. Run `helix-neo4j-migrate finalize`.
+5. Point your application at Helix.
+
+At any time, `helix-neo4j-migrate status` prints the checkpoint, the lease owner, dead letters, and pending events.
+
+## How Neo4j maps to Helix
+
+| Neo4j | Helix |
+| --- | --- |
+| Node | Node under one label, with `_neo4j_id` set to the Neo4j `elementId` (unique index per label) |
+| Several labels | The first `--label-priority` match, then the first label that has a single-property uniqueness constraint in Neo4j, otherwise the alphabetically first label. All labels are stored in `_neo4j_labels`. |
+| Node without labels | Node under the `--unlabeled-label` label (default `Node`) |
+| Relationship | Edge of the same type, with `_neo4j_id` set to the `elementId` (edge equality index) |
+| Property a Neo4j vector index covers, or a `--vector-properties` entry | Compact `f32_array` |
+| Any float list of at least `--vector-min-dims` entries (off by default) | Compact `f32_array` |
+| `DateTime`, `LocalDateTime`, `Date` | `date_time` (UTC epoch milliseconds; `Date` at midnight UTC) |
+| `Time`, `LocalTime`, `Duration` | ISO-8601 string |
+| `Point` | `{srid, x, y[, z]}` object |
+| Uniqueness, range, vector, and fulltext indexes | Unique equality, equality, vector, and text indexes, built after the catch-up |
+
+The migrator mirrors only single-property uniqueness constraints and range indexes. It skips composite ones, so Helix doesn't enforce a composite uniqueness constraint after `finalize`. A mirrored node index covers only nodes stored under that label in Helix, so it doesn't cover nodes that carry the indexed label only as a secondary label.
+
+If a node's primary label changes in Neo4j, the migrator re-creates the node under the new label together with its relationships, because Helix labels are immutable. The label policy and vector settings are stored in the checkpoint, so resumed runs and `verify` convert exactly as the first run did.
+
+Pass `--no-mirror-indexes` to skip creating Helix counterparts of Neo4j indexes and constraints.
+
+If Helix refuses a CDC event, for example a vector of the wrong length for a mirrored index, the migrator stores it as a `_HelixMigrationRejected` node and moves on. The `cdc_rejected` counter counts these events.
+
+## Configuration
+
+Every option can be passed as a flag or an environment variable.
+
+### Connection
+
+| Flag | Environment variable | Default | Description |
+| --- | --- | --- | --- |
+| `--neo4j-uri` | `NEO4J_URI` | `127.0.0.1:7687` | Neo4j Bolt address, such as `neo4j://host:7687` or `host:7687` |
+| `--neo4j-user` | `NEO4J_USER` | `neo4j` | Neo4j user |
+| `--neo4j-password` | `NEO4J_PASSWORD` | empty | Neo4j password |
+| `--neo4j-database` | `NEO4J_DATABASE` | `neo4j` | Neo4j database to migrate |
+| `--helix-url` | `HELIX_URL` | `http://127.0.0.1:8080` | Self-hosted Helix server or Helix Cloud gateway URL |
+| `--helix-api-key` | `HELIX_API_KEY` | none | Helix Cloud API key |
+| `--helix-database-id` | `HELIX_DATABASE_ID` | none | Helix Cloud database ID |
+| `--gzip` | `HELIX_GZIP` | off | Gzip request bodies (Helix Cloud) |
+| `--state-key` | `MIGRATION_STATE_KEY` | `neo4j` | Name of this migration's checkpoint in Helix |
+
+### Run options
+
+| Flag | Environment variable | Default | Description |
+| --- | --- | --- | --- |
+| `--follow` | `FOLLOW` | off | Keep replaying CDC after catching up, until SIGTERM or Ctrl+C |
+| `--fast-bulk` | `FAST_BULK` | off | Skip the WAL durability wait on snapshot writes (self-hosted only) |
+| `--no-cdc` | `NO_CDC` | off | Offline mode with no CDC. The source must not change during the run. |
+| `--allow-existing-data` | `ALLOW_EXISTING_DATA` | off | Start a new checkpoint in a Helix database that already holds migrated data, reconciling every range instead of writing blindly |
+| `--no-mirror-indexes` | `NO_MIRROR_INDEXES` | off | Don't create Helix counterparts of Neo4j indexes and constraints |
+| `--label-priority` | `LABEL_PRIORITY` | none | Comma-separated labels preferred as a node's single Helix label, in order |
+| `--unlabeled-label` | `UNLABELED_LABEL` | `Node` | Helix label for Neo4j nodes without labels |
+| `--vector-properties` | `VECTOR_PROPERTIES` | none | Comma-separated `Label.property` pairs always stored as `f32` vectors |
+| `--vector-min-dims` | `VECTOR_MIN_DIMS` | `0` (off) | Store float lists at least this long as `f32` vectors |
+
+### Tuning
+
+Every tuning value must be at least 1. The migrator refuses zero before the run starts.
+
+| Flag | Environment variable | Default | Description |
+| --- | --- | --- | --- |
+| `--concurrency` | `CONCURRENCY` | `16` | Parallel ranges, each with its own Neo4j session |
+| `--range-size` | `RANGE_SIZE` | `20000` | Internal node IDs per range. Relationships are split by their start node. |
+| `--batch-bytes` | `BATCH_BYTES` | `8388608` (8 MiB) | Target request size. Use about 1.5 MB for Helix Cloud. |
+| `--batch-rows` | `BATCH_ROWS` | `2000` | Maximum rows per request |
+| `--cdc-batch-events` | `CDC_BATCH_EVENTS` | `5000` | Maximum events per replay transaction. `--batch-bytes` also bounds it. |
+| `--fetch-size` | `NEO4J_FETCH_SIZE` | `200` | Neo4j rows per round trip. Memory is about fetch size × vector length × 56 B × concurrency. |
+
+## Known limits
+
+- Zoned `DateTime` values inside the hour a DST change repeats can land one hour off.
+- Temporal values outside the supported range fail the run, naming the node.
+- A Neo4j `VECTOR`-typed property (Neo4j 2025.10 and later) needs Bolt 6, which the migrator doesn't use. Convert it to `LIST<FLOAT>` first.
+- `verify` checks labels and types that exist in Neo4j. It doesn't report data that exists only in Helix.
 
 # Get started with Helix Cloud
 

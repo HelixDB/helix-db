@@ -2,8 +2,9 @@
 //!
 //! If a field has an index, a filter on it must always be decided by that
 //! index, never by reading records row by row. This matrix pins that for
-//! source filters (`N<L>.where`, `E<L>.where`, and a leading pipeline
-//! filter) under every terminal, with and without statistics, and with the
+//! source filters (`N<L>.where`, `E<L>.where`, a leading pipeline filter,
+//! and a filter written after `dedup()`, `orderBy()` or `bind()`, which runs
+//! first) under every terminal, with and without statistics, and with the
 //! optional exploration budget exhausted: the selected plan never scans, and
 //! no per-row filter mentions an indexed property. Only a predicate with no
 //! index-served conjunct scans. These indexes are not unique: a unique key
@@ -182,6 +183,25 @@ fn node_shapes(predicate: &Predicate) -> Vec<Traversal<helix_ast::traversal::Ter
         source().exists(),
         source().project(vec![Projection::property("$id", "id")]),
         source().group_count("rank"),
+        g().n_with_label("Item")
+            .dedup()
+            .where_(predicate.clone())
+            .values(vec!["p0"]),
+        g().n_with_label("Item")
+            .order_by("rank", Order::Desc)
+            .where_(predicate.clone())
+            .limit(10_usize)
+            .values(vec!["p0"]),
+        g().n_with_label("Item")
+            .bind("item")
+            .where_(predicate.clone())
+            .count(),
+        g().n_with_label("Item")
+            .dedup()
+            .order_by("rank", Order::Asc)
+            .bind("item")
+            .where_(predicate.clone())
+            .count(),
     ]
 }
 
@@ -200,6 +220,19 @@ fn edge_shapes(predicate: &Predicate) -> Vec<Traversal<helix_ast::traversal::Ter
         leading().store("saved").count(),
         source().exists(),
         source().project(vec![Projection::property("$id", "id")]),
+        g().e_with_label("Link")
+            .dedup()
+            .where_(predicate.clone())
+            .values(vec!["p0"]),
+        g().e_with_label("Link")
+            .order_by("rank", Order::Desc)
+            .where_(predicate.clone())
+            .limit(10_usize)
+            .count(),
+        g().e_with_label("Link")
+            .bind("link")
+            .where_(predicate.clone())
+            .count(),
     ]
 }
 

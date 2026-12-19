@@ -1,0 +1,1056 @@
+//! Range windows, planned as production plans them.
+//!
+//! `p >= a AND p < b` must read the one `[a, b)` range, whatever follows the
+//! source. Ranges on two indexed properties must scan the narrower one and
+//! check the other on each scanned record, so a limit bounds every read.
+//! Record reads stay at the result's size as the label grows, and every
+//! bound kind, missing and mixed-type value returns exactly the rows a
+//! per-row filter would.
+use super::*;
+
+use helix_ast::expr::Predicate;
+use helix_ast::traversal::g;
+use helix_ast::value::PropertyValue;
+use std::sync::atomic::Ordering;
+
+/// `Post` nodes with `createdAt` 0..`count`, then one post without
+/// `createdAt` and one whose `createdAt` is a string. (A range-indexed
+/// property rejects an explicit null write.) Returns the IDs of the
+/// numbered posts, in order.
+async fn posts(name: &str, count: i64) -> (HelixDB, Vec<u64>) {
+    let db = test_support::open_db_with_config(
+        test_support::in_memory_config(name).with_range_index("Post", "createdAt"),
+    )
+    .await;
+    let mut ids = Vec::new();
+    for created in 0..count {
+        ids.push(
+            test_support::add_node_with_properties(
+                &db,
+                "Post",
+                vec![("createdAt", PropertyValue::I64(created))],
+            )
+            .await,
+        );
+    }
+    for properties in [
+        vec![("title", PropertyValue::from("untimed"))],
+        vec![("createdAt", PropertyValue::from("5"))],
+    ] {
+        test_support::add_node_with_properties(&db, "Post", properties).await;
+    }
+    (db, ids)
+}
+
+/// Plan `traversal` against `db`'s runtime catalog and run it, returning
+/// the root value, the authoritative record reads range scans made, and the
+/// reverse tie groups they rescanned forward to replace rejected rows.
+async fn run<S: helix_ast::traversal::TraversalState>(
+    db: &HelixDB,
+    traversal: helix_ast::traversal::Traversal<S, helix_ast::traversal::ReadOnly>,
+) -> (ExecutionValue, usize, usize) {
+    let (value, reads) = run_counted(db, traversal).await;
+    (value, reads.records, reads.fallbacks)
+}
+
+/// What a run's range scans read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Reads {
+    /// Authoritative record reads.
+    records: usize,
+    /// Index entries visited, raced filter indexes included.
+    entries: usize,
+    /// Reverse tie groups rescanned forward.
+    fallbacks: usize,
+}
+
+/// [`run`], reporting every [`Reads`] counter.
+async fn run_counted<S: helix_ast::traversal::TraversalState>(
+    db: &HelixDB,
+    traversal: helix_ast::traversal::Traversal<S, helix_ast::traversal::ReadOnly>,
+) -> (ExecutionValue, Reads) {
+    let batch = helix_ast::batch::read_batch()
+        .var_as("result", traversal)
+        .returning(["result"]);
+    let plan = helix_planner::planning::plan_read_batch(
+        &batch,
+        &db.planner_context(context::ParamBindings::default()),
+    )
+    .unwrap();
+    let mut ctx = ExecutionContext::new(db, context::ParamBindings::default());
+    // Requests read one consistent view, as the query service opens it.
+    ctx.enable_request_read_view().await.unwrap();
+    ctx.execute_steps(
+        plan.steps(),
+        plan.execution_order(),
+        plan.root(),
+        plan.execution_program(),
+    )
+    .await
+    .unwrap();
+    let value = ctx
+        .finish(plan.root(), &exec::ExecutableReturns::None)
+        .unwrap()
+        .last
+        .expect("root result");
+    ctx.close_request_read_view().unwrap();
+    (
+        value,
+        Reads {
+            records: ctx.range_reads.reads.load(Ordering::Relaxed),
+            entries: ctx.range_reads.entries.load(Ordering::Relaxed),
+            fallbacks: ctx.range_reads.fallbacks.load(Ordering::Relaxed),
+        },
+    )
+}
+
+fn node_ids(value: ExecutionValue) -> Vec<u64> {
+    let ExecutionValue::Scalars(scalars) = value else {
+        panic!("expected id scalars, got {value:?}");
+    };
+    scalars
+        .into_iter()
+        .map(|scalar| {
+            let ExecutionScalar::NodeId(id) = scalar else {
+                panic!("expected a node id, got {scalar:?}");
+            };
+            id
+        })
+        .collect()
+}
+
+fn window(from: i64, to: i64) -> Predicate {
+    Predicate::and(vec![
+        Predicate::gte("createdAt", from),
+        Predicate::lt("createdAt", to),
+    ])
+}
+
+#[tokio::test]
+async fn time_window_reads_stay_at_the_window_size_as_the_label_grows() {
+    let mut reads_by_size = Vec::new();
+    for count in [100_i64, 400] {
+        let (db, ids) = posts(&format!("range-window-{count}"), count).await;
+        let latest = window(count - 10, count);
+        let expected = ids[ids.len() - 10..].to_vec();
+
+        let (limited, limited_reads, _) = run(
+            &db,
+            g().n_with_label_where("Post", latest.clone())
+                .limit(10)
+                .id(),
+        )
+        .await;
+        assert_eq!(node_ids(limited), expected);
+
+        let (ordered, ordered_reads, _) = run(
+            &db,
+            g().n_with_label_where("Post", latest.clone())
+                .order_by("createdAt", helix_ast::traversal::Order::Desc)
+                .limit(10)
+                .id(),
+        )
+        .await;
+        assert_eq!(
+            node_ids(ordered),
+            expected.iter().rev().copied().collect::<Vec<_>>()
+        );
+
+        let (counted, counted_reads, _) =
+            run(&db, g().n_with_label_where("Post", latest).count()).await;
+        assert_eq!(counted, ExecutionValue::Count(10));
+
+        reads_by_size.push((count, limited_reads, ordered_reads, counted_reads));
+        db.close().await.unwrap();
+    }
+    // Each row plan reads the range index and verifies only the window's ten
+    // records, at either size. (A plan that scanned the label would make no
+    // range read at all.) The count reads index entries only.
+    for (count, limited, ordered, counted) in &reads_by_size {
+        assert!(
+            (1..=10).contains(limited) && (1..=10).contains(ordered) && *counted <= 10,
+            "{count} posts: {reads_by_size:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn windows_return_exactly_the_rows_a_per_row_filter_keeps() {
+    let (db, ids) = posts("range-window-edges", 20).await;
+    let at = |range: std::ops::Range<usize>| ids[range].to_vec();
+    for (predicate, expected) in [
+        (window(5, 8), at(5..8)),
+        (
+            Predicate::and(vec![
+                Predicate::gt("createdAt", 5),
+                Predicate::lte("createdAt", 8),
+            ]),
+            at(6..9),
+        ),
+        // Equal bounds: one point, or nothing when either side is exclusive.
+        (
+            Predicate::and(vec![
+                Predicate::gte("createdAt", 5),
+                Predicate::lte("createdAt", 5),
+            ]),
+            at(5..6),
+        ),
+        (window(5, 5), Vec::new()),
+        // Contradictory windows.
+        (
+            Predicate::and(vec![
+                Predicate::gt("createdAt", 5),
+                Predicate::lt("createdAt", 3),
+            ]),
+            Vec::new(),
+        ),
+        // Mixed numeric bounds compare exactly.
+        (
+            Predicate::and(vec![
+                Predicate::gte("createdAt", 4.5),
+                Predicate::lt("createdAt", 7),
+            ]),
+            at(5..7),
+        ),
+        // Incomparable bounds never match: no value is both a number and a
+        // string, including the string-valued post.
+        (
+            Predicate::and(vec![
+                Predicate::gte("createdAt", 5),
+                Predicate::lt("createdAt", "9"),
+            ]),
+            Vec::new(),
+        ),
+        // A redundant lower bound keeps the tighter one.
+        (
+            Predicate::and(vec![
+                Predicate::gte("createdAt", 0),
+                Predicate::gte("createdAt", 17),
+            ]),
+            at(17..20),
+        ),
+    ] {
+        let (rows, _, _) = run(
+            &db,
+            g().n_with_label_where("Post", predicate.clone())
+                .order_by("createdAt", helix_ast::traversal::Order::Asc)
+                .limit(100)
+                .id(),
+        )
+        .await;
+        assert_eq!(node_ids(rows), expected, "{predicate:?}");
+    }
+
+    // A later `where` step merges into the source range too.
+    let (rows, reads, _) = run(
+        &db,
+        g().n_with_label_where("Post", Predicate::gte("createdAt", 15))
+            .where_(Predicate::lt("createdAt", 17))
+            .limit(10)
+            .id(),
+    )
+    .await;
+    assert_eq!(node_ids(rows), at(15..17));
+    assert!((1..=2).contains(&reads), "{reads} record reads");
+    db.close().await.unwrap();
+}
+
+/// `Post` nodes with `createdAt` 0..`count` and `age` `createdAt % 10`, both
+/// range indexed, then posts missing one property or holding a string `age`.
+/// Returns the IDs of the numbered posts, in order.
+async fn aged_posts(name: &str, count: i64) -> (HelixDB, Vec<u64>) {
+    let db = test_support::open_db_with_config(
+        test_support::in_memory_config(name)
+            .with_range_index("Post", "createdAt")
+            .with_range_index("Post", "age"),
+    )
+    .await;
+    let mut ids = Vec::new();
+    for created in 0..count {
+        ids.push(
+            test_support::add_node_with_properties(
+                &db,
+                "Post",
+                vec![
+                    ("createdAt", PropertyValue::I64(created)),
+                    ("age", PropertyValue::I64(created % 10)),
+                ],
+            )
+            .await,
+        );
+    }
+    for properties in [
+        vec![("age", PropertyValue::I64(3))],
+        vec![("createdAt", PropertyValue::I64(3))],
+        vec![
+            ("createdAt", PropertyValue::I64(3)),
+            ("age", PropertyValue::from("3")),
+        ],
+    ] {
+        test_support::add_node_with_properties(&db, "Post", properties).await;
+    }
+    (db, ids)
+}
+
+fn age_three() -> Predicate {
+    Predicate::and(vec![Predicate::gte("age", 3), Predicate::lte("age", 3)])
+}
+
+#[tokio::test]
+async fn two_range_reads_follow_the_narrower_range_and_the_limit() {
+    let mut reads_by_size = Vec::new();
+    for count in [100_i64, 400] {
+        let (db, ids) = aged_posts(&format!("two-ranges-{count}"), count).await;
+        let expected = [3, 13, 23, 33, 43].map(|at| ids[at]).to_vec();
+        // Written either way round, the one-value `age` range drives and,
+        // under the limit, the broad `createdAt` range is checked on each
+        // driver record.
+        for predicate in [
+            Predicate::and(vec![Predicate::gte("createdAt", 0), age_three()]),
+            Predicate::and(vec![age_three(), Predicate::gte("createdAt", 0)]),
+        ] {
+            let (limited, limited_reads, _) = run(
+                &db,
+                g().n_with_label_where("Post", predicate.clone())
+                    .limit(5)
+                    .id(),
+            )
+            .await;
+            assert_eq!(node_ids(limited), expected, "{predicate:?}");
+
+            // A count has no limit, so it races the two ranges and counts
+            // the rows both keep.
+            let (counted, _, _) = run(&db, g().n_with_label_where("Post", predicate).count()).await;
+            assert_eq!(counted, ExecutionValue::Count((count / 10) as usize));
+            reads_by_size.push((count, limited_reads));
+        }
+        db.close().await.unwrap();
+    }
+    // The limit reads its five rows, never the whole label.
+    for (count, limited) in &reads_by_size {
+        assert!(
+            (1..=5).contains(limited),
+            "{count} posts: {reads_by_size:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn two_ranges_return_exactly_the_rows_a_per_row_filter_keeps() {
+    let (db, ids) = aged_posts("two-ranges-rows", 40).await;
+    let matching = |keep: &dyn Fn(i64) -> bool| {
+        (0..40_i64)
+            .filter(|created| keep(*created))
+            .map(|created| ids[created as usize])
+            .collect::<Vec<_>>()
+    };
+    let three_or_four = |created: i64| created % 10 == 3 || created % 10 == 4;
+    for (predicate, expected) in [
+        // A bounded `age` range drives a half-open `createdAt` check.
+        (
+            Predicate::and(vec![
+                Predicate::gte("createdAt", 10),
+                Predicate::between("age", 3, 4),
+            ]),
+            matching(&|created| created >= 10 && three_or_four(created)),
+        ),
+        // Exclusive bounds on both properties.
+        (
+            Predicate::and(vec![
+                Predicate::gt("age", 2),
+                Predicate::lt("age", 5),
+                Predicate::lt("createdAt", 20),
+                Predicate::gt("createdAt", 3),
+            ]),
+            matching(&|created| created > 3 && created < 20 && three_or_four(created)),
+        ),
+        // Two bounded ranges: the first drives, the second is checked, and
+        // neither the post without `age` nor the string `age` passes.
+        (
+            Predicate::and(vec![
+                Predicate::between("createdAt", 0, 39),
+                Predicate::between("age", 3, 4),
+            ]),
+            matching(&three_or_four),
+        ),
+        // Mixed numeric bounds on the checked range compare exactly.
+        (
+            Predicate::and(vec![age_three(), Predicate::gte("createdAt", 12.5)]),
+            matching(&|created| created >= 13 && created % 10 == 3),
+        ),
+        // A checked range of another type, or contradictory bounds on either
+        // property, keep nothing.
+        (
+            Predicate::and(vec![age_three(), Predicate::gte("createdAt", "0")]),
+            Vec::new(),
+        ),
+        (
+            Predicate::and(vec![
+                Predicate::gt("age", 5),
+                Predicate::lt("age", 3),
+                Predicate::gte("createdAt", 0),
+            ]),
+            Vec::new(),
+        ),
+        (
+            Predicate::and(vec![
+                age_three(),
+                Predicate::gt("createdAt", 30),
+                Predicate::lt("createdAt", 30),
+            ]),
+            Vec::new(),
+        ),
+    ] {
+        let (rows, _, _) = run(
+            &db,
+            g().n_with_label_where("Post", predicate.clone())
+                .limit(100)
+                .id(),
+        )
+        .await;
+        let mut rows = node_ids(rows);
+        rows.sort_unstable();
+        assert_eq!(rows, expected, "{predicate:?}");
+        // An ordering may pick the broader range as the driver; the result
+        // and its order stay exact.
+        for (order, expected) in [
+            (helix_ast::traversal::Order::Asc, expected.clone()),
+            (
+                helix_ast::traversal::Order::Desc,
+                expected.iter().rev().copied().collect(),
+            ),
+        ] {
+            let (rows, _, _) = run(
+                &db,
+                g().n_with_label_where("Post", predicate.clone())
+                    .order_by("createdAt", order)
+                    .limit(100)
+                    .id(),
+            )
+            .await;
+            assert_eq!(node_ids(rows), expected, "{predicate:?} {order:?}");
+        }
+    }
+    db.close().await.unwrap();
+}
+
+/// Where the tied fixture lives: `Post` nodes or `FOLLOWS` edges, both
+/// range-indexed on `age`, which drives, and `createdAt`, which is checked
+/// on each driver row's record.
+#[derive(Debug, Clone, Copy)]
+enum Element {
+    Node,
+    Edge,
+}
+
+impl Element {
+    /// Elements in two `age` tie groups, interleaved, plus one outside the
+    /// driver range, returned in ID order. In each group some rows fail a
+    /// checked `createdAt` range above 100: in `age` 9 the three lowest IDs
+    /// (no `createdAt`, a string, a low number), then one exactly at 100
+    /// that only an inclusive bound admits; in `age` 8 the second lowest,
+    /// after one that passes.
+    async fn tied(self, name: &str) -> (HelixDB, Vec<u64>) {
+        let config = test_support::in_memory_config(name);
+        let db = test_support::open_db_with_config(match self {
+            Element::Node => config
+                .with_range_index("Post", "createdAt")
+                .with_range_index("Post", "age"),
+            Element::Edge => config
+                .with_edge_range_index("FOLLOWS", "createdAt")
+                .with_edge_range_index("FOLLOWS", "age"),
+        })
+        .await;
+        // Edge endpoints; node fixtures leave them unused.
+        let from = test_support::add_node_with_properties(&db, "User", Vec::new()).await;
+        let to = test_support::add_node_with_properties(&db, "User", Vec::new()).await;
+        let mut ids = Vec::new();
+        for (age, created) in [
+            (9, None),
+            (8, Some(PropertyValue::I64(600))),
+            (9, Some(PropertyValue::from("500"))),
+            (8, Some(PropertyValue::I64(7))),
+            (9, Some(PropertyValue::I64(5))),
+            (9, Some(PropertyValue::I64(100))),
+            (8, Some(PropertyValue::I64(300))),
+            (9, Some(PropertyValue::I64(200))),
+            (8, Some(PropertyValue::I64(301))),
+            (9, Some(PropertyValue::I64(201))),
+            (2, Some(PropertyValue::I64(400))),
+            (9, Some(PropertyValue::I64(202))),
+            (8, Some(PropertyValue::I64(302))),
+            (9, Some(PropertyValue::I64(203))),
+        ] {
+            let properties = std::iter::once(("age", PropertyValue::I64(age)))
+                .chain(created.map(|created| ("createdAt", created)))
+                .collect();
+            ids.push(match self {
+                Element::Node => {
+                    test_support::add_node_with_properties(&db, "Post", properties).await
+                }
+                Element::Edge => {
+                    test_support::add_edge_with_properties(&db, from, to, "FOLLOWS", properties)
+                        .await
+                }
+            });
+        }
+        (db, ids)
+    }
+
+    /// The IDs of the elements `checked` and `age` 8 to 9 keep, ordered by
+    /// `age` when `order` is given, up to `limit`.
+    fn limited(
+        self,
+        checked: Predicate,
+        order: Option<helix_ast::traversal::Order>,
+        limit: usize,
+    ) -> helix_ast::traversal::Traversal<
+        helix_ast::traversal::Terminal,
+        helix_ast::traversal::ReadOnly,
+    > {
+        let predicate = Predicate::and(vec![Predicate::between("age", 8, 9), checked]);
+        match self {
+            Element::Node => {
+                let source = g().n_with_label_where("Post", predicate);
+                match order {
+                    Some(order) => source.order_by("age", order),
+                    None => source,
+                }
+                .limit(limit)
+                .id()
+            }
+            Element::Edge => {
+                let source = g().e_with_label_where("FOLLOWS", predicate);
+                match order {
+                    Some(order) => source.order_by("age", order),
+                    None => source,
+                }
+                .limit(limit)
+                .id()
+            }
+        }
+    }
+
+    /// `ids` as the ID scalars a traversal over these elements returns.
+    fn ids(self, ids: impl IntoIterator<Item = u64>) -> ExecutionValue {
+        ExecutionValue::Scalars(
+            ids.into_iter()
+                .map(|id| match self {
+                    Element::Node => ExecutionScalar::NodeId(id),
+                    Element::Edge => ExecutionScalar::EdgeId(id),
+                })
+                .collect(),
+        )
+    }
+}
+
+/// The checked `createdAt` ranges, each with the fixture positions of the
+/// `age` 9 rows it keeps: only the inclusive bound keeps the row at 100.
+fn checked_ranges() -> [(Predicate, &'static [usize]); 2] {
+    [
+        (Predicate::gte("createdAt", 100), &[5, 7, 9, 11, 13]),
+        (Predicate::gt("createdAt", 100), &[7, 9, 11, 13]),
+    ]
+}
+
+/// The fixture positions of the `age` 8 rows either checked range keeps.
+const AGE_EIGHT: [usize; 4] = [1, 6, 8, 12];
+
+/// Limits below, at and across the tie-group boundary, and past the range.
+const TIED_LIMITS: [usize; 8] = [1, 2, 4, 5, 6, 8, 9, 20];
+
+/// The property driving each ordered intersection `traversal` plans to, in
+/// plan order. Asserting it makes a planner change fail as a driver change
+/// rather than as a result-order mismatch.
+fn drivers<S: helix_ast::traversal::TraversalState>(
+    db: &HelixDB,
+    traversal: helix_ast::traversal::Traversal<S, helix_ast::traversal::ReadOnly>,
+) -> Vec<String> {
+    fn visit(value: &serde_json::Value, found: &mut Vec<String>) {
+        found.extend(
+            value
+                .pointer("/driver/key/property")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+        );
+        match value {
+            serde_json::Value::Array(items) => items.iter().for_each(|item| visit(item, found)),
+            serde_json::Value::Object(fields) => {
+                fields.values().for_each(|field| visit(field, found))
+            }
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => {}
+        }
+    }
+    let batch = helix_ast::batch::read_batch()
+        .var_as("result", traversal)
+        .returning(["result"]);
+    let plan = helix_planner::planning::plan_read_batch(
+        &batch,
+        &db.planner_context(context::ParamBindings::default()),
+    )
+    .unwrap();
+    let mut found = Vec::new();
+    visit(&serde_json::to_value(&plan).unwrap(), &mut found);
+    found
+}
+
+#[tokio::test]
+async fn reverse_limits_replace_tied_driver_rows_the_checked_range_rejects() {
+    for element in [Element::Node, Element::Edge] {
+        let (db, ids) = element
+            .tied(&format!("tied-residual-reverse-{element:?}"))
+            .await;
+        // Every row but the `age` 2 one is in the driver range.
+        let in_range = ids.len() - 1;
+        for (checked, age_nine) in checked_ranges() {
+            // `age` descending, ties by ascending ID. A reverse scan keeps
+            // only the limit's lowest IDs of a tie group; when one of them
+            // fails the checked range after others were dropped, the group
+            // must be recovered without repeating an accepted row.
+            let all = age_nine.iter().chain(&AGE_EIGHT).collect::<Vec<_>>();
+            for limit in TIED_LIMITS {
+                let traversal = || {
+                    element.limited(
+                        checked.clone(),
+                        Some(helix_ast::traversal::Order::Desc),
+                        limit,
+                    )
+                };
+                let case = format!("{element:?} {checked:?} limit {limit}");
+                assert_eq!(drivers(&db, traversal()), ["age"], "{case}");
+                let (rows, _, rescans) = run(&db, traversal()).await;
+                assert_eq!(
+                    rows,
+                    element.ids(all.iter().take(limit).map(|&&at| ids[at])),
+                    "{case}"
+                );
+                // How a group is recovered is the scan's choice, so the exact
+                // rescan count is not pinned here (`ordered_tests` pins the
+                // mechanism). The contract: at most one rescan per tie group
+                // the result reaches, and none when the limit covers the
+                // whole driver range, since then no row is dropped.
+                let reached = 1 + usize::from(limit > age_nine.len());
+                let bound = if limit >= in_range { 0 } else { reached };
+                assert!(rescans <= bound, "{case}: {rescans} rescans");
+            }
+        }
+        db.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn forward_limits_skip_tied_driver_rows_the_checked_range_rejects() {
+    for element in [Element::Node, Element::Edge] {
+        let (db, ids) = element
+            .tied(&format!("tied-residual-forward-{element:?}"))
+            .await;
+        for (checked, age_nine) in checked_ranges() {
+            // `age` ascending, ties by ascending ID: forward scans check each
+            // row in order, so they never rescan.
+            let all = AGE_EIGHT.iter().chain(age_nine).collect::<Vec<_>>();
+            for limit in TIED_LIMITS {
+                let expected = element.ids(all.iter().take(limit).map(|&&at| ids[at]));
+                // Unordered, the bounded `age` range still drives forward.
+                for order in [Some(helix_ast::traversal::Order::Asc), None] {
+                    let traversal = || element.limited(checked.clone(), order, limit);
+                    let case = format!("{element:?} {checked:?} {order:?} limit {limit}");
+                    assert_eq!(drivers(&db, traversal()), ["age"], "{case}");
+                    let (rows, _, rescans) = run(&db, traversal()).await;
+                    assert_eq!(rows, expected, "{case}");
+                    assert_eq!(rescans, 0, "{case}");
+                }
+            }
+        }
+        db.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn two_edge_ranges_read_the_narrower_range() {
+    let db = test_support::open_db_with_config(
+        test_support::in_memory_config("two-edge-ranges")
+            .with_edge_range_index("FOLLOWS", "since")
+            .with_edge_range_index("FOLLOWS", "weight"),
+    )
+    .await;
+    let from = test_support::add_node_with_properties(&db, "User", Vec::new()).await;
+    let to = test_support::add_node_with_properties(&db, "User", Vec::new()).await;
+    let mut edges = Vec::new();
+    for since in 0..100_i64 {
+        edges.push(
+            test_support::add_edge_with_properties(
+                &db,
+                from,
+                to,
+                "FOLLOWS",
+                vec![
+                    ("since", PropertyValue::I64(since)),
+                    ("weight", PropertyValue::I64(since % 10)),
+                ],
+            )
+            .await,
+        );
+    }
+    for predicate in [
+        Predicate::and(vec![
+            Predicate::gte("since", 0),
+            Predicate::between("weight", 7, 7),
+        ]),
+        Predicate::and(vec![
+            Predicate::between("weight", 7, 7),
+            Predicate::gte("since", 0),
+        ]),
+    ] {
+        let (rows, reads, _) = run(
+            &db,
+            g().e_with_label_where("FOLLOWS", predicate.clone())
+                .limit(3)
+                .id(),
+        )
+        .await;
+        let ExecutionValue::Scalars(rows) = rows else {
+            panic!("expected id scalars");
+        };
+        assert_eq!(
+            rows,
+            [7, 17, 27]
+                .map(|at| ExecutionScalar::EdgeId(edges[at]))
+                .to_vec(),
+            "{predicate:?}"
+        );
+        assert!(
+            (1..=3).contains(&reads),
+            "{predicate:?}: {reads} record reads"
+        );
+    }
+    db.close().await.unwrap();
+}
+
+/// One unlimited two-range case: a predicate, written either way round, the
+/// IDs it returns, and what it may read.
+struct Unlimited {
+    ranges: [Predicate; 2],
+    expected: Vec<u64>,
+    reads: Reads,
+}
+
+impl Unlimited {
+    fn new(ranges: [Predicate; 2], expected: Vec<u64>, records: usize, entries: usize) -> Self {
+        Self {
+            ranges,
+            expected,
+            reads: Reads {
+                records,
+                entries,
+                fallbacks: 0,
+            },
+        }
+    }
+
+    /// The case's predicate in both written orders.
+    fn predicates(&self) -> [Predicate; 2] {
+        let [first, second] = self.ranges.clone();
+        [
+            Predicate::and(vec![first.clone(), second.clone()]),
+            Predicate::and(vec![second, first]),
+        ]
+    }
+}
+
+/// Without a limit, two ranges read the records of the smaller one, whichever
+/// the query wrote first and whichever the planner made the driver.
+///
+/// The fixture has 200 numbered posts (`createdAt` 0..200, `age` its last
+/// digit) plus three partial ones, so `age = 3` has 21 entries (20 numbered
+/// and one without `createdAt`) and `createdAt >= 0` has 202. Before the
+/// race, the one-value `age` range drove and the broad `createdAt` filter was
+/// read in full first: 202 record reads plus one per row, in either written
+/// order. Without the reordering, the first written range drove, so `age`
+/// written second read its 21 entries' records plus one per matching row.
+/// Raced, every case reads at most the smaller range's records.
+#[tokio::test]
+async fn unlimited_two_ranges_read_the_smaller_range_in_either_written_order() {
+    let (db, ids) = aged_posts("unlimited-two-ranges", 200).await;
+    let digits = |keep: &[i64]| {
+        // Driver order: `age` ascending, ties by ascending ID.
+        keep.iter()
+            .flat_map(|digit| (*digit..200).step_by(10))
+            .map(|created| ids[created as usize])
+            .collect::<Vec<_>>()
+    };
+    for case in [
+        // The one-value range is the smaller and drives: its 21 entries and
+        // records, and as many entries of the raced `createdAt` index.
+        Unlimited::new(
+            [Predicate::gte("createdAt", 0), Predicate::eq("age", 3)],
+            digits(&[3]),
+            21,
+            42,
+        ),
+        Unlimited::new(
+            [
+                Predicate::gte("createdAt", 0),
+                Predicate::between("age", 3, 4),
+            ],
+            digits(&[3, 4]),
+            41,
+            82,
+        ),
+        // The width ranking misjudges: the half-open `createdAt` range holds
+        // 10 entries, fewer than the driving point. Its index ends first, so
+        // the driver reads its 21 entries and verifies only the one in both.
+        Unlimited::new(
+            [Predicate::gte("createdAt", 190), Predicate::eq("age", 3)],
+            vec![ids[193]],
+            1,
+            31,
+        ),
+        // An empty raced range ends the race at once.
+        Unlimited::new(
+            [Predicate::gte("createdAt", 1000), Predicate::eq("age", 3)],
+            Vec::new(),
+            0,
+            1,
+        ),
+    ] {
+        for predicate in case.predicates() {
+            let traversal = || g().n_with_label_where("Post", predicate.clone()).id();
+            assert_eq!(drivers(&db, traversal()), ["age"], "{predicate:?}");
+            let (rows, reads) = run_counted(&db, traversal()).await;
+            assert_eq!(node_ids(rows), case.expected, "{predicate:?}");
+            assert_eq!(reads, case.reads, "{predicate:?}");
+
+            let (counted, count_reads) = run_counted(
+                &db,
+                g().n_with_label_where("Post", predicate.clone()).count(),
+            )
+            .await;
+            assert_eq!(
+                counted,
+                ExecutionValue::Count(case.expected.len()),
+                "{predicate:?}"
+            );
+            assert_eq!(count_reads, case.reads, "count {predicate:?}");
+        }
+    }
+    db.close().await.unwrap();
+}
+
+/// An ordering picks the broad `createdAt` range as the driver; unlimited,
+/// the smaller `age` range is raced and ends first, so only the driver
+/// entries it holds are verified: 20 records, never the 202 the driver
+/// holds. The entries are the driver's 202 and the raced 21.
+#[tokio::test]
+async fn unlimited_ordered_two_ranges_verify_only_the_smaller_range() {
+    let (db, ids) = aged_posts("unlimited-ordered-two-ranges", 200).await;
+    let ascending = (3..200)
+        .step_by(10)
+        .map(|created| ids[created as usize])
+        .collect::<Vec<_>>();
+    for predicate in Unlimited::new(
+        [Predicate::gte("createdAt", 0), Predicate::eq("age", 3)],
+        Vec::new(),
+        0,
+        0,
+    )
+    .predicates()
+    {
+        for (order, expected) in [
+            (helix_ast::traversal::Order::Asc, ascending.clone()),
+            (
+                helix_ast::traversal::Order::Desc,
+                ascending.iter().rev().copied().collect(),
+            ),
+        ] {
+            let traversal = || {
+                g().n_with_label_where("Post", predicate.clone())
+                    .order_by("createdAt", order)
+                    .id()
+            };
+            let case = format!("{predicate:?} {order:?}");
+            assert_eq!(drivers(&db, traversal()), ["createdAt"], "{case}");
+            let (rows, reads) = run_counted(&db, traversal()).await;
+            assert_eq!(node_ids(rows), expected, "{case}");
+            assert_eq!(
+                reads,
+                Reads {
+                    records: 20,
+                    entries: 223,
+                    fallbacks: 0
+                },
+                "{case}"
+            );
+        }
+    }
+    db.close().await.unwrap();
+}
+
+/// A union of two-range intersections resolves each intersection to IDs
+/// eagerly; each one races its ranges too.
+#[tokio::test]
+async fn unlimited_two_ranges_in_a_union_read_the_smaller_ranges() {
+    let (db, ids) = aged_posts("unlimited-two-ranges-union", 200).await;
+    let predicate = Predicate::or(vec![
+        Predicate::and(vec![
+            Predicate::gte("createdAt", 0),
+            Predicate::eq("age", 3),
+        ]),
+        Predicate::and(vec![
+            Predicate::eq("age", 4),
+            Predicate::lt("createdAt", 50),
+        ]),
+    ]);
+    let (rows, reads) =
+        run_counted(&db, g().n_with_label_where("Post", predicate.clone()).id()).await;
+    let mut rows = node_ids(rows);
+    rows.sort_unstable();
+    let mut expected = (3..200)
+        .step_by(10)
+        .chain((4..50).step_by(10))
+        .map(|created| ids[created as usize])
+        .collect::<Vec<_>>();
+    expected.sort_unstable();
+    assert_eq!(rows, expected, "{predicate:?}");
+    // `age = 3` as before (21 records, 42 entries); `age = 4` has 20 entries
+    // and `createdAt < 50` 52, so `age` ends first: 20 records, 40 entries.
+    assert_eq!(
+        reads,
+        Reads {
+            records: 41,
+            entries: 82,
+            fallbacks: 0
+        }
+    );
+    db.close().await.unwrap();
+}
+
+/// Edges race their ranges as nodes do: `weight = 7` has 10 entries and
+/// `since >= 0` 100, written either way round.
+#[tokio::test]
+async fn unlimited_two_edge_ranges_read_the_smaller_range_in_either_written_order() {
+    let db = test_support::open_db_with_config(
+        test_support::in_memory_config("unlimited-two-edge-ranges")
+            .with_edge_range_index("FOLLOWS", "since")
+            .with_edge_range_index("FOLLOWS", "weight"),
+    )
+    .await;
+    let from = test_support::add_node_with_properties(&db, "User", Vec::new()).await;
+    let to = test_support::add_node_with_properties(&db, "User", Vec::new()).await;
+    let mut edges = Vec::new();
+    for since in 0..100_i64 {
+        edges.push(
+            test_support::add_edge_with_properties(
+                &db,
+                from,
+                to,
+                "FOLLOWS",
+                vec![
+                    ("since", PropertyValue::I64(since)),
+                    ("weight", PropertyValue::I64(since % 10)),
+                ],
+            )
+            .await,
+        );
+    }
+    let sevens = (7..100).step_by(10).map(|at| edges[at]).collect::<Vec<_>>();
+    for case in [
+        Unlimited::new(
+            [Predicate::gte("since", 0), Predicate::eq("weight", 7)],
+            sevens.clone(),
+            10,
+            20,
+        ),
+        // The half-open range is the smaller: 5 entries, then the driver's 10.
+        Unlimited::new(
+            [Predicate::gte("since", 95), Predicate::eq("weight", 7)],
+            vec![edges[97]],
+            1,
+            15,
+        ),
+    ] {
+        for predicate in case.predicates() {
+            let traversal = || g().e_with_label_where("FOLLOWS", predicate.clone()).id();
+            assert_eq!(drivers(&db, traversal()), ["weight"], "{predicate:?}");
+            let (rows, reads) = run_counted(&db, traversal()).await;
+            let ExecutionValue::Scalars(rows) = rows else {
+                panic!("expected id scalars");
+            };
+            assert_eq!(
+                rows,
+                case.expected
+                    .iter()
+                    .map(|&id| ExecutionScalar::EdgeId(id))
+                    .collect::<Vec<_>>(),
+                "{predicate:?}"
+            );
+            assert_eq!(reads, case.reads, "{predicate:?}");
+
+            let (counted, count_reads) = run_counted(
+                &db,
+                g().e_with_label_where("FOLLOWS", predicate.clone()).count(),
+            )
+            .await;
+            assert_eq!(
+                counted,
+                ExecutionValue::Count(case.expected.len()),
+                "{predicate:?}"
+            );
+            assert_eq!(count_reads, case.reads, "count {predicate:?}");
+        }
+    }
+    db.close().await.unwrap();
+}
+
+/// Every raced range joins the race, and the first index to end, wherever it
+/// sits among the filters, is the set the driver checks.
+///
+/// `age = 3` drives (20 entries), `createdAt >= 0` (200) and `score >= 19`
+/// (10) are raced in that order: after 10 rounds the driver and `createdAt`
+/// read an 11th entry and `score` ends, so the driver reads its other 9
+/// entries and verifies only the one `score` holds.
+#[tokio::test]
+async fn unlimited_three_ranges_check_the_first_raced_index_to_end() {
+    let db = test_support::open_db_with_config(
+        test_support::in_memory_config("unlimited-three-ranges")
+            .with_range_index("Post", "createdAt")
+            .with_range_index("Post", "age")
+            .with_range_index("Post", "score"),
+    )
+    .await;
+    let mut ids = Vec::new();
+    for created in 0..200_i64 {
+        ids.push(
+            test_support::add_node_with_properties(
+                &db,
+                "Post",
+                vec![
+                    ("createdAt", PropertyValue::I64(created)),
+                    ("age", PropertyValue::I64(created % 10)),
+                    ("score", PropertyValue::I64(created / 10)),
+                ],
+            )
+            .await,
+        );
+    }
+    let predicate = Predicate::and(vec![
+        Predicate::gte("createdAt", 0),
+        Predicate::eq("age", 3),
+        Predicate::gte("score", 19),
+    ]);
+    let traversal = || g().n_with_label_where("Post", predicate.clone()).id();
+    assert_eq!(drivers(&db, traversal()), ["age"]);
+    let (rows, reads) = run_counted(&db, traversal()).await;
+    assert_eq!(node_ids(rows), [ids[193]]);
+    assert_eq!(
+        reads,
+        Reads {
+            records: 1,
+            entries: 41,
+            fallbacks: 0
+        }
+    );
+    db.close().await.unwrap();
+}

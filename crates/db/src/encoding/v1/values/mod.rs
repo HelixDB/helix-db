@@ -71,7 +71,7 @@ pub mod vectors {
     pub(crate) mod markers {
         #[deprecated(note = "use encoding::v2::legacy::vector::transaction_guard")]
         pub(crate) use crate::encoding::v2::legacy::vector::transaction_guard::decode_active_txn_guard;
-        #[cfg(any(test, feature = "fuzzing"))]
+        #[cfg(test)]
         #[deprecated(note = "use encoding::v2::legacy::vector::transaction_guard")]
         pub(crate) use crate::encoding::v2::legacy::vector::transaction_guard::encode_active_txn_guard;
         #[deprecated(note = "use encoding::v2::values::indexes::vector::markers")]

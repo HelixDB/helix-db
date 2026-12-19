@@ -1,3 +1,4 @@
+use super::super::super::{ElementRef, ExecutionRow};
 use super::support::*;
 
 #[tokio::test]
@@ -24,6 +25,7 @@ async fn repeat_emits_each_iteration_from_context_subplan() {
                         stop: ir::RepeatStopPlan::MaxDepthOnly,
                         emit: ir::RepeatEmitPlan::After,
                         max_depth: NonZeroUsize::new(2).expect("positive depth"),
+                        frontier: exec::ExecRepeatFrontier::Walks,
                     },
                 },
             ),
@@ -101,6 +103,7 @@ async fn repeat_stop_variants_bound_iterations() {
                             stop,
                             emit: ir::RepeatEmitPlan::After,
                             max_depth: NonZeroUsize::new(3).expect("positive depth"),
+                            frontier: exec::ExecRepeatFrontier::Walks,
                         },
                     },
                 ),
@@ -175,6 +178,7 @@ async fn repeat_emit_variants_preserve_before_after_and_filtered_contracts() {
                             stop: ir::RepeatStopPlan::MaxDepthOnly,
                             emit,
                             max_depth: NonZeroUsize::new(1).expect("positive depth"),
+                            frontier: exec::ExecRepeatFrontier::Walks,
                         },
                     },
                 ),
@@ -199,5 +203,154 @@ async fn repeat_emit_variants_preserve_before_after_and_filtered_contracts() {
             .unwrap_or_else(|err| panic!("repeat emit case {index} executes: {err}"));
 
         assert_eq!(scalars(result), expected, "repeat emit case {index}");
+    }
+}
+
+/// Runs `access(start) -> repeat(KNOWS) [-> dedup()]` with `frontier` and
+/// returns its rows.
+async fn repeat_rows(
+    db: &crate::HelixDB,
+    start: u64,
+    stop: ir::RepeatStopPlan,
+    emit: ir::RepeatEmitPlan,
+    frontier: exec::ExecRepeatFrontier,
+    dedup: bool,
+) -> Vec<ExecutionRow> {
+    let access = exec::ExecStepId::new(1).expect("positive step id");
+    let repeat = exec::ExecStepId::new(2).expect("positive step id");
+    let mut steps = vec![
+        test_support::step(1, Vec::new(), access_param_op(test_support::name("start"))),
+        test_support::step(
+            2,
+            vec![access],
+            exec::ExecOp::Repeat {
+                plan: exec::ExecRepeatPlan {
+                    body: Box::new(source_context_expand_nodes_subplan("KNOWS")),
+                    stop,
+                    emit,
+                    max_depth: NonZeroUsize::new(5).expect("positive depth"),
+                    frontier,
+                },
+            },
+        ),
+    ];
+    if dedup {
+        steps.push(test_support::step(3, vec![repeat], exec::ExecOp::Distinct));
+    }
+    let root = steps.len();
+    let result = db
+        .execute(
+            &test_support::executable(ir::PlanKind::Read, steps, root),
+            context::ParamBindings::default().with_value(
+                test_support::name("start"),
+                PropertyValue::I64(start as i64),
+            ),
+        )
+        .await
+        .expect("repeat executes");
+    let Some(ExecutionValue::Stream(rows)) = result.last else {
+        panic!("repeat returns rows");
+    };
+    rows
+}
+
+/// The row reaching `nodes` in order from `nodes[0]`, with that path.
+fn walk(nodes: &[u64]) -> ExecutionRow {
+    let (first, rest) = nodes.split_first().expect("a walk has a start");
+    rest.iter().fold(
+        ExecutionRow::current(ElementRef::Node(*first)),
+        |mut row, node| {
+            row.set_current(ElementRef::Node(*node));
+            row
+        },
+    )
+}
+
+/// With emit none the result is the last level, so a first-per-element
+/// frontier keeps one row per element of each level: the first walk to it,
+/// path included, which is the row dedup() keeps from all the walks.
+#[tokio::test]
+async fn first_per_element_repeat_keeps_the_first_walk_to_each_element_per_level() {
+    let db = test_support::open_db("control-repeat-first-per-level").await;
+    let a = test_support::add_user(&db, "a").await;
+    let b = test_support::add_user(&db, "b").await;
+    let c = test_support::add_user(&db, "c").await;
+    let d = test_support::add_user(&db, "d").await;
+    for (from, to) in [(a, b), (a, c), (b, d), (c, d)] {
+        test_support::add_edge(&db, from, to, "KNOWS").await;
+    }
+    let times = ir::RepeatStopPlan::Times {
+        count: NonZeroUsize::new(2).expect("positive count"),
+    };
+    let rows = |frontier, dedup| {
+        repeat_rows(
+            &db,
+            a,
+            times.clone(),
+            ir::RepeatEmitPlan::None,
+            frontier,
+            dedup,
+        )
+    };
+
+    assert_eq!(
+        rows(exec::ExecRepeatFrontier::Walks, false).await,
+        vec![walk(&[a, b, d]), walk(&[a, c, d])]
+    );
+    for (frontier, dedup) in [
+        (exec::ExecRepeatFrontier::Walks, true),
+        (exec::ExecRepeatFrontier::FirstPerElement, false),
+        (exec::ExecRepeatFrontier::FirstPerElement, true),
+    ] {
+        assert_eq!(
+            rows(frontier, dedup).await,
+            vec![walk(&[a, b, d])],
+            "{frontier:?}, dedup {dedup}"
+        );
+    }
+}
+
+/// With any other emit the result is every level, so a first-per-element
+/// frontier keeps one row per element over all body outputs. The input is
+/// not one of them: an input element reached again is still emitted, with
+/// the path that reached it, and the levels then run out before max_depth.
+#[tokio::test]
+async fn first_per_element_repeat_visits_elements_once_but_reemits_its_input() {
+    let db = test_support::open_db("control-repeat-first-visited").await;
+    let a = test_support::add_user(&db, "a").await;
+    let b = test_support::add_user(&db, "b").await;
+    test_support::add_edge(&db, a, b, "KNOWS").await;
+    test_support::add_edge(&db, b, a, "KNOWS").await;
+    let rows = |frontier, dedup| {
+        repeat_rows(
+            &db,
+            a,
+            ir::RepeatStopPlan::MaxDepthOnly,
+            ir::RepeatEmitPlan::After,
+            frontier,
+            dedup,
+        )
+    };
+
+    assert_eq!(
+        rows(exec::ExecRepeatFrontier::Walks, false).await,
+        vec![
+            walk(&[a, b]),
+            walk(&[a, b, a]),
+            walk(&[a, b, a, b]),
+            walk(&[a, b, a, b, a]),
+            walk(&[a, b, a, b, a, b]),
+        ]
+    );
+    for (frontier, dedup) in [
+        (exec::ExecRepeatFrontier::Walks, true),
+        (exec::ExecRepeatFrontier::FirstPerElement, false),
+        (exec::ExecRepeatFrontier::FirstPerElement, true),
+    ] {
+        assert_eq!(
+            rows(frontier, dedup).await,
+            vec![walk(&[a, b]), walk(&[a, b, a])],
+            "{frontier:?}, dedup {dedup}"
+        );
     }
 }

@@ -109,12 +109,20 @@ fn access_window_rewrite_candidate_covers_supported_rewrite_families() {
         "empty windows fold to empty access"
     );
     assert!(
-        node_window(
+        !node_window(
             point_ids(vec![1, 2, 3]),
             logical::AccessWindowRange::new(1, Some(2)).unwrap()
         )
         .has_rewrite_candidate(),
-        "point-id windows may slice the source"
+        "a listed ID may name no element, so point-id windows cannot slice the list"
+    );
+    assert!(
+        node_window(
+            point_ids(vec![1, 2, 3]),
+            logical::AccessWindowRange::new(3, Some(5)).unwrap()
+        )
+        .has_rewrite_candidate(),
+        "windows past every listed ID fold to empty access"
     );
     assert!(
         node_window(
@@ -242,8 +250,16 @@ fn access_distinct_noop_candidate_covers_unique_sources() {
     let point_distinct = AccessDistinct::new(node_access(point_ids(vec![1, 2, 3])));
     let singleton_search = AccessDistinct::new(node_access(vector_search(1)));
     let scan_distinct = AccessDistinct::new(node_access(ir::NodeAccessPlan::AllScan));
+    let edge_scan_distinct = AccessDistinct::new(edge_access(ir::EdgeAccessPlan::AllScan));
+    let param_distinct = AccessDistinct::new(node_access(ir::NodeAccessPlan::FromParam {
+        param: ir::NonEmptyString::new("ids").unwrap(),
+    }));
+    let search_distinct = AccessDistinct::new(node_access(vector_search(5)));
 
     assert!(point_distinct.has_noop_candidate());
     assert!(singleton_search.has_noop_candidate());
-    assert!(!scan_distinct.has_noop_candidate());
+    assert!(scan_distinct.has_noop_candidate());
+    assert!(edge_scan_distinct.has_noop_candidate());
+    assert!(!param_distinct.has_noop_candidate());
+    assert!(!search_distinct.has_noop_candidate());
 }

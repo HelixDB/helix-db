@@ -16,6 +16,10 @@ use roaring::RoaringTreemap;
 async fn test_db(name: &str) -> Db {
     Db::builder(name, Arc::new(InMemory::new()))
         .with_merge_operator(Arc::new(crate::merge_operator::HelixMergeOperator::new()))
+        .with_settings(slatedb::Settings {
+            flush_interval: Some(std::time::Duration::from_millis(1)),
+            ..slatedb::Settings::default()
+        })
         .build()
         .await
         .expect("label source test database opens")

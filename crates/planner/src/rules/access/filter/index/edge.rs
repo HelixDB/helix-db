@@ -96,7 +96,7 @@ impl shared::AccessFilterIndexFamily for EdgeIndexFamily {
 
     fn intersection_source(sources: Vec<Self::Source>) -> Self::Source {
         ir::EdgeAccessSourcePlan::from_unfiltered(
-            super::super::super::sources::edge_intersection_from_sources(sources),
+            super::super::super::sources::edge_predicate_intersection_from_sources(sources),
         )
     }
 
@@ -124,6 +124,10 @@ impl shared::AccessFilterIndexFamily for EdgeIndexFamily {
                 .iter()
                 .all(|source| Self::unique_key(source).is_some())
                 .then_some(shared::UniqueKey::Many),
+            ir::EdgeAccessPlan::PointIds { ids } => Some(match ids.as_ref() {
+                [_] => shared::UniqueKey::One,
+                _ => shared::UniqueKey::Many,
+            }),
             _ => None,
         }
     }
@@ -138,12 +142,6 @@ impl shared::AccessFilterIndexFamily for EdgeIndexFamily {
                 .collect(),
         )
         .map(ir::EdgeAccessSourcePlan::from_unfiltered)
-    }
-
-    fn intersect_pair(left: Self::Source, right: Self::Source) -> Self::Source {
-        ir::EdgeAccessSourcePlan::from_unfiltered(ir::EdgeAccessPlan::Intersect(
-            ir::AtLeast::<_, 2>::from_pair(left, right),
-        ))
     }
 }
 
@@ -173,8 +171,18 @@ mod tests {
             IndexedSourceCombination::Rewritten(indexed.clone())
         );
 
-        let base = source(ir::EdgeAccessPlan::PointIds {
+        // Point IDs are keyed: their filter is evaluated on the records
+        // they read, never intersected with an index set.
+        let points = source(ir::EdgeAccessPlan::PointIds {
             ids: ir::ElementIds::new(ir::AtLeast::<_, 1>::from_one(7)).unwrap(),
+        });
+        assert_eq!(
+            shared::combine_indexed_filter_source::<EdgeIndexFamily>(&points, indexed.clone()),
+            IndexedSourceCombination::Keyed
+        );
+
+        let base = source(ir::EdgeAccessPlan::FromVar {
+            variable: ir::NonEmptyString::new("seen").unwrap(),
         });
         assert!(matches!(
             shared::combine_indexed_filter_source::<EdgeIndexFamily>(&base, indexed),
@@ -282,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn unique_keys_are_non_null_unique_edge_lookups_and_unions_of_them() {
+    fn unique_keys_are_non_null_unique_edge_lookups_point_ids_and_unions_of_them() {
         use helix_ast::value::PropertyValue;
         use shared::AccessFilterIndexFamily;
 
@@ -357,11 +365,19 @@ mod tests {
                 ),
                 None,
             ),
+            // A point read reads at most one record per ID.
             (
                 source(ir::EdgeAccessPlan::PointIds {
                     ids: ir::ElementIds::new(ir::AtLeast::<_, 1>::from_one(7)).unwrap(),
                 }),
-                None,
+                Some(shared::UniqueKey::One),
+            ),
+            (
+                source(ir::EdgeAccessPlan::PointIds {
+                    ids: ir::ElementIds::new(ir::AtLeast::<_, 1>::from_one_and_rest(7, vec![9]))
+                        .unwrap(),
+                }),
+                Some(shared::UniqueKey::Many),
             ),
         ] {
             assert_eq!(EdgeIndexFamily::unique_key(&source), key, "{source:?}");

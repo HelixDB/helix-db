@@ -50,17 +50,24 @@ async fn drive_build(
     panic!("the build did not end")
 }
 
-/// Puts `count` rows of `filler` before `ids` of `User`, every row below
-/// `count` that `ids` does not name being `Other`.
+/// Puts `count` rows in one commit, those `users` picks of `User` and every
+/// other row below `count` of `Other`.
 async fn seed(db: &Db, count: u64, users: impl Fn(u64) -> bool) -> BTreeMap<u64, Vec<Property>> {
-    let scope = DataScope::LegacyUnscoped;
-    let mut sources = BTreeMap::new();
-    for id in 0..count {
-        let label = if users(id) { "User" } else { "Other" };
-        let properties = labelled(label, &format!("{id}@example.com"));
-        put_source(db, scope, IndexElementKind::Node, id, &properties).await;
-        sources.insert(id, properties);
-    }
+    let sources: BTreeMap<u64, Vec<Property>> = (0..count)
+        .map(|id| {
+            let label = if users(id) { "User" } else { "Other" };
+            (id, labelled(label, &format!("{id}@example.com")))
+        })
+        .collect();
+    testing::put_source_rows(
+        db,
+        DataScope::LegacyUnscoped,
+        IndexElementKind::Node,
+        sources
+            .iter()
+            .map(|(id, properties)| (*id, properties.as_slice())),
+    )
+    .await;
     sources
 }
 

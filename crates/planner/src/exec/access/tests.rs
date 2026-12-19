@@ -531,3 +531,64 @@ fn edge_exact_equalities_cover_singleton_null_nan_and_ordered_union_shapes() {
         ExecEdgeSecondarySetPlan::Union { .. }
     ));
 }
+
+/// Equal range values are visited in ascending element-ID order in both
+/// iterations, so every scan delivers `[p, $id asc]`: it satisfies `[p]` and
+/// `[p, $id asc]`, never `[p, $id desc]` nor the opposite value order.
+#[test]
+fn range_scans_deliver_value_then_ascending_id_order() {
+    use helix_ast::index::RangeIndexDirection;
+    use helix_ast::traversal::Order;
+
+    let key = |property: &str, order| crate::ir::OrderKey {
+        property: crate::ir::NonEmptyString::new(property).unwrap(),
+        order,
+    };
+    let required = |keys: Vec<crate::ir::OrderKey>| {
+        properties::RequiredOrdering::ByKeys(
+            crate::ir::OrderKeys::new(crate::ir::AtLeast::try_from_vec(keys).unwrap()).unwrap(),
+        )
+    };
+    for (direction, iteration, order) in [
+        (
+            RangeIndexDirection::Asc,
+            crate::ir::RangeScanIteration::Forward,
+            Order::Asc,
+        ),
+        (
+            RangeIndexDirection::Asc,
+            crate::ir::RangeScanIteration::Reverse,
+            Order::Desc,
+        ),
+        (
+            RangeIndexDirection::Desc,
+            crate::ir::RangeScanIteration::Forward,
+            Order::Desc,
+        ),
+        (
+            RangeIndexDirection::Desc,
+            crate::ir::RangeScanIteration::Reverse,
+            Order::Asc,
+        ),
+    ] {
+        let delivered = range_ordering(
+            &crate::catalog::ScopedPropertyDirectionKey::try_new("User", "age", direction).unwrap(),
+            iteration,
+        );
+        let opposite = match order {
+            Order::Asc => Order::Desc,
+            Order::Desc => Order::Asc,
+        };
+        assert_eq!(
+            delivered,
+            properties::DeliveredOrdering::ByKeys(crate::ir::OrderKeys::with_ascending_id_ties(
+                key("age", order)
+            ))
+        );
+        assert!(delivered.satisfies(&required(vec![key("age", order)])));
+        assert!(delivered.satisfies(&required(vec![key("age", order), key("$id", Order::Asc)])));
+        assert!(!delivered.satisfies(&required(vec![key("age", order), key("$id", Order::Desc)])));
+        assert!(!delivered.satisfies(&required(vec![key("age", opposite)])));
+        assert!(!delivered.satisfies(&required(vec![key("$id", Order::Asc)])));
+    }
+}

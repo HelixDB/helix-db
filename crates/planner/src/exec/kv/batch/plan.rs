@@ -130,58 +130,6 @@ impl KvMultiGetPlan {
             .iter()
             .zip(self.original_positions.iter().copied())
     }
-
-    /// Return the logical prefix of this multi-get batch by original input
-    /// position, then rebuild the sorted physical-key representation.
-    ///
-    /// ```
-    /// use helix_planner::exec::{ElementKeyspace, KvKey, KvMultiGetPlan};
-    /// use helix_planner::properties::{KeyLocality, PositiveUsize};
-    ///
-    /// let keyspace = ElementKeyspace::NodeProperty;
-    /// let plan = KvMultiGetPlan::new(
-    ///     vec![
-    ///         keyspace.point_key(30),
-    ///         keyspace.point_key(10),
-    ///         keyspace.point_key(20),
-    ///     ],
-    ///     KeyLocality::Close,
-    ///     PositiveUsize::new(4).unwrap(),
-    /// )
-    /// .unwrap();
-    ///
-    /// let prefix = plan
-    ///     .prefix_by_original_position(PositiveUsize::new(2).unwrap())
-    ///     .unwrap();
-    ///
-    /// assert_eq!(
-    ///     prefix.keys().iter().map(KvKey::id).collect::<Vec<_>>(),
-    ///     vec![10, 30]
-    /// );
-    /// assert_eq!(prefix.original_positions(), &[1, 0]);
-    /// ```
-    pub fn prefix_by_original_position(
-        &self,
-        limit: properties::PositiveUsize,
-    ) -> Result<Self, ExecPlanError> {
-        if limit.get() >= self.len() {
-            return Ok(self.clone());
-        }
-        let items = self
-            .keyed_original_positions()
-            .filter(|(_, original_position)| *original_position < limit.get())
-            .map(|(key, original_position)| indexed::IndexedKvKey {
-                original_position,
-                key: key.clone(),
-            })
-            .collect::<Vec<_>>();
-        let items = ir::AtLeast::<_, 1>::try_from_vec(items).ok_or(ExecPlanError::EmptyMultiGet)?;
-        Self::from_indexed_keys(
-            indexed::IndexedKvKeys::from_unique_enumerated(items),
-            self.locality,
-            self.max_batch_size,
-        )
-    }
 }
 
 #[derive(Deserialize)]

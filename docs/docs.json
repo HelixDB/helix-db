@@ -281,6 +281,12 @@
             ]
           },
           {
+            "group": "Migration Guides",
+            "pages": [
+              "database/helix-db/migration-guides/from-neo4j"
+            ]
+          },
+          {
             "group": "Helix Cloud",
             "pages": [
               "database/helix-cloud/start-here/using-the-cloud",
@@ -995,10 +1001,6 @@
     },
     {
       "source": "/graph-model",
-      "destination": "/database/helix-db/core-concepts/data-model"
-    },
-    {
-      "source": "/database/helix-db/migration-guides/from-neo4j",
       "destination": "/database/helix-db/core-concepts/data-model"
     },
     {

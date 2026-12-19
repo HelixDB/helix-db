@@ -16,7 +16,7 @@ pub(in crate::logical::access::unary) fn order_has_order_elision_candidate(
 pub(in crate::logical::access::unary) fn order_has_range_direction_candidate(
     order: &AccessOrder,
 ) -> bool {
-    let [required] = order.ordering().as_ref() else {
+    let Some(required) = order.ordering().lead_with_ascending_id_ties() else {
         return false;
     };
     access_range_direction_candidate(order.access(), required)
@@ -36,7 +36,7 @@ fn access_range_direction_candidate(access: &AccessPath, required: &ir::OrderKey
 }
 
 fn access_order_satisfaction_candidate(access: &AccessPath, ordering: &ir::OrderKeys) -> bool {
-    let [required] = ordering.as_ref() else {
+    let Some(required) = ordering.lead_with_ascending_id_ties() else {
         return false;
     };
     fn node_candidate(source: &ir::NodeAccessPlan, required: &ir::OrderKey) -> bool {

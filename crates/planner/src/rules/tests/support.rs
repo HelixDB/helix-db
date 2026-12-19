@@ -49,6 +49,7 @@ pub(in crate::rules::tests) fn repeat_root_expr(
             stop: ir::RepeatStopPlan::MaxDepthOnly,
             emit: ir::RepeatEmitPlan::None,
             max_depth: std::num::NonZeroUsize::new(max_depth).unwrap(),
+            consumer: ir::RepeatConsumerPlan::Rows,
         },
     ))
 }
@@ -170,13 +171,6 @@ pub(in crate::rules::tests) fn filter_chain_expr(
     logical::LogicalExpr::FilterChain(logical::FilterChain::new(
         ir::AtLeast::<_, 2>::try_from_vec(predicates).unwrap(),
     ))
-}
-
-pub(in crate::rules::tests) fn filter_pushdown_expr(
-    op: logical::FilterPushdownOp,
-    predicate: ir::PredicatePlan,
-) -> logical::LogicalExpr {
-    logical::LogicalExpr::FilterPushdown(logical::FilterPushdown::new(op, predicate))
 }
 
 pub(in crate::rules::tests) fn node_access_expr(plan: ir::NodeAccessPlan) -> logical::LogicalExpr {

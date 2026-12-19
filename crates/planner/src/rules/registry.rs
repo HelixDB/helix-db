@@ -18,7 +18,6 @@ pub struct SeedRuleSet {
     graph_order: crate::relational::GraphPatternExplorationRule,
     static_predicate: StaticPredicateSimplificationRule,
     filter_merge: FilterMergeRule,
-    filter_pushdown: FilterPushdownRule,
     pure_pipeline_simplification: PurePipelineSimplificationRule,
     access_filter_simplification: AccessFilterSimplificationRule,
     access_filter_index: AccessFilterIndexRule,
@@ -99,7 +98,6 @@ impl SeedRuleSet {
         let rules: Vec<&dyn optimizer::OptimizerRule> = vec![
             &self.static_predicate,
             &self.filter_merge,
-            &self.filter_pushdown,
             &self.pure_pipeline_simplification,
             &self.access_filter_simplification,
             &self.access_filter_index,

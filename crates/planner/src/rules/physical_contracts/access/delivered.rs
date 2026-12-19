@@ -1,4 +1,4 @@
-use crate::{catalog, ir, properties};
+use crate::properties;
 
 pub(super) fn access_delivered_with(
     element: properties::ElementKind,
@@ -39,16 +39,4 @@ pub(super) fn with_ordering(
         ordering,
         ..delivered
     }
-}
-
-pub(super) fn range_delivered_ordering(
-    key: &catalog::ScopedPropertyDirectionKey,
-) -> properties::DeliveredOrdering {
-    properties::DeliveredOrdering::ByKeys(ir::OrderKeys::from(ir::OrderKey {
-        property: key.property.clone(),
-        order: match key.direction {
-            helix_ast::index::RangeIndexDirection::Asc => helix_ast::traversal::Order::Asc,
-            helix_ast::index::RangeIndexDirection::Desc => helix_ast::traversal::Order::Desc,
-        },
-    }))
 }

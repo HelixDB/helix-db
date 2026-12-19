@@ -57,7 +57,7 @@ fn executable_entrypoint_lowers_nested_aggregate_and_state_write_terminals() {
             if matches!(plan.as_ref(), ExecCountPlan::InputScalars { .. })
     ));
 
-    let state_write = executable_ast(
+    let state_write = executable_ast_keeping(
         AstNode::Count {
             input: boxed(AstNode::Store {
                 input: boxed(nodes_root()),
@@ -65,9 +65,10 @@ fn executable_entrypoint_lowers_nested_aggregate_and_state_write_terminals() {
             }),
         },
         PlannerContext::default(),
+        &["cached"],
     );
 
-    assert_eq!(state_write.steps().len(), 3);
+    assert_eq!(state_write.steps().len(), 4); // plus the capture reader
     assert!(matches!(
         &state_write.steps()[1].op,
         crate::exec::ExecOp::Variable {
@@ -171,14 +172,15 @@ fn executable_entrypoint_lowers_mutation_stream_shapes_without_compatibility_fal
         crate::properties::EffectKind::Barrier
     );
 
-    let stored = executable_ast(
+    let stored = executable_ast_keeping(
         AstNode::Store {
             input: boxed(mutation_root()),
             name: "created".to_owned(),
         },
         PlannerContext::default(),
+        &["created"],
     );
-    assert_eq!(stored.steps().len(), 2);
+    assert_eq!(stored.steps().len(), 3); // plus the capture reader
     assert!(matches!(
         &stored.steps()[1].op,
         crate::exec::ExecOp::Variable {
@@ -259,14 +261,15 @@ fn executable_entrypoint_lowers_input_mutation_stream_shapes_without_compatibili
         crate::properties::EffectKind::Barrier
     );
 
-    let stored = executable_ast(
+    let stored = executable_ast_keeping(
         AstNode::Store {
             input: boxed(mutation_root()),
             name: "updated".to_owned(),
         },
         PlannerContext::default(),
+        &["updated"],
     );
-    assert_eq!(stored.steps().len(), 3);
+    assert_eq!(stored.steps().len(), 4); // plus the capture reader
     assert!(matches!(
         &stored.steps()[2].op,
         crate::exec::ExecOp::Variable {

@@ -35,12 +35,9 @@ pub(super) fn kv_read_with_upper_bound(
             prefix: prefix.clone(),
             limit: Some(tightest_limit(*limit, upper.as_limit())),
         }),
-        KvReadPlan::MultiGet(batch) => batch
-            .prefix_by_original_position(upper.as_limit())
-            .map(KvReadPlan::MultiGet)
-            .map(KvReadLimitPushdown::Applied)
-            .unwrap_or(KvReadLimitPushdown::Unsupported),
-        KvReadPlan::Get { .. } => KvReadLimitPushdown::Unsupported,
+        // A key may name no element, so the first keys need not hold the
+        // first rows: the window stays over every key read.
+        KvReadPlan::MultiGet(_) | KvReadPlan::Get { .. } => KvReadLimitPushdown::Unsupported,
     }
 }
 

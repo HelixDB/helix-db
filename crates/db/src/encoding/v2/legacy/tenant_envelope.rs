@@ -40,7 +40,6 @@ impl<'a> LegacyTenantEnvelope<'a> {
 
 /// Encodes a markerless tenant envelope for migration fixtures.
 #[cfg(test)]
-#[allow(dead_code)]
 pub(crate) fn encode_for_contract(tenant: TenantId, logical_key: &[u8]) -> Bytes {
     assert!(
         !logical_key.is_empty(),

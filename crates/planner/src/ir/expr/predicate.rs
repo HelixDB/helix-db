@@ -155,6 +155,51 @@ impl PredicatePlan {
     pub fn resolved(&self) -> &native::Expression {
         self.program.expression().expression()
     }
+
+    /// Whether the predicate may read a row annotation: `$distance` or
+    /// `$score` from a search, `$match_count` or `$matches` from a grep step,
+    /// or any other reserved `$` key a future step attaches to rows.
+    ///
+    /// Annotations belong to the row, not its element, so two rows of one
+    /// element may disagree on such a predicate. Only stored properties,
+    /// `$id`, `$label`, edge endpoints (`$from`, `$to`, `$from.*`, `$to.*`)
+    /// and parameters are known to be functions of the row's current element;
+    /// every other `$` key counts as an annotation, so a new annotation can
+    /// never be mistaken for an element value.
+    ///
+    /// ```
+    /// use helix_ast::expr::Predicate;
+    /// use helix_planner::ir::PredicatePlan;
+    ///
+    /// let distance = PredicatePlan::new(Predicate::lt("$distance", 0.5)).unwrap();
+    /// let matched = PredicatePlan::new(Predicate::has_key("$matches")).unwrap();
+    /// let unknown = PredicatePlan::new(Predicate::lt("$rank", 3_i64)).unwrap();
+    /// let property = PredicatePlan::new(Predicate::eq("tenant", "a")).unwrap();
+    /// let id = PredicatePlan::new(Predicate::eq("$id", 1_i64)).unwrap();
+    /// let endpoint = PredicatePlan::new(Predicate::eq("$from.tenant", "a")).unwrap();
+    /// assert!(distance.reads_row_annotation());
+    /// assert!(matched.reads_row_annotation());
+    /// assert!(unknown.reads_row_annotation());
+    /// assert!(!property.reads_row_annotation());
+    /// assert!(!id.reads_row_annotation());
+    /// assert!(!endpoint.reads_row_annotation());
+    /// ```
+    pub fn reads_row_annotation(&self) -> bool {
+        let mut reads = false;
+        self.resolved().visit(&mut |expression| {
+            reads |= match expression {
+                native::Expression::Property(_, key)
+                | native::Expression::Function(native::Function::HasProperty(key), _) => {
+                    key.starts_with('$')
+                        && !matches!(key.as_str(), "$id" | "$label" | "$from" | "$to")
+                        && !key.starts_with("$from.")
+                        && !key.starts_with("$to.")
+                }
+                _ => false,
+            };
+        });
+        reads
+    }
 }
 
 fn visit_resolved_conjuncts(

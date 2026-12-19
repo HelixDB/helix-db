@@ -1,8 +1,11 @@
 //! Executable repeat control-flow interpretation.
 
+use std::collections::BTreeSet;
+
 use helix_planner::{exec, ir};
 
-use super::super::{ExecutionContext, ExecutionRow, ExecutionValue};
+use super::super::stream::RowDistinctKey;
+use super::super::{ElementRef, ExecutionContext, ExecutionRow, ExecutionValue};
 use super::support::{context_variable, restore_variable};
 use crate::error::Result;
 
@@ -29,7 +32,8 @@ impl<'db> ExecutionContext<'db> {
     ) -> Result<ExecutionValue> {
         let mut current_rows = self.stream_rows(input, "repeat")?;
         let mut emitted = Vec::new();
-        for _depth in 0..repeat_max_depth(plan) {
+        let mut frontier = Frontier::new(plan);
+        for _depth in 0..plan.stop.max_iterations(plan.max_depth).get() {
             self.check_execution_deadline()?;
             if matches!(
                 plan.emit,
@@ -42,7 +46,9 @@ impl<'db> ExecutionContext<'db> {
                 context.clone(),
                 ExecutionValue::Stream(current_rows.clone()),
             );
-            let next_rows = self.subplan_stream_rows(&plan.body, "repeat").await?;
+            let mut next_rows = self.subplan_stream_rows(&plan.body, "repeat").await?;
+            next_rows.retain(|row| frontier.keep(row));
+            frontier.next_level();
 
             match &plan.emit {
                 ir::RepeatEmitPlan::After | ir::RepeatEmitPlan::All => {
@@ -89,11 +95,71 @@ impl<'db> ExecutionContext<'db> {
     }
 }
 
-fn repeat_max_depth(plan: &exec::ExecRepeatPlan) -> usize {
-    match &plan.stop {
-        ir::RepeatStopPlan::MaxDepthOnly | ir::RepeatStopPlan::Until { .. } => plan.max_depth.get(),
-        ir::RepeatStopPlan::Times { count } | ir::RepeatStopPlan::TimesOrUntil { count, .. } => {
-            core::cmp::min(plan.max_depth.get(), count.get())
+/// The body rows a repeat keeps, per [`exec::ExecRepeatFrontier`].
+pub(in crate::execution::interpreter) enum Frontier {
+    /// Every row: one per walk.
+    Walks,
+    /// The first row of each key in one level: the result is the last
+    /// level, so an element must survive in every level it reaches.
+    Level(BTreeSet<FrontierKey>),
+    /// The first row of each key over every body output so far: the
+    /// result is the union of levels, so an element needs one row overall.
+    Visited(BTreeSet<FrontierKey>),
+}
+
+/// What later steps read of a body row: its element and, for an edge, the
+/// node its path arrived from, which a both-direction expansion from the edge
+/// reads to leave by the other endpoint ([`ExecutionRow::last_node`]). Rows
+/// with one key give the same elements from here on, so the first stands for
+/// the rest.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::execution::interpreter) struct FrontierKey {
+    element: RowDistinctKey,
+    arrived_from: Option<u64>,
+}
+
+impl From<&ExecutionRow> for FrontierKey {
+    fn from(row: &ExecutionRow) -> Self {
+        Self {
+            element: RowDistinctKey::from(row),
+            arrived_from: match row.current {
+                Some(ElementRef::Edge(_)) => row.last_node(),
+                Some(ElementRef::Node(_)) | None => None,
+            },
+        }
+    }
+}
+
+impl Frontier {
+    pub(in crate::execution::interpreter) fn new(plan: &exec::ExecRepeatPlan) -> Self {
+        match (plan.frontier, &plan.emit) {
+            (exec::ExecRepeatFrontier::Walks, _) => Self::Walks,
+            (exec::ExecRepeatFrontier::FirstPerElement, ir::RepeatEmitPlan::None) => {
+                Self::Level(BTreeSet::new())
+            }
+            (
+                exec::ExecRepeatFrontier::FirstPerElement,
+                ir::RepeatEmitPlan::Before
+                | ir::RepeatEmitPlan::After
+                | ir::RepeatEmitPlan::AfterIf { .. }
+                | ir::RepeatEmitPlan::All,
+            ) => Self::Visited(BTreeSet::new()),
+        }
+    }
+
+    /// Whether the level keeps `row`, the next row of the body's output.
+    pub(in crate::execution::interpreter) fn keep(&mut self, row: &ExecutionRow) -> bool {
+        match self {
+            Self::Walks => true,
+            Self::Level(seen) | Self::Visited(seen) => seen.insert(FrontierKey::from(row)),
+        }
+    }
+
+    /// Start the next level's body output.
+    pub(in crate::execution::interpreter) fn next_level(&mut self) {
+        match self {
+            Self::Level(seen) => seen.clear(),
+            Self::Walks | Self::Visited(_) => {}
         }
     }
 }

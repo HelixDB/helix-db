@@ -16,7 +16,6 @@ pub(in crate::logical::access::unary) fn window_has_rewrite_candidate(
                 window.window().start() >= upper
                     || window.window().fully_contains_bounded_prefix(upper)
             })
-        || matches!(source_kind, logical::AccessSourceKind::PointIds)
         || matches!(source_kind, logical::AccessSourceKind::Search)
             && window.window().end().is_some_and(|end| end > 0)
 }

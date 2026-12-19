@@ -42,11 +42,11 @@
 //!   queue, so every removal follows its insert;
 //! - SlateDB applies every committed operand exactly once in every view: its
 //!   merge contract requires associativity but not idempotence (additive
-//!   counters are valid operators, and Helix's metadata counters already
-//!   depend on that). Concretely, WAL replay in writers and readers skips
-//!   every entry at or below `last_l0_seq`, a flush swaps its memtable for
-//!   its L0 under one state lock, and compactions replace their sources
-//!   atomically, so no view holds two copies of one committed operand.
+//!   counters are valid operators). Concretely, WAL replay in writers and
+//!   readers skips every entry at or below `last_l0_seq`, a flush swaps its
+//!   memtable for its L0 under one state lock, and compactions replace their
+//!   sources atomically, so no view holds two copies of one committed
+//!   operand.
 //!
 //! Under those histories a composition that holds an ID's insert holds its
 //! only insert, so nothing below can resurrect it once the pair cancels, and

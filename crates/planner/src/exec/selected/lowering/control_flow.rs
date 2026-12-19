@@ -47,11 +47,21 @@ impl ExecutableDagBuilder<'_> {
         let (delivered, cost) = alternative.clone_contract();
         let schedule = selected_control_schedule(&delivered);
         let body = lower_selected_run_root_as_subplan(*plan.body, self.profile)?;
+        let frontier = match (plan.consumer, RepeatBodyShape::of(&body)) {
+            (ir::RepeatConsumerPlan::FirstPerElement, RepeatBodyShape::PerElement) => {
+                ExecRepeatFrontier::FirstPerElement
+            }
+            (ir::RepeatConsumerPlan::Rows, _)
+            | (_, RepeatBodyShape::Frontier | RepeatBodyShape::RowWise) => {
+                ExecRepeatFrontier::Walks
+            }
+        };
         let exec_plan = ExecRepeatPlan {
             body: Box::new(body),
             stop: plan.stop,
             emit: plan.emit,
             max_depth: plan.max_depth,
+            frontier,
         };
         let input_id = self.push_selected_run_root(
             *input,

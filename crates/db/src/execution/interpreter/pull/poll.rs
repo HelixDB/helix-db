@@ -58,11 +58,18 @@ impl<'a> Cursor<'a> {
                     None => out = Some(item),
                 }
             }
-            out.ok_or_else(|| {
-                HelixDbError::InvariantViolation(
-                    "lifecycle cursor did not produce its terminal value".into(),
-                )
-            })
+            out.map_or_else(|| self.empty_value(), Ok)
+        })
+    }
+
+    /// The value of a cursor that yields no item, as [`Self::drain`] returns
+    /// it: its shape's empty value. A lifecycle cursor always yields its
+    /// terminal value, so one that yields none is an invariant violation.
+    pub(super) fn empty_value(&self) -> Result<ExecutionValue> {
+        self.shape.empty().ok_or_else(|| {
+            HelixDbError::InvariantViolation(
+                "lifecycle cursor did not produce its terminal value".into(),
+            )
         })
     }
 }
@@ -157,7 +164,17 @@ fn step<'b, 'a: 'b>(
             }
         }),
         Node::Branch(branch) => Box::pin(async move { Ok(Step::Item(branch.next(ctx).await?)) }),
-        Node::Repeat(repeat) => Box::pin(async move { Ok(Step::Item(repeat.next(ctx).await?)) }),
+        Node::Repeat(repeat) => match repeat.open(ctx) {
+            // A chain of draining repeats nests one drain per repeat on the
+            // stack, so each holds only this small frame through its drain,
+            // and boxes the larger one of its first pull.
+            Some(mut input) => Box::pin(async move {
+                let value = input.drain(ctx).await?;
+                repeat.drained(ctx, value)?;
+                Ok(Step::Item(Box::pin(repeat.next(ctx)).await?))
+            }),
+            None => Box::pin(async move { Ok(Step::Item(repeat.next(ctx).await?)) }),
+        },
         Node::Scoped { input, context } => Box::pin(async move {
             let scope = scope::Scope::new(ctx, context);
             Ok(Step::Item(input.next(scope.context).await?))

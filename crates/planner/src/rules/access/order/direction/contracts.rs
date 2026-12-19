@@ -47,7 +47,8 @@ pub(super) enum RangeDirectionRewriteApplication<T> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RangeDirectionRewriteRejection {
-    MultiKeyOrdering,
+    /// The ordering is neither `[p]` nor `[p, $id asc]`.
+    UnservableTieOrdering,
     NotRangeIndex,
     PropertyMismatch,
     AlreadySatisfied,

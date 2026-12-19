@@ -13,12 +13,14 @@ on:
         required: false
         type: string
         default: ""
+  # Engine-only PRs (crates/**) skip the two release-mode wheel builds: Rust
+  # CI already compiles helixdb-uniffi on every crates PR, and the push run
+  # below still builds and smoke-tests the wheels after merge.
   pull_request:
     paths:
       - ".github/workflows/python-js-packages.yml"
       - "bindings/uniffi/**"
       - "bindings/uniffi-bindgen/**"
-      - "crates/**"
       - "sdks/python/**"
       - "sdks/typescript/**"
       - "LICENSE"

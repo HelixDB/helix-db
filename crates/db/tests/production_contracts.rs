@@ -31,12 +31,24 @@ use slatedb::object_store::memory::InMemory;
 
 #[path = "production_contracts/arithmetic.rs"]
 mod arithmetic;
+#[path = "production_contracts/filter_hoisting.rs"]
+mod filter_hoisting;
 #[path = "production_contracts/grep.rs"]
 mod grep;
+#[path = "production_contracts/id_tie_pages.rs"]
+mod id_tie_pages;
 #[path = "production_contracts/matches.rs"]
 mod matches;
+#[path = "production_contracts/order_through_dedup.rs"]
+mod order_through_dedup;
 #[path = "production_contracts/pull_paths.rs"]
 mod pull_paths;
+#[path = "production_contracts/repeat_frontier.rs"]
+mod repeat_frontier;
+#[path = "production_contracts/unbound_parameter_counts.rs"]
+mod unbound_parameter_counts;
+#[path = "production_contracts/unread_variables.rs"]
+mod unread_variables;
 
 fn run_high_stack_contract<F, Fut>(name: &'static str, contract: F)
 where

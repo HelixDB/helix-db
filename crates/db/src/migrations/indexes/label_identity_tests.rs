@@ -1839,7 +1839,10 @@ async fn rows_of_records(reader: &(impl DbReadOps + Sync)) -> Rows {
             else {
                 panic!("the edge endpoint prefix holds edge endpoints");
             };
-            let (from, to) = super::super::super::decode_edge_endpoints(&row.value).unwrap();
+            let endpoints =
+                crate::encoding::v2::values::edge_endpoints::EdgeEndpointsValue::decode(&row.value)
+                    .unwrap();
+            let (from, to) = (endpoints.source(), endpoints.target());
             let record = reader
                 .get(
                     DataKey::Data {

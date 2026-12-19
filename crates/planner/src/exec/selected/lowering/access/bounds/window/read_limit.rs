@@ -17,11 +17,23 @@ impl WindowAccessReadPlan {
         access: &physical::PhysicalAccess,
         window: logical::AccessWindowRange,
     ) -> Self {
-        let read_limit =
-            contracts::AccessReadUpperBound::from_window(window).into_exec_read_limit();
-        let access =
-            physical_access_with_window_limit(access, window).into_access_or_original(access);
-        let suffix = WindowSuffix::for_window(window);
+        let pushdown = physical_access_with_window_limit(access, window);
+        // A KV read that cannot carry the limit would ignore it, so the
+        // window stays a suffix over every row the read returns.
+        let (read_limit, suffix) = if matches!(
+            pushdown,
+            contracts::WindowLimitPushdown::Skipped(
+                contracts::WindowLimitPushdownSkip::UnsupportedKvRead
+            )
+        ) {
+            (ExecAccessReadLimit::Unbounded, WindowSuffix::Retained)
+        } else {
+            (
+                contracts::AccessReadUpperBound::from_window(window).into_exec_read_limit(),
+                WindowSuffix::for_window(window),
+            )
+        };
+        let access = pushdown.into_access_or_original(access);
         Self {
             access,
             read_limit,

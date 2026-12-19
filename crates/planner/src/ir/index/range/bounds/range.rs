@@ -3,7 +3,20 @@
 use serde::{Deserialize, Serialize};
 
 use super::{between, bound};
-use crate::ir::{RangeIndexLiteral, SecondaryIndexLiteral};
+use crate::ir::{RangeIndexLiteral, RangeIndexValue, SecondaryIndexLiteral};
+
+/// How narrow an [`IndexRange`] is without statistics, narrowest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RangeWidth {
+    /// Equal inclusive literal bounds: one value.
+    Point,
+    /// Bounded on both sides.
+    Bounded,
+    /// Bounded on one side.
+    HalfOpen,
+    /// The whole index.
+    All,
+}
 
 /// Index range bounds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,6 +100,50 @@ impl IndexRange {
             (Some(lower), None) => Some(Self::Lower { lower }),
             (None, Some(upper)) => Some(Self::Upper { upper }),
             (None, None) => None,
+        }
+    }
+
+    /// How narrow this range is without statistics, narrowest first: a
+    /// point, a range bounded on both sides, a range bounded on one side,
+    /// and the whole index.
+    ///
+    /// A point has equal inclusive literal bounds. A bounded range with
+    /// dynamic bounds is [`RangeWidth::Bounded`]: its width is only known at
+    /// runtime, but it can never be wider than either of its one-sided halves.
+    ///
+    /// ```
+    /// use helix_ast::value::PropertyValue;
+    /// use helix_planner::ir::{
+    ///     IndexBound, IndexBetweenRange, IndexRange, RangeIndexValue, RangeWidth,
+    /// };
+    ///
+    /// let bound = |value: i64| {
+    ///     IndexBound::Inclusive(RangeIndexValue::literal(PropertyValue::from(value)).unwrap())
+    /// };
+    /// let between = |lower: i64, upper: i64| {
+    ///     IndexRange::Between(IndexBetweenRange::new(bound(lower), bound(upper)).unwrap())
+    /// };
+    ///
+    /// assert_eq!(between(30, 30).width(), RangeWidth::Point);
+    /// assert_eq!(between(30, 31).width(), RangeWidth::Bounded);
+    /// assert_eq!(IndexRange::Lower { lower: bound(0) }.width(), RangeWidth::HalfOpen);
+    /// assert_eq!(IndexRange::All.width(), RangeWidth::All);
+    /// assert!(RangeWidth::Point < RangeWidth::Bounded);
+    /// assert!(RangeWidth::Bounded < RangeWidth::HalfOpen);
+    /// ```
+    pub fn width(&self) -> RangeWidth {
+        match self {
+            Self::All => RangeWidth::All,
+            Self::Lower { .. } | Self::Upper { .. } => RangeWidth::HalfOpen,
+            Self::Between(bounds) => match (bounds.lower(), bounds.upper()) {
+                (
+                    bound::IndexBound::Inclusive(RangeIndexValue::Literal(lower)),
+                    bound::IndexBound::Inclusive(RangeIndexValue::Literal(upper)),
+                ) if lower.partial_cmp_same_type(upper) == Some(std::cmp::Ordering::Equal) => {
+                    RangeWidth::Point
+                }
+                _ => RangeWidth::Bounded,
+            },
         }
     }
 
@@ -212,6 +269,37 @@ impl IndexRange {
                     || bounds.upper().proven_excludes_upper_value(&value)
             }
         }
+    }
+
+    /// Whether no value can lie in both ranges: every bound is a literal and
+    /// the bounds cannot be combined, because they are inverted or of types
+    /// no value compares with at once. Dynamic bounds are never proven
+    /// disjoint.
+    ///
+    /// ```
+    /// use helix_ast::value::PropertyValue;
+    /// use helix_planner::ir::{IndexBound, IndexRange, RangeIndexValue};
+    ///
+    /// let literal = |value: PropertyValue| {
+    ///     IndexBound::Exclusive(RangeIndexValue::literal(value).unwrap())
+    /// };
+    /// let above_five = IndexRange::Lower { lower: literal(5.into()) };
+    ///
+    /// assert!(above_five.proven_disjoint(&IndexRange::Upper { upper: literal(3.into()) }));
+    /// assert!(above_five.proven_disjoint(&IndexRange::Upper { upper: literal("x".into()) }));
+    /// assert!(!above_five.proven_disjoint(&IndexRange::Upper { upper: literal(9.into()) }));
+    /// assert!(!above_five.proven_disjoint(&IndexRange::Upper {
+    ///     upper: IndexBound::Exclusive(RangeIndexValue::param("to").unwrap()),
+    /// }));
+    /// ```
+    pub fn proven_disjoint(&self, other: &Self) -> bool {
+        let literal = |range: &Self| {
+            [range.lower_bound(), range.upper_bound()]
+                .into_iter()
+                .flatten()
+                .all(|bound| bound.literal_endpoint().is_some())
+        };
+        literal(self) && literal(other) && self.intersect(other).is_none()
     }
 
     fn lower_bound(&self) -> Option<&bound::IndexBound> {

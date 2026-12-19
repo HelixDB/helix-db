@@ -5,7 +5,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize, Serializer};
 use std::{cmp::Ordering, collections::BTreeMap};
 
-use crate::encoding::property::{datetime_millis_to_rfc3339, sortable_i64_index_string};
+use crate::encoding::property::datetime_millis_to_rfc3339;
 use crate::encoding::v2::values::property::canonical_number::{self, CanonicalNumber};
 
 ///
@@ -327,34 +327,6 @@ impl PropertyValue {
         };
         Some(*b)
     }
-
-    /// Convert to a string representation suitable for index keys
-    ///
-    /// Numbers are zero-padded for lexicographic ordering:
-    /// - i64: 20-character zero-padded decimal
-    /// - f64: Scientific notation with sign prefix
-    /// - Strings: As-is
-    /// - Other types: Debug representation (not indexable)
-    pub fn to_index_string(&self) -> String {
-        match self {
-            PropertyValue::Null => "null".to_string(),
-            PropertyValue::Bool(b) => b.to_string(),
-            // was PropertyValue::I64(n) => format!("{:020}", n), check compatibility
-            PropertyValue::I64(n) => sortable_i64_index_string(*n),
-            PropertyValue::DateTime(n) => sortable_i64_index_string(*n),
-            PropertyValue::F64(n) => format!("{:+024.15e}", n),
-            PropertyValue::String(s) => s.clone(),
-            PropertyValue::Bytes(b) => format!("<bytes:{}>", b.len()),
-            PropertyValue::I64Array(a) => format!("<i64[{}]>", a.len()),
-            PropertyValue::F64Array(a) => format!("<f64[{}]>", a.len()),
-            PropertyValue::StringArray(a) => format!("<str[{}]>", a.len()),
-            PropertyValue::F32(n) => format!("{:+024.15e}", n),
-            PropertyValue::F32Array(items) => format!("<f32[{}]>", items.len()),
-            PropertyValue::Array(a) => format!("<array[{}]>", a.len()),
-            PropertyValue::Object(o) => format!("<object[{}]>", o.len()),
-            PropertyValue::DateTimeArray(a) => format!("<datetime[{}]>", a.len()),
-        }
-    }
 }
 
 fn numeric_bits(value: &PropertyValue) -> (u8, u64) {
@@ -673,17 +645,6 @@ mod tests {
     }
 
     #[test]
-    fn i64_index_strings_preserve_numeric_order() {
-        let values = [i64::MIN, -2, -1, 0, 1, 2, i64::MAX];
-        let encoded = values
-            .iter()
-            .map(|value| PropertyValue::I64(*value).to_index_string())
-            .collect::<Vec<_>>();
-
-        assert!(encoded.windows(2).all(|pair| pair[0] < pair[1]));
-    }
-
-    #[test]
     fn property_value_accessors_and_equality_work_for_common_types() {
         assert_eq!(PropertyValue::from("hello").as_str(), Some("hello"));
         assert_eq!(PropertyValue::from(42i64).as_i64(), Some(42));
@@ -827,46 +788,35 @@ mod tests {
     }
 
     #[test]
-    fn index_string_and_display_cover_all_variants() {
+    fn display_covers_all_variants() {
         let mut object = BTreeMap::new();
         object.insert("nested".to_string(), PropertyValue::Bool(true));
 
         let cases = [
-            (PropertyValue::Null, "null", "null"),
-            (PropertyValue::Bool(true), "true", "true"),
-            (PropertyValue::I64(1), "09223372036854775809", "1"),
-            (
-                PropertyValue::DateTime(0),
-                "09223372036854775808",
-                "1970-01-01T00:00:00.000Z",
-            ),
-            (PropertyValue::F64(1.5), "+00001.500000000000000e0", "1.5"),
-            (PropertyValue::F32(2.5), "+00002.500000000000000e0", "2.5"),
-            (PropertyValue::String("value".to_string()), "value", "value"),
-            (PropertyValue::Bytes(vec![1, 2]), "<bytes:2>", "<bytes:2>"),
-            (PropertyValue::I64Array(vec![1, 2]), "<i64[2]>", "<i64[2]>"),
-            (PropertyValue::F64Array(vec![1.0]), "<f64[1]>", "<f64[1]>"),
-            (PropertyValue::F32Array(vec![1.0]), "<f32[1]>", "<f32[1]>"),
+            (PropertyValue::Null, "null"),
+            (PropertyValue::Bool(true), "true"),
+            (PropertyValue::I64(1), "1"),
+            (PropertyValue::DateTime(0), "1970-01-01T00:00:00.000Z"),
+            (PropertyValue::F64(1.5), "1.5"),
+            (PropertyValue::F32(2.5), "2.5"),
+            (PropertyValue::String("value".to_string()), "value"),
+            (PropertyValue::Bytes(vec![1, 2]), "<bytes:2>"),
+            (PropertyValue::I64Array(vec![1, 2]), "<i64[2]>"),
+            (PropertyValue::F64Array(vec![1.0]), "<f64[1]>"),
+            (PropertyValue::F32Array(vec![1.0]), "<f32[1]>"),
             (
                 PropertyValue::StringArray(vec!["a".to_string()]),
-                "<str[1]>",
                 "<str[1]>",
             ),
             (
                 PropertyValue::Array(vec![PropertyValue::I64(1)]),
                 "<array[1]>",
-                "<array[1]>",
             ),
-            (PropertyValue::Object(object), "<object[1]>", "<object[1]>"),
-            (
-                PropertyValue::DateTimeArray(vec![0, 1]),
-                "<datetime[2]>",
-                "<datetime[2]>",
-            ),
+            (PropertyValue::Object(object), "<object[1]>"),
+            (PropertyValue::DateTimeArray(vec![0, 1]), "<datetime[2]>"),
         ];
 
-        for (value, index, display) in cases {
-            assert_eq!(value.to_index_string(), index);
+        for (value, display) in cases {
             assert_eq!(value.to_string(), display);
         }
         assert_eq!(

@@ -47,7 +47,7 @@ fn access_window_implementation_rule_keeps_unfoldable_window_in_cascades() {
         ir::NodeAccessPlan::PointIds {
             ids: element_ids(vec![10, 20, 30]),
         },
-        logical::AccessWindowRange::new(1, Some(2)).unwrap(),
+        logical::AccessWindowRange::new(3, Some(5)).unwrap(),
     );
     assert_eq!(
         rule.apply(optimizer::RuleInput {

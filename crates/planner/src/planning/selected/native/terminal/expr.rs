@@ -3,7 +3,7 @@
 use helix_ast::traversal::AstNode;
 
 use super::payload::{self, NativeTerminalPayload, NativeTerminalRoot};
-use crate::{context, error, logical};
+use crate::{context, error, ir, logical};
 
 use super::super::root_stream;
 
@@ -42,6 +42,11 @@ pub(in crate::planning::selected::native) fn terminal_expr_from_payload(
                 .with_planning_bindings(ctx.params.clone(), ctx.late_bound_params.clone()),
         ),
         NativeTerminalPayload::Project(projection) => {
+            let input = if matches!(projection, ir::ProjectionPlan::Exists) {
+                super::super::pipeline::first_per_element_consumer(input)
+            } else {
+                input
+            };
             logical::LogicalExpr::StreamProject(logical::StreamProject::new(input, projection))
         }
         NativeTerminalPayload::Aggregate(aggregate) => {
