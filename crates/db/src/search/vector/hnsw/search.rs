@@ -1,17 +1,16 @@
 //! Search-session observation contracts.
 //!
-//! Vector search has one algorithm regardless of whether a caller requests
-//! diagnostics. `SearchSession` binds one stable read view to one index handle,
-//! while `SearchObserver` makes diagnostics explicit without exposing a second
-//! traversal path or global telemetry state. A session owns no physical-key
+//! Vector search has one algorithm regardless of whether a test observes it.
+//! `SearchSession` binds one stable read view to one index handle. The
+//! handle's seam says once per search whether a test asked for the layer-0
+//! counters, and takes the completed snapshot; there is no second traversal
+//! path or global telemetry state. A session owns no physical-key
 //! construction or mutation behavior; it reads through typed storage contracts,
-//! validates item payloads against one bound dimension, and publishes only a
+//! validates item payloads against one bound dimension, and hands over only a
 //! completed layer-0 snapshot.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-#[cfg(not(test))]
-use std::marker::PhantomData;
 use std::time::Instant;
 
 use slatedb::DbReadOps;
@@ -1081,40 +1080,32 @@ pub(super) fn validated_query<D: Distance>(
     .map_err(HelixDbError::from)
 }
 
-/// One vector-search invocation bound to a stable read view and observer.
+/// One vector-search invocation bound to a stable read view.
 ///
-/// Public result-only and diagnostic APIs both construct this contract, so
-/// validation, upper traversal, layer-0 policy, and error behavior cannot select
-/// separate implementations. The read backend remains the narrow `DbReadOps`
-/// boundary used by snapshots, transactions, and counting test doubles.
-pub(crate) struct SearchSession<'index, 'observer, R, D: Distance> {
+/// Searches a test observes and searches nobody observes both construct this
+/// contract, so validation, upper traversal, layer-0 policy, and error
+/// behavior cannot select separate implementations. The read backend remains
+/// the narrow `DbReadOps` boundary used by snapshots, transactions, and
+/// counting test doubles.
+pub(crate) struct SearchSession<'index, R, D: Distance> {
     index: &'index VectorIndex<D>,
     read: &'index R,
-    observer: SearchObserver<'observer>,
 }
 
-impl<'index, 'observer, R, D> SearchSession<'index, 'observer, R, D>
+impl<'index, R, D> SearchSession<'index, R, D>
 where
     R: DbReadOps + Send + Sync,
     D: Distance,
 {
-    /// Binds one index, stable read view, and optional diagnostic destination.
-    pub(crate) const fn new(
-        index: &'index VectorIndex<D>,
-        read: &'index R,
-        observer: SearchObserver<'observer>,
-    ) -> Self {
-        Self {
-            index,
-            read,
-            observer,
-        }
+    /// Binds one index and stable read view.
+    pub(crate) const fn new(index: &'index VectorIndex<D>, read: &'index R) -> Self {
+        Self { index, read }
     }
 
     /// Searches an index whose metadata the caller opened through this
     /// session's read view, so the row is not read a second time.
     pub(crate) async fn run_proven(
-        &mut self,
+        &self,
         metadata: &ProvenVectorMetadata,
         query: &[f32],
         params: &SearchParams,
@@ -1127,7 +1118,7 @@ where
 
     /// Runs the single search implementation over one checked query and state.
     async fn traverse(
-        &mut self,
+        &self,
         config: &VectorIndexConfig,
         state: VectorIndexState,
         query_vector: &ValidatedMetricVector<'_>,
@@ -1161,7 +1152,9 @@ where
                 .await?;
         }
 
-        let (results, stats) = if self.observer.is_collecting() {
+        // Read once per search, never per candidate: an unobserved search
+        // runs the instantiation that keeps no counters.
+        let (results, stats) = if index.seam().observes_searches() {
             index
                 .search_layer0_with_simhash::<true>(
                     self.read,
@@ -1193,7 +1186,7 @@ where
                 .await?
         };
 
-        self.observer.publish(stats);
+        self.index.seam().searched(stats);
         Ok(results.into_iter().take(params.k()).collect())
     }
 }
@@ -1202,7 +1195,7 @@ where
 #[derive(Debug, Default, Clone)]
 #[allow(
     dead_code,
-    reason = "search updates a closed diagnostic snapshot; unit tests, rather than every build mode, observe every counter"
+    reason = "search hands a closed diagnostic snapshot to its seam; only tests read the counters"
 )]
 pub(crate) struct SearchStats {
     /// Number of candidate-pop expansion iterations in layer-0 traversal.
@@ -1275,67 +1268,6 @@ pub(crate) struct SearchStats {
     pub avg_active_sampling_ratio: f32,
     /// Average effective beam length (`w.len + virtual_fill_slots`) during traversal.
     pub avg_effective_beam_len: f32,
-}
-
-/// Optional diagnostics destination for one vector-search invocation.
-pub(crate) struct SearchObserver<'a> {
-    #[cfg(test)]
-    destination: Option<&'a mut SearchStats>,
-    #[cfg(not(test))]
-    _destination: PhantomData<&'a mut SearchStats>,
-}
-
-impl SearchObserver<'_> {
-    /// Creates an observer that discards the completed diagnostic snapshot.
-    pub(crate) const fn disabled() -> Self {
-        Self {
-            #[cfg(test)]
-            destination: None,
-            #[cfg(not(test))]
-            _destination: PhantomData,
-        }
-    }
-
-    /// Reports whether this invocation requested the diagnostic snapshot.
-    const fn is_collecting(&self) -> bool {
-        #[cfg(test)]
-        {
-            self.destination.is_some()
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
-    }
-}
-
-impl<'a> SearchObserver<'a> {
-    /// Borrows the caller-owned destination used by `search_with_stats`.
-    #[cfg(test)]
-    pub(crate) fn collecting(destination: &'a mut SearchStats) -> Self {
-        Self {
-            destination: Some(destination),
-        }
-    }
-
-    /// Publishes one completed layer-0 diagnostic snapshot when enabled.
-    ///
-    /// Validation failures and empty searches never call this method, leaving
-    /// the caller's default snapshot unchanged exactly as the public contract
-    /// requires.
-    pub(crate) fn publish(&mut self, completed: SearchStats) {
-        #[cfg(test)]
-        {
-            let Some(destination) = &mut self.destination else {
-                return;
-            };
-            **destination = completed;
-        }
-        #[cfg(not(test))]
-        {
-            let _ = completed;
-        }
-    }
 }
 
 #[cfg(test)]

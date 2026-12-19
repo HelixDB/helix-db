@@ -59,15 +59,6 @@ fn helper_contracts() {
         mark_sampled_neighbors_visited(&mut visited, vec![(1, 7), (2, 8), (2, 9), (3, 10)]),
         vec![(2, 8), (3, 10)]
     );
-
-    let mut destination = SearchStats::default();
-    let completed = SearchStats {
-        expansion_steps: 7,
-        ..SearchStats::default()
-    };
-    SearchObserver::disabled().publish(completed.clone());
-    SearchObserver::collecting(&mut destination).publish(completed);
-    assert_eq!(destination.expansion_steps, 7);
 }
 
 /// Verifies validation, empty state, typed layer reads, and populated search.
@@ -112,7 +103,7 @@ async fn session_contracts() {
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let proven = index.open(&txn).await.unwrap();
-    let mut session = SearchSession::new(&index, &txn, SearchObserver::disabled());
+    let session = SearchSession::new(&index, &txn);
     assert!(matches!(
         session
             .run_proven(&proven, &[1.0, 0.0], &SearchParams::new(1).unwrap())
@@ -311,7 +302,7 @@ async fn session_contracts() {
         .search_layer_greedy(&point, &query, entry, 0)
         .await
         .is_err());
-    let mut point_session = SearchSession::new(&index, &point, SearchObserver::disabled());
+    let point_session = SearchSession::new(&index, &point);
     assert!(point_session
         .run_proven(&proven, &[1.0, 0.0, 0.0], &SearchParams::new(1).unwrap())
         .await
@@ -344,11 +335,9 @@ async fn session_contracts() {
         .await
         .is_err());
 
-    let mut stats = SearchStats::default();
-    let mut observed = SearchSession::new(&index, &txn, SearchObserver::collecting(&mut stats));
-    let results = observed
-        .run_proven(
-            &proven,
+    let (results, stats) = index
+        .search_with_stats(
+            &txn,
             &[1.0, 0.0, 0.0],
             &SearchParams::new(4)
                 .unwrap()
@@ -361,11 +350,9 @@ async fn session_contracts() {
     assert!(!results.is_empty());
     assert!(stats.txn_get_total > 0);
 
-    let mut off_stats = SearchStats::default();
-    let mut off = SearchSession::new(&index, &txn, SearchObserver::collecting(&mut off_stats));
-    assert!(!off
-        .run_proven(
-            &proven,
+    let (off_results, off_stats) = index
+        .search_with_stats(
+            &txn,
             &[1.0, 0.0, 0.0],
             &SearchParams::new(10)
                 .unwrap()
@@ -376,11 +363,11 @@ async fn session_contracts() {
                 .unwrap(),
         )
         .await
-        .unwrap()
-        .is_empty());
+        .unwrap();
+    assert!(!off_results.is_empty());
     assert_eq!(off_stats.txn_get_simhash_filter, 0);
 
-    let mut disabled_off = SearchSession::new(&index, &txn, SearchObserver::disabled());
+    let disabled_off = SearchSession::new(&index, &txn);
     assert!(!disabled_off
         .run_proven(
             &proven,
@@ -397,7 +384,7 @@ async fn session_contracts() {
         .unwrap()
         .is_empty());
 
-    let mut disabled_filtered = SearchSession::new(&index, &txn, SearchObserver::disabled());
+    let disabled_filtered = SearchSession::new(&index, &txn);
     assert!(!disabled_filtered
         .run_proven(
             &proven,
@@ -414,15 +401,9 @@ async fn session_contracts() {
         .unwrap()
         .is_empty());
 
-    let mut pre_sample_stats = SearchStats::default();
-    let mut pre_sample = SearchSession::new(
-        &index,
-        &txn,
-        SearchObserver::collecting(&mut pre_sample_stats),
-    );
-    assert!(!pre_sample
-        .run_proven(
-            &proven,
+    let (pre_sample_results, pre_sample_stats) = index
+        .search_with_stats(
+            &txn,
             &[1.0, 0.0, 0.0],
             &SearchParams::new(10)
                 .unwrap()
@@ -433,8 +414,8 @@ async fn session_contracts() {
                 .unwrap(),
         )
         .await
-        .unwrap()
-        .is_empty());
+        .unwrap();
+    assert!(!pre_sample_results.is_empty());
     assert!(pre_sample_stats.pre_simhash_sample_kept > 0);
     assert!(pre_sample_stats.pre_simhash_sample_dropped > 0);
 
@@ -523,25 +504,19 @@ async fn session_contracts() {
         .unwrap();
     assert!(exact_stats.simhash_filtered > 0);
 
-    let mut narrow_stats = SearchStats::default();
-    let mut narrow =
-        SearchSession::new(&index, &txn, SearchObserver::collecting(&mut narrow_stats));
-    assert_eq!(
-        narrow
-            .run_proven(
-                &proven,
-                &[1.0, 0.0, 0.0],
-                &SearchParams::new(1)
-                    .unwrap()
-                    .with_ef(1)
-                    .unwrap()
-                    .with_simhash_mode(SimHashMode::Off),
-            )
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    let (narrow_results, narrow_stats) = index
+        .search_with_stats(
+            &txn,
+            &[1.0, 0.0, 0.0],
+            &SearchParams::new(1)
+                .unwrap()
+                .with_ef(1)
+                .unwrap()
+                .with_simhash_mode(SimHashMode::Off),
+        )
+        .await
+        .unwrap();
+    assert_eq!(narrow_results.len(), 1);
     assert!(narrow_stats.expansion_steps > 0);
     txn.rollback();
 
@@ -659,7 +634,7 @@ async fn run_recovery_contracts(db: &Db, index: &test_support::TestVectorIndex<C
         .await
         .is_err());
     let proven = index.open(&measured).await.unwrap();
-    let mut session = SearchSession::new(index, &measured, SearchObserver::disabled());
+    let session = SearchSession::new(index, &measured);
     assert!(session
         .run_proven(
             &proven,
@@ -994,19 +969,35 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
     txn.rollback();
 }
 
+/// A seam keeps a search's counters only while a test observes searches:
+/// an unreachable seam and an armed one nobody asked both drop them, and
+/// taking the counters stops observing.
 #[test]
-fn collecting_observer_publishes_while_disabled_observer_discards() {
-    let mut destination = SearchStats::default();
+fn seams_keep_search_counters_only_while_observed() {
     let completed = SearchStats {
         expansion_steps: 7,
         ..SearchStats::default()
     };
 
-    SearchObserver::disabled().publish(completed.clone());
-    assert_eq!(destination.expansion_steps, 0);
+    let unreachable = crate::search::vector::seam::VectorSeam::default();
+    assert!(!unreachable.observes_searches());
+    unreachable.searched(completed.clone());
+    assert!(!unreachable.observes_searches());
 
-    SearchObserver::collecting(&mut destination).publish(completed);
-    assert_eq!(destination.expansion_steps, 7);
+    let armed = crate::search::vector::seam::VectorSeam::armed();
+    assert!(!armed.observes_searches());
+    armed.searched(completed.clone());
+    assert!(!armed.observes_searches());
+
+    armed.observe_searches();
+    assert!(armed.observes_searches());
+    assert_eq!(armed.clone().take_search_stats().expansion_steps, 0);
+    assert!(!armed.observes_searches());
+
+    armed.observe_searches();
+    armed.searched(completed);
+    assert_eq!(armed.take_search_stats().expansion_steps, 7);
+    assert!(!armed.observes_searches());
 }
 
 #[test]
