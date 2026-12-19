@@ -24,14 +24,7 @@ pub(super) fn project_children(project: &StreamProject) -> Vec<LogicalExpr> {
 pub(super) fn cardinality_children(cardinality: &StreamCardinality) -> Vec<LogicalExpr> {
     match cardinality.input() {
         RootStream::Access(access) if access.reads_hybrid_search() => {
-            vec![match access.clone() {
-                AccessStream::Path(path) => LogicalExpr::AccessPath(path),
-                AccessStream::Filter(filter) => LogicalExpr::AccessFilter(filter),
-                AccessStream::Window(window) => LogicalExpr::AccessWindow(window),
-                AccessStream::Order(order) => LogicalExpr::AccessOrder(order),
-                AccessStream::Distinct(distinct) => LogicalExpr::AccessDistinct(distinct),
-                AccessStream::Pipeline(pipeline) => LogicalExpr::AccessPipeline(pipeline),
-            }]
+            vec![LogicalExpr::from(access.clone())]
         }
         input => root_stream_child(input),
     }

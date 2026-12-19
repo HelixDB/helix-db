@@ -681,13 +681,107 @@ fn filters_never_cross_a_within_step() {
             .hybrid_search("Doc", vector(5), text(5), 5, RrfK::DEFAULT, None),
     );
     let (step, _) = hybrid_step(&plan);
+    let downstream = downstream_of(&plan, step.id)
+        .into_iter()
+        .map(|consumer| consumer.id)
+        .collect::<Vec<_>>();
     assert!(
-        !downstream_of(&plan, step.id)
+        plan.steps().iter().any(|candidate| candidate.id != step.id
+            && !downstream.contains(&candidate.id)
+            && ExecOpFamily::Filter.matches(&candidate.op)),
+        "the filter stays upstream of the fused rows: {:?}",
+        plan.steps()
+    );
+    assert!(
+        !plan
+            .steps()
             .iter()
-            .any(|consumer| ExecOpFamily::Filter.matches(&consumer.op)),
+            .any(|candidate| downstream.contains(&candidate.id)
+                && ExecOpFamily::Filter.matches(&candidate.op)),
         "the filter must not move after the fused rows: {:?}",
         plan.steps()
     );
+}
+
+/// A prefiltered step's literal bound never simplifies a later window: the
+/// window stays an op over the fused rows, and the arms keep their counts.
+#[test]
+fn literal_windows_after_a_within_step_stay_ops() {
+    for (plan, family) in [
+        (
+            plan_of(docs_within(10, 10).limit(50usize)),
+            ExecOpFamily::Limit,
+        ),
+        (
+            plan_of(docs_within(10, 10).skip(20usize)),
+            ExecOpFamily::Skip,
+        ),
+    ] {
+        let (step, within) = hybrid_step(&plan);
+        assert_untouched(within.plan(), 10, 10);
+        assert!(
+            downstream_of(&plan, step.id)
+                .iter()
+                .any(|consumer| family.matches(&consumer.op)),
+            "{family:?}: {:?}",
+            plan.steps()
+        );
+    }
+}
+
+/// Fusion keys rows by ID, so a dedup after a hybrid source plans no
+/// distinct.
+#[test]
+fn a_dedup_after_a_hybrid_source_is_dropped() {
+    for plan in [plan_of(docs(5, 5).dedup()), plan_of(mentions(5, 5).dedup())] {
+        assert_untouched(hybrid_access(&plan).1, 5, 5);
+        assert_no_exec_op_family(&plan, ExecOpFamily::Distinct);
+    }
+}
+
+/// Every JSON example on the hybrid search guide plans, so the page never
+/// shows a request the planner rejects. Examples with a tenant value plan
+/// against indexes partitioned by `tenant`.
+#[test]
+fn hybrid_search_guide_json_examples_plan() {
+    let page =
+        include_str!("../../../../../../docs/database/helix-db/query-guides/hybrid-search.mdx");
+    let examples = page
+        .split("```json JSON\n")
+        .skip(1)
+        .map(|rest| {
+            rest.split_once("\n```")
+                .expect("JSON example fence is closed")
+                .0
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(examples.len(), page.matches("<CodeGroup>").count());
+    let indexes = |scope: SearchIndexScope| {
+        let key = |property| SearchIndexKey::try_new(ElementKind::Node, "Doc", property).unwrap();
+        builtin_label_indexes()
+            .with_vector(key("embedding"), scope.clone())
+            .with_text(key("body"), scope)
+    };
+    for example in examples {
+        let request = helix_ast::query::QueryRequest::from_json_slice(example.as_bytes())
+            .unwrap_or_else(|error| panic!("invalid guide example {example}: {error}"));
+        let (query, parameters) = request.into_query();
+        let scope = match example.contains("\"tenant_value\"") {
+            true => SearchIndexScope::try_new(Some("tenant")).unwrap(),
+            false => SearchIndexScope::Unscoped,
+        };
+        let context = PlannerContext {
+            params: parameters
+                .into_iter()
+                .fold(ParamBindings::default(), |bindings, (name, value)| {
+                    bindings.with_query_value(NonEmptyString::new(name).unwrap(), value)
+                })
+                .into(),
+            ..ctx(indexes(scope))
+        };
+        crate::planning::plan_with_diagnostics(&query, &context)
+            .unwrap_or_else(|error| panic!("guide example does not plan: {error}: {example}"));
+    }
 }
 
 #[test]

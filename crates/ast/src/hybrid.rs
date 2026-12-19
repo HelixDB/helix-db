@@ -309,11 +309,13 @@ mod tests {
     }
 
     /// Each arm input, each count and the limit nest one level below the step,
-    /// so a deep expression in any of them counts toward the request bound.
+    /// so a deep expression in any of them counts toward the request bound,
+    /// in the source forms and the prefiltered form alike.
     #[test]
     fn nesting_counts_every_arm_input_bound_and_the_limit() {
         let deep = |levels: usize| (0..levels).fold(Expr::param("p"), |inner, _| inner.neg_expr());
-        let step = |position: usize, levels: usize| {
+        // Form 0 is the prefiltered step, 1 the node source, 2 the edge source.
+        let step = |form: usize, position: usize, levels: usize| {
             let input = |at: usize| match position == at {
                 true => PropertyInput::Expr(deep(levels)),
                 false => PropertyInput::param("p"),
@@ -322,35 +324,59 @@ mod tests {
                 true => StreamBound::Expr(deep(levels)),
                 false => StreamBound::Literal(1),
             };
-            g().n(NodeRef::All).hybrid_search(
-                "Doc",
-                HybridVectorArm::with("v", input(1), bound(2)),
-                HybridTextArm::with("t", input(3), bound(4)),
-                bound(5),
-                RrfK::DEFAULT,
-                Some(input(0)),
-            )
+            let vector = HybridVectorArm::with("v", input(1), bound(2));
+            let text = HybridTextArm::with("t", input(3), bound(4));
+            let (limit, tenant) = (bound(5), Some(input(0)));
+            match form {
+                0 => {
+                    let step = g().n(NodeRef::All).hybrid_search(
+                        "Doc",
+                        vector,
+                        text,
+                        limit,
+                        RrfK::DEFAULT,
+                        tenant,
+                    );
+                    (step.clone().into_ast(), read_batch().var_as("r", step))
+                }
+                1 => {
+                    let step =
+                        g().hybrid_search_nodes("Doc", vector, text, limit, RrfK::DEFAULT, tenant);
+                    (step.clone().into_ast(), read_batch().var_as("r", step))
+                }
+                _ => {
+                    let step = g().hybrid_search_edges(
+                        "CITES",
+                        vector,
+                        text,
+                        limit,
+                        RrfK::DEFAULT,
+                        tenant,
+                    );
+                    (step.clone().into_ast(), read_batch().var_as("r", step))
+                }
+            }
         };
         // Inputs: step > input > `levels` negations > the param. Bounds skip
-        // the input level.
-        for position in 0..6 {
-            let input_level = usize::from(matches!(position, 0 | 1 | 3));
-            assert_eq!(
-                step(position, 10).into_ast().nesting_depth(),
-                1 + input_level + 11,
-                "position {position}"
-            );
-            let request = |levels: usize| {
-                QueryRequest::read(read_batch().var_as("r", step(position, levels)))
-            };
-            assert!(request(10).check_nesting().is_ok());
-            assert!(
-                matches!(
-                    request(MAX_REQUEST_JSON_DEPTH).check_nesting(),
-                    Err(QueryError::NestingTooDeep { .. })
-                ),
-                "position {position}"
-            );
+        // the input level. The prefiltered step's input AST is shallower.
+        for form in 0..3 {
+            for position in 0..6 {
+                let input_level = usize::from(matches!(position, 0 | 1 | 3));
+                assert_eq!(
+                    step(form, position, 10).0.nesting_depth(),
+                    1 + input_level + 11,
+                    "form {form}, position {position}"
+                );
+                let request = |levels: usize| QueryRequest::read(step(form, position, levels).1);
+                assert!(request(10).check_nesting().is_ok());
+                assert!(
+                    matches!(
+                        request(MAX_REQUEST_JSON_DEPTH).check_nesting(),
+                        Err(QueryError::NestingTooDeep { .. })
+                    ),
+                    "form {form}, position {position}"
+                );
+            }
         }
     }
 }

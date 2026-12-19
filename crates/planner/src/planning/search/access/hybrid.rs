@@ -86,21 +86,6 @@ pub fn node_hybrid_search(
         &step.vector.query_vector,
         &step.vector.k,
     )?;
-    let ir::NodeAccessPlan::VectorSearch {
-        key,
-        index,
-        query_vector,
-        k,
-    } = vector.plan
-    else {
-        unreachable!("node vector-search builder returned another access family")
-    };
-    let vector = ir::HybridVectorArmPlan {
-        property: key.property,
-        index,
-        query_vector,
-        k,
-    };
     let text = node::node_text_search(
         indexes,
         step.label,
@@ -109,26 +94,77 @@ pub fn node_hybrid_search(
         &step.text.query_text,
         &step.text.k,
     )?;
-    let ir::NodeAccessPlan::TextSearch {
-        key,
-        index,
-        query_text,
-        k,
-    } = text.plan
+    let (
+        ir::NodeAccessPlan::VectorSearch {
+            key,
+            index,
+            query_vector,
+            k,
+        },
+        ir::NodeAccessPlan::TextSearch {
+            key: text_key,
+            index: text_index,
+            query_text,
+            k: text_k,
+        },
+    ) = (vector.plan, text.plan)
     else {
-        unreachable!("node text-search builder returned another access family")
+        unreachable!("node search builders return their own access family")
     };
-    let text = ir::HybridTextArmPlan {
-        property: key.property,
-        index,
-        query_text,
-        k,
-    };
-    hybrid_search_plan(key.label, vector, text, step)
+    hybrid_search_plan(
+        key.label,
+        ir::HybridVectorArmPlan {
+            property: key.property,
+            index,
+            query_vector,
+            k,
+        },
+        ir::HybridTextArmPlan {
+            property: text_key.property,
+            index: text_index,
+            query_text,
+            k: text_k,
+        },
+        step,
+    )
 }
 
 /// Build an edge hybrid search plan. Validates like [`node_hybrid_search`],
 /// against edge indexes.
+///
+/// ```
+/// use helix_ast::expr::StreamBound;
+/// use helix_ast::hybrid::{HybridTextArm, HybridVectorArm, RrfK};
+/// use helix_planner::catalog::{
+///     ElementKind, IndexCatalogSnapshot, SearchIndexKey, SearchIndexScope,
+/// };
+/// use helix_planner::{error, planning};
+///
+/// let key = |property| SearchIndexKey::try_new(ElementKind::Edge, "CITES", property).unwrap();
+/// let indexes = IndexCatalogSnapshot::default()
+///     .with_vector(key("embedding"), SearchIndexScope::Unscoped)
+///     .with_text(key("body"), SearchIndexScope::Unscoped);
+/// let vector = HybridVectorArm::new("embedding", vec![1.0, 0.0], 5);
+/// let text = HybridTextArm::new("body", "graph", 5);
+/// let step = planning::search::HybridSearchAst {
+///     label: "CITES",
+///     tenant_value: None,
+///     vector: &vector,
+///     text: &text,
+///     rrf_k: RrfK::DEFAULT,
+///     limit: &StreamBound::Literal(10),
+/// };
+///
+/// let plan = planning::search::edge_hybrid_search(&indexes, step).unwrap();
+/// assert_eq!(plan.label().as_ref(), "CITES");
+/// assert_eq!(plan.hard_upper_bound(), Some(10));
+///
+/// // Node indexes never serve an edge search, nor edge indexes a node search.
+/// assert!(matches!(
+///     planning::search::node_hybrid_search(&indexes, step),
+///     Err(error::PlannerError::MissingSearchIndex { .. })
+/// ));
+/// ```
 pub fn edge_hybrid_search(
     indexes: &catalog::IndexCatalogSnapshot,
     step: HybridSearchAst<'_>,
@@ -141,21 +177,6 @@ pub fn edge_hybrid_search(
         &step.vector.query_vector,
         &step.vector.k,
     )?;
-    let ir::EdgeAccessPlan::VectorSearch {
-        key,
-        index,
-        query_vector,
-        k,
-    } = vector.plan
-    else {
-        unreachable!("edge vector-search builder returned another access family")
-    };
-    let vector = ir::HybridVectorArmPlan {
-        property: key.property,
-        index,
-        query_vector,
-        k,
-    };
     let text = edge::edge_text_search(
         indexes,
         step.label,
@@ -164,22 +185,39 @@ pub fn edge_hybrid_search(
         &step.text.query_text,
         &step.text.k,
     )?;
-    let ir::EdgeAccessPlan::TextSearch {
-        key,
-        index,
-        query_text,
-        k,
-    } = text.plan
+    let (
+        ir::EdgeAccessPlan::VectorSearch {
+            key,
+            index,
+            query_vector,
+            k,
+        },
+        ir::EdgeAccessPlan::TextSearch {
+            key: text_key,
+            index: text_index,
+            query_text,
+            k: text_k,
+        },
+    ) = (vector.plan, text.plan)
     else {
-        unreachable!("edge text-search builder returned another access family")
+        unreachable!("edge search builders return their own access family")
     };
-    let text = ir::HybridTextArmPlan {
-        property: key.property,
-        index,
-        query_text,
-        k,
-    };
-    hybrid_search_plan(key.label, vector, text, step)
+    hybrid_search_plan(
+        key.label,
+        ir::HybridVectorArmPlan {
+            property: key.property,
+            index,
+            query_vector,
+            k,
+        },
+        ir::HybridTextArmPlan {
+            property: text_key.property,
+            index: text_index,
+            query_text,
+            k: text_k,
+        },
+        step,
+    )
 }
 
 /// Validate the fused `limit` and the whole plan once both arms are built.

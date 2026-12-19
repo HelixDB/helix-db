@@ -10238,6 +10238,11 @@ instead caps its `k` at 800 silently.
 - Pages from `skip` are stable only while every request uses the same arm `k` values and
   the data has not changed. There is no cursor: to page deeper, raise each arm's `k`
   and `limit` together.
+- When both `k` values and `limit` are literals, a `skip` past every possible hit (such
+  as `.skip(20)` after `limit` 10) returns no hits without running either arm. Errors
+  that only appear while the arms run, such as a wrong vector dimension, a missing
+  tenant value, or an index that is not active, are then not reported. With a parameter
+  `k` or `limit`, the arms always run.
 
 ## Search consistency
 
@@ -23599,7 +23604,7 @@ on the same label, both searches rank records of that label:
   ordered by score, then ID. These orders give the ranks that rank-based fusion uses.
 - The application computes embeddings; HelixDB stores and indexes the vectors.
 - A native hybrid search step runs one vector search and one BM25 search and fuses
-  them with RRF (`k` 60 by default) in the same request. Each hit carries its fused
+  them with RRF (`rrf_k` 60 by default) in the same request. Each hit carries its fused
   score, plus the vector distance and BM25 score from the searches that found it.
   Weighted blending, reranking, and fusing more than two lists stay in the application.
 

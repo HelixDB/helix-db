@@ -612,8 +612,9 @@ fn query_param_bindings(
 ///
 /// Ordinary graph-element streams expose public identity objects such as
 /// `{"$id": 7}` rather than interpreter row state. Ranked search streams add
-/// their public `$distance` or `$score` field, and grep adds `$match_count`
-/// and `$matches`. Rows with explicitly visible
+/// their public `$distance` or `$score` field, hybrid search adds
+/// `$rrf_score` (plus the `$distance` and `$score` of the arms that found the
+/// row), and grep adds `$match_count` and `$matches`. Rows with explicitly visible
 /// bindings, paths, or sacks retain their annotated row envelope.
 ///
 /// The body is either the exact JSON bytes transports send (the default) or,
@@ -803,7 +804,7 @@ static PUBLIC_MATCH_COUNT: std::sync::LazyLock<NonEmptyString> =
 static PUBLIC_MATCHES: std::sync::LazyLock<NonEmptyString> =
     std::sync::LazyLock::new(|| NonEmptyString::from_static("$matches"));
 static PUBLIC_RRF_SCORE: std::sync::LazyLock<NonEmptyString> =
-    std::sync::LazyLock::new(|| NonEmptyString::from_static("$rrf_score"));
+    std::sync::LazyLock::new(|| NonEmptyString::from_static(helix_planner::ir::RRF_SCORE_PROPERTY));
 static PUBLIC_SCORE: std::sync::LazyLock<NonEmptyString> =
     std::sync::LazyLock::new(|| NonEmptyString::from_static("$score"));
 

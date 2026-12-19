@@ -46,7 +46,7 @@ pub struct HybridTextArmPlan {
 }
 
 /// One ranked list of a hybrid search, in fusion order. The executor
-/// dispatches on this alone.
+/// dispatches on this alone. See [`HybridSearchPlan::arms`] for an example.
 #[derive(Debug, Clone, Copy)]
 pub enum RankArmRef<'a> {
     /// The vector arm.
@@ -141,10 +141,10 @@ impl HybridSearchPlan {
     /// use helix_ast::value::{PropertyInput, PropertyValue};
     /// use helix_planner::catalog::SearchIndexKind;
     /// use helix_planner::ir::{
-    ///     HybridSearchPlan, HybridSearchPlanError, HybridTextArmPlan, HybridVectorArmPlan,
-    ///     NonEmptyString, PropertyInputPlan, SearchIndexPlan, SearchLimitExprPlan,
-    ///     SearchLimitPlan, SearchTenantPlan, SearchTenantValuePlan, TextQueryInputPlan,
-    ///     VectorQueryInputPlan,
+    ///     HybridSearchPlan, HybridSearchPlanError, HybridTenantScope, HybridTextArmPlan,
+    ///     HybridVectorArmPlan, NonEmptyString, PropertyInputPlan, SearchIndexPlan,
+    ///     SearchLimitExprPlan, SearchLimitPlan, SearchTenantPlan, SearchTenantValuePlan,
+    ///     TextQueryInputPlan, VectorQueryInputPlan,
     /// };
     ///
     /// let name = |value: &str| NonEmptyString::new(value).unwrap();
@@ -192,17 +192,18 @@ impl HybridSearchPlan {
     ///     Err(HybridSearchPlanError::LimitExceedsArms { limit: 811, arms: 810 })
     /// );
     ///
-    /// // Both arms must use the same tenant property and value.
+    /// // Both arms must use the same tenant property and value. The error
+    /// // names each scope, never the tenant value.
     /// let scoped = SearchTenantPlan::ScopedValue {
     ///     property: name("org"),
     ///     value: SearchTenantValuePlan::new(PropertyInputPlan::Value(PropertyValue::from("acme")))
     ///         .unwrap(),
     /// };
     /// assert_eq!(
-    ///     plan(vector(count(5), scoped.clone()), text(count(5), unscoped()), count(5)),
+    ///     plan(vector(count(5), scoped), text(count(5), unscoped()), count(5)),
     ///     Err(HybridSearchPlanError::TenantMismatch {
-    ///         vector: Box::new(scoped),
-    ///         text: Box::new(unscoped()),
+    ///         vector: HybridTenantScope::ScopedValue { property: name("org") },
+    ///         text: HybridTenantScope::Unscoped,
     ///     })
     /// );
     /// ```
@@ -218,20 +219,22 @@ impl HybridSearchPlan {
             (catalog::SearchIndexKind::Text, &text.k),
         ]
         .into_iter()
-        .find_map(|(kind, k)| match k {
+        .try_for_each(|(kind, k)| match k {
             ir::SearchLimitPlan::Literal(k) if k.get() > ir::MAX_SEARCH_RESULT_COUNT => {
-                Some(HybridSearchPlanError::ArmCountExceeded {
+                Err(HybridSearchPlanError::ArmCountExceeded {
                     kind,
                     actual: k.get(),
                 })
             }
-            ir::SearchLimitPlan::Literal(_) | ir::SearchLimitPlan::Expr(_) => None,
-        })
-        .map_or(Ok(()), Err)?;
+            ir::SearchLimitPlan::Literal(_) | ir::SearchLimitPlan::Expr(_) => Ok(()),
+        })?;
+        // Whole-plan equality: a NaN literal tenant value (reachable only from
+        // a Rust caller, JSON cannot encode one) never equals itself, so such
+        // a plan is rejected as mismatched.
         if vector.index.tenant != text.index.tenant {
             return Err(HybridSearchPlanError::TenantMismatch {
-                vector: Box::new(vector.index.tenant),
-                text: Box::new(text.index.tenant),
+                vector: HybridTenantScope::from(&vector.index.tenant),
+                text: HybridTenantScope::from(&text.index.tenant),
             });
         }
         let arms =
@@ -271,6 +274,46 @@ impl HybridSearchPlan {
 
     /// The arms in fusion order: vector, then text. Scores are summed in this
     /// order, so equal inputs give bit-identical scores.
+    ///
+    /// ```
+    /// use helix_ast::expr::{Expr, StreamBound};
+    /// use helix_ast::hybrid::{HybridTextArm, HybridVectorArm, RrfK};
+    /// use helix_planner::catalog::{
+    ///     ElementKind, IndexCatalogSnapshot, SearchIndexKey, SearchIndexKind, SearchIndexScope,
+    /// };
+    /// use helix_planner::{ir, planning};
+    ///
+    /// let key = |property| SearchIndexKey::try_new(ElementKind::Node, "Doc", property).unwrap();
+    /// let indexes = IndexCatalogSnapshot::default()
+    ///     .with_vector(key("embedding"), SearchIndexScope::Unscoped)
+    ///     .with_text(key("body"), SearchIndexScope::Unscoped);
+    /// let vector = HybridVectorArm::new("embedding", vec![1.0, 0.0], 5);
+    /// let text = HybridTextArm::with("body", "graph", Expr::param("k"));
+    /// let plan = |limit: StreamBound| {
+    ///     planning::search::node_hybrid_search(
+    ///         &indexes,
+    ///         planning::search::HybridSearchAst {
+    ///             label: "Doc",
+    ///             tenant_value: None,
+    ///             vector: &vector,
+    ///             text: &text,
+    ///             rrf_k: RrfK::DEFAULT,
+    ///             limit: &limit,
+    ///         },
+    ///     )
+    ///     .unwrap()
+    /// };
+    ///
+    /// let plan = plan(StreamBound::Literal(10));
+    /// let [vector, text] = plan.arms();
+    /// assert_eq!(
+    ///     (vector.kind(), text.kind()),
+    ///     (SearchIndexKind::Vector, SearchIndexKind::Text)
+    /// );
+    /// assert!(matches!(text.k(), ir::SearchLimitPlan::Expr(_)));
+    /// // An expression `k` may rank up to 800 rows.
+    /// assert_eq!((vector.result_ceiling(), text.result_ceiling()), (5, 800));
+    /// ```
     pub fn arms(&self) -> [RankArmRef<'_>; 2] {
         [
             RankArmRef::Vector(&self.vector),
@@ -318,6 +361,41 @@ impl HybridSearchPlan {
     /// Cost-only row estimate: `min(limit, k_vector + k_text)`, counting
     /// [`ir::MAX_SEARCH_RESULT_COUNT`] for an expression `k` and twice that for
     /// an expression `limit`. Never a cardinality bound.
+    ///
+    /// ```
+    /// # use helix_ast::expr::{Expr, StreamBound};
+    /// # use helix_ast::hybrid::{HybridTextArm, HybridVectorArm, RrfK};
+    /// # use helix_planner::catalog::{
+    /// #     ElementKind, IndexCatalogSnapshot, SearchIndexKey, SearchIndexScope,
+    /// # };
+    /// # use helix_planner::planning;
+    /// #
+    /// # let key = |property| SearchIndexKey::try_new(ElementKind::Node, "Doc", property).unwrap();
+    /// # let indexes = IndexCatalogSnapshot::default()
+    /// #     .with_vector(key("embedding"), SearchIndexScope::Unscoped)
+    /// #     .with_text(key("body"), SearchIndexScope::Unscoped);
+    /// # let vector = HybridVectorArm::new("embedding", vec![1.0, 0.0], 5);
+    /// # let text = HybridTextArm::with("body", "graph", Expr::param("k"));
+    /// # let plan = |limit: StreamBound| {
+    /// #     planning::search::node_hybrid_search(
+    /// #         &indexes,
+    /// #         planning::search::HybridSearchAst {
+    /// #             label: "Doc",
+    /// #             tenant_value: None,
+    /// #             vector: &vector,
+    /// #             text: &text,
+    /// #             rrf_k: RrfK::DEFAULT,
+    /// #             limit: &limit,
+    /// #         },
+    /// #     )
+    /// #     .unwrap()
+    /// # };
+    /// // The vector arm ranks 5 rows, the text arm's expression `k` up to 800.
+    /// assert_eq!(plan(StreamBound::Literal(10)).estimated_rows(), 10);
+    /// assert_eq!(plan(StreamBound::Expr(Expr::param("limit"))).estimated_rows(), 805);
+    /// // Only literal bounds give a hard bound.
+    /// assert_eq!(plan(StreamBound::Literal(10)).hard_upper_bound(), None);
+    /// ```
     pub fn estimated_rows(&self) -> usize {
         let limit = match &self.limit {
             ir::SearchLimitPlan::Literal(limit) => limit.get(),
@@ -387,7 +465,7 @@ impl RestrictedHybridSearchPlan {
 }
 
 /// Invalid hybrid search plan.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HybridSearchPlanError {
     /// A literal arm `k` is above [`ir::MAX_SEARCH_RESULT_COUNT`].
     ArmCountExceeded {
@@ -412,20 +490,65 @@ pub enum HybridSearchPlanError {
         expected: ir::SearchLimitExpected,
     },
     /// The arms' indexes are scoped by different tenant properties, or only
-    /// one is scoped, or they bind different tenant values. The plans are
-    /// boxed to keep `PlannerError`, and every error that wraps it, small.
+    /// one is scoped, or they bind different tenant values.
     TenantMismatch {
-        /// The vector arm's tenant plan.
-        vector: Box<ir::SearchTenantPlan>,
-        /// The text arm's tenant plan.
-        text: Box<ir::SearchTenantPlan>,
+        /// The vector arm's tenant scope.
+        vector: HybridTenantScope,
+        /// The text arm's tenant scope.
+        text: HybridTenantScope,
     },
 }
 
-// `PlannerError` is `Eq`. The only payload without `Eq` is a literal tenant
-// value inside `TenantMismatch`; a NaN tenant value only makes two equal
-// errors compare unequal, which no caller relies on.
-impl Eq for HybridSearchPlanError {}
+/// One arm's tenant scope as [`HybridSearchPlanError::TenantMismatch`]
+/// reports it: the index's tenant property and whether a tenant value is
+/// bound, never the value itself, so client errors never echo a tenant.
+///
+/// ```
+/// use helix_ast::value::PropertyValue;
+/// use helix_planner::ir::{
+///     HybridTenantScope, NonEmptyString, PropertyInputPlan, SearchTenantPlan,
+///     SearchTenantValuePlan,
+/// };
+///
+/// let tenant = SearchTenantPlan::ScopedValue {
+///     property: NonEmptyString::new("org").unwrap(),
+///     value: SearchTenantValuePlan::new(PropertyInputPlan::Value(PropertyValue::from("acme")))
+///         .unwrap(),
+/// };
+/// assert_eq!(
+///     HybridTenantScope::from(&tenant),
+///     HybridTenantScope::ScopedValue { property: NonEmptyString::new("org").unwrap() }
+/// );
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HybridTenantScope {
+    /// The index is not tenant-scoped.
+    Unscoped,
+    /// The index is scoped by `property`, and no tenant value is bound.
+    Scoped {
+        /// Tenant property of the index.
+        property: ir::NonEmptyString,
+    },
+    /// The index is scoped by `property`, and a tenant value is bound.
+    ScopedValue {
+        /// Tenant property of the index.
+        property: ir::NonEmptyString,
+    },
+}
+
+impl From<&ir::SearchTenantPlan> for HybridTenantScope {
+    fn from(tenant: &ir::SearchTenantPlan) -> Self {
+        match tenant {
+            ir::SearchTenantPlan::Unscoped => Self::Unscoped,
+            ir::SearchTenantPlan::Scoped { property } => Self::Scoped {
+                property: property.clone(),
+            },
+            ir::SearchTenantPlan::ScopedValue { property, .. } => Self::ScopedValue {
+                property: property.clone(),
+            },
+        }
+    }
+}
 
 impl std::fmt::Display for HybridSearchPlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -444,21 +567,29 @@ impl std::fmt::Display for HybridSearchPlanError {
                 write!(f, "hybrid search limit must be {expected}")
             }
             Self::TenantMismatch { vector, text } => {
-                let scope = |tenant: &ir::SearchTenantPlan| match tenant {
-                    ir::SearchTenantPlan::Unscoped => "not tenant-scoped".to_owned(),
-                    ir::SearchTenantPlan::Scoped { property } => {
+                let scope = |tenant: &HybridTenantScope| match tenant {
+                    HybridTenantScope::Unscoped => "not tenant-scoped".to_owned(),
+                    HybridTenantScope::Scoped { property } => {
                         format!("scoped by `{property}` without a tenant value")
                     }
-                    ir::SearchTenantPlan::ScopedValue { property, value } => {
-                        format!("scoped by `{property}` with tenant value {:?}", value.value())
+                    HybridTenantScope::ScopedValue { property } => {
+                        format!("scoped by `{property}` with a tenant value")
                     }
                 };
-                write!(
-                    f,
-                    "hybrid search arms must share one tenant scope: the vector index is {}, the text index is {}",
-                    scope(vector),
-                    scope(text)
-                )
+                // Equal scopes differ only in the tenant values they bind.
+                match vector == text {
+                    true => write!(
+                        f,
+                        "hybrid search arms must share one tenant scope: both indexes are {}, but the arms bind different tenant values",
+                        scope(vector)
+                    ),
+                    false => write!(
+                        f,
+                        "hybrid search arms must share one tenant scope: the vector index is {}, the text index is {}",
+                        scope(vector),
+                        scope(text)
+                    ),
+                }
             }
         }
     }
@@ -673,8 +804,8 @@ mod tests {
                     count(1),
                 ),
                 Err(HybridSearchPlanError::TenantMismatch {
-                    vector: Box::new(vector_tenant),
-                    text: Box::new(text_tenant),
+                    vector: HybridTenantScope::from(&vector_tenant),
+                    text: HybridTenantScope::from(&text_tenant),
                 })
             );
         }
@@ -828,29 +959,54 @@ mod tests {
             ),
             (
                 HybridSearchPlanError::TenantMismatch {
-                    vector: Box::new(ir::SearchTenantPlan::Unscoped),
-                    text: Box::new(ir::SearchTenantPlan::Scoped {
+                    vector: HybridTenantScope::Unscoped,
+                    text: HybridTenantScope::Scoped {
                         property: name("org"),
-                    }),
+                    },
                 },
                 "hybrid search arms must share one tenant scope: the vector index is not tenant-scoped, the text index is scoped by `org` without a tenant value",
+            ),
+            (
+                HybridSearchPlanError::TenantMismatch {
+                    vector: HybridTenantScope::ScopedValue {
+                        property: name("org"),
+                    },
+                    text: HybridTenantScope::ScopedValue {
+                        property: name("tenant"),
+                    },
+                },
+                "hybrid search arms must share one tenant scope: the vector index is scoped by `org` with a tenant value, the text index is scoped by `tenant` with a tenant value",
+            ),
+            (
+                HybridSearchPlanError::TenantMismatch {
+                    vector: HybridTenantScope::from(&tenant_value("acme")),
+                    text: HybridTenantScope::from(&tenant_value("globex")),
+                },
+                "hybrid search arms must share one tenant scope: both indexes are scoped by `org` with a tenant value, but the arms bind different tenant values",
             ),
         ];
         for (error, message) in cases {
             assert_eq!(error.to_string(), message);
         }
-        let value = HybridSearchPlanError::TenantMismatch {
-            vector: Box::new(tenant_value("acme")),
-            text: Box::new(tenant_value("globex")),
-        }
-        .to_string();
-        assert!(
-            value.contains("scoped by `org` with tenant value"),
-            "{value}"
+    }
+
+    #[test]
+    fn tenant_scopes_drop_the_tenant_value() {
+        assert_eq!(
+            HybridTenantScope::from(&ir::SearchTenantPlan::Unscoped),
+            HybridTenantScope::Unscoped
         );
-        assert!(
-            value.contains("acme") && value.contains("globex"),
-            "{value}"
+        assert_eq!(
+            HybridTenantScope::from(&ir::SearchTenantPlan::Scoped {
+                property: name("org"),
+            }),
+            HybridTenantScope::Scoped {
+                property: name("org"),
+            }
+        );
+        assert_eq!(
+            HybridTenantScope::from(&tenant_value("acme")),
+            HybridTenantScope::from(&tenant_value("globex"))
         );
     }
 }

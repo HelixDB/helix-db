@@ -793,6 +793,14 @@ async fn strong_hybrid_searches_fail_with_the_backpressure_of_the_arm_past_its_b
         .expect("strong reads overlay queued writes");
     let expected = hybrid_ids(&queued);
     assert_eq!(expected.len(), 3, "{queued}");
+    // Both arms overlay the queue: every queued vector, and both queued
+    // `graph` bodies.
+    assert_eq!(
+        queued["vector"].as_array().map(Vec::len),
+        Some(3),
+        "{queued}"
+    );
+    assert_eq!(queued["text"].as_array().map(Vec::len), Some(2), "{queued}");
     db.close().await.expect("fixture closes");
 
     let one_byte = nonzero(1);
@@ -837,8 +845,8 @@ async fn strong_hybrid_searches_fail_with_the_backpressure_of_the_arm_past_its_b
             .expect_err("still past the bound");
         assert_eq!(error.classify(), QueryFailureClass::Backpressure, "{shape}");
 
-        // The write's own document has no body and so charges neither bound:
-        // only the committed queue fails it.
+        // A write's own changes never count toward either bound; only the
+        // committed queue fails it.
         let error = db
             .query(QueryRequest::write(
                 batch::write_batch()

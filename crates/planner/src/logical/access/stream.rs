@@ -58,13 +58,42 @@ impl AccessStream {
     /// cursor.
     ///
     /// ```
+    /// use helix_ast::expr::StreamBound;
+    /// use helix_ast::hybrid::{HybridTextArm, HybridVectorArm, RrfK};
+    /// use helix_planner::catalog::{
+    ///     ElementKind, IndexCatalogSnapshot, SearchIndexKey, SearchIndexScope,
+    /// };
     /// use helix_planner::ir::{NodeAccessPlan, NodeAccessSourcePlan};
     /// use helix_planner::logical::{AccessPath, AccessStream, NodeAccessPath};
+    /// use helix_planner::planning;
     ///
-    /// let source = NodeAccessSourcePlan::new(NodeAccessPlan::AllScan).unwrap();
-    /// let stream = AccessStream::Path(AccessPath::Node(NodeAccessPath::new(source)));
+    /// let key = |property| SearchIndexKey::try_new(ElementKind::Node, "Doc", property).unwrap();
+    /// let indexes = IndexCatalogSnapshot::default()
+    ///     .with_vector(key("embedding"), SearchIndexScope::Unscoped)
+    ///     .with_text(key("body"), SearchIndexScope::Unscoped);
+    /// let hybrid = planning::search::node_hybrid_search(
+    ///     &indexes,
+    ///     planning::search::HybridSearchAst {
+    ///         label: "Doc",
+    ///         tenant_value: None,
+    ///         vector: &HybridVectorArm::new("embedding", vec![1.0, 0.0], 5),
+    ///         text: &HybridTextArm::new("body", "graph", 5),
+    ///         rrf_k: RrfK::DEFAULT,
+    ///         limit: &StreamBound::Literal(5),
+    ///     },
+    /// )
+    /// .unwrap();
+    /// let path = |plan| {
+    ///     AccessPath::Node(NodeAccessPath::new(NodeAccessSourcePlan::new(plan).unwrap()))
+    /// };
     ///
-    /// assert!(!stream.reads_hybrid_search());
+    /// let scan = AccessStream::Path(path(NodeAccessPlan::AllScan));
+    /// let fused = AccessStream::Path(path(NodeAccessPlan::HybridSearch {
+    ///     plan: Box::new(hybrid),
+    /// }));
+    ///
+    /// assert!(!scan.reads_hybrid_search());
+    /// assert!(fused.reads_hybrid_search());
     /// ```
     pub fn reads_hybrid_search(&self) -> bool {
         self.access().reads_hybrid_search()

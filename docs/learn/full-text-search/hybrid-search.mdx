@@ -207,7 +207,7 @@ on the same label, both searches rank records of that label:
   ordered by score, then ID. These orders give the ranks that rank-based fusion uses.
 - The application computes embeddings; HelixDB stores and indexes the vectors.
 - A native hybrid search step runs one vector search and one BM25 search and fuses
-  them with RRF (`k` 60 by default) in the same request. Each hit carries its fused
+  them with RRF (`rrf_k` 60 by default) in the same request. Each hit carries its fused
   score, plus the vector distance and BM25 score from the searches that found it.
   Weighted blending, reranking, and fusing more than two lists stay in the application.
 

@@ -21,7 +21,8 @@ fn node_access_distinct_is_noop(source: &ir::NodeAccessSourcePlan) -> bool {
 /// label scan reads the label's bitmap. An equality lookup, unique or not,
 /// resolves its literals, parameter or authoritative null scan to a node ID
 /// bitmap. A range index holds at most one entry per node, because it rejects
-/// array values, so a range scan meets each node at most once. Access
+/// array values, so a range scan meets each node at most once. A hybrid
+/// search fuses its arms by ID, so it yields each node once. Access
 /// intersections combine ID sets, so one duplicate-free input bounds every
 /// node to one row. Parameter and variable sources may repeat IDs and keep
 /// their distinct, like any other source whose hard bound exceeds one row.
@@ -32,7 +33,8 @@ fn node_source_is_duplicate_free(source: &ir::NodeAccessPlan) -> bool {
         | ir::NodeAccessPlan::AllScan
         | ir::NodeAccessPlan::LabelScan { .. }
         | ir::NodeAccessPlan::EqualityIndex { .. }
-        | ir::NodeAccessPlan::RangeIndex { .. } => true,
+        | ir::NodeAccessPlan::RangeIndex { .. }
+        | ir::NodeAccessPlan::HybridSearch { .. } => true,
         ir::NodeAccessPlan::Intersect(plans) => plans
             .iter()
             .any(|plan| node_source_is_duplicate_free(plan.as_ref())),
@@ -40,7 +42,6 @@ fn node_source_is_duplicate_free(source: &ir::NodeAccessPlan) -> bool {
         | ir::NodeAccessPlan::FromVar { .. }
         | ir::NodeAccessPlan::VectorSearch { .. }
         | ir::NodeAccessPlan::TextSearch { .. }
-        | ir::NodeAccessPlan::HybridSearch { .. }
         | ir::NodeAccessPlan::Union(_)
         | ir::NodeAccessPlan::ScanThenFilter { .. }
         | ir::NodeAccessPlan::SubstringFilter(_)
@@ -54,8 +55,8 @@ fn edge_access_distinct_is_noop(source: &ir::EdgeAccessSourcePlan) -> bool {
 }
 
 /// The edge counterpart of [`node_source_is_duplicate_free`]: point IDs,
-/// scans, equality and range lookups, and any intersection with one yield
-/// each edge at most once.
+/// scans, equality and range lookups, hybrid searches, and any intersection
+/// with one yield each edge at most once.
 fn edge_source_is_duplicate_free(source: &ir::EdgeAccessPlan) -> bool {
     match source {
         ir::EdgeAccessPlan::Empty
@@ -63,7 +64,8 @@ fn edge_source_is_duplicate_free(source: &ir::EdgeAccessPlan) -> bool {
         | ir::EdgeAccessPlan::AllScan
         | ir::EdgeAccessPlan::LabelScan { .. }
         | ir::EdgeAccessPlan::EqualityIndex { .. }
-        | ir::EdgeAccessPlan::RangeIndex { .. } => true,
+        | ir::EdgeAccessPlan::RangeIndex { .. }
+        | ir::EdgeAccessPlan::HybridSearch { .. } => true,
         ir::EdgeAccessPlan::Intersect(plans) => plans
             .iter()
             .any(|plan| edge_source_is_duplicate_free(plan.as_ref())),
@@ -71,7 +73,6 @@ fn edge_source_is_duplicate_free(source: &ir::EdgeAccessPlan) -> bool {
         | ir::EdgeAccessPlan::FromVar { .. }
         | ir::EdgeAccessPlan::VectorSearch { .. }
         | ir::EdgeAccessPlan::TextSearch { .. }
-        | ir::EdgeAccessPlan::HybridSearch { .. }
         | ir::EdgeAccessPlan::Union(_)
         | ir::EdgeAccessPlan::ScanThenFilter { .. }
         | ir::EdgeAccessPlan::SubstringFilter(_)
@@ -158,5 +159,29 @@ mod tests {
                 "{plan:?}"
             );
         }
+    }
+
+    /// Fusion keys rows by ID, so a hybrid search source needs no distinct
+    /// even when it may return many rows.
+    #[test]
+    fn hybrid_search_sources_are_duplicate_free() {
+        let count =
+            |value| ir::SearchLimitPlan::Literal(std::num::NonZeroUsize::new(value).unwrap());
+        let plan = || {
+            Box::new(ir::HybridSearchPlan::doc_for_tests(
+                count(5),
+                count(5),
+                count(10),
+            ))
+        };
+        let node = logical::AccessDistinct::new(logical::AccessPath::Node(
+            logical::NodeAccessPath::new(ir::NodeAccessSourcePlan::from_unfiltered(
+                ir::NodeAccessPlan::HybridSearch { plan: plan() },
+            )),
+        ));
+        assert!(access_distinct_is_noop(&node));
+        assert!(access_distinct_is_noop(&edge_distinct(
+            ir::EdgeAccessPlan::HybridSearch { plan: plan() }
+        )));
     }
 }

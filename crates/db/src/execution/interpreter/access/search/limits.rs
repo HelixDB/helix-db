@@ -32,7 +32,7 @@ impl<'db> ExecutionContext<'db> {
         limit: SearchReadLimit<'_>,
     ) -> Result<usize> {
         Ok(limited_search_k(
-            self.search_limit(limit.search_limit).await?,
+            self.search_limit(limit.search_limit).await?.get(),
             limit.access_limit,
         ))
     }
@@ -58,7 +58,7 @@ impl<'db> ExecutionContext<'db> {
         limit: SearchReadLimit<'_>,
     ) -> Result<usize> {
         Ok(access_limited_k(
-            self.search_limit(limit.search_limit).await?,
+            self.search_limit(limit.search_limit).await?.get(),
             limit.access_limit,
         ))
     }
@@ -95,9 +95,9 @@ impl<'db> ExecutionContext<'db> {
 /// index definition happens to configure an `access_limit`. For vector
 /// search this drives the HNSW beam width (`ef = k.max(100)`) directly,
 /// letting an unauthenticated caller force a full frontier expansion over
-/// the entire index with a single large `k`. Mirrors the value the
-/// restricted vector-search path already enforces unconditionally via
-/// `MAX_RESTRICTED_RESULT_COUNT` in `crate::search::vector::hnsw::restricted`.
+/// the entire index with a single large `k`. It is the planner's shared
+/// [`ir::MAX_SEARCH_RESULT_COUNT`], which the restricted vector-search path
+/// (`MAX_RESTRICTED_RESULT_COUNT`) and hybrid search arms also enforce.
 const DEFAULT_MAX_SEARCH_RESULT_COUNT: usize = ir::MAX_SEARCH_RESULT_COUNT;
 
 /// Most physical results superseded by committed but unpublished work that

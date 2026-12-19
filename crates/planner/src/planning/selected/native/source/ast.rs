@@ -5,6 +5,8 @@ use helix_ast::graph::{EdgeRef, NodeRef};
 use helix_ast::traversal::AstNode;
 use helix_ast::value::PropertyInput;
 
+use crate::planning::search;
+
 /// AST source shape that can start a native access stream.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::planning::selected::native) enum NativeSourceAst<'a> {
@@ -49,9 +51,9 @@ pub(in crate::planning::selected::native) enum NativeSourceAst<'a> {
         k: &'a StreamBound,
     },
     /// Node hybrid-search source.
-    NodeHybridSearch(crate::planning::search::HybridSearchAst<'a>),
+    NodeHybridSearch(search::HybridSearchAst<'a>),
     /// Edge hybrid-search source.
-    EdgeHybridSearch(crate::planning::search::HybridSearchAst<'a>),
+    EdgeHybridSearch(search::HybridSearchAst<'a>),
 }
 
 /// Native source AST recognition result.
@@ -136,16 +138,14 @@ impl<'a> NativeSourceAst<'a> {
                 text,
                 rrf_k,
                 limit,
-            } => NativeSourceAstMatch::Source(Self::NodeHybridSearch(
-                crate::planning::search::HybridSearchAst {
-                    label,
-                    tenant_value: tenant_value.as_ref(),
-                    vector,
-                    text,
-                    rrf_k: *rrf_k,
-                    limit,
-                },
-            )),
+            } => NativeSourceAstMatch::Source(Self::NodeHybridSearch(search::HybridSearchAst {
+                label,
+                tenant_value: tenant_value.as_ref(),
+                vector,
+                text,
+                rrf_k: *rrf_k,
+                limit,
+            })),
             AstNode::HybridSearchEdges {
                 label,
                 tenant_value,
@@ -153,16 +153,14 @@ impl<'a> NativeSourceAst<'a> {
                 text,
                 rrf_k,
                 limit,
-            } => NativeSourceAstMatch::Source(Self::EdgeHybridSearch(
-                crate::planning::search::HybridSearchAst {
-                    label,
-                    tenant_value: tenant_value.as_ref(),
-                    vector,
-                    text,
-                    rrf_k: *rrf_k,
-                    limit,
-                },
-            )),
+            } => NativeSourceAstMatch::Source(Self::EdgeHybridSearch(search::HybridSearchAst {
+                label,
+                tenant_value: tenant_value.as_ref(),
+                vector,
+                text,
+                rrf_k: *rrf_k,
+                limit,
+            })),
             _ => NativeSourceAstMatch::NotSource,
         }
     }

@@ -17,8 +17,8 @@ pub use equality::{
     MAX_INDEXED_EQUALITY_BYTES,
 };
 pub use hybrid_search::{
-    HybridSearchPlan, HybridSearchPlanError, HybridTextArmPlan, HybridVectorArmPlan, RankArmRef,
-    RestrictedHybridSearchPlan, RRF_SCORE_PROPERTY,
+    HybridSearchPlan, HybridSearchPlanError, HybridTenantScope, HybridTextArmPlan,
+    HybridVectorArmPlan, RankArmRef, RestrictedHybridSearchPlan, RRF_SCORE_PROPERTY,
 };
 pub use range::{
     BoundInclusivity, IndexBetweenRange, IndexBound, IndexRange, RangeIndexF32, RangeIndexF64,

@@ -49,12 +49,14 @@ impl<'db> ExecutionContext<'db> {
         }
     }
 
+    /// A search count: a literal as written, or an expression evaluated
+    /// once, which must be a positive `i64`.
     pub(in crate::execution::interpreter::access) async fn search_limit(
         &self,
         limit: &ir::SearchLimitPlan,
-    ) -> Result<usize> {
+    ) -> Result<std::num::NonZeroUsize> {
         match limit {
-            ir::SearchLimitPlan::Literal(limit) => Ok(limit.get()),
+            ir::SearchLimitPlan::Literal(limit) => Ok(*limit),
             ir::SearchLimitPlan::Expr(expr) => {
                 let value = self
                     .eval_expr_plan(&search_eval_row(), expr.expression_plan())
@@ -68,7 +70,6 @@ impl<'db> ExecutionContext<'db> {
                 usize::try_from(value)
                     .ok()
                     .and_then(std::num::NonZeroUsize::new)
-                    .map(|value| value.get())
                     .ok_or_else(|| {
                         HelixDbError::Query(format!(
                             "search limit expression returned non-positive value {value}"
@@ -229,7 +230,7 @@ mod tests {
 
         let limit =
             ir::SearchLimitPlan::Expr(ir::SearchLimitExprPlan::new(Expr::param("limit")).unwrap());
-        assert_eq!(context.search_limit(&limit).await.unwrap(), 7);
+        assert_eq!(context.search_limit(&limit).await.unwrap().get(), 7);
 
         let text_number = ir::TextQueryInputPlan::Expr(
             ir::SearchQueryExprPlan::new(Expr::param("text_number")).unwrap(),

@@ -712,80 +712,95 @@ async fn hybrid_counts_fail_with_the_search_result_count_codes() {
     db.close().await.expect("hybrid fixture closes");
 }
 
-/// Arms fail planning like their single searches: a missing index, a query
-/// of the wrong kind, or a tenant the indexes cannot take. Arms whose indexes
-/// are scoped differently cannot be fused.
+/// Arms fail planning like their single searches, in the source and the
+/// prefiltered form: a missing index, a query of the wrong kind, or a tenant
+/// the indexes cannot take. Arms whose indexes are scoped differently cannot
+/// be fused.
 #[tokio::test]
 async fn hybrid_arms_fail_planning_with_their_index_and_tenant_codes() {
     let db = open_seeded("hybrid-arm-errors", None).await;
     create_indexes(&db, "Mixed", "MIXED", Some("org"), Some("tenant")).await;
     create_indexes(&db, "Scoped", "SCOPED", Some("tenant"), Some("tenant")).await;
     create_indexes(&db, "Half", "HALF", Some("tenant"), None).await;
-    let search = |label: &str, vector: HybridVectorArm, text: HybridTextArm, tenant| {
-        traversal::g().hybrid_search_nodes(label, vector, text, 5, RrfK::DEFAULT, tenant)
-    };
-    let vector = || HybridVectorArm::new("embedding", QUERY_VECTOR.to_vec(), 5);
-    let text = || HybridTextArm::new("body", QUERY_TEXT, 5);
-    let acme = || Some(PropertyInput::from("acme"));
-    for (shape, hits, code) in [
-        (
-            "missing vector index",
-            search(
-                "Doc",
-                HybridVectorArm::new("missing", QUERY_VECTOR.to_vec(), 5),
-                text(),
-                None,
+    for scope in [None, Some([0, 1, 2])] {
+        // The source form, then the prefiltered form over `scope`.
+        let search = |label: &str, vector: HybridVectorArm, text: HybridTextArm, tenant| match scope
+        {
+            None => {
+                traversal::g().hybrid_search_nodes(label, vector, text, 5, RrfK::DEFAULT, tenant)
+            }
+            Some(scope) => traversal::g().n(NodeRef::ids(scope)).hybrid_search(
+                label,
+                vector,
+                text,
+                5,
+                RrfK::DEFAULT,
+                tenant,
             ),
-            QueryErrorCode::IndexNotFound,
-        ),
-        (
-            "missing text index",
-            search(
-                "Doc",
-                vector(),
-                HybridTextArm::new("missing", QUERY_TEXT, 5),
-                None,
+        };
+        let vector = || HybridVectorArm::new("embedding", QUERY_VECTOR.to_vec(), 5);
+        let text = || HybridTextArm::new("body", QUERY_TEXT, 5);
+        let acme = || Some(PropertyInput::from("acme"));
+        for (shape, hits, code) in [
+            (
+                "missing vector index",
+                search(
+                    "Doc",
+                    HybridVectorArm::new("missing", QUERY_VECTOR.to_vec(), 5),
+                    text(),
+                    None,
+                ),
+                QueryErrorCode::IndexNotFound,
             ),
-            QueryErrorCode::IndexNotFound,
-        ),
-        (
-            "numeric query text",
-            search(
-                "Doc",
-                vector(),
-                HybridTextArm::with("body", PropertyInput::from(7_i64), 5),
-                None,
+            (
+                "missing text index",
+                search(
+                    "Doc",
+                    vector(),
+                    HybridTextArm::new("missing", QUERY_TEXT, 5),
+                    None,
+                ),
+                QueryErrorCode::IndexNotFound,
             ),
-            QueryErrorCode::InvalidSearchInput,
-        ),
-        (
-            "tenant on unscoped indexes",
-            search("Doc", vector(), text(), acme()),
-            QueryErrorCode::InvalidSearchTenant,
-        ),
-        (
-            "indexes scoped by different properties",
-            search("Mixed", vector(), text(), acme()),
-            QueryErrorCode::InvalidSearchTenant,
-        ),
-        (
-            "a scoped and an unscoped index",
-            search("Half", vector(), text(), None),
-            QueryErrorCode::InvalidSearchTenant,
-        ),
-        (
-            "null tenant",
-            search(
-                "Scoped",
-                vector(),
-                text(),
-                Some(PropertyInput::Value(PropertyValue::Null)),
+            (
+                "numeric query text",
+                search(
+                    "Doc",
+                    vector(),
+                    HybridTextArm::with("body", PropertyInput::from(7_i64), 5),
+                    None,
+                ),
+                QueryErrorCode::InvalidSearchInput,
             ),
-            QueryErrorCode::InvalidSearchTenantValue,
-        ),
-    ] {
-        let error = read_all(&db, [("hits", hits)], &[]).await.expect_err(shape);
-        assert_eq!(error.error_code(), code, "{shape}: {error}");
+            (
+                "tenant on unscoped indexes",
+                search("Doc", vector(), text(), acme()),
+                QueryErrorCode::InvalidSearchTenant,
+            ),
+            (
+                "indexes scoped by different properties",
+                search("Mixed", vector(), text(), acme()),
+                QueryErrorCode::InvalidSearchTenant,
+            ),
+            (
+                "a scoped and an unscoped index",
+                search("Half", vector(), text(), None),
+                QueryErrorCode::InvalidSearchTenant,
+            ),
+            (
+                "null tenant",
+                search(
+                    "Scoped",
+                    vector(),
+                    text(),
+                    Some(PropertyInput::Value(PropertyValue::Null)),
+                ),
+                QueryErrorCode::InvalidSearchTenantValue,
+            ),
+        ] {
+            let error = read_all(&db, [("hits", hits)], &[]).await.expect_err(shape);
+            assert_eq!(error.error_code(), code, "{scope:?} {shape}: {error}");
+        }
     }
     db.close().await.expect("hybrid fixture closes");
 }
@@ -840,6 +855,24 @@ async fn ddl_tenant_indexes_partition_both_arms() {
         assert_eq!(
             assert_fuses(&db, empty, &[], (60, 10)).await,
             serde_json::json!([])
+        );
+    }
+
+    // Without a tenant value both arms fail when they run, and the vector
+    // arm's error is returned.
+    for [hybrid, ..] in [
+        doc_searches([5, 5, 10], 60, None),
+        doc_within(&[0, 1, 2, 3, 4], [5, 5, 10], None),
+    ] {
+        let error = read_all(&db, [("hits", hybrid)], &[])
+            .await
+            .expect_err("partitioned indexes need a tenant value");
+        assert_eq!(error.error_code(), QueryErrorCode::InvalidQuery, "{error}");
+        assert!(
+            error.to_string().contains(
+                "vector search for Doc:embedding requires tenant value for partition property 'tenant'"
+            ),
+            "{error}"
         );
     }
     db.close().await.expect("hybrid fixture closes");

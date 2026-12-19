@@ -579,8 +579,8 @@ mod tests {
             ),
             (
                 PlannerError::InvalidHybridSearch(HybridSearchPlanError::TenantMismatch {
-                    vector: Box::new(crate::ir::SearchTenantPlan::Unscoped),
-                    text: Box::new(crate::ir::SearchTenantPlan::Scoped { property: name() }),
+                    vector: crate::ir::HybridTenantScope::Unscoped,
+                    text: crate::ir::HybridTenantScope::Scoped { property: name() },
                 }),
                 Code::InvalidSearchTenant,
             ),

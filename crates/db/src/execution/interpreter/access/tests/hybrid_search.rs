@@ -537,8 +537,8 @@ async fn downstream_steps_read_the_best_fused_rows() {
 }
 
 /// An arm that finds nothing leaves the other arm's ranking; with both empty
-/// the source is empty. A query that tokenizes to no term behaves like the
-/// text search it names.
+/// the step is empty. A query that tokenizes to no term behaves like the
+/// text search it names. Both forms behave alike.
 #[tokio::test]
 async fn empty_arms_leave_the_other_arm_ranking() {
     let empty = open(
@@ -577,22 +577,31 @@ async fn empty_arms_leave_the_other_arm_ranking() {
     )
     .await;
 
-    for consistency in CONSISTENCIES {
+    for (form, consistency) in FORMS
+        .into_iter()
+        .flat_map(|form| CONSISTENCIES.map(|consistency| (form, consistency)))
+    {
         let fused = assert_fuses_its_arms(
             &unembedded,
-            doc_searches(QUERY_TEXT, [3, 3, 6], 60, None),
+            doc_form(form, QUERY_TEXT, [3, 3, 6]),
             consistency,
             &[],
             (60, 6),
         )
         .await;
-        assert_eq!(fused.len(), 3, "the text arm's hits: {fused:?}");
-        assert!(fused.iter().all(|hit| hit.2.is_none()), "{fused:?}");
-        assert!(fused.iter().all(|hit| hit.3.is_some()), "{fused:?}");
+        assert_eq!(fused.len(), 3, "{form:?}: the text arm's hits: {fused:?}");
+        assert!(
+            fused.iter().all(|hit| hit.2.is_none()),
+            "{form:?}: {fused:?}"
+        );
+        assert!(
+            fused.iter().all(|hit| hit.3.is_some()),
+            "{form:?}: {fused:?}"
+        );
 
         assert!(assert_fuses_its_arms(
             &empty,
-            doc_searches(QUERY_TEXT, [3, 3, 6], 60, None),
+            doc_form(form, QUERY_TEXT, [3, 3, 6]),
             consistency,
             &[],
             (60, 6)
@@ -602,14 +611,17 @@ async fn empty_arms_leave_the_other_arm_ranking() {
         for query_text in ["absent", "!!!"] {
             let fused = assert_fuses_its_arms(
                 &db,
-                doc_searches(query_text, [3, 3, 6], 60, None),
+                doc_form(form, query_text, [3, 3, 6]),
                 consistency,
                 &[],
                 (60, 6),
             )
             .await;
-            assert_eq!(fused.len(), 3, "{query_text}: {fused:?}");
-            assert!(fused.iter().all(|hit| hit.3.is_none()), "{query_text}");
+            assert_eq!(fused.len(), 3, "{form:?} {query_text}: {fused:?}");
+            assert!(
+                fused.iter().all(|hit| hit.3.is_none()),
+                "{form:?} {query_text}"
+            );
         }
     }
     empty.close().await.unwrap();
@@ -658,80 +670,13 @@ async fn deleted_documents_leave_both_arms_before_ranking() {
 }
 
 /// A strong read overlays queued inserts, text edits and deletes in both
-/// arms.
+/// arms of either form.
 #[tokio::test]
 async fn strong_reads_overlay_queued_writes_in_both_arms() {
-    let db = open(
-        "hybrid-strong-overlay",
-        config::IndexOperationQueueTuning::default(),
-        properties::ElementKind::Node,
-        None,
-    )
-    .await;
-    let ids = add_docs(&db, &mixed_docs(|_| "t0")).await;
-    publish(&db, QueueFamily::Vector).await;
-    publish(&db, QueueFamily::Text).await;
-    let [added] = add_docs(&db, &[doc("graph graph graph", Some([1.0, 0.0]), "t0")]).await[..]
-    else {
-        unreachable!("one doc");
-    };
-    write(
-        &db,
-        batch::write_batch()
-            .var_as("deleted", traversal::g().n(ids[0]).drop())
-            .var_as(
-                "edited",
-                traversal::g().n(ids[1]).set_property("body", "unrelated"),
-            ),
-    )
-    .await;
-
-    let fused = assert_fuses_its_arms(
-        &db,
-        doc_searches(QUERY_TEXT, [3, 3, 6], 60, None),
-        query::SearchConsistency::Strong,
-        &[],
-        (60, 6),
-    )
-    .await;
-    assert_eq!(
-        fused[0].0, added,
-        "the queued insert ranks first in both arms"
-    );
-    assert!(fused.iter().all(|hit| hit.0 != ids[0]));
-    let edited = fused
-        .iter()
-        .find(|hit| hit.0 == ids[1])
-        .expect("the edited doc keeps its vector");
-    assert_eq!(edited.3, None, "its new body no longer matches");
-    db.close().await.unwrap();
-}
-
-/// Past the suppression limit of either arm's queue, a strong hybrid read
-/// fails exactly as that arm's single search does, with retryable
-/// backpressure (the vector arm's error when both fail), and an eventual
-/// read answers.
-#[tokio::test]
-async fn either_arm_past_its_suppression_limit_fails_strong_reads() {
-    let mut failed = Vec::new();
-    for (shape, change) in [
-        (
-            "body",
-            Some(("body", value::PropertyInput::from("unrelated"))),
-        ),
-        (
-            "embedding",
-            Some((
-                "embedding",
-                value::PropertyInput::from(vec![100.0_f32, 0.0]),
-            )),
-        ),
-        ("delete", None),
-    ] {
+    for form in FORMS {
         let db = open(
-            &format!("hybrid-suppressed-{shape}"),
-            config::IndexOperationQueueTuning::default()
-                .with_max_suppressed_search_results_for_tests(1),
+            &format!("hybrid-strong-overlay-{form:?}"),
+            config::IndexOperationQueueTuning::default(),
             properties::ElementKind::Node,
             None,
         )
@@ -739,144 +684,224 @@ async fn either_arm_past_its_suppression_limit_fails_strong_reads() {
         let ids = add_docs(&db, &mixed_docs(|_| "t0")).await;
         publish(&db, QueueFamily::Vector).await;
         publish(&db, QueueFamily::Text).await;
-        let best = traversal::g().n(vec![ids[0], ids[1], ids[3], ids[4]]);
-        let changed = match change {
-            Some((property, value)) => write(
-                &db,
-                batch::write_batch().var_as("changed", best.set_property(property, value)),
-            ),
-            None => write(&db, batch::write_batch().var_as("changed", best.drop())),
+        let [added] = add_docs(&db, &[doc("graph graph graph", Some([1.0, 0.0]), "t0")]).await[..]
+        else {
+            unreachable!("one doc");
         };
-        changed.await;
-
-        let strong = query::SearchConsistency::Strong;
-        let [hybrid, vector, text] = doc_searches(QUERY_TEXT, [5, 5, 10], 60, None);
-        let hybrid = query_hits(&db, hybrid, strong, &[]).await;
-        let arm_error = [
-            query_hits(&db, vector, strong, &[]).await,
-            query_hits(&db, text, strong, &[]).await,
-        ]
-        .into_iter()
-        .find_map(Result::err);
-        match arm_error {
-            None => {
-                hybrid.unwrap();
-                assert_fuses_its_arms(
-                    &db,
-                    doc_searches(QUERY_TEXT, [5, 5, 10], 60, None),
-                    strong,
-                    &[],
-                    (60, 10),
-                )
-                .await;
-            }
-            Some(arm_error) => {
-                assert!(arm_error.is_index_backpressure(), "{shape}: {arm_error}");
-                let error = hybrid.expect_err("an arm past its suppression limit fails");
-                assert_eq!(error.to_string(), arm_error.to_string(), "{shape}");
-                failed.push(shape);
-            }
-        }
-        assert_fuses_its_arms(
+        write(
             &db,
-            doc_searches(QUERY_TEXT, [5, 5, 10], 60, None),
-            query::SearchConsistency::Eventual,
-            &[],
-            (60, 10),
+            batch::write_batch()
+                .var_as("deleted", traversal::g().n(ids[0]).drop())
+                .var_as(
+                    "edited",
+                    traversal::g().n(ids[1]).set_property("body", "unrelated"),
+                ),
         )
         .await;
+
+        let fused = assert_fuses_its_arms(
+            &db,
+            doc_form(form, QUERY_TEXT, [3, 3, 6]),
+            query::SearchConsistency::Strong,
+            &[],
+            (60, 6),
+        )
+        .await;
+        assert_eq!(
+            fused[0].0, added,
+            "{form:?}: the queued insert ranks first in both arms"
+        );
+        assert!(fused.iter().all(|hit| hit.0 != ids[0]), "{form:?}");
+        let edited = fused
+            .iter()
+            .find(|hit| hit.0 == ids[1])
+            .expect("the edited doc keeps its vector");
+        assert_eq!(edited.3, None, "{form:?}: its new body no longer matches");
         db.close().await.unwrap();
     }
-    // A strong text search re-ranks a queued body change rather than skip
-    // the published result, so only the moved embeddings and the deletes
-    // cross the limit.
-    assert_eq!(failed, ["embedding", "delete"]);
 }
 
-/// Past either arm's strong pending-byte limit, a strong hybrid read fails
-/// with that arm's retryable backpressure (the vector arm's when both trip,
-/// every time) and an eventual read answers.
+/// Past the suppression limit of either arm's queue, a strong hybrid read
+/// fails exactly as that arm's single search does, with retryable
+/// backpressure (the vector arm's error when both fail), and an eventual
+/// read answers. Prefiltered arms drop superseded candidates before their
+/// physical read, so they never skip past them and never cross the limit.
+#[tokio::test]
+async fn either_arm_past_its_suppression_limit_fails_strong_reads() {
+    for (form, expected) in [
+        (Form::Source, &["embedding", "delete"][..]),
+        (Form::Within, &[][..]),
+    ] {
+        let mut failed = Vec::new();
+        for (shape, change) in [
+            (
+                "body",
+                Some(("body", value::PropertyInput::from("unrelated"))),
+            ),
+            (
+                "embedding",
+                Some((
+                    "embedding",
+                    value::PropertyInput::from(vec![100.0_f32, 0.0]),
+                )),
+            ),
+            ("delete", None),
+        ] {
+            let db = open(
+                &format!("hybrid-suppressed-{form:?}-{shape}"),
+                config::IndexOperationQueueTuning::default()
+                    .with_max_suppressed_search_results_for_tests(1),
+                properties::ElementKind::Node,
+                None,
+            )
+            .await;
+            let ids = add_docs(&db, &mixed_docs(|_| "t0")).await;
+            publish(&db, QueueFamily::Vector).await;
+            publish(&db, QueueFamily::Text).await;
+            let best = traversal::g().n(vec![ids[0], ids[1], ids[3], ids[4]]);
+            let changed = match change {
+                Some((property, value)) => write(
+                    &db,
+                    batch::write_batch().var_as("changed", best.set_property(property, value)),
+                ),
+                None => write(&db, batch::write_batch().var_as("changed", best.drop())),
+            };
+            changed.await;
+
+            let strong = query::SearchConsistency::Strong;
+            let [hybrid, vector, text] = doc_form(form, QUERY_TEXT, [5, 5, 10]);
+            let hybrid = query_hits(&db, hybrid, strong, &[]).await;
+            let arm_error = [
+                query_hits(&db, vector, strong, &[]).await,
+                query_hits(&db, text, strong, &[]).await,
+            ]
+            .into_iter()
+            .find_map(Result::err);
+            match arm_error {
+                None => {
+                    hybrid.unwrap();
+                    assert_fuses_its_arms(
+                        &db,
+                        doc_form(form, QUERY_TEXT, [5, 5, 10]),
+                        strong,
+                        &[],
+                        (60, 10),
+                    )
+                    .await;
+                }
+                Some(arm_error) => {
+                    assert!(
+                        arm_error.is_index_backpressure(),
+                        "{form:?} {shape}: {arm_error}"
+                    );
+                    let error = hybrid.expect_err("an arm past its suppression limit fails");
+                    assert_eq!(error.to_string(), arm_error.to_string(), "{form:?} {shape}");
+                    failed.push(shape);
+                }
+            }
+            assert_fuses_its_arms(
+                &db,
+                doc_form(form, QUERY_TEXT, [5, 5, 10]),
+                query::SearchConsistency::Eventual,
+                &[],
+                (60, 10),
+            )
+            .await;
+            db.close().await.unwrap();
+        }
+        // A strong text search re-ranks a queued body change rather than skip
+        // the published result, so only the moved embeddings and the deletes
+        // cross the limit, and only in the source form.
+        assert_eq!(failed, expected, "{form:?}");
+    }
+}
+
+/// Past either arm's strong pending-byte limit, a strong hybrid read of
+/// either form fails with that arm's retryable backpressure (the vector
+/// arm's when both trip, every time) and an eventual read answers.
 #[tokio::test]
 async fn strong_byte_limits_fail_the_arm_that_trips() {
     use IndexBackpressureResource::{PendingTextAnalysisBytes, PendingVectorBytes};
     let one_byte = NonZeroU64::new(1).unwrap();
     let tuning = config::IndexOperationQueueTuning::default;
-    for (shape, tuning, [vector_trips, text_trips], hybrid_resource) in [
-        (
-            "vector",
-            tuning().with_strong_vector_search_max_pending_bytes(one_byte),
-            [true, false],
-            PendingVectorBytes,
-        ),
-        (
-            "text",
-            tuning().with_strong_text_search_max_analysis_bytes(one_byte),
-            [false, true],
-            PendingTextAnalysisBytes,
-        ),
-        (
-            "both",
-            tuning()
-                .with_strong_vector_search_max_pending_bytes(one_byte)
-                .with_strong_text_search_max_analysis_bytes(one_byte),
-            [true, true],
-            PendingVectorBytes,
-        ),
-    ] {
-        let db = open(
-            &format!("hybrid-strong-bytes-{shape}"),
-            tuning,
-            properties::ElementKind::Node,
-            None,
-        )
-        .await;
-        add_docs(&db, &mixed_docs(|_| "t0")).await;
-        let strong = query::SearchConsistency::Strong;
-
-        let [_, vector, text] = doc_searches(QUERY_TEXT, [3, 3, 6], 60, None);
-        for (search, trips, resource) in [
-            (vector, vector_trips, PendingVectorBytes),
-            (text, text_trips, PendingTextAnalysisBytes),
+    for form in FORMS {
+        for (shape, tuning, [vector_trips, text_trips], hybrid_resource) in [
+            (
+                "vector",
+                tuning().with_strong_vector_search_max_pending_bytes(one_byte),
+                [true, false],
+                PendingVectorBytes,
+            ),
+            (
+                "text",
+                tuning().with_strong_text_search_max_analysis_bytes(one_byte),
+                [false, true],
+                PendingTextAnalysisBytes,
+            ),
+            (
+                "both",
+                tuning()
+                    .with_strong_vector_search_max_pending_bytes(one_byte)
+                    .with_strong_text_search_max_analysis_bytes(one_byte),
+                [true, true],
+                PendingVectorBytes,
+            ),
         ] {
-            match query_hits(&db, search, strong, &[]).await {
-                Ok(_) => assert!(!trips, "{shape}: {resource:?} must trip"),
-                Err(error) => assert!(
-                    trips
-                        && matches!(
-                            error,
-                            HelixDbError::IndexBackpressure { resource: found, .. } if found == resource
-                        ),
-                    "{shape}: {error}"
-                ),
+            let db = open(
+                &format!("hybrid-strong-bytes-{form:?}-{shape}"),
+                tuning,
+                properties::ElementKind::Node,
+                None,
+            )
+            .await;
+            add_docs(&db, &mixed_docs(|_| "t0")).await;
+            let strong = query::SearchConsistency::Strong;
+
+            let [_, vector, text] = doc_form(form, QUERY_TEXT, [3, 3, 6]);
+            for (search, trips, resource) in [
+                (vector, vector_trips, PendingVectorBytes),
+                (text, text_trips, PendingTextAnalysisBytes),
+            ] {
+                match query_hits(&db, search, strong, &[]).await {
+                    Ok(_) => assert!(!trips, "{form:?} {shape}: {resource:?} must trip"),
+                    Err(error) => assert!(
+                        trips
+                            && matches!(
+                                error,
+                                HelixDbError::IndexBackpressure { resource: found, .. } if found == resource
+                            ),
+                        "{form:?} {shape}: {error}"
+                    ),
+                }
             }
+            for _ in 0..20 {
+                let [hybrid, ..] = doc_form(form, QUERY_TEXT, [3, 3, 6]);
+                let error = query_hits(&db, hybrid, strong, &[])
+                    .await
+                    .expect_err("an arm past its byte limit fails the read");
+                assert!(
+                    matches!(
+                        error,
+                        HelixDbError::IndexBackpressure { resource, .. } if resource == hybrid_resource
+                    ),
+                    "{form:?} {shape}: {error}"
+                );
+            }
+            assert!(!assert_fuses_its_arms(
+                &db,
+                doc_form(form, QUERY_TEXT, [3, 3, 6]),
+                query::SearchConsistency::Eventual,
+                &[],
+                (60, 6),
+            )
+            .await
+            .is_empty());
+            db.close().await.unwrap();
         }
-        for _ in 0..20 {
-            let [hybrid, ..] = doc_searches(QUERY_TEXT, [3, 3, 6], 60, None);
-            let error = query_hits(&db, hybrid, strong, &[])
-                .await
-                .expect_err("an arm past its byte limit fails the read");
-            assert!(
-                matches!(
-                    error,
-                    HelixDbError::IndexBackpressure { resource, .. } if resource == hybrid_resource
-                ),
-                "{shape}: {error}"
-            );
-        }
-        assert!(!assert_fuses_its_arms(
-            &db,
-            doc_searches(QUERY_TEXT, [3, 3, 6], 60, None),
-            query::SearchConsistency::Eventual,
-            &[],
-            (60, 6),
-        )
-        .await
-        .is_empty());
-        db.close().await.unwrap();
     }
 }
 
-/// An arm whose index is Dropping or Building again fails the hybrid source
+/// An arm whose index is Dropping or Building again fails either hybrid form
 /// with the code its single search returns, while the other arm's index
 /// stays Active: neither is in the planning catalog.
 #[tokio::test]
@@ -969,32 +994,34 @@ async fn an_arm_whose_index_is_not_active_fails_like_its_single_search() {
                 .await
                 .unwrap();
 
-            let single = query_hits(
-                &db,
-                doc_searches(QUERY_TEXT, [3, 3, 6], 60, None)
-                    .into_iter()
-                    .nth(single)
-                    .unwrap(),
-                query::SearchConsistency::Strong,
-                &[],
-            )
-            .await
-            .expect_err("the single search on the inactive index fails");
-            assert_eq!(
-                single.error_code(),
-                helix_ast::error_code::QueryErrorCode::IndexNotFound,
-                "{arm} {state}: {single:?}"
-            );
-            for consistency in CONSISTENCIES {
-                let [hybrid, ..] = doc_searches(QUERY_TEXT, [3, 3, 6], 60, None);
-                let error = query_hits(&db, hybrid, consistency, &[])
-                    .await
-                    .expect_err("the hybrid source fails like its arm");
+            for form in FORMS {
+                let single = query_hits(
+                    &db,
+                    doc_form(form, QUERY_TEXT, [3, 3, 6])
+                        .into_iter()
+                        .nth(single)
+                        .unwrap(),
+                    query::SearchConsistency::Strong,
+                    &[],
+                )
+                .await
+                .expect_err("the single search on the inactive index fails");
                 assert_eq!(
-                    error.error_code(),
                     single.error_code(),
-                    "{arm} {state} {consistency:?}: {error:?}"
+                    helix_ast::error_code::QueryErrorCode::IndexNotFound,
+                    "{form:?} {arm} {state}: {single:?}"
                 );
+                for consistency in CONSISTENCIES {
+                    let [hybrid, ..] = doc_form(form, QUERY_TEXT, [3, 3, 6]);
+                    let error = query_hits(&db, hybrid, consistency, &[])
+                        .await
+                        .expect_err("the hybrid step fails like its arm");
+                    assert_eq!(
+                        error.error_code(),
+                        single.error_code(),
+                        "{form:?} {arm} {state} {consistency:?}: {error:?}"
+                    );
+                }
             }
             db.close().await.unwrap();
         }
@@ -1096,6 +1123,45 @@ async fn tenants_scope_both_arms() {
     edges.close().await.unwrap();
 }
 
+/// Tenant-scoped indexes searched without a tenant value plan, then fail
+/// both arms when they run; the vector arm's error is returned every time,
+/// in either form and consistency.
+#[tokio::test]
+async fn partitioned_arms_without_a_tenant_value_fail_with_the_vector_error() {
+    let db = open(
+        "hybrid-missing-tenant",
+        config::IndexOperationQueueTuning::default(),
+        properties::ElementKind::Node,
+        Some("tenant"),
+    )
+    .await;
+    add_docs(&db, &mixed_docs(|_| "t0")).await;
+    let expected = HelixDbError::Query(
+        "vector search for Doc:embedding requires tenant value for partition property 'tenant'"
+            .to_string(),
+    );
+    for form in FORMS {
+        for consistency in CONSISTENCIES {
+            for _ in 0..20 {
+                let [hybrid, ..] = doc_form(form, QUERY_TEXT, [3, 3, 6]);
+                let error = query_hits(&db, hybrid, consistency, &[])
+                    .await
+                    .expect_err("both arms need a tenant value");
+                assert!(
+                    matches!(error, HelixDbError::Query(_)),
+                    "{form:?} {consistency:?}: {error:?}"
+                );
+                assert_eq!(
+                    error.to_string(),
+                    expected.to_string(),
+                    "{form:?} {consistency:?}"
+                );
+            }
+        }
+    }
+    db.close().await.unwrap();
+}
+
 /// Counts bound through parameters are read once and checked when the
 /// source runs: each `k` is at most 800 and positive, `limit` at most their
 /// sum, and each an integer.
@@ -1122,18 +1188,45 @@ async fn parameter_bounds_are_checked_when_read() {
     let int = |value| query::QueryValue::I64(value);
     let strong = query::SearchConsistency::Strong;
 
-    let [literal, ..] = doc_searches(QUERY_TEXT, [3, 4, 5], 60, None);
-    assert_eq!(
-        query_hits(
-            &db,
-            search(),
-            strong,
-            &[("vk", int(3)), ("tk", int(4)), ("limit", int(5))]
+    // The bounds themselves are accepted, as literals and as parameters:
+    // `k` 800, and `limit` the arms' sum.
+    for [vk, tk, limit] in [[3, 4, 5], [3, 4, 7], [800, 800, 1600]] {
+        let [literal, ..] = doc_searches(QUERY_TEXT, [vk, tk, limit], 60, None);
+        let param = |value: usize| int(i64::try_from(value).unwrap());
+        assert_eq!(
+            query_hits(
+                &db,
+                search(),
+                strong,
+                &[
+                    ("vk", param(vk)),
+                    ("tk", param(tk)),
+                    ("limit", param(limit))
+                ]
+            )
+            .await
+            .unwrap(),
+            query_hits(&db, literal, strong, &[]).await.unwrap(),
+            "{vk} {tk} {limit}"
+        );
+    }
+
+    // A parameter `k` leaves no hard bound, so a window past any literal
+    // limit still runs the source and reads its parameters.
+    let skipped = traversal::g()
+        .hybrid_search_nodes(
+            "Doc",
+            vector_arm(helix_ast::expr::Expr::param("vk")),
+            text_arm(QUERY_TEXT, helix_ast::expr::Expr::param("tk")),
+            10usize,
+            RrfK::DEFAULT,
+            None,
         )
+        .skip(20usize);
+    let error = query_hits(&db, skipped, strong, &[("vk", int(0)), ("tk", int(4))])
         .await
-        .unwrap(),
-        query_hits(&db, literal, strong, &[]).await.unwrap()
-    );
+        .expect_err("a zero k past the window");
+    assert!(matches!(error, HelixDbError::Query(_)), "{error:?}");
 
     for (shape, params) in [
         (
@@ -1260,6 +1353,7 @@ async fn hybrid_rows_are_deterministic() {
 /// prefiltered single searches it fuses.
 fn doc_within(
     input: impl Fn() -> traversal::Traversal<traversal::OnNodes>,
+    query_text: &str,
     [vector_k, text_k, limit]: [usize; 3],
     rrf_k: u32,
     tenant: Option<&str>,
@@ -1269,7 +1363,7 @@ fn doc_within(
         input().hybrid_search(
             "Doc",
             vector_arm(vector_k),
-            text_arm(QUERY_TEXT, text_k),
+            text_arm(query_text, text_k),
             limit,
             RrfK::new(rrf_k).unwrap(),
             tenant(),
@@ -1281,8 +1375,38 @@ fn doc_within(
             vector_k,
             tenant(),
         ),
-        input().text_search_with("Doc", "body", QUERY_TEXT, text_k, tenant()),
+        input().text_search_with("Doc", "body", query_text, text_k, tenant()),
     ]
+}
+
+/// Where a test's `Doc` hybrid search reads its candidates.
+#[derive(Debug, Clone, Copy)]
+enum Form {
+    /// The source form, over the whole index.
+    Source,
+    /// The prefiltered form, over every `Doc` node.
+    Within,
+}
+
+const FORMS: [Form; 2] = [Form::Source, Form::Within];
+
+/// The `Doc` hybrid search of `form` and the single searches it fuses, at
+/// `rrf_k` 60 and without a tenant.
+fn doc_form(
+    form: Form,
+    query_text: &str,
+    counts: [usize; 3],
+) -> [traversal::Traversal<traversal::OnNodes>; 3] {
+    match form {
+        Form::Source => doc_searches(query_text, counts, 60, None),
+        Form::Within => doc_within(
+            || traversal::g().n_with_label("Doc"),
+            query_text,
+            counts,
+            60,
+            None,
+        ),
+    }
 }
 
 /// The prefiltered hybrid search of `input`'s `CITES` edges and the
@@ -1355,7 +1479,7 @@ async fn within_rows_fuse_the_restricted_searches_of_the_same_request() {
                 for limit in (1..=8).rev() {
                     let fused = assert_fuses_its_arms(
                         &nodes,
-                        doc_within(node_input, [4, 4, limit], rrf_k, None),
+                        doc_within(node_input, QUERY_TEXT, [4, 4, limit], rrf_k, None),
                         consistency,
                         &[],
                         (rrf_k, limit),
@@ -1473,16 +1597,20 @@ async fn within_rows_keep_the_first_input_row_and_fresh_annotations() {
         "B is not an input row; X keeps its first row"
     );
 
-    // Rows reaching the step carry an upstream search's annotations; the
-    // fusion only keeps those of its own arms.
+    // Rows reaching the step carry an upstream search's annotations, from a
+    // different query so their values differ from the arms'. The fusion
+    // overwrites them on rows its arm found and removes them elsewhere:
+    // `assert_fuses_its_arms` compares every annotation with the arms'.
     for consistency in CONSISTENCIES {
-        let vector_input = || {
-            traversal::g().vector_search_nodes("Doc", "embedding", QUERY_VECTOR.to_vec(), 8, None)
-        };
-        let text_input = || traversal::g().text_search_nodes("Doc", "body", QUERY_TEXT, 8, None);
+        // `A` and `X`, scored against another vector.
+        let vector_input =
+            || traversal::g().vector_search_nodes("Doc", "embedding", vec![0.0, 1.0], 8, None);
+        // `A` and `X`, scored for other words.
+        let text_input =
+            || traversal::g().text_search_nodes("Doc", "body", "vector notes", 8, None);
         let fused = assert_fuses_its_arms(
             &db,
-            doc_within(vector_input, [1, 3, 4], 60, None),
+            doc_within(vector_input, QUERY_TEXT, [1, 3, 4], 60, None),
             consistency,
             &[],
             (60, 4),
@@ -1491,7 +1619,7 @@ async fn within_rows_keep_the_first_input_row_and_fresh_annotations() {
         assert!(fused.iter().any(|hit| hit.2.is_none()), "{fused:?}");
         let fused = assert_fuses_its_arms(
             &db,
-            doc_within(text_input, [3, 1, 4], 60, None),
+            doc_within(text_input, QUERY_TEXT, [3, 1, 4], 60, None),
             consistency,
             &[],
             (60, 4),
@@ -1518,7 +1646,13 @@ async fn downstream_steps_read_the_best_fused_input_rows() {
     let ids =
         |rows: serde_json::Value| hits(&rows).into_iter().map(|hit| hit.0).collect::<Vec<_>>();
     let tie = || {
-        let [hybrid, ..] = doc_within(|| traversal::g().n_with_label("Doc"), [2, 2, 4], 60, None);
+        let [hybrid, ..] = doc_within(
+            || traversal::g().n_with_label("Doc"),
+            QUERY_TEXT,
+            [2, 2, 4],
+            60,
+            None,
+        );
         hybrid
     };
 
@@ -1622,18 +1756,45 @@ async fn within_parameters_are_read_only_for_a_non_empty_input() {
         );
     }
 
-    let [literal, ..] = doc_within(docs, [3, 4, 5], 60, None);
-    assert_eq!(
-        query_hits(
-            &db,
-            search(docs()),
-            strong,
-            &[("vk", int(3)), ("tk", int(4)), ("limit", int(5))]
+    // The bounds themselves are accepted, as literals and as parameters:
+    // `k` 800, and `limit` the arms' sum.
+    for [vk, tk, limit] in [[3, 4, 5], [3, 4, 7], [800, 800, 1600]] {
+        let [literal, ..] = doc_within(docs, QUERY_TEXT, [vk, tk, limit], 60, None);
+        let param = |value: usize| int(i64::try_from(value).unwrap());
+        assert_eq!(
+            query_hits(
+                &db,
+                search(docs()),
+                strong,
+                &[
+                    ("vk", param(vk)),
+                    ("tk", param(tk)),
+                    ("limit", param(limit))
+                ]
+            )
+            .await
+            .unwrap(),
+            query_hits(&db, literal, strong, &[]).await.unwrap(),
+            "{vk} {tk} {limit}"
+        );
+    }
+
+    // A parameter `k` leaves no hard bound, so a window past any literal
+    // limit still runs the step and reads its parameters.
+    let skipped = docs()
+        .hybrid_search(
+            "Doc",
+            vector_arm(helix_ast::expr::Expr::param("vk")),
+            text_arm(QUERY_TEXT, helix_ast::expr::Expr::param("tk")),
+            10usize,
+            RrfK::DEFAULT,
+            None,
         )
+        .skip(20usize);
+    let error = query_hits(&db, skipped, strong, &[("vk", int(0)), ("tk", int(4))])
         .await
-        .unwrap(),
-        query_hits(&db, literal, strong, &[]).await.unwrap()
-    );
+        .expect_err("a zero k past the window");
+    assert!(matches!(error, HelixDbError::Query(_)), "{error:?}");
     for (shape, params) in [
         (
             "vector k above 800",
@@ -1802,7 +1963,7 @@ async fn tenants_scope_both_within_arms() {
             };
             let fused = assert_fuses_its_arms(
                 &nodes,
-                doc_within(node_input, [4, 4, 8], 60, Some(scope)),
+                doc_within(node_input, QUERY_TEXT, [4, 4, 8], 60, Some(scope)),
                 consistency,
                 &[],
                 (60, 8),
@@ -1854,50 +2015,6 @@ async fn tenants_scope_both_within_arms() {
     edges.close().await.unwrap();
 }
 
-/// Past both arms' strong byte limits a prefiltered step fails with the
-/// vector arm's retryable backpressure every time; an eventual read answers.
-#[tokio::test]
-async fn within_strong_byte_limits_fail_with_the_vector_arm_first() {
-    let one_byte = NonZeroU64::new(1).unwrap();
-    let db = open(
-        "hybrid-within-strong-bytes",
-        config::IndexOperationQueueTuning::default()
-            .with_strong_vector_search_max_pending_bytes(one_byte)
-            .with_strong_text_search_max_analysis_bytes(one_byte),
-        properties::ElementKind::Node,
-        None,
-    )
-    .await;
-    add_docs(&db, &mixed_docs(|_| "t0")).await;
-    let docs = || traversal::g().n_with_label("Doc");
-    for _ in 0..20 {
-        let [hybrid, ..] = doc_within(docs, [3, 3, 6], 60, None);
-        let error = query_hits(&db, hybrid, query::SearchConsistency::Strong, &[])
-            .await
-            .expect_err("both arms past their byte limits fail the read");
-        assert!(
-            matches!(
-                error,
-                HelixDbError::IndexBackpressure {
-                    resource: IndexBackpressureResource::PendingVectorBytes,
-                    ..
-                }
-            ),
-            "{error}"
-        );
-    }
-    assert!(!assert_fuses_its_arms(
-        &db,
-        doc_within(docs, [3, 3, 6], 60, None),
-        query::SearchConsistency::Eventual,
-        &[],
-        (60, 6),
-    )
-    .await
-    .is_empty());
-    db.close().await.unwrap();
-}
-
 /// A write batch's prefiltered step ranks documents created earlier in the
 /// batch, and the same read returns the same rows every time.
 #[tokio::test]
@@ -1912,7 +2029,7 @@ async fn within_steps_rank_batch_writes_and_are_deterministic() {
     seed_tie(&db).await;
     add_docs(&db, &mixed_docs(|_| "t0")).await;
     let docs = || traversal::g().n_with_label("Doc");
-    let [hybrid, vector, text] = doc_within(docs, [3, 3, 6], 60, None);
+    let [hybrid, vector, text] = doc_within(docs, QUERY_TEXT, [3, 3, 6], 60, None);
     let result = write(
         &db,
         batch::write_batch()
@@ -1935,7 +2052,7 @@ async fn within_steps_rank_batch_writes_and_are_deterministic() {
     assert_eq!(fused[0].0, result["added"][0]["$id"].as_u64().unwrap());
 
     let run = || async {
-        let [hybrid, ..] = doc_within(docs, [6, 6, 12], 60, None);
+        let [hybrid, ..] = doc_within(docs, QUERY_TEXT, [6, 6, 12], 60, None);
         query_hits(&db, hybrid, query::SearchConsistency::Strong, &[])
             .await
             .unwrap()

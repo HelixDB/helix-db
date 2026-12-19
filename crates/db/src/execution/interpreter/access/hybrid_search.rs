@@ -71,7 +71,7 @@ enum ArmScope<'a> {
 /// A hybrid search's runtime bounds, each evaluated once.
 struct HybridSearchBounds {
     /// Each arm's evaluated `k`, in arm order.
-    arm_ks: [ir::SearchLimitPlan; 2],
+    arm_ks: [NonZeroUsize; 2],
     /// Most fused rows.
     limit: usize,
 }
@@ -89,20 +89,7 @@ impl ExecutionContext<'_> {
         plan: &ir::HybridSearchPlan,
         demand: Option<properties::PositiveUsize>,
     ) -> Result<ExecutionValue> {
-        let bounds = self.hybrid_search_bounds(plan).await?;
-        let [vector, text] = plan.arms();
-        let [vector_k, text_k] = &bounds.arm_ks;
-        let (vector, text) = futures::join!(
-            Box::pin(self.hybrid_arm_hits(
-                element,
-                plan.label(),
-                vector,
-                vector_k,
-                ArmScope::Index
-            )),
-            Box::pin(self.hybrid_arm_hits(element, plan.label(), text, text_k, ArmScope::Index)),
-        );
-        let mut arms = [vector?, text?];
+        let (mut arms, limit) = self.hybrid_arms(element, plan, ArmScope::Index).await?;
 
         let union = arms
             .iter()
@@ -129,7 +116,7 @@ impl ExecutionContext<'_> {
         arms.iter_mut()
             .for_each(|arm| arm.hits.retain(|(id, _)| existing.contains(id)));
 
-        let take = demand.map_or(bounds.limit, |demand| bounds.limit.min(demand.get()));
+        let take = demand.map_or(limit, |demand| limit.min(demand.get()));
         let current = |id| match element {
             properties::ElementKind::Node => ElementRef::Node(id),
             properties::ElementKind::Edge => ElementRef::Edge(id),
@@ -190,16 +177,9 @@ impl ExecutionContext<'_> {
             text: &text_candidates,
         };
 
-        let bounds = self.hybrid_search_bounds(plan).await?;
-        let [vector, text] = plan.arms();
-        let [vector_k, text_k] = &bounds.arm_ks;
-        let (vector, text) = futures::join!(
-            Box::pin(self.hybrid_arm_hits(element, plan.label(), vector, vector_k, scope)),
-            Box::pin(self.hybrid_arm_hits(element, plan.label(), text, text_k, scope)),
-        );
-        let arms = [vector?, text?];
+        let (arms, limit) = self.hybrid_arms(element, plan, scope).await?;
 
-        fuse(&arms, plan.rrf_k(), bounds.limit)?
+        fuse(&arms, plan.rrf_k(), limit)?
             .into_iter()
             .map(|hit| {
                 let Some(mut row) = rows_by_id.remove(&hit.id) else {
@@ -215,6 +195,28 @@ impl ExecutionContext<'_> {
             .map(ExecutionValue::Stream)
     }
 
+    /// Evaluate the bounds, then run both arms over `scope` concurrently and
+    /// return their hits with the fused `limit`. Both arms always finish, and
+    /// the vector arm's error wins when both fail, so the surfaced error never
+    /// depends on timing.
+    async fn hybrid_arms(
+        &self,
+        element: properties::ElementKind,
+        plan: &ir::HybridSearchPlan,
+        scope: ArmScope<'_>,
+    ) -> Result<([ArmHits; 2], usize)> {
+        let HybridSearchBounds {
+            arm_ks: [vector_k, text_k],
+            limit,
+        } = self.hybrid_search_bounds(plan).await?;
+        let [vector, text] = plan.arms();
+        let (vector, text) = futures::join!(
+            Box::pin(self.hybrid_arm_hits(element, plan.label(), vector, vector_k, scope)),
+            Box::pin(self.hybrid_arm_hits(element, plan.label(), text, text_k, scope)),
+        );
+        Ok(([vector?, text?], limit))
+    }
+
     /// Evaluate each arm `k` and the fused `limit` once, in arm order then the
     /// limit, so the first invalid value is reported.
     async fn hybrid_search_bounds(
@@ -227,48 +229,47 @@ impl ExecutionContext<'_> {
             self.hybrid_arm_k(text).await?,
         ];
         let arms = arm_ks.iter().map(|k| k.get()).sum::<usize>();
-        let limit = self.search_limit(plan.limit()).await?;
+        let limit = self.search_limit(plan.limit()).await?.get();
         if limit > arms {
             return Err(HelixDbError::Query(
                 ir::HybridSearchPlanError::LimitExceedsArms { limit, arms }.to_string(),
             ));
         }
-        Ok(HybridSearchBounds {
-            arm_ks: arm_ks.map(ir::SearchLimitPlan::Literal),
-            limit,
-        })
+        Ok(HybridSearchBounds { arm_ks, limit })
     }
 
     async fn hybrid_arm_k(&self, arm: ir::RankArmRef<'_>) -> Result<NonZeroUsize> {
         let k = self.search_limit(arm.k()).await?;
-        if k > ir::MAX_SEARCH_RESULT_COUNT {
+        if k.get() > ir::MAX_SEARCH_RESULT_COUNT {
             return Err(HelixDbError::Query(
                 ir::HybridSearchPlanError::ArmCountExceeded {
                     kind: arm.kind(),
-                    actual: k,
+                    actual: k.get(),
                 }
                 .to_string(),
             ));
         }
-        Ok(NonZeroUsize::new(k).expect("search limits are positive"))
+        Ok(k)
     }
 
-    /// Run one arm over `scope` with no downstream demand.
+    /// Run one arm over `scope` with its evaluated `k` and no downstream
+    /// demand.
     async fn hybrid_arm_hits(
         &self,
         element: properties::ElementKind,
         label: &ir::NonEmptyString,
         arm: ir::RankArmRef<'_>,
-        k: &ir::SearchLimitPlan,
+        k: NonZeroUsize,
         scope: ArmScope<'_>,
     ) -> Result<ArmHits> {
+        let k = ir::SearchLimitPlan::Literal(k);
+        let limit = SearchReadLimit::new(&k, None);
         match arm {
             ir::RankArmRef::Vector(arm) => {
                 let element_type = match element {
                     properties::ElementKind::Node => VectorElementType::Node,
                     properties::ElementKind::Edge => VectorElementType::Edge,
                 };
-                let limit = SearchReadLimit::new(k, None);
                 let results = match scope {
                     ArmScope::Index => {
                         self.vector_search_results(
@@ -321,7 +322,6 @@ impl ExecutionContext<'_> {
                     properties::ElementKind::Node => TextElementType::Node,
                     properties::ElementKind::Edge => TextElementType::Edge,
                 };
-                let limit = SearchReadLimit::new(k, None);
                 let hits = match scope {
                     ArmScope::Index => {
                         self.text_search_hits(

@@ -68,10 +68,10 @@ const FILTERED_BEAM_PERCENT: usize = 150;
 const FILTERED_BEAM_PERCENT_DENOMINATOR: usize = 100;
 const FILTERED_SAMPLED_SEEDS: usize = 64;
 const FILTERED_DIRECTORY_SEEDS: usize = 256;
-const MAX_RESTRICTED_RESULT_COUNT: usize = 800;
-// The hybrid search planner validates each arm against the shared ceiling, so
-// a restricted arm can never fail this path's own check.
-const _: () = assert!(MAX_RESTRICTED_RESULT_COUNT == helix_planner::ir::MAX_SEARCH_RESULT_COUNT);
+/// Most results one restricted search returns: the planner's shared search
+/// ceiling, so a hybrid arm the planner accepted never fails this path's own
+/// check.
+const MAX_RESTRICTED_RESULT_COUNT: usize = helix_planner::ir::MAX_SEARCH_RESULT_COUNT;
 /// Estimated bridges ranked per selected bridge by a batch's first SimHash read.
 const BRIDGE_RANK_WINDOW: usize = 2;
 /// Dependent SimHash reads that may rank estimated bridges while selecting one

@@ -541,20 +541,12 @@ mod hybrid {
                 "tenant property mismatch",
                 node("Mixed", Some(&tenant_value), &vector(1), &text(1), 1),
                 hybrid(ir::HybridSearchPlanError::TenantMismatch {
-                    vector: Box::new(ir::SearchTenantPlan::ScopedValue {
+                    vector: ir::HybridTenantScope::ScopedValue {
                         property: ir::NonEmptyString::new("org").unwrap(),
-                        value: ir::SearchTenantValuePlan::new(ir::PropertyInputPlan::Value(
-                            PropertyValue::from("acme"),
-                        ))
-                        .unwrap(),
-                    }),
-                    text: Box::new(ir::SearchTenantPlan::ScopedValue {
+                    },
+                    text: ir::HybridTenantScope::ScopedValue {
                         property: ir::NonEmptyString::new("tenant").unwrap(),
-                        value: ir::SearchTenantValuePlan::new(ir::PropertyInputPlan::Value(
-                            PropertyValue::from("acme"),
-                        ))
-                        .unwrap(),
-                    }),
+                    },
                 }),
                 Code::InvalidSearchTenant,
             ),
@@ -562,10 +554,10 @@ mod hybrid {
                 "scoped vector index, unscoped text index",
                 node("Half", None, &vector(1), &text(1), 1),
                 hybrid(ir::HybridSearchPlanError::TenantMismatch {
-                    vector: Box::new(ir::SearchTenantPlan::Scoped {
+                    vector: ir::HybridTenantScope::Scoped {
                         property: ir::NonEmptyString::new("org").unwrap(),
-                    }),
-                    text: Box::new(ir::SearchTenantPlan::Unscoped),
+                    },
+                    text: ir::HybridTenantScope::Unscoped,
                 }),
                 Code::InvalidSearchTenant,
             ),
