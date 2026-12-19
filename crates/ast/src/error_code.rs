@@ -46,8 +46,8 @@ pub enum QueryErrorCode {
     InvalidSearchTenant,
     /// A search tenant value has the wrong shape.
     InvalidSearchTenantValue,
-    /// A search result count is zero or above the search maximum, or a hybrid
-    /// limit exceeds its arms.
+    /// A search result count is zero, a hybrid arm `k` is above 800, or a
+    /// hybrid limit exceeds its arms' counts summed.
     InvalidSearchResultCount,
     /// A search result-count expression has the wrong shape.
     InvalidSearchResultCountExpression,

@@ -190,13 +190,14 @@ BM25 score and then by ID, so ties are broken deterministically.
 In [prefiltered search](/database/helix-db/query-guides/prefiltering), where BM25 ranks
 only the nodes or edges a
 [graph traversal](/learn/graph-databases/what-is-a-graph-database) reaches, the BM25
-statistics come from the full tenant partition rather than only from the candidates.
-A document's score therefore does not depend on which records are in the candidate
-set. Ranking only within a candidate set is the same idea as
+statistics come from the full tenant partition rather than only from the candidates. A
+document's score therefore does not depend on which records are in the candidate set.
+Ranking only within a candidate set is the same idea as
 [filtered vector search](/learn/vector-search/filtered-vector-search), applied to
-keywords. A [hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses BM25 and vector results in the database.
-See [Text indexes](/database/helix-db/query-guides/text-indexes) to create an index and
-run a search.
+keywords. A [hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses
+BM25 and vector results in the database. See
+[Text indexes](/database/helix-db/query-guides/text-indexes) to create an index and run
+a search.
 
 ## Frequently asked questions
 

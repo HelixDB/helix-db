@@ -210,10 +210,12 @@ sharing edges, and vector search ranks only that set.
 - [BM25](/learn/full-text-search/what-is-bm25) full-text search supports the same
   prefiltering, with BM25 statistics taken from the full tenant partition. Both halves
   of a [hybrid search](/learn/full-text-search/hybrid-search) can share one candidate
-  set, and a [hybrid search step](/database/helix-db/query-guides/hybrid-search#prefilter-with-a-traversal) fuses them in the
-  request.
+  set, and a
+  [hybrid search step](/database/helix-db/query-guides/hybrid-search#prefilter-with-a-traversal)
+  fuses them in the request.
 - Vector and text indexes can be partitioned by tenant.
-- A search accepts up to 1,000,000 unique candidates and returns at most 800 results.
+- A vector or text search accepts up to 1,000,000 unique candidates and returns at most
+  800 results. A hybrid search returns at most its two `k` values summed.
 
 See [prefiltered search](/database/helix-db/query-guides/prefiltering) for working
 queries, [vector indexes](/database/helix-db/query-guides/vector-indexes) for index

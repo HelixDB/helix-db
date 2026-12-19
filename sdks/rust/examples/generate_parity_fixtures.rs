@@ -2450,9 +2450,9 @@ fn runtime_fixtures() -> Vec<Fixture> {
                         "hybrid_hits",
                         g().hybrid_search_nodes(
                             "ParityUser",
-                            HybridVectorArm::new("embedding", vec![1.0, 0.0, 0.0], 3),
-                            HybridTextArm::new("bio", "graph", 5),
-                            4usize,
+                            HybridVectorArm::new("embedding", vec![1.0, 0.0, 0.0], 2),
+                            HybridTextArm::new("bio", "graph old records", 5),
+                            2usize,
                             RrfK::DEFAULT,
                             None,
                         )
@@ -2473,9 +2473,9 @@ fn runtime_fixtures() -> Vec<Fixture> {
                         "edge_hybrid_hits",
                         g().hybrid_search_edges(
                             "FOLLOWS",
-                            HybridVectorArm::new("embedding", vec![1.0, 0.0], 5),
+                            HybridVectorArm::new("embedding", vec![1.0, 0.0], 1),
                             HybridTextArm::new("note", "follows", 5),
-                            3usize,
+                            2usize,
                             RrfK::DEFAULT,
                             None,
                         )

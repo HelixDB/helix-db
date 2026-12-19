@@ -209,16 +209,17 @@ beside the graph rather than in a separate system.
 Retrieval can traverse first and then search within the traversal. With
 [prefiltering](/database/helix-db/query-guides/prefiltering), the order is graph
 traversal, exact candidate membership, ranking, then top k, and a result outside the
-candidate set is never returned. A prefiltered search accepts up to 1,000,000 unique
-candidates and returns at most 800 results.
+candidate set is never returned. A prefiltered vector or text search accepts up to
+1,000,000 unique candidates and returns at most 800 results.
 [Traversals](/database/helix-db/query-guides/traversals) support bounded repeats and
 shortest paths for expansion.
 
-Each request is one ACID transaction over a committed snapshot, so the traversals, vector
-searches, and text searches in a request read the same data. The application computes
-embeddings, and HelixDB stores and indexes the vectors. A
-[hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses one vector and one BM25 search with reciprocal rank
-fusion; reranking, and fusing more lists, stay in the application.
+Each request is one ACID transaction over a committed snapshot, so the traversals,
+vector searches, and text searches in a request read the same data. The application
+computes embeddings, and HelixDB stores and indexes the vectors. A
+[hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses one vector and
+one BM25 search with reciprocal rank fusion; reranking, and fusing more lists, stay in
+the application.
 
 ## Frequently asked questions
 

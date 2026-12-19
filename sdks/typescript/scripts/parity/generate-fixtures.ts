@@ -552,7 +552,7 @@ export function runtimeFixtures(): Fixture[] {
           .varAs(
             "hybrid_hits",
             g()
-              .hybridSearchNodes("ParityUser", HybridVectorArm.of("embedding", [1.0, 0.0, 0.0], 3), HybridTextArm.of("bio", "graph", 5), 4)
+              .hybridSearchNodes("ParityUser", HybridVectorArm.of("embedding", [1.0, 0.0, 0.0], 2), HybridTextArm.of("bio", "graph old records", 5), 2)
               .project([
                 Projection.property("externalId", "externalId"),
                 Projection.property("$rrf_score", "rrf"),
@@ -569,7 +569,7 @@ export function runtimeFixtures(): Fixture[] {
           .varAs(
             "edge_hybrid_hits",
             g()
-              .hybridSearchEdges("FOLLOWS", HybridVectorArm.of("embedding", [1.0, 0.0], 5), HybridTextArm.of("note", "follows", 5), 3)
+              .hybridSearchEdges("FOLLOWS", HybridVectorArm.of("embedding", [1.0, 0.0], 1), HybridTextArm.of("note", "follows", 5), 2)
               .project([
                 Projection.property("note", "note"),
                 Projection.property("$rrf_score", "rrf"),

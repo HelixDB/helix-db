@@ -187,13 +187,13 @@ def add_docs(client, model, rng, count):
         model.docs += [result[name][0]["$id"] for name in names]
 
 
-def add_links(client, model, rng, count):
+def add_links(client, model, rng, count, first_key):
     for start in range(0, count, 50):
         batch = dsl.write_batch()
         for offset in range(min(50, count - start)):
             source, target = rng.choice(model.docs), rng.choice(model.docs)
             batch = batch.var_as(f"e{offset}", G().n(source).add_e(
-                "Link", target, record_props(rng, start + offset)))
+                "Link", target, record_props(rng, first_key + start + offset)))
         client.write(batch.returning([]))
 
 
@@ -296,21 +296,23 @@ def check_rejections(client):
     rejected = [
         ({"h": G().hybrid_search_nodes("Doc", VECTOR.of("embedding", query_vector, 801),
                                        TEXT.of("body", query_text, 5), 5)},
-         None, "invalid_search_result_count"),
+         None, 400, "invalid_search_result_count"),
         ({"h": G().hybrid_search_nodes("Doc", VECTOR.of("embedding", query_vector, 5),
                                        TEXT.of("body", query_text, 5), 11)},
-         None, "invalid_search_result_count"),
+         None, 400, "invalid_search_result_count"),
         ({"h": G().hybrid_search_nodes(
             "Doc", VECTOR.with_("embedding", dsl.PropertyInput.value(
                 dsl.PropertyValue.f32_array(query_vector)), dsl.Expr.param("k")),
             TEXT.of("body", query_text, 5), 5)},
-         {"k": 801}, "invalid_query"),
+         {"k": 801}, 500, "invalid_query"),
     ]
-    for traversals, parameters, code in rejected:
+    for traversals, parameters, status, code in rejected:
         try:
             client.read(traversals, parameters)
         except Rejected as error:
-            assert code in json.dumps(error.body), f"expected {code}: {error.status} {error.body}"
+            assert (error.status == status and isinstance(error.body, dict)
+                    and error.body.get("error") == code), \
+                f"expected {status} {code}: {error.status} {error.body}"
         else:
             raise AssertionError(f"expected {code} for {parameters}")
 
@@ -356,11 +358,11 @@ def main():
 
         # Half the data exists before the builds, so the backfill indexes it.
         add_docs(client, model, rng, args.docs // 2)
-        add_links(client, model, rng, args.links // 2)
+        add_links(client, model, rng, args.links // 2, 0)
         create_indexes(client, INDEX_SPECS)
         # The rest goes through the write path and the publisher.
         add_docs(client, model, rng, args.docs - args.docs // 2)
-        add_links(client, model, rng, args.links - args.links // 2)
+        add_links(client, model, rng, args.links - args.links // 2, args.links // 2)
         add_reader(client, model, rng)
         before = check(client, model, "after writes")
         check_rejections(client)

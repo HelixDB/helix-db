@@ -10266,7 +10266,7 @@ latest writes.
 | Code | Cause |
 | --- | --- |
 | `invalid_search_result_count` | A literal arm `k` is 0 or above 800, or a literal `limit` is 0 or above the arms' `k` summed (a parameter `k` counts as 800) |
-| `invalid_search_result_count_expression` | `limit` is a constant that is not an integer |
+| `invalid_search_result_count_expression` | `limit` or an arm `k` is a constant that is not an integer |
 | `invalid_query` | A parameter breaks the same count rules, or a partitioned index is searched without a tenant value |
 | `invalid_search_tenant` | A tenant value for unpartitioned indexes, or indexes partitioned differently |
 | `invalid_search_tenant_value` | The tenant value is `null` |
@@ -10274,6 +10274,7 @@ latest writes.
 | `invalid_vector_dimension` | The query vector's length differs from the vector index's dimension |
 | `index_not_found` | Either index is missing or not active yet |
 | `index_backpressure` | A `strong` arm passed its bound on unpublished work; retry with backoff |
+| `invalid_query_json` | `rrf_k` is outside 1 to 4,294,967,295 |
 
 When both arms fail while running, the vector arm's error is returned. See
 [Error handling](/database/helix-db/query-guides/error-handling) for every code.
@@ -15455,7 +15456,7 @@ to address the failure. Each code has one HTTP status at every boundary, except
 | `unsupported_planning_equality_parameter` | An equality parameter cannot be represented by the selected index. | 400 | After changing the parameter value | Yes |
 | `invalid_search_tenant` | A tenant was supplied for an unscoped search index, or a hybrid search's indexes are not partitioned by the same tenant property. | 400 | After fixing tenant usage | Yes |
 | `invalid_search_tenant_value` | A search tenant value has the wrong shape. | 400 | After fixing the value | Yes |
-| `invalid_search_result_count` | A search result count is zero or above the search maximum, or a hybrid search `limit` exceeds its arms' counts summed. | 400 | After using a count in range | Yes |
+| `invalid_search_result_count` | A search result count is zero, a hybrid arm `k` is above 800, or a hybrid search `limit` exceeds its arms' counts summed. | 400 | After using a count in range | Yes |
 | `invalid_search_result_count_expression` | A search result-count expression has the wrong shape. | 400 | After fixing the expression | Yes |
 | `invalid_search_input` | A text or vector search input has the wrong shape. | 400 | After fixing the input | Yes |
 | `invalid_grep_pattern` | A grep pattern is malformed, over 4 KiB, not a string, or can match the empty string. | 400 | After fixing the pattern | Yes |
@@ -21774,8 +21775,8 @@ searchable.
   documents a user can read, and then never returns results outside that set.
 - Within one request, graph traversals, vector search, and text search run in the same
   ACID transaction, so they all read one committed snapshot of the data. A
-  [hybrid search](/database/helix-db/query-guides/hybrid-search) step merges one vector and one BM25 ranking into one list with
-  reciprocal rank fusion.
+  [hybrid search](/database/helix-db/query-guides/hybrid-search) step merges one vector
+  and one BM25 ranking into one list with reciprocal rank fusion.
 
 Keeping all three kinds of search in one place is the idea behind
 [one database for graph, vector, and text](/learn/database-architecture/one-database-for-graph-vector-and-text).
@@ -22721,10 +22722,12 @@ sharing edges, and vector search ranks only that set.
 - [BM25](/learn/full-text-search/what-is-bm25) full-text search supports the same
   prefiltering, with BM25 statistics taken from the full tenant partition. Both halves
   of a [hybrid search](/learn/full-text-search/hybrid-search) can share one candidate
-  set, and a [hybrid search step](/database/helix-db/query-guides/hybrid-search#prefilter-with-a-traversal) fuses them in the
-  request.
+  set, and a
+  [hybrid search step](/database/helix-db/query-guides/hybrid-search#prefilter-with-a-traversal)
+  fuses them in the request.
 - Vector and text indexes can be partitioned by tenant.
-- A search accepts up to 1,000,000 unique candidates and returns at most 800 results.
+- A vector or text search accepts up to 1,000,000 unique candidates and returns at most
+  800 results. A hybrid search returns at most its two `k` values summed.
 
 See [prefiltered search](/database/helix-db/query-guides/prefiltering) for working
 queries, [vector indexes](/database/helix-db/query-guides/vector-indexes) for index
@@ -23144,7 +23147,8 @@ nodes (entities) and edges (relationships):
   returned, and BM25 statistics still come from the full tenant partition.
 - Within one request, text search runs in the same ACID transaction (an all-or-nothing,
   isolated unit of work) as graph traversals, vector search, and index lookups. A
-  [hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses BM25 and vector results with reciprocal rank fusion.
+  [hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses BM25 and
+  vector results with reciprocal rank fusion.
 
 To create and query a text index, see
 [Text indexes](/database/helix-db/query-guides/text-indexes) and
@@ -23368,13 +23372,14 @@ BM25 score and then by ID, so ties are broken deterministically.
 In [prefiltered search](/database/helix-db/query-guides/prefiltering), where BM25 ranks
 only the nodes or edges a
 [graph traversal](/learn/graph-databases/what-is-a-graph-database) reaches, the BM25
-statistics come from the full tenant partition rather than only from the candidates.
-A document's score therefore does not depend on which records are in the candidate
-set. Ranking only within a candidate set is the same idea as
+statistics come from the full tenant partition rather than only from the candidates. A
+document's score therefore does not depend on which records are in the candidate set.
+Ranking only within a candidate set is the same idea as
 [filtered vector search](/learn/vector-search/filtered-vector-search), applied to
-keywords. A [hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses BM25 and vector results in the database.
-See [Text indexes](/database/helix-db/query-guides/text-indexes) to create an index and
-run a search.
+keywords. A [hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses
+BM25 and vector results in the database. See
+[Text indexes](/database/helix-db/query-guides/text-indexes) to create an index and run
+a search.
 
 ## Frequently asked questions
 
@@ -23597,9 +23602,10 @@ on the same label, both searches rank records of that label:
   [graph traversal](/learn/graph-databases/what-is-a-graph-database), then search and
   fuse vector and BM25 rankings over that same candidate set.
 - Prefiltering guarantees that neither search returns a result outside the candidate
-  set, such as documents the current user cannot read. Each prefiltered search
-  returns at most 800 results. Prefiltered BM25 takes its term statistics from the
-  full tenant partition, not only from the candidate set.
+  set, such as documents the current user cannot read. Each prefiltered vector or
+  text search returns at most 800 results; a hybrid step returns at most its two `k`
+  values summed. Prefiltered BM25 takes its term statistics from the full tenant
+  partition, not only from the candidate set.
 - Vector results are ordered by distance, closest first, then ID. BM25 results are
   ordered by score, then ID. These orders give the ranks that rank-based fusion uses.
 - The application computes embeddings; HelixDB stores and indexes the vectors.
@@ -23852,8 +23858,9 @@ search, so a RAG index can live in one labeled
   chunks in one batch applies completely or not at all.
 
 The application computes embeddings, and HelixDB stores and indexes the vectors. A
-[hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses one vector and one BM25 search with reciprocal rank
-fusion inside the request; the application applies any reranking.
+[hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses one vector and
+one BM25 search with reciprocal rank fusion inside the request; the application applies
+any reranking.
 
 ## Frequently asked questions
 
@@ -24081,16 +24088,17 @@ beside the graph rather than in a separate system.
 Retrieval can traverse first and then search within the traversal. With
 [prefiltering](/database/helix-db/query-guides/prefiltering), the order is graph
 traversal, exact candidate membership, ranking, then top k, and a result outside the
-candidate set is never returned. A prefiltered search accepts up to 1,000,000 unique
-candidates and returns at most 800 results.
+candidate set is never returned. A prefiltered vector or text search accepts up to
+1,000,000 unique candidates and returns at most 800 results.
 [Traversals](/database/helix-db/query-guides/traversals) support bounded repeats and
 shortest paths for expansion.
 
-Each request is one ACID transaction over a committed snapshot, so the traversals, vector
-searches, and text searches in a request read the same data. The application computes
-embeddings, and HelixDB stores and indexes the vectors. A
-[hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses one vector and one BM25 search with reciprocal rank
-fusion; reranking, and fusing more lists, stay in the application.
+Each request is one ACID transaction over a committed snapshot, so the traversals,
+vector searches, and text searches in a request read the same data. The application
+computes embeddings, and HelixDB stores and indexes the vectors. A
+[hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses one vector and
+one BM25 search with reciprocal rank fusion; reranking, and fusing more lists, stay in
+the application.
 
 ## Frequently asked questions
 
@@ -24295,11 +24303,12 @@ search, so the requirements above can be met in one labeled
 
 The recall pattern is to build the visible candidate set first with a graph traversal,
 then run [prefiltered](/database/helix-db/query-guides/prefiltering) vector and BM25
-search inside it, so a memory outside the set is never returned. Each request runs as one
-ACID transaction, so the traversal and both searches read the same snapshot. The
+search inside it, so a memory outside the set is never returned. Each request runs as
+one ACID transaction, so the traversal and both searches read the same snapshot. The
 application computes embeddings; HelixDB stores and indexes the vectors. A
-[hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses the vector and BM25 results inside the candidate set
-with reciprocal rank fusion; reranking stays in the application.
+[hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses the vector and
+BM25 results inside the candidate set with reciprocal rank fusion; reranking stays in
+the application.
 
 ## Frequently asked questions
 
@@ -24536,8 +24545,9 @@ flowchart TD
    user, and lifecycle filters to every memory reached, include earlier versions only when
    the question asks for history, and keep traversal depth bounded.
 5. **Fuse and rerank.** Merge the vector and keyword lists, for example with reciprocal
-   rank fusion as in [hybrid search](/learn/full-text-search/hybrid-search), then adjust
-   by salience, recency, and relationship type.
+   rank fusion as in [hybrid search](/learn/full-text-search/hybrid-search), or natively
+   with a [hybrid search](/database/helix-db/query-guides/hybrid-search) step. Then
+   adjust by salience, recency, and relationship type.
 6. **Assemble context.** Include the profile, the top memories with their sources, and
    supporting chunks within a token budget, without embeddings.
 
@@ -24577,9 +24587,9 @@ edges in one [labeled property graph](/database/helix-db/core-concepts/data-mode
   edges, and the old version's invalidation consistent. See
   [guarantees](/database/helix-cloud/operate/guarantees).
 
-A [hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses the vector and BM25 recall with
-reciprocal rank fusion inside the request. Salience, recency, and relationship
-reranking stay in the application.
+A [hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses the vector
+and BM25 recall with reciprocal rank fusion inside the request. Salience, recency, and
+relationship reranking stay in the application.
 
 ## Frequently asked questions
 
@@ -24982,8 +24992,8 @@ ACID transaction per request:
   A newly created index backfills existing data asynchronously and becomes visible
   only after validation and atomic activation.
 - **Application-side pieces.** The application computes embeddings and applies any
-  reranking. A [hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses one vector and one BM25 search in the
-  database with reciprocal rank fusion.
+  reranking. A [hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses
+  one vector and one BM25 search in the database with reciprocal rank fusion.
 
 See the [introduction](/database/helix-db/start-here/introduction), the
 [data model](/database/helix-db/core-concepts/data-model),

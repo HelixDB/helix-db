@@ -584,9 +584,9 @@ func runtimeFixtures() []fixture {
 			"028b-read-hybrid-search-nodes",
 			read().VarAs("hybrid_hits", helix.G().HybridSearchNodes(
 				"ParityUser",
-				helix.VectorArm("embedding", []float32{1.0, 0.0, 0.0}, 3),
-				helix.TextArm("bio", "graph", 5),
-				4,
+				helix.VectorArm("embedding", []float32{1.0, 0.0, 0.0}, 2),
+				helix.TextArm("bio", "graph old records", 5),
+				2,
 			).Project(
 				helix.ProjectPropAs("externalId", "externalId"),
 				helix.ProjectPropAs("$rrf_score", "rrf"),
@@ -597,9 +597,9 @@ func runtimeFixtures() []fixture {
 			"028c-read-hybrid-search-edges",
 			read().VarAs("edge_hybrid_hits", helix.G().HybridSearchEdges(
 				"FOLLOWS",
-				helix.VectorArm("embedding", []float32{1.0, 0.0}, 5),
+				helix.VectorArm("embedding", []float32{1.0, 0.0}, 1),
 				helix.TextArm("note", "follows", 5),
-				3,
+				2,
 			).Project(
 				helix.ProjectPropAs("note", "note"),
 				helix.ProjectPropAs("$rrf_score", "rrf"),

@@ -817,9 +817,9 @@ def base_runtime_fixtures() -> list[RuntimeFixture]:
                     g()
                     .hybrid_search_nodes(
                         "ParityUser",
-                        HybridVectorArm.of("embedding", [1.0, 0.0, 0.0], 3),
-                        HybridTextArm.of("bio", "graph", 5),
-                        4,
+                        HybridVectorArm.of("embedding", [1.0, 0.0, 0.0], 2),
+                        HybridTextArm.of("bio", "graph old records", 5),
+                        2,
                     )
                     .project(
                         [
@@ -841,9 +841,9 @@ def base_runtime_fixtures() -> list[RuntimeFixture]:
                     g()
                     .hybrid_search_edges(
                         "FOLLOWS",
-                        HybridVectorArm.of("embedding", [1.0, 0.0], 5),
+                        HybridVectorArm.of("embedding", [1.0, 0.0], 1),
                         HybridTextArm.of("note", "follows", 5),
-                        3,
+                        2,
                     )
                     .project(
                         [

@@ -167,11 +167,12 @@ search, so the requirements above can be met in one labeled
 
 The recall pattern is to build the visible candidate set first with a graph traversal,
 then run [prefiltered](/database/helix-db/query-guides/prefiltering) vector and BM25
-search inside it, so a memory outside the set is never returned. Each request runs as one
-ACID transaction, so the traversal and both searches read the same snapshot. The
+search inside it, so a memory outside the set is never returned. Each request runs as
+one ACID transaction, so the traversal and both searches read the same snapshot. The
 application computes embeddings; HelixDB stores and indexes the vectors. A
-[hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses the vector and BM25 results inside the candidate set
-with reciprocal rank fusion; reranking stays in the application.
+[hybrid search](/database/helix-db/query-guides/hybrid-search) step fuses the vector and
+BM25 results inside the candidate set with reciprocal rank fusion; reranking stays in
+the application.
 
 ## Frequently asked questions
 

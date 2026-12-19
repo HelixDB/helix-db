@@ -200,9 +200,10 @@ on the same label, both searches rank records of that label:
   [graph traversal](/learn/graph-databases/what-is-a-graph-database), then search and
   fuse vector and BM25 rankings over that same candidate set.
 - Prefiltering guarantees that neither search returns a result outside the candidate
-  set, such as documents the current user cannot read. Each prefiltered search
-  returns at most 800 results. Prefiltered BM25 takes its term statistics from the
-  full tenant partition, not only from the candidate set.
+  set, such as documents the current user cannot read. Each prefiltered vector or
+  text search returns at most 800 results; a hybrid step returns at most its two `k`
+  values summed. Prefiltered BM25 takes its term statistics from the full tenant
+  partition, not only from the candidate set.
 - Vector results are ordered by distance, closest first, then ID. BM25 results are
   ordered by score, then ID. These orders give the ranks that rank-based fusion uses.
 - The application computes embeddings; HelixDB stores and indexes the vectors.
