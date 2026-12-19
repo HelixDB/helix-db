@@ -23,7 +23,7 @@ use super::index::VectorIndex;
 use super::model::Candidate;
 use super::policy::{
     AdaptiveBypassObservation, AdaptiveBypassPolicy, AdaptiveBypassState, Layer0Policy,
-    Layer0Query, SamplingDecision, SimHashContext, SimHashDecision,
+    Layer0Query, SamplingDecision, SimHashContext, SimHashDecision, BYPASS_WINDOW_EXPANSIONS,
 };
 use crate::search::vector::configuration::ProvenVectorMetadata;
 use crate::search::vector::distance::Distance;
@@ -279,16 +279,10 @@ impl<D: Distance> VectorIndex<D> {
         > = HashMap::new();
         let k = params.k();
         let ef = params.ef();
-        let base_sampling_ratio = params.simhash_sampling_ratio_override.unwrap_or(
-            UnitInterval::try_new(sampling_ratio)
-                .map_err(|error| HelixDbError::InvalidVectorConfig(error.into()))?,
-        );
-        let pre_simhash_sampling_ratio_override = params.pre_simhash_sampling_ratio_override;
-        let bypass_window_expansions = params.simhash_bypass_window_expansions.get();
-        let active_failure_prob = params.simhash_failure_prob_override.unwrap_or(
-            FailureProbability::try_new(adaptive_failure_prob)
-                .map_err(|error| HelixDbError::InvalidVectorConfig(error.into()))?,
-        );
+        let base_sampling_ratio = UnitInterval::try_new(sampling_ratio)
+            .map_err(|error| HelixDbError::InvalidVectorConfig(error.into()))?;
+        let active_failure_prob = FailureProbability::try_new(adaptive_failure_prob)
+            .map_err(|error| HelixDbError::InvalidVectorConfig(error.into()))?;
         let layer0_policy = Layer0Policy::from_deployed(
             D::SEMANTICS.metric(),
             params.simhash_mode,
@@ -298,17 +292,13 @@ impl<D: Distance> VectorIndex<D> {
             )
             .map_err(|error| HelixDbError::InvalidVectorConfig(error.into()))?,
             base_sampling_ratio,
-            pre_simhash_sampling_ratio_override,
+            params.pre_simhash_sampling_ratio_override,
             adaptive_enabled,
             active_failure_prob,
         )
         .with_adaptive_bypass(AdaptiveBypassPolicy::from_deployed(
             params.simhash_mode,
             params.ef,
-            params.simhash_bypass_min_frontier,
-            params.simhash_bypass_window_expansions,
-            params.simhash_bypass_min_filter_rate,
-            params.simhash_read_budget_multiplier,
         ));
         let layer0_query = layer0_policy.bind_query(query_simhash)?;
         let mut search_session = match layer0_query.query_simhash() {
@@ -754,11 +744,11 @@ impl<D: Distance> VectorIndex<D> {
                 simhash_window_filtered =
                     simhash_window_filtered.saturating_add(simhash_filtered_this_round);
                 simhash_window_expansions = simhash_window_expansions.saturating_add(1);
-                if simhash_window_expansions > bypass_window_expansions {
+                if simhash_window_expansions > BYPASS_WINDOW_EXPANSIONS.get() {
                     // Cheap exponential decay to keep adaptation responsive.
                     simhash_window_examined /= 2;
                     simhash_window_filtered /= 2;
-                    simhash_window_expansions = bypass_window_expansions / 2;
+                    simhash_window_expansions = BYPASS_WINDOW_EXPANSIONS.get() / 2;
                 }
             }
 

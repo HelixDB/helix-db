@@ -41,10 +41,6 @@ fn adaptive_bypass_policy(mode: SimHashMode) -> AdaptiveBypassPolicy {
     AdaptiveBypassPolicy::from_deployed(
         mode,
         SearchBeamWidth::try_new(64, ResultCount::try_new(10).unwrap()).unwrap(),
-        NonZeroUsize::new(24).unwrap(),
-        NonZeroUsize::new(4).unwrap(),
-        ratio(0.12),
-        NonZeroUsize::new(3).unwrap(),
     )
 }
 
@@ -439,38 +435,35 @@ fn adaptive_bypass_policy_owns_triggers_windows_and_cooldown() {
     });
     assert!(!too_small.bypassed);
     assert_eq!(too_small.bypass_trigger, AdaptiveBypassTrigger::None);
+}
 
-    let one_epoch = Layer0Policy::from_deployed(
-        VectorDistanceMetric::Cosine,
-        SimHashMode::Adaptive,
-        threshold(43),
-        ratio(0.5),
-        None,
-        true,
-        failure(0.1),
-    )
-    .with_adaptive_bypass(AdaptiveBypassPolicy::from_deployed(
-        SimHashMode::Adaptive,
-        SearchBeamWidth::try_new(64, crate::search::vector::ResultCount::try_new(10).unwrap())
-            .unwrap(),
-        NonZeroUsize::new(24).unwrap(),
-        NonZeroUsize::MIN,
-        ratio(0.12),
-        NonZeroUsize::new(3).unwrap(),
-    ))
-    .decide(SimHashContext {
-        adaptive_bypass: AdaptiveBypassObservation {
-            simhash_filter_reads: 192,
-            ..AdaptiveBypassObservation::idle()
-        },
-        ..context()
-    });
-    assert_eq!(
-        one_epoch.next_bypass_state,
-        AdaptiveBypassState::CoolingDown {
-            remaining: NonZeroUsize::MIN
-        }
-    );
+/// Only adaptive mode has a bypass budget: three SimHash filter reads per
+/// beam slot, never below the smallest frontier a window starts on, and
+/// saturating for a beam no query reaches.
+#[test]
+fn adaptive_bypass_budget_scales_with_the_beam_above_the_minimum_frontier() {
+    let beam = |ef| SearchBeamWidth::try_new(ef, ResultCount::try_new(1).unwrap()).unwrap();
+    for (ef, read_budget) in [
+        (1, 24),
+        (8, 24),
+        (9, 27),
+        (64, 192),
+        (usize::MAX, usize::MAX),
+    ] {
+        assert_eq!(
+            AdaptiveBypassPolicy::from_deployed(SimHashMode::Adaptive, beam(ef)),
+            AdaptiveBypassPolicy::Windowed {
+                read_budget: NonZeroUsize::new(read_budget).unwrap()
+            },
+            "beam {ef}"
+        );
+    }
+    for mode in [SimHashMode::Always, SimHashMode::Off] {
+        assert_eq!(
+            AdaptiveBypassPolicy::from_deployed(mode, beam(64)),
+            AdaptiveBypassPolicy::Disabled
+        );
+    }
 }
 
 #[test]

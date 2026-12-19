@@ -28,25 +28,6 @@ use crate::search::vector::{
 /// Verifies deterministic prefetch ranking and deferred visited-state ownership.
 #[test]
 fn helper_contracts() {
-    assert!(SearchParams::new(1)
-        .unwrap()
-        .with_simhash_bypass_tuning(0, 1, 0.5, 1)
-        .is_err());
-    assert!(SearchParams::new(1)
-        .unwrap()
-        .with_simhash_bypass_tuning(1, 0, 0.5, 1)
-        .is_err());
-    assert!(SearchParams::new(1)
-        .unwrap()
-        .with_simhash_bypass_tuning(1, 1, 0.5, 0)
-        .is_err());
-    assert!(SearchParams::new(1)
-        .unwrap()
-        .with_simhash_bypass_tuning(1, 1, f32::NAN, 1)
-        .is_err());
-    assert!(SearchParams::throughput_profile_floor_92(0).is_err());
-    assert!(SearchParams::throughput_profile_floor_92(1).is_ok());
-
     assert!(select_layer0_neighbor_prefetch_targets(
         &[(1, 1.0)],
         &HashMap::new(),
@@ -457,106 +438,59 @@ async fn session_contracts() {
     assert!(pre_sample_stats.pre_simhash_sample_kept > 0);
     assert!(pre_sample_stats.pre_simhash_sample_dropped > 0);
 
-    let mut deferred_stats = SearchStats::default();
-    let mut deferred = SearchSession::new(
-        &index,
-        &txn,
-        SearchObserver::collecting(&mut deferred_stats),
-    );
-    assert!(!deferred
-        .run_proven(
-            &proven,
-            &[1.0, 0.0, 0.0],
-            &SearchParams::new(10)
-                .unwrap()
-                .with_ef(10)
-                .unwrap()
-                .with_simhash_mode(SimHashMode::Always)
-                .with_pre_simhash_sampling_ratio(1.0)
-                .unwrap()
-                .with_simhash_sampling_ratio(0.000_001)
-                .unwrap(),
+    // The stored sampling ratio decides post-threshold sampling: a tiny one
+    // defers almost every candidate that passed, and zero defers them all.
+    let sampled_query_vector = [1.0, 0.0, 0.0];
+    let sampled_query = Item::<Cosine>::new(sampled_query_vector.to_vec());
+    let sampled_query_simhash = index
+        .simhash_cache(3)
+        .unwrap()
+        .simhasher()
+        .hash_from_slice(&sampled_query_vector)
+        .unwrap();
+    let sampled_params = SearchParams::new(10)
+        .unwrap()
+        .with_ef(10)
+        .unwrap()
+        .with_simhash_mode(SimHashMode::Always)
+        .with_pre_simhash_sampling_ratio(1.0)
+        .unwrap();
+    let (deferred_results, deferred_stats) = index
+        .search_layer0_with_simhash::<true>(
+            &txn,
+            &sampled_query,
+            || Ok(sampled_query_simhash),
+            expected_dimension,
+            entry,
+            &sampled_params,
+            metadata.config.simhash_threshold,
+            0.000_001,
+            metadata.config.adaptive_enabled,
+            metadata.config.adaptive_failure_prob,
         )
         .await
-        .unwrap()
-        .is_empty());
+        .unwrap();
+    assert!(!deferred_results.is_empty());
     assert!(deferred_stats.simhash_passed_before_sampling > 0);
 
-    let mut zero_sample_stats = SearchStats::default();
-    let mut zero_sample = SearchSession::new(
-        &index,
-        &txn,
-        SearchObserver::collecting(&mut zero_sample_stats),
-    );
-    assert!(!zero_sample
-        .run_proven(
-            &proven,
-            &[1.0, 0.0, 0.0],
-            &SearchParams::new(10)
-                .unwrap()
-                .with_ef(10)
-                .unwrap()
-                .with_simhash_mode(SimHashMode::Always)
-                .with_pre_simhash_sampling_ratio(1.0)
-                .unwrap()
-                .with_simhash_sampling_ratio(0.0)
-                .unwrap(),
+    let (zero_sample_results, zero_sample_stats) = index
+        .search_layer0_with_simhash::<true>(
+            &txn,
+            &sampled_query,
+            || Ok(sampled_query_simhash),
+            expected_dimension,
+            entry,
+            &sampled_params,
+            metadata.config.simhash_threshold,
+            0.0,
+            metadata.config.adaptive_enabled,
+            metadata.config.adaptive_failure_prob,
         )
         .await
-        .unwrap()
-        .is_empty());
+        .unwrap();
+    assert!(!zero_sample_results.is_empty());
     assert!(zero_sample_stats.simhash_passed_before_sampling > 0);
     assert_eq!(zero_sample_stats.simhash_passed_after_sampling, 0);
-
-    let mut adaptive_stats = SearchStats::default();
-    let mut adaptive = SearchSession::new(
-        &index,
-        &txn,
-        SearchObserver::collecting(&mut adaptive_stats),
-    );
-    assert!(!adaptive
-        .run_proven(
-            &proven,
-            &[1.0, 0.0, 0.0],
-            &SearchParams::new(10)
-                .unwrap()
-                .with_ef(10)
-                .unwrap()
-                .with_simhash_mode(SimHashMode::Adaptive)
-                .with_pre_simhash_sampling_ratio(1.0)
-                .unwrap()
-                .with_simhash_bypass_tuning(1, 3, 0.0, 1)
-                .unwrap(),
-        )
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(adaptive_stats.simhash_bypass_trigger_budget > 0);
-
-    let mut low_yield_stats = SearchStats::default();
-    let mut low_yield = SearchSession::new(
-        &index,
-        &txn,
-        SearchObserver::collecting(&mut low_yield_stats),
-    );
-    assert!(!low_yield
-        .run_proven(
-            &proven,
-            &[1.0, 0.0, 0.0],
-            &SearchParams::new(10)
-                .unwrap()
-                .with_ef(10)
-                .unwrap()
-                .with_simhash_mode(SimHashMode::Adaptive)
-                .with_pre_simhash_sampling_ratio(1.0)
-                .unwrap()
-                .with_simhash_bypass_tuning(1, 1, 1.0, usize::MAX)
-                .unwrap(),
-        )
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(low_yield_stats.simhash_bypass_trigger_low_yield > 0);
 
     let exact_query_vector = [0.0, 0.0, 1.0];
     let exact_query = Item::<Cosine>::new(exact_query_vector.to_vec());
