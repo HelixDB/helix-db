@@ -1141,6 +1141,277 @@ fn test_select_layer0_neighbor_prefetch_targets_respects_minimum_and_budget() {
     assert_eq!(budget_limited, vec![2u64]);
 }
 
+/// What searches with the shipped defaults and with each kept measurement
+/// dial return and count on one fixed graph per metric.
+///
+/// Production builds only `SearchParams::new(k)`; tests also turn the beam,
+/// the SimHash mode and the pre-filter sampling ratio. Each line is one
+/// query and parameter set: the result IDs in order, then every counter the
+/// search keeps, except the clock readings.
+const COSINE_DEFAULT_AND_DIAL_SEARCHES: &[&str] = &[
+    "10001 default [108, 253, 379, 201, 43, 218, 45, 340, 68, 308] steps=101 examined=3045 hashes=378/149/0/229/229 loaded=229 distances=230 reads=709/100/379/378/1/230 multi=117/69/68/1/44 bypass=0/0 pre=0/0 triggers=0/0 averages=33.264706/0.80811614/97.44554",
+    "10001 unsampled [108, 253, 379, 201, 43, 218, 45, 340, 68, 308] steps=101 examined=3045 hashes=378/149/0/229/229 loaded=229 distances=230 reads=709/100/379/378/1/230 multi=117/69/68/1/44 bypass=0/0 pre=0/0 triggers=0/0 averages=33.264706/0.80811614/97.44554",
+    "10001 narrow [108, 253, 379] steps=42 examined=1249 hashes=303/113/0/190/190 loaded=190 distances=191 reads=536/41/304/303/1/191 multi=84/42/41/1/38 bypass=0/0 pre=174/150 triggers=0/0 averages=34.17073/0.8076487/38.785713",
+    "10001 single [108] steps=3 examined=59 hashes=50/10/0/40/40 loaded=40 distances=41 reads=95/3/51/50/1/41 multi=6/3/2/1/2 bypass=0/0 pre=0/0 triggers=0/0 averages=34.5/1.0/1.0",
+    "10001 always [108, 253, 201, 43, 45, 340, 68, 237, 145, 374] steps=44 examined=1343 hashes=340/297/0/43/43 loaded=43 distances=44 reads=429/44/341/340/1/44 multi=59/43/42/1/12 bypass=0/0 pre=34/20 triggers=0/0 averages=43.0/0.8/92.52273",
+    "10001 exact [108, 253, 379, 201, 43, 218, 45, 340, 68, 308] steps=101 examined=3042 hashes=0/0/0/380/380 loaded=380 distances=381 reads=862/100/381/0/381/381 multi=143/72/0/72/71 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/97.44554",
+    "10002 default [77, 312, 343, 302, 348, 208, 60, 326, 221, 200] steps=101 examined=3051 hashes=386/190/0/196/196 loaded=196 distances=197 reads=684/100/387/386/1/197 multi=114/74/73/1/36 bypass=0/0 pre=0/0 triggers=0/0 averages=31.534246/0.80530864/97.485146",
+    "10002 unsampled [77, 312, 343, 302, 348, 208, 60, 326, 221, 200] steps=101 examined=3051 hashes=386/190/0/196/196 loaded=196 distances=197 reads=684/100/387/386/1/197 multi=114/74/73/1/36 bypass=0/0 pre=0/0 triggers=0/0 averages=31.534246/0.80530864/97.485146",
+    "10002 narrow [77, 312, 343] steps=41 examined=1207 hashes=300/160/0/140/140 loaded=140 distances=141 reads=485/43/301/300/1/141 multi=76/41/40/1/31 bypass=0/0 pre=127/113 triggers=0/0 averages=33.025/0.8059328/38.878048",
+    "10002 single [77] steps=3 examined=93 hashes=68/25/0/43/43 loaded=43 distances=44 reads=116/3/69/68/1/44 multi=7/4/3/1/3 bypass=0/0 pre=0/0 triggers=0/0 averages=34.0/1.0/1.0",
+    "10002 always [208] steps=1 examined=32 hashes=15/15/0/0/0 loaded=0 distances=1 reads=18/1/16/15/1/1 multi=2/2/1/1/0 bypass=0/0 pre=15/17 triggers=0/0 averages=43.0/0.8/1.0",
+    "10002 exact [77, 312, 343, 302, 348, 208, 60, 326, 221, 200] steps=101 examined=3058 hashes=0/0/0/385/385 loaded=385 distances=386 reads=872/100/386/0/386/386 multi=145/73/0/73/72 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/97.485146",
+];
+
+/// [`COSINE_DEFAULT_AND_DIAL_SEARCHES`] for Euclidean, which neither filters
+/// nor samples, so every dial but the pre-sampling override and the beam is
+/// the exact search.
+const EUCLIDEAN_DEFAULT_AND_DIAL_SEARCHES: &[&str] = &[
+    "10001 default [108, 253, 218, 374, 43, 145, 134, 308, 318, 40] steps=101 examined=3058 hashes=0/0/0/386/386 loaded=386 distances=387 reads=874/100/387/0/387/387 multi=159/80/0/80/79 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/97.66337",
+    "10001 unsampled [108, 253, 218, 374, 43, 145, 134, 308, 318, 40] steps=101 examined=3058 hashes=0/0/0/386/386 loaded=386 distances=387 reads=874/100/387/0/387/387 multi=159/80/0/80/79 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/97.66337",
+    "10001 narrow [108, 253, 218] steps=41 examined=1231 hashes=0/0/0/316/316 loaded=316 distances=317 reads=674/40/317/0/317/317 multi=79/40/0/40/39 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/38.878048",
+    "10001 single [218] steps=4 examined=96 hashes=0/0/0/77/77 loaded=77 distances=78 reads=159/3/78/0/78/78 multi=7/4/0/4/3 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/1.0",
+    "10001 always [108, 253, 218, 374, 43, 145, 134, 308, 318, 40] steps=101 examined=3058 hashes=0/0/0/386/386 loaded=386 distances=387 reads=874/100/387/0/387/387 multi=159/80/0/80/79 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/97.66337",
+    "10001 exact [108, 253, 218, 374, 43, 145, 134, 308, 318, 40] steps=101 examined=3058 hashes=0/0/0/386/386 loaded=386 distances=387 reads=874/100/387/0/387/387 multi=159/80/0/80/79 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/97.66337",
+    "10002 default [77, 312, 343, 200, 302, 348, 208, 82, 332, 60] steps=101 examined=2978 hashes=0/0/0/387/387 loaded=387 distances=388 reads=876/100/388/0/388/388 multi=153/77/0/77/76 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/97.28713",
+    "10002 unsampled [77, 312, 343, 200, 302, 348, 208, 82, 332, 60] steps=101 examined=2978 hashes=0/0/0/387/387 loaded=387 distances=388 reads=876/100/388/0/388/388 multi=153/77/0/77/76 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/97.28713",
+    "10002 narrow [77, 312, 343] steps=41 examined=1192 hashes=0/0/0/323/323 loaded=323 distances=324 reads=688/40/324/0/324/324 multi=79/40/0/40/39 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/38.878048",
+    "10002 single [343] steps=3 examined=58 hashes=0/0/0/43/43 loaded=43 distances=44 reads=90/2/44/0/44/44 multi=5/3/0/3/2 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/1.0",
+    "10002 always [77, 312, 343, 200, 302, 348, 208, 82, 332, 60] steps=101 examined=2978 hashes=0/0/0/387/387 loaded=387 distances=388 reads=876/100/388/0/388/388 multi=153/77/0/77/76 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/97.28713",
+    "10002 exact [77, 312, 343, 200, 302, 348, 208, 82, 332, 60] steps=101 examined=2978 hashes=0/0/0/387/387 loaded=387 distances=388 reads=876/100/388/0/388/388 multi=153/77/0/77/76 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/97.28713",
+];
+
+/// [`EUCLIDEAN_DEFAULT_AND_DIAL_SEARCHES`] for Manhattan.
+const MANHATTAN_DEFAULT_AND_DIAL_SEARCHES: &[&str] = &[
+    "10001 default [108, 253, 340, 218, 43, 251, 308, 186, 119, 374] steps=111 examined=3332 hashes=0/0/0/390/390 loaded=390 distances=391 reads=892/110/391/0/391/391 multi=153/77/0/77/76 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/97.98198",
+    "10001 unsampled [108, 253, 340, 218, 43, 251, 308, 186, 119, 374] steps=111 examined=3332 hashes=0/0/0/390/390 loaded=390 distances=391 reads=892/110/391/0/391/391 multi=153/77/0/77/76 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/97.98198",
+    "10001 narrow [108, 253, 340] steps=47 examined=1432 hashes=0/0/0/343/343 loaded=343 distances=344 reads=734/46/344/0/344/344 multi=87/44/0/44/43 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/39.02128",
+    "10001 single [43] steps=2 examined=63 hashes=0/0/0/58/58 loaded=58 distances=59 reads=120/2/59/0/59/59 multi=5/3/0/3/2 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/1.0",
+    "10001 always [108, 253, 340, 218, 43, 251, 308, 186, 119, 374] steps=111 examined=3332 hashes=0/0/0/390/390 loaded=390 distances=391 reads=892/110/391/0/391/391 multi=153/77/0/77/76 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/97.98198",
+    "10001 exact [108, 253, 340, 218, 43, 251, 308, 186, 119, 374] steps=111 examined=3332 hashes=0/0/0/390/390 loaded=390 distances=391 reads=892/110/391/0/391/391 multi=153/77/0/77/76 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/97.98198",
+    "10002 default [302, 343, 312, 348, 77, 208, 82, 53, 58, 156] steps=103 examined=3038 hashes=0/0/0/388/388 loaded=388 distances=389 reads=880/102/389/0/389/389 multi=153/77/0/77/76 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/97.62136",
+    "10002 unsampled [302, 343, 312, 348, 77, 208, 82, 53, 58, 156] steps=103 examined=3038 hashes=0/0/0/388/388 loaded=388 distances=389 reads=880/102/389/0/389/389 multi=153/77/0/77/76 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/97.62136",
+    "10002 narrow [302, 343, 312] steps=42 examined=1199 hashes=0/0/0/335/335 loaded=335 distances=336 reads=713/41/336/0/336/336 multi=83/42/0/42/41 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/38.904762",
+    "10002 single [343] steps=2 examined=59 hashes=0/0/0/49/49 loaded=49 distances=50 reads=102/2/50/0/50/50 multi=5/3/0/3/2 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/1.0",
+    "10002 always [302, 343, 312, 348, 77, 208, 82, 53, 58, 156] steps=103 examined=3038 hashes=0/0/0/388/388 loaded=388 distances=389 reads=880/102/389/0/389/389 multi=153/77/0/77/76 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/97.62136",
+    "10002 exact [302, 343, 312, 348, 77, 208, 82, 53, 58, 156] steps=103 examined=3038 hashes=0/0/0/388/388 loaded=388 distances=389 reads=880/102/389/0/389/389 multi=153/77/0/77/76 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/97.62136",
+];
+
+/// [`COSINE_DEFAULT_AND_DIAL_SEARCHES`] on a wide cosine graph whose stored
+/// threshold filters nothing, so the adaptive bypass starts windows on both
+/// the read budget and low filter yield.
+const WIDE_COSINE_DEFAULT_AND_DIAL_SEARCHES: &[&str] = &[
+    "10001 default [108, 253, 379, 201, 43, 218, 45, 340, 68, 308] steps=101 examined=6209 hashes=331/0/0/397/397 loaded=397 distances=398 reads=896/100/398/331/67/398 multi=123/60/55/5/59 bypass=4/66 pre=125/73 triggers=0/1 averages=0.0/0.80722404/98.36633",
+    "10001 unsampled [108, 253, 379, 201, 43, 218, 45, 340, 68, 308] steps=101 examined=6209 hashes=401/0/0/401/397 loaded=397 distances=398 reads=896/100/398/397/1/398 multi=121/59/58/1/58 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/0.8073486/98.485146",
+    "10001 narrow [108, 253, 379] steps=42 examined=2532 hashes=267/0/0/366/366 loaded=366 distances=367 reads=777/43/367/267/100/367 multi=81/39/30/9/38 bypass=8/99 pre=226/188 triggers=2/0 averages=0.0/0.80799943/39.07143",
+    "10001 single [108] steps=3 examined=118 hashes=54/0/0/93/93 loaded=93 distances=94 reads=191/3/94/54/40/94 multi=6/3/1/2/2 bypass=1/39 pre=0/0 triggers=1/0 averages=0.0/1.0/1.0",
+    "10001 always [108, 253, 379, 201, 43, 218, 45, 340, 68, 308] steps=101 examined=6209 hashes=397/0/0/397/397 loaded=397 distances=398 reads=896/100/398/397/1/398 multi=127/62/61/1/61 bypass=0/0 pre=172/141 triggers=0/0 averages=0.0/0.8/97.84158",
+    "10001 exact [108, 253, 379, 201, 43, 218, 45, 340, 68, 308] steps=101 examined=6209 hashes=0/0/0/397/397 loaded=397 distances=398 reads=896/100/398/0/398/398 multi=117/59/0/59/58 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/98.514854",
+    "10002 default [77, 312, 343, 302, 348, 208, 60, 326, 221, 200] steps=101 examined=6230 hashes=394/0/0/394/394 loaded=394 distances=395 reads=890/100/395/394/1/395 multi=101/49/48/1/48 bypass=0/0 pre=85/65 triggers=0/0 averages=0.0/0.80735624/98.52475",
+    "10002 unsampled [77, 312, 343, 302, 348, 208, 60, 326, 221, 200] steps=101 examined=6230 hashes=305/0/0/401/394 loaded=394 distances=395 reads=890/100/395/303/92/395 multi=99/48/43/5/47 bypass=4/96 pre=0/0 triggers=0/1 averages=0.0/0.80742776/98.67326",
+    "10002 narrow [77, 312, 343] steps=41 examined=2491 hashes=300/0/0/374/374 loaded=374 distances=375 reads=791/41/375/300/75/375 multi=85/41/36/5/40 bypass=4/74 pre=222/199 triggers=0/1 averages=0.0/0.8057684/39.048782",
+    "10002 single [77] steps=2 examined=128 hashes=64/0/0/103/103 loaded=103 distances=104 reads=210/2/104/64/40/104 multi=5/3/1/2/2 bypass=1/39 pre=0/0 triggers=1/0 averages=0.0/1.0/1.0",
+    "10002 always [77, 312, 343, 302, 348, 208, 60, 326, 221, 200] steps=101 examined=6230 hashes=394/0/0/394/394 loaded=394 distances=395 reads=890/100/395/394/1/395 multi=105/51/50/1/50 bypass=0/0 pre=180/143 triggers=0/0 averages=0.0/0.8/97.80198",
+    "10002 exact [77, 312, 343, 302, 348, 208, 60, 326, 221, 200] steps=101 examined=6230 hashes=0/0/0/394/394 loaded=394 distances=395 reads=890/100/395/0/395/395 multi=95/48/0/48/47 bypass=0/0 pre=0/0 triggers=0/0 averages=0.0/1.0/98.67326",
+];
+
+/// Pins searches with the shipped defaults and the kept dials on a cosine
+/// graph with the shipped definition defaults.
+#[tokio::test]
+async fn default_and_dial_cosine_searches_keep_their_results_and_counters() {
+    assert_default_and_dial_searches::<Cosine>(
+        "cosine",
+        |config| config,
+        COSINE_DEFAULT_AND_DIAL_SEARCHES,
+    )
+    .await;
+}
+
+/// [`default_and_dial_cosine_searches_keep_their_results_and_counters`]
+/// for Euclidean.
+#[tokio::test]
+async fn default_and_dial_euclidean_searches_keep_their_results_and_counters() {
+    assert_default_and_dial_searches::<crate::search::vector::distance::Euclidean>(
+        "euclidean",
+        |config| config,
+        EUCLIDEAN_DEFAULT_AND_DIAL_SEARCHES,
+    )
+    .await;
+}
+
+/// [`default_and_dial_cosine_searches_keep_their_results_and_counters`]
+/// for Manhattan.
+#[tokio::test]
+async fn default_and_dial_manhattan_searches_keep_their_results_and_counters() {
+    assert_default_and_dial_searches::<crate::search::vector::distance::Manhattan>(
+        "manhattan",
+        |config| config,
+        MANHATTAN_DEFAULT_AND_DIAL_SEARCHES,
+    )
+    .await;
+}
+
+/// Pins searches whose adaptive bypass starts windows: 64 layer-zero links
+/// keep frontiers past the bypass minimum, and a zero stored threshold keeps
+/// the filter yield low.
+#[tokio::test]
+async fn default_and_dial_wide_cosine_searches_keep_their_results_and_counters() {
+    assert_default_and_dial_searches::<Cosine>(
+        "wide-cosine",
+        |config| config.with_m(32).with_m0(64).with_simhash_threshold(0),
+        WIDE_COSINE_DEFAULT_AND_DIAL_SEARCHES,
+    )
+    .await;
+}
+
+/// Builds one graph of metric `D` from the shipped definition defaults with
+/// a smaller construction beam, changed by `configure`, runs each pinned
+/// search on it and compares their descriptions with `expected`.
+///
+/// The points are on an integer grid, so every distance between them is
+/// exact in `f32` and the pins hold on every kernel.
+async fn assert_default_and_dial_searches<D: Distance>(
+    graph: &str,
+    configure: fn(VectorIndexConfig) -> VectorIndexConfig,
+    expected: &[&str],
+) {
+    const DIMENSION: usize = 16;
+    const NODES: u64 = 400;
+    let point = |seed: u64| -> Vec<f32> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        (0..DIMENSION)
+            .map(|component| {
+                state ^= state >> 33;
+                state = state.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+                state ^= state >> 29;
+                // A positive first component keeps every point valid for cosine.
+                match component {
+                    0 => (state % 8) as f32 + 1.0,
+                    _ => (state % 17) as f32 - 8.0,
+                }
+            })
+            .collect()
+    };
+
+    let db = Db::open(
+        format!("default-and-dial-searches-{graph}"),
+        Arc::new(InMemory::new()),
+    )
+    .await
+    .unwrap();
+    let name = format!("default-and-dial-searches-{graph}-index");
+    let config =
+        configure(VectorIndexConfig::new(&name, "embedding", DIMENSION).with_ef_construction(48));
+    let index = test_support::TestVectorIndex::<D>::new(test_support::configured_like::<D>(
+        test_support::handle::<D>(
+            &name,
+            crate::encoding::keys::scope::DataScope::LegacyUnscoped,
+            DIMENSION,
+        ),
+        &config,
+    ));
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+    index
+        .stage_create(&MeasuredVectorTransaction::new(&txn), config)
+        .await
+        .unwrap();
+    for node in 1..=NODES {
+        let layer = match node {
+            1 => 2,
+            node if node % 16 == 0 => 1,
+            _ => 0,
+        };
+        test_support::upsert(
+            &index,
+            &MeasuredVectorTransaction::new(&txn),
+            node,
+            &point(node),
+            Some(layer),
+        )
+        .await
+        .unwrap();
+    }
+    txn.commit().await.unwrap();
+
+    let dials = [
+        ("default", SearchParams::new(10).unwrap()),
+        (
+            "unsampled",
+            SearchParams::new(10)
+                .unwrap()
+                .with_pre_simhash_sampling_ratio(1.0)
+                .unwrap(),
+        ),
+        ("narrow", SearchParams::new(3).unwrap().with_ef(40).unwrap()),
+        ("single", SearchParams::new(1).unwrap().with_ef(1).unwrap()),
+        (
+            "always",
+            SearchParams::new(10)
+                .unwrap()
+                .with_simhash_mode(SimHashMode::Always),
+        ),
+        (
+            "exact",
+            SearchParams::new(10)
+                .unwrap()
+                .with_simhash_mode(SimHashMode::Off)
+                .with_pre_simhash_sampling_ratio(1.0)
+                .unwrap(),
+        ),
+    ];
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+    let mut lines = Vec::new();
+    for query in [10_001, 10_002] {
+        for (dial, params) in &dials {
+            let (results, stats) = index
+                .search_with_stats(&txn, &point(query), params)
+                .await
+                .unwrap();
+            let ids = results
+                .iter()
+                .map(|result| result.entity_id())
+                .collect::<Vec<_>>();
+            lines.push(format!(
+                "{query} {dial} {ids:?} steps={} examined={} hashes={}/{}/{}/{}/{} \
+                 loaded={} distances={} reads={}/{}/{}/{}/{}/{} multi={}/{}/{}/{}/{} \
+                 bypass={}/{} pre={}/{} triggers={}/{} averages={:?}/{:?}/{:?}",
+                stats.expansion_steps,
+                stats.neighbors_examined,
+                stats.simhash_examined,
+                stats.simhash_filtered,
+                stats.simhash_missing_hash,
+                stats.simhash_passed_before_sampling,
+                stats.simhash_passed_after_sampling,
+                stats.vectors_loaded,
+                stats.distance_computations,
+                stats.txn_get_total,
+                stats.txn_get_neighbors,
+                stats.txn_get_simhash,
+                stats.txn_get_simhash_filter,
+                stats.txn_get_simhash_key_derivation,
+                stats.txn_get_vectors,
+                stats.txn_multi_get_calls_total,
+                stats.txn_multi_get_calls_simhash,
+                stats.txn_multi_get_calls_simhash_filter,
+                stats.txn_multi_get_calls_simhash_key_derivation,
+                stats.txn_multi_get_calls_vectors,
+                stats.simhash_bypass_expansions,
+                stats.simhash_skipped_candidates,
+                stats.pre_simhash_sample_kept,
+                stats.pre_simhash_sample_dropped,
+                stats.simhash_bypass_trigger_budget,
+                stats.simhash_bypass_trigger_low_yield,
+                stats.avg_active_simhash_threshold,
+                stats.avg_active_sampling_ratio,
+                stats.avg_effective_beam_len,
+            ));
+        }
+    }
+    txn.rollback();
+    println!("{}", lines.join("\n"));
+    assert_eq!(lines, expected, "{graph}");
+}
+
 /// Stored vectors in the layer-zero policy fixture graphs.
 const POLICY_FIXTURE_NODES: u64 = 300;
 /// Component count of every policy fixture vector.
