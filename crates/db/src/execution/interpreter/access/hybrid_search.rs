@@ -6,7 +6,10 @@
 //! - **Bounds.** Each arm `k` and the fused `limit` are evaluated once.
 //!   `k` must be at most [`ir::MAX_SEARCH_RESULT_COUNT`] and `limit` at most
 //!   the sum of both `k`s; a value bound through a parameter that breaks either
-//!   rule fails with [`HelixDbError::Query`]. Nothing is clamped.
+//!   rule fails with the same [`error::PlannerError::InvalidHybridSearch`] a
+//!   literal gets (`invalid_search_result_count`, HTTP 400). A parameter that
+//!   is not a positive integer fails like the single searches. Nothing is
+//!   clamped.
 //! - **Demand isolation.** Each arm ranks exactly its own `k` results; the
 //!   downstream demand and `limit` only truncate the fused list, so a later
 //!   `limit(1)` returns the best fused row, not the best row of one arm.
@@ -36,7 +39,7 @@ use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use helix_planner::{ir, properties};
+use helix_planner::{error, ir, properties};
 
 use super::super::{ElementRef, ExecutionContext, ExecutionRow, ExecutionValue};
 use super::search::{RestrictedTextSearchRead, RestrictedVectorSearchRead, SearchReadLimit};
@@ -231,8 +234,10 @@ impl ExecutionContext<'_> {
         let arms = arm_ks.iter().map(|k| k.get()).sum::<usize>();
         let limit = self.search_limit(plan.limit()).await?.get();
         if limit > arms {
-            return Err(HelixDbError::Query(
-                ir::HybridSearchPlanError::LimitExceedsArms { limit, arms }.to_string(),
+            return Err(HelixDbError::Planner(
+                error::PlannerError::InvalidHybridSearch(
+                    ir::HybridSearchPlanError::LimitExceedsArms { limit, arms },
+                ),
             ));
         }
         Ok(HybridSearchBounds { arm_ks, limit })
@@ -241,12 +246,13 @@ impl ExecutionContext<'_> {
     async fn hybrid_arm_k(&self, arm: ir::RankArmRef<'_>) -> Result<NonZeroUsize> {
         let k = self.search_limit(arm.k()).await?;
         if k.get() > ir::MAX_SEARCH_RESULT_COUNT {
-            return Err(HelixDbError::Query(
-                ir::HybridSearchPlanError::ArmCountExceeded {
-                    kind: arm.kind(),
-                    actual: k.get(),
-                }
-                .to_string(),
+            return Err(HelixDbError::Planner(
+                error::PlannerError::InvalidHybridSearch(
+                    ir::HybridSearchPlanError::ArmCountExceeded {
+                        kind: arm.kind(),
+                        actual: k.get(),
+                    },
+                ),
             ));
         }
         Ok(k)

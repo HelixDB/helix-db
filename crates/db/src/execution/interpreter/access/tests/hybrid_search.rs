@@ -12,6 +12,7 @@ use std::num::NonZeroU64;
 use helix_ast::expr::StreamBound;
 use helix_ast::hybrid::{HybridTextArm, HybridVectorArm, RrfK};
 use helix_ast::{batch, query, traversal, value};
+use helix_planner::error::PlannerError;
 
 use super::support::*;
 use crate::error::{HelixDbError, IndexBackpressureResource};
@@ -1228,22 +1229,37 @@ async fn parameter_bounds_are_checked_when_read() {
         .expect_err("a zero k past the window");
     assert!(matches!(error, HelixDbError::Query(_)), "{error:?}");
 
-    for (shape, params) in [
+    // Breaking a hybrid count rule fails with the typed error a literal gets;
+    // a value that is not a positive integer fails like the single searches.
+    let vk_801 = ir::HybridSearchPlanError::ArmCountExceeded {
+        kind: catalog::SearchIndexKind::Vector,
+        actual: 801,
+    };
+    let tk_801 = ir::HybridSearchPlanError::ArmCountExceeded {
+        kind: catalog::SearchIndexKind::Text,
+        actual: 801,
+    };
+    let limit_8 = ir::HybridSearchPlanError::LimitExceedsArms { limit: 8, arms: 7 };
+    for (shape, params, hybrid) in [
         (
             "vector k above 800",
             [("vk", int(801)), ("tk", int(4)), ("limit", int(5))],
+            Some(&vk_801),
         ),
         (
             "text k above 800",
             [("vk", int(3)), ("tk", int(801)), ("limit", int(5))],
+            Some(&tk_801),
         ),
         (
             "zero k",
             [("vk", int(0)), ("tk", int(4)), ("limit", int(1))],
+            None,
         ),
         (
             "limit above the arms",
             [("vk", int(3)), ("tk", int(4)), ("limit", int(8))],
+            Some(&limit_8),
         ),
         (
             "non-integer limit",
@@ -1252,15 +1268,26 @@ async fn parameter_bounds_are_checked_when_read() {
                 ("tk", int(4)),
                 ("limit", query::QueryValue::String("5".into())),
             ],
+            None,
         ),
     ] {
         let error = query_hits(&db, search(), strong, &params)
             .await
             .expect_err(shape);
-        assert!(
-            matches!(error, HelixDbError::Query(_)),
-            "{shape}: {error:?}"
-        );
+        match hybrid {
+            Some(expected) => assert!(
+                matches!(
+                    &error,
+                    HelixDbError::Planner(PlannerError::InvalidHybridSearch(actual))
+                        if actual == expected
+                ),
+                "{shape}: {error:?}"
+            ),
+            None => assert!(
+                matches!(error, HelixDbError::Query(_)),
+                "{shape}: {error:?}"
+            ),
+        }
     }
     let error = query_hits(&db, search(), strong, &[("vk", int(3)), ("tk", int(4))])
         .await
@@ -1795,18 +1822,26 @@ async fn within_parameters_are_read_only_for_a_non_empty_input() {
         .await
         .expect_err("a zero k past the window");
     assert!(matches!(error, HelixDbError::Query(_)), "{error:?}");
-    for (shape, params) in [
+    let vk_801 = ir::HybridSearchPlanError::ArmCountExceeded {
+        kind: catalog::SearchIndexKind::Vector,
+        actual: 801,
+    };
+    let limit_8 = ir::HybridSearchPlanError::LimitExceedsArms { limit: 8, arms: 7 };
+    for (shape, params, hybrid) in [
         (
             "vector k above 800",
             [("vk", int(801)), ("tk", int(4)), ("limit", int(5))],
+            Some(&vk_801),
         ),
         (
             "zero k",
             [("vk", int(3)), ("tk", int(0)), ("limit", int(1))],
+            None,
         ),
         (
             "limit above the arms",
             [("vk", int(3)), ("tk", int(4)), ("limit", int(8))],
+            Some(&limit_8),
         ),
         (
             "non-integer k",
@@ -1815,15 +1850,26 @@ async fn within_parameters_are_read_only_for_a_non_empty_input() {
                 ("tk", int(4)),
                 ("limit", int(5)),
             ],
+            None,
         ),
     ] {
         let error = query_hits(&db, search(docs()), strong, &params)
             .await
             .expect_err(shape);
-        assert!(
-            matches!(error, HelixDbError::Query(_)),
-            "{shape}: {error:?}"
-        );
+        match hybrid {
+            Some(expected) => assert!(
+                matches!(
+                    &error,
+                    HelixDbError::Planner(PlannerError::InvalidHybridSearch(actual))
+                        if actual == expected
+                ),
+                "{shape}: {error:?}"
+            ),
+            None => assert!(
+                matches!(error, HelixDbError::Query(_)),
+                "{shape}: {error:?}"
+            ),
+        }
     }
     let error = query_hits(
         &db,

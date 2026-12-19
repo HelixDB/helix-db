@@ -467,19 +467,21 @@ impl RestrictedHybridSearchPlan {
 /// Invalid hybrid search plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HybridSearchPlanError {
-    /// A literal arm `k` is above [`ir::MAX_SEARCH_RESULT_COUNT`].
+    /// An arm `k` is above [`ir::MAX_SEARCH_RESULT_COUNT`]: a literal at
+    /// planning, or a parameter when the interpreter reads it.
     ArmCountExceeded {
         /// The arm.
         kind: catalog::SearchIndexKind,
-        /// Its literal `k`.
+        /// Its `k`.
         actual: usize,
     },
-    /// A literal `limit` is above what the arms can return.
+    /// A `limit` is above what the arms can return: a literal at planning, or
+    /// a parameter when the interpreter reads it.
     LimitExceedsArms {
-        /// The literal limit.
+        /// The limit.
         limit: usize,
-        /// Literal arm `k`s summed, counting an expression `k` as
-        /// [`ir::MAX_SEARCH_RESULT_COUNT`].
+        /// Arm `k`s summed. At planning, an expression `k` counts as
+        /// [`ir::MAX_SEARCH_RESULT_COUNT`]; when read, each is its value.
         arms: usize,
     },
     /// The literal `limit` is zero.

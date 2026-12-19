@@ -601,12 +601,12 @@ latest writes.
 
 | Code | Cause |
 | --- | --- |
-| `invalid_search_result_count` | A literal arm `k` is 0 or above 800, or a literal `limit` is 0 or above the arms' `k` summed (a parameter `k` counts as 800) |
-| `invalid_search_result_count_expression` | `limit` or an arm `k` is a constant that is not an integer |
-| `invalid_query` | A parameter breaks the same count rules, or a partitioned index is searched without a tenant value |
+| `invalid_search_result_count` | An arm `k` is above 800, or `limit` is above the arms' `k` summed, whether written literally or bound through a parameter (at planning, a parameter `k` counts as 800). Also a literal `k` or `limit` of 0 |
+| `invalid_search_result_count_expression` | `limit` or an arm `k` is a constant that is not a positive integer, such as a string, a float or a negative number |
+| `invalid_query` | A parameter `k` or `limit` is 0, negative or not an integer; a query text or query vector parameter has the wrong type or shape; or a partitioned index is searched without a tenant value |
 | `invalid_search_tenant` | A tenant value for unpartitioned indexes, or indexes partitioned differently |
-| `invalid_search_tenant_value` | The tenant value is `null` |
-| `invalid_search_input` | The query text or query vector has the wrong shape, such as a number for the text |
+| `invalid_search_tenant_value` | A literal tenant value is `null`. A tenant parameter bound to `null` matches no tenant and returns no hits |
+| `invalid_search_input` | A literal query text or query vector has the wrong shape, such as a number for the text |
 | `invalid_vector_dimension` | The query vector's length differs from the vector index's dimension |
 | `index_not_found` | Either index is missing or not active yet |
 | `index_backpressure` | A `strong` arm passed its bound on unpublished work; retry with backoff |

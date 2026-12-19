@@ -4,9 +4,10 @@
 //! runs. A hybrid step returns exactly the reciprocal rank fusion of the
 //! vector and BM25 searches it names, as those searches answer in the same
 //! request: rows carry `$rrf_score`, plus `$distance` / `$score` from the arms
-//! that found them, in sorted key order. Literal counts fail planning with the
-//! search result-count codes; the same counts bound through parameters fail
-//! with `invalid_query` when they are read. Tenant-scoped indexes created
+//! that found them, in sorted key order. Counts that break the hybrid count
+//! rules fail with `invalid_search_result_count`, whether literal or bound
+//! through parameters; a parameter that is not a positive integer fails with
+//! `invalid_query` like the single searches. Tenant-scoped indexes created
 //! through DDL partition both arms, and results survive a disk reopen.
 
 use std::collections::BTreeMap;
@@ -556,9 +557,10 @@ async fn bindings_after_a_hybrid_step_project_its_scores() {
     db.close().await.expect("hybrid fixture closes");
 }
 
-/// The source and prefiltered forms share one validation contract: literal
-/// counts fail planning with the search result-count codes, and the same
-/// counts bound through parameters fail with `invalid_query` when read.
+/// The source and prefiltered forms share one validation contract: counts
+/// that break the hybrid count rules fail with `invalid_search_result_count`,
+/// whether literal (at planning) or bound through parameters (when read). A
+/// parameter that is not a positive integer fails with `invalid_query`.
 #[tokio::test]
 async fn hybrid_counts_fail_with_the_search_result_count_codes() {
     let db = open_seeded("hybrid-count-errors", None).await;
@@ -667,8 +669,14 @@ async fn hybrid_counts_fail_with_the_search_result_count_codes() {
             (
                 "vector k above 800",
                 [int(801), int(4), int(5)],
-                QueryErrorCode::InvalidQuery,
+                QueryErrorCode::InvalidSearchResultCount,
                 "hybrid search vector k must be at most 800, got 801",
+            ),
+            (
+                "text k above 800",
+                [int(4), int(801), int(5)],
+                QueryErrorCode::InvalidSearchResultCount,
+                "hybrid search text k must be at most 800, got 801",
             ),
             (
                 "zero text k",
@@ -679,7 +687,7 @@ async fn hybrid_counts_fail_with_the_search_result_count_codes() {
             (
                 "limit above the arms",
                 [int(4), int(5), int(10)],
-                QueryErrorCode::InvalidQuery,
+                QueryErrorCode::InvalidSearchResultCount,
                 "hybrid search limit must be at most the 9 results its arms return, got 10",
             ),
             (

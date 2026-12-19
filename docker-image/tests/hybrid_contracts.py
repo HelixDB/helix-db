@@ -291,7 +291,7 @@ def check(client, model, phase):
 
 
 def check_rejections(client):
-    """Literal bounds fail at plan time; parameter-bound ones at run time."""
+    """Count rules fail with 400 whether literal or bound; a parameter k of 0 is 500."""
     query_vector, query_text = QUERIES[0]
     rejected = [
         ({"h": G().hybrid_search_nodes("Doc", VECTOR.of("embedding", query_vector, 801),
@@ -304,7 +304,15 @@ def check_rejections(client):
             "Doc", VECTOR.with_("embedding", dsl.PropertyInput.value(
                 dsl.PropertyValue.f32_array(query_vector)), dsl.Expr.param("k")),
             TEXT.of("body", query_text, 5), 5)},
-         {"k": 801}, 500, "invalid_query"),
+         {"k": 801}, 400, "invalid_search_result_count"),
+        ({"h": G().hybrid_search_nodes("Doc", VECTOR.of("embedding", query_vector, 5),
+                                       TEXT.of("body", query_text, 5), dsl.Expr.param("limit"))},
+         {"limit": 11}, 400, "invalid_search_result_count"),
+        ({"h": G().hybrid_search_nodes(
+            "Doc", VECTOR.with_("embedding", dsl.PropertyInput.value(
+                dsl.PropertyValue.f32_array(query_vector)), dsl.Expr.param("k")),
+            TEXT.of("body", query_text, 5), 5)},
+         {"k": 0}, 500, "invalid_query"),
     ]
     for traversals, parameters, status, code in rejected:
         try:
