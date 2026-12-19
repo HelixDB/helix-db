@@ -129,6 +129,10 @@ name = "shortest_path_reach"
 harness = false
 
 [[bench]]
+name = "hybrid_search"
+harness = false
+
+[[bench]]
 name = "secondary_equality_hot_path"
 harness = false
 required-features = ["bench-internals"]
