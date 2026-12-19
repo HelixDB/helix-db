@@ -400,3 +400,78 @@ fn annotate(row: &mut ExecutionRow, hit: &rank_fusion::FusedHit<2>, arms: &[ArmH
             );
         });
 }
+
+#[cfg(test)]
+mod tests {
+    use helix_ast::expr::StreamBound;
+    use helix_ast::hybrid::{HybridTextArm, HybridVectorArm, RrfK};
+    use helix_planner::{catalog, context, planning};
+
+    use super::super::super::test_support;
+    use super::*;
+
+    /// The planner only feeds element streams to the step; any other value is
+    /// a query error, not a panic.
+    #[tokio::test]
+    async fn within_rejects_a_value_that_is_not_an_element_stream() {
+        let db = test_support::open_db("hybrid-within-non-stream").await;
+        let key = |property| {
+            catalog::SearchIndexKey::try_new(catalog::ElementKind::Node, "Doc", property).unwrap()
+        };
+        let indexes = catalog::IndexCatalogSnapshot::default()
+            .with_vector(key("embedding"), catalog::SearchIndexScope::Unscoped)
+            .with_text(key("body"), catalog::SearchIndexScope::Unscoped);
+        let plan = planning::search::node_hybrid_search(
+            &indexes,
+            planning::search::HybridSearchAst {
+                label: "Doc",
+                tenant_value: None,
+                vector: &HybridVectorArm::new("embedding", vec![1.0, 0.0], 5),
+                text: &HybridTextArm::new("body", "graph", 5),
+                rrf_k: RrfK::DEFAULT,
+                limit: &StreamBound::Literal(3),
+            },
+        )
+        .unwrap();
+        let ctx = ExecutionContext::new(&db, context::ParamBindings::default());
+
+        let error = ctx
+            .restricted_hybrid_search(
+                ExecutionValue::Count(1),
+                &ir::RestrictedHybridSearchPlan::Nodes(plan),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, HelixDbError::Query(message)
+                if message == "hybrid_search expected an element stream input"),
+            "{error:?}"
+        );
+        db.close().await.unwrap();
+    }
+
+    /// An arm that lists an entity twice breaks the arms' uniqueness
+    /// invariant and fails the step instead of double-counting it.
+    #[test]
+    fn a_duplicate_arm_hit_is_an_invariant_violation() {
+        let arms = [
+            ArmHits {
+                annotation: "$distance",
+                hits: vec![(1, 0.1), (2, 0.2)],
+            },
+            ArmHits {
+                annotation: "$score",
+                hits: vec![(3, 2.0), (3, 1.0)],
+            },
+        ];
+
+        let error = fuse(&arms, RrfK::DEFAULT, 10).unwrap_err();
+
+        assert!(
+            matches!(&error, HelixDbError::InvariantViolation(message)
+                if message == "hybrid search arm 1 returned entity 3 twice"),
+            "{error:?}"
+        );
+    }
+}
