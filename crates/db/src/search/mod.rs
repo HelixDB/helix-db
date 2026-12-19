@@ -138,6 +138,12 @@ pub fn vector_tenant_index_name_prefix(
     )
 }
 
+/// Prefix of every retired JSON text manifest row in `scope`, for backups
+/// that still copy the blobs those rows name.
+pub(crate) fn make_text_index_manifest_scan_prefix_scoped(scope: DataScope) -> Bytes {
+    key_metadata::manifest_scan_prefix(scope)
+}
+
 pub fn make_text_index_manifest_prefix_scoped(
     scope: DataScope,
     element_type: TextElementType,

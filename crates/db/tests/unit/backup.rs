@@ -27,6 +27,7 @@ use crate::encoding::v2::keys::{
     GlobalKey, ManagedIndexKey, PartitionFingerprint, RecordKind, ScopedKey, TextBuildArtifactKey,
     TextManifestPageKey, TextManifestRootKey, HASH_LEN,
 };
+use crate::encoding::v2::legacy::text::storage_keys;
 use crate::encoding::v2::values::{
     encode_build_artifact, encode_manifest_page, INDEX_V2_VALUE_VERSION,
     INDEX_V3_SPLIT_VALUE_VERSION,
@@ -356,7 +357,7 @@ fn text_blob_refs_reads_legacy_manifests_in_every_scope() {
     let name = "fts:n:Doc:body";
     let manifest = legacy_manifest(name, &blobs);
     for scope in scopes() {
-        let key = crate::search::make_text_index_manifest_key_scoped(scope, name);
+        let key = storage_keys::manifest_key(scope, name);
         assert_eq!(
             text_blob_refs(&key, &value(manifest.clone())).unwrap(),
             blobs,
@@ -382,9 +383,9 @@ fn text_blob_refs_reads_legacy_manifests_in_every_scope() {
         // of the manifest prefix, name no blob whatever their value.
         let short = &bare[..bare.len() - 1];
         let others = [
-            crate::encoding::v2::legacy::text::storage_keys::transaction_guard_key(scope, name),
-            crate::encoding::v2::legacy::text::storage_keys::version_counter_key(scope, name),
-            crate::encoding::v2::legacy::text::storage_keys::live_state_key(scope, name, 9),
+            storage_keys::transaction_guard_key(scope, name),
+            storage_keys::version_counter_key(scope, name),
+            storage_keys::live_state_key(scope, name, 9),
             Bytes::copy_from_slice(short),
         ];
         for other in others {
@@ -486,7 +487,7 @@ impl RowSpec {
                 let name = format!("fts:n:Doc{name}:body");
                 let blobs = blobs.iter().copied().map(blob_ref).collect::<Vec<_>>();
                 (
-                    crate::search::make_text_index_manifest_key_scoped(scope, &name),
+                    storage_keys::manifest_key(scope, &name),
                     legacy_manifest(&name, &blobs),
                 )
             }
@@ -651,7 +652,7 @@ async fn referenced_text_blobs_reads_legacy_manifests_the_migration_fixtures_wri
         .await
         .unwrap()
         .expect("a non-empty fixture produces a manifest");
-        let key = crate::search::make_text_index_manifest_key_scoped(scope, &name);
+        let key = storage_keys::manifest_key(scope, &name);
         raw.put(
             &key,
             crate::encoding::v2::legacy::text::manifest::encode_for_contract(&manifest).unwrap(),
@@ -693,10 +694,7 @@ async fn referenced_text_blobs_rejects_an_undecodable_page_or_legacy_manifest_in
     let rows = scopes().into_iter().flat_map(|scope| {
         [
             (scope, page_key(scope, root(1, 1, 1), 0)),
-            (
-                scope,
-                crate::search::make_text_index_manifest_key_scoped(scope, "fts:garbage"),
-            ),
+            (scope, storage_keys::manifest_key(scope, "fts:garbage")),
         ]
     });
     for (scope, key) in rows {
