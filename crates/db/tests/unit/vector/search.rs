@@ -1207,6 +1207,94 @@ struct PolicyFixtureOutcome {
     simhash_filtered: usize,
     pre_simhash_sample_dropped: usize,
     simhash_passed_after_sampling: usize,
+    /// FNV-1a over every non-timing [`SearchStats`] field of every query.
+    counter_digest: u64,
+}
+
+/// FNV-1a over every non-timing counter, in declaration order.
+///
+/// The exhaustive destructuring makes a new counter a compile error here, so
+/// the fixture pins cannot silently stop covering it.
+fn policy_fixture_counter_digest(hash: u64, stats: &SearchStats) -> u64 {
+    let SearchStats {
+        expansion_steps,
+        neighbors_examined,
+        simhash_filtered,
+        simhash_examined,
+        simhash_missing_hash,
+        simhash_passed_before_sampling,
+        simhash_passed_after_sampling,
+        vectors_loaded,
+        txn_get_total,
+        txn_get_neighbors,
+        txn_get_simhash,
+        txn_get_simhash_filter,
+        txn_get_simhash_key_derivation,
+        txn_get_vectors,
+        txn_multi_get_calls_total,
+        txn_multi_get_calls_simhash,
+        txn_multi_get_calls_simhash_filter,
+        txn_multi_get_calls_simhash_key_derivation,
+        txn_multi_get_calls_vectors,
+        neighbors_fetch_ns: _,
+        simhash_fetch_ns: _,
+        simhash_fetch_ns_filter: _,
+        simhash_fetch_ns_key_derivation: _,
+        vector_fetch_ns: _,
+        distance_compute_ns: _,
+        distance_computations,
+        simhash_bypass_expansions,
+        simhash_skipped_candidates,
+        pre_simhash_sample_kept,
+        pre_simhash_sample_dropped,
+        simhash_bypass_trigger_budget,
+        simhash_bypass_trigger_low_yield,
+        avg_active_simhash_threshold,
+        avg_active_sampling_ratio,
+        avg_effective_beam_len,
+    } = stats;
+    [
+        *expansion_steps,
+        *neighbors_examined,
+        *simhash_filtered,
+        *simhash_examined,
+        *simhash_missing_hash,
+        *simhash_passed_before_sampling,
+        *simhash_passed_after_sampling,
+        *vectors_loaded,
+        *txn_get_total,
+        *txn_get_neighbors,
+        *txn_get_simhash,
+        *txn_get_simhash_filter,
+        *txn_get_simhash_key_derivation,
+        *txn_get_vectors,
+        *txn_multi_get_calls_total,
+        *txn_multi_get_calls_simhash,
+        *txn_multi_get_calls_simhash_filter,
+        *txn_multi_get_calls_simhash_key_derivation,
+        *txn_multi_get_calls_vectors,
+        *distance_computations,
+        *simhash_bypass_expansions,
+        *simhash_skipped_candidates,
+        *pre_simhash_sample_kept,
+        *pre_simhash_sample_dropped,
+        *simhash_bypass_trigger_budget,
+        *simhash_bypass_trigger_low_yield,
+    ]
+    .into_iter()
+    .map(|counter| counter as u64)
+    .chain(
+        [
+            avg_active_simhash_threshold,
+            avg_active_sampling_ratio,
+            avg_effective_beam_len,
+        ]
+        .map(|average| u64::from(average.to_bits())),
+    )
+    .flat_map(u64::to_be_bytes)
+    .fold(hash, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// Runs every fixture query under `params`, folding results and counters.
@@ -1222,6 +1310,7 @@ async fn policy_fixture_outcome<D: Distance>(
         simhash_filtered: 0,
         pre_simhash_sample_dropped: 0,
         simhash_passed_after_sampling: 0,
+        counter_digest: 0xcbf2_9ce4_8422_2325,
     };
     for query in policy_fixture_queries() {
         let (results, stats) = index.search_with_stats(&txn, &query, params).await.unwrap();
@@ -1235,6 +1324,7 @@ async fn policy_fixture_outcome<D: Distance>(
         outcome.simhash_filtered += stats.simhash_filtered;
         outcome.pre_simhash_sample_dropped += stats.pre_simhash_sample_dropped;
         outcome.simhash_passed_after_sampling += stats.simhash_passed_after_sampling;
+        outcome.counter_digest = policy_fixture_counter_digest(outcome.counter_digest, &stats);
     }
     txn.rollback();
     outcome
@@ -1372,3 +1462,218 @@ async fn manhattan_default_search_is_exhaustive() {
     )
     .await;
 }
+
+/// Fixture parameter sets: every SimHash mode, with and without the explicit
+/// pre-sampling dial.
+fn policy_fixture_param_table() -> [(&'static str, SearchParams); 6] {
+    let dialed = |mode| {
+        policy_fixture_params()
+            .with_simhash_mode(mode)
+            .with_pre_simhash_sampling_ratio(0.5)
+            .unwrap()
+    };
+    [
+        (
+            "off",
+            policy_fixture_params().with_simhash_mode(SimHashMode::Off),
+        ),
+        (
+            "always",
+            policy_fixture_params().with_simhash_mode(SimHashMode::Always),
+        ),
+        ("default", policy_fixture_params()),
+        ("off-dial", dialed(SimHashMode::Off)),
+        ("always-dial", dialed(SimHashMode::Always)),
+        ("default-dial", dialed(SimHashMode::Adaptive)),
+    ]
+}
+
+/// Results digest, every-counter digest, distance evaluations and pre-sampling
+/// drops for each fixture parameter set over one metric's graph.
+async fn policy_fixture_pins<D: Distance + 'static>(
+    name: &str,
+) -> Vec<(&'static str, u64, u64, usize, usize)> {
+    let db = Db::open(name, Arc::new(InMemory::new())).await.unwrap();
+    let index = policy_fixture_index::<D>(&db, &format!("{name}-index")).await;
+    let mut pins = Vec::new();
+    for (label, params) in policy_fixture_param_table() {
+        let outcome = policy_fixture_outcome(&db, &index, &params).await;
+        pins.push((
+            label,
+            policy_fixture_digest(&outcome),
+            outcome.counter_digest,
+            outcome.distance_computations,
+            outcome.pre_simhash_sample_dropped,
+        ));
+    }
+    pins
+}
+
+/// Pins Euclidean results, order, scores and every non-timing counter in every
+/// mode, with and without the pre-sampling dial.
+#[tokio::test]
+async fn euclidean_layer0_search_is_pinned_in_every_mode_and_dial() {
+    assert_eq!(
+        policy_fixture_pins::<crate::search::vector::distance::Euclidean>("pins-euclidean").await,
+        EUCLIDEAN_PINS
+    );
+}
+
+/// Pins Manhattan results, order, scores and every non-timing counter in every
+/// mode, with and without the pre-sampling dial.
+#[tokio::test]
+async fn manhattan_layer0_search_is_pinned_in_every_mode_and_dial() {
+    assert_eq!(
+        policy_fixture_pins::<crate::search::vector::distance::Manhattan>("pins-manhattan").await,
+        MANHATTAN_PINS
+    );
+}
+
+/// Pins cosine results, order, scores and every non-timing counter in every
+/// mode, with and without the pre-sampling dial.
+#[tokio::test]
+async fn cosine_layer0_search_is_pinned_in_every_mode_and_dial() {
+    assert_eq!(
+        policy_fixture_pins::<Cosine>("pins-cosine").await,
+        COSINE_PINS
+    );
+}
+
+/// Euclidean pins recorded at the commit that made its layer zero exhaustive.
+const EUCLIDEAN_PINS: [(&str, u64, u64, usize, usize); 6] = [
+    (
+        "off",
+        7_228_327_527_251_400_879,
+        4_353_917_643_493_144_080,
+        5_275,
+        0,
+    ),
+    (
+        "always",
+        7_228_327_527_251_400_879,
+        4_353_917_643_493_144_080,
+        5_275,
+        0,
+    ),
+    (
+        "default",
+        7_228_327_527_251_400_879,
+        4_353_917_643_493_144_080,
+        5_275,
+        0,
+    ),
+    (
+        "off-dial",
+        7_228_327_527_251_400_879,
+        13_700_188_913_425_467_912,
+        4_793,
+        5_854,
+    ),
+    (
+        "always-dial",
+        7_228_327_527_251_400_879,
+        13_700_188_913_425_467_912,
+        4_793,
+        5_854,
+    ),
+    (
+        "default-dial",
+        7_228_327_527_251_400_879,
+        13_700_188_913_425_467_912,
+        4_793,
+        5_854,
+    ),
+];
+
+/// Manhattan pins recorded at the commit that made its layer zero exhaustive.
+const MANHATTAN_PINS: [(&str, u64, u64, usize, usize); 6] = [
+    (
+        "off",
+        7_824_695_792_311_141_039,
+        16_820_841_298_154_028_942,
+        5_356,
+        0,
+    ),
+    (
+        "always",
+        7_824_695_792_311_141_039,
+        16_820_841_298_154_028_942,
+        5_356,
+        0,
+    ),
+    (
+        "default",
+        7_824_695_792_311_141_039,
+        16_820_841_298_154_028_942,
+        5_356,
+        0,
+    ),
+    (
+        "off-dial",
+        7_824_695_792_311_141_039,
+        3_243_751_020_913_832_948,
+        4_782,
+        6_352,
+    ),
+    (
+        "always-dial",
+        7_824_695_792_311_141_039,
+        3_243_751_020_913_832_948,
+        4_782,
+        6_352,
+    ),
+    (
+        "default-dial",
+        7_824_695_792_311_141_039,
+        3_243_751_020_913_832_948,
+        4_782,
+        6_352,
+    ),
+];
+
+/// Cosine pins recorded at the commit that made Euclidean/Manhattan layer zero
+/// exhaustive; cosine behaviour was unchanged by that commit.
+const COSINE_PINS: [(&str, u64, u64, usize, usize); 6] = [
+    (
+        "off",
+        1_089_501_290_647_051_217,
+        10_526_829_209_687_195_740,
+        5_287,
+        0,
+    ),
+    (
+        "always",
+        2_326_734_444_087_506_598,
+        13_802_453_774_136_644_890,
+        209,
+        1_595,
+    ),
+    (
+        "default",
+        1_089_501_290_647_051_217,
+        654_879_641_157_472_353,
+        3_232,
+        1_964,
+    ),
+    (
+        "off-dial",
+        1_089_501_290_647_051_217,
+        13_579_261_260_750_284_861,
+        4_840,
+        6_075,
+    ),
+    (
+        "always-dial",
+        13_050_300_820_755_692_111,
+        13_915_948_839_339_963_691,
+        116,
+        1_689,
+    ),
+    (
+        "default-dial",
+        1_089_501_290_647_051_217,
+        4_753_773_459_572_633_726,
+        3_198,
+        6_110,
+    ),
+];
