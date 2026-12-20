@@ -1723,7 +1723,7 @@ async fn euclidean_and_manhattan_search_hash_the_query_only_for_the_dial() {
 }
 
 /// Verifies cosine search hashes the query exactly once whenever it filters or
-/// samples, and never in the strict exhaustive `Off` mode.
+/// samples, and never in the exhaustive `Off` mode.
 #[tokio::test]
 async fn cosine_search_hashes_the_query_whenever_it_filters_or_samples() {
     assert_eq!(
