@@ -772,13 +772,17 @@ export class HybridVectorArm implements Encodable {
   static of(property: string, queryVector: number[], k: number): HybridVectorArm {
     return new HybridVectorArm(property, PropertyInput.value(PropertyValue.f32Array(queryVector)), StreamBound.from(k));
   }
-  /** An arm whose query vector and `k` may be request parameters or expressions. */
+  /**
+   * An arm whose query vector and `k` may be request parameters or expressions.
+   * A literal `number[]` is sent as an f32 array, the only literal vector the server accepts.
+   */
   static with(
     property: string,
-    queryVector: PropertyInput | Expr | ParamRef | PropertyValueInput,
+    queryVector: PropertyInput | Expr | ParamRef | PropertyValue | number[],
     k: StreamBound | Expr | ParamRef | number | bigint,
   ): HybridVectorArm {
-    return new HybridVectorArm(property, PropertyInput.from(queryVector as never), StreamBound.from(k));
+    const input = Array.isArray(queryVector) ? PropertyInput.value(PropertyValue.f32Array(queryVector)) : PropertyInput.from(queryVector);
+    return new HybridVectorArm(property, input, StreamBound.from(k));
   }
   toJSON(): JsonValue {
     return { property: this.property, query_vector: this.queryVector, k: this.k };

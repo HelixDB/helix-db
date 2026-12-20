@@ -1127,7 +1127,7 @@ def hybrid_search_contract() -> Fixture:
                 .e_with_label("FOLLOWS")
                 .hybrid_search(
                     "FOLLOWS",
-                    HybridVectorArm.of("embedding", [0.0, 1.0], 3),
+                    HybridVectorArm.with_("embedding", [0, 1], 3),
                     HybridTextArm.of("note", "follows", 3),
                     2,
                     tenant_value="tenant-a",

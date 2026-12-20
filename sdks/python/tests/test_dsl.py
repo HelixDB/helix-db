@@ -1390,6 +1390,21 @@ class HybridSearchTests(unittest.TestCase):
             '"k":{"literal":50}},"rrf_k":60,"limit":{"literal":10}}}',
         )
 
+    def test_vector_arm_with_sends_literal_vectors_as_f32_arrays(self):
+        for literal in ([1, 0], (1.5, 0.5)):
+            with self.subTest(literal=literal):
+                self.assertEqual(
+                    stringify_json(HybridVectorArm.with_("embedding", literal, Expr.param("k"))),
+                    '{"property":"embedding","query_vector":{"value":{"f32_array":['
+                    + ",".join(str(float(value)) for value in literal)
+                    + ']}},"k":{"expr":{"param":"k"}}}',
+                )
+        self.assertEqual(
+            stringify_json(HybridVectorArm.with_("embedding", PropertyValue.f32_array([1, 0]), 5)),
+            '{"property":"embedding","query_vector":{"value":{"f32_array":[1.0,0.0]}},'
+            '"k":{"literal":5}}',
+        )
+
     def test_source_edges_take_runtime_inputs_and_options(self):
         edges = g().hybrid_search_edges(
             "MENTIONS",

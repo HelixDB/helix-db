@@ -889,11 +889,20 @@ class HybridVectorArm:
     def with_(
         cls,
         property: str,
-        query_vector: "PropertyInput | Expr | ParamRef | PropertyValueInput",
+        query_vector: "PropertyInput | Expr | ParamRef | PropertyValue | Sequence[float]",
         k: "StreamBound | Expr | ParamRef | int",
     ) -> "HybridVectorArm":
-        """An arm whose query vector and ``k`` may be request parameters or expressions."""
-        return cls(property, PropertyInput.from_value(query_vector), StreamBound.from_value(k))
+        """An arm whose query vector and ``k`` may be request parameters or expressions.
+
+        A literal list or tuple of numbers is sent as an f32 array, the only literal
+        vector the server accepts.
+        """
+        vector = (
+            PropertyInput.value(PropertyValue.f32_array(query_vector))
+            if isinstance(query_vector, (list, tuple))
+            else PropertyInput.from_value(query_vector)
+        )
+        return cls(property, vector, StreamBound.from_value(k))
 
     def to_json(self) -> JsonValue:
         return {"property": self.property, "query_vector": self.query_vector, "k": self.k}

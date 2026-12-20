@@ -118,7 +118,8 @@ impl HybridVectorArm {
     }
 
     /// An arm with runtime inputs: the query vector and `k` may be request
-    /// parameters or expressions.
+    /// parameters or expressions. A literal vector must be `Vec<f32>` or
+    /// `PropertyValue::F32Array`; the planner rejects any other literal.
     pub fn with(
         property: impl Into<String>,
         query_vector: impl Into<PropertyInput>,

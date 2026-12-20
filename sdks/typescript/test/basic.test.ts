@@ -420,6 +420,20 @@ assert.equal(
   stringifyJson(parsed(hybridNodes).entries[0].query.root),
   '{"hybrid_search_nodes":{"label":"Doc","vector":{"property":"embedding","query_vector":{"value":{"f32_array":[1,0]}},"k":{"literal":50}},"text":{"property":"body","query_text":{"value":{"string":"graph"}},"k":{"literal":50}},"rrf_k":60,"limit":{"literal":10}}}',
 );
+// `with` sends a literal vector as an f32 array, whatever its numbers look like.
+for (const literal of [
+  [1, 0],
+  [1.5, 0.5],
+]) {
+  assert.equal(
+    stringifyJson(HybridVectorArm.with("embedding", literal, Expr.param("k"))),
+    `{"property":"embedding","query_vector":{"value":{"f32_array":[${literal.join(",")}]}},"k":{"expr":{"param":"k"}}}`,
+  );
+}
+assert.equal(
+  stringifyJson(HybridVectorArm.with("embedding", PropertyValue.f32Array([1, 0]), 5)),
+  '{"property":"embedding","query_vector":{"value":{"f32_array":[1,0]}},"k":{"literal":5}}',
+);
 const hybridEdges = g().hybridSearchEdges(
   "MENTIONS",
   HybridVectorArm.with("embedding", PropertyInput.param("query_vector"), Expr.param("k")),
