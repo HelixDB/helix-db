@@ -1316,3 +1316,59 @@ async fn cosine_layer0_search_is_pinned_in_every_mode() {
         ]
     );
 }
+
+/// Verifies a default-mode search without a SimHash contract is the exhaustive
+/// search: same results, order, scores and distance evaluations, nothing sampled.
+async fn assert_default_search_is_exhaustive<D: Distance + 'static>(name: &str) {
+    let db = Db::open(name, Arc::new(InMemory::new())).await.unwrap();
+    let index = policy_fixture_index::<D>(&db, &format!("{name}-index")).await;
+    let exhaustive = policy_fixture_outcome(
+        &db,
+        &index,
+        &policy_fixture_params()
+            .with_simhash_mode(SimHashMode::Off)
+            .with_pre_simhash_sampling_ratio(1.0)
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(exhaustive.pre_simhash_sample_dropped, 0, "{name}");
+    assert_eq!(exhaustive.simhash_filtered, 0, "{name}");
+    for mode in [SimHashMode::Adaptive, SimHashMode::Always] {
+        let observed = policy_fixture_outcome(
+            &db,
+            &index,
+            &policy_fixture_params().with_simhash_mode(mode),
+        )
+        .await;
+        assert_eq!(observed, exhaustive, "{name} {mode:?}");
+    }
+
+    let dialed = policy_fixture_outcome(
+        &db,
+        &index,
+        &policy_fixture_params()
+            .with_pre_simhash_sampling_ratio(0.5)
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        dialed.pre_simhash_sample_dropped > 0,
+        "{name}: the explicit pre-sampling dial still samples"
+    );
+}
+
+#[tokio::test]
+async fn euclidean_default_search_is_exhaustive() {
+    assert_default_search_is_exhaustive::<crate::search::vector::distance::Euclidean>(
+        "policy-fixture-euclidean",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn manhattan_default_search_is_exhaustive() {
+    assert_default_search_is_exhaustive::<crate::search::vector::distance::Manhattan>(
+        "policy-fixture-manhattan",
+    )
+    .await;
+}

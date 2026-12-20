@@ -392,3 +392,59 @@ fn cosine_decisions_are_pinned() {
         )
     );
 }
+
+/// Verifies Euclidean and Manhattan never sample: SimHash filtering has no
+/// contract for them, and sampling exists only to pair with filtering.
+#[test]
+fn non_cosine_metrics_never_sample_in_any_mode() {
+    for metric in [ActiveMetricKind::Euclidean, ActiveMetricKind::Manhattan] {
+        for mode in [SimHashMode::Off, SimHashMode::Always, SimHashMode::Adaptive] {
+            for adaptive_enabled in [false, true] {
+                for sampling_ratio in [0.0, 0.4, 0.8, 1.0] {
+                    let policy = Layer0Policy::from_deployed(
+                        metric,
+                        mode,
+                        threshold(43),
+                        ratio(sampling_ratio),
+                        None,
+                        adaptive_enabled,
+                        failure(0.1),
+                    )
+                    .with_adaptive_bypass(adaptive_bypass_policy(mode));
+                    assert_eq!(
+                        pinned_contexts().map(|context| policy.decide(context)),
+                        [SimHashDecision::exhaustive(); 4],
+                        "{metric:?} {mode:?} adaptive={adaptive_enabled} ratio={sampling_ratio}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Verifies the explicit pre-sampling dial still applies without SimHash.
+#[test]
+fn non_cosine_explicit_pre_sampling_dial_still_applies() {
+    for metric in [ActiveMetricKind::Euclidean, ActiveMetricKind::Manhattan] {
+        for mode in [SimHashMode::Off, SimHashMode::Always, SimHashMode::Adaptive] {
+            let decision = Layer0Policy::from_deployed(
+                metric,
+                mode,
+                threshold(43),
+                ratio(0.8),
+                Some(ratio(0.2)),
+                true,
+                failure(0.1),
+            )
+            .decide(context());
+            assert_eq!(
+                decision,
+                SimHashDecision {
+                    pre_sampling: SamplingDecision::Fixed(ratio(0.25)),
+                    ..SimHashDecision::exhaustive()
+                },
+                "{metric:?} {mode:?}"
+            );
+        }
+    }
+}
