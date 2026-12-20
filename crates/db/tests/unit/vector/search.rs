@@ -1131,3 +1131,188 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
     );
     txn.rollback();
 }
+
+/// Stored vectors in the layer-zero policy fixture graphs.
+const POLICY_FIXTURE_NODES: u64 = 300;
+/// Component count of every policy fixture vector.
+const POLICY_FIXTURE_DIMENSION: usize = 16;
+
+/// Deterministic xorshift vector with components in `[-1, 1)`.
+fn policy_fixture_vector(seed: u64) -> Vec<f32> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..POLICY_FIXTURE_DIMENSION)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1_u64 << 23) as f32 - 1.0
+        })
+        .collect()
+}
+
+/// Builds one dense graph whose topology depends only on `D` and the seeds.
+///
+/// Layers come from the vector seed rather than the random layer selector,
+/// so the graph, and therefore every search over it, is reproducible.
+async fn policy_fixture_index<D: Distance + 'static>(db: &Db, name: &str) -> VectorIndex<D> {
+    let index = VectorIndex::<D>::new(name);
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+    index
+        .create(
+            &txn,
+            VectorIndexConfig::new(index.name(), "embedding", POLICY_FIXTURE_DIMENSION)
+                .with_ef_construction(48),
+        )
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let ml = crate::search::vector::default_ml_for_m(crate::search::vector::DEFAULT_HNSW_M);
+    let node_ids = (1..=POLICY_FIXTURE_NODES).collect::<Vec<_>>();
+    for chunk in node_ids.chunks(50) {
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+        let measured = MeasuredVectorTransaction::new(&txn);
+        for &node_id in chunk {
+            let uniform = (policy_fixture_vector(node_id + 1_000_000)[0] + 1.0) / 2.0;
+            index
+                .insert_with_measured_transaction(
+                    &measured,
+                    node_id,
+                    &policy_fixture_vector(node_id),
+                    VectorInsertContract::Upsert,
+                    Some(crate::search::vector::select_layer_from_uniform(
+                        ml, uniform,
+                    )),
+                )
+                .await
+                .unwrap();
+        }
+        txn.commit().await.unwrap();
+    }
+    index
+}
+
+/// Held-out queries followed by stored vectors that must find themselves.
+fn policy_fixture_queries() -> Vec<Vec<f32>> {
+    (0..16)
+        .map(|query| policy_fixture_vector(10_000 + query))
+        .chain([1, 97, 211, 300].map(policy_fixture_vector))
+        .collect()
+}
+
+/// Exact results and the traversal counters policy changes would move.
+#[derive(Debug, PartialEq, Eq)]
+struct PolicyFixtureOutcome {
+    results: Vec<Vec<(u64, u32)>>,
+    distance_computations: usize,
+    simhash_filtered: usize,
+    pre_simhash_sample_dropped: usize,
+    simhash_passed_after_sampling: usize,
+}
+
+/// Runs every fixture query under `params`, folding results and counters.
+async fn policy_fixture_outcome<D: Distance>(
+    db: &Db,
+    index: &VectorIndex<D>,
+    params: &SearchParams,
+) -> PolicyFixtureOutcome {
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+    let mut outcome = PolicyFixtureOutcome {
+        results: Vec::new(),
+        distance_computations: 0,
+        simhash_filtered: 0,
+        pre_simhash_sample_dropped: 0,
+        simhash_passed_after_sampling: 0,
+    };
+    for query in policy_fixture_queries() {
+        let (results, stats) = index.search_with_stats(&txn, &query, params).await.unwrap();
+        outcome.results.push(
+            results
+                .iter()
+                .map(|result| (result.entity_id(), result.score().get().to_bits()))
+                .collect(),
+        );
+        outcome.distance_computations += stats.distance_computations;
+        outcome.simhash_filtered += stats.simhash_filtered;
+        outcome.pre_simhash_sample_dropped += stats.pre_simhash_sample_dropped;
+        outcome.simhash_passed_after_sampling += stats.simhash_passed_after_sampling;
+    }
+    txn.rollback();
+    outcome
+}
+
+/// FNV-1a over every result identity and exact score bit pattern.
+fn policy_fixture_digest(outcome: &PolicyFixtureOutcome) -> u64 {
+    outcome
+        .results
+        .iter()
+        .flatten()
+        .flat_map(|(entity_id, score)| {
+            entity_id
+                .to_be_bytes()
+                .into_iter()
+                .chain(score.to_be_bytes())
+        })
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+}
+
+/// Default-shaped parameters on the fixture's beam.
+fn policy_fixture_params() -> SearchParams {
+    SearchParams::new(10).unwrap().with_ef(40).unwrap()
+}
+
+/// Pins cosine results, order and traversal counters in every SimHash mode.
+#[tokio::test]
+async fn cosine_layer0_search_is_pinned_in_every_mode() {
+    let db = Db::open("policy-fixture-cosine", Arc::new(InMemory::new()))
+        .await
+        .unwrap();
+    let index = policy_fixture_index::<Cosine>(&db, "policy-fixture-cosine-index").await;
+    let mut observed = Vec::new();
+    for mode in [SimHashMode::Off, SimHashMode::Always, SimHashMode::Adaptive] {
+        let outcome = policy_fixture_outcome(
+            &db,
+            &index,
+            &policy_fixture_params().with_simhash_mode(mode),
+        )
+        .await;
+        observed.push((
+            mode,
+            policy_fixture_digest(&outcome),
+            outcome.distance_computations,
+            outcome.simhash_filtered,
+            outcome.pre_simhash_sample_dropped,
+            outcome.simhash_passed_after_sampling,
+        ));
+    }
+    assert_eq!(
+        observed,
+        [
+            (
+                SimHashMode::Off,
+                1_089_501_290_647_051_217,
+                5_287,
+                0,
+                0,
+                5_267
+            ),
+            (
+                SimHashMode::Always,
+                2_326_734_444_087_506_598,
+                209,
+                1_581,
+                1_595,
+                189
+            ),
+            (
+                SimHashMode::Adaptive,
+                1_089_501_290_647_051_217,
+                3_232,
+                1_945,
+                1_964,
+                3_212
+            ),
+        ]
+    );
+}

@@ -246,3 +246,149 @@ fn adaptive_contracts() {
     assert!(combined.trigger.includes_read_budget());
     assert!(combined.trigger.includes_low_yield());
 }
+
+/// Representative decision epochs: active, small, oversized and cold frontiers.
+fn pinned_contexts() -> [SimHashContext; 4] {
+    [
+        context(),
+        SimHashContext {
+            candidate_frontier_len: 4,
+            ..context()
+        },
+        SimHashContext {
+            candidate_frontier_len: 200,
+            ..context()
+        },
+        SimHashContext {
+            topk_ready: false,
+            search_frontier_len: 4,
+            candidate_frontier_len: 4,
+            ..context()
+        },
+    ]
+}
+
+/// Builds one filtering decision with an idle adaptive-bypass state.
+fn pinned_filtering(
+    threshold_bits: usize,
+    pre_sampling: SamplingDecision,
+    sampling: SamplingDecision,
+    base_sampling_probability: f32,
+) -> SimHashDecision {
+    SimHashDecision {
+        fetch_missing: true,
+        filter_cached: true,
+        threshold: Some(threshold(threshold_bits)),
+        pre_sampling,
+        sampling,
+        base_sampling_probability,
+        bypassed: false,
+        next_bypass_state: AdaptiveBypassState::Ready,
+        bypass_trigger: AdaptiveBypassTrigger::None,
+    }
+}
+
+/// Pins every cosine decision field for each mode, adaptive flag and frontier.
+///
+/// Expected probabilities are spelled as the f32 expressions the policy
+/// evaluates, so equality is exact rather than approximate.
+#[test]
+fn cosine_decisions_are_pinned() {
+    let fixed = [
+        pinned_filtering(
+            43,
+            SamplingDecision::Fixed(ratio(0.4 * 0.65)),
+            SamplingDecision::Fixed(ratio(0.4)),
+            0.4,
+        ),
+        pinned_filtering(
+            43,
+            SamplingDecision::Exhaustive,
+            SamplingDecision::Exhaustive,
+            0.4,
+        ),
+        pinned_filtering(
+            43,
+            SamplingDecision::Fixed(ratio(0.4 * 0.65 * 0.8)),
+            SamplingDecision::Fixed(ratio(0.4)),
+            0.4,
+        ),
+        pinned_filtering(
+            43,
+            SamplingDecision::Exhaustive,
+            SamplingDecision::Exhaustive,
+            0.4,
+        ),
+    ];
+    let promising = 0.4_f32 + (1.0 - 0.4_f32) * 0.5;
+    let adaptive = [
+        pinned_filtering(
+            27,
+            SamplingDecision::Fixed(ratio(promising * 0.65)),
+            SamplingDecision::Adaptive(ratio(promising)),
+            promising,
+        ),
+        pinned_filtering(
+            27,
+            SamplingDecision::Exhaustive,
+            SamplingDecision::Exhaustive,
+            promising,
+        ),
+        pinned_filtering(
+            27,
+            SamplingDecision::Fixed(ratio(promising * 0.65 * 0.8)),
+            SamplingDecision::Adaptive(ratio(promising)),
+            promising,
+        ),
+        pinned_filtering(
+            1,
+            SamplingDecision::Exhaustive,
+            SamplingDecision::Adaptive(ratio(1.0)),
+            1.0,
+        ),
+    ];
+    for (mode, adaptive_enabled, expected) in [
+        (SimHashMode::Off, false, [SimHashDecision::exhaustive(); 4]),
+        (SimHashMode::Off, true, [SimHashDecision::exhaustive(); 4]),
+        (SimHashMode::Always, false, fixed),
+        (SimHashMode::Always, true, fixed),
+        (SimHashMode::Adaptive, false, fixed),
+        (SimHashMode::Adaptive, true, adaptive),
+    ] {
+        let policy = Layer0Policy::from_deployed(
+            ActiveMetricKind::Cosine,
+            mode,
+            threshold(43),
+            ratio(0.4),
+            None,
+            adaptive_enabled,
+            failure(0.1),
+        )
+        .with_adaptive_bypass(adaptive_bypass_policy(mode));
+        assert_eq!(
+            pinned_contexts().map(|context| policy.decide(context)),
+            expected,
+            "cosine {mode:?} adaptive={adaptive_enabled}"
+        );
+    }
+
+    let overridden = Layer0Policy::from_deployed(
+        ActiveMetricKind::Cosine,
+        SimHashMode::Always,
+        threshold(43),
+        ratio(0.4),
+        Some(ratio(0.2)),
+        true,
+        failure(0.1),
+    )
+    .decide(context());
+    assert_eq!(
+        overridden,
+        pinned_filtering(
+            43,
+            SamplingDecision::Fixed(ratio(0.25)),
+            SamplingDecision::Fixed(ratio(0.4)),
+            0.4,
+        )
+    );
+}
