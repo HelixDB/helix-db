@@ -1,15 +1,17 @@
 //! Pure layer-zero SimHash filtering and sampling policy.
 //!
 //! Persisted configuration remains byte-compatible. Callers project its raw
-//! fields into [`Layer0Policy`] once, then provide storage-free frontier state
-//! to [`Layer0Policy::decide`]. The returned decision is the sole authority for
-//! hash fetching, cached-hash filtering, thresholding, and post-filter sampling.
+//! fields into [`Layer0Policy`] once, bind the query fingerprint through
+//! [`Layer0Policy::bind_query`], which alone decides whether one is computed,
+//! then provide storage-free frontier state to [`Layer0Policy::decide`]. The
+//! returned decision is the sole authority for hash fetching, cached-hash
+//! filtering, thresholding, and post-filter sampling.
 
 use std::num::NonZeroUsize;
 
 use crate::encoding::v2::values::indexes::vector::ActiveMetricKind;
 use crate::search::vector::{
-    CollisionThreshold, DistanceScore, FailureProbability, SearchBeamWidth, SimHashMode,
+    CollisionThreshold, DistanceScore, FailureProbability, SearchBeamWidth, SimHash, SimHashMode,
     UnitInterval,
 };
 
@@ -91,6 +93,36 @@ impl Layer0Policy {
         }
     }
 
+    /// Binds the query fingerprint exactly when this policy can observe it.
+    ///
+    /// The fingerprint feeds SimHash filtering, the similarity-boosted
+    /// sampling probability and the query-derived seed of every sampling or
+    /// fallback draw. An exhaustive pruning strategy without a pre-sampling
+    /// override below one consumes none of these: it binds
+    /// [`Layer0Query::Exhaustive`] and never calls `query_simhash`. Every other
+    /// policy calls it once. An override below one binds the fingerprint even
+    /// when no frontier grows large enough to pre-sample, because frontier
+    /// sizes are only known during traversal.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `query_simhash` when the policy needs it and it fails.
+    pub(crate) fn bind_query<E>(
+        self,
+        query_simhash: impl FnOnce() -> Result<SimHash, E>,
+    ) -> Result<Layer0Query, E> {
+        match (self.pruning, self.pre_sampling_override) {
+            (Layer0Pruning::Exhaustive, None) => Ok(Layer0Query::Exhaustive),
+            (Layer0Pruning::Exhaustive, Some(ratio)) if ratio.get() >= 1.0 => {
+                Ok(Layer0Query::Exhaustive)
+            }
+            _ => Ok(Layer0Query::Pruned(PrunedLayer0Query {
+                policy: self,
+                query_simhash: query_simhash()?,
+            })),
+        }
+    }
+
     /// Installs the query's validated adaptive-bypass policy.
     pub(crate) const fn with_adaptive_bypass(
         mut self,
@@ -158,6 +190,45 @@ impl Layer0Policy {
                 )
             }
         }
+    }
+}
+
+/// Layer-zero traversal state for one query after its fingerprint is bound.
+///
+/// Built only by [`Layer0Policy::bind_query`], so an exhaustive query holding a
+/// computed but unused fingerprint, and a filtering or sampling query without
+/// one, are both unrepresentable.
+pub(crate) enum Layer0Query {
+    /// Neither filters nor samples: every decision is
+    /// [`SimHashDecision::exhaustive`], no fingerprint is computed and no
+    /// randomness is drawn.
+    Exhaustive,
+    /// Filters, samples or both, with the fingerprint those consume.
+    Pruned(PrunedLayer0Query),
+}
+
+impl Layer0Query {
+    /// Returns the bound fingerprint, absent exactly for exhaustive queries.
+    pub(crate) const fn query_simhash(&self) -> Option<&SimHash> {
+        match self {
+            Self::Exhaustive => None,
+            Self::Pruned(pruned) => Some(&pruned.query_simhash),
+        }
+    }
+}
+
+/// A filtering or sampling policy with the query fingerprint it consumes.
+///
+/// Fields stay private so only [`Layer0Policy::bind_query`] can pair them.
+pub(crate) struct PrunedLayer0Query {
+    policy: Layer0Policy,
+    query_simhash: SimHash,
+}
+
+impl PrunedLayer0Query {
+    /// Returns the policy whose decisions this query's traversal follows.
+    pub(crate) const fn policy(&self) -> Layer0Policy {
+        self.policy
     }
 }
 
@@ -436,8 +507,8 @@ pub(crate) struct SimHashDecision {
 impl SimHashDecision {
     /// Returns the closed no-filtering, no-sampling decision.
     ///
-    /// Search uses this only for the separately represented strict exhaustive
-    /// query state, where running the adaptive formulas cannot affect output.
+    /// Search uses this for every decision of a [`Layer0Query::Exhaustive`]
+    /// query, where running the policy formulas cannot affect output.
     pub(crate) const fn exhaustive() -> Self {
         Self {
             fetch_missing: false,

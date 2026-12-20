@@ -445,3 +445,74 @@ fn non_cosine_explicit_pre_sampling_dial_still_applies() {
         }
     }
 }
+
+/// Verifies the policy binds the query fingerprint exactly when a decision can
+/// observe it: cosine filtering, or an explicit pre-sampling dial below one.
+/// An unbound query is exhaustive in every epoch and immune to hash failures;
+/// a bound one filters or samples in some epoch and surfaces hash failures.
+#[test]
+fn query_fingerprint_is_bound_only_when_filtering_or_sampling() {
+    let fingerprint = SimHash::from_bits(0x5a5a_5a5a_5a5a_5a5a);
+    for metric in [
+        ActiveMetricKind::Cosine,
+        ActiveMetricKind::Euclidean,
+        ActiveMetricKind::Manhattan,
+    ] {
+        for mode in [SimHashMode::Off, SimHashMode::Always, SimHashMode::Adaptive] {
+            for adaptive_enabled in [false, true] {
+                for pre_sampling_override in [None, Some(1.0), Some(0.5), Some(0.0)] {
+                    let label = format!(
+                        "{metric:?} {mode:?} adaptive={adaptive_enabled} dial={pre_sampling_override:?}"
+                    );
+                    let policy = Layer0Policy::from_deployed(
+                        metric,
+                        mode,
+                        threshold(43),
+                        ratio(0.4),
+                        pre_sampling_override.map(ratio),
+                        adaptive_enabled,
+                        failure(0.1),
+                    )
+                    .with_adaptive_bypass(adaptive_bypass_policy(mode));
+                    let observed = (metric == ActiveMetricKind::Cosine && mode != SimHashMode::Off)
+                        || pre_sampling_override.is_some_and(|dial| dial < 1.0);
+
+                    let mut calls = 0usize;
+                    let bound = policy
+                        .bind_query(|| {
+                            calls += 1;
+                            Ok::<_, ()>(fingerprint)
+                        })
+                        .unwrap();
+                    assert_eq!(calls, usize::from(observed), "{label}");
+                    let decisions = pinned_contexts().map(|context| policy.decide(context));
+                    match &bound {
+                        Layer0Query::Exhaustive => {
+                            assert!(!observed, "{label}");
+                            assert_eq!(bound.query_simhash(), None, "{label}");
+                            assert_eq!(decisions, [SimHashDecision::exhaustive(); 4], "{label}");
+                        }
+                        Layer0Query::Pruned(pruned) => {
+                            assert!(observed, "{label}");
+                            assert_eq!(bound.query_simhash(), Some(&fingerprint), "{label}");
+                            assert_eq!(pruned.policy(), policy, "{label}");
+                            assert!(
+                                decisions.iter().any(|decision| decision.filter_cached
+                                    || decision.pre_sampling != SamplingDecision::Exhaustive
+                                    || decision.sampling != SamplingDecision::Exhaustive),
+                                "{label}"
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        policy
+                            .bind_query(|| Err::<SimHash, _>("fingerprint unavailable"))
+                            .is_err(),
+                        observed,
+                        "{label}"
+                    );
+                }
+            }
+        }
+    }
+}
