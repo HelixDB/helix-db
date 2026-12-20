@@ -1392,6 +1392,16 @@ async fn assert_default_search_is_exhaustive<D: Distance + 'static>(name: &str) 
         )
         .await;
         assert_eq!(observed, exhaustive, "{name} {mode:?}");
+        let dialed_one = policy_fixture_outcome(
+            &db,
+            &index,
+            &policy_fixture_params()
+                .with_simhash_mode(mode)
+                .with_pre_simhash_sampling_ratio(1.0)
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(dialed_one, exhaustive, "{name} {mode:?} dial=1.0");
     }
 
     let dialed = policy_fixture_outcome(
