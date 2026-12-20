@@ -401,6 +401,156 @@ async fn sampled_audits_of_tiny_stores_read_them_whole() {
     assert_eq!(one.findings, run(&db, scope).await.findings);
 }
 
+/// Writes a retired `[from][to]` edge row of `scope` for each `from`, as a
+/// store whose V1 cleanup has not run yet still holds them.
+async fn put_retired_edge_rows(db: &Db, scope: DataScope, froms: std::ops::RangeInclusive<u64>) {
+    let transaction = db.begin(IsolationLevel::Snapshot).expect("write begins");
+    for from in froms {
+        transaction
+            .put(
+                DataKey::Data {
+                    scope,
+                    kind: DataKeyKind::EdgePropertyPair(LegacyEdgePropertyPairKey::new(
+                        from,
+                        from + 1,
+                    )),
+                }
+                .to_bytes(),
+                crate::encoding::v2::values::property::encode_properties(&labelled("FOLLOWS")),
+            )
+            .expect("retired row stages");
+    }
+    transaction.commit().await.expect("write commits");
+}
+
+const RETIRED_ROWS: u64 = 500;
+
+/// Retired `[from][to]` edge rows sort among the by-id rows by `from`. A
+/// sampled audit finds each kind's id range from one row per end, whatever
+/// that row is, rather than reading past every retired row to an entity,
+/// and what its windows find is what the full audit finds inside them.
+#[tokio::test]
+async fn sampled_audits_read_one_row_per_end_past_retired_edge_rows() {
+    let scope = DataScope::LegacyUnscoped;
+    let edge = IndexElementKind::Edge;
+    let db = test_db("label-audit-retired").await;
+    put_retired_edge_rows(&db, scope, 1..=RETIRED_ROWS).await;
+    // Rewritten edges took new ids, above every retired row's `from`.
+    let entities = 2 * RETIRED_ROWS + 1..=2 * RETIRED_ROWS + 100;
+    let rows: Vec<_> = entities.clone().map(|id| (edge, id, "FOLLOWS")).collect();
+    put_rows(&db, scope, &rows).await;
+    let transaction = db.begin(IsolationLevel::Snapshot).expect("write begins");
+    for id in entities.clone().step_by(7) {
+        testing::stage_departure(&transaction, scope, edge, "FOLLOWS", id).await;
+    }
+    transaction.commit().await.expect("write commits");
+
+    let snapshot = db.snapshot().expect("snapshot opens");
+    let reader = snapshot.as_ref();
+    let ends = (
+        end_entity(reader, scope, edge, IterationOrder::Ascending)
+            .await
+            .expect("first row reads"),
+        end_entity(reader, scope, edge, IterationOrder::Descending)
+            .await
+            .expect("last row reads"),
+    );
+    assert_eq!(
+        ends,
+        (Some(1), Some(*entities.end())),
+        "the first retired row's `from`, then the last entity"
+    );
+
+    let full = run(&db, scope).await;
+    let full_missing = &finding(&full, edge, "FOLLOWS").missing;
+    assert_eq!(full_missing.len(), 15);
+    assert_eq!(full.rows_read, RETIRED_ROWS + 100);
+    assert_eq!(
+        run_scan(&db, scope, everything(1)).await.findings,
+        full.findings
+    );
+
+    let mut entities_read = 0;
+    for seed in 0..32 {
+        let sample = sample(seed, 4, WINDOW_ROWS, 1 << 20);
+        let windows = Read::default()
+            .windows(reader, scope, edge, sample, &mut view::Scratch::new())
+            .await
+            .expect("windows read");
+        let in_windows = |id: &u64| windows.iter().any(|window| window.contains(id));
+        let audit = run_scan(&db, scope, LabelAuditScan::Sampled(sample)).await;
+        assert!(
+            audit.rows_read <= 4 * u64::from(WINDOW_ROWS),
+            "seed {seed}: {} rows",
+            audit.rows_read
+        );
+        let (rows, missing) = audit
+            .findings
+            .iter()
+            .find(|finding| finding.label == "FOLLOWS")
+            .map_or((0, RoaringTreemap::new()), |finding| {
+                (finding.rows, finding.missing.clone())
+            });
+        assert_eq!(
+            rows,
+            entities.clone().filter(in_windows).count() as u64,
+            "seed {seed}: {windows:?}"
+        );
+        assert_eq!(
+            missing,
+            full_missing
+                .iter()
+                .filter(in_windows)
+                .collect::<RoaringTreemap>(),
+            "seed {seed}: {windows:?}"
+        );
+        entities_read += rows;
+    }
+    assert!(entities_read > 0, "some seed's window reaches the entities");
+}
+
+/// A kind holding only retired edge rows has no entity: a sampled audit
+/// reads no more than its windows' rows of them, and neither audit finds a
+/// label.
+#[tokio::test]
+async fn a_kind_of_only_retired_edge_rows_has_no_entity_to_audit() {
+    let scope = DataScope::LegacyUnscoped;
+    let edge = IndexElementKind::Edge;
+    let db = test_db("label-audit-retired-only").await;
+    put_retired_edge_rows(&db, scope, 1..=RETIRED_ROWS).await;
+
+    let snapshot = db.snapshot().expect("snapshot opens");
+    let reader = snapshot.as_ref();
+    assert_eq!(
+        end_entity(reader, scope, edge, IterationOrder::Descending)
+            .await
+            .expect("last row reads"),
+        Some(RETIRED_ROWS)
+    );
+    let full = run(&db, scope).await;
+    assert_eq!(full.rows_read, RETIRED_ROWS);
+    for seed in 0..8 {
+        let sample = sample(seed, 4, WINDOW_ROWS, 1 << 20);
+        let windows = Read::default()
+            .windows(reader, scope, edge, sample, &mut view::Scratch::new())
+            .await
+            .expect("windows read");
+        // Only a window reaching the last row covers ids, none an entity's.
+        assert!(
+            windows.iter().all(|window| *window.end() == u64::MAX),
+            "seed {seed}: {windows:?}"
+        );
+        let audit = run_scan(&db, scope, LabelAuditScan::Sampled(sample)).await;
+        assert!(
+            (1..=4 * u64::from(WINDOW_ROWS)).contains(&audit.rows_read),
+            "seed {seed}: {} rows",
+            audit.rows_read
+        );
+        assert!(audit.findings.is_empty(), "seed {seed}: {audit:?}");
+    }
+    assert!(full.findings.is_empty());
+}
+
 /// Successive seeds start every window in its own slice, at different
 /// offsets, so a run of them covers the id range.
 #[test]

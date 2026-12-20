@@ -455,8 +455,15 @@ impl Read {
     }
 }
 
-/// The id of `kind`'s first entity row in `scope` in `order`, skipping
-/// retired edge rows; `None` when the scope holds none.
+/// Where `kind`'s first row in `scope` in `order` sorts: its entity id, or
+/// the `from` id of a retired `[from][to]` edge row, which sorts just after
+/// that id's own row; `None` when the scope holds no row of the kind.
+///
+/// It reads one row whichever kind it is: skipping retired rows to the
+/// first entity would read every retired row a store still holds. The
+/// windows stay exact over that position: the first window covers every id
+/// below it, the last reads through its id's own row, and a window that
+/// reads only retired rows covers no id.
 async fn end_entity(
     reader: &(impl DbReadOps + Send + Sync),
     scope: DataScope,
@@ -470,12 +477,10 @@ async fn end_entity(
             &slatedb::config::ScanOptions::default().with_order(order),
         )
         .await?;
-    while let Some(row) = rows.next().await? {
-        if let Some(id) = super::secondary::source_entity(scope, kind, &row.key)? {
-            return Ok(Some(id.get()));
-        }
-    }
-    Ok(None)
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    Ok(Some(super::label_source::cursor_id(scope, kind, &row.key)?))
 }
 
 #[cfg(test)]
