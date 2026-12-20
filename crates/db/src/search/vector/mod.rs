@@ -408,6 +408,11 @@ pub struct SearchParams {
 }
 
 /// SimHash execution mode for layer-0 search.
+///
+/// Only cosine indexes filter and sample. SimHash has no contract for
+/// Euclidean or Manhattan, and sampling exists only to pair with filtering,
+/// so their layer-0 search is exhaustive in every mode; only an explicit
+/// pre-SimHash sampling override still samples there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimHashMode {
     /// Always execute SimHash fetch + threshold filtering.

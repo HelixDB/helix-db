@@ -2602,7 +2602,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_angular_metric_disables_filter_phase_without_disabling_sampling_policy() {
+    async fn non_angular_metric_disables_filter_and_sampling_phases() {
         let db = test_inner_db("euclidean_filter_policy_disabled").await;
         let index = VectorIndex::<Euclidean>::new("euclidean_filter_policy_disabled_idx");
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -2642,7 +2642,8 @@ mod tests {
         assert_eq!(stats.txn_get_simhash_filter, 0);
         assert_eq!(stats.simhash_examined, 0);
         assert_eq!(stats.simhash_filtered, 0);
-        assert_eq!(stats.avg_active_sampling_ratio, 0.5);
+        assert_eq!(stats.avg_active_sampling_ratio, 1.0);
+        assert_eq!(stats.pre_simhash_sample_dropped, 0);
     }
 
     #[test]

@@ -73,10 +73,7 @@ fn compatibility_contracts() {
                 assert_eq!(decision.fetch_missing, filtering_expected);
                 assert_eq!(decision.filter_cached, filtering_expected);
                 assert_eq!(decision.threshold.is_some(), filtering_expected);
-                assert_eq!(
-                    decision.sampling.probability() == 1.0,
-                    matches!(mode, SimHashMode::Off)
-                );
+                assert_eq!(decision.sampling.probability() == 1.0, !filtering_expected);
             }
         }
     }

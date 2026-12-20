@@ -13,48 +13,50 @@ use crate::search::vector::{
     UnitInterval,
 };
 
-/// Metric-qualified filtering behavior for one query.
+/// Closed layer-zero pruning strategy for one query.
+///
+/// SimHash filtering and frontier sampling form one choice: sampling exists
+/// only to pair with filtering, so a strategy that samples without filtering
+/// is unrepresentable. Only cosine has an approved angular SimHash contract,
+/// so every other metric is exhaustive in every mode.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum SimHashFilteringPolicy {
-    /// No hash is fetched or filtered for policy purposes.
-    Disabled,
-    /// Use the configured threshold exactly on every decision epoch.
-    Fixed { threshold: CollisionThreshold },
-    /// Derive a threshold from the current cosine frontier quality.
+enum Layer0Pruning {
+    /// No hash is fetched or filtered and every candidate is visited.
+    Exhaustive,
+    /// Filter at the configured threshold on every decision epoch and sample
+    /// with one fixed Bernoulli probability.
+    Fixed {
+        threshold: CollisionThreshold,
+        ratio: UnitInterval,
+    },
+    /// Derive a threshold from the current cosine frontier quality and raise
+    /// the base sampling probability for promising frontier positions.
     Adaptive {
         /// Maximum permitted strictness from the deployed configuration.
         configured: CollisionThreshold,
         /// Failure probability used by the LSM-Vec concentration bound.
         failure: FailureProbability,
+        /// Base sampling probability before the frontier-quality boost.
+        base: UnitInterval,
     },
-}
-
-/// Post-filter frontier sampling behavior for one query.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum FrontierSamplingPolicy {
-    /// Visit every candidate that passes filtering.
-    Exhaustive,
-    /// Apply one fixed Bernoulli probability.
-    Fixed { ratio: UnitInterval },
-    /// Increase the base probability for promising frontier positions.
-    Adaptive { base: UnitInterval },
 }
 
 /// Complete pure layer-zero policy after compatibility projection.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Layer0Policy {
-    filtering: SimHashFilteringPolicy,
-    sampling: FrontierSamplingPolicy,
+    pruning: Layer0Pruning,
     pre_sampling_override: Option<UnitInterval>,
     adaptive_bypass: AdaptiveBypassPolicy,
 }
 
 impl Layer0Policy {
-    /// Maps deployed settings into closed filtering and sampling policies.
+    /// Maps deployed settings into one closed pruning strategy.
     ///
-    /// Only cosine has an approved angular SimHash contract. Fixed mode uses
-    /// the configured threshold without an adaptive formula; adaptive behavior
-    /// also requires the persisted adaptive flag.
+    /// Only cosine filters and samples. Fixed mode uses the configured
+    /// threshold and sampling ratio without an adaptive formula; adaptive
+    /// behavior also requires the persisted adaptive flag. `Off`, and every
+    /// mode for Euclidean and Manhattan, is exhaustive. An explicit
+    /// pre-sampling override still applies in every case.
     pub(crate) fn from_deployed(
         metric: ActiveMetricKind,
         mode: SimHashMode,
@@ -64,43 +66,26 @@ impl Layer0Policy {
         adaptive_enabled: bool,
         failure: FailureProbability,
     ) -> Self {
-        let filtering = match (metric, mode, adaptive_enabled) {
-            (_, SimHashMode::Off, _) => SimHashFilteringPolicy::Disabled,
-            (ActiveMetricKind::Cosine, SimHashMode::Always, _) => SimHashFilteringPolicy::Fixed {
-                threshold: configured_threshold,
-            },
-            (ActiveMetricKind::Cosine, SimHashMode::Adaptive, true) => {
-                SimHashFilteringPolicy::Adaptive {
-                    configured: configured_threshold,
-                    failure,
-                }
-            }
-            (ActiveMetricKind::Cosine, SimHashMode::Adaptive, false) => {
-                SimHashFilteringPolicy::Fixed {
-                    threshold: configured_threshold,
-                }
-            }
-            (
+        let pruning = match (metric, mode, adaptive_enabled) {
+            (_, SimHashMode::Off, _)
+            | (
                 ActiveMetricKind::Euclidean | ActiveMetricKind::Manhattan,
                 SimHashMode::Always | SimHashMode::Adaptive,
                 _,
-            ) => SimHashFilteringPolicy::Disabled,
-        };
-        let sampling = match mode {
-            SimHashMode::Off => FrontierSamplingPolicy::Exhaustive,
-            SimHashMode::Always => FrontierSamplingPolicy::Fixed {
+            ) => Layer0Pruning::Exhaustive,
+            (ActiveMetricKind::Cosine, SimHashMode::Always, _)
+            | (ActiveMetricKind::Cosine, SimHashMode::Adaptive, false) => Layer0Pruning::Fixed {
+                threshold: configured_threshold,
                 ratio: sampling_ratio,
             },
-            SimHashMode::Adaptive if adaptive_enabled => FrontierSamplingPolicy::Adaptive {
+            (ActiveMetricKind::Cosine, SimHashMode::Adaptive, true) => Layer0Pruning::Adaptive {
+                configured: configured_threshold,
+                failure,
                 base: sampling_ratio,
-            },
-            SimHashMode::Adaptive => FrontierSamplingPolicy::Fixed {
-                ratio: sampling_ratio,
             },
         };
         Self {
-            filtering,
-            sampling,
+            pruning,
             pre_sampling_override,
             adaptive_bypass: AdaptiveBypassPolicy::Disabled,
         }
@@ -120,10 +105,10 @@ impl Layer0Policy {
         let adaptive_bypass = self
             .adaptive_bypass
             .decide(context.candidate_frontier_len, context.adaptive_bypass);
-        let base_sampling = match self.sampling {
-            FrontierSamplingPolicy::Exhaustive => SamplingDecision::Exhaustive,
-            FrontierSamplingPolicy::Fixed { ratio } => SamplingDecision::Fixed(ratio),
-            FrontierSamplingPolicy::Adaptive { base } => SamplingDecision::Adaptive(
+        let base_sampling = match self.pruning {
+            Layer0Pruning::Exhaustive => SamplingDecision::Exhaustive,
+            Layer0Pruning::Fixed { ratio, .. } => SamplingDecision::Fixed(ratio),
+            Layer0Pruning::Adaptive { base, .. } => SamplingDecision::Adaptive(
                 UnitInterval::try_new(adaptive_sampling_ratio(base.get(), context))
                     .expect("adaptive sampling remains in the closed unit interval"),
             ),
@@ -144,23 +129,24 @@ impl Layer0Policy {
                 adaptive_bypass,
             );
         }
-        match self.filtering {
-            SimHashFilteringPolicy::Disabled => SimHashDecision::disabled(
+        match self.pruning {
+            Layer0Pruning::Exhaustive => SimHashDecision::disabled(
                 pre_sampling,
                 sampling,
                 base_sampling_probability,
                 adaptive_bypass,
             ),
-            SimHashFilteringPolicy::Fixed { threshold } => SimHashDecision::filtering(
+            Layer0Pruning::Fixed { threshold, .. } => SimHashDecision::filtering(
                 threshold,
                 pre_sampling,
                 sampling,
                 base_sampling_probability,
                 adaptive_bypass,
             ),
-            SimHashFilteringPolicy::Adaptive {
+            Layer0Pruning::Adaptive {
                 configured,
                 failure,
+                ..
             } => {
                 let threshold = adaptive_threshold(context, configured, failure);
                 SimHashDecision::filtering(
@@ -641,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn compatibility_table_separates_metric_filtering_from_sampling() {
+    fn compatibility_table_samples_only_where_simhash_filters() {
         for metric in [
             ActiveMetricKind::Cosine,
             ActiveMetricKind::Euclidean,
@@ -664,9 +650,10 @@ mod tests {
                     assert_eq!(decision.fetch_missing, filtering_expected);
                     assert_eq!(decision.filter_cached, filtering_expected);
                     assert_eq!(decision.threshold.is_some(), filtering_expected);
+                    assert_eq!(decision.sampling.probability() == 1.0, !filtering_expected);
                     assert_eq!(
-                        decision.sampling.probability() == 1.0,
-                        matches!(mode, SimHashMode::Off)
+                        decision.pre_sampling.probability() == 1.0,
+                        !filtering_expected
                     );
                 }
             }
