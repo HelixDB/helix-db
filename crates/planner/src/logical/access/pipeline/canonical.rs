@@ -269,7 +269,13 @@ mod tests {
 
     #[test]
     fn filters_reading_row_annotations_stop_at_dedup_but_cross_order_and_bind() {
-        for annotation in ["$distance", "$score", "$match_count", "$matches"] {
+        for annotation in [
+            "$distance",
+            "$score",
+            "$rrf_score",
+            "$match_count",
+            "$matches",
+        ] {
             let annotated = filter(Predicate::has_key(annotation));
             let canonical = canonicalize_stream_pipeline_ops(vec![
                 StreamPipelineOp::Distinct,

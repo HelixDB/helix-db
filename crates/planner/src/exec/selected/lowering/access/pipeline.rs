@@ -201,6 +201,21 @@ impl ExecutableDagBuilder<'_> {
                     cost: self.profile.explicit_sort(rows),
                 }
             }
+            logical::StreamPipelineOp::HybridSearch { plan } => StepDraft {
+                dependencies: vec![input_id],
+                output,
+                condition,
+                op: ExecOp::HybridSearch { plan: plan.clone() },
+                schedule: ExecSchedule::Barrier,
+                delivered: materialized_delivered_properties(limit_delivered_properties(
+                    delivered,
+                    plan.plan().hard_upper_bound(),
+                )),
+                cost: self
+                    .profile
+                    .explicit_sort(rows)
+                    .serial(self.profile.explicit_sort(rows)),
+            },
             logical::StreamPipelineOp::Variable { op } => StepDraft {
                 dependencies: vec![input_id],
                 output,

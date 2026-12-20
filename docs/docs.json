@@ -258,6 +258,7 @@
                   "database/helix-db/query-guides/secondary-indexes",
                   "database/helix-db/query-guides/vector-indexes",
                   "database/helix-db/query-guides/text-indexes",
+                  "database/helix-db/query-guides/hybrid-search",
                   "database/helix-db/query-guides/substring-indexes",
                   "database/helix-db/query-guides/prefiltering",
                   "database/helix-db/query-guides/search-consistency"
@@ -1617,15 +1618,15 @@
     },
     {
       "source": "/hybrid-search",
-      "destination": "/learn/full-text-search/hybrid-search"
+      "destination": "/database/helix-db/query-guides/hybrid-search"
     },
     {
       "source": "/rrf",
-      "destination": "/learn/full-text-search/hybrid-search"
+      "destination": "/database/helix-db/query-guides/hybrid-search"
     },
     {
       "source": "/reciprocal-rank-fusion",
-      "destination": "/learn/full-text-search/hybrid-search"
+      "destination": "/database/helix-db/query-guides/hybrid-search"
     },
     {
       "source": "/memory",

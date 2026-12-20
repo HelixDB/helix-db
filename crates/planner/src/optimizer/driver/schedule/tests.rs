@@ -160,6 +160,14 @@ fn stream_op(kind: logical::StreamPipelineOpKind) -> logical::StreamPipelineOp {
                 k: ir::SearchLimitPlan::Literal(std::num::NonZeroUsize::MIN),
             }),
         },
+        logical::StreamPipelineOpKind::HybridSearch => {
+            let one = || ir::SearchLimitPlan::Literal(std::num::NonZeroUsize::MIN);
+            logical::StreamPipelineOp::HybridSearch {
+                plan: Box::new(ir::RestrictedHybridSearchPlan::Nodes(
+                    ir::HybridSearchPlan::doc_for_tests(one(), one(), one()),
+                )),
+            }
+        }
         logical::StreamPipelineOpKind::Grep => logical::StreamPipelineOp::Grep {
             plan: Box::new(
                 ir::GrepPlan::new(

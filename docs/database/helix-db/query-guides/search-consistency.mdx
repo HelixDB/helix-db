@@ -10,8 +10,9 @@ A write to an indexed vector or text property commits its index work as a queued
 operation, durable along with the write, and the index worker publishes it into the
 index shortly afterwards.
 Search consistency sets how a read request's vector and text searches treat work that
-is committed but not yet published. It applies to whole-index and
-[prefiltered](/database/helix-db/query-guides/prefiltering) searches.
+is committed but not yet published. It applies to whole-index,
+[prefiltered](/database/helix-db/query-guides/prefiltering), and both arms of
+[hybrid](/database/helix-db/query-guides/hybrid-search#search-consistency) searches.
 
 | `search_consistency` | Behavior |
 | --- | --- |
@@ -168,6 +169,9 @@ answer without those changes, and it succeeds once that work is published.
 - Prefiltered searches are not limited this way. They drop the published rows of
   changed candidates up front and keep only their own
   [result limits](/database/helix-db/query-guides/prefiltering#result-limits).
+- A [hybrid search](/database/helix-db/query-guides/hybrid-search) holds its vector
+  and text arms to the same limits and bounds as their single searches. When either
+  arm trips one, the whole request fails with the retryable `index_backpressure`.
 
 `strong` searches also bound the unpublished work they include, text and vector each on
 its own:

@@ -217,7 +217,7 @@ impl<'db> ExecutionContext<'db> {
     /// [`EXISTENCE_BATCH_ROWS`] at a time through one overlapped multi-get,
     /// so a cold batch waits for a few block fetches rather than one per
     /// item, and at most one batch of values is held at once.
-    async fn retain_existing<T>(
+    pub(in crate::execution::interpreter::access) async fn retain_existing<T>(
         &self,
         items: Vec<T>,
         record: impl Fn(&T) -> keys::DataKeyKind<'static>,

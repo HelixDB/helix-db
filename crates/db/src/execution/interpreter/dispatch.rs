@@ -121,6 +121,11 @@ impl<'db> ExecutionContext<'db> {
                     .run(self.restricted_text_search(input, plan))
                     .await
             }),
+            exec::ExecOp::HybridSearch { plan } => Box::pin(async move {
+                execution_control
+                    .run(self.restricted_hybrid_search(input, plan))
+                    .await
+            }),
             exec::ExecOp::Filter { predicate } => {
                 Box::pin(async move { execution_control.run(self.filter(input, predicate)).await })
             }

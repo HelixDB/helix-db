@@ -197,3 +197,42 @@ fn lookup_covers_tenant(
             | helix_ast::value::PropertyValue::DateTime(_)
     ) && literal.as_property_value() == tenant_value
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hybrid_search_over_a_covering_source_keeps_its_scope() {
+        let label = || ir::NonEmptyString::new("Doc").unwrap();
+        let one = || ir::SearchLimitPlan::Literal(std::num::NonZeroUsize::MIN);
+        let plan = || ir::HybridSearchPlan::doc_for_tests(one(), one(), one());
+        let nodes = |source| {
+            logical::AccessPath::Node(logical::NodeAccessPath::new(
+                ir::NodeAccessSourcePlan::new(source).unwrap(),
+            ))
+        };
+        let edges = |source| {
+            logical::AccessPath::Edge(logical::EdgeAccessPath::new(
+                ir::EdgeAccessSourcePlan::new(source).unwrap(),
+            ))
+        };
+        for (access, op) in [
+            (
+                nodes(ir::NodeAccessPlan::LabelScan { label: label() }),
+                ir::RestrictedHybridSearchPlan::Nodes(plan()),
+            ),
+            (
+                nodes(ir::NodeAccessPlan::AllScan),
+                ir::RestrictedHybridSearchPlan::Nodes(plan()),
+            ),
+            (
+                edges(ir::EdgeAccessPlan::LabelScan { label: label() }),
+                ir::RestrictedHybridSearchPlan::Edges(plan()),
+            ),
+        ] {
+            let op = logical::StreamPipelineOp::HybridSearch { plan: Box::new(op) };
+            assert!(index_wide_search(&access, &op).is_none(), "{access:?}");
+        }
+    }
+}

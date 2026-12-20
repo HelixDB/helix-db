@@ -30,6 +30,8 @@ fn validate_ast_context(root: &AstNode, scope: NativeAstScope) -> Result<(), err
         | AstNode::TextSearchNodes { .. }
         | AstNode::VectorSearchEdges { .. }
         | AstNode::TextSearchEdges { .. }
+        | AstNode::HybridSearchNodes { .. }
+        | AstNode::HybridSearchEdges { .. }
         | AstNode::CreateIndex { .. }
         | AstNode::DropIndex { .. }
         | AstNode::GetIndexOperation { .. }
@@ -71,6 +73,8 @@ fn validate_ast_context(root: &AstNode, scope: NativeAstScope) -> Result<(), err
         | AstNode::GrepEdgesWithin { input, .. }
         | AstNode::VectorSearchNodesWithin { input, .. }
         | AstNode::VectorSearchEdgesWithin { input, .. }
+        | AstNode::HybridSearchNodesWithin { input, .. }
+        | AstNode::HybridSearchEdgesWithin { input, .. }
         | AstNode::Limit { input, .. }
         | AstNode::Skip { input, .. }
         | AstNode::Range { input, .. }
@@ -219,11 +223,13 @@ fn validate_after_bind_with_context(
         AstNode::Nodes { .. }
         | AstNode::NodesWhere { .. }
         | AstNode::VectorSearchNodes { .. }
-        | AstNode::TextSearchNodes { .. } => Ok(BindState::unbound(BoundCurrentKind::Node)),
+        | AstNode::TextSearchNodes { .. }
+        | AstNode::HybridSearchNodes { .. } => Ok(BindState::unbound(BoundCurrentKind::Node)),
         AstNode::Edges { .. }
         | AstNode::EdgesWhere { .. }
         | AstNode::VectorSearchEdges { .. }
-        | AstNode::TextSearchEdges { .. } => Ok(BindState::unbound(BoundCurrentKind::Edge)),
+        | AstNode::TextSearchEdges { .. }
+        | AstNode::HybridSearchEdges { .. } => Ok(BindState::unbound(BoundCurrentKind::Edge)),
         AstNode::CreateIndex { .. }
         | AstNode::DropIndex { .. }
         | AstNode::GetIndexOperation { .. }
@@ -329,6 +335,8 @@ fn validate_after_bind_with_context(
         | AstNode::GrepEdgesWithin { input, .. }
         | AstNode::VectorSearchNodesWithin { input, .. }
         | AstNode::VectorSearchEdgesWithin { input, .. }
+        | AstNode::HybridSearchNodesWithin { input, .. }
+        | AstNode::HybridSearchEdgesWithin { input, .. }
         | AstNode::Limit { input, .. }
         | AstNode::Skip { input, .. }
         | AstNode::Range { input, .. }
@@ -404,6 +412,7 @@ mod tests {
     use super::*;
     use helix_ast::expr::{Predicate, StreamBound};
     use helix_ast::graph::NodeRef;
+    use helix_ast::hybrid::{HybridTextArm, HybridVectorArm, RrfK};
     use helix_ast::traversal;
 
     #[test]
@@ -674,5 +683,85 @@ mod tests {
             traversal: traversal::sub().bind("route").edge_has_label("OWNS"),
         })
         .expect("edge-current branch edge filters after bind are allowed");
+    }
+
+    /// Hybrid sources are sources of their element kind; the prefiltered
+    /// forms keep their input's context and current kind.
+    #[test]
+    fn hybrid_search_steps_validate_like_the_single_searches() {
+        let nodes = || {
+            traversal::g().hybrid_search_nodes(
+                "Doc",
+                HybridVectorArm::new("embedding", vec![1.0], 1),
+                HybridTextArm::new("body", "q", 1),
+                1,
+                RrfK::DEFAULT,
+                None,
+            )
+        };
+        let edges = || {
+            traversal::g().hybrid_search_edges(
+                "OWNS",
+                HybridVectorArm::new("embedding", vec![1.0], 1),
+                HybridTextArm::new("note", "q", 1),
+                1,
+                RrfK::DEFAULT,
+                None,
+            )
+        };
+        let edge_filter_after_bind = |input: AstNode| AstNode::EdgeHasLabel {
+            input: Box::new(AstNode::Bind {
+                input: Box::new(input),
+                name: "hit".to_string(),
+            }),
+            label: "OWNS".to_string(),
+        };
+        let within = |input: AstNode| AstNode::HybridSearchEdgesWithin {
+            input: Box::new(input),
+            label: "OWNS".to_string(),
+            tenant_value: None,
+            vector: HybridVectorArm::new("embedding", vec![1.0], 1),
+            text: HybridTextArm::new("note", "q", 1),
+            rrf_k: RrfK::DEFAULT,
+            limit: StreamBound::Literal(1),
+        };
+
+        for source in [nodes().into_ast(), edges().into_ast()] {
+            validate_query_root_context(&source).expect("a root source");
+            assert_eq!(
+                validate_query_root_context(&AstNode::Optional {
+                    input: Box::new(AstNode::Nodes {
+                        reference: NodeRef::All,
+                    }),
+                    traversal: traversal::SubTraversal {
+                        root: Box::new(source),
+                    },
+                }),
+                Err(error::PlannerError::InvalidSubTraversalOperation {
+                    op: error::SubTraversalOp::Source,
+                })
+            );
+        }
+        validate_query_root_context(&edge_filter_after_bind(edges().into_ast()))
+            .expect("edge hybrid rows are edges");
+        assert_eq!(
+            validate_query_root_context(&edge_filter_after_bind(nodes().into_ast())),
+            Err(error::PlannerError::InvalidAfterBindOperation {
+                op: error::AfterBindOp::EdgeHasLabel,
+            })
+        );
+
+        assert_eq!(
+            validate_query_root_context(&within(AstNode::Context)),
+            Err(error::PlannerError::UnboundContext)
+        );
+        validate_query_root_context(&edge_filter_after_bind(within(edges().into_ast())))
+            .expect("the prefiltered form keeps edge rows");
+        assert_eq!(
+            validate_query_root_context(&edge_filter_after_bind(within(nodes().into_ast()))),
+            Err(error::PlannerError::InvalidAfterBindOperation {
+                op: error::AfterBindOp::EdgeHasLabel,
+            })
+        );
     }
 }

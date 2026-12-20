@@ -20,6 +20,7 @@ pub(super) fn hard_cardinality_upper_bound(source: &NodeAccessPlan) -> Option<us
         NodeAccessPlan::VectorSearch { k, .. } | NodeAccessPlan::TextSearch { k, .. } => {
             super::super::search_limit_hard_cardinality_upper_bound(k)
         }
+        NodeAccessPlan::HybridSearch { plan } => plan.hard_upper_bound(),
         NodeAccessPlan::Intersect(plans) => plans
             .iter()
             .filter_map(NodeAccessSourcePlan::hard_cardinality_upper_bound)
@@ -78,6 +79,7 @@ pub(super) fn secondary_set_eligible(source: &NodeAccessPlan) -> bool {
         | NodeAccessPlan::LabelScan { .. }
         | NodeAccessPlan::VectorSearch { .. }
         | NodeAccessPlan::TextSearch { .. }
+        | NodeAccessPlan::HybridSearch { .. }
         | NodeAccessPlan::ScanThenFilter { .. }
         | NodeAccessPlan::SubstringFilter(_)
         | NodeAccessPlan::BranchResidualUnion(_) => false,
@@ -112,6 +114,7 @@ pub(super) fn set_canonicalization_candidate(source: &NodeAccessPlan) -> bool {
         | NodeAccessPlan::RangeIndex { .. }
         | NodeAccessPlan::VectorSearch { .. }
         | NodeAccessPlan::TextSearch { .. }
+        | NodeAccessPlan::HybridSearch { .. }
         | NodeAccessPlan::ScanThenFilter { .. }
         | NodeAccessPlan::SubstringFilter(_)
         | NodeAccessPlan::BranchResidualUnion(_) => false,
@@ -142,6 +145,7 @@ pub(super) fn set_subsumption_candidate(source: &NodeAccessPlan) -> bool {
         | NodeAccessPlan::RangeIndex { .. }
         | NodeAccessPlan::VectorSearch { .. }
         | NodeAccessPlan::TextSearch { .. }
+        | NodeAccessPlan::HybridSearch { .. }
         | NodeAccessPlan::ScanThenFilter { .. }
         | NodeAccessPlan::SubstringFilter(_)
         | NodeAccessPlan::BranchResidualUnion(_) => false,
@@ -228,6 +232,7 @@ pub(super) fn direct_label(plan: &NodeAccessPlan) -> Option<&ir::NonEmptyString>
             key: catalog::NodeSearchIndexKey { label, .. },
             ..
         } => Some(label),
+        NodeAccessPlan::HybridSearch { plan } => Some(plan.label()),
         _ => None,
     }
 }

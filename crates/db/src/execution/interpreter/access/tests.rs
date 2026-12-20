@@ -6,6 +6,8 @@
 #[cfg(test)]
 mod expand;
 #[cfg(test)]
+mod hybrid_search;
+#[cfg(test)]
 mod kv;
 #[cfg(test)]
 mod scoped_search_domain;

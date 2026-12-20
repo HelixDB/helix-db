@@ -59,6 +59,9 @@ pub(in crate::rules) fn estimated_rows_after_op(
             let (_, _, matches) = super::pipeline::membership_set_cost(plan, storage, stats);
             rows.min(matches)
         }
+        logical::StreamPipelineOp::HybridSearch { plan } => rows.min(cost::EstimatedRows::rows(
+            plan.plan().estimated_rows() as u64,
+        )),
         logical::StreamPipelineOp::Expand { .. }
         | logical::StreamPipelineOp::Filter { .. }
         | logical::StreamPipelineOp::Grep { .. }

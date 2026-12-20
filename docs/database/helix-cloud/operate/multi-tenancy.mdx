@@ -221,6 +221,10 @@ Pass the tenant property (for example `tenant_id`) when creating the text index,
 the request's tenant value to the text-search builder. See
 [text indexes](/database/helix-db/query-guides/text-indexes) for the cross-language definition.
 
+A [hybrid search](/database/helix-db/query-guides/hybrid-search#parameters-and-tenants)
+takes one tenant value for both its vector and text arms, so both indexes must be
+partitioned by the same tenant property.
+
 ## Considerations
 
 - **Noisy neighbors.** Tenants share compute and cache, and read capacity is fixed, so a

@@ -30,6 +30,9 @@ pub(in crate::rules) enum AccessSourceParts<'a, Plan> {
     TextSearch {
         k: &'a ir::SearchLimitPlan,
     },
+    HybridSearch {
+        plan: &'a ir::HybridSearchPlan,
+    },
     Intersect(Vec<&'a Plan>),
     Union(Vec<&'a Plan>),
     ScanThenFilter {
