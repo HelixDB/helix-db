@@ -53,15 +53,6 @@ impl crate::search::vector::distance::sealed::Sealed for UnboundSearchDistance {
 /// Verifies deterministic prefetch ranking and deferred visited-state ownership.
 #[test]
 fn helper_contracts() {
-    let off = SearchParams::new(1)
-        .unwrap()
-        .with_simhash_mode(SimHashMode::Off);
-    assert!(!off.requires_query_simhash());
-    assert!(off
-        .clone()
-        .with_pre_simhash_sampling_ratio(0.5)
-        .unwrap()
-        .requires_query_simhash());
     assert!(SearchParams::new(1)
         .unwrap()
         .with_simhash_bypass_tuning(0, 1, 0.5, 1)
@@ -303,22 +294,20 @@ async fn session_contracts() {
         101
     );
     let metadata = index.get_metadata(&txn).await.unwrap().unwrap();
-    let query_simhash = Layer0QuerySimHash::Computed(
-        index
-            .simhash_cache(3)
-            .unwrap()
-            .simhasher()
-            .hash_from_slice(&[1.0, 0.0, 0.0])
-            .unwrap(),
-    );
+    let query_simhash = index
+        .simhash_cache(3)
+        .unwrap()
+        .simhasher()
+        .hash_from_slice(&[1.0, 0.0, 0.0])
+        .unwrap();
     let expected_dimension = VectorDimension::try_new(3).unwrap();
     let unbound = VectorIndex::<UnboundSearchDistance>::new(index.name());
     assert!(matches!(
         unbound
-            .search_layer0_with_simhash::<true, false>(
+            .search_layer0_with_simhash::<true>(
                 &txn,
                 &Item::<UnboundSearchDistance>::new(vec![1.0, 0.0, 0.0]),
-                &query_simhash,
+                || Ok(query_simhash),
                 expected_dimension,
                 entry,
                 &SearchParams::new(1).unwrap(),
@@ -332,10 +321,10 @@ async fn session_contracts() {
     ));
     assert!(matches!(
         index
-            .search_layer0_with_simhash::<true, false>(
+            .search_layer0_with_simhash::<true>(
                 &txn,
                 &query,
-                &query_simhash,
+                || Ok(query_simhash),
                 expected_dimension,
                 entry,
                 &SearchParams::new(1).unwrap(),
@@ -347,38 +336,16 @@ async fn session_contracts() {
             .await,
         Err(HelixDbError::InvalidVectorConfig(_))
     ));
-    assert!(matches!(
-        index
-            .search_layer0_with_simhash::<true, true>(
-                &txn,
-                &query,
-                &Layer0QuerySimHash::UnusedExhaustive,
-                expected_dimension,
-                entry,
-                &SearchParams::new(1)
-                    .unwrap()
-                    .with_simhash_mode(SimHashMode::Always)
-                    .with_pre_simhash_sampling_ratio(1.0)
-                    .unwrap(),
-                metadata.config.simhash_threshold,
-                metadata.config.sampling_ratio,
-                metadata.config.adaptive_enabled,
-                metadata.config.adaptive_failure_prob,
-            )
-            .await,
-        Err(HelixDbError::InvariantViolation(message))
-            if message.contains("requires a query fingerprint")
-    ));
     assert!(SearchParams::new(1)
         .unwrap()
         .with_pre_simhash_sampling_ratio(f32::NAN)
         .is_err());
     assert!(matches!(
         index
-            .search_layer0_with_simhash::<true, false>(
+            .search_layer0_with_simhash::<true>(
                 &txn,
                 &query,
-                &query_simhash,
+                || Ok(query_simhash),
                 expected_dimension,
                 entry,
                 &SearchParams::new(1).unwrap(),
@@ -392,10 +359,10 @@ async fn session_contracts() {
     ));
     assert!(matches!(
         index
-            .search_layer0_with_simhash::<true, false>(
+            .search_layer0_with_simhash::<true>(
                 &txn,
                 &query,
-                &query_simhash,
+                || Ok(query_simhash),
                 expected_dimension,
                 entry,
                 &SearchParams::new(1).unwrap(),
@@ -426,10 +393,10 @@ async fn session_contracts() {
         .await
         .is_err());
     assert!(index
-        .search_layer0_with_simhash::<true, false>(
+        .search_layer0_with_simhash::<true>(
             &multi_get,
             &query,
-            &query_simhash,
+            || Ok(query_simhash),
             expected_dimension,
             entry,
             &SearchParams::new(1).unwrap(),
@@ -635,19 +602,17 @@ async fn session_contracts() {
 
     let exact_query_vector = [0.0, 0.0, 1.0];
     let exact_query = Item::<Cosine>::new(exact_query_vector.to_vec());
-    let exact_query_simhash = Layer0QuerySimHash::Computed(
-        index
-            .simhash_cache(3)
-            .unwrap()
-            .simhasher()
-            .hash_from_slice(&exact_query_vector)
-            .unwrap(),
-    );
+    let exact_query_simhash = index
+        .simhash_cache(3)
+        .unwrap()
+        .simhasher()
+        .hash_from_slice(&exact_query_vector)
+        .unwrap();
     let (_, exact_stats) = index
-        .search_layer0_with_simhash::<true, false>(
+        .search_layer0_with_simhash::<true>(
             &txn,
             &exact_query,
-            &exact_query_simhash,
+            || Ok(exact_query_simhash),
             expected_dimension,
             entry,
             &SearchParams::new(10)
@@ -735,20 +700,18 @@ async fn run_recovery_contracts(db: &Db, index: &VectorIndex<Cosine>) {
         .unwrap();
     rows.delete_canonical_vector(&canonical).unwrap();
     let query = Item::<Cosine>::new(vec![1.0, 0.0, 0.0]);
-    let query_simhash = Layer0QuerySimHash::Computed(
-        index
-            .simhash_cache(3)
-            .unwrap()
-            .simhasher()
-            .hash_from_slice(&[1.0, 0.0, 0.0])
-            .unwrap(),
-    );
+    let query_simhash = index
+        .simhash_cache(3)
+        .unwrap()
+        .simhasher()
+        .hash_from_slice(&[1.0, 0.0, 0.0])
+        .unwrap();
     let expected_dimension = VectorDimension::try_new(3).unwrap();
     let (fallback, fallback_stats) = index
-        .search_layer0_with_simhash::<true, false>(
+        .search_layer0_with_simhash::<true>(
             &measured,
             &query,
-            &query_simhash,
+            || Ok(query_simhash),
             expected_dimension,
             stale_entry,
             &SearchParams::new(10)
@@ -782,10 +745,10 @@ async fn run_recovery_contracts(db: &Db, index: &VectorIndex<Cosine>) {
         .delete_simhash(missing_hash_node)
         .unwrap();
     assert!(index
-        .search_layer0_with_simhash::<true, false>(
+        .search_layer0_with_simhash::<true>(
             &measured,
             &query,
-            &query_simhash,
+            || Ok(query_simhash),
             expected_dimension,
             stale_entry,
             &SearchParams::new(10)
@@ -831,10 +794,10 @@ async fn run_recovery_contracts(db: &Db, index: &VectorIndex<Cosine>) {
         .put_metadata(&stale_metadata)
         .unwrap();
     let (results, stats) = empty
-        .search_layer0_with_simhash::<true, false>(
+        .search_layer0_with_simhash::<true>(
             &measured,
             &query,
-            &query_simhash,
+            || Ok(query_simhash),
             expected_dimension,
             999,
             &SearchParams::new(1).unwrap(),
@@ -858,14 +821,12 @@ async fn run_recovery_contracts(db: &Db, index: &VectorIndex<Cosine>) {
 /// Verifies corrupt and missing current rows fail or recover at their owner.
 async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
     let query = Item::<Cosine>::new(vec![1.0, 0.0, 0.0]);
-    let query_simhash = Layer0QuerySimHash::Computed(
-        index
-            .simhash_cache(3)
-            .unwrap()
-            .simhasher()
-            .hash_from_slice(&[1.0, 0.0, 0.0])
-            .unwrap(),
-    );
+    let query_simhash = index
+        .simhash_cache(3)
+        .unwrap()
+        .simhasher()
+        .hash_from_slice(&[1.0, 0.0, 0.0])
+        .unwrap();
     let expected_dimension = VectorDimension::try_new(3).unwrap();
     let params = SearchParams::new(10)
         .unwrap()
@@ -891,10 +852,10 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
         .put_canonical_vector(&entry_key, Bytes::from_static(b"corrupt"))
         .unwrap();
     assert!(index
-        .search_layer0_with_simhash::<true, false>(
+        .search_layer0_with_simhash::<true>(
             &measured,
             &query,
-            &query_simhash,
+            || Ok(query_simhash),
             expected_dimension,
             entry,
             &params,
@@ -923,10 +884,10 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
         )
         .unwrap();
     assert!(index
-        .search_layer0_with_simhash::<true, false>(
+        .search_layer0_with_simhash::<true>(
             &measured,
             &query,
-            &query_simhash,
+            || Ok(query_simhash),
             expected_dimension,
             entry,
             &params,
@@ -959,10 +920,10 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
         )
         .unwrap();
     assert!(index
-        .search_layer0_with_simhash::<true, false>(
+        .search_layer0_with_simhash::<true>(
             &measured,
             &query,
-            &query_simhash,
+            || Ok(query_simhash),
             expected_dimension,
             entry,
             &SearchParams::new(10)
@@ -994,10 +955,10 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
         rows.delete_simhash(neighbor).unwrap();
     }
     assert!(index
-        .search_layer0_with_simhash::<true, false>(
+        .search_layer0_with_simhash::<true>(
             &measured,
             &query,
-            &query_simhash,
+            || Ok(query_simhash),
             expected_dimension,
             entry,
             &params,
@@ -1029,10 +990,10 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
             .unwrap();
     }
     assert!(index
-        .search_layer0_with_simhash::<true, false>(
+        .search_layer0_with_simhash::<true>(
             &measured,
             &query,
-            &query_simhash,
+            || Ok(query_simhash),
             expected_dimension,
             entry,
             &params,
@@ -1063,10 +1024,10 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
         rows.delete_canonical_vector(&key).unwrap();
     }
     let (results, stats) = index
-        .search_layer0_with_simhash::<true, false>(
+        .search_layer0_with_simhash::<true>(
             &measured,
             &query,
-            &query_simhash,
+            || Ok(query_simhash),
             expected_dimension,
             entry,
             &params,
@@ -1099,10 +1060,10 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
     rows.put_layer0_neighbors(entry, &[missing_hash_node])
         .unwrap();
     assert!(index
-        .search_layer0_with_simhash::<true, false>(
+        .search_layer0_with_simhash::<true>(
             &measured,
             &query,
-            &query_simhash,
+            || Ok(query_simhash),
             expected_dimension,
             entry,
             &params,
@@ -1130,4 +1091,699 @@ async fn run_corruption_contracts(db: &Db, index: &VectorIndex<Cosine>) {
         entry
     );
     txn.rollback();
+}
+
+/// Stored vectors in the layer-zero policy fixture graphs.
+const POLICY_FIXTURE_NODES: u64 = 300;
+/// Component count of every policy fixture vector.
+const POLICY_FIXTURE_DIMENSION: usize = 16;
+
+/// Deterministic xorshift states, one per fixture vector component.
+fn policy_fixture_states(seed: u64) -> impl Iterator<Item = u64> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..POLICY_FIXTURE_DIMENSION).map(move |_| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    })
+}
+
+/// Deterministic xorshift vector whose components are multiples of `2^-7` in
+/// `[-1, 1)`: the top 8 bits of each state.
+///
+/// The coarse grid keeps every kernel's arithmetic exact, so pinned scores do
+/// not depend on which distance kernel the CPU selects: a component product,
+/// squared difference or absolute difference is a multiple of `2^-14` below 4,
+/// so every partial sum of 16 of them is a multiple of `2^-14` below `2^6` and
+/// fits the 24-bit f32 significand. Scalar, SSE, AVX, NEON and FMA kernels then
+/// all return the exact dot product, squared Euclidean or Manhattan distance,
+/// in any summation order. Cosine norms are bit-identical on every kernel by
+/// contract (see `Cosine::norm_no_header`), and the remaining cosine steps are
+/// single correctly rounded operations.
+fn policy_fixture_vector(seed: u64) -> Vec<f32> {
+    let vector = policy_fixture_states(seed)
+        .map(|state| (state >> 56) as f32 / 128.0 - 1.0)
+        .collect::<Vec<_>>();
+    assert!(
+        vector.iter().any(|component| *component != 0.0),
+        "fixture vectors must have a cosine norm"
+    );
+    vector
+}
+
+/// Builds one dense graph whose topology depends only on `D` and the seeds.
+///
+/// Layers come from the vector seed rather than the random layer selector,
+/// so the graph, and therefore every search over it, is reproducible.
+async fn policy_fixture_index<D: Distance + 'static>(db: &Db, name: &str) -> VectorIndex<D> {
+    let index = VectorIndex::<D>::new(name);
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+    index
+        .create(
+            &txn,
+            VectorIndexConfig::new(index.name(), "embedding", POLICY_FIXTURE_DIMENSION)
+                .with_ef_construction(48),
+        )
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let ml = crate::search::vector::default_ml_for_m(crate::search::vector::DEFAULT_HNSW_M);
+    let node_ids = (1..=POLICY_FIXTURE_NODES).collect::<Vec<_>>();
+    for chunk in node_ids.chunks(50) {
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+        let measured = MeasuredVectorTransaction::new(&txn);
+        for &node_id in chunk {
+            // A 24-bit draw: on the coarse component grid a zero draw, and so a
+            // clamped, very tall layer, would be likely across 300 nodes.
+            let uniform = policy_fixture_states(node_id + 1_000_000)
+                .next()
+                .map(|state| (state >> 40) as f32 / (1_u64 << 24) as f32)
+                .unwrap();
+            index
+                .insert_with_measured_transaction(
+                    &measured,
+                    node_id,
+                    &policy_fixture_vector(node_id),
+                    VectorInsertContract::Upsert,
+                    Some(crate::search::vector::select_layer_from_uniform(
+                        ml, uniform,
+                    )),
+                )
+                .await
+                .unwrap();
+        }
+        txn.commit().await.unwrap();
+    }
+    index
+}
+
+/// Held-out queries followed by stored vectors that must find themselves.
+fn policy_fixture_queries() -> Vec<Vec<f32>> {
+    (0..16)
+        .map(|query| policy_fixture_vector(10_000 + query))
+        .chain([1, 97, 211, 300].map(policy_fixture_vector))
+        .collect()
+}
+
+/// Exact results and the traversal counters policy changes would move.
+#[derive(Debug, PartialEq, Eq)]
+struct PolicyFixtureOutcome {
+    results: Vec<Vec<(u64, u32)>>,
+    distance_computations: usize,
+    simhash_filtered: usize,
+    pre_simhash_sample_dropped: usize,
+    simhash_passed_after_sampling: usize,
+    simhash_bypass_expansions: usize,
+    /// FNV-1a over every non-timing [`SearchStats`] field of every query.
+    counter_digest: u64,
+}
+
+/// FNV-1a over every non-timing counter, in declaration order.
+///
+/// The exhaustive destructuring makes a new counter a compile error here, so
+/// the fixture pins cannot silently stop covering it.
+fn policy_fixture_counter_digest(hash: u64, stats: &SearchStats) -> u64 {
+    let SearchStats {
+        expansion_steps,
+        neighbors_examined,
+        simhash_filtered,
+        simhash_examined,
+        simhash_missing_hash,
+        simhash_passed_before_sampling,
+        simhash_passed_after_sampling,
+        vectors_loaded,
+        txn_get_total,
+        txn_get_neighbors,
+        txn_get_simhash,
+        txn_get_simhash_filter,
+        txn_get_simhash_key_derivation,
+        txn_get_vectors,
+        txn_multi_get_calls_total,
+        txn_multi_get_calls_simhash,
+        txn_multi_get_calls_simhash_filter,
+        txn_multi_get_calls_simhash_key_derivation,
+        txn_multi_get_calls_vectors,
+        neighbors_fetch_ns: _,
+        simhash_fetch_ns: _,
+        simhash_fetch_ns_filter: _,
+        simhash_fetch_ns_key_derivation: _,
+        vector_fetch_ns: _,
+        distance_compute_ns: _,
+        distance_computations,
+        simhash_bypass_expansions,
+        simhash_skipped_candidates,
+        pre_simhash_sample_kept,
+        pre_simhash_sample_dropped,
+        simhash_bypass_trigger_budget,
+        simhash_bypass_trigger_low_yield,
+        avg_active_simhash_threshold,
+        avg_active_sampling_ratio,
+        avg_effective_beam_len,
+    } = stats;
+    [
+        *expansion_steps,
+        *neighbors_examined,
+        *simhash_filtered,
+        *simhash_examined,
+        *simhash_missing_hash,
+        *simhash_passed_before_sampling,
+        *simhash_passed_after_sampling,
+        *vectors_loaded,
+        *txn_get_total,
+        *txn_get_neighbors,
+        *txn_get_simhash,
+        *txn_get_simhash_filter,
+        *txn_get_simhash_key_derivation,
+        *txn_get_vectors,
+        *txn_multi_get_calls_total,
+        *txn_multi_get_calls_simhash,
+        *txn_multi_get_calls_simhash_filter,
+        *txn_multi_get_calls_simhash_key_derivation,
+        *txn_multi_get_calls_vectors,
+        *distance_computations,
+        *simhash_bypass_expansions,
+        *simhash_skipped_candidates,
+        *pre_simhash_sample_kept,
+        *pre_simhash_sample_dropped,
+        *simhash_bypass_trigger_budget,
+        *simhash_bypass_trigger_low_yield,
+    ]
+    .into_iter()
+    .map(|counter| counter as u64)
+    .chain(
+        [
+            avg_active_simhash_threshold,
+            avg_active_sampling_ratio,
+            avg_effective_beam_len,
+        ]
+        .map(|average| u64::from(average.to_bits())),
+    )
+    .flat_map(u64::to_be_bytes)
+    .fold(hash, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Runs every fixture query under `params`, folding results and counters.
+async fn policy_fixture_outcome<D: Distance>(
+    db: &Db,
+    index: &VectorIndex<D>,
+    params: &SearchParams,
+) -> PolicyFixtureOutcome {
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+    let mut outcome = PolicyFixtureOutcome {
+        results: Vec::new(),
+        distance_computations: 0,
+        simhash_filtered: 0,
+        pre_simhash_sample_dropped: 0,
+        simhash_passed_after_sampling: 0,
+        simhash_bypass_expansions: 0,
+        counter_digest: 0xcbf2_9ce4_8422_2325,
+    };
+    for query in policy_fixture_queries() {
+        let (results, stats) = index.search_with_stats(&txn, &query, params).await.unwrap();
+        outcome.results.push(
+            results
+                .iter()
+                .map(|result| (result.entity_id(), result.score().get().to_bits()))
+                .collect(),
+        );
+        outcome.distance_computations += stats.distance_computations;
+        outcome.simhash_filtered += stats.simhash_filtered;
+        outcome.pre_simhash_sample_dropped += stats.pre_simhash_sample_dropped;
+        outcome.simhash_passed_after_sampling += stats.simhash_passed_after_sampling;
+        outcome.counter_digest = policy_fixture_counter_digest(outcome.counter_digest, &stats);
+        outcome.simhash_bypass_expansions += stats.simhash_bypass_expansions;
+    }
+    txn.rollback();
+    outcome
+}
+
+/// FNV-1a over every result identity and exact score bit pattern.
+fn policy_fixture_digest(outcome: &PolicyFixtureOutcome) -> u64 {
+    outcome
+        .results
+        .iter()
+        .flatten()
+        .flat_map(|(entity_id, score)| {
+            entity_id
+                .to_be_bytes()
+                .into_iter()
+                .chain(score.to_be_bytes())
+        })
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+}
+
+/// Default-shaped parameters on the fixture's beam.
+fn policy_fixture_params() -> SearchParams {
+    SearchParams::new(10).unwrap().with_ef(40).unwrap()
+}
+
+/// Pins cosine results, order and traversal counters in every SimHash mode.
+#[tokio::test]
+async fn cosine_layer0_search_is_pinned_in_every_mode() {
+    let db = Db::open("policy-fixture-cosine", Arc::new(InMemory::new()))
+        .await
+        .unwrap();
+    let index = policy_fixture_index::<Cosine>(&db, "policy-fixture-cosine-index").await;
+    let mut observed = Vec::new();
+    for mode in [SimHashMode::Off, SimHashMode::Always, SimHashMode::Adaptive] {
+        let outcome = policy_fixture_outcome(
+            &db,
+            &index,
+            &policy_fixture_params().with_simhash_mode(mode),
+        )
+        .await;
+        observed.push((
+            mode,
+            policy_fixture_digest(&outcome),
+            outcome.distance_computations,
+            outcome.simhash_filtered,
+            outcome.pre_simhash_sample_dropped,
+            outcome.simhash_passed_after_sampling,
+        ));
+    }
+    assert_eq!(
+        observed,
+        [
+            (
+                SimHashMode::Off,
+                5_869_749_692_236_373_293,
+                5_282,
+                0,
+                0,
+                5_262
+            ),
+            (
+                SimHashMode::Always,
+                24_579_540_848_743_201,
+                229,
+                1_777,
+                1_753,
+                209
+            ),
+            (
+                SimHashMode::Adaptive,
+                5_869_749_692_236_373_293,
+                3_224,
+                1_953,
+                1_960,
+                3_204
+            ),
+        ]
+    );
+}
+
+/// Verifies a default-mode search without a SimHash contract is the exhaustive
+/// search: same results, order, scores and distance evaluations, nothing sampled.
+async fn assert_default_search_is_exhaustive<D: Distance + 'static>(name: &str) {
+    let db = Db::open(name, Arc::new(InMemory::new())).await.unwrap();
+    let index = policy_fixture_index::<D>(&db, &format!("{name}-index")).await;
+    let exhaustive = policy_fixture_outcome(
+        &db,
+        &index,
+        &policy_fixture_params()
+            .with_simhash_mode(SimHashMode::Off)
+            .with_pre_simhash_sampling_ratio(1.0)
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(exhaustive.pre_simhash_sample_dropped, 0, "{name}");
+    assert_eq!(exhaustive.simhash_filtered, 0, "{name}");
+    for mode in [SimHashMode::Adaptive, SimHashMode::Always] {
+        let observed = policy_fixture_outcome(
+            &db,
+            &index,
+            &policy_fixture_params().with_simhash_mode(mode),
+        )
+        .await;
+        assert_eq!(observed, exhaustive, "{name} {mode:?}");
+        let dialed_one = policy_fixture_outcome(
+            &db,
+            &index,
+            &policy_fixture_params()
+                .with_simhash_mode(mode)
+                .with_pre_simhash_sampling_ratio(1.0)
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(dialed_one, exhaustive, "{name} {mode:?} dial=1.0");
+    }
+
+    let dialed = policy_fixture_outcome(
+        &db,
+        &index,
+        &policy_fixture_params()
+            .with_pre_simhash_sampling_ratio(0.5)
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        dialed.pre_simhash_sample_dropped > 0,
+        "{name}: the explicit pre-sampling dial still samples"
+    );
+}
+
+#[tokio::test]
+async fn euclidean_default_search_is_exhaustive() {
+    assert_default_search_is_exhaustive::<crate::search::vector::distance::Euclidean>(
+        "policy-fixture-euclidean",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn manhattan_default_search_is_exhaustive() {
+    assert_default_search_is_exhaustive::<crate::search::vector::distance::Manhattan>(
+        "policy-fixture-manhattan",
+    )
+    .await;
+}
+
+/// Fixture parameter sets: every SimHash mode, with and without the explicit
+/// pre-sampling dial.
+fn policy_fixture_param_table() -> [(&'static str, SearchParams); 6] {
+    let dialed = |mode| {
+        policy_fixture_params()
+            .with_simhash_mode(mode)
+            .with_pre_simhash_sampling_ratio(0.5)
+            .unwrap()
+    };
+    [
+        (
+            "off",
+            policy_fixture_params().with_simhash_mode(SimHashMode::Off),
+        ),
+        (
+            "always",
+            policy_fixture_params().with_simhash_mode(SimHashMode::Always),
+        ),
+        ("default", policy_fixture_params()),
+        ("off-dial", dialed(SimHashMode::Off)),
+        ("always-dial", dialed(SimHashMode::Always)),
+        ("default-dial", dialed(SimHashMode::Adaptive)),
+    ]
+}
+
+/// Results digest, every-counter digest, distance evaluations, pre-sampling
+/// drops and adaptive-bypass expansions for each fixture parameter set over one
+/// metric's graph.
+async fn policy_fixture_pins<D: Distance + 'static>(
+    name: &str,
+) -> Vec<(&'static str, u64, u64, usize, usize, usize)> {
+    let db = Db::open(name, Arc::new(InMemory::new())).await.unwrap();
+    let index = policy_fixture_index::<D>(&db, &format!("{name}-index")).await;
+    let mut pins = Vec::new();
+    for (label, params) in policy_fixture_param_table() {
+        let outcome = policy_fixture_outcome(&db, &index, &params).await;
+        pins.push((
+            label,
+            policy_fixture_digest(&outcome),
+            outcome.counter_digest,
+            outcome.distance_computations,
+            outcome.pre_simhash_sample_dropped,
+            outcome.simhash_bypass_expansions,
+        ));
+    }
+    pins
+}
+
+/// Pins Euclidean results, order, scores and every non-timing counter in every
+/// mode, with and without the pre-sampling dial.
+#[tokio::test]
+async fn euclidean_layer0_search_is_pinned_in_every_mode_and_dial() {
+    assert_eq!(
+        policy_fixture_pins::<crate::search::vector::distance::Euclidean>("pins-euclidean").await,
+        EUCLIDEAN_PINS
+    );
+}
+
+/// Pins Manhattan results, order, scores and every non-timing counter in every
+/// mode, with and without the pre-sampling dial.
+#[tokio::test]
+async fn manhattan_layer0_search_is_pinned_in_every_mode_and_dial() {
+    assert_eq!(
+        policy_fixture_pins::<crate::search::vector::distance::Manhattan>("pins-manhattan").await,
+        MANHATTAN_PINS
+    );
+}
+
+/// Pins cosine results, order, scores and every non-timing counter in every
+/// mode, with and without the pre-sampling dial.
+#[tokio::test]
+async fn cosine_layer0_search_is_pinned_in_every_mode_and_dial() {
+    assert_eq!(
+        policy_fixture_pins::<Cosine>("pins-cosine").await,
+        COSINE_PINS
+    );
+}
+
+/// Euclidean pins: exhaustive layer zero, sampled only by the explicit dial.
+const EUCLIDEAN_PINS: [(&str, u64, u64, usize, usize, usize); 6] = [
+    (
+        "off",
+        3_174_486_334_564_820_607,
+        9_416_647_019_151_772_293,
+        5_266,
+        0,
+        0,
+    ),
+    (
+        "always",
+        3_174_486_334_564_820_607,
+        9_416_647_019_151_772_293,
+        5_266,
+        0,
+        0,
+    ),
+    (
+        "default",
+        3_174_486_334_564_820_607,
+        9_416_647_019_151_772_293,
+        5_266,
+        0,
+        0,
+    ),
+    (
+        "off-dial",
+        3_174_486_334_564_820_607,
+        3_163_556_754_385_402_486,
+        4_746,
+        6_006,
+        0,
+    ),
+    (
+        "always-dial",
+        3_174_486_334_564_820_607,
+        3_163_556_754_385_402_486,
+        4_746,
+        6_006,
+        0,
+    ),
+    (
+        "default-dial",
+        3_174_486_334_564_820_607,
+        3_163_556_754_385_402_486,
+        4_746,
+        6_006,
+        0,
+    ),
+];
+
+/// Manhattan pins: exhaustive layer zero, sampled only by the explicit dial.
+const MANHATTAN_PINS: [(&str, u64, u64, usize, usize, usize); 6] = [
+    (
+        "off",
+        17_297_090_838_744_619_760,
+        6_559_334_465_792_163_031,
+        5_356,
+        0,
+        0,
+    ),
+    (
+        "always",
+        17_297_090_838_744_619_760,
+        6_559_334_465_792_163_031,
+        5_356,
+        0,
+        0,
+    ),
+    (
+        "default",
+        17_297_090_838_744_619_760,
+        6_559_334_465_792_163_031,
+        5_356,
+        0,
+        0,
+    ),
+    (
+        "off-dial",
+        6_170_440_264_143_580_292,
+        16_723_626_722_957_227_142,
+        4_890,
+        5_988,
+        0,
+    ),
+    (
+        "always-dial",
+        6_170_440_264_143_580_292,
+        16_723_626_722_957_227_142,
+        4_890,
+        5_988,
+        0,
+    ),
+    (
+        "default-dial",
+        6_170_440_264_143_580_292,
+        16_723_626_722_957_227_142,
+        4_890,
+        5_988,
+        0,
+    ),
+];
+
+/// Cosine pins: filtering, sampling, pre-sampling and adaptive bypass, unchanged
+/// by the commit that made Euclidean/Manhattan layer zero exhaustive.
+const COSINE_PINS: [(&str, u64, u64, usize, usize, usize); 6] = [
+    (
+        "off",
+        5_869_749_692_236_373_293,
+        11_642_411_915_487_379_414,
+        5_282,
+        0,
+        0,
+    ),
+    (
+        "always",
+        24_579_540_848_743_201,
+        14_796_898_677_081_069_916,
+        229,
+        1_753,
+        0,
+    ),
+    (
+        "default",
+        5_869_749_692_236_373_293,
+        14_784_895_287_178_163_399,
+        3_224,
+        1_960,
+        0,
+    ),
+    (
+        "off-dial",
+        5_869_749_692_236_373_293,
+        9_690_833_078_599_215_322,
+        4_860,
+        6_151,
+        0,
+    ),
+    (
+        "always-dial",
+        6_087_855_683_718_727_986,
+        17_521_742_134_651_651_186,
+        151,
+        2_038,
+        0,
+    ),
+    (
+        "default-dial",
+        2_620_889_950_058_353_434,
+        12_315_069_497_045_937_349,
+        3_208,
+        6_161,
+        48,
+    ),
+];
+
+/// Counts query fingerprint computations of one production layer-zero search
+/// per fixture parameter set, through the traversal's fingerprint seam.
+async fn policy_fixture_fingerprint_calls<D: Distance + 'static>(
+    name: &str,
+) -> Vec<(&'static str, usize)> {
+    let db = Db::open(name, Arc::new(InMemory::new())).await.unwrap();
+    let index = policy_fixture_index::<D>(&db, &format!("{name}-index")).await;
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+    let metadata = index.get_metadata(&txn).await.unwrap().unwrap();
+    let query = policy_fixture_vector(10_000);
+    let item = Item::<D>::new(query.clone());
+    let hasher = index
+        .simhash_cache(POLICY_FIXTURE_DIMENSION)
+        .unwrap()
+        .simhasher();
+    let mut observed = Vec::new();
+    for (label, params) in policy_fixture_param_table() {
+        let calls = std::cell::Cell::new(0usize);
+        let (results, _) = index
+            .search_layer0_with_simhash::<false>(
+                &txn,
+                &item,
+                || {
+                    calls.set(calls.get() + 1);
+                    hasher
+                        .hash_from_slice(&query)
+                        .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))
+                },
+                VectorDimension::try_new(POLICY_FIXTURE_DIMENSION).unwrap(),
+                metadata.entry_point.unwrap(),
+                &params,
+                metadata.config.simhash_threshold,
+                metadata.config.sampling_ratio,
+                metadata.config.adaptive_enabled,
+                metadata.config.adaptive_failure_prob,
+            )
+            .await
+            .unwrap();
+        assert!(!results.is_empty(), "{name} {label}");
+        observed.push((label, calls.get()));
+    }
+    txn.rollback();
+    observed
+}
+
+/// Verifies Euclidean and Manhattan search never hashes the query unless the
+/// explicit pre-sampling dial needs it to seed sampling draws.
+#[tokio::test]
+async fn euclidean_and_manhattan_search_hash_the_query_only_for_the_dial() {
+    let expected = [
+        ("off", 0),
+        ("always", 0),
+        ("default", 0),
+        ("off-dial", 1),
+        ("always-dial", 1),
+        ("default-dial", 1),
+    ];
+    assert_eq!(
+        policy_fixture_fingerprint_calls::<crate::search::vector::distance::Euclidean>(
+            "fingerprint-euclidean"
+        )
+        .await,
+        expected
+    );
+    assert_eq!(
+        policy_fixture_fingerprint_calls::<crate::search::vector::distance::Manhattan>(
+            "fingerprint-manhattan"
+        )
+        .await,
+        expected
+    );
+}
+
+/// Verifies cosine search hashes the query exactly once whenever it filters or
+/// samples, and never in the exhaustive `Off` mode.
+#[tokio::test]
+async fn cosine_search_hashes_the_query_whenever_it_filters_or_samples() {
+    assert_eq!(
+        policy_fixture_fingerprint_calls::<Cosine>("fingerprint-cosine").await,
+        [
+            ("off", 0),
+            ("always", 1),
+            ("default", 1),
+            ("off-dial", 1),
+            ("always-dial", 1),
+            ("default-dial", 1),
+        ]
+    );
 }
