@@ -5,6 +5,8 @@ import {
   CypherResponse,
   DateTime,
   GrepPattern,
+  HybridTextArm,
+  HybridVectorArm,
   ParamSchema,
   QueryParamType,
   QueryRequest,
@@ -120,6 +122,24 @@ readBatch().varAs("hits", g().eWithLabel("CITES").grep("CITES", "note", GrepPatt
 
 // @ts-expect-error grep needs a node or edge stream
 g().grep("Doc", "body", GrepPattern.literal("x"));
+
+const hybridVector = HybridVectorArm.of("embedding", [1, 0], 10);
+const hybridText = HybridTextArm.of("body", "graph", 10);
+const hybridSourceNodes: Traversal<"nodes", "read"> = g().hybridSearchNodes("Doc", hybridVector, hybridText, 5, { rrfK: 10 });
+const hybridSourceEdges: Traversal<"edges", "read"> = g().hybridSearchEdges("CITES", hybridVector, hybridText, 5);
+const hybridWithinNodes: Traversal<"nodes", "read"> = g().nWithLabel("Doc").hybridSearch("Doc", hybridVector, hybridText, 5);
+const hybridWithinEdges: Traversal<"edges", "read"> = g().eWithLabel("CITES").hybridSearch("CITES", hybridVector, hybridText, 5);
+readBatch().varAs("hits", hybridSourceNodes.limit(2));
+void [hybridSourceEdges, hybridWithinNodes, hybridWithinEdges];
+
+// @ts-expect-error hybridSearch needs a node or edge stream
+g().hybridSearch("Doc", hybridVector, hybridText, 5);
+
+// @ts-expect-error hybridSearch cannot follow a terminal step
+g().nWithLabel("Doc").count().hybridSearch("Doc", hybridVector, hybridText, 5);
+
+// @ts-expect-error rrfK is a number
+g().hybridSearchNodes("Doc", hybridVector, hybridText, 5, { rrfK: "60" });
 
 // @ts-expect-error write traversal is rejected by read batches
 readBatch().varAs("created", g().addN("User", {}));

@@ -249,6 +249,7 @@ fn element_after(
         | logical::StreamPipelineOp::Order { .. }
         | logical::StreamPipelineOp::VectorSearch { .. }
         | logical::StreamPipelineOp::TextSearch { .. }
+        | logical::StreamPipelineOp::HybridSearch { .. }
         | logical::StreamPipelineOp::Variable { .. }
         | logical::StreamPipelineOp::VariableWrite { .. }
         | logical::StreamPipelineOp::Distinct => element,

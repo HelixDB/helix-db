@@ -1,0 +1,633 @@
+---
+title: "Hybrid search"
+description: "Fuse vector and BM25 search into one ranking with reciprocal rank fusion"
+pageType: "Guide"
+---
+
+<div className="flex flex-wrap gap-2"><Badge color="blue" size="sm">Guide</Badge></div>
+
+Hybrid search runs one vector search and one BM25 text search over the same label and
+merges them into one ranked list with reciprocal rank fusion (RRF). Use it when queries
+mix meaning with exact terms, such as product names, error codes, or IDs.
+
+It needs an active [vector index](/database/helix-db/query-guides/vector-indexes) and
+an active [text index](/database/helix-db/query-guides/text-indexes) on the same label.
+For background, see [What is hybrid search?](/learn/full-text-search/hybrid-search).
+
+Hybrid search is native-only: Cypher and SQL have no syntax for it. The
+[Cypher guide](/database/helix-db/query-guides/cypher#what-is-not-supported) lists what
+Cypher covers.
+
+## Search a label
+
+This request ranks `Doc` nodes by the query's embedding and by its words, and returns
+the ten best fused hits:
+
+<CodeGroup>
+
+```rust Rust
+read_batch()
+    .var_as(
+        "hits",
+        g().hybrid_search_nodes(
+            "Doc",
+            HybridVectorArm::new("embedding", vec![0.1, 0.8, 0.2], 50),
+            HybridTextArm::new("body", "consensus protocol", 50),
+            10,
+            RrfK::DEFAULT,
+            None,
+        )
+        .value_map(Some(vec!["$id", "title", "$rrf_score", "$distance", "$score"])),
+    )
+    .returning(["hits"]);
+```
+
+```ts TypeScript
+readBatch()
+  .varAs(
+    "hits",
+    g()
+      .hybridSearchNodes(
+        "Doc",
+        HybridVectorArm.of("embedding", [0.1, 0.8, 0.2], 50),
+        HybridTextArm.of("body", "consensus protocol", 50),
+        10,
+      )
+      .valueMap(["$id", "title", "$rrf_score", "$distance", "$score"]),
+  )
+  .returning(["hits"]);
+```
+
+```go Go
+helix.ReadQuery("hybrid_docs").
+	VarAs(
+		"hits",
+		helix.G().
+			HybridSearchNodes(
+				"Doc",
+				helix.VectorArm("embedding", []float32{0.1, 0.8, 0.2}, 50),
+				helix.TextArm("body", "consensus protocol", 50),
+				10,
+			).
+			ValueMap("$id", "title", "$rrf_score", "$distance", "$score"),
+	).
+	Returning("hits")
+```
+
+```python Python
+(
+    read_batch()
+    .var_as(
+        "hits",
+        g()
+        .hybrid_search_nodes(
+            "Doc",
+            HybridVectorArm.of("embedding", [0.1, 0.8, 0.2], 50),
+            HybridTextArm.of("body", "consensus protocol", 50),
+            10,
+        )
+        .value_map(["$id", "title", "$rrf_score", "$distance", "$score"]),
+    )
+    .returning(["hits"])
+)
+```
+
+```json JSON
+{
+  "request_type": "read",
+  "query_name": "hybrid_docs",
+  "query": {
+    "read": {
+      "entries": [{
+        "query": {
+          "name": "hits",
+          "root": {
+            "value_map": {
+              "input": {
+                "hybrid_search_nodes": {
+                  "label": "Doc",
+                  "vector": {
+                    "property": "embedding",
+                    "query_vector": { "value": { "f32_array": [0.1, 0.8, 0.2] } },
+                    "k": { "literal": 50 }
+                  },
+                  "text": {
+                    "property": "body",
+                    "query_text": { "value": { "string": "consensus protocol" } },
+                    "k": { "literal": 50 }
+                  },
+                  "rrf_k": 60,
+                  "limit": { "literal": 10 }
+                }
+              },
+              "properties": ["$id", "title", "$rrf_score", "$distance", "$score"]
+            }
+          }
+        }
+      }],
+      "returns": ["hits"]
+    }
+  }
+}
+```
+
+</CodeGroup>
+
+- Each arm returns its own top `k`, here 50: the vector arm by `$distance`, the text arm
+  by BM25 `$score`.
+- RRF scores every node either arm found, and `limit` keeps the best ten.
+- Hits arrive best first: `$rrf_score` descending, then `$id` ascending.
+- Use `hybridSearchEdges` / `hybrid_search_edges` (`HybridSearchEdges` in Go) to fuse an
+  edge label's indexes.
+
+## How hits are scored
+
+Each hit scores one term per arm that found it, using only its rank in that arm:
+
+```text
+$rrf_score = 1 / (rrf_k + vector rank) + 1 / (rrf_k + text rank)
+```
+
+- Ranks start at 1. An arm that did not find the hit adds nothing.
+- `rrf_k` defaults to 60. A lower value gives top ranks more weight.
+- Raw distances and BM25 scores are never compared, so their scales need no tuning.
+
+With `rrf_k` 60, a document ranked 1st by the vector arm and 3rd by the text arm scores
+`1/61 + 1/63 ≈ 0.0323`, ahead of one ranked 1st by the vector arm alone (`1/61 ≈ 0.0164`).
+
+## Output fields
+
+| Field | Present on |
+| --- | --- |
+| `$rrf_score` | Every hit |
+| `$distance` | Hits the vector arm found |
+| `$score` | Hits the text arm found |
+
+The fields exist only on the hit stream: a step to another element drops them, and
+`valueMap` with no list omits them. To keep them after traversing, `bind` the hit; see
+[Keep search scores after traversing](/database/helix-db/query-guides/projections#keep-search-scores-after-traversing).
+
+## Prefilter with a traversal
+
+Call `hybridSearch` / `hybrid_search` on a node or edge stream to rank only that
+stream's records (`HybridSearchNodesWithin` / `HybridSearchEdgesWithin` in Go). This
+request ranks only the documents Alice can read:
+
+<CodeGroup>
+
+```rust Rust
+read_batch()
+    .var_as(
+        "hits",
+        g().n_with_label_where("User", SourcePredicate::eq("username", "alice"))
+            .out(Some("CAN_READ"))
+            .hybrid_search(
+                "Doc",
+                HybridVectorArm::new("embedding", vec![0.1, 0.8, 0.2], 50),
+                HybridTextArm::new("body", "consensus protocol", 50),
+                5,
+                RrfK::DEFAULT,
+                None,
+            )
+            .value_map(Some(vec!["$id", "title", "$rrf_score"])),
+    )
+    .returning(["hits"]);
+```
+
+```ts TypeScript
+readBatch()
+  .varAs(
+    "hits",
+    g()
+      .nWithLabelWhere("User", SourcePredicate.eq("username", "alice"))
+      .out("CAN_READ")
+      .hybridSearch(
+        "Doc",
+        HybridVectorArm.of("embedding", [0.1, 0.8, 0.2], 50),
+        HybridTextArm.of("body", "consensus protocol", 50),
+        5,
+      )
+      .valueMap(["$id", "title", "$rrf_score"]),
+  )
+  .returning(["hits"]);
+```
+
+```go Go
+helix.ReadQuery("readable_hybrid_docs").
+	VarAs(
+		"hits",
+		helix.G().
+			NWithLabelWhere("User", helix.SourceEq("username", "alice")).
+			Out("CAN_READ").
+			HybridSearchNodesWithin(
+				"Doc",
+				helix.VectorArm("embedding", []float32{0.1, 0.8, 0.2}, 50),
+				helix.TextArm("body", "consensus protocol", 50),
+				5,
+			).
+			ValueMap("$id", "title", "$rrf_score"),
+	).
+	Returning("hits")
+```
+
+```python Python
+(
+    read_batch()
+    .var_as(
+        "hits",
+        g()
+        .n_with_label_where("User", SourcePredicate.eq("username", "alice"))
+        .out("CAN_READ")
+        .hybrid_search(
+            "Doc",
+            HybridVectorArm.of("embedding", [0.1, 0.8, 0.2], 50),
+            HybridTextArm.of("body", "consensus protocol", 50),
+            5,
+        )
+        .value_map(["$id", "title", "$rrf_score"]),
+    )
+    .returning(["hits"])
+)
+```
+
+```json JSON
+{
+  "request_type": "read",
+  "query_name": "readable_hybrid_docs",
+  "query": {
+    "read": {
+      "entries": [{
+        "query": {
+          "name": "hits",
+          "root": {
+            "value_map": {
+              "input": {
+                "hybrid_search_nodes_within": {
+                  "input": {
+                    "out": {
+                      "input": {
+                        "nodes_where": {
+                          "predicate": {
+                            "and": {
+                              "predicates": [
+                                {
+                                  "eq": {
+                                    "left": { "property": "$label" },
+                                    "right": { "constant": { "string": "User" } }
+                                  }
+                                },
+                                {
+                                  "eq": {
+                                    "left": { "property": "username" },
+                                    "right": { "constant": { "string": "alice" } }
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        }
+                      },
+                      "label": "CAN_READ"
+                    }
+                  },
+                  "label": "Doc",
+                  "vector": {
+                    "property": "embedding",
+                    "query_vector": { "value": { "f32_array": [0.1, 0.8, 0.2] } },
+                    "k": { "literal": 50 }
+                  },
+                  "text": {
+                    "property": "body",
+                    "query_text": { "value": { "string": "consensus protocol" } },
+                    "k": { "literal": 50 }
+                  },
+                  "rrf_k": 60,
+                  "limit": { "literal": 5 }
+                }
+              },
+              "properties": ["$id", "title", "$rrf_score"]
+            }
+          }
+        }
+      }],
+      "returns": ["hits"]
+    }
+  }
+}
+```
+
+</CodeGroup>
+
+- Both arms rank only the stream's records, as
+  [prefiltered vector and text searches](/database/helix-db/query-guides/prefiltering#how-it-works)
+  do. Records outside the stream are never returned.
+- Each hit keeps the first input row for its ID, with its bindings and path. An earlier
+  search's `$distance` or `$score` on that row is replaced, or removed when this step's
+  arm did not find the record.
+- An empty stream returns no hits without evaluating the query inputs or parameters.
+- More than 1,000,000 unique records in the stream is a query error.
+
+<Note>
+To search a whole label, start from `hybridSearchNodes`, not from
+`nWithLabel("Doc").hybridSearch(...)`: the prefiltered form reads every `Doc` first.
+</Note>
+
+## Parameters and tenants
+
+Build arms from parameters with `with` (`with_` in Python); Go's `VectorArm` and
+`TextArm` take literals or parameters. Pass a tenant value when both indexes are
+partitioned by the same tenant property. This request binds every input and sets
+`rrf_k` to 20:
+
+<CodeGroup>
+
+```rust Rust
+use helix_db::dsl::prelude::*;
+
+#[query]
+fn tenant_hybrid_docs(
+    tenant: String,
+    query_vector: Vec<f32>,
+    query_text: String,
+    limit: i64,
+) -> ReadBatch {
+    read_batch()
+        .var_as(
+            "hits",
+            g().hybrid_search_nodes(
+                "Doc",
+                HybridVectorArm::with("embedding", query_vector, 50usize),
+                HybridTextArm::with("body", query_text, 50usize),
+                limit,
+                RrfK::new(20).unwrap(),
+                Some(tenant.into()),
+            )
+            .value_map(Some(vec!["$id", "title", "$rrf_score"])),
+        )
+        .returning(["hits"])
+}
+
+let request = tenant_hybrid_docs(
+    "acme".to_string(),
+    vec![0.1f32, 0.8, 0.2],
+    "consensus protocol".to_string(),
+    10,
+)?;
+```
+
+```ts TypeScript
+import {
+  HybridTextArm,
+  HybridVectorArm,
+  defineParams,
+  g,
+  param,
+  readBatch,
+} from "@helix-db/helix-db";
+
+const params = defineParams({
+  tenant: param.string(),
+  query_vector: param.array(param.f32()),
+  query_text: param.string(),
+  limit: param.i64(),
+});
+
+const query = readBatch()
+  .varAs(
+    "hits",
+    g()
+      .hybridSearchNodes(
+        "Doc",
+        HybridVectorArm.with("embedding", params.query_vector, 50),
+        HybridTextArm.with("body", params.query_text, 50),
+        params.limit,
+        { rrfK: 20, tenantValue: params.tenant },
+      )
+      .valueMap(["$id", "title", "$rrf_score"]),
+  )
+  .returning(["hits"]);
+
+const request = query.toQueryRequest(
+  params,
+  {
+    tenant: "acme",
+    query_vector: [0.1, 0.8, 0.2],
+    query_text: "consensus protocol",
+    limit: 10n,
+  },
+  { queryName: "tenant_hybrid_docs" },
+);
+```
+
+```go Go
+q := helix.ReadQuery("tenant_hybrid_docs")
+tenant := q.ParamString("tenant", "acme")
+queryVector := q.ParamArray(
+	"query_vector",
+	[]float32{0.1, 0.8, 0.2},
+	helix.ParamTypeF32(),
+)
+queryText := q.ParamString("query_text", "consensus protocol")
+limit := q.ParamI64("limit", 10)
+
+request := q.
+	VarAs(
+		"hits",
+		helix.G().
+			HybridSearchNodes(
+				"Doc",
+				helix.VectorArm("embedding", queryVector, 50),
+				helix.TextArm("body", queryText, 50),
+				limit,
+				helix.HybridRRFK(20),
+				helix.HybridTenant(tenant),
+			).
+			ValueMap("$id", "title", "$rrf_score"),
+	).
+	Returning("hits")
+```
+
+```python Python
+from helixdb import (
+    HybridTextArm,
+    HybridVectorArm,
+    define_params,
+    g,
+    param,
+    read_batch,
+)
+
+params = define_params({
+    "tenant": param.string(),
+    "query_vector": param.array(param.f32()),
+    "query_text": param.string(),
+    "limit": param.i64(),
+})
+
+query = (
+    read_batch()
+    .var_as(
+        "hits",
+        g()
+        .hybrid_search_nodes(
+            "Doc",
+            HybridVectorArm.with_("embedding", params.query_vector, 50),
+            HybridTextArm.with_("body", params.query_text, 50),
+            params.limit,
+            rrf_k=20,
+            tenant_value=params.tenant,
+        )
+        .value_map(["$id", "title", "$rrf_score"]),
+    )
+    .returning(["hits"])
+)
+
+request = query.to_query_request(
+    params,
+    {
+        "tenant": "acme",
+        "query_vector": [0.1, 0.8, 0.2],
+        "query_text": "consensus protocol",
+        "limit": 10,
+    },
+    query_name="tenant_hybrid_docs",
+)
+```
+
+```json JSON
+{
+  "request_type": "read",
+  "query_name": "tenant_hybrid_docs",
+  "query": {
+    "read": {
+      "entries": [{
+        "query": {
+          "name": "hits",
+          "root": {
+            "value_map": {
+              "input": {
+                "hybrid_search_nodes": {
+                  "label": "Doc",
+                  "tenant_value": { "expr": { "param": "tenant" } },
+                  "vector": {
+                    "property": "embedding",
+                    "query_vector": { "expr": { "param": "query_vector" } },
+                    "k": { "literal": 50 }
+                  },
+                  "text": {
+                    "property": "body",
+                    "query_text": { "expr": { "param": "query_text" } },
+                    "k": { "literal": 50 }
+                  },
+                  "rrf_k": 20,
+                  "limit": { "expr": { "param": "limit" } }
+                }
+              },
+              "properties": ["$id", "title", "$rrf_score"]
+            }
+          }
+        }
+      }],
+      "returns": ["hits"]
+    }
+  },
+  "parameters": {
+    "tenant": "acme",
+    "query_vector": [0.1, 0.8, 0.2],
+    "query_text": "consensus protocol",
+    "limit": 10
+  },
+  "parameter_types": {
+    "tenant": "string",
+    "query_vector": { "array": "f32" },
+    "query_text": "string",
+    "limit": "i64"
+  }
+}
+```
+
+</CodeGroup>
+
+Both indexes must be unpartitioned, or both partitioned by the same tenant property;
+otherwise the request fails with `invalid_search_tenant`. Both arms search the same
+tenant.
+
+## Limits
+
+| Value | Allowed |
+| --- | --- |
+| Each arm's `k` | 1 to 800 |
+| `limit` | 1 to the two arms' `k` summed |
+| `rrf_k` | 1 to 4,294,967,295 |
+| Records in a prefiltered stream | At most 1,000,000 unique |
+
+Out-of-range counts are rejected, never reduced. A whole-index vector or text search
+instead caps its `k` at 800 silently.
+
+## Paging and sorting
+
+- `limit`, `skip`, `range`, and `orderBy` after a hybrid step work on the fused list and
+  never shrink the arms. `.limit(1)` returns the best fused hit, which may be neither
+  arm's first hit.
+- Hits are already in `$rrf_score` descending order, so sorting that way costs nothing.
+  Any other sort sorts the fused hits.
+- Pages from `skip` are stable only while every request uses the same arm `k` values and
+  the data has not changed. There is no cursor: to page deeper, raise each arm's `k`
+  and `limit` together.
+- When both `k` values and `limit` are literals, a `skip` past every possible hit (such
+  as `.skip(20)` after `limit` 10) returns no hits without running either arm. Errors
+  that only appear while the arms run, such as a wrong vector dimension, a missing
+  tenant value, or an index that is not active, are then not reported. With a parameter
+  `k` or `limit`, the arms always run.
+
+## Search consistency
+
+Both arms read the request's one snapshot and follow its
+[search consistency](/database/helix-db/query-guides/search-consistency):
+
+- `strong` (default): both arms include every committed write, published or not. If
+  either arm passes its bound on unpublished work, the request fails with a retryable
+  `index_backpressure`.
+- `eventual`: each arm behaves like its single search. A hybrid search drops records
+  deleted since the last publication before ranking.
+
+Under `eventual`, each arm includes its own share of unpublished work, so the arms can
+disagree about a recently changed record. One arm can rank it by its new text while the
+other ranks its last published vector. A record whose text moved to another tenant can
+still score through the vector arm. Use `strong` when every hit must reflect the
+latest writes.
+
+## Errors
+
+| Code | Cause |
+| --- | --- |
+| `invalid_search_result_count` | An arm `k` is above 800, or `limit` is above the arms' `k` summed, whether written literally or bound through a parameter (at planning, a parameter `k` counts as 800). Also a literal `k` or `limit` of 0 |
+| `invalid_search_result_count_expression` | `limit` or an arm `k` is a constant that is not a positive integer, such as a string, a float or a negative number |
+| `invalid_query` | A parameter `k` or `limit` is 0, negative or not an integer; a query text or query vector parameter has the wrong type; or a partitioned index is searched without a tenant value |
+| `invalid_search_tenant` | A tenant value for unpartitioned indexes, or indexes partitioned differently |
+| `invalid_search_tenant_value` | A literal tenant value is `null`. A tenant parameter bound to `null` matches no tenant and returns no hits |
+| `invalid_search_input` | A literal query text or query vector has the wrong shape, such as a number for the text |
+| `invalid_vector_dimension` | The query vector's length differs from the vector index's dimension |
+| `index_not_found` | Either index is missing or not active yet |
+| `index_backpressure` | A `strong` arm passed its bound on unpublished work; retry with backoff |
+| `invalid_query_json` | `rrf_k` is outside 1 to 4,294,967,295 |
+
+When both arms fail while running, the vector arm's error is returned. See
+[Error handling](/database/helix-db/query-guides/error-handling) for every code.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Prefiltered search" icon="filter" href="/database/helix-db/query-guides/prefiltering">
+    Build the candidate set a hybrid search ranks.
+  </Card>
+  <Card title="Project search results" icon="table-columns" href="/database/helix-db/query-guides/projections#keep-search-scores-after-traversing">
+    Keep `$rrf_score` while a traversal continues.
+  </Card>
+  <Card title="Search consistency" icon="clock" href="/database/helix-db/query-guides/search-consistency">
+    Choose strong or eventual search and handle backpressure.
+  </Card>
+  <Card title="What is hybrid search?" icon="code-merge" href="/learn/full-text-search/hybrid-search">
+    How rank fusion and score blending work.
+  </Card>
+</CardGroup>

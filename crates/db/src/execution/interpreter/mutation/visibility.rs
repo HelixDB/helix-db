@@ -115,6 +115,7 @@ pub(in crate::execution::interpreter) fn required_for(
             }),
         exec::ExecOp::VectorSearch { .. }
         | exec::ExecOp::TextSearch { .. }
+        | exec::ExecOp::HybridSearch { .. }
         | exec::ExecOp::Filter { .. }
         | exec::ExecOp::Grep { .. }
         | exec::ExecOp::Limit { .. }
@@ -232,6 +233,7 @@ fn required_for_access(plan: &exec::ExecAccessPlan) -> RequiredMutationVisibilit
             } => RequiredMutationVisibility::SECONDARY_WITH_LABELS,
             exec::ExecNodeAccessPlan::VectorSearch { .. }
             | exec::ExecNodeAccessPlan::TextSearch { .. }
+            | exec::ExecNodeAccessPlan::HybridSearch { .. }
             | exec::ExecNodeAccessPlan::Empty
             | exec::ExecNodeAccessPlan::FromParam { .. }
             | exec::ExecNodeAccessPlan::FromVar { .. }
@@ -260,6 +262,7 @@ fn required_for_access(plan: &exec::ExecAccessPlan) -> RequiredMutationVisibilit
             } => RequiredMutationVisibility::SECONDARY_WITH_LABELS,
             exec::ExecEdgeAccessPlan::VectorSearch { .. }
             | exec::ExecEdgeAccessPlan::TextSearch { .. }
+            | exec::ExecEdgeAccessPlan::HybridSearch { .. }
             | exec::ExecEdgeAccessPlan::Empty
             | exec::ExecEdgeAccessPlan::FromParam { .. }
             | exec::ExecEdgeAccessPlan::FromVar { .. }

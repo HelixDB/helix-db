@@ -86,6 +86,8 @@ def main() -> None:
                     for search_name in (
                         "025-read-text-search-nodes",
                         "027-read-text-search-edges",
+                        "028b-read-hybrid-search-nodes",
+                        "028c-read-hybrid-search-edges",
                     ):
                         search_request = _required_fixture(fixtures, search_name)
                         actual = reader.query(search_request)
@@ -123,6 +125,8 @@ def main() -> None:
         for search_name in (
             "025-read-text-search-nodes",
             "027-read-text-search-edges",
+            "028b-read-hybrid-search-nodes",
+            "028c-read-hybrid-search-edges",
         ):
             try:
                 client.query(_required_fixture(fixtures, search_name))
@@ -197,6 +201,8 @@ async def async_main() -> None:
                     for search_name in (
                         "025-read-text-search-nodes",
                         "027-read-text-search-edges",
+                        "028b-read-hybrid-search-nodes",
+                        "028c-read-hybrid-search-edges",
                     ):
                         search_request = _required_fixture(fixtures, search_name)
                         actual = await reader.query(search_request)
@@ -221,6 +227,8 @@ async def async_main() -> None:
         for search_name in (
             "025-read-text-search-nodes",
             "027-read-text-search-edges",
+            "028b-read-hybrid-search-nodes",
+            "028c-read-hybrid-search-edges",
         ):
             try:
                 await client.query(_required_fixture(fixtures, search_name))

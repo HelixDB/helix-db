@@ -101,6 +101,14 @@ impl ExecutionContext<'_> {
                 let results = read.await?;
                 self.edge_text_search_rows(results).await
             }
+            exec::ExecAccessPlan::Node(exec::ExecNodeAccessPlan::HybridSearch { plan }) => {
+                self.hybrid_search(properties::ElementKind::Node, plan, limit)
+                    .await
+            }
+            exec::ExecAccessPlan::Edge(exec::ExecEdgeAccessPlan::HybridSearch { plan }) => {
+                self.hybrid_search(properties::ElementKind::Edge, plan, limit)
+                    .await
+            }
             exec::ExecAccessPlan::Node(_)
             | exec::ExecAccessPlan::Edge(_)
             | exec::ExecAccessPlan::Limited(_) => Err(HelixDbError::InvariantViolation(

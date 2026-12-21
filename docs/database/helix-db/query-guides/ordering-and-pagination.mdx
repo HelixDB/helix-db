@@ -160,8 +160,10 @@ These rules describe native queries.
 - Equal sort keys come back in ascending element ID order in both directions, so a
   repeated request returns the same order.
 - `orderByMultiple` breaks ties on each key with the next key.
-- `$id` is a valid sort key. So are `$distance` and `$score` until a step moves to
-  another element (filter steps keep them). A search already returns hits in rank order.
+- `$id` is a valid sort key. So are `$distance`, `$score`, and `$rrf_score` until a step
+  moves to another element (filter steps keep them). A search already returns hits in
+  rank order, and a [hybrid search](/database/helix-db/query-guides/hybrid-search#paging-and-sorting)
+  applies a later sort, `skip`, or `limit` to its fused hits only.
 - `orderBy` after `bind` fails with `invalid_after_bind_operation`.
 
 ## Bounds

@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use super::barrier::BarrierLogicalOp;
 use super::pure::PureLogicalOp;
 use crate::logical::access::{
-    AccessDistinct, AccessFilter, AccessOrder, AccessPath, AccessPipeline, AccessWindow,
+    AccessDistinct, AccessFilter, AccessOrder, AccessPath, AccessPipeline, AccessStream,
+    AccessWindow,
 };
 use crate::logical::pure::{FilterChain, PurePipeline};
 use crate::logical::root::{
@@ -70,6 +71,33 @@ pub enum LogicalExpr {
     RootShortestPath(RootShortestPath),
     /// Barrier expression.
     Barrier(BarrierLogicalOp),
+}
+
+/// Each access stream is the logical expression of the same name.
+///
+/// ```
+/// use helix_planner::ir::{NodeAccessPlan, NodeAccessSourcePlan};
+/// use helix_planner::logical::{AccessPath, AccessStream, LogicalExpr, NodeAccessPath};
+///
+/// let source = NodeAccessSourcePlan::new(NodeAccessPlan::AllScan).unwrap();
+/// let path = AccessPath::Node(NodeAccessPath::new(source));
+///
+/// assert_eq!(
+///     LogicalExpr::from(AccessStream::Path(path.clone())),
+///     LogicalExpr::AccessPath(path)
+/// );
+/// ```
+impl From<AccessStream> for LogicalExpr {
+    fn from(stream: AccessStream) -> Self {
+        match stream {
+            AccessStream::Path(path) => Self::AccessPath(path),
+            AccessStream::Filter(filter) => Self::AccessFilter(filter),
+            AccessStream::Window(window) => Self::AccessWindow(window),
+            AccessStream::Order(order) => Self::AccessOrder(order),
+            AccessStream::Distinct(distinct) => Self::AccessDistinct(distinct),
+            AccessStream::Pipeline(pipeline) => Self::AccessPipeline(pipeline),
+        }
+    }
 }
 
 /// Top-level logical expression family used by optimizer rule scheduling.

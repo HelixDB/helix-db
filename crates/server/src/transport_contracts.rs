@@ -284,13 +284,21 @@ fn transport_response_preserves_ranked_public_element_metadata() {
                     1.5,
                 )])),
             ),
+            (
+                NonEmptyString::new("rrf").expect("return name is non-empty"),
+                ReturnedValue::Present(ExecutionValue::Stream(vec![row(
+                    ElementRef::Node(5),
+                    "$rrf_score",
+                    0.03125,
+                )])),
+            ),
         ]),
     })
     .expect("ranked execution result converts");
 
     assert_eq!(
         response.json_bytes(),
-        br#"{"distance":[{"$distance":0.25,"$id":7}],"score":[{"$id":9,"$score":1.5}]}"#
+        br#"{"distance":[{"$distance":0.25,"$id":7}],"rrf":[{"$id":5,"$rrf_score":0.03125}],"score":[{"$id":9,"$score":1.5}]}"#
     );
 }
 

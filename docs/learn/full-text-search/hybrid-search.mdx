@@ -197,19 +197,23 @@ on the same label, both searches rank records of that label:
 
 - One request is one ACID transaction over a committed snapshot. A single request can
   build a candidate set with a
-  [graph traversal](/learn/graph-databases/what-is-a-graph-database), then run a
-  prefiltered vector search and a prefiltered BM25 search over that same candidate set.
+  [graph traversal](/learn/graph-databases/what-is-a-graph-database), then search and
+  fuse vector and BM25 rankings over that same candidate set.
 - Prefiltering guarantees that neither search returns a result outside the candidate
-  set, such as documents the current user cannot read. Each prefiltered search
-  returns at most 800 results. Prefiltered BM25 takes its term statistics from the
-  full tenant partition, not only from the candidate set.
+  set, such as documents the current user cannot read. Each prefiltered vector or
+  text search returns at most 800 results; a hybrid step returns at most its two `k`
+  values summed. Prefiltered BM25 takes its term statistics from the full tenant
+  partition, not only from the candidate set.
 - Vector results are ordered by distance, closest first, then ID. BM25 results are
   ordered by score, then ID. These orders give the ranks that rank-based fusion uses.
 - The application computes embeddings; HelixDB stores and indexes the vectors.
-- HelixDB has no built-in rank-fusion operator. The application fuses the two result
-  lists, for example with RRF, and applies any reranking.
+- A native hybrid search step runs one vector search and one BM25 search and fuses
+  them with RRF (`rrf_k` 60 by default) in the same request. Each hit carries its fused
+  score, plus the vector distance and BM25 score from the searches that found it.
+  Weighted blending, reranking, and fusing more than two lists stay in the application.
 
-See [Prefiltered search](/database/helix-db/query-guides/prefiltering),
+See [Hybrid search](/database/helix-db/query-guides/hybrid-search),
+[Prefiltered search](/database/helix-db/query-guides/prefiltering),
 [Vector indexes](/database/helix-db/query-guides/vector-indexes), and
 [Text indexes](/database/helix-db/query-guides/text-indexes).
 
@@ -227,7 +231,8 @@ below the cutoff.
 Yes. RRF sums over any number of ranked lists, so one query can fuse, for example,
 BM25 over titles, BM25 over body text, and vector search. Weighted blending also
 extends to more lists, but each list needs its own normalization and weight, which
-means more tuning.
+means more tuning. HelixDB's native step fuses one vector and one BM25 search; fuse more
+lists in the application.
 
 ### How many results should each search return before fusion?
 
@@ -261,6 +266,9 @@ apply the same filters, for example within one transaction. See
   </Card>
   <Card title="What is filtered vector search?" icon="filter" href="/learn/vector-search/filtered-vector-search">
     Pre-filtering, post-filtering, and returning the right top k.
+  </Card>
+  <Card title="Hybrid search guide" icon="code-merge" href="/database/helix-db/query-guides/hybrid-search">
+    Fuse vector and BM25 search in one HelixDB query step.
   </Card>
   <Card title="Prefiltered search guide" icon="align-left" href="/database/helix-db/query-guides/prefiltering">
     Rank only the records a traversal reaches in HelixDB.

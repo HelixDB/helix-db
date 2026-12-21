@@ -10,6 +10,34 @@ pageType: "Reference"
 <Update
   label="December 2026"
   rss={{
+    title: "CLI 3.10.1",
+    description: "The CLI defaults to Docker v0.0.23"
+  }}
+>
+- **CLI 3.10.1** defaults to Docker v0.0.23. Nothing else in the CLI changed. Projects that saved a `tag` in `helix.toml` keep using it until you change it.
+</Update>
+
+<Update
+  label="December 2026"
+  rss={{
+    title: "Docker v0.0.23: native hybrid search, faster range, ID and repeat reads",
+    description: "Vector and BM25 search fused with reciprocal rank fusion in one step, more queries served from range indexes and point reads, streamed repeats and a bidirectional shortest_path. No storage change"
+  }}
+>
+- **Native hybrid search.** `hybrid_search_nodes` and `hybrid_search_edges` run one vector search and one BM25 search and fuse them with reciprocal rank fusion (`rrf_k`, 60 by default), and `.hybrid_search(...)` does the same over the current stream. Rows carry `$rrf_score`, plus `$distance` and `$score` from the searches that found them. Each search's `k` is 1 to 800 and `limit` at most their sum; values outside fail with `400 invalid_search_result_count`. See the [hybrid search guide](/database/helix-db/query-guides/hybrid-search). Older servers refuse these steps with `invalid_query_json`, so upgrade the server before the SDKs that send them.
+- **More reads served by indexes.**
+  - Filters run before `dedup`, `orderBy` and bind, so the source's index serves them.
+  - `[p, $id asc]` pagination orders and reverse reads through `dedup` come from range indexes.
+  - Two range filters on one key merge into one scan, and an intersection of two ranges is driven from the narrower one and honours `LIMIT`.
+  - `$id` equality and membership filters are point reads.
+  - A text search over its index's whole domain is planned as the index-wide search, and index counts plan when their equality parameter has no value yet.
+- **Repeats and paths.** Repeat levels stream, so a later `limit` or `exists` stops them; frontiers read by `dedup` or `exists` keep one row per element. `shortest_path` runs as a bidirectional breadth-first search and returns early when nothing can enter the target.
+- **Storage:** no change. v0.0.22 and v0.0.23 read each other's stores.
+</Update>
+
+<Update
+  label="December 2026"
+  rss={{
     title: "CLI 3.10.0",
     description: "The CLI defaults to Docker v0.0.22"
   }}

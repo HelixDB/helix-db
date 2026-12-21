@@ -120,9 +120,10 @@ FROM User u
 | `$id`, `$label` | Every node and edge |
 | `$from`, `$to` | Edges: the source and target node IDs. `$from.name` or `$to.name` reads an endpoint property; in `project`, build those with `Projection.fromEndpoint` and `Projection.toEndpoint` (`ProjectFromEndpoint`, `ProjectToEndpoint` in Go). |
 | `$distance`, `$score` | Search hits, until the traversal moves to another element |
+| `$rrf_score` | [Hybrid search](/database/helix-db/query-guides/hybrid-search) hits, until the traversal moves to another element |
 
 - `valueMap` with no list returns every stored property plus `$id` and `$label`, never
-  `$from`, `$to`, `$distance`, or `$score`; list those to return them.
+  `$from`, `$to`, `$distance`, `$score`, or `$rrf_score`; list those to return them.
 - `valueMap([...])` returns the listed keys that are present; a row with none returns `{}`.
 - `values([...])` is the same, but drops rows with none of the keys.
 - `project` omits a property the row does not have. An expression that reads a missing
@@ -665,7 +666,8 @@ helix.ReadQuery("docs_with_authors").
 
 </CodeGroup>
 
-The same pattern keeps `$score` from a text search.
+The same pattern keeps `$score` from a text search, and `$rrf_score` from a
+[hybrid search](/database/helix-db/query-guides/hybrid-search): bind after the hybrid step.
 
 Each row pairs one hit with one author, so a document with no `AUTHORED_BY` edge
 produces no row. To keep it, bind the author in an optional step,

@@ -45,7 +45,8 @@ pub(super) fn selected_edge_access_match(
         | (ir::EdgeAccessPlan::LabelScan { .. }, physical::PhysicalAccess::LabelScan)
         | (ir::EdgeAccessPlan::RangeIndex { .. }, physical::PhysicalAccess::RangeIndex)
         | (ir::EdgeAccessPlan::VectorSearch { .. }, physical::PhysicalAccess::VectorSearch)
-        | (ir::EdgeAccessPlan::TextSearch { .. }, physical::PhysicalAccess::TextSearch) => {
+        | (ir::EdgeAccessPlan::TextSearch { .. }, physical::PhysicalAccess::TextSearch)
+        | (ir::EdgeAccessPlan::HybridSearch { .. }, physical::PhysicalAccess::HybridSearch) => {
             SelectedAccessShapeMatch::Matched
         }
         (ir::EdgeAccessPlan::Intersect(_), physical::PhysicalAccess::SetIntersection)
@@ -86,6 +87,7 @@ pub(super) fn selected_edge_access_match(
             | ir::EdgeAccessPlan::RangeIndex { .. }
             | ir::EdgeAccessPlan::VectorSearch { .. }
             | ir::EdgeAccessPlan::TextSearch { .. }
+            | ir::EdgeAccessPlan::HybridSearch { .. }
             | ir::EdgeAccessPlan::Intersect(_)
             | ir::EdgeAccessPlan::Union(_)
             | ir::EdgeAccessPlan::BranchResidualUnion(_)

@@ -139,7 +139,18 @@ impl VectorTenantPartition {
 }
 
 /// Content-addressed object reference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// Ordered by hash, then size, so a set of references has one stable order.
+///
+/// ```
+/// use db::index_lifecycle::BlobRef;
+///
+/// let low = BlobRef::new([0; 32], 9);
+/// let high = BlobRef::new([1; 32], 1);
+/// assert!(low < high);
+/// assert!(BlobRef::new([0; 32], 1) < low);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlobRef {
     pub(crate) hash: BlobHash,
     pub(crate) size: u64,
