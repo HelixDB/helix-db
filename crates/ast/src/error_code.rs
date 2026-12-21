@@ -42,11 +42,13 @@ pub enum QueryErrorCode {
     /// Reserved. A query whose equality parameter holds a value no index can
     /// represent matches the rows equal to it, which may be none.
     UnsupportedPlanningEqualityParameter,
-    /// A search tenant was supplied for an unscoped index.
+    /// A search tenant was supplied for an unscoped index, or a hybrid
+    /// search's indexes do not share one tenant scope.
     InvalidSearchTenant,
     /// A search tenant value has the wrong shape.
     InvalidSearchTenantValue,
-    /// A search result count is zero.
+    /// A search result count is zero, a hybrid arm `k` is above 800, or a
+    /// hybrid limit exceeds its arms' counts summed.
     InvalidSearchResultCount,
     /// A search result-count expression has the wrong shape.
     InvalidSearchResultCountExpression,

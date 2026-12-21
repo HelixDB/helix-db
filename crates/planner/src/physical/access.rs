@@ -29,6 +29,8 @@ pub enum PhysicalAccess {
     VectorSearch,
     /// Text search.
     TextSearch,
+    /// Reciprocal rank fusion of one vector and one text search.
+    HybridSearch,
     /// Set intersection of access paths.
     SetIntersection,
     /// Set union of access paths.

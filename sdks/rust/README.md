@@ -575,6 +575,53 @@ parameter; the server rejects invalid patterns, and patterns that can match the
 empty string, with `invalid_grep_pattern`. Bind after the grep step to keep the
 match annotations: a binding made before it snapshots the row without them.
 
+## Hybrid search
+
+`hybrid_search_nodes` / `hybrid_search_edges` fuse one vector search and one
+BM25 search over a label with reciprocal rank fusion (RRF). Each ID scores
+`Σ 1 / (rrf_k + rank)` over the arms that found it, with 1-based ranks and
+`RrfK::DEFAULT` = 60.
+
+```rust
+#[query]
+pub fn hybrid_docs(vector: Vec<f64>, query: String) -> ReadBatch {
+    read_batch()
+        .var_as(
+            "docs",
+            g().hybrid_search_nodes(
+                "Doc",
+                HybridVectorArm::with("embedding", vector, 50usize),
+                HybridTextArm::with("body", query, 50usize),
+                10usize,
+                RrfK::DEFAULT,
+                None,
+            )
+            .project(vec![
+                PropertyProjection::renamed("$id", "id"),
+                PropertyProjection::new("title"),
+                PropertyProjection::renamed("$rrf_score", "rrf_score"),
+                PropertyProjection::renamed("$distance", "distance"),
+                PropertyProjection::renamed("$score", "score"),
+            ]),
+        )
+        .returning(["docs"])
+}
+```
+
+- Rows are ordered by `$rrf_score` descending, then `$id` ascending. Every row
+  carries `$rrf_score`; `$distance` and `$score` are present only when the
+  vector or text arm found the row.
+- Each arm's `k` (1 to 800) is its own result count. `limit` must be at most
+  the two `k`s summed and cuts only the fused list; a later `.limit(...)` or
+  `.skip(...)` never shrinks the arms. Out-of-range counts are rejected, not
+  clamped.
+- `HybridVectorArm::new` / `HybridTextArm::new` take literals; `::with` takes
+  request parameters or expressions. Pass a tenant value as the last argument
+  when both indexes are tenant-scoped by the same property.
+- `.hybrid_search(...)` on a node or edge stream ranks only that stream's IDs
+  and keeps each ID's first input row (bindings and path). Bind after the
+  hybrid step to keep `$rrf_score`.
+
 ## Edge-First Reads
 
 ```rust
@@ -669,6 +716,8 @@ Common source steps:
 - `e(...)`, `e_where(...)`, `e_with_label(...)`
 - `vector_search_nodes(...)`, `vector_search_edges(...)`
   - current Helix runtime exposes vector hit metadata via virtual fields (`$id`, `$distance`, `$score`, `$from`, `$to`) in terminal projections
+- `hybrid_search_nodes(...)`, `hybrid_search_edges(...)`
+  - rows carry `$rrf_score`, plus `$distance` / `$score` from the arms that found them
 
 Common navigation and filtering:
 

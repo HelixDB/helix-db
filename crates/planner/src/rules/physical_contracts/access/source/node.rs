@@ -26,6 +26,7 @@ pub(in crate::rules) fn node_access_contract(
         | ir::NodeAccessPlan::RangeIndex { .. }
         | ir::NodeAccessPlan::VectorSearch { .. }
         | ir::NodeAccessPlan::TextSearch { .. }
+        | ir::NodeAccessPlan::HybridSearch { .. }
         | ir::NodeAccessPlan::ScanThenFilter { .. }
         | ir::NodeAccessPlan::SubstringFilter(_)
         | ir::NodeAccessPlan::BranchResidualUnion(_) => None,
@@ -105,6 +106,9 @@ impl shared::AccessSourceFamily for NodeAccessFamily {
                 shared::AccessSourceParts::VectorSearch { k }
             }
             ir::NodeAccessPlan::TextSearch { k, .. } => shared::AccessSourceParts::TextSearch { k },
+            ir::NodeAccessPlan::HybridSearch { plan } => {
+                shared::AccessSourceParts::HybridSearch { plan }
+            }
             ir::NodeAccessPlan::Intersect(plans) => shared::AccessSourceParts::Intersect(
                 plans.iter().map(|plan| plan.as_ref()).collect(),
             ),

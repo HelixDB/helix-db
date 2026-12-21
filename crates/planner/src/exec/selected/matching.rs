@@ -80,6 +80,10 @@ fn selected_stream_pipeline_op_matches(
             physical::PhysicalPipelineOp::Stream(physical::PhysicalStreamOp::TextSearch),
         )
         | (
+            logical::StreamPipelineOp::HybridSearch { .. },
+            physical::PhysicalPipelineOp::Stream(physical::PhysicalStreamOp::HybridSearch),
+        )
+        | (
             logical::StreamPipelineOp::Variable { .. },
             physical::PhysicalPipelineOp::Stream(physical::PhysicalStreamOp::Variable),
         )

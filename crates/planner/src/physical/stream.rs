@@ -23,6 +23,8 @@ pub enum PhysicalStreamOp {
     VectorSearch,
     /// Traversal-scoped BM25 ranking.
     TextSearch,
+    /// Traversal-scoped reciprocal rank fusion of vector and BM25 rankings.
+    HybridSearch,
     /// Projection.
     Project,
     /// Aggregation.

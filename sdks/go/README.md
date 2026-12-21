@@ -217,6 +217,47 @@ parameter; the server rejects invalid patterns, and patterns that can match the
 empty string, with `invalid_grep_pattern`. Bind after the grep step to keep the
 match annotations: a binding made before it snapshots the row without them.
 
+## Hybrid search
+
+`HybridSearchNodes` / `HybridSearchEdges` fuse one vector search and one BM25
+search over a label with reciprocal rank fusion (RRF). Each ID scores the sum
+of `1 / (rrf_k + rank)` over the arms that found it, with 1-based ranks and
+`rrf_k` 60 unless `HybridRRFK` sets it.
+
+```go
+q := helix.ReadQuery("hybrid_docs")
+vector := q.ParamArray("vector", []float64{1, 0, 0}, helix.ParamTypeF64())
+query := q.ParamString("query", "graph databases")
+request := q.
+	VarAs("docs",
+		helix.G().
+			HybridSearchNodes("Doc",
+				helix.VectorArm("embedding", vector, 50),
+				helix.TextArm("body", query, 50),
+				10,
+				helix.HybridRRFK(60),
+			).
+			Project(
+				helix.ProjectPropAs("$id", "id"),
+				helix.ProjectPropAs("$rrf_score", "rrf_score"),
+			),
+	).
+	Returning("docs")
+```
+
+- Rows are ordered by `$rrf_score` descending, then `$id` ascending. Every row
+  carries `$rrf_score`; `$distance` and `$score` are present only when the
+  vector or text arm found the row.
+- Each arm's `k` (1 to 800) is its own result count. `limit` must be at most
+  the two `k`s summed and cuts only the fused list; a later limit or skip never
+  shrinks the arms. Out-of-range counts are rejected, not clamped.
+- `VectorArm` / `TextArm` take literals (`[]float32` or `[]float64` vectors
+  are sent as f32), parameters or expressions. `HybridTenant(value)` scopes
+  both arms when both indexes are tenant-scoped by the same property.
+- `HybridSearchNodesWithin` / `HybridSearchEdgesWithin` rank only the current
+  stream's IDs and keep each ID's first input row (bindings and path). Bind
+  after the hybrid step to keep `$rrf_score`.
+
 ## Row Bindings
 
 Use `Bind(...)` when a multi-hop traversal needs to keep earlier elements

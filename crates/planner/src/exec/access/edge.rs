@@ -90,6 +90,12 @@ pub enum ExecEdgeAccessPlan {
         /// Result count.
         k: ir::SearchLimitPlan,
     },
+    /// Edge reciprocal rank fusion of one vector and one text search,
+    /// ordered `$rrf_score` descending, `$id` ascending.
+    HybridSearch {
+        /// Validated hybrid search plan.
+        plan: Box<ir::HybridSearchPlan>,
+    },
     /// The rows of `scope` that `residual` accepts, in ascending ID order,
     /// as `ScanThenFilter` over the scope returns them. The database reads
     /// substring-index candidates for `query` when that costs less than

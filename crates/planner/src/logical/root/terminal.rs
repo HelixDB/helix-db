@@ -36,11 +36,11 @@ impl StreamCardinality {
     /// later operator reads them counts the IDs its query's own plan returns.
     /// A `skip`, `limit` or `range` followed by any step but another window
     /// or an `orderBy` keeps the first rows the plan reads. A `dedup`, and a
-    /// text or vector search over the stream, keep the first row of each
-    /// element, whose path a later `other_n()` reads. The query's plan reads a
-    /// set of indexes in an order its costs choose, such as labels one after
-    /// another, while a count over the indexes reads them in ID order. The
-    /// projection leaves out an `orderBy` among the operators that end the
+    /// text, vector or hybrid search over the stream, keep the first row of
+    /// each element, whose path a later `other_n()` reads. The query's plan
+    /// reads a set of indexes in an order its costs choose, such as labels one
+    /// after another, while a count over the indexes reads them in ID order.
+    /// The projection leaves out an `orderBy` among the operators that end the
     /// pipeline, which would sort rows whose count it does not change.
     ///
     /// Any other counted access pipeline that saves its stream (`.as()`,
@@ -63,7 +63,8 @@ impl StreamCardinality {
                     }
                     StreamPipelineOp::Distinct
                     | StreamPipelineOp::VectorSearch { .. }
-                    | StreamPipelineOp::TextSearch { .. } => {
+                    | StreamPipelineOp::TextSearch { .. }
+                    | StreamPipelineOp::HybridSearch { .. } => {
                         ops[position + 1..].iter().any(|later| {
                             matches!(
                                 later,
@@ -336,6 +337,12 @@ mod tests {
         };
         let other_n = expand(ir::ExpandDirection::Both, ir::ExpandOutput::Nodes);
         let both_e = expand(ir::ExpandDirection::Both, ir::ExpandOutput::Edges);
+        let bound = || ir::SearchLimitPlan::Literal(std::num::NonZeroUsize::MIN);
+        let hybrid = StreamPipelineOp::HybridSearch {
+            plan: Box::new(ir::RestrictedHybridSearchPlan::Edges(
+                ir::HybridSearchPlan::doc_for_tests(bound(), bound(), bound()),
+            )),
+        };
         for (ops, projected) in [
             (
                 vec![limit.clone(), late.clone()],
@@ -352,6 +359,10 @@ mod tests {
             (
                 vec![both_e.clone(), StreamPipelineOp::Distinct, other_n.clone()],
                 &[both_e.clone(), StreamPipelineOp::Distinct, other_n.clone()],
+            ),
+            (
+                vec![both_e.clone(), hybrid.clone(), other_n.clone()],
+                &[both_e.clone(), hybrid.clone(), other_n.clone()],
             ),
         ] {
             let RootStream::Project(project) = count_input(&ops) else {
@@ -372,6 +383,7 @@ mod tests {
             vec![late.clone(), limit.clone()],
             vec![late.clone(), order.clone(), limit.clone()],
             vec![both_e.clone(), StreamPipelineOp::Distinct],
+            vec![both_e.clone(), hybrid.clone()],
             vec![StreamPipelineOp::Distinct, both_e.clone()],
         ] {
             assert!(

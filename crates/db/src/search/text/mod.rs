@@ -370,7 +370,9 @@ pub async fn load_manifests_for_definition_scoped(
     Ok(manifests)
 }
 
-fn decode_manifest_bytes(bytes: &[u8]) -> Result<TextIndexGenerationManifest, HelixDbError> {
+pub(crate) fn decode_manifest_bytes(
+    bytes: &[u8],
+) -> Result<TextIndexGenerationManifest, HelixDbError> {
     crate::encoding::v2::legacy::text::manifest::decode(bytes)
         .map_err(|error| HelixDbError::Config(error.to_string()))
 }

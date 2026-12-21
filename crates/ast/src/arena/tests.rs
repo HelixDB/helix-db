@@ -191,6 +191,15 @@ fn mutations_nested_in_read_batches_are_rejected_alike() {
                 crate::traversal::AstNode::Count {
                     input: Box::new(mutation.clone()),
                 },
+                crate::traversal::AstNode::HybridSearchEdgesWithin {
+                    input: Box::new(mutation.clone()),
+                    label: "R".to_owned(),
+                    tenant_value: None,
+                    vector: crate::hybrid::HybridVectorArm::new("v", vec![1.0], 1),
+                    text: crate::hybrid::HybridTextArm::new("t", "q", 1),
+                    rrf_k: crate::hybrid::RrfK::DEFAULT,
+                    limit: crate::expr::StreamBound::Literal(1),
+                },
                 crate::traversal::AstNode::Union {
                     input: nodes(),
                     traversals: vec![crate::traversal::SubTraversal::new(), branch()],
@@ -299,6 +308,48 @@ fn hand_written_edge_cases_get_the_same_verdict_and_error() {
         assert_equivalent("deepest chain + 1", &deep);
         assert!(owned(&deep).is_err());
     });
+}
+
+/// A hybrid step's `rrf_k` is a plain leaf with a serde default and a
+/// `try_from` check, and the arms are nested structs: both parsers default a
+/// missing `rrf_k` to 60, reject zero and values past `u32` with the same
+/// error, and ignore unknown step and arm keys alike.
+#[test]
+fn hybrid_rrf_k_and_unknown_keys_get_the_same_verdict_and_error() {
+    let request = |rrf_k: &str, arm_extra: &str| {
+        format!(
+            r#"{{"request_type":"read","query":{{"read":{{"entries":[{{"query":{{"root":{{"hybrid_search_nodes_within":{{"input":{{"nodes":{{"reference":"all"}}}},"label":"Doc","vector":{{"property":"v","query_vector":{{"value":{{"f32_array":[1.0]}}}},"k":{{"literal":2}}{arm_extra}}},"text":{{"property":"t","query_text":{{"expr":{{"param":"q"}}}},"k":{{"literal":3}}}}{rrf_k},"limit":{{"literal":4}}}}}}}}}}]}}}}}}"#
+        )
+    };
+    let rrf_k = |json: &str| {
+        let parsed = owned(json.as_bytes())?;
+        let crate::batch::BatchQuery::Read(batch) = parsed.query() else {
+            panic!("a read request");
+        };
+        let [crate::batch::BatchEntry::Query(query)] = batch.entries() else {
+            panic!("one query entry");
+        };
+        let crate::traversal::AstNode::HybridSearchNodesWithin { rrf_k, .. } = &query.root else {
+            panic!("a hybrid step");
+        };
+        Ok::<_, String>(u32::from(*rrf_k))
+    };
+    let cases = [
+        (request("", ""), Some(60)),
+        (request(r#","rrf_k":7"#, ""), Some(7)),
+        (request(r#","rrf_k":4294967295"#, ""), Some(u32::MAX)),
+        (request(r#","rrf_k":0"#, ""), None),
+        (request(r#","rrf_k":4294967296"#, ""), None),
+        (request(r#","rrf_k":-1"#, ""), None),
+        (request(r#","rrfK":5"#, r#","extra":1"#), Some(60)),
+    ];
+    for (json, expected) in cases {
+        assert_equivalent(&json, json.as_bytes());
+        assert_eq!(rrf_k(&json).ok(), expected, "{json}");
+    }
+    assert!(rrf_k(&request(r#","rrf_k":0"#, ""))
+        .unwrap_err()
+        .contains("rrf_k must be positive"));
 }
 
 /// A format with integer or byte keys reaches the field visitors'

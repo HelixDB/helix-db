@@ -18,6 +18,7 @@ pub(in crate::exec) fn node_access_hard_upper_bound(plan: &ir::NodeAccessPlan) -
         ir::NodeAccessPlan::VectorSearch { k, .. } | ir::NodeAccessPlan::TextSearch { k, .. } => {
             search_limit_hard_upper_bound(k)
         }
+        ir::NodeAccessPlan::HybridSearch { plan } => plan.hard_upper_bound(),
         ir::NodeAccessPlan::Intersect(plans) => plans
             .iter()
             .filter_map(|plan| node_access_hard_upper_bound(plan))
@@ -57,6 +58,7 @@ pub(in crate::exec) fn edge_access_hard_upper_bound(plan: &ir::EdgeAccessPlan) -
         ir::EdgeAccessPlan::VectorSearch { k, .. } | ir::EdgeAccessPlan::TextSearch { k, .. } => {
             search_limit_hard_upper_bound(k)
         }
+        ir::EdgeAccessPlan::HybridSearch { plan } => plan.hard_upper_bound(),
         ir::EdgeAccessPlan::Intersect(plans) => plans
             .iter()
             .filter_map(|plan| edge_access_hard_upper_bound(plan))
