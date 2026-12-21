@@ -1336,6 +1336,7 @@ dependencies = [
  "http-body",
  "insta",
  "libc",
+ "log",
  "memmap2",
  "object_store 0.12.5",
  "parking_lot",
