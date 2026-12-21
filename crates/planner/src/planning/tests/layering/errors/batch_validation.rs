@@ -145,6 +145,22 @@ fn write_batches_reject_row_binding_operations() {
             ),
             ReadOnlyWriteOp::Bind,
         ),
+        (
+            write_batch(
+                g().n(NodeRef::all())
+                    .bind("row")
+                    .hybrid_search(
+                        "Doc",
+                        helix_ast::hybrid::HybridVectorArm::new("embedding", vec![1.0], 1),
+                        helix_ast::hybrid::HybridTextArm::new("body", "q", 1),
+                        1,
+                        helix_ast::hybrid::RrfK::DEFAULT,
+                        None,
+                    )
+                    .into_ast(),
+            ),
+            ReadOnlyWriteOp::Bind,
+        ),
     ];
 
     for (batch, op) in cases {

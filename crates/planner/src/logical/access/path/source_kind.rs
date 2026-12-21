@@ -73,9 +73,9 @@ pub(super) const fn classify_node(source: &ir::NodeAccessPlan) -> AccessSourceKi
         }
         ir::NodeAccessPlan::EqualityIndex { .. } => AccessSourceKind::Equality,
         ir::NodeAccessPlan::RangeIndex { .. } => AccessSourceKind::Range,
-        ir::NodeAccessPlan::VectorSearch { .. } | ir::NodeAccessPlan::TextSearch { .. } => {
-            AccessSourceKind::Search
-        }
+        ir::NodeAccessPlan::VectorSearch { .. }
+        | ir::NodeAccessPlan::TextSearch { .. }
+        | ir::NodeAccessPlan::HybridSearch { .. } => AccessSourceKind::Search,
         ir::NodeAccessPlan::Intersect(_) => AccessSourceKind::Intersection,
         ir::NodeAccessPlan::Union(_) | ir::NodeAccessPlan::BranchResidualUnion(_) => {
             AccessSourceKind::Union
@@ -98,9 +98,9 @@ pub(super) const fn classify_edge(source: &ir::EdgeAccessPlan) -> AccessSourceKi
         }
         ir::EdgeAccessPlan::EqualityIndex { .. } => AccessSourceKind::Equality,
         ir::EdgeAccessPlan::RangeIndex { .. } => AccessSourceKind::Range,
-        ir::EdgeAccessPlan::VectorSearch { .. } | ir::EdgeAccessPlan::TextSearch { .. } => {
-            AccessSourceKind::Search
-        }
+        ir::EdgeAccessPlan::VectorSearch { .. }
+        | ir::EdgeAccessPlan::TextSearch { .. }
+        | ir::EdgeAccessPlan::HybridSearch { .. } => AccessSourceKind::Search,
         ir::EdgeAccessPlan::Intersect(_) => AccessSourceKind::Intersection,
         ir::EdgeAccessPlan::Union(_) | ir::EdgeAccessPlan::BranchResidualUnion(_) => {
             AccessSourceKind::Union

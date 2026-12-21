@@ -54,6 +54,9 @@ pub(in crate::exec::selected::lowering) fn selected_stream_pipeline_delivered_pr
             };
             materialized_delivered_properties(limit_delivered_properties(delivered, k))
         }
+        logical::StreamPipelineOp::HybridSearch { plan } => materialized_delivered_properties(
+            limit_delivered_properties(delivered, plan.plan().hard_upper_bound()),
+        ),
         logical::StreamPipelineOp::Variable { op } => {
             variable::selected_stream_variable_delivered_properties(delivered, op)
         }

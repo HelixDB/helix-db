@@ -73,6 +73,10 @@ impl NativeAstFamily {
             | AstNode::VectorSearchEdgesWithin { .. }
             | AstNode::TextSearchNodesWithin { .. }
             | AstNode::TextSearchEdgesWithin { .. }
+            | AstNode::HybridSearchNodes { .. }
+            | AstNode::HybridSearchEdges { .. }
+            | AstNode::HybridSearchNodesWithin { .. }
+            | AstNode::HybridSearchEdgesWithin { .. }
             | AstNode::GrepNodesWithin { .. }
             | AstNode::GrepEdgesWithin { .. }
             | AstNode::Has { .. }
@@ -112,8 +116,9 @@ impl NativeAstFamily {
 mod tests {
     use super::*;
     use helix_ast::graph::NodeRef;
+    use helix_ast::hybrid::{HybridTextArm, HybridVectorArm, RrfK};
     use helix_ast::index::IndexSpec;
-    use helix_ast::traversal::RepeatConfig;
+    use helix_ast::traversal::{g, RepeatConfig};
 
     #[test]
     fn classifies_roots_by_top_level_ast_variant() {
@@ -174,6 +179,30 @@ mod tests {
 
         for (root, expected) in cases {
             assert_eq!(NativeAstFamily::from_ast(&root), expected);
+        }
+
+        // Hybrid search is an access source or a pipeline step, like the
+        // single searches.
+        let vector = HybridVectorArm::new("embedding", vec![1.0], 10);
+        let text = HybridTextArm::new("body", "graph", 10);
+        let hybrid = [
+            g().hybrid_search_nodes("Doc", vector.clone(), text.clone(), 5, RrfK::DEFAULT, None)
+                .into_ast(),
+            g().hybrid_search_edges("R", vector.clone(), text.clone(), 5, RrfK::DEFAULT, None)
+                .into_ast(),
+            g().n(NodeRef::All)
+                .hybrid_search("Doc", vector.clone(), text.clone(), 5, RrfK::DEFAULT, None)
+                .into_ast(),
+            g().e(helix_ast::graph::EdgeRef::All)
+                .hybrid_search("R", vector, text, 5, RrfK::DEFAULT, None)
+                .into_ast(),
+        ];
+        for root in hybrid {
+            assert_eq!(
+                NativeAstFamily::from_ast(&root),
+                NativeAstFamily::AccessOrPipeline,
+                "{root:?}"
+            );
         }
     }
 }

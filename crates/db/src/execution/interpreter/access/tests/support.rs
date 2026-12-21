@@ -17,6 +17,8 @@ pub(super) use super::super::search::{
     validate_vector_search_tenant,
 };
 pub(super) use crate::encoding::property::property_value::PropertyValue as DbPropertyValue;
+pub(super) use crate::encoding::v2::values::indexes::operation_queue::QueueFamily;
+pub(super) use crate::index_lifecycle::ValidatedDynamicIndexDefinition;
 pub(super) use crate::{config, search, HelixDB};
 
 pub(super) fn expand_edge_ids_plan(
@@ -620,4 +622,130 @@ pub(in crate::execution::interpreter) async fn seed_managed_text_index(
         .await
         .expect("managed text fixture commits");
     root
+}
+
+/// A read binding `traversal` to `hits` and returning it.
+pub(super) fn read(
+    traversal: helix_ast::traversal::Traversal<impl helix_ast::traversal::TraversalState>,
+) -> helix_ast::batch::ReadBatch {
+    helix_ast::batch::read_batch()
+        .var_as("hits", traversal)
+        .returning(["hits"])
+}
+
+pub(super) async fn plan(db: &HelixDB, read: &helix_ast::batch::ReadBatch) -> exec::ExecutablePlan {
+    let prepared = db
+        .planner_context_scoped_prepared(
+            context::ParamBindings::default(),
+            crate::encoding::keys::scope::DataScope::LegacyUnscoped,
+        )
+        .await
+        .unwrap();
+    helix_planner::planning::plan_read_batch(read, prepared.context()).unwrap()
+}
+
+/// Runs `read`, returning its `hits` and the work the run counted.
+pub(super) async fn run(
+    db: &HelixDB,
+    read: &helix_ast::batch::ReadBatch,
+    params: context::ParamBindings,
+) -> (
+    crate::error::Result<ExecutionValue>,
+    super::super::super::pull::metrics::WorkSnapshot,
+) {
+    let plan = plan(db, read).await;
+    let mut ctx = super::super::super::ExecutionContext::new(db, params);
+    ctx.enable_request_read_view().await.unwrap();
+    let ran = ctx
+        .execute_steps(
+            plan.steps(),
+            plan.execution_order(),
+            plan.root(),
+            plan.execution_program(),
+        )
+        .await
+        .map(|()| {
+            ctx.variables
+                .get(&test_support::name("hits"))
+                .cloned()
+                .expect("the read binds its hits")
+        });
+    (ran, ctx.pull_work.snapshot())
+}
+
+/// `definition` validated as a dynamic index.
+pub(super) fn index<D>(definition: D) -> ValidatedDynamicIndexDefinition
+where
+    D: TryInto<ValidatedDynamicIndexDefinition, Error: std::fmt::Debug>,
+{
+    definition.try_into().unwrap()
+}
+
+/// A writer whose queue publication waits for [`publish`], with `indexes`
+/// installed and `tuning` for its queue.
+pub(super) async fn open_queued(
+    name: &str,
+    tuning: config::IndexOperationQueueTuning,
+    indexes: impl IntoIterator<Item = ValidatedDynamicIndexDefinition>,
+) -> HelixDB {
+    let db = HelixDB::open_with_object_store_and_config(
+        name,
+        Arc::new(InMemory::new()),
+        config::DbConfig::new()
+            .with_index_operation_queue_tuning(tuning.with_publication_paused_for_tests()),
+    )
+    .await
+    .unwrap();
+    for definition in indexes {
+        db.install_index_for_tests(definition).await.unwrap();
+    }
+    db
+}
+
+/// Queue tuning whose eventual searches overlay no queued write, so they
+/// serve every unpublished entity as last published.
+pub(super) fn unpublished() -> config::IndexOperationQueueTuning {
+    config::IndexOperationQueueTuning::default().with_eventual_search_budget_for_tests(0)
+}
+
+/// Publishes every queued write of the only `family` index.
+pub(super) async fn publish(db: &HelixDB, family: QueueFamily) {
+    use crate::index_lifecycle::queue::publication::PublicationOutcome;
+    let target = crate::index_lifecycle::queue::tests::target(db, family).await;
+    let publisher = db.index_queue_publisher().unwrap();
+    for _ in 0..1_000 {
+        match publisher.publish_once(target).await.unwrap() {
+            PublicationOutcome::Empty => return,
+            PublicationOutcome::Published { .. } | PublicationOutcome::Trimmed => {}
+            outcome @ (PublicationOutcome::Discarded { .. }
+            | PublicationOutcome::Deferred
+            | PublicationOutcome::Retry
+            | PublicationOutcome::Blocked
+            | PublicationOutcome::Stalled) => panic!("publication stalled: {outcome:?}"),
+        }
+    }
+    panic!("publication never drained");
+}
+
+pub(super) async fn write(db: &HelixDB, write: helix_ast::batch::WriteBatch) -> serde_json::Value {
+    db.query(helix_ast::query::QueryRequest::write(write))
+        .await
+        .unwrap()
+}
+
+/// The IDs `hits` returns at `consistency`, in order, or its error.
+pub(super) async fn hit_ids<S: helix_ast::traversal::TraversalState>(
+    db: &HelixDB,
+    hits: helix_ast::traversal::Traversal<S>,
+    consistency: helix_ast::query::SearchConsistency,
+) -> crate::error::Result<Vec<u64>> {
+    let request = helix_ast::query::QueryRequest::read(read(hits))
+        .with_search_consistency(consistency)
+        .unwrap();
+    let result = db.query(request).await?;
+    Ok(result["hits"].as_array().map_or_else(Vec::new, |hits| {
+        hits.iter()
+            .map(|hit| hit["$id"].as_u64().unwrap())
+            .collect()
+    }))
 }

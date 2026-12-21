@@ -224,6 +224,31 @@ pub(in crate::rules) fn stream_pipeline_op_contract(
                 storage.explicit_sort(rows),
             )
         }
+        // Two rankings over the input, then one fused order.
+        logical::StreamPipelineOp::HybridSearch { plan } => (
+            physical::PhysicalPipelineOp::Stream(physical::PhysicalStreamOp::HybridSearch),
+            properties::DeliveredProperties {
+                cardinality: properties::CardinalityBounds::zero_to(
+                    match (
+                        delivered.cardinality.upper(),
+                        plan.plan().hard_upper_bound(),
+                    ) {
+                        (Some(delivered), Some(search)) => Some(delivered.min(search)),
+                        (delivered, search) => delivered.or(search),
+                    },
+                ),
+                materialization: properties::Materialization::Materialized,
+                ordering: properties::DeliveredOrdering::ByKeys(
+                    ir::HybridSearchPlan::output_order(),
+                ),
+                effect: properties::EffectKind::OrderSensitive,
+                key_locality: properties::KeyLocality::Unknown,
+                ..delivered
+            },
+            storage
+                .explicit_sort(rows)
+                .serial(storage.explicit_sort(rows)),
+        ),
         logical::StreamPipelineOp::Variable { op } => (
             physical::PhysicalPipelineOp::Stream(physical::PhysicalStreamOp::Variable),
             stream_variable_delivered_properties(delivered, op),

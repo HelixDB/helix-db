@@ -9,8 +9,9 @@ use crate::logical;
 /// This only screens by family: point IDs, scans, equality and range lookups
 /// and intersections can yield each element at most once, and the rule itself
 /// decides on the exact source (a scan that filters as it reads keeps its
-/// distinct). Parameter, variable, search and union sources are only screened
-/// in when their hard bound is at most one row.
+/// distinct). A hybrid search fuses its arms by ID, so it is screened in too.
+/// Parameter, variable, single search and union sources are only screened in
+/// when their hard bound is at most one row.
 pub(in crate::logical::access::unary) fn distinct_has_noop_candidate(
     distinct: &AccessDistinct,
 ) -> bool {
@@ -27,4 +28,5 @@ pub(in crate::logical::access::unary) fn distinct_has_noop_candidate(
                 | logical::AccessSourceKind::Range
                 | logical::AccessSourceKind::Intersection
         )
+        || distinct.access().reads_hybrid_search()
 }

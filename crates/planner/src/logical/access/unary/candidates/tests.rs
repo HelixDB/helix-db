@@ -255,6 +255,14 @@ fn access_distinct_noop_candidate_covers_unique_sources() {
         param: ir::NonEmptyString::new("ids").unwrap(),
     }));
     let search_distinct = AccessDistinct::new(node_access(vector_search(5)));
+    let count = |value| ir::SearchLimitPlan::Literal(std::num::NonZeroUsize::new(value).unwrap());
+    let hybrid_distinct = AccessDistinct::new(node_access(ir::NodeAccessPlan::HybridSearch {
+        plan: Box::new(ir::HybridSearchPlan::doc_for_tests(
+            count(5),
+            count(5),
+            count(10),
+        )),
+    }));
 
     assert!(point_distinct.has_noop_candidate());
     assert!(singleton_search.has_noop_candidate());
@@ -262,4 +270,5 @@ fn access_distinct_noop_candidate_covers_unique_sources() {
     assert!(edge_scan_distinct.has_noop_candidate());
     assert!(!param_distinct.has_noop_candidate());
     assert!(!search_distinct.has_noop_candidate());
+    assert!(hybrid_distinct.has_noop_candidate());
 }

@@ -32,6 +32,13 @@ pub enum ExecOp {
         /// Node- or edge-bound text search plan.
         plan: Box<ir::RestrictedTextSearchPlan>,
     },
+    /// Reciprocal rank fusion of vector and BM25 rankings, both restricted
+    /// to the input rows. Rows gain `$rrf_score`, plus `$distance` and
+    /// `$score` from the arms that found them.
+    HybridSearch {
+        /// Node- or edge-bound hybrid search plan.
+        plan: Box<ir::RestrictedHybridSearchPlan>,
+    },
     /// Residual predicate filter.
     Filter { predicate: ir::PredicatePlan },
     /// Row-preserving exact-text or regex filter; kept rows gain

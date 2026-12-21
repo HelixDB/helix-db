@@ -46,6 +46,8 @@ use std::num::NonZeroUsize;
 use serde::de::{DeserializeSeed, Error as _, SeqAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
 
+use crate::hybrid::RrfK;
+
 pub use bumpalo::Bump;
 
 pub use crate::batch::{
@@ -59,6 +61,9 @@ pub use crate::expr::{
 };
 pub use crate::graph::{ArenaEdgeRef as EdgeRef, ArenaNodeRef as NodeRef};
 pub use crate::grep::ArenaGrepPattern as GrepPattern;
+pub use crate::hybrid::{
+    ArenaHybridTextArm as HybridTextArm, ArenaHybridVectorArm as HybridVectorArm,
+};
 pub use crate::index::{
     ArenaIndexSpec as IndexSpec, ArenaSubstringIndexSource as SubstringIndexSource,
 };
@@ -172,7 +177,8 @@ plain!(
     isize,
     f32,
     f64,
-    NonZeroUsize
+    NonZeroUsize,
+    RrfK
 );
 
 /// Mirrors `String`: serde's `String` visitor, copying into the arena.

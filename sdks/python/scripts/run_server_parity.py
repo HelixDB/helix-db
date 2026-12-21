@@ -33,7 +33,7 @@ from helixdb import (  # noqa: E402
     write_batch,
 )
 
-EXPECTED_RUNTIME = 240
+EXPECTED_RUNTIME = 243
 TRANSACTION_CONFLICT_ATTEMPTS = 8
 
 
@@ -442,7 +442,12 @@ def _index_status_request(operation_id: str) -> QueryRequest:
 
 
 def _assert_post_drop_sync(client: Client, fixtures: list[tuple[str, QueryRequest]]) -> None:
-    for name in ("025-read-text-search-nodes", "027-read-text-search-edges"):
+    for name in (
+        "025-read-text-search-nodes",
+        "027-read-text-search-edges",
+        "028b-read-hybrid-search-nodes",
+        "028c-read-hybrid-search-edges",
+    ):
         try:
             client.query(_required_fixture(fixtures, name))
         except HelixError as error:
@@ -457,7 +462,12 @@ def _assert_post_drop_sync(client: Client, fixtures: list[tuple[str, QueryReques
 async def _assert_post_drop_async(
     client: AsyncClient, fixtures: list[tuple[str, QueryRequest]]
 ) -> None:
-    for name in ("025-read-text-search-nodes", "027-read-text-search-edges"):
+    for name in (
+        "025-read-text-search-nodes",
+        "027-read-text-search-edges",
+        "028b-read-hybrid-search-nodes",
+        "028c-read-hybrid-search-edges",
+    ):
         try:
             await client.query(_required_fixture(fixtures, name))
         except HelixError as error:

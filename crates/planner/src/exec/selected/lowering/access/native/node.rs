@@ -67,7 +67,8 @@ impl ExecutableDagBuilder<'_> {
             | ir::NodeAccessPlan::EqualityIndex { .. }
             | ir::NodeAccessPlan::RangeIndex { .. }
             | ir::NodeAccessPlan::VectorSearch { .. }
-            | ir::NodeAccessPlan::TextSearch { .. } => {
+            | ir::NodeAccessPlan::TextSearch { .. }
+            | ir::NodeAccessPlan::HybridSearch { .. } => {
                 let exec_access = read_limit.apply_to(exec::ExecAccessPlan::Node(
                     exec::node_exec_access(exec::SimpleNodeAccessLeaf::try_from(plan)?),
                 ));

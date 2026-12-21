@@ -1163,6 +1163,7 @@ fn finding(
         kind,
         label: label.into(),
         rows,
+        members: rows - missing.len() as u64,
         missing: missing.iter().copied().collect(),
         extra: 0,
     }
@@ -1178,6 +1179,7 @@ fn label_bitmaps_fail_on_missing_rows_and_warn_on_unreadable_ones() {
             finding(IndexElementKind::Edge, "FOLLOWS", 1, &[]),
         ],
         unreadable_rows: 0,
+        ..LabelBitmapAudit::default()
     }));
     assert_eq!(complete.id, CheckId::LabelBitmaps);
     assert_eq!(complete.category, Category::Indexes);
@@ -1195,6 +1197,7 @@ fn label_bitmaps_fail_on_missing_rows_and_warn_on_unreadable_ones() {
     let unreadable = label_bitmaps(Ok(LabelBitmapAudit {
         findings: vec![finding(IndexElementKind::Node, "User", 1, &[])],
         unreadable_rows: 2,
+        ..LabelBitmapAudit::default()
     }));
     assert_eq!(status(&unreadable), "warn");
     assert_eq!(
@@ -1210,6 +1213,7 @@ fn label_bitmaps_fail_on_missing_rows_and_warn_on_unreadable_ones() {
             finding(IndexElementKind::Edge, "LIKES", 1, &[7]),
         ],
         unreadable_rows: 1,
+        ..LabelBitmapAudit::default()
     }));
     assert_eq!(status(&missing), "fail");
     assert_eq!(missing.summary, "2 label bitmaps are missing rows");

@@ -37,6 +37,9 @@ pub(in crate::exec) enum SimpleEdgeAccessLeaf<'a> {
         query_text: &'a ir::TextQueryInputPlan,
         k: &'a ir::SearchLimitPlan,
     },
+    HybridSearch {
+        plan: &'a ir::HybridSearchPlan,
+    },
 }
 
 impl<'a> TryFrom<&'a ir::EdgeAccessPlan> for SimpleEdgeAccessLeaf<'a> {
@@ -85,6 +88,7 @@ impl<'a> TryFrom<&'a ir::EdgeAccessPlan> for SimpleEdgeAccessLeaf<'a> {
                 query_text,
                 k,
             }),
+            ir::EdgeAccessPlan::HybridSearch { plan } => Ok(Self::HybridSearch { plan }),
             ir::EdgeAccessPlan::PointIds { .. }
             | ir::EdgeAccessPlan::Intersect(_)
             | ir::EdgeAccessPlan::Union(_)
@@ -147,6 +151,9 @@ pub(in crate::exec) fn edge_exec_access(plan: SimpleEdgeAccessLeaf<'_>) -> ExecE
             index: index.clone(),
             query_text: query_text.clone(),
             k: k.clone(),
+        },
+        SimpleEdgeAccessLeaf::HybridSearch { plan } => ExecEdgeAccessPlan::HybridSearch {
+            plan: Box::new(plan.clone()),
         },
     }
 }

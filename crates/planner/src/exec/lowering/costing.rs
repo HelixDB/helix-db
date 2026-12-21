@@ -86,7 +86,8 @@ pub(in crate::exec) fn node_access_cost(
         ir::NodeAccessPlan::FromParam { .. }
         | ir::NodeAccessPlan::FromVar { .. }
         | ir::NodeAccessPlan::VectorSearch { .. }
-        | ir::NodeAccessPlan::TextSearch { .. } => scan_cost_for_rows(
+        | ir::NodeAccessPlan::TextSearch { .. }
+        | ir::NodeAccessPlan::HybridSearch { .. } => scan_cost_for_rows(
             profile,
             contracts::node_access_hard_upper_bound(plan).map(|rows| rows as u64),
         ),
@@ -150,7 +151,8 @@ pub(in crate::exec) fn edge_access_cost(
         ir::EdgeAccessPlan::FromParam { .. }
         | ir::EdgeAccessPlan::FromVar { .. }
         | ir::EdgeAccessPlan::VectorSearch { .. }
-        | ir::EdgeAccessPlan::TextSearch { .. } => scan_cost_for_rows(
+        | ir::EdgeAccessPlan::TextSearch { .. }
+        | ir::EdgeAccessPlan::HybridSearch { .. } => scan_cost_for_rows(
             profile,
             contracts::edge_access_hard_upper_bound(plan).map(|rows| rows as u64),
         ),
