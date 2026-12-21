@@ -869,7 +869,14 @@ fn expr_always_reads_element_record(expr: &Expr) -> bool {
 fn property_reads_element_record(property: &str) -> bool {
     !matches!(
         property,
-        "$id" | "$distance" | "$score" | "$match_count" | "$matches" | "$from" | "$to"
+        "$id"
+            | "$distance"
+            | "$score"
+            | "$rrf_score"
+            | "$match_count"
+            | "$matches"
+            | "$from"
+            | "$to"
     ) && !property.starts_with("$from.")
         && !property.starts_with("$to.")
 }

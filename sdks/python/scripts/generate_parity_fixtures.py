@@ -20,6 +20,8 @@ from helixdb import (  # noqa: E402
     EdgeRef,
     Expr,
     GrepPattern,
+    HybridTextArm,
+    HybridVectorArm,
     IndexSpec,
     NodeRef,
     Order,
@@ -1076,6 +1078,82 @@ def grep_contract() -> Fixture:
     return json_only("915-grep-and-matches-shapes", request)
 
 
+def hybrid_search_contract() -> Fixture:
+    request = with_params(
+        QueryRequest.read(
+            read_batch()
+            .var_as(
+                "source_nodes",
+                g().hybrid_search_nodes(
+                    "ParityUser",
+                    HybridVectorArm.with_(
+                        "embedding", PropertyInput.param("query_vector"), Expr.param("k")
+                    ),
+                    HybridTextArm.with_("bio", PropertyInput.param("query_text"), Expr.param("k")),
+                    Expr.param("limit"),
+                    tenant_value=PropertyInput.param("tenant"),
+                ),
+            )
+            .var_as(
+                "source_edges",
+                g().hybrid_search_edges(
+                    "FOLLOWS",
+                    HybridVectorArm.of("embedding", [1.0, 0.0], 5),
+                    HybridTextArm.of("note", "follows", 5),
+                    4,
+                    rrf_k=10,
+                ),
+            )
+            .var_as(
+                "within_nodes",
+                g()
+                .n_with_label("ParityUser")
+                .hybrid_search(
+                    "ParityUser",
+                    HybridVectorArm.with_(
+                        "embedding", PropertyInput.param("query_vector"), Expr.param("k")
+                    ),
+                    HybridTextArm.with_("bio", PropertyInput.param("query_text"), 7),
+                    Expr.param("limit"),
+                    rrf_k=1,
+                    tenant_value=PropertyInput.param("tenant"),
+                )
+                .bind("hit")
+                .project_bindings([BindingProjection.binding("hit", "$rrf_score", "rrf")]),
+            )
+            .var_as(
+                "within_edges",
+                g()
+                .e_with_label("FOLLOWS")
+                .hybrid_search(
+                    "FOLLOWS",
+                    HybridVectorArm.with_("embedding", [0, 1], 3),
+                    HybridTextArm.of("note", "follows", 3),
+                    2,
+                    tenant_value="tenant-a",
+                )
+                .count(),
+            )
+            .returning(["source_nodes", "source_edges", "within_nodes", "within_edges"])
+        ),
+        [
+            ("query_vector", [1.0, 0.0, 0.0]),
+            ("query_text", "graph"),
+            ("k", 5),
+            ("limit", 4),
+            ("tenant", "tenant-a"),
+        ],
+        [
+            ("query_vector", QueryParamType.array(QueryParamType.f64())),
+            ("query_text", QueryParamType.string()),
+            ("k", QueryParamType.i64()),
+            ("limit", QueryParamType.i64()),
+            ("tenant", QueryParamType.string()),
+        ],
+    )
+    return json_only("917-hybrid-search-shapes", request)
+
+
 def main() -> None:
     runtime_fixtures = [*base_runtime_fixtures(), *node_permutation_fixtures()]
     json_only_fixtures = [
@@ -1096,14 +1174,15 @@ def main() -> None:
         remaining_write_contract(),
         grep_contract(),
         substring_index_contract(),
+        hybrid_search_contract(),
     ]
-    if len(runtime_fixtures) != 240:
+    if len(runtime_fixtures) != 243:
         raise RuntimeError(
-            f"generated {len(runtime_fixtures)} runtime fixtures, expected 240"
+            f"generated {len(runtime_fixtures)} runtime fixtures, expected 243"
         )
-    if len(json_only_fixtures) != 17:
+    if len(json_only_fixtures) != 18:
         raise RuntimeError(
-            f"generated {len(json_only_fixtures)} JSON-only fixtures, expected 17"
+            f"generated {len(json_only_fixtures)} JSON-only fixtures, expected 18"
         )
     names = [name for name, _ in runtime_fixtures]
     names.extend(fixture.name for fixture in json_only_fixtures)

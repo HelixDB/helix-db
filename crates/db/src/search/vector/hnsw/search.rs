@@ -24,7 +24,7 @@ use super::index::VectorIndex;
 use super::model::Candidate;
 use super::policy::{
     AdaptiveBypassObservation, AdaptiveBypassPolicy, AdaptiveBypassState, Layer0Policy,
-    SamplingDecision, SimHashContext, SimHashDecision,
+    Layer0Query, SamplingDecision, SimHashContext, SimHashDecision,
 };
 use crate::search::vector::distance::{ActiveVectorSemantics, Distance};
 use crate::search::vector::item::Item;
@@ -94,26 +94,6 @@ pub(in crate::search::vector) fn mark_sampled_neighbors_visited(
         .into_iter()
         .filter(|(neighbor_id, _)| visited.insert(*neighbor_id))
         .collect()
-}
-
-/// Query fingerprint state admitted to layer-zero traversal.
-///
-/// The unused variant is valid only for `SimHashMode::Off` with exhaustive
-/// pre-filter sampling. Encoding that case separately prevents the hot path
-/// from constructing a projection that no policy decision can observe.
-pub(in crate::search::vector) enum Layer0QuerySimHash {
-    UnusedExhaustive,
-    Computed(SimHash),
-}
-
-impl Layer0QuerySimHash {
-    /// Returns the computed fingerprint required by filtering or sampling.
-    fn computed(&self) -> Option<&SimHash> {
-        match self {
-            Self::UnusedExhaustive => None,
-            Self::Computed(simhash) => Some(simhash),
-        }
-    }
 }
 
 impl<D: Distance> VectorIndex<D> {
@@ -263,15 +243,19 @@ impl<D: Distance> VectorIndex<D> {
     /// row lookup remains behind typed storage/index contracts. The caller
     /// supplies the dimension validated from the same metadata snapshot so the
     /// traversal cannot reopen or disagree with that schema binding.
+    ///
+    /// `query_simhash` computes the query fingerprint. The resolved
+    /// [`Layer0Policy`] calls it at most once, and only when its decisions can
+    /// observe the fingerprint (see [`Layer0Policy::bind_query`]); an
+    /// exhaustive query never computes it and draws no randomness.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::search::vector) async fn search_layer0_with_simhash<
         const COLLECT_DIAGNOSTICS: bool,
-        const STRICT_EXHAUSTIVE: bool,
     >(
         &self,
         txn: &(impl DbReadOps + Send + Sync),
         query: &Item<'_, D>,
-        query_simhash: &Layer0QuerySimHash,
+        query_simhash: impl FnOnce() -> Result<SimHash, HelixDbError>,
         expected_dimension: VectorDimension,
         entry_point: NodeId,
         params: &SearchParams,
@@ -280,19 +264,6 @@ impl<D: Distance> VectorIndex<D> {
         adaptive_enabled: bool,
         adaptive_failure_prob: f32,
     ) -> Result<(Vec<SearchResult>, crate::search::vector::SearchStats), HelixDbError> {
-        debug_assert_eq!(
-            STRICT_EXHAUSTIVE,
-            matches!(query_simhash, Layer0QuerySimHash::UnusedExhaustive),
-            "strict exhaustive specialization must agree with query fingerprint state",
-        );
-        if matches!(query_simhash, Layer0QuerySimHash::UnusedExhaustive)
-            && params.requires_query_simhash()
-        {
-            return Err(HelixDbError::InvariantViolation(
-                "layer-zero filtering or sampling requires a query fingerprint".to_string(),
-            ));
-        }
-
         let mut visited = HashSet::new();
         let mut candidates = BinaryHeap::new(); // nearest candidate via Reverse
         let mut w = BinaryHeap::new(); // farthest retained result
@@ -342,11 +313,10 @@ impl<D: Distance> VectorIndex<D> {
             params.simhash_bypass_min_filter_rate,
             params.simhash_read_budget_multiplier,
         ));
-        let mut search_session = match query_simhash {
-            Layer0QuerySimHash::UnusedExhaustive => super::randomness::SearchSession::seeded(0),
-            Layer0QuerySimHash::Computed(query_simhash) => {
-                self.start_search_randomness(query_simhash, entry_point, ef)
-            }
+        let layer0_query = layer0_policy.bind_query(query_simhash)?;
+        let mut search_session = match layer0_query.query_simhash() {
+            None => super::randomness::SearchSession::seeded(0),
+            Some(query_simhash) => self.start_search_randomness(query_simhash, entry_point, ef),
         };
         let mut simhash_window_examined = 0usize;
         let mut simhash_window_filtered = 0usize;
@@ -519,7 +489,7 @@ impl<D: Distance> VectorIndex<D> {
         candidates.push(Reverse(entry_candidate));
         w.push(entry_candidate);
         let topk_target = k.max(1);
-        let mut topk = (!STRICT_EXHAUSTIVE).then(|| {
+        let mut topk = matches!(layer0_query, Layer0Query::Pruned(_)).then(|| {
             let mut topk = BinaryHeap::new();
             topk.push(entry_candidate);
             topk
@@ -594,48 +564,44 @@ impl<D: Distance> VectorIndex<D> {
                 continue;
             }
 
-            let decision = if STRICT_EXHAUSTIVE {
-                SimHashDecision::exhaustive()
-            } else {
-                let Some(_) = query_simhash.computed() else {
-                    return Err(HelixDbError::InvariantViolation(
-                        "non-exhaustive layer-zero search requires a query fingerprint".to_string(),
-                    ));
-                };
-                let topk = topk
-                    .as_ref()
-                    .expect("computed query fingerprints always initialize adaptive top-k state");
-                let topk_ready = topk.len() >= topk_target;
-                let delta = topk
-                    .peek()
-                    .map(|candidate| candidate.score())
-                    .unwrap_or(current_dist);
-                let decision = layer0_policy.decide(SimHashContext {
-                    topk_ready,
-                    ef,
-                    search_frontier_len: w.len(),
-                    candidate_frontier_len: frontier_neighbors.len(),
-                    current: current.distance(),
-                    delta: DistanceScore::try_new(delta)
-                        .expect("top-k candidates contain validated distances"),
-                    adaptive_bypass: AdaptiveBypassObservation {
-                        state: adaptive_bypass_state,
-                        simhash_filter_reads: _txn_get_simhash_filter,
-                        window_examined: simhash_window_examined,
-                        window_filtered: simhash_window_filtered,
-                        window_expansions: simhash_window_expansions,
-                    },
-                });
-                adaptive_bypass_state = decision.next_bypass_state;
-                if COLLECT_DIAGNOSTICS && decision.bypass_trigger.includes_read_budget() {
-                    _simhash_bypass_trigger_budget =
-                        _simhash_bypass_trigger_budget.saturating_add(1);
+            let decision = match &layer0_query {
+                Layer0Query::Exhaustive => SimHashDecision::exhaustive(),
+                Layer0Query::Pruned(pruned) => {
+                    let topk = topk
+                        .as_ref()
+                        .expect("pruned layer-zero queries always initialize adaptive top-k state");
+                    let topk_ready = topk.len() >= topk_target;
+                    let delta = topk
+                        .peek()
+                        .map(|candidate| candidate.score())
+                        .unwrap_or(current_dist);
+                    let decision = pruned.policy().decide(SimHashContext {
+                        topk_ready,
+                        ef,
+                        search_frontier_len: w.len(),
+                        candidate_frontier_len: frontier_neighbors.len(),
+                        current: current.distance(),
+                        delta: DistanceScore::try_new(delta)
+                            .expect("top-k candidates contain validated distances"),
+                        adaptive_bypass: AdaptiveBypassObservation {
+                            state: adaptive_bypass_state,
+                            simhash_filter_reads: _txn_get_simhash_filter,
+                            window_examined: simhash_window_examined,
+                            window_filtered: simhash_window_filtered,
+                            window_expansions: simhash_window_expansions,
+                        },
+                    });
+                    adaptive_bypass_state = decision.next_bypass_state;
+                    if COLLECT_DIAGNOSTICS && decision.bypass_trigger.includes_read_budget() {
+                        _simhash_bypass_trigger_budget =
+                            _simhash_bypass_trigger_budget.saturating_add(1);
+                    }
+                    if COLLECT_DIAGNOSTICS && decision.bypass_trigger.includes_low_yield() {
+                        _simhash_bypass_trigger_low_yield =
+                            _simhash_bypass_trigger_low_yield.saturating_add(1);
+                    }
+                    decision
                 }
-                if COLLECT_DIAGNOSTICS && decision.bypass_trigger.includes_low_yield() {
-                    _simhash_bypass_trigger_low_yield =
-                        _simhash_bypass_trigger_low_yield.saturating_add(1);
-                }
-                decision
             };
             let active_sampling_ratio = decision.sampling.probability();
             let active_simhash_threshold = decision.threshold.map_or(0, |value| value.get());
@@ -724,7 +690,7 @@ impl<D: Distance> VectorIndex<D> {
                     None
                 };
                 if let Some(hash) = neighbor_hash {
-                    let Some(query_simhash) = query_simhash.computed() else {
+                    let Some(query_simhash) = layer0_query.query_simhash() else {
                         return Err(HelixDbError::InvariantViolation(
                             "layer-zero policy requested SimHash filtering without a query fingerprint"
                                 .to_string(),
@@ -760,7 +726,7 @@ impl<D: Distance> VectorIndex<D> {
                         _simhash_passed_before_sampling.saturating_add(1);
                 }
 
-                let similarity_bits = match (neighbor_hash, query_simhash.computed()) {
+                let similarity_bits = match (neighbor_hash, layer0_query.query_simhash()) {
                     (Some(hash), Some(query_simhash)) => 64 - hash.hamming_distance(query_simhash),
                     (None, _) => 32,
                     (Some(_), None) => {
@@ -1190,93 +1156,51 @@ where
             header: D::new_header(query_vector.values()),
             vector: std::borrow::Cow::Borrowed(query_vector.values()),
         };
-        let query_simhash = if params.requires_query_simhash() {
-            let simhash_cache = self.index.simhash_cache(metadata.config.dimension)?;
-            Layer0QuerySimHash::Computed(
-                simhash_cache
-                    .simhasher()
-                    .hash_from_slice(query)
-                    .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?,
-            )
-        } else {
-            Layer0QuerySimHash::UnusedExhaustive
+        let index = self.index;
+        let query_simhash = || {
+            index
+                .simhash_cache(metadata.config.dimension)?
+                .simhasher()
+                .hash_from_slice(query)
+                .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))
         };
         let mut entry = entry_point;
         for layer in (1..=max_layer).rev() {
-            entry = self
-                .index
+            entry = index
                 .search_layer_greedy(self.read, &item, entry, layer)
                 .await?;
         }
 
-        let (results, stats) = match (
-            self.observer.is_collecting(),
-            matches!(query_simhash, Layer0QuerySimHash::UnusedExhaustive),
-        ) {
-            (true, true) => {
-                self.index
-                    .search_layer0_with_simhash::<true, true>(
-                        self.read,
-                        &item,
-                        &query_simhash,
-                        expected_dimension,
-                        entry,
-                        params,
-                        metadata.config.simhash_threshold,
-                        metadata.config.sampling_ratio,
-                        metadata.config.adaptive_enabled,
-                        metadata.config.adaptive_failure_prob,
-                    )
-                    .await?
-            }
-            (true, false) => {
-                self.index
-                    .search_layer0_with_simhash::<true, false>(
-                        self.read,
-                        &item,
-                        &query_simhash,
-                        expected_dimension,
-                        entry,
-                        params,
-                        metadata.config.simhash_threshold,
-                        metadata.config.sampling_ratio,
-                        metadata.config.adaptive_enabled,
-                        metadata.config.adaptive_failure_prob,
-                    )
-                    .await?
-            }
-            (false, true) => {
-                self.index
-                    .search_layer0_with_simhash::<false, true>(
-                        self.read,
-                        &item,
-                        &query_simhash,
-                        expected_dimension,
-                        entry,
-                        params,
-                        metadata.config.simhash_threshold,
-                        metadata.config.sampling_ratio,
-                        metadata.config.adaptive_enabled,
-                        metadata.config.adaptive_failure_prob,
-                    )
-                    .await?
-            }
-            (false, false) => {
-                self.index
-                    .search_layer0_with_simhash::<false, false>(
-                        self.read,
-                        &item,
-                        &query_simhash,
-                        expected_dimension,
-                        entry,
-                        params,
-                        metadata.config.simhash_threshold,
-                        metadata.config.sampling_ratio,
-                        metadata.config.adaptive_enabled,
-                        metadata.config.adaptive_failure_prob,
-                    )
-                    .await?
-            }
+        let (results, stats) = if self.observer.is_collecting() {
+            index
+                .search_layer0_with_simhash::<true>(
+                    self.read,
+                    &item,
+                    query_simhash,
+                    expected_dimension,
+                    entry,
+                    params,
+                    metadata.config.simhash_threshold,
+                    metadata.config.sampling_ratio,
+                    metadata.config.adaptive_enabled,
+                    metadata.config.adaptive_failure_prob,
+                )
+                .await?
+        } else {
+            index
+                .search_layer0_with_simhash::<false>(
+                    self.read,
+                    &item,
+                    query_simhash,
+                    expected_dimension,
+                    entry,
+                    params,
+                    metadata.config.simhash_threshold,
+                    metadata.config.sampling_ratio,
+                    metadata.config.adaptive_enabled,
+                    metadata.config.adaptive_failure_prob,
+                )
+                .await?
         };
 
         self.observer.publish(stats);

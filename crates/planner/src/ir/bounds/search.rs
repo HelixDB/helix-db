@@ -9,6 +9,16 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::super::{ExprPlan, ExprPlanError};
 
+/// Most results one search may rank.
+///
+/// Unrestricted single searches clamp a larger `k` to this ceiling;
+/// restricted vector search and each arm of a hybrid search reject it.
+///
+/// ```
+/// assert_eq!(helix_planner::ir::MAX_SEARCH_RESULT_COUNT, 800);
+/// ```
+pub const MAX_SEARCH_RESULT_COUNT: usize = 800;
+
 /// Expected shape for search result limits.
 ///
 /// # Examples

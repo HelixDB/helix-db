@@ -372,6 +372,7 @@ pub(crate) async fn report(state: &ServerState, audit: Option<Audit>) -> Report 
                         label_bitmaps(
                             db.audit_label_bitmaps(
                                 db::encoding::v2::keys::scope::DataScope::LegacyUnscoped,
+                                db::index_lifecycle::LabelAuditScan::Full,
                             )
                             .await,
                         )

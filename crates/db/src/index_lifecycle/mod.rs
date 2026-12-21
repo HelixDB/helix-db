@@ -63,7 +63,7 @@ pub(crate) mod work;
 pub(crate) mod worker;
 
 pub(crate) use catalog::*;
-pub use label_audit::{LabelBitmapAudit, LabelBitmapFinding};
+pub use label_audit::{LabelAuditSample, LabelAuditScan, LabelBitmapAudit, LabelBitmapFinding};
 pub(crate) use metadata::*;
 pub use model::*;
 pub use operation::*;

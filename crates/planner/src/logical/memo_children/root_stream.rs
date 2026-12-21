@@ -1,7 +1,8 @@
 //! Memo-child extraction for supported root-stream wrappers.
 //!
 //! Access and variable-source inputs are lowered as parent-local prefixes, so
-//! they remain embedded in the parent expression. Recursive stream-producing
+//! they remain embedded in the parent expression, except a counted hybrid
+//! search access (see [`cardinality_children`]). Recursive stream-producing
 //! roots are selected independently and therefore become memo children.
 
 use super::*;
@@ -18,8 +19,15 @@ pub(super) fn project_children(project: &StreamProject) -> Vec<LogicalExpr> {
     root_stream_child(project.input())
 }
 
+/// A count over a hybrid search reads its fused rows, so that access becomes
+/// a separately selected child root; every other access stays parent-local.
 pub(super) fn cardinality_children(cardinality: &StreamCardinality) -> Vec<LogicalExpr> {
-    root_stream_child(cardinality.input())
+    match cardinality.input() {
+        RootStream::Access(access) if access.reads_hybrid_search() => {
+            vec![LogicalExpr::from(access.clone())]
+        }
+        input => root_stream_child(input),
+    }
 }
 
 pub(super) fn aggregate_children(aggregate: &StreamAggregate) -> Vec<LogicalExpr> {

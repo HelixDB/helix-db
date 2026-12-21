@@ -15,8 +15,8 @@ pub use self::search::SearchTenantValueExpected;
 use crate::catalog::{ElementKind, SearchIndexKind};
 use crate::exec;
 use crate::ir::{
-    ExprPlanError, NameField, NonEmptyString, PredicateSetOp, SearchLimitExpected,
-    SearchQueryInputExpected, StreamBoundExpected,
+    ExprPlanError, HybridSearchPlanError, NameField, NonEmptyString, PredicateSetOp,
+    SearchLimitExpected, SearchQueryInputExpected, StreamBoundExpected,
 };
 use crate::memo;
 use crate::optimizer;
@@ -141,6 +141,11 @@ pub enum PlannerError {
         /// Expected literal payload kind.
         expected: SearchQueryInputExpected,
     },
+    /// A hybrid search step is invalid as a whole: an arm count above the
+    /// search ceiling, a limit its arms cannot fill, or arms with different
+    /// tenant plans.
+    #[error("{0}")]
+    InvalidHybridSearch(HybridSearchPlanError),
     /// A grep pattern is not a string, is malformed, or can match the empty
     /// string.
     #[error("invalid grep pattern: {message}")]
@@ -343,6 +348,19 @@ impl PlannerError {
                 error_code::QueryErrorCode::InvalidSearchResultCountExpression
             }
             Self::InvalidSearchInput { .. } => error_code::QueryErrorCode::InvalidSearchInput,
+            Self::InvalidHybridSearch(error) => match error {
+                HybridSearchPlanError::ArmCountExceeded { .. }
+                | HybridSearchPlanError::LimitExceedsArms { .. }
+                | HybridSearchPlanError::NonPositiveLimit => {
+                    error_code::QueryErrorCode::InvalidSearchResultCount
+                }
+                HybridSearchPlanError::LimitExpression { .. } => {
+                    error_code::QueryErrorCode::InvalidSearchResultCountExpression
+                }
+                HybridSearchPlanError::TenantMismatch { .. } => {
+                    error_code::QueryErrorCode::InvalidSearchTenant
+                }
+            },
             Self::InvalidGrepPattern { .. } => error_code::QueryErrorCode::InvalidGrepPattern,
             Self::InvalidBatchConditionMinSize { .. } => {
                 error_code::QueryErrorCode::InvalidBatchConditionMinSize
@@ -534,6 +552,37 @@ mod tests {
                     expected: SearchQueryInputExpected::NonEmptyString,
                 },
                 Code::InvalidSearchInput,
+            ),
+            (
+                PlannerError::InvalidHybridSearch(HybridSearchPlanError::ArmCountExceeded {
+                    kind: SearchIndexKind::Vector,
+                    actual: 801,
+                }),
+                Code::InvalidSearchResultCount,
+            ),
+            (
+                PlannerError::InvalidHybridSearch(HybridSearchPlanError::LimitExceedsArms {
+                    limit: 11,
+                    arms: 10,
+                }),
+                Code::InvalidSearchResultCount,
+            ),
+            (
+                PlannerError::InvalidHybridSearch(HybridSearchPlanError::NonPositiveLimit),
+                Code::InvalidSearchResultCount,
+            ),
+            (
+                PlannerError::InvalidHybridSearch(HybridSearchPlanError::LimitExpression {
+                    expected: SearchLimitExpected::PositiveInteger,
+                }),
+                Code::InvalidSearchResultCountExpression,
+            ),
+            (
+                PlannerError::InvalidHybridSearch(HybridSearchPlanError::TenantMismatch {
+                    vector: crate::ir::HybridTenantScope::Unscoped,
+                    text: crate::ir::HybridTenantScope::Scoped { property: name() },
+                }),
+                Code::InvalidSearchTenant,
             ),
             (
                 PlannerError::InvalidGrepPattern {

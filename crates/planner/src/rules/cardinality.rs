@@ -71,6 +71,11 @@ fn count_plans(
     input: &logical::RootStream,
     rule: &optimizer::RuleInput<'_>,
 ) -> Result<Vec<exec::ExecCountPlan>, RuleRejection> {
+    if reads_hybrid_search(input) {
+        return Ok(vec![exec::ExecCountPlan::InputRows {
+            window: exec::ExecCountWindowPlan::identity(),
+        }]);
+    }
     match input {
         logical::RootStream::Access(access) => access_count_plans(access, rule),
         logical::RootStream::Pipeline(pipeline) if has_variable_write(pipeline.ops()) => {
@@ -214,6 +219,31 @@ fn root_pipeline_count(
     }))
 }
 
+/// Whether the stream reads a hybrid search, as a source or as a pipeline
+/// step. Its rows exist only once both arms are fused, so counting it
+/// materializes them: there is no count cursor for hybrid search.
+fn reads_hybrid_search(stream: &logical::RootStream) -> bool {
+    match stream {
+        logical::RootStream::Access(access) => access.reads_hybrid_search(),
+        logical::RootStream::Pipeline(pipeline) => {
+            pipeline
+                .ops()
+                .iter()
+                .any(|op| matches!(op, logical::StreamPipelineOp::HybridSearch { .. }))
+                || reads_hybrid_search(pipeline.input())
+        }
+        logical::RootStream::VariableSource(_)
+        | logical::RootStream::Mutation(_)
+        | logical::RootStream::Branch(_)
+        | logical::RootStream::Repeat(_)
+        | logical::RootStream::Reserved(_)
+        | logical::RootStream::Project(_)
+        | logical::RootStream::Cardinality(_)
+        | logical::RootStream::Aggregate(_)
+        | logical::RootStream::VariableWrite(_) => false,
+    }
+}
+
 fn has_variable_write(ops: &[logical::StreamPipelineOp]) -> bool {
     ops.iter()
         .any(|op| matches!(op, logical::StreamPipelineOp::VariableWrite { .. }))
@@ -283,6 +313,7 @@ fn append_window(
         | logical::StreamPipelineOp::Expand { .. }
         | logical::StreamPipelineOp::VectorSearch { .. }
         | logical::StreamPipelineOp::TextSearch { .. }
+        | logical::StreamPipelineOp::HybridSearch { .. }
         | logical::StreamPipelineOp::Variable { .. }
         | logical::StreamPipelineOp::VariableWrite { .. }
         | logical::StreamPipelineOp::Distinct => Err(rejection("non_window_suffix_operator")),
@@ -370,6 +401,11 @@ fn fold_cursor(
                     input: Box::new(cursor),
                     plan: plan.clone(),
                 };
+            }
+            // `count_plans` counts every stream with a hybrid step through
+            // its materialized rows before any cursor is folded.
+            logical::StreamPipelineOp::HybridSearch { .. } => {
+                return Err(rejection("hybrid_search_counts_input_rows"));
             }
             logical::StreamPipelineOp::Variable { op } => {
                 flush_positioned_window!();
@@ -496,6 +532,9 @@ fn node_count_plans(
             k: k.clone(),
             window,
         }),
+        ir::NodeAccessPlan::HybridSearch { .. } => {
+            return Err(rejection("hybrid_search_counts_input_rows"));
+        }
         ir::NodeAccessPlan::Intersect(children) => {
             return node_intersection_count_plans(children, window, rule);
         }
@@ -624,6 +663,9 @@ fn edge_count_plans(
             k: k.clone(),
             window,
         }),
+        ir::EdgeAccessPlan::HybridSearch { .. } => {
+            return Err(rejection("hybrid_search_counts_input_rows"));
+        }
         ir::EdgeAccessPlan::Intersect(children) => {
             return edge_intersection_count_plans(children, window, rule);
         }
@@ -1396,6 +1438,7 @@ fn node_bitmap_expr(
         | ir::NodeAccessPlan::RangeIndex { .. }
         | ir::NodeAccessPlan::VectorSearch { .. }
         | ir::NodeAccessPlan::TextSearch { .. }
+        | ir::NodeAccessPlan::HybridSearch { .. }
         | ir::NodeAccessPlan::ScanThenFilter { .. }
         | ir::NodeAccessPlan::SubstringFilter(_)
         | ir::NodeAccessPlan::BranchResidualUnion(_) => Ok(None),
@@ -1461,6 +1504,7 @@ fn edge_bitmap_expr(
         | ir::EdgeAccessPlan::RangeIndex { .. }
         | ir::EdgeAccessPlan::VectorSearch { .. }
         | ir::EdgeAccessPlan::TextSearch { .. }
+        | ir::EdgeAccessPlan::HybridSearch { .. }
         | ir::EdgeAccessPlan::ScanThenFilter { .. }
         | ir::EdgeAccessPlan::SubstringFilter(_)
         | ir::EdgeAccessPlan::BranchResidualUnion(_) => Ok(None),
@@ -5380,6 +5424,139 @@ mod tests {
         assert_eq!(
             huge.authoritative_graph_reads,
             source.authoritative_graph_reads
+        );
+    }
+
+    fn hybrid_plan() -> Box<ir::HybridSearchPlan> {
+        Box::new(ir::HybridSearchPlan::doc_for_tests(
+            search_limit(),
+            search_limit(),
+            search_limit(),
+        ))
+    }
+
+    #[test]
+    fn hybrid_search_counts_its_materialized_rows_and_has_no_count_cursor() {
+        let input_rows = vec![exec::ExecCountPlan::InputRows {
+            window: exec::ExecCountWindowPlan::identity(),
+        }];
+        let node = || {
+            node_path(ir::NodeAccessPlan::HybridSearch {
+                plan: hybrid_plan(),
+            })
+        };
+        let edge = || {
+            edge_path(ir::EdgeAccessPlan::HybridSearch {
+                plan: hybrid_plan(),
+            })
+        };
+        for input in [
+            access(node()),
+            access(edge()),
+            logical::RootStream::Access(logical::AccessStream::Distinct(
+                logical::AccessDistinct::new(node()),
+            )),
+            logical::RootStream::Pipeline(Box::new(
+                logical::RootPipeline::new(
+                    access(edge()),
+                    ir::AtLeast::from_one(logical::StreamPipelineOp::Distinct),
+                )
+                .unwrap(),
+            )),
+        ] {
+            assert_eq!(
+                plans(apply(
+                    input,
+                    context::ParamBindings::default(),
+                    BTreeSet::new()
+                )),
+                input_rows
+            );
+        }
+
+        with_rule_input(|rule| {
+            let rejected = |result: Result<Vec<exec::ExecCountPlan>, RuleRejection>| {
+                assert_eq!(
+                    result.unwrap_err(),
+                    rejection("hybrid_search_counts_input_rows")
+                );
+            };
+            rejected(node_count_plans(
+                &ir::NodeAccessPlan::HybridSearch {
+                    plan: hybrid_plan(),
+                },
+                exec::ExecCountWindowPlan::identity(),
+                rule,
+            ));
+            rejected(edge_count_plans(
+                &ir::EdgeAccessPlan::HybridSearch {
+                    plan: hybrid_plan(),
+                },
+                exec::ExecCountWindowPlan::identity(),
+                rule,
+            ));
+        });
+    }
+
+    fn within_hybrid() -> logical::StreamPipelineOp {
+        logical::StreamPipelineOp::HybridSearch {
+            plan: Box::new(ir::RestrictedHybridSearchPlan::Nodes(*hybrid_plan())),
+        }
+    }
+
+    #[test]
+    fn within_hybrid_search_counts_its_materialized_rows_and_has_no_count_cursor() {
+        let input_rows = vec![exec::ExecCountPlan::InputRows {
+            window: exec::ExecCountWindowPlan::identity(),
+        }];
+        let scan = || node_path(ir::NodeAccessPlan::AllScan);
+        let access_pipeline = |ops: Vec<logical::StreamPipelineOp>| {
+            logical::RootStream::Access(logical::AccessStream::Pipeline(
+                logical::AccessPipeline::new(scan(), ir::AtLeast::try_from_vec(ops).unwrap())
+                    .unwrap(),
+            ))
+        };
+        let limit = || logical::StreamPipelineOp::Limit {
+            count: ir::StreamBoundPlan::Literal(3),
+        };
+        let out = || logical::StreamPipelineOp::Expand { plan: expand() };
+        for input in [
+            access_pipeline(vec![within_hybrid()]),
+            access_pipeline(vec![within_hybrid(), limit()]),
+            access_pipeline(vec![out(), within_hybrid(), out()]),
+            logical::RootStream::Pipeline(Box::new(
+                logical::RootPipeline::new(access(scan()), ir::AtLeast::from_one(within_hybrid()))
+                    .unwrap(),
+            )),
+            logical::RootStream::Pipeline(Box::new(
+                logical::RootPipeline::new(
+                    access_pipeline(vec![within_hybrid()]),
+                    ir::AtLeast::from_one(logical::StreamPipelineOp::Distinct),
+                )
+                .unwrap(),
+            )),
+        ] {
+            assert_eq!(
+                plans(apply(
+                    input,
+                    context::ParamBindings::default(),
+                    BTreeSet::new()
+                )),
+                input_rows
+            );
+        }
+        assert!(!logical::AccessStream::Pipeline(
+            logical::AccessPipeline::new(scan(), ir::AtLeast::from_one(out())).unwrap()
+        )
+        .reads_hybrid_search());
+
+        assert_eq!(
+            append_window(exec::ExecCountWindowPlan::identity(), &within_hybrid()).unwrap_err(),
+            rejection("non_window_suffix_operator")
+        );
+        assert_eq!(
+            fold_cursor(exec::ExecCountCursorPlan::NodeFullScan, &[within_hybrid()]).unwrap_err(),
+            rejection("hybrid_search_counts_input_rows")
         );
     }
 }

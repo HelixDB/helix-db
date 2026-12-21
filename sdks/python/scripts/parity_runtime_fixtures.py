@@ -11,6 +11,8 @@ from helixdb import (
     EdgeRef,
     Expr,
     GrepPattern,
+    HybridTextArm,
+    HybridVectorArm,
     IndexSpec,
     NodeRef,
     Order,
@@ -805,6 +807,87 @@ def base_runtime_fixtures() -> list[RuntimeFixture]:
                 )
                 .returning(["text_hits", "vector_hits"])
             ).with_search_consistency(SearchConsistency.EVENTUAL),
+        ),
+        (
+            "028b-read-hybrid-search-nodes",
+            QueryRequest.read(
+                read_batch()
+                .var_as(
+                    "hybrid_hits",
+                    g()
+                    .hybrid_search_nodes(
+                        "ParityUser",
+                        HybridVectorArm.of("embedding", [1.0, 0.0, 0.0], 2),
+                        HybridTextArm.of("bio", "graph old records", 5),
+                        2,
+                    )
+                    .project(
+                        [
+                            Projection.property("externalId", "externalId"),
+                            Projection.property("$rrf_score", "rrf"),
+                            Projection.property("$distance", "distance"),
+                        ]
+                    ),
+                )
+                .returning(["hybrid_hits"])
+            ),
+        ),
+        (
+            "028c-read-hybrid-search-edges",
+            QueryRequest.read(
+                read_batch()
+                .var_as(
+                    "edge_hybrid_hits",
+                    g()
+                    .hybrid_search_edges(
+                        "FOLLOWS",
+                        HybridVectorArm.of("embedding", [1.0, 0.0], 1),
+                        HybridTextArm.of("note", "follows", 5),
+                        2,
+                    )
+                    .project(
+                        [
+                            Projection.property("note", "note"),
+                            Projection.property("$rrf_score", "rrf"),
+                            Projection.property("$distance", "distance"),
+                        ]
+                    ),
+                )
+                .returning(["edge_hybrid_hits"])
+            ),
+        ),
+        (
+            "028d-read-hybrid-search-within",
+            QueryRequest.read(
+                read_batch()
+                .var_as(
+                    "node_hybrid_hits",
+                    g()
+                    .n_with_label("ParityUser")
+                    .hybrid_search(
+                        "ParityUser",
+                        HybridVectorArm.of("embedding", [1.0, 0.0, 0.0], 3),
+                        HybridTextArm.of("bio", "graph", 5),
+                        3,
+                        rrf_k=10,
+                    )
+                    .value_map(["externalId", "$rrf_score", "$distance"]),
+                )
+                .var_as(
+                    "edge_hybrid_hits",
+                    g()
+                    .e_with_label("FOLLOWS")
+                    .hybrid_search(
+                        "FOLLOWS",
+                        HybridVectorArm.of("embedding", [1.0, 0.0], 5),
+                        HybridTextArm.of("note", "follows", 5),
+                        3,
+                        rrf_k=10,
+                    )
+                    .value_map(["note", "$rrf_score", "$distance"]),
+                )
+                .returning(["node_hybrid_hits", "edge_hybrid_hits"])
+            ),
         ),
         (
             "029-write-drop-temp-node",

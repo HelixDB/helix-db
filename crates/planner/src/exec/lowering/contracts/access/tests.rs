@@ -175,3 +175,73 @@ fn point_id_accesses_guarantee_no_row_and_empty_ones_none() {
         properties::CardinalityBounds::unknown()
     );
 }
+
+#[test]
+fn hybrid_bounds_and_order_match_the_ir_plan() {
+    let param = || {
+        ir::SearchLimitPlan::Expr(
+            ir::SearchLimitExprPlan::new(helix_ast::expr::Expr::param("k")).unwrap(),
+        )
+    };
+    let rrf_order = properties::DeliveredOrdering::ByKeys(ir::HybridSearchPlan::output_order());
+    for (plan, upper) in [
+        (
+            ir::HybridSearchPlan::doc_for_tests(
+                literal_search_limit(4),
+                literal_search_limit(3),
+                literal_search_limit(5),
+            ),
+            Some(5),
+        ),
+        (
+            ir::HybridSearchPlan::doc_for_tests(
+                literal_search_limit(2),
+                literal_search_limit(3),
+                literal_search_limit(4),
+            ),
+            Some(4),
+        ),
+        (
+            ir::HybridSearchPlan::doc_for_tests(
+                param(),
+                literal_search_limit(3),
+                literal_search_limit(5),
+            ),
+            None,
+        ),
+        (
+            ir::HybridSearchPlan::doc_for_tests(
+                literal_search_limit(4),
+                literal_search_limit(3),
+                param(),
+            ),
+            None,
+        ),
+    ] {
+        assert_eq!(plan.hard_upper_bound(), upper);
+        let node = ir::NodeAccessPlan::HybridSearch {
+            plan: Box::new(plan.clone()),
+        };
+        let edge = ir::EdgeAccessPlan::HybridSearch {
+            plan: Box::new(plan),
+        };
+        assert_eq!(cardinality::node_access_hard_upper_bound(&node), upper);
+        assert_eq!(cardinality::edge_access_hard_upper_bound(&edge), upper);
+        assert_eq!(source(node.clone()).hard_cardinality_upper_bound(), upper);
+        assert_eq!(
+            edge_source(edge.clone()).hard_cardinality_upper_bound(),
+            upper
+        );
+        for delivered in [
+            delivered::node_access_delivered_properties(&node),
+            delivered::edge_access_delivered_properties(&edge),
+        ] {
+            assert_eq!(
+                delivered.cardinality,
+                properties::CardinalityBounds::zero_to(upper)
+            );
+            assert_eq!(delivered.ordering, rrf_order);
+            assert_eq!(delivered.key_locality, properties::KeyLocality::Unknown);
+        }
+    }
+}

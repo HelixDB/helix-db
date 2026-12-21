@@ -10,6 +10,7 @@
 //! - [`expr`] contains predicates, expressions, and stream bounds.
 //! - [`traversal`] contains the operation-tree AST and traversal builders.
 //! - [`grep`] contains the patterns of the grep step.
+//! - [`hybrid`] contains the arms of the hybrid (vector + BM25) search step.
 //! - [`batch`] and [`query`] contain batch and request wire formats.
 //!
 //! ```
@@ -39,6 +40,7 @@ pub mod error_code;
 pub mod expr;
 pub mod graph;
 pub mod grep;
+pub mod hybrid;
 pub mod index;
 mod nesting;
 pub mod prelude;

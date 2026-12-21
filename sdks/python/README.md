@@ -234,6 +234,51 @@ parameter; the server rejects invalid patterns, and patterns that can match the
 empty string, with `invalid_grep_pattern`. Bind after the grep step to keep the
 match annotations: a binding made before it snapshots the row without them.
 
+## Hybrid search
+
+`hybrid_search_nodes` / `hybrid_search_edges` fuse one vector search and one
+BM25 search over a label with reciprocal rank fusion (RRF). Each ID scores
+`sum(1 / (rrf_k + rank))` over the arms that found it, with 1-based ranks and
+`rrf_k` 60 unless set.
+
+```python
+from helixdb import Expr, HybridTextArm, HybridVectorArm, PropertyInput, Projection, g, read_batch
+
+docs = (
+    read_batch()
+    .var_as(
+        "docs",
+        g()
+        .hybrid_search_nodes(
+            "Doc",
+            HybridVectorArm.with_("embedding", PropertyInput.param("vector"), 50),
+            HybridTextArm.with_("body", PropertyInput.param("query"), 50),
+            Expr.param("limit"),
+            rrf_k=60,
+        )
+        .project([
+            Projection.property("$id", "id"),
+            Projection.property("$rrf_score", "rrf_score"),
+        ]),
+    )
+    .returning(["docs"])
+)
+```
+
+- Rows are ordered by `$rrf_score` descending, then `$id` ascending. Every row
+  carries `$rrf_score`; `$distance` and `$score` are present only when the
+  vector or text arm found the row.
+- Each arm's `k` (1 to 800) is its own result count. `limit` must be at most
+  the two `k`s summed and cuts only the fused list; a later limit or skip never
+  shrinks the arms. Out-of-range counts are rejected, not clamped.
+- `HybridVectorArm.of` / `HybridTextArm.of` take literals; `.with_` takes
+  request parameters or expressions. Pass `tenant_value=` when both indexes are
+  tenant-scoped by the same property.
+- `.hybrid_search(...)` on a node or edge stream ranks only that stream's IDs
+  and keeps each ID's first input row (bindings and path). Bind after the
+  hybrid step to keep `$rrf_score`. camelCase aliases (`hybridSearchNodes`,
+  `hybridSearchEdges`, `hybridSearch`) are also available.
+
 ## Row Bindings
 
 Use `bind(...)` when a multi-hop traversal needs to keep earlier elements

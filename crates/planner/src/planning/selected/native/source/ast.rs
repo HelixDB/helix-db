@@ -5,6 +5,8 @@ use helix_ast::graph::{EdgeRef, NodeRef};
 use helix_ast::traversal::AstNode;
 use helix_ast::value::PropertyInput;
 
+use crate::planning::search;
+
 /// AST source shape that can start a native access stream.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::planning::selected::native) enum NativeSourceAst<'a> {
@@ -48,6 +50,10 @@ pub(in crate::planning::selected::native) enum NativeSourceAst<'a> {
         query_text: &'a PropertyInput,
         k: &'a StreamBound,
     },
+    /// Node hybrid-search source.
+    NodeHybridSearch(search::HybridSearchAst<'a>),
+    /// Edge hybrid-search source.
+    EdgeHybridSearch(search::HybridSearchAst<'a>),
 }
 
 /// Native source AST recognition result.
@@ -125,6 +131,36 @@ impl<'a> NativeSourceAst<'a> {
                 query_text,
                 k,
             }),
+            AstNode::HybridSearchNodes {
+                label,
+                tenant_value,
+                vector,
+                text,
+                rrf_k,
+                limit,
+            } => NativeSourceAstMatch::Source(Self::NodeHybridSearch(search::HybridSearchAst {
+                label,
+                tenant_value: tenant_value.as_ref(),
+                vector,
+                text,
+                rrf_k: *rrf_k,
+                limit,
+            })),
+            AstNode::HybridSearchEdges {
+                label,
+                tenant_value,
+                vector,
+                text,
+                rrf_k,
+                limit,
+            } => NativeSourceAstMatch::Source(Self::EdgeHybridSearch(search::HybridSearchAst {
+                label,
+                tenant_value: tenant_value.as_ref(),
+                vector,
+                text,
+                rrf_k: *rrf_k,
+                limit,
+            })),
             _ => NativeSourceAstMatch::NotSource,
         }
     }

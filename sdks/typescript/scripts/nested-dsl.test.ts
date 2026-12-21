@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import {
   Expr,
+  HybridTextArm,
+  HybridVectorArm,
   IndexSpec,
   Order,
   Predicate,
@@ -95,6 +97,31 @@ assert.deepEqual(parsed(genericEdgeFilters).root.edge_properties.input.where.inp
   property: "status",
   value: { string: "active" },
 });
+
+const nestedHybrid = parsed(
+  g()
+    .n([1])
+    .out("CITES")
+    .has("status", "active")
+    .hybridSearch(
+      "Doc",
+      HybridVectorArm.with("embedding", PropertyInput.param("vector"), 5),
+      HybridTextArm.of("metadata.title", "graph", 5),
+      Expr.param("limit"),
+    )
+    .valueMap(["metadata.externalID", "$rrf_score"]),
+).root.value_map;
+assert.deepEqual(nestedHybrid.properties, ["metadata.externalID", "$rrf_score"]);
+assert.deepEqual(nestedHybrid.input.hybrid_search_nodes_within.input.has.input.out, {
+  input: { nodes: { reference: { ids: [1] } } },
+  label: "CITES",
+});
+assert.deepEqual(nestedHybrid.input.hybrid_search_nodes_within.text, {
+  property: "metadata.title",
+  query_text: { value: { string: "graph" } },
+  k: { literal: 5 },
+});
+assert.deepEqual(nestedHybrid.input.hybrid_search_nodes_within.limit, { expr: { param: "limit" } });
 
 assert.deepEqual(parsed(IndexSpec.nodeRange("User", "age")), {
   node_range: { label: "User", property: "age", direction: "asc" },

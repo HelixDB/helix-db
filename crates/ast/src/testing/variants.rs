@@ -12,6 +12,7 @@ use crate::batch::{BatchCondition, BatchEntry, NamedQuery, WriteBatch};
 use crate::expr::{CompareOp, Expr, Predicate, StreamBound, WhenThen};
 use crate::graph::{EdgeRef, NodeRef};
 use crate::grep::GrepPattern;
+use crate::hybrid::{HybridTextArm, HybridVectorArm, RrfK};
 use crate::index::{IndexSpec, RangeIndexDirection, SubstringIndexSource, VectorDistanceMetric};
 use crate::projection::{
     BindingProjection, BindingTarget, BindingValueRef, ExprProjection, Projection,
@@ -148,11 +149,45 @@ pub fn ast_nodes() -> Vec<AstNode> {
         },
         AstNode::VectorSearchEdgesWithin {
             input: edges(),
-            label,
+            label: label.clone(),
             property,
-            tenant_value,
+            tenant_value: tenant_value.clone(),
             query_vector: input(),
-            k,
+            k: k.clone(),
+        },
+        AstNode::HybridSearchNodes {
+            label: label.clone(),
+            tenant_value: None,
+            vector: HybridVectorArm::new("embedding", vec![1.0, 0.0], 50),
+            text: HybridTextArm::new("body", "graph", 50),
+            rrf_k: RrfK::DEFAULT,
+            limit: StreamBound::Literal(10),
+        },
+        AstNode::HybridSearchEdges {
+            label: label.clone(),
+            tenant_value: tenant_value.clone(),
+            vector: HybridVectorArm::with("embedding", PropertyInput::param("vector"), k.clone()),
+            text: HybridTextArm::with("body", PropertyInput::param("q"), k.clone()),
+            rrf_k: RrfK::new(1).expect("1 is positive"),
+            limit: k.clone(),
+        },
+        AstNode::HybridSearchNodesWithin {
+            input: nodes(),
+            label: label.clone(),
+            tenant_value,
+            vector: HybridVectorArm::with("embedding", PropertyInput::param("vector"), 3_usize),
+            text: HybridTextArm::new("body", "graph", 5),
+            rrf_k: RrfK::new(u32::MAX).expect("u32::MAX is positive"),
+            limit: StreamBound::Expr(Expr::Param(String::from("limit"))),
+        },
+        AstNode::HybridSearchEdgesWithin {
+            input: edges(),
+            label,
+            tenant_value: None,
+            vector: HybridVectorArm::new("embedding", vec![0.5], 1),
+            text: HybridTextArm::with("note", input(), k),
+            rrf_k: RrfK::DEFAULT,
+            limit: StreamBound::Literal(2),
         },
         AstNode::Out {
             input: nodes(),
@@ -706,6 +741,10 @@ variant_guard!(ast_variant, AST_VARIANTS, AstNode, {
     AstNode::GrepEdgesWithin { .. } => "grep_edges_within",
     AstNode::VectorSearchNodesWithin { .. } => "vector_search_nodes_within",
     AstNode::VectorSearchEdgesWithin { .. } => "vector_search_edges_within",
+    AstNode::HybridSearchNodes { .. } => "hybrid_search_nodes",
+    AstNode::HybridSearchEdges { .. } => "hybrid_search_edges",
+    AstNode::HybridSearchNodesWithin { .. } => "hybrid_search_nodes_within",
+    AstNode::HybridSearchEdgesWithin { .. } => "hybrid_search_edges_within",
     AstNode::Out { .. } => "out",
     AstNode::In { .. } => "in",
     AstNode::Both { .. } => "both",

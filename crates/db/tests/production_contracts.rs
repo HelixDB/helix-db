@@ -37,6 +37,8 @@ mod counts_after_root_steps;
 mod filter_hoisting;
 #[path = "production_contracts/grep.rs"]
 mod grep;
+#[path = "production_contracts/hybrid_search.rs"]
+mod hybrid_search;
 #[path = "production_contracts/id_tie_pages.rs"]
 mod id_tie_pages;
 #[path = "production_contracts/matches.rs"]
@@ -6844,6 +6846,7 @@ async fn ordered_multi_range_intersections_match_explicit_sort_prefixes() {
                 | exec::ExecOp::Expand { .. }
                 | exec::ExecOp::VectorSearch { .. }
                 | exec::ExecOp::TextSearch { .. }
+                | exec::ExecOp::HybridSearch { .. }
                 | exec::ExecOp::Filter { .. }
                 | exec::ExecOp::IndexMembership { .. }
                 | exec::ExecOp::Grep { .. }

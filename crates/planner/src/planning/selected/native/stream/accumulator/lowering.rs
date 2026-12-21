@@ -32,18 +32,7 @@ impl NativeAccessStream {
     pub(in crate::planning::selected::native) fn into_logical_expr(
         self,
     ) -> Result<logical::LogicalExpr, error::PlannerError> {
-        self.into_access_stream().map(|stream| match stream {
-            logical::AccessStream::Path(access) => logical::LogicalExpr::AccessPath(access),
-            logical::AccessStream::Filter(filter) => logical::LogicalExpr::AccessFilter(filter),
-            logical::AccessStream::Window(window) => logical::LogicalExpr::AccessWindow(window),
-            logical::AccessStream::Order(order) => logical::LogicalExpr::AccessOrder(order),
-            logical::AccessStream::Distinct(distinct) => {
-                logical::LogicalExpr::AccessDistinct(distinct)
-            }
-            logical::AccessStream::Pipeline(pipeline) => {
-                logical::LogicalExpr::AccessPipeline(pipeline)
-            }
-        })
+        self.into_access_stream().map(logical::LogicalExpr::from)
     }
 
     /// Lower to a supported root stream for terminal consumption.

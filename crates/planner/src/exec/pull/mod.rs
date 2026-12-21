@@ -49,6 +49,7 @@ impl ExecPullCapability {
             | ExecOp::Aggregate { .. }
             | ExecOp::VectorSearch { .. }
             | ExecOp::TextSearch { .. }
+            | ExecOp::HybridSearch { .. }
             | ExecOp::ShortestPath { .. } => Self::FullInput,
             ExecOp::Variable { op } => match op {
                 ExecVariableOp::SourceInject { .. } => Self::Incremental,

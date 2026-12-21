@@ -416,12 +416,19 @@ run_substring_test() {
     --port "$((base_port + 16))" --nodes 800 --edges 800
 }
 
+run_hybrid_test() {
+  log "Testing hybrid search against its fused single searches across restarts"
+  python3 "$script_dir/hybrid_contracts.py" --image "$image" --platform "$platform" \
+    --port "$((base_port + 17))"
+}
+
 run_memory_test
 run_native_disk_test
 run_sql_test
 run_disk_cache_test
 run_concurrent_membership_test
 run_substring_test
+run_hybrid_test
 run_invalid_configuration_tests
 run_signal_test
 log "Docker image runtime smoke tests passed"

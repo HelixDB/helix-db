@@ -79,6 +79,45 @@
 //! # Ok::<(), helix_db::QueryError>(())
 //! ```
 //!
+//! ## Hybrid search
+//!
+//! `hybrid_search_nodes` / `hybrid_search_edges` fuse one vector search and
+//! one BM25 search over a label with reciprocal rank fusion: each ID scores
+//! `Σ 1 / (rrf_k + rank)` over the arms that found it (1-based ranks,
+//! [`RrfK::DEFAULT`] is 60). Rows come back ordered by `$rrf_score`
+//! descending, then `$id` ascending, and carry `$distance` / `$score` from the
+//! arms that found them. Each arm's `k` (1 to 800) is its own result count;
+//! `limit` (at most the two `k`s summed) cuts only the fused list. Use
+//! `.hybrid_search(...)` on a node or edge stream to rank only its IDs:
+//!
+//! ```
+//! use helix_db::dsl::prelude::*;
+//!
+//! let docs = read_batch()
+//!     .var_as(
+//!         "docs",
+//!         g().hybrid_search_nodes(
+//!             "Doc",
+//!             HybridVectorArm::with("embedding", PropertyInput::param("vector"), 50usize),
+//!             HybridTextArm::with("body", PropertyInput::param("query"), 50usize),
+//!             10usize,
+//!             RrfK::DEFAULT,
+//!             None,
+//!         )
+//!         .project(vec![
+//!             Projection::property("title", "title"),
+//!             Projection::property("$rrf_score", "rrf_score"),
+//!         ]),
+//!     )
+//!     .returning(["docs"]);
+//! let json = QueryRequest::read(docs)
+//!     .with_parameter_value("query", QueryValue::String("graph databases".to_string()))
+//!     .to_json_string()?;
+//! assert!(json.contains(r#""hybrid_search_nodes":{"label":"Doc""#));
+//! assert!(json.contains(r#""rrf_k":60,"limit":{"literal":10}"#));
+//! # Ok::<(), helix_db::QueryError>(())
+//! ```
+//!
 //! ## Query helpers
 //!
 //! Annotate a builder with [`query`] to get a callable function that returns
@@ -1505,8 +1544,10 @@ mod tests {
     }
 
     #[query]
-    #[allow(unused_variables)] // `for_each_param` names the parameter rather than reading it
     fn q_rows(rows: Vec<ParamObject>) {
+        // `for_each_param` names the parameter rather than reading its
+        // binding, and `#[query]` does not carry attributes onto the body.
+        let _ = rows;
         write_batch().for_each_param(
             "rows",
             write_batch().var_as(
