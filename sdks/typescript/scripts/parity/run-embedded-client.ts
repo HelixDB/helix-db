@@ -34,7 +34,12 @@ try {
       await client.close();
       const reader = await Client.embeddedReader(source(), cache);
       try {
-        for (const searchName of ["025-read-text-search-nodes", "027-read-text-search-edges"]) {
+        for (const searchName of [
+          "025-read-text-search-nodes",
+          "027-read-text-search-edges",
+          "028b-read-hybrid-search-nodes",
+          "028c-read-hybrid-search-edges",
+        ]) {
           const search = requiredFixture(fixtures, searchName);
           const actual = await executeQuery(reader, search.request);
           const expected = await readFile(join(results, `${search.name}.json`), "utf8");
@@ -51,7 +56,12 @@ try {
     await awaitIndexOperations(client, response);
     await writeFile(join(results, `${fixture.name}.json`), stringifyJson(normalizeOperationIds(response)));
   }
-  for (const searchName of ["025-read-text-search-nodes", "027-read-text-search-edges"]) {
+  for (const searchName of [
+    "025-read-text-search-nodes",
+    "027-read-text-search-edges",
+    "028b-read-hybrid-search-nodes",
+    "028c-read-hybrid-search-edges",
+  ]) {
     const search = requiredFixture(fixtures, searchName);
     try {
       await executeQuery(client, search.request);

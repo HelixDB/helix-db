@@ -307,6 +307,45 @@ parameter; the server rejects invalid patterns, and patterns that can match the
 empty string, with `invalid_grep_pattern`. Bind after the grep step to keep the
 match annotations: a binding made before it snapshots the row without them.
 
+## Hybrid search
+
+`hybridSearchNodes` / `hybridSearchEdges` fuse one vector search and one BM25
+search over a label with reciprocal rank fusion (RRF). Each ID scores
+`Σ 1 / (rrfK + rank)` over the arms that found it, with 1-based ranks and
+`rrfK` 60 unless set.
+
+```ts
+import { Expr, HybridTextArm, HybridVectorArm, PropertyInput, PropertyProjection, g, readBatch } from "@helix-db/helix-db";
+
+const docs = readBatch()
+  .varAs(
+    "docs",
+    g()
+      .hybridSearchNodes(
+        "Doc",
+        HybridVectorArm.with("embedding", PropertyInput.param("vector"), 50),
+        HybridTextArm.with("body", PropertyInput.param("query"), 50),
+        Expr.param("limit"),
+        { rrfK: 60 },
+      )
+      .project([PropertyProjection.renamed("$id", "id"), PropertyProjection.renamed("$rrf_score", "rrf_score")]),
+  )
+  .returning(["docs"]);
+```
+
+- Rows are ordered by `$rrf_score` descending, then `$id` ascending. Every row
+  carries `$rrf_score`; `$distance` and `$score` are present only when the
+  vector or text arm found the row.
+- Each arm's `k` (1 to 800) is its own result count. `limit` must be at most
+  the two `k`s summed and cuts only the fused list; a later limit or skip never
+  shrinks the arms. Out-of-range counts are rejected, not clamped.
+- `HybridVectorArm.of` / `HybridTextArm.of` take literals; `.with` takes
+  request parameters or expressions. Pass `tenantValue` in the options when
+  both indexes are tenant-scoped by the same property.
+- `.hybridSearch(...)` on a node or edge stream ranks only that stream's IDs and
+  keeps each ID's first input row (bindings and path). Bind after the hybrid
+  step to keep `$rrf_score`.
+
 ## Row Bindings
 
 Bindings retain correlated values across multi-hop traversals:

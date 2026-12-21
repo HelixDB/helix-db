@@ -14,32 +14,38 @@ use crate::search::text::{
     RestrictedTextCandidates, RestrictedTextCandidatesBuilder, TextSearchHit,
 };
 
+/// The first input row of each unique element, with the element IDs as
+/// exact search candidates.
 #[derive(Debug)]
-struct RestrictedTextRows {
-    rows_by_id: BTreeMap<u64, ExecutionRow>,
-    candidates: RestrictedTextCandidates,
+pub(in crate::execution::interpreter::access) struct RestrictedTextRows {
+    pub(in crate::execution::interpreter::access) rows_by_id: BTreeMap<u64, ExecutionRow>,
+    pub(in crate::execution::interpreter::access) candidates: RestrictedTextCandidates,
 }
 
-fn unique_restricted_rows(
+/// Keep the first row of each element of `element_type`, in a bounded exact
+/// candidate set. `op_name` names the step in errors: a row without a
+/// current element or of the other kind fails with [`HelixDbError::Query`].
+pub(in crate::execution::interpreter::access) fn unique_restricted_rows(
     rows: Vec<ExecutionRow>,
     element_type: TextElementType,
     mut candidates: RestrictedTextCandidatesBuilder,
+    op_name: &'static str,
 ) -> Result<RestrictedTextRows> {
     let mut rows_by_id = BTreeMap::new();
     for row in rows {
         let Some(current) = &row.current else {
-            return Err(HelixDbError::Query(
-                "text_search expected rows with a current graph element".to_string(),
-            ));
+            return Err(HelixDbError::Query(format!(
+                "{op_name} expected rows with a current graph element"
+            )));
         };
         let id = match (element_type, current) {
             (TextElementType::Node, ElementRef::Node(id))
             | (TextElementType::Edge, ElementRef::Edge(id)) => *id,
             (TextElementType::Node, ElementRef::Edge(_))
             | (TextElementType::Edge, ElementRef::Node(_)) => {
-                return Err(HelixDbError::Query(
-                    "text_search index kind does not match the input stream".to_string(),
-                ));
+                return Err(HelixDbError::Query(format!(
+                    "{op_name} index kind does not match the input stream"
+                )));
             }
         };
         if candidates.try_insert(id)? {
@@ -124,7 +130,12 @@ impl<'db> ExecutionContext<'db> {
         let RestrictedTextRows {
             rows_by_id,
             candidates,
-        } = unique_restricted_rows(rows, element_type, RestrictedTextCandidatesBuilder::new())?;
+        } = unique_restricted_rows(
+            rows,
+            element_type,
+            RestrictedTextCandidatesBuilder::new(),
+            "text_search",
+        )?;
         let candidates = Arc::new(candidates);
         let results = self
             .restricted_text_search_hits(
@@ -179,6 +190,7 @@ mod tests {
             vec![first, duplicate, second],
             TextElementType::Node,
             RestrictedTextCandidatesBuilder::new(),
+            "text_search",
         )
         .unwrap();
         assert!(rows.candidates.contains(1));
@@ -208,14 +220,20 @@ mod tests {
             vec![ExecutionRow::current(ElementRef::Edge(1))],
             TextElementType::Node,
             RestrictedTextCandidatesBuilder::new(),
+            "text_search",
         )
         .expect_err("node FTS must reject edge rows");
-        assert!(error.to_string().contains("index kind"));
+        assert_eq!(
+            error.to_string(),
+            HelixDbError::Query("text_search index kind does not match the input stream".into())
+                .to_string()
+        );
 
         let rows = unique_restricted_rows(
             vec![ExecutionRow::current(ElementRef::Node(1))],
             TextElementType::Node,
             RestrictedTextCandidatesBuilder::new(),
+            "text_search",
         )
         .unwrap();
         let error = materialize_restricted_results(rows.rows_by_id, vec![hit(2, 1.0)])
@@ -235,6 +253,7 @@ mod tests {
             rows,
             TextElementType::Node,
             RestrictedTextCandidatesBuilder::with_limit(std::num::NonZeroU64::new(2).unwrap()),
+            "text_search",
         )
         .expect_err("the third unique row must fail during collection");
 

@@ -76,6 +76,7 @@ impl ExecutableDagBuilder<'_> {
             | physical::PhysicalAccess::RangeIndex
             | physical::PhysicalAccess::VectorSearch
             | physical::PhysicalAccess::TextSearch
+            | physical::PhysicalAccess::HybridSearch
             | physical::PhysicalAccess::SetIntersection
             | physical::PhysicalAccess::SetUnion
             | physical::PhysicalAccess::BranchResidualUnion
@@ -166,6 +167,7 @@ impl ExecutableDagBuilder<'_> {
             | physical::PhysicalAccess::RangeIndex
             | physical::PhysicalAccess::VectorSearch
             | physical::PhysicalAccess::TextSearch
+            | physical::PhysicalAccess::HybridSearch
             | physical::PhysicalAccess::SetIntersection
             | physical::PhysicalAccess::SetUnion
             | physical::PhysicalAccess::BranchResidualUnion

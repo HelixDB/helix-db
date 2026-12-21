@@ -213,6 +213,7 @@ impl ExecutionContext<'_> {
                     | exec::ExecOp::Expand { .. }
                     | exec::ExecOp::VectorSearch { .. }
                     | exec::ExecOp::TextSearch { .. }
+                    | exec::ExecOp::HybridSearch { .. }
                     | exec::ExecOp::Filter { .. }
                     | exec::ExecOp::IndexMembership { .. }
                     | exec::ExecOp::Grep { .. }

@@ -407,10 +407,16 @@ impl<'a> Source<'a> {
                 )))
             }
             Plan::Access(A::Node(
-                N::SecondarySet { .. } | N::VectorSearch { .. } | N::TextSearch { .. },
+                N::SecondarySet { .. }
+                | N::VectorSearch { .. }
+                | N::TextSearch { .. }
+                | N::HybridSearch { .. },
             ))
             | Plan::Access(A::Edge(
-                E::SecondarySet { .. } | E::VectorSearch { .. } | E::TextSearch { .. },
+                E::SecondarySet { .. }
+                | E::VectorSearch { .. }
+                | E::TextSearch { .. }
+                | E::HybridSearch { .. },
             )) => {
                 let Plan::Access(plan) = self.plan else {
                     unreachable!()
