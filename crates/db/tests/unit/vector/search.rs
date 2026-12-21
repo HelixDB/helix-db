@@ -1098,17 +1098,38 @@ const POLICY_FIXTURE_NODES: u64 = 300;
 /// Component count of every policy fixture vector.
 const POLICY_FIXTURE_DIMENSION: usize = 16;
 
-/// Deterministic xorshift vector with components in `[-1, 1)`.
-fn policy_fixture_vector(seed: u64) -> Vec<f32> {
+/// Deterministic xorshift states, one per fixture vector component.
+fn policy_fixture_states(seed: u64) -> impl Iterator<Item = u64> {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    (0..POLICY_FIXTURE_DIMENSION)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 40) as f32 / (1_u64 << 23) as f32 - 1.0
-        })
-        .collect()
+    (0..POLICY_FIXTURE_DIMENSION).map(move |_| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    })
+}
+
+/// Deterministic xorshift vector whose components are multiples of `2^-7` in
+/// `[-1, 1)`: the top 8 bits of each state.
+///
+/// The coarse grid keeps every kernel's arithmetic exact, so pinned scores do
+/// not depend on which distance kernel the CPU selects: a component product,
+/// squared difference or absolute difference is a multiple of `2^-14` below 4,
+/// so every partial sum of 16 of them is a multiple of `2^-14` below `2^6` and
+/// fits the 24-bit f32 significand. Scalar, SSE, AVX, NEON and FMA kernels then
+/// all return the exact dot product, squared Euclidean or Manhattan distance,
+/// in any summation order. Cosine norms are bit-identical on every kernel by
+/// contract (see `Cosine::norm_no_header`), and the remaining cosine steps are
+/// single correctly rounded operations.
+fn policy_fixture_vector(seed: u64) -> Vec<f32> {
+    let vector = policy_fixture_states(seed)
+        .map(|state| (state >> 56) as f32 / 128.0 - 1.0)
+        .collect::<Vec<_>>();
+    assert!(
+        vector.iter().any(|component| *component != 0.0),
+        "fixture vectors must have a cosine norm"
+    );
+    vector
 }
 
 /// Builds one dense graph whose topology depends only on `D` and the seeds.
@@ -1133,7 +1154,12 @@ async fn policy_fixture_index<D: Distance + 'static>(db: &Db, name: &str) -> Vec
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
         for &node_id in chunk {
-            let uniform = (policy_fixture_vector(node_id + 1_000_000)[0] + 1.0) / 2.0;
+            // A 24-bit draw: on the coarse component grid a zero draw, and so a
+            // clamped, very tall layer, would be likely across 300 nodes.
+            let uniform = policy_fixture_states(node_id + 1_000_000)
+                .next()
+                .map(|state| (state >> 40) as f32 / (1_u64 << 24) as f32)
+                .unwrap();
             index
                 .insert_with_measured_transaction(
                     &measured,
@@ -1168,6 +1194,7 @@ struct PolicyFixtureOutcome {
     simhash_filtered: usize,
     pre_simhash_sample_dropped: usize,
     simhash_passed_after_sampling: usize,
+    simhash_bypass_expansions: usize,
     /// FNV-1a over every non-timing [`SearchStats`] field of every query.
     counter_digest: u64,
 }
@@ -1271,6 +1298,7 @@ async fn policy_fixture_outcome<D: Distance>(
         simhash_filtered: 0,
         pre_simhash_sample_dropped: 0,
         simhash_passed_after_sampling: 0,
+        simhash_bypass_expansions: 0,
         counter_digest: 0xcbf2_9ce4_8422_2325,
     };
     for query in policy_fixture_queries() {
@@ -1286,6 +1314,7 @@ async fn policy_fixture_outcome<D: Distance>(
         outcome.pre_simhash_sample_dropped += stats.pre_simhash_sample_dropped;
         outcome.simhash_passed_after_sampling += stats.simhash_passed_after_sampling;
         outcome.counter_digest = policy_fixture_counter_digest(outcome.counter_digest, &stats);
+        outcome.simhash_bypass_expansions += stats.simhash_bypass_expansions;
     }
     txn.rollback();
     outcome
@@ -1342,27 +1371,27 @@ async fn cosine_layer0_search_is_pinned_in_every_mode() {
         [
             (
                 SimHashMode::Off,
-                1_089_501_290_647_051_217,
-                5_287,
+                5_869_749_692_236_373_293,
+                5_282,
                 0,
                 0,
-                5_267
+                5_262
             ),
             (
                 SimHashMode::Always,
-                2_326_734_444_087_506_598,
-                209,
-                1_581,
-                1_595,
-                189
+                24_579_540_848_743_201,
+                229,
+                1_777,
+                1_753,
+                209
             ),
             (
                 SimHashMode::Adaptive,
-                1_089_501_290_647_051_217,
-                3_232,
-                1_945,
-                1_964,
-                3_212
+                5_869_749_692_236_373_293,
+                3_224,
+                1_953,
+                1_960,
+                3_204
             ),
         ]
     );
@@ -1459,11 +1488,12 @@ fn policy_fixture_param_table() -> [(&'static str, SearchParams); 6] {
     ]
 }
 
-/// Results digest, every-counter digest, distance evaluations and pre-sampling
-/// drops for each fixture parameter set over one metric's graph.
+/// Results digest, every-counter digest, distance evaluations, pre-sampling
+/// drops and adaptive-bypass expansions for each fixture parameter set over one
+/// metric's graph.
 async fn policy_fixture_pins<D: Distance + 'static>(
     name: &str,
-) -> Vec<(&'static str, u64, u64, usize, usize)> {
+) -> Vec<(&'static str, u64, u64, usize, usize, usize)> {
     let db = Db::open(name, Arc::new(InMemory::new())).await.unwrap();
     let index = policy_fixture_index::<D>(&db, &format!("{name}-index")).await;
     let mut pins = Vec::new();
@@ -1475,6 +1505,7 @@ async fn policy_fixture_pins<D: Distance + 'static>(
             outcome.counter_digest,
             outcome.distance_computations,
             outcome.pre_simhash_sample_dropped,
+            outcome.simhash_bypass_expansions,
         ));
     }
     pins
@@ -1510,142 +1541,160 @@ async fn cosine_layer0_search_is_pinned_in_every_mode_and_dial() {
     );
 }
 
-/// Euclidean pins recorded at the commit that made its layer zero exhaustive.
-const EUCLIDEAN_PINS: [(&str, u64, u64, usize, usize); 6] = [
+/// Euclidean pins: exhaustive layer zero, sampled only by the explicit dial.
+const EUCLIDEAN_PINS: [(&str, u64, u64, usize, usize, usize); 6] = [
     (
         "off",
-        7_228_327_527_251_400_879,
-        4_353_917_643_493_144_080,
-        5_275,
+        3_174_486_334_564_820_607,
+        9_416_647_019_151_772_293,
+        5_266,
+        0,
         0,
     ),
     (
         "always",
-        7_228_327_527_251_400_879,
-        4_353_917_643_493_144_080,
-        5_275,
+        3_174_486_334_564_820_607,
+        9_416_647_019_151_772_293,
+        5_266,
+        0,
         0,
     ),
     (
         "default",
-        7_228_327_527_251_400_879,
-        4_353_917_643_493_144_080,
-        5_275,
+        3_174_486_334_564_820_607,
+        9_416_647_019_151_772_293,
+        5_266,
+        0,
         0,
     ),
     (
         "off-dial",
-        7_228_327_527_251_400_879,
-        13_700_188_913_425_467_912,
-        4_793,
-        5_854,
+        3_174_486_334_564_820_607,
+        3_163_556_754_385_402_486,
+        4_746,
+        6_006,
+        0,
     ),
     (
         "always-dial",
-        7_228_327_527_251_400_879,
-        13_700_188_913_425_467_912,
-        4_793,
-        5_854,
+        3_174_486_334_564_820_607,
+        3_163_556_754_385_402_486,
+        4_746,
+        6_006,
+        0,
     ),
     (
         "default-dial",
-        7_228_327_527_251_400_879,
-        13_700_188_913_425_467_912,
-        4_793,
-        5_854,
+        3_174_486_334_564_820_607,
+        3_163_556_754_385_402_486,
+        4_746,
+        6_006,
+        0,
     ),
 ];
 
-/// Manhattan pins recorded at the commit that made its layer zero exhaustive.
-const MANHATTAN_PINS: [(&str, u64, u64, usize, usize); 6] = [
+/// Manhattan pins: exhaustive layer zero, sampled only by the explicit dial.
+const MANHATTAN_PINS: [(&str, u64, u64, usize, usize, usize); 6] = [
     (
         "off",
-        7_824_695_792_311_141_039,
-        16_820_841_298_154_028_942,
+        17_297_090_838_744_619_760,
+        6_559_334_465_792_163_031,
         5_356,
+        0,
         0,
     ),
     (
         "always",
-        7_824_695_792_311_141_039,
-        16_820_841_298_154_028_942,
+        17_297_090_838_744_619_760,
+        6_559_334_465_792_163_031,
         5_356,
+        0,
         0,
     ),
     (
         "default",
-        7_824_695_792_311_141_039,
-        16_820_841_298_154_028_942,
+        17_297_090_838_744_619_760,
+        6_559_334_465_792_163_031,
         5_356,
+        0,
         0,
     ),
     (
         "off-dial",
-        7_824_695_792_311_141_039,
-        3_243_751_020_913_832_948,
-        4_782,
-        6_352,
+        6_170_440_264_143_580_292,
+        16_723_626_722_957_227_142,
+        4_890,
+        5_988,
+        0,
     ),
     (
         "always-dial",
-        7_824_695_792_311_141_039,
-        3_243_751_020_913_832_948,
-        4_782,
-        6_352,
+        6_170_440_264_143_580_292,
+        16_723_626_722_957_227_142,
+        4_890,
+        5_988,
+        0,
     ),
     (
         "default-dial",
-        7_824_695_792_311_141_039,
-        3_243_751_020_913_832_948,
-        4_782,
-        6_352,
+        6_170_440_264_143_580_292,
+        16_723_626_722_957_227_142,
+        4_890,
+        5_988,
+        0,
     ),
 ];
 
-/// Cosine pins recorded at the commit that made Euclidean/Manhattan layer zero
-/// exhaustive; cosine behaviour was unchanged by that commit.
-const COSINE_PINS: [(&str, u64, u64, usize, usize); 6] = [
+/// Cosine pins: filtering, sampling, pre-sampling and adaptive bypass, unchanged
+/// by the commit that made Euclidean/Manhattan layer zero exhaustive.
+const COSINE_PINS: [(&str, u64, u64, usize, usize, usize); 6] = [
     (
         "off",
-        1_089_501_290_647_051_217,
-        10_526_829_209_687_195_740,
-        5_287,
+        5_869_749_692_236_373_293,
+        11_642_411_915_487_379_414,
+        5_282,
+        0,
         0,
     ),
     (
         "always",
-        2_326_734_444_087_506_598,
-        13_802_453_774_136_644_890,
-        209,
-        1_595,
+        24_579_540_848_743_201,
+        14_796_898_677_081_069_916,
+        229,
+        1_753,
+        0,
     ),
     (
         "default",
-        1_089_501_290_647_051_217,
-        654_879_641_157_472_353,
-        3_232,
-        1_964,
+        5_869_749_692_236_373_293,
+        14_784_895_287_178_163_399,
+        3_224,
+        1_960,
+        0,
     ),
     (
         "off-dial",
-        1_089_501_290_647_051_217,
-        13_579_261_260_750_284_861,
-        4_840,
-        6_075,
+        5_869_749_692_236_373_293,
+        9_690_833_078_599_215_322,
+        4_860,
+        6_151,
+        0,
     ),
     (
         "always-dial",
-        13_050_300_820_755_692_111,
-        13_915_948_839_339_963_691,
-        116,
-        1_689,
+        6_087_855_683_718_727_986,
+        17_521_742_134_651_651_186,
+        151,
+        2_038,
+        0,
     ),
     (
         "default-dial",
-        1_089_501_290_647_051_217,
-        4_753_773_459_572_633_726,
-        3_198,
-        6_110,
+        2_620_889_950_058_353_434,
+        12_315_069_497_045_937_349,
+        3_208,
+        6_161,
+        48,
     ),
 ];
 
