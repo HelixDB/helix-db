@@ -1333,7 +1333,6 @@ async fn assert_default_and_dial_searches<D: Distance>(
         }
     }
     txn.rollback();
-    println!("{}", lines.join("\n"));
     assert_eq!(lines, expected, "{graph}");
 }
 
