@@ -972,3 +972,143 @@ async fn counts_after_first_rows_keep_the_rows_their_query_keeps() {
     }
     db.close().await.expect("count fixture closes");
 }
+
+/// A sort among the steps that end a count changes no count, so the windows on
+/// either side of it cut the rows as if they were adjacent.
+#[tokio::test]
+async fn counts_with_sorts_between_their_last_windows_keep_the_rows_their_query_keeps() {
+    // Ages fall as IDs rise, and only the highest IDs are not `late`: the first
+    // six users by age are not the first six by ID.
+    let properties = (0..8_i64)
+        .map(|index| {
+            vec![
+                ("tenant", "a".into()),
+                ("age", (80 - index).into()),
+                ("late", (index < 6).into()),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let db = followed_users(
+        "production-trailing-sort-counts",
+        &properties,
+        [
+            IndexSpec::node_equality("User", "tenant"),
+            IndexSpec::node_range("User", "age"),
+        ],
+    )
+    .await;
+
+    enum Step {
+        Limit(usize),
+        Skip(usize),
+        Range(usize, usize),
+        LimitParam,
+        SkipParam,
+        RangeParam,
+        Sort,
+    }
+    use Step::{Limit, LimitParam, Range, RangeParam, Skip, SkipParam, Sort};
+    let bindings = [("t", PropertyValue::from("a")), ("one", 1_i64.into())]
+        .into_iter()
+        .chain([("three", 3_i64.into())])
+        .fold(
+            context::ParamBindings::default(),
+            |bindings, (name, value)| {
+                bindings.with_value(
+                    ir::NonEmptyString::new(name).expect("parameter name is non-empty"),
+                    value,
+                )
+            },
+        );
+    let kept = || {
+        traversal::g()
+            .n_with_label("User")
+            .where_(Predicate::and(vec![
+                Predicate::eq_param("tenant", "t"),
+                Predicate::gt("age", 0_i64),
+            ]))
+            .limit(6_usize)
+            .where_(Predicate::eq("late", true))
+    };
+    let deduplicated = || {
+        traversal::g()
+            .n_with_label("User")
+            .both_e(Some("FOLLOWS"))
+            .dedup()
+            .other_n()
+            .dedup()
+    };
+    // How many of the four rows, the first six by age that are late, each
+    // ending keeps.
+    for (ending, expected) in [
+        (vec![Limit(3), Sort, Skip(1)], 2),
+        (vec![Skip(1), Sort, Limit(2)], 2),
+        (vec![Skip(1), Sort, Skip(1)], 2),
+        (vec![Range(1, 4), Sort, Range(1, 9)], 2),
+        (vec![Limit(3), Sort, Sort, Skip(1), Sort], 2),
+        (vec![Sort, Skip(1), Sort, Limit(3), Sort, Skip(1)], 2),
+        // Windows no row passes.
+        (vec![Limit(2), Sort, Skip(5)], 0),
+        (vec![Limit(2), Sort, Range(3, 5)], 0),
+        (vec![Limit(0), Sort, Skip(1)], 0),
+        (vec![Skip(1), Sort, Limit(0)], 0),
+        (vec![Skip(usize::MAX), Sort, Skip(1)], 0),
+        // Windows that cut nothing.
+        (vec![Skip(0), Sort, Skip(0)], 4),
+        (vec![Skip(0), Sort, Limit(3), Sort, Skip(0)], 3),
+        (vec![Limit(9), Sort, Range(0, 9)], 4),
+        // Bounds only the request knows.
+        (vec![LimitParam, Sort, SkipParam], 2),
+        (vec![Limit(3), Sort, SkipParam], 2),
+        (vec![LimitParam, Sort, Skip(1)], 2),
+        (vec![RangeParam, Sort, Skip(1), Sort, LimitParam], 1),
+        (vec![Skip(1), Sort, RangeParam, Sort, Limit(1)], 1),
+        (vec![LimitParam, Sort, Skip(3), Sort, SkipParam], 0),
+    ] {
+        for (source, expected) in [(kept(), Some(expected)), (deduplicated(), None)] {
+            let rows = ending.iter().fold(source, |rows, step| match step {
+                Limit(count) => rows.limit(*count),
+                Skip(count) => rows.skip(*count),
+                Range(start, end) => rows.range(*start, *end),
+                LimitParam => rows.limit(Expr::param("three")),
+                SkipParam => rows.skip(Expr::param("one")),
+                RangeParam => rows.range(Expr::param("one"), Expr::param("three")),
+                Sort => rows.order_by("age", traversal::Order::Asc),
+            });
+            let [count, rows] = [rows.clone().count(), rows.id()].map(|query| {
+                batch::read_batch()
+                    .var_as("read", query)
+                    .returning(["read"])
+            });
+            for planned in [context::ParamBindings::default(), bindings.clone()] {
+                let planned = db.planner_context(planned);
+                let [counted, queried] = [&count, &rows].map(|read| {
+                    planning::plan_read_batch(read, &planned)
+                        .unwrap_or_else(|error| panic!("{error}: {read:?}"))
+                });
+                let queried = db
+                    .execute(&queried, bindings.clone())
+                    .await
+                    .expect("rows execute");
+                let Some(ExecutionValue::Scalars(queried)) = queried.last else {
+                    panic!("row IDs are scalars: {:?}", queried.last);
+                };
+                assert!(
+                    expected.is_none_or(|expected| queried.len() == expected),
+                    "{} rows: {rows:?}",
+                    queried.len()
+                );
+                let counted = db
+                    .execute(&counted, bindings.clone())
+                    .await
+                    .expect("count executes");
+                assert_eq!(
+                    counted.last,
+                    Some(ExecutionValue::Count(queried.len())),
+                    "{count:?}"
+                );
+            }
+        }
+    }
+    db.close().await.expect("count fixture closes");
+}
