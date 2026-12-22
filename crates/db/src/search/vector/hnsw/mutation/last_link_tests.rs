@@ -11,7 +11,7 @@ use slatedb::IsolationLevel;
 use super::super::session::VectorBuildSession;
 use super::super::FreshVectorBuildProof;
 use super::*;
-use crate::search::vector::distance::Euclidean;
+use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
 use crate::search::vector::hnsw::randomness;
 use crate::search::vector::storage::VectorRows;
 use crate::search::vector::test_support;
@@ -78,9 +78,15 @@ async fn serial_layer0_rows<D: Distance>(
     rows
 }
 
-/// A component of a random point.
+/// A component of a random point, which ties no distance.
 fn uniform(rng: &mut StdRng) -> f32 {
     rng.random_range(-1.0_f32..1.0)
+}
+
+/// A component of a coarse grid without the origin, which cosine refuses.
+/// Points repeat and distances tie often.
+fn grid(rng: &mut StdRng) -> f32 {
+    f32::from(rng.random_range(-2..=1_i8)) + 0.5
 }
 
 /// Nodes of `rows` without a layer-0 link.
@@ -103,6 +109,47 @@ async fn a_node_a_full_row_drops_keeps_a_link() {
 async fn a_node_every_full_row_refuses_keeps_a_link() {
     let rows = serial_layer0_rows::<Euclidean>(19, 16, 16, 2, uniform).await;
     assert_eq!(unlinked(&rows), [0_usize; 0], "{rows:?}");
+}
+
+/// Runs 24 seeded builds under `D` that vary the degree, the dimension, the
+/// node count, and whether distances tie, and checks every layer-0 row.
+async fn assert_serial_builds_link_every_node<D: Distance>(first_seed: u64) {
+    for seed in first_seed..first_seed + 24 {
+        let m = [2, 2, 3, 4][(seed % 4) as usize];
+        let dimension = [2, 8, 16][(seed % 3) as usize];
+        let count = 28 + (seed as usize % 5) * 12;
+        let component = if seed % 7 < 5 { uniform } else { grid };
+        let rows = serial_layer0_rows::<D>(seed, count, dimension, m, component).await;
+        let label = format!(
+            "{} seed {seed}, {count} nodes, m {m}, {dimension} dimensions",
+            D::SEMANTICS.metric().as_str()
+        );
+        assert_eq!(unlinked(&rows), [0_usize; 0], "{label}: {rows:?}");
+        for (node_id, row) in (0..).zip(&rows) {
+            assert!(row.len() <= m * 2, "{label}: node {node_id} links {row:?}");
+            for &linked in row {
+                assert!(
+                    rows[usize::try_from(linked).unwrap()].contains(&node_id),
+                    "{label}: node {linked} links node {node_id} back"
+                );
+            }
+        }
+    }
+}
+
+/// Whatever the vectors, a serial build ends with every node linked, every
+/// link reciprocated, and every row within its degree.
+///
+/// Only inserts promise this. The relink after a delete leaves links whose
+/// reverse a full row refused, and a delete empties the row of a node whose
+/// one neighbor it removes when that neighbor linked nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn random_serial_builds_leave_no_node_unlinked() {
+    tokio::join!(
+        assert_serial_builds_link_every_node::<Euclidean>(1_000),
+        assert_serial_builds_link_every_node::<Cosine>(2_000),
+        assert_serial_builds_link_every_node::<Manhattan>(3_000),
+    );
 }
 
 /// Rows of one layer by node: an absent node has an empty row.
