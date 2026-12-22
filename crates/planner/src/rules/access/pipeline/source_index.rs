@@ -153,16 +153,43 @@ impl Rewrite<'_> {
         let Some(stream) = required_index_access_filter(filter, self.indexes, self.planner_limits)
             .into_stream(rest)
         else {
-            return self.substring_stream(filter.access(), filter.predicate(), rest);
+            return match rest {
+                [search @ logical::StreamPipelineOp::TextSearch { .. }, tail @ ..] => {
+                    super::search_domain::index_wide_search_after_filter(
+                        filter.access(),
+                        filter.predicate(),
+                        search,
+                    )
+                    .and_then(|access| stream_of(access, tail))
+                }
+                _ => None,
+            }
+            .or_else(|| self.substring_stream(filter.access(), filter.predicate(), rest));
         };
         let logical::AccessStream::Pipeline(pipeline) = &stream else {
             return Some(stream);
         };
-        let [logical::StreamPipelineOp::Filter { predicate }, rest @ ..] = pipeline.ops() else {
-            return Some(stream);
-        };
-        self.substring_stream(pipeline.access(), predicate, rest)
-            .or(Some(stream.clone()))
+        match pipeline.ops() {
+            [logical::StreamPipelineOp::Filter { predicate }, tail @ ..] => match tail {
+                [search @ logical::StreamPipelineOp::TextSearch { .. }, after_search @ ..] => {
+                    super::search_domain::index_wide_search_after_filter(
+                        pipeline.access(),
+                        predicate,
+                        search,
+                    )
+                    .and_then(|access| stream_of(access, after_search))
+                }
+                _ => None,
+            }
+            .or_else(|| self.substring_stream(pipeline.access(), predicate, tail))
+            .or(Some(stream)),
+            [search @ logical::StreamPipelineOp::TextSearch { .. }, tail @ ..] => {
+                super::search_domain::index_wide_search(pipeline.access(), search)
+                    .and_then(|access| stream_of(access, tail))
+                    .or(Some(stream))
+            }
+            _ => Some(stream),
+        }
     }
 
     /// `access` narrowed by the substring filter of `residual`, followed by

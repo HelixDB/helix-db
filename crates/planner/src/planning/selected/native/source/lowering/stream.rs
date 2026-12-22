@@ -103,78 +103,110 @@ impl<'a> NativeSourceAst<'a> {
                 tenant_value,
                 query_vector,
                 k,
-            } => stream::NativeAccessStream::new(access::NativeAccessPath::node_plan(
-                planning::search::node_vector_search(
-                    &ctx.indexes,
-                    label,
-                    property,
-                    tenant_value,
-                    query_vector,
-                    k,
-                )?
-                .plan,
-            )),
+            } => {
+                let tenant_value =
+                    parameter_specialization::search_tenant_value(ctx, tenant_value)?;
+                stream::NativeAccessStream::new(access::NativeAccessPath::node_plan(
+                    planning::search::node_vector_search(
+                        &ctx.indexes,
+                        label,
+                        property,
+                        tenant_value.as_ref(),
+                        query_vector,
+                        k,
+                    )?
+                    .plan,
+                ))
+            }
             Self::NodeTextSearch {
                 label,
                 property,
                 tenant_value,
                 query_text,
                 k,
-            } => stream::NativeAccessStream::new(access::NativeAccessPath::node_plan(
-                planning::search::node_text_search(
-                    &ctx.indexes,
-                    label,
-                    property,
-                    tenant_value,
-                    query_text,
-                    k,
-                )?
-                .plan,
-            )),
+            } => {
+                let tenant_value =
+                    parameter_specialization::search_tenant_value(ctx, tenant_value)?;
+                stream::NativeAccessStream::new(access::NativeAccessPath::node_plan(
+                    planning::search::node_text_search(
+                        &ctx.indexes,
+                        label,
+                        property,
+                        tenant_value.as_ref(),
+                        query_text,
+                        k,
+                    )?
+                    .plan,
+                ))
+            }
             Self::EdgeVectorSearch {
                 label,
                 property,
                 tenant_value,
                 query_vector,
                 k,
-            } => stream::NativeAccessStream::new(access::NativeAccessPath::edge_plan(
-                planning::search::edge_vector_search(
-                    &ctx.indexes,
-                    label,
-                    property,
-                    tenant_value,
-                    query_vector,
-                    k,
-                )?
-                .plan,
-            )),
+            } => {
+                let tenant_value =
+                    parameter_specialization::search_tenant_value(ctx, tenant_value)?;
+                stream::NativeAccessStream::new(access::NativeAccessPath::edge_plan(
+                    planning::search::edge_vector_search(
+                        &ctx.indexes,
+                        label,
+                        property,
+                        tenant_value.as_ref(),
+                        query_vector,
+                        k,
+                    )?
+                    .plan,
+                ))
+            }
             Self::EdgeTextSearch {
                 label,
                 property,
                 tenant_value,
                 query_text,
                 k,
-            } => stream::NativeAccessStream::new(access::NativeAccessPath::edge_plan(
-                planning::search::edge_text_search(
-                    &ctx.indexes,
-                    label,
-                    property,
-                    tenant_value,
-                    query_text,
-                    k,
-                )?
-                .plan,
-            )),
-            Self::NodeHybridSearch(step) => stream::NativeAccessStream::new(
-                access::NativeAccessPath::node_plan(ir::NodeAccessPlan::HybridSearch {
-                    plan: Box::new(planning::search::node_hybrid_search(&ctx.indexes, step)?),
-                }),
-            ),
-            Self::EdgeHybridSearch(step) => stream::NativeAccessStream::new(
-                access::NativeAccessPath::edge_plan(ir::EdgeAccessPlan::HybridSearch {
-                    plan: Box::new(planning::search::edge_hybrid_search(&ctx.indexes, step)?),
-                }),
-            ),
+            } => {
+                let tenant_value =
+                    parameter_specialization::search_tenant_value(ctx, tenant_value)?;
+                stream::NativeAccessStream::new(access::NativeAccessPath::edge_plan(
+                    planning::search::edge_text_search(
+                        &ctx.indexes,
+                        label,
+                        property,
+                        tenant_value.as_ref(),
+                        query_text,
+                        k,
+                    )?
+                    .plan,
+                ))
+            }
+            Self::NodeHybridSearch(step) => {
+                let tenant_value =
+                    parameter_specialization::search_tenant_value(ctx, step.tenant_value)?;
+                let step = planning::search::HybridSearchAst {
+                    tenant_value: tenant_value.as_ref(),
+                    ..step
+                };
+                stream::NativeAccessStream::new(access::NativeAccessPath::node_plan(
+                    ir::NodeAccessPlan::HybridSearch {
+                        plan: Box::new(planning::search::node_hybrid_search(&ctx.indexes, step)?),
+                    },
+                ))
+            }
+            Self::EdgeHybridSearch(step) => {
+                let tenant_value =
+                    parameter_specialization::search_tenant_value(ctx, step.tenant_value)?;
+                let step = planning::search::HybridSearchAst {
+                    tenant_value: tenant_value.as_ref(),
+                    ..step
+                };
+                stream::NativeAccessStream::new(access::NativeAccessPath::edge_plan(
+                    ir::EdgeAccessPlan::HybridSearch {
+                        plan: Box::new(planning::search::edge_hybrid_search(&ctx.indexes, step)?),
+                    },
+                ))
+            }
         })
     }
 }

@@ -271,6 +271,249 @@ async fn a_tenant_parameter_searches_the_bound_tenant() {
     }
 }
 
+async fn plan_with_params(
+    db: &HelixDB,
+    read: &batch::ReadBatch,
+    params: context::ParamBindings,
+) -> exec::ExecutablePlan {
+    let prepared = db
+        .planner_context_scoped_prepared(
+            params,
+            crate::encoding::keys::scope::DataScope::LegacyUnscoped,
+        )
+        .await
+        .unwrap();
+    helix_planner::planning::plan_read_batch(read, prepared.context()).unwrap()
+}
+
+async fn run_planned(
+    db: &HelixDB,
+    plan: &exec::ExecutablePlan,
+    params: context::ParamBindings,
+) -> (
+    crate::error::Result<ExecutionValue>,
+    super::super::super::pull::metrics::WorkSnapshot,
+) {
+    let mut ctx = super::super::super::ExecutionContext::new(db, params);
+    ctx.enable_request_read_view().await.unwrap();
+    let ran = ctx
+        .execute_steps(
+            plan.steps(),
+            plan.execution_order(),
+            plan.root(),
+            plan.execution_program(),
+        )
+        .await
+        .map(|()| {
+            ctx.variables
+                .get(&test_support::name("hits"))
+                .cloned()
+                .expect("the read binds its hits")
+        });
+    (ran, ctx.pull_work.snapshot())
+}
+
+#[tokio::test]
+async fn bound_tenant_parameter_plans_as_index_wide_search_with_full_isolation() {
+    for (suffix, with_eq_index) in [("with-eq", true), ("without-eq", false)] {
+        let mut cfg =
+            test_support::in_memory_config(&format!("scoped-search-domain-bound-param-{suffix}"))
+                .with_tenant_text_index("TDoc", "body", "tenant");
+        if with_eq_index {
+            cfg = cfg
+                .with_equality_index("TDoc", "tenant")
+                .with_edge_equality_index("TCITES", "tenant");
+        }
+        let db = test_support::open_db_with_config(cfg).await;
+        db.install_index_for_tests(index(
+            config::TextIndexDefinition::new_edge("TCITES", "body")
+                .unwrap()
+                .with_tenant_property("tenant")
+                .unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        let write_nodes = (0..24_i64).fold(batch::write_batch(), |write, rank| {
+            let tenant = if rank % 2 == 0 { "t0" } else { "t1" };
+            let body = if rank % 4 == 0 { "alpha beta" } else { "alpha" };
+            write.var_as(
+                &format!("n{rank}"),
+                traversal::g().add_n(
+                    "TDoc",
+                    vec![
+                        ("body", value::PropertyInput::from(body)),
+                        ("tenant", value::PropertyInput::from(tenant)),
+                    ],
+                ),
+            )
+        });
+        let created = db
+            .query(query::QueryRequest::write(
+                write_nodes.returning(["n0", "n1"]),
+            ))
+            .await
+            .unwrap();
+        let from = created["n0"][0]["$id"].as_u64().unwrap();
+        let to = created["n1"][0]["$id"].as_u64().unwrap();
+        let _edges = add_edges(&db, from, to, &["t0", "t0", "t1", "t1"]).await;
+
+        let node_scoped = read(
+            traversal::g()
+                .n_with_label_where(
+                    "TDoc",
+                    expr::Predicate::eq("tenant", expr::Expr::param("tenant")),
+                )
+                .text_search_with(
+                    "TDoc",
+                    "body",
+                    "alpha".to_string(),
+                    50usize,
+                    Some(value::PropertyInput::param("tenant")),
+                ),
+        );
+        let edge_scoped = read(
+            traversal::g()
+                .e_with_label_where(
+                    "TCITES",
+                    expr::Predicate::eq("tenant", expr::Expr::param("tenant")),
+                )
+                .text_search_with(
+                    "TCITES",
+                    "body",
+                    "alpha".to_string(),
+                    50usize,
+                    Some(value::PropertyInput::param("tenant")),
+                ),
+        );
+
+        for tenant in ["t0", "t1", "t9"] {
+            let params = context::ParamBindings::default().with_query_value(
+                test_support::name("tenant"),
+                query::QueryValue::String(tenant.to_owned()),
+            );
+
+            let node_plan = plan_with_params(&db, &node_scoped, params.clone()).await;
+            assert!(
+                matches!(
+                    node_plan.steps(),
+                    [step] if matches!(
+                        &step.op,
+                        exec::ExecOp::Access { plan } if matches!(
+                            plan.as_ref(),
+                            exec::ExecAccessPlan::Node(exec::ExecNodeAccessPlan::TextSearch { .. })
+                        )
+                    )
+                ),
+                "{suffix} {tenant}: {:#?}",
+                node_plan.steps()
+            );
+            let (scoped_rows, scoped_work) = run_planned(&db, &node_plan, params.clone()).await;
+            let (direct_rows, direct_work) = run(
+                &db,
+                &read(direct_tenant_text(tenant)),
+                context::ParamBindings::default(),
+            )
+            .await;
+            assert_eq!(
+                scoped_rows.unwrap(),
+                direct_rows.unwrap(),
+                "{suffix} {tenant}"
+            );
+            assert_eq!(scoped_work.source_visits, 0, "{suffix} {tenant}");
+            assert_eq!(scoped_work, direct_work, "{suffix} {tenant}");
+
+            let edge_plan = plan_with_params(&db, &edge_scoped, params.clone()).await;
+            assert!(
+                matches!(
+                    edge_plan.steps(),
+                    [step] if matches!(
+                        &step.op,
+                        exec::ExecOp::Access { plan } if matches!(
+                            plan.as_ref(),
+                            exec::ExecAccessPlan::Edge(exec::ExecEdgeAccessPlan::TextSearch { .. })
+                        )
+                    )
+                ),
+                "{suffix} edge {tenant}: {:#?}",
+                edge_plan.steps()
+            );
+            let (edge_scoped_rows, edge_work) = run_planned(&db, &edge_plan, params).await;
+            let edge_direct = read(traversal::g().text_search_edges(
+                "TCITES",
+                "body",
+                "alpha",
+                50,
+                Some(value::PropertyValue::from(tenant)),
+            ));
+            let (edge_direct_rows, _) =
+                run(&db, &edge_direct, context::ParamBindings::default()).await;
+            assert_eq!(
+                edge_scoped_rows.unwrap(),
+                edge_direct_rows.unwrap(),
+                "{suffix} edge {tenant}"
+            );
+            assert_eq!(edge_work.source_visits, 0, "{suffix} edge {tenant}");
+
+            let public_scoped = db
+                .query(
+                    query::QueryRequest::read(node_scoped.clone()).with_parameter_value(
+                        "tenant",
+                        query::QueryValue::String(tenant.to_owned()),
+                    ),
+                )
+                .await
+                .unwrap();
+            let public_direct = db
+                .query(query::QueryRequest::read(read(direct_tenant_text(tenant))))
+                .await
+                .unwrap();
+            assert_eq!(public_scoped, public_direct, "{suffix} public {tenant}");
+        }
+
+        let mismatched = read(
+            traversal::g()
+                .n_with_label_where(
+                    "TDoc",
+                    expr::Predicate::eq("tenant", expr::Expr::param("filter_tenant")),
+                )
+                .text_search_with(
+                    "TDoc",
+                    "body",
+                    "alpha".to_string(),
+                    50usize,
+                    Some(value::PropertyInput::param("search_tenant")),
+                ),
+        );
+        let mismatched_res = db
+            .query(
+                query::QueryRequest::read(mismatched)
+                    .with_parameter_value(
+                        "filter_tenant",
+                        query::QueryValue::String("t1".to_owned()),
+                    )
+                    .with_parameter_value(
+                        "search_tenant",
+                        query::QueryValue::String("t0".to_owned()),
+                    ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mismatched_res["hits"], serde_json::json!([]), "{suffix}");
+
+        let null_res = db
+            .query(
+                query::QueryRequest::read(node_scoped.clone())
+                    .with_parameter_value("tenant", query::QueryValue::Null),
+            )
+            .await
+            .unwrap();
+        assert_eq!(null_res["hits"], serde_json::json!([]), "{suffix} null");
+
+        db.close().await.unwrap();
+    }
+}
+
 /// An empty label and deleted nodes give the direct search's answer.
 #[tokio::test]
 async fn empty_labels_and_deleted_nodes_match_the_direct_search() {

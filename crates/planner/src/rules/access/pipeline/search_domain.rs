@@ -13,15 +13,16 @@
 //!
 //! - a full scan of the search's element kind;
 //! - a label scan of the index's label;
-//! - an equality lookup on the index's label and tenant property, for a
-//!   search scoped to the same tenant value. The lookup returns every element
-//!   whose tenant property equals the value, and the partition holds the
-//!   elements whose tenant property is that exact value, so the lookup
-//!   contains the partition. Both must be the same string, integer, boolean
-//!   or datetime literal: float equality can differ from the partition's
-//!   exact value (`0.0` and `-0.0`, NaN), and null has no partition. A
-//!   parameter is never proven: bound to NaN, its lookup is empty while its
-//!   partition need not be.
+//! - an equality lookup (or leading equality filter over a covering scan) on
+//!   the index's label and tenant property, for a search scoped to the same
+//!   tenant value. The lookup or filter returns every element whose tenant
+//!   property equals the value, and the partition holds the elements whose
+//!   tenant property is that exact value, so it contains the partition. Both
+//!   must resolve to the same string, integer, boolean or datetime literal
+//!   (including request parameters specialized to one of those literals): float
+//!   equality can differ from the partition's exact value (`0.0` and `-0.0`,
+//!   NaN), and null has no partition. An unbound parameter is never proven:
+//!   bound to NaN, its lookup is empty while its partition need not be.
 //!
 //! A scan covers the partition only when the search reads one: a
 //! tenant-scoped index searched without a tenant value keeps its restricted
@@ -119,6 +120,137 @@ pub(super) fn index_wide_search(
     }
 }
 
+/// The index-wide text search equal to filtering `access` by `predicate` and
+/// then running `op`, or `None` when `op` is not a text search or the filtered
+/// source might not cover the searched partition.
+pub(super) fn index_wide_search_after_filter(
+    access: &logical::AccessPath,
+    predicate: &ir::PredicatePlan,
+    op: &logical::StreamPipelineOp,
+) -> Option<logical::AccessPath> {
+    match (access, op) {
+        (logical::AccessPath::Node(path), logical::StreamPipelineOp::TextSearch { plan }) => {
+            let ir::RestrictedTextSearchPlan::Nodes {
+                key,
+                index,
+                query_text,
+                k,
+            } = plan.as_ref()
+            else {
+                return None;
+            };
+            if !node_scan_covers_label(path.source().as_ref(), &key.label)
+                || !filter_covers_tenant(predicate.predicate(), &index.tenant)
+            {
+                return None;
+            }
+            ir::NodeAccessSourcePlan::new(ir::NodeAccessPlan::TextSearch {
+                key: key.clone(),
+                index: index.clone(),
+                query_text: query_text.clone(),
+                k: k.clone(),
+            })
+            .map(|source| logical::AccessPath::Node(logical::NodeAccessPath::new(source)))
+        }
+        (logical::AccessPath::Edge(path), logical::StreamPipelineOp::TextSearch { plan }) => {
+            let ir::RestrictedTextSearchPlan::Edges {
+                key,
+                index,
+                query_text,
+                k,
+            } = plan.as_ref()
+            else {
+                return None;
+            };
+            if !edge_scan_covers_label(path.source().as_ref(), &key.label)
+                || !filter_covers_tenant(predicate.predicate(), &index.tenant)
+            {
+                return None;
+            }
+            ir::EdgeAccessSourcePlan::new(ir::EdgeAccessPlan::TextSearch {
+                key: key.clone(),
+                index: index.clone(),
+                query_text: query_text.clone(),
+                k: k.clone(),
+            })
+            .map(|source| logical::AccessPath::Edge(logical::EdgeAccessPath::new(source)))
+        }
+        _ => None,
+    }
+}
+
+fn node_scan_covers_label(source: &ir::NodeAccessPlan, label: &ir::NonEmptyString) -> bool {
+    match source {
+        ir::NodeAccessPlan::AllScan => true,
+        ir::NodeAccessPlan::LabelScan { label: scanned } => scanned == label,
+        _ => false,
+    }
+}
+
+fn edge_scan_covers_label(source: &ir::EdgeAccessPlan, label: &ir::NonEmptyString) -> bool {
+    match source {
+        ir::EdgeAccessPlan::AllScan => true,
+        ir::EdgeAccessPlan::LabelScan { label: scanned } => scanned == label,
+        _ => false,
+    }
+}
+
+fn filter_covers_tenant(
+    predicate: &helix_ast::expr::Predicate,
+    tenant: &ir::SearchTenantPlan,
+) -> bool {
+    let ir::SearchTenantPlan::ScopedValue {
+        property,
+        value: tenant_value,
+    } = tenant
+    else {
+        return false;
+    };
+    let ir::PropertyInputPlan::Value(tenant_value) = tenant_value.value() else {
+        return false;
+    };
+    if !is_exact_partition_literal(tenant_value) {
+        return false;
+    }
+    let Some((filtered_property, filtered_value)) = sole_equality_literal(predicate) else {
+        return false;
+    };
+    filtered_property == property.as_ref() && filtered_value == tenant_value
+}
+
+fn sole_equality_literal(
+    predicate: &helix_ast::expr::Predicate,
+) -> Option<(&str, &helix_ast::value::PropertyValue)> {
+    use helix_ast::expr::{CompareOp, Expr, Predicate};
+    match predicate {
+        Predicate::And { predicates } => match predicates.as_slice() {
+            [single] => sole_equality_literal(single),
+            _ => None,
+        },
+        Predicate::Eq { left, right }
+        | Predicate::Compare {
+            left,
+            op: CompareOp::Eq,
+            right,
+        } => match (left, right) {
+            (Expr::Property(property), Expr::Constant(value))
+            | (Expr::Constant(value), Expr::Property(property)) => Some((property.as_str(), value)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_exact_partition_literal(value: &helix_ast::value::PropertyValue) -> bool {
+    matches!(
+        value,
+        helix_ast::value::PropertyValue::String(_)
+            | helix_ast::value::PropertyValue::I64(_)
+            | helix_ast::value::PropertyValue::Bool(_)
+            | helix_ast::value::PropertyValue::DateTime(_)
+    )
+}
+
 /// Whether `source` emits every node of `label` in the searched partition.
 fn node_source_covers(
     source: &ir::NodeAccessPlan,
@@ -189,13 +321,7 @@ fn lookup_covers_tenant(
     else {
         return false;
     };
-    matches!(
-        tenant_value,
-        helix_ast::value::PropertyValue::String(_)
-            | helix_ast::value::PropertyValue::I64(_)
-            | helix_ast::value::PropertyValue::Bool(_)
-            | helix_ast::value::PropertyValue::DateTime(_)
-    ) && literal.as_property_value() == tenant_value
+    is_exact_partition_literal(tenant_value) && literal.as_property_value() == tenant_value
 }
 
 #[cfg(test)]
