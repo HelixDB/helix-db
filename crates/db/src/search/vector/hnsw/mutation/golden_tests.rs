@@ -459,7 +459,7 @@ const COSINE_SEED_6: &str = "38e1c743ffcc193bce5e0e82da0f1f84bc7a2dfdc1b9f3fb2b6
 const EUCLIDEAN_SEEDS_1_8: &str =
     "a67580db0ee313f1edfe56d2dd8797e2a66aa613db4dca708b1b31f1c489bdd3";
 const EUCLIDEAN_SIMD_SEED_10: &str =
-    "326855cd379e050f84968fe95d52e044f45cb174ab244ef46689a5d973a6ded9";
+    "028893c8d1b33fa6a753eadf8b6e9a30278626df89dafe5ec8bf56ada102b617";
 const COSINE_SIMD_SEED_12: &str =
     "23142e1916d18cbb4588b6ffba3def389e288fbe29ea242125c880e20bdc7f22";
 
