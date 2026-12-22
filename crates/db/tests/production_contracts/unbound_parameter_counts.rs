@@ -728,6 +728,24 @@ async fn counts_after_first_rows_keep_the_rows_their_query_keeps() {
             read(labelled().limit(2_usize).where_(late()).id()),
             Some(kept),
         ));
+        // A sort of the remaining rows makes reading the labels apart cost more
+        // than one scan in ID order, so the skip drops the first six users
+        // whichever label is listed first. Without the sort the plan would read
+        // the listed label first, and count three rows where teams lead.
+        let sorted = || {
+            labelled()
+                .skip(6_usize)
+                .where_(late())
+                .order_by("age", traversal::Order::Asc)
+        };
+        first_rows.extend([
+            (read(sorted().count()), read(sorted().id()), Some(5)),
+            (
+                read(sorted().skip(1_usize).count()),
+                read(sorted().skip(1_usize).id()),
+                Some(4),
+            ),
+        ]);
         whole.push(read(labelled().count()));
     }
 
