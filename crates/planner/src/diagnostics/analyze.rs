@@ -1021,10 +1021,63 @@ impl<'s> StepLineages<'s> {
                 })
             })
             .collect();
-        let access_sites = by_position
+        let mut access_sites: Vec<Vec<access::AccessSite>> = by_position
             .iter()
             .map(|step| access::from_exec_op(&step.op))
             .collect();
+        let mut consumer_counts = vec![0usize; by_position.len()];
+        by_position
+            .iter()
+            .flat_map(|step| step.dependencies.iter())
+            .filter_map(|dependency| positions.position(*dependency))
+            .for_each(|position| {
+                consumer_counts[position] = consumer_counts[position].saturating_add(1);
+            });
+        for (position, step) in by_position.iter().enumerate() {
+            let exec::ExecOp::Merge {
+                mode: exec::ExecMergeMode::Concat,
+            } = &step.op
+            else {
+                continue;
+            };
+            if step.dependencies.is_empty() {
+                continue;
+            }
+            let mut dep_positions = Vec::with_capacity(step.dependencies.len());
+            let mut element = None;
+            let mut all_exclusive_multi_gets = true;
+            for dependency in &step.dependencies {
+                let Some(dep_position) = positions.position(*dependency) else {
+                    all_exclusive_multi_gets = false;
+                    break;
+                };
+                if consumer_counts[dep_position] != 1 {
+                    all_exclusive_multi_gets = false;
+                    break;
+                }
+                let exec::ExecOp::KvRead(exec::KvReadPlan::MultiGet(batch)) =
+                    &by_position[dep_position].op
+                else {
+                    all_exclusive_multi_gets = false;
+                    break;
+                };
+                let dep_element = element_for_keyspace(batch.keyspace());
+                if let Some(expected) = element
+                    && expected != dep_element
+                {
+                    all_exclusive_multi_gets = false;
+                    break;
+                }
+                element = Some(dep_element);
+                dep_positions.push(dep_position);
+            }
+            if all_exclusive_multi_gets && let Some(element) = element {
+                dep_positions
+                    .into_iter()
+                    .for_each(|dep_position| access_sites[dep_position].clear());
+                access_sites[position] = vec![access::point_lookup(element, true)];
+            }
+        }
         Self {
             positions,
             memo: vec![None; steps.len()],
@@ -1098,12 +1151,46 @@ impl<'s> StepLineages<'s> {
                     .map(|dependency| self.resolve(*dependency))
                     .collect(),
             ),
+            exec::ExecOp::Merge {
+                mode: exec::ExecMergeMode::Concat,
+            } => {
+                if !self.access_sites[position].is_empty() {
+                    Some(AccessLineage {
+                        scope: AccessLineageScope::Unscoped,
+                        unbounded_sources: BTreeSet::new(),
+                        access_sources: BTreeSet::from([step.id]),
+                    })
+                } else {
+                    combine_lineages(
+                        step.dependencies
+                            .iter()
+                            .map(|dependency| self.resolve(*dependency))
+                            .collect(),
+                    )
+                }
+            }
+            exec::ExecOp::HybridSearch { .. } => {
+                let input = match step.dependencies.as_slice() {
+                    [dependency] => self.resolve(*dependency),
+                    _ => None,
+                };
+                Some(match input {
+                    Some(mut lineage) => {
+                        lineage.access_sources = BTreeSet::from([step.id]);
+                        lineage
+                    }
+                    None => AccessLineage {
+                        scope: AccessLineageScope::Unscoped,
+                        unbounded_sources: BTreeSet::new(),
+                        access_sources: BTreeSet::from([step.id]),
+                    },
+                })
+            }
             exec::ExecOp::Filter { .. }
             | exec::ExecOp::IndexMembership { .. }
             | exec::ExecOp::Grep { .. }
             | exec::ExecOp::VectorSearch { .. }
             | exec::ExecOp::TextSearch { .. }
-            | exec::ExecOp::HybridSearch { .. }
             | exec::ExecOp::Limit { .. }
             | exec::ExecOp::Skip { .. }
             | exec::ExecOp::Range { .. }
@@ -1127,9 +1214,6 @@ impl<'s> StepLineages<'s> {
             | exec::ExecOp::ShortestPath { .. }
             | exec::ExecOp::Mutation { .. }
             | exec::ExecOp::IndexDdl { .. }
-            | exec::ExecOp::Merge {
-                mode: exec::ExecMergeMode::Concat,
-            }
             | exec::ExecOp::ForEach { .. } => None,
         }
     }

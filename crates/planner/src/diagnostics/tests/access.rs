@@ -1,10 +1,11 @@
 use super::support::{name, plan, plan_batch};
-use crate::{catalog, context, diagnostics};
+use crate::{catalog, context, diagnostics, properties};
 use helix_ast::batch::read_batch;
 use helix_ast::expr::Predicate;
+use helix_ast::hybrid::{HybridTextArm, HybridVectorArm, RrfK};
 use helix_ast::query::QueryValue;
 use helix_ast::traversal::g;
-use helix_ast::value::PropertyValue;
+use helix_ast::value::{PropertyInput, PropertyValue};
 
 fn ctx_with_indexes(indexes: catalog::IndexCatalogSnapshot) -> context::PlannerContext {
     context::PlannerContext {
@@ -368,4 +369,396 @@ fn count_union_with_branch_local_filter_keeps_branch_sites_separate() {
     }
     assert_eq!(by_property.get("p0"), Some(&vec!["keep = ?".to_owned()]));
     assert_eq!(by_property.get("p1"), Some(&Vec::new()));
+}
+
+fn hybrid_search_indexes() -> catalog::IndexCatalogSnapshot {
+    catalog::IndexCatalogSnapshot::default()
+        .with_vector(
+            catalog::SearchIndexKey::try_new(catalog::ElementKind::Node, "Doc", "embedding")
+                .unwrap(),
+            catalog::SearchIndexScope::Unscoped,
+        )
+        .with_text(
+            catalog::SearchIndexKey::try_new(catalog::ElementKind::Node, "Doc", "body").unwrap(),
+            catalog::SearchIndexScope::Unscoped,
+        )
+        .with_vector(
+            catalog::SearchIndexKey::try_new(catalog::ElementKind::Edge, "MENTIONS", "embedding")
+                .unwrap(),
+            catalog::SearchIndexScope::Unscoped,
+        )
+        .with_text(
+            catalog::SearchIndexKey::try_new(catalog::ElementKind::Edge, "MENTIONS", "body")
+                .unwrap(),
+            catalog::SearchIndexScope::Unscoped,
+        )
+        .with_vector(
+            catalog::SearchIndexKey::try_new(catalog::ElementKind::Node, "OrgDoc", "embedding")
+                .unwrap(),
+            catalog::SearchIndexScope::try_new(Some("org")).unwrap(),
+        )
+        .with_text(
+            catalog::SearchIndexKey::try_new(catalog::ElementKind::Node, "OrgDoc", "body").unwrap(),
+            catalog::SearchIndexScope::try_new(Some("org")).unwrap(),
+        )
+        .with_node_eq(catalog::ScopedPropertyKey::try_new("Doc", "category").unwrap())
+}
+
+#[test]
+fn hybrid_search_sources_report_both_indexes_residuals_and_redaction() {
+    let ctx = ctx_with_indexes(hybrid_search_indexes());
+    let vector_arm = HybridVectorArm::new("embedding", vec![91_827.125_f32, 72_611.5], 8);
+    let text_arm = HybridTextArm::new("body", "secret-hybrid-query-token", 8);
+
+    let node_plan = plan(
+        g().hybrid_search_nodes(
+            "Doc",
+            vector_arm.clone(),
+            text_arm.clone(),
+            5usize,
+            RrfK::DEFAULT,
+            None,
+        )
+        .where_(Predicate::gt("$rrf_score", 0.01)),
+        &ctx,
+    );
+    assert_eq!(
+        node_plan.diagnostics().accesses,
+        vec![diagnostics::AccessDiagnostic {
+            element: catalog::ElementKind::Node,
+            label: Some(name("Doc")),
+            strategy: diagnostics::AccessStrategy::HybridSearch,
+            bounded: false,
+            indexes: vec![
+                diagnostics::SelectedIndex::Vector {
+                    property: name("embedding"),
+                },
+                diagnostics::SelectedIndex::Text {
+                    property: name("body"),
+                },
+            ],
+            residual_predicates: vec!["$rrf_score > ?".to_owned()],
+            residual_properties: diagnostics::PredicatePropertySet::new([name("$rrf_score")]),
+        }]
+    );
+    assert!(node_plan.diagnostics().accesses[0].uses_index());
+
+    let edge_plan = plan(
+        g().hybrid_search_edges(
+            "MENTIONS",
+            vector_arm.clone(),
+            text_arm.clone(),
+            5usize,
+            RrfK::DEFAULT,
+            None,
+        )
+        .count(),
+        &ctx,
+    );
+    assert_eq!(
+        edge_plan.diagnostics().accesses,
+        vec![diagnostics::AccessDiagnostic {
+            element: catalog::ElementKind::Edge,
+            label: Some(name("MENTIONS")),
+            strategy: diagnostics::AccessStrategy::HybridSearch,
+            bounded: false,
+            indexes: vec![
+                diagnostics::SelectedIndex::Vector {
+                    property: name("embedding"),
+                },
+                diagnostics::SelectedIndex::Text {
+                    property: name("body"),
+                },
+            ],
+            residual_predicates: Vec::new(),
+            residual_properties: diagnostics::PredicatePropertySet::default(),
+        }]
+    );
+
+    let scoped_plan = plan(
+        g().hybrid_search_nodes(
+            "OrgDoc",
+            vector_arm,
+            text_arm,
+            5usize,
+            RrfK::DEFAULT,
+            Some(PropertyInput::from("secret-tenant-acme")),
+        ),
+        &ctx,
+    );
+    let encoded = serde_json::to_string(scoped_plan.diagnostics()).unwrap();
+    for secret in [
+        "secret-hybrid-query-token",
+        "secret-tenant-acme",
+        "91827.125",
+        "72611.5",
+    ] {
+        assert!(!encoded.contains(secret), "leaked `{secret}`: {encoded}");
+    }
+    assert_eq!(
+        scoped_plan.diagnostics().accesses[0].strategy,
+        diagnostics::AccessStrategy::HybridSearch
+    );
+}
+
+#[test]
+fn restricted_hybrid_search_reports_prefilter_and_post_search_residuals_separately() {
+    let ctx = ctx_with_indexes(hybrid_search_indexes());
+    let vector_arm = HybridVectorArm::new("embedding", vec![1.0_f32, 0.0], 6);
+    let text_arm = HybridTextArm::new("body", "graph", 6);
+
+    let prefiltered_nodes = plan(
+        g().n_with_label("Doc")
+            .has("category", "tech")
+            .has("lang", "en")
+            .hybrid_search(
+                "Doc",
+                vector_arm.clone(),
+                text_arm.clone(),
+                4usize,
+                RrfK::DEFAULT,
+                None,
+            )
+            .where_(Predicate::gt("$rrf_score", 0.02)),
+        &ctx,
+    );
+    assert_eq!(
+        prefiltered_nodes.diagnostics().accesses,
+        vec![
+            diagnostics::AccessDiagnostic {
+                element: catalog::ElementKind::Node,
+                label: Some(name("Doc")),
+                strategy: diagnostics::AccessStrategy::EqualityIndex,
+                bounded: false,
+                indexes: vec![diagnostics::SelectedIndex::Equality {
+                    property: name("category"),
+                    unique: false,
+                }],
+                residual_predicates: vec!["lang = ?".to_owned()],
+                residual_properties: diagnostics::PredicatePropertySet::new([name("lang")]),
+            },
+            diagnostics::AccessDiagnostic {
+                element: catalog::ElementKind::Node,
+                label: Some(name("Doc")),
+                strategy: diagnostics::AccessStrategy::RestrictedHybridSearch,
+                bounded: false,
+                indexes: vec![
+                    diagnostics::SelectedIndex::Vector {
+                        property: name("embedding"),
+                    },
+                    diagnostics::SelectedIndex::Text {
+                        property: name("body"),
+                    },
+                ],
+                residual_predicates: vec!["$rrf_score > ?".to_owned()],
+                residual_properties: diagnostics::PredicatePropertySet::new([name("$rrf_score")]),
+            },
+        ]
+    );
+    assert!(prefiltered_nodes.diagnostics().accesses[1].uses_index());
+
+    let prefiltered_edges = plan(
+        g().e_with_label("MENTIONS")
+            .hybrid_search(
+                "MENTIONS",
+                vector_arm.clone(),
+                text_arm.clone(),
+                4usize,
+                RrfK::DEFAULT,
+                None,
+            )
+            .where_(Predicate::gte("weight", 2_i64)),
+        &ctx,
+    );
+    assert_eq!(
+        prefiltered_edges.diagnostics().accesses,
+        vec![
+            diagnostics::AccessDiagnostic {
+                element: catalog::ElementKind::Edge,
+                label: Some(name("MENTIONS")),
+                strategy: diagnostics::AccessStrategy::LabelScan,
+                bounded: false,
+                indexes: Vec::new(),
+                residual_predicates: Vec::new(),
+                residual_properties: diagnostics::PredicatePropertySet::default(),
+            },
+            diagnostics::AccessDiagnostic {
+                element: catalog::ElementKind::Edge,
+                label: Some(name("MENTIONS")),
+                strategy: diagnostics::AccessStrategy::RestrictedHybridSearch,
+                bounded: false,
+                indexes: vec![
+                    diagnostics::SelectedIndex::Vector {
+                        property: name("embedding"),
+                    },
+                    diagnostics::SelectedIndex::Text {
+                        property: name("body"),
+                    },
+                ],
+                residual_predicates: vec!["weight >= ?".to_owned()],
+                residual_properties: diagnostics::PredicatePropertySet::new([name("weight")]),
+            },
+        ]
+    );
+
+    let after_expand = plan(
+        g().n_with_label("Group")
+            .out(Some("HAS_DOC"))
+            .hybrid_search("Doc", vector_arm, text_arm, 4usize, RrfK::DEFAULT, None)
+            .where_(Predicate::eq("published", true)),
+        &ctx,
+    );
+    assert_eq!(
+        after_expand.diagnostics().accesses,
+        vec![
+            diagnostics::AccessDiagnostic {
+                element: catalog::ElementKind::Node,
+                label: Some(name("Group")),
+                strategy: diagnostics::AccessStrategy::LabelScan,
+                bounded: false,
+                indexes: Vec::new(),
+                residual_predicates: Vec::new(),
+                residual_properties: diagnostics::PredicatePropertySet::default(),
+            },
+            diagnostics::AccessDiagnostic {
+                element: catalog::ElementKind::Node,
+                label: Some(name("Doc")),
+                strategy: diagnostics::AccessStrategy::RestrictedHybridSearch,
+                bounded: false,
+                indexes: vec![
+                    diagnostics::SelectedIndex::Vector {
+                        property: name("embedding"),
+                    },
+                    diagnostics::SelectedIndex::Text {
+                        property: name("body"),
+                    },
+                ],
+                residual_predicates: vec!["published = ?".to_owned()],
+                residual_properties: diagnostics::PredicatePropertySet::new([name("published")]),
+            },
+        ]
+    );
+}
+
+#[test]
+fn point_id_filters_report_point_lookup_including_multi_batch_concat_and_counts() {
+    let mut ctx = context::PlannerContext {
+        params: context::ParamBindings::default()
+            .with_value(name("secret_id_param"), PropertyValue::I64(42))
+            .with_value(
+                name("secret_ids_param"),
+                PropertyValue::I64Array(vec![7, 5, 9]),
+            )
+            .into(),
+        ..context::PlannerContext::default()
+    };
+    ctx.storage.close_key_multi_get_batch = properties::PositiveUsize::at_least_one(16);
+
+    let single_unlabeled = plan(
+        g().n_where(Predicate::eq_param("$id", "secret_id_param")),
+        &ctx,
+    );
+    assert_eq!(
+        single_unlabeled.diagnostics().accesses,
+        vec![diagnostics::AccessDiagnostic {
+            element: catalog::ElementKind::Node,
+            label: None,
+            strategy: diagnostics::AccessStrategy::PointLookup,
+            bounded: true,
+            indexes: Vec::new(),
+            residual_predicates: Vec::new(),
+            residual_properties: diagnostics::PredicatePropertySet::default(),
+        }]
+    );
+    let encoded = serde_json::to_string(single_unlabeled.diagnostics()).unwrap();
+    assert!(!encoded.contains("secret_id_param"), "{encoded}");
+
+    let labeled_list = plan(
+        g().n_with_label_where(
+            "User",
+            Predicate::and(vec![
+                Predicate::is_in_param("$id", "secret_ids_param"),
+                Predicate::eq("active", true),
+            ]),
+        ),
+        &ctx,
+    );
+    assert_eq!(
+        labeled_list.diagnostics().accesses,
+        vec![diagnostics::AccessDiagnostic {
+            element: catalog::ElementKind::Node,
+            label: None,
+            strategy: diagnostics::AccessStrategy::PointLookup,
+            bounded: true,
+            indexes: Vec::new(),
+            residual_predicates: vec!["active = ?".to_owned(), "$label = ?".to_owned()],
+            residual_properties: diagnostics::PredicatePropertySet::new([name("active")]),
+        }]
+    );
+
+    let multi_batch_ids: Vec<i64> = (1..=64).collect();
+    let multi_batch_edges = plan(
+        g().e_with_label_where(
+            "FOLLOWS",
+            Predicate::and(vec![
+                Predicate::is_in("$id", PropertyValue::I64Array(multi_batch_ids)),
+                Predicate::gte("weight", 1_i64),
+            ]),
+        ),
+        &ctx,
+    );
+    assert_eq!(
+        multi_batch_edges.diagnostics().accesses,
+        vec![diagnostics::AccessDiagnostic {
+            element: catalog::ElementKind::Edge,
+            label: None,
+            strategy: diagnostics::AccessStrategy::PointLookup,
+            bounded: true,
+            indexes: Vec::new(),
+            residual_predicates: vec!["weight >= ?".to_owned(), "$label = ?".to_owned()],
+            residual_properties: diagnostics::PredicatePropertySet::new([name("weight")]),
+        }]
+    );
+
+    let labeled_count = plan(
+        g().n_with_label_where(
+            "User",
+            Predicate::is_in("$id", PropertyValue::I64Array(vec![1, 2, 3])),
+        )
+        .count(),
+        &ctx,
+    );
+    assert_eq!(
+        labeled_count.diagnostics().accesses,
+        vec![diagnostics::AccessDiagnostic {
+            element: catalog::ElementKind::Node,
+            label: None,
+            strategy: diagnostics::AccessStrategy::PointLookup,
+            bounded: true,
+            indexes: Vec::new(),
+            residual_predicates: vec!["$label = ?".to_owned()],
+            residual_properties: diagnostics::PredicatePropertySet::default(),
+        }]
+    );
+
+    let unlabeled_count = plan(
+        g().e_where(Predicate::is_in(
+            "$id",
+            PropertyValue::I64Array(vec![10, 20]),
+        ))
+        .count(),
+        &ctx,
+    );
+    assert_eq!(
+        unlabeled_count.diagnostics().accesses,
+        vec![diagnostics::AccessDiagnostic {
+            element: catalog::ElementKind::Edge,
+            label: None,
+            strategy: diagnostics::AccessStrategy::PointLookup,
+            bounded: true,
+            indexes: Vec::new(),
+            residual_predicates: Vec::new(),
+            residual_properties: diagnostics::PredicatePropertySet::default(),
+        }]
+    );
 }

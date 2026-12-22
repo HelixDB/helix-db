@@ -33,6 +33,10 @@ pub enum AccessStrategy {
     VectorSearch,
     /// Ranks candidates through a full-text index.
     TextSearch,
+    /// Fuses vector and full-text index rankings with reciprocal rank fusion.
+    HybridSearch,
+    /// Fuses vector and full-text index rankings restricted to the current input stream.
+    RestrictedHybridSearch,
     /// Proven empty source.
     Empty,
 }
@@ -45,6 +49,8 @@ impl AccessStrategy {
     ///
     /// assert!(AccessStrategy::EqualityIndex.uses_index());
     /// assert!(AccessStrategy::UniqueEqualityIndex.uses_index());
+    /// assert!(AccessStrategy::HybridSearch.uses_index());
+    /// assert!(AccessStrategy::RestrictedHybridSearch.uses_index());
     /// assert!(!AccessStrategy::LabelScan.uses_index());
     /// assert!(!AccessStrategy::AllScan.uses_index());
     /// ```
@@ -57,7 +63,9 @@ impl AccessStrategy {
             | Self::IndexUnion
             | Self::SubstringIndex
             | Self::VectorSearch
-            | Self::TextSearch => true,
+            | Self::TextSearch
+            | Self::HybridSearch
+            | Self::RestrictedHybridSearch => true,
             Self::AllScan
             | Self::LabelScan
             | Self::PointLookup
@@ -317,11 +325,27 @@ impl AccessSite {
     }
 }
 
+pub(super) fn point_lookup(element: catalog::ElementKind, bounded: bool) -> AccessSite {
+    AccessSite::new(element, None, AccessStrategy::PointLookup, bounded)
+}
+
 pub(super) fn from_exec_op(op: &exec::ExecOp) -> Vec<AccessSite> {
     match op {
         exec::ExecOp::Access { plan } => vec![from_exec_access(plan, false)],
         exec::ExecOp::KvRead(read) => vec![from_kv_read(read)],
         exec::ExecOp::Count { plan } => from_count_plan(plan),
+        exec::ExecOp::HybridSearch { plan } => {
+            let (element, hybrid) = match plan.as_ref() {
+                ir::RestrictedHybridSearchPlan::Nodes(plan) => (catalog::ElementKind::Node, plan),
+                ir::RestrictedHybridSearchPlan::Edges(plan) => (catalog::ElementKind::Edge, plan),
+            };
+            vec![from_hybrid_search(
+                element,
+                hybrid,
+                AccessStrategy::RestrictedHybridSearch,
+                false,
+            )]
+        }
         exec::ExecOp::Expand { .. }
         | exec::ExecOp::VectorSearch { .. }
         | exec::ExecOp::TextSearch { .. }
@@ -465,6 +489,12 @@ fn from_node_access(plan: &exec::ExecNodeAccessPlan, bounded: bool) -> AccessSit
             });
             site
         }
+        exec::ExecNodeAccessPlan::HybridSearch { plan } => from_hybrid_search(
+            catalog::ElementKind::Node,
+            plan,
+            AccessStrategy::HybridSearch,
+            bounded,
+        ),
     }
 }
 
@@ -576,7 +606,37 @@ fn from_edge_access(plan: &exec::ExecEdgeAccessPlan, bounded: bool) -> AccessSit
             });
             site
         }
+        exec::ExecEdgeAccessPlan::HybridSearch { plan } => from_hybrid_search(
+            catalog::ElementKind::Edge,
+            plan,
+            AccessStrategy::HybridSearch,
+            bounded,
+        ),
     }
+}
+
+fn from_hybrid_search(
+    element: catalog::ElementKind,
+    plan: &ir::HybridSearchPlan,
+    strategy: AccessStrategy,
+    bounded: bool,
+) -> AccessSite {
+    let mut site = AccessSite::new(element, Some(plan.label().clone()), strategy, bounded);
+    for arm in plan.arms() {
+        match arm {
+            ir::RankArmRef::Vector(arm) => {
+                site.indexes.insert(SelectedIndex::Vector {
+                    property: arm.property.clone(),
+                });
+            }
+            ir::RankArmRef::Text(arm) => {
+                site.indexes.insert(SelectedIndex::Text {
+                    property: arm.property.clone(),
+                });
+            }
+        }
+    }
+    site
 }
 
 fn from_equality_meta(
@@ -1224,18 +1284,18 @@ fn from_count_plan(plan: &exec::ExecCountPlan) -> Vec<AccessSite> {
             &plan.predicate,
             count_window_bounded(&plan.window),
         )],
-        exec::ExecCountPlan::NodePointReads { window, .. }
-        | exec::ExecCountPlan::NodeRuntimeInput { window, .. } => vec![AccessSite::new(
+        exec::ExecCountPlan::NodePointReads { .. } => {
+            vec![point_lookup(catalog::ElementKind::Node, true)]
+        }
+        exec::ExecCountPlan::NodeRuntimeInput { window, .. } => vec![point_lookup(
             catalog::ElementKind::Node,
-            None,
-            AccessStrategy::PointLookup,
             count_window_bounded(window),
         )],
-        exec::ExecCountPlan::EdgePointReads { window, .. }
-        | exec::ExecCountPlan::EdgeRuntimeInput { window, .. } => vec![AccessSite::new(
+        exec::ExecCountPlan::EdgePointReads { .. } => {
+            vec![point_lookup(catalog::ElementKind::Edge, true)]
+        }
+        exec::ExecCountPlan::EdgeRuntimeInput { window, .. } => vec![point_lookup(
             catalog::ElementKind::Edge,
-            None,
-            AccessStrategy::PointLookup,
             count_window_bounded(window),
         )],
         exec::ExecCountPlan::NodeFullScan { window } => vec![AccessSite::new(
@@ -1464,23 +1524,17 @@ fn from_count_cursor(cursor: &exec::ExecCountCursorPlan, bounded: bool) -> Count
         exec::ExecCountCursorPlan::EdgeAuthoritativeScan(predicate) => {
             CountCursorSites::single(from_edge_authoritative_scan(predicate, bounded))
         }
-        exec::ExecCountCursorPlan::NodePointReads(_)
-        | exec::ExecCountCursorPlan::NodeRuntimeInput(_) => {
-            CountCursorSites::single(AccessSite::new(
-                catalog::ElementKind::Node,
-                None,
-                AccessStrategy::PointLookup,
-                bounded,
-            ))
+        exec::ExecCountCursorPlan::NodePointReads(_) => {
+            CountCursorSites::single(point_lookup(catalog::ElementKind::Node, true))
         }
-        exec::ExecCountCursorPlan::EdgePointReads(_)
-        | exec::ExecCountCursorPlan::EdgeRuntimeInput(_) => {
-            CountCursorSites::single(AccessSite::new(
-                catalog::ElementKind::Edge,
-                None,
-                AccessStrategy::PointLookup,
-                bounded,
-            ))
+        exec::ExecCountCursorPlan::NodeRuntimeInput(_) => {
+            CountCursorSites::single(point_lookup(catalog::ElementKind::Node, bounded))
+        }
+        exec::ExecCountCursorPlan::EdgePointReads(_) => {
+            CountCursorSites::single(point_lookup(catalog::ElementKind::Edge, true))
+        }
+        exec::ExecCountCursorPlan::EdgeRuntimeInput(_) => {
+            CountCursorSites::single(point_lookup(catalog::ElementKind::Edge, bounded))
         }
         exec::ExecCountCursorPlan::NodeFullScan => CountCursorSites::single(AccessSite::new(
             catalog::ElementKind::Node,

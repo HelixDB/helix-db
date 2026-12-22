@@ -46,6 +46,8 @@ export interface AccessDiagnostic {
     | "substring_index"
     | "vector_search"
     | "text_search"
+    | "hybrid_search"
+    | "restricted_hybrid_search"
     | "empty";
   bounded: boolean;
   indexes?: SelectedIndex[];
