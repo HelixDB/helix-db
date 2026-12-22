@@ -980,3 +980,169 @@ async fn counts_with_sorts_between_their_last_windows_keep_the_rows_their_query_
     }
     db.close().await.expect("count fixture closes");
 }
+
+/// Sorting rows an earlier sort already ordered plans over a source of at most
+/// one row too, so such a query returns its rows in order and its count agrees.
+#[tokio::test]
+async fn repeated_sorts_after_a_hop_from_at_most_one_row_keep_every_row() {
+    // Ages fall as IDs rise, so a sort by age reverses the users.
+    let properties = (0..8_i64)
+        .map(|index| {
+            vec![
+                ("tenant", "a".into()),
+                ("code", format!("c{index}").into()),
+                ("age", (80 - index).into()),
+                ("late", (index >= 5).into()),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let db = followed_users(
+        "production-repeated-sort-counts",
+        &properties,
+        [
+            IndexSpec::node_equality("User", "tenant"),
+            IndexSpec::node_unique_equality("User", "code"),
+            IndexSpec::edge_unique_equality("FOLLOWS", "code"),
+        ],
+    )
+    .await;
+    let everyone = db
+        .query(QueryRequest::read(
+            batch::read_batch()
+                .var_as("read", traversal::g().n_with_label("User").id())
+                .returning(["read"]),
+        ))
+        .await
+        .expect("every user is read");
+    let mut everyone = everyone["read"]
+        .as_array()
+        .expect("user IDs are a list")
+        .iter()
+        .map(|id| id.as_u64().expect("a user ID"))
+        .collect::<Vec<_>>();
+    everyone.sort_unstable();
+
+    let bindings = context::ParamBindings::default()
+        .with_value(
+            ir::NonEmptyString::new("code").expect("parameter name is non-empty"),
+            "c6",
+        )
+        .with_value(
+            ir::NonEmptyString::new("none").expect("parameter name is non-empty"),
+            PropertyValue::StringArray(vec![]),
+        );
+    let asc = traversal::Order::Asc;
+    let users = |predicate| traversal::g().n_with_label("User").where_(predicate);
+    let mut cases = Vec::new();
+    for (source, found) in [
+        (users(Predicate::eq_param("code", "code")), true),
+        (users(Predicate::eq("code", "c6")), true),
+        (traversal::g().n(NodeRef::ids(vec![everyone[6]])), true),
+        (users(Predicate::is_in_param("tenant", "none")), false),
+        (
+            users(Predicate::is_in(
+                "tenant",
+                PropertyValue::StringArray(vec![]),
+            )),
+            false,
+        ),
+        (
+            users(Predicate::and(vec![
+                Predicate::eq("tenant", "a"),
+                Predicate::eq("tenant", "b"),
+            ])),
+            false,
+        ),
+        (traversal::g().n(NodeRef::ids(Vec::<u64>::new())), false),
+    ] {
+        let both = || source.clone().both(Some("FOLLOWS"));
+        // User six follows user seven and is followed by user five.
+        for (rows, expected) in [
+            (both().order_by("age", asc).order_by("age", asc), vec![7, 5]),
+            (both().order_by("$id", asc).order_by("$id", asc), vec![5, 7]),
+            (
+                source
+                    .clone()
+                    .limit(2_usize)
+                    .out(Some("FOLLOWS"))
+                    .order_by("age", asc)
+                    .order_by("age", asc),
+                vec![7],
+            ),
+            (
+                source
+                    .clone()
+                    .both_e(Some("FOLLOWS"))
+                    .dedup()
+                    .other_n()
+                    .order_by("age", asc)
+                    .order_by("age", asc),
+                vec![7, 5],
+            ),
+            (
+                both()
+                    .order_by("age", asc)
+                    .limit(5_usize)
+                    .where_(Predicate::eq("late", true))
+                    .order_by("age", asc),
+                vec![7, 5],
+            ),
+            (
+                both()
+                    .order_by("age", asc)
+                    .limit(1_usize)
+                    .order_by("age", asc),
+                vec![7],
+            ),
+        ] {
+            cases.push((rows, if found { expected } else { vec![] }));
+        }
+    }
+    cases.push((
+        traversal::g()
+            .e_with_label("FOLLOWS")
+            .where_(Predicate::eq_param("code", "code"))
+            .out_n()
+            .order_by("$id", asc)
+            .order_by("$id", asc),
+        vec![6],
+    ));
+
+    for (rows, expected) in cases {
+        let [count, rows] = [rows.clone().count(), rows.id()].map(|query| {
+            batch::read_batch()
+                .var_as("read", query)
+                .returning(["read"])
+        });
+        let expected = expected
+            .into_iter()
+            .map(|user: usize| ExecutionScalar::NodeId(everyone[user]))
+            .collect::<Vec<_>>();
+        for planned in [context::ParamBindings::default(), bindings.clone()] {
+            let planned = db.planner_context(planned);
+            let [counted, queried] = [&count, &rows].map(|read| {
+                planning::plan_read_batch(read, &planned)
+                    .unwrap_or_else(|error| panic!("{error}: {read:?}"))
+            });
+            let queried = db
+                .execute(&queried, bindings.clone())
+                .await
+                .expect("rows execute");
+            let counted = db
+                .execute(&counted, bindings.clone())
+                .await
+                .expect("count executes");
+            assert_eq!(
+                counted.last,
+                Some(ExecutionValue::Count(expected.len())),
+                "{count:?}"
+            );
+            assert_eq!(
+                queried.last,
+                Some(ExecutionValue::Scalars(expected.clone())),
+                "{rows:?}"
+            );
+        }
+    }
+    db.close().await.expect("count fixture closes");
+}
