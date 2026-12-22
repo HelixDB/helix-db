@@ -145,3 +145,105 @@ fn access_pipeline_implementation_rule_lowers_dynamic_stream_bounds() {
             .serial(storage.stream_operator(rows))
     );
 }
+
+#[test]
+fn access_pipeline_implementation_rule_repeats_sorts_the_access_does_not_deliver() {
+    let rule = AccessPipelineImplementationRule::default();
+    let storage = cost::StorageCostProfile::default();
+    let expand = logical::StreamPipelineOp::Expand {
+        plan: ir::ExpandPlan {
+            direction: ir::ExpandDirection::Out,
+            output: ir::ExpandOutput::Nodes,
+            label: ir::ExpandLabelPlan::Label(name("FOLLOWS")),
+        },
+    };
+    let sort = logical::StreamPipelineOp::Order {
+        ordering: order_keys(),
+    };
+    let one_row = logical::StreamPipelineOp::Limit {
+        count: ir::StreamBoundPlan::Literal(1),
+    };
+    let satisfied = || physical::PhysicalPipelineOp::OrderSatisfiedByAccess {
+        ordering: order_keys(),
+    };
+    let stream = physical::PhysicalPipelineOp::Stream;
+
+    // The source's one row is ordered; the rows a hop from it reaches are only
+    // ordered by the sort before, which is no order of the access.
+    for (source, last) in [
+        (
+            ir::NodeAccessPlan::PointIds {
+                ids: element_ids(vec![7]),
+            },
+            physical::PhysicalPipelineOp::Sort,
+        ),
+        (
+            ir::NodeAccessPlan::Empty,
+            physical::PhysicalPipelineOp::Sort,
+        ),
+        (
+            ir::NodeAccessPlan::from(node_range_source("User", "age", lower_range(18))),
+            satisfied(),
+        ),
+    ] {
+        let expr = logical::LogicalExpr::AccessPipeline(
+            logical::AccessPipeline::new(
+                node_access_path(source.clone()),
+                ir::AtLeast::<_, 1>::from_one_and_rest(
+                    sort.clone(),
+                    vec![expand.clone(), sort.clone(), sort.clone()],
+                ),
+            )
+            .unwrap(),
+        );
+        let alternative = physical_alternative(rule.apply(optimizer::RuleInput {
+            expr: &expr,
+            storage: &storage,
+            indexes: empty_indexes(),
+            planner_limits: default_planner_limits(),
+            stats: default_stats(),
+        }));
+        let physical::PhysicalExpr::Pipeline(pipeline) = &alternative.expr else {
+            panic!("expected physical access pipeline");
+        };
+        assert_eq!(
+            &pipeline.ops()[1..],
+            [
+                satisfied(),
+                stream(physical::PhysicalStreamOp::Expand),
+                physical::PhysicalPipelineOp::Sort,
+                last,
+            ],
+            "{source:?}"
+        );
+    }
+
+    // One row is ordered wherever it is.
+    let expr = logical::LogicalExpr::AccessPipeline(
+        logical::AccessPipeline::new(
+            node_access_path(ir::NodeAccessPlan::PointIds {
+                ids: element_ids(vec![7]),
+            }),
+            ir::AtLeast::<_, 1>::from_one_and_rest(expand, vec![one_row, sort]),
+        )
+        .unwrap(),
+    );
+    let alternative = physical_alternative(rule.apply(optimizer::RuleInput {
+        expr: &expr,
+        storage: &storage,
+        indexes: empty_indexes(),
+        planner_limits: default_planner_limits(),
+        stats: default_stats(),
+    }));
+    let physical::PhysicalExpr::Pipeline(pipeline) = &alternative.expr else {
+        panic!("expected physical access pipeline");
+    };
+    assert_eq!(
+        &pipeline.ops()[1..],
+        [
+            stream(physical::PhysicalStreamOp::Expand),
+            stream(physical::PhysicalStreamOp::Limit),
+            satisfied(),
+        ]
+    );
+}
