@@ -1907,6 +1907,24 @@ async fn an_older_target_can_resume_without_creating_a_removed_index() {
         .unwrap();
     assert_eq!(plan, [indexes::mirror_spec(&doc_vector_index()).unwrap()]);
 
+    // A Helix Cloud gateway wraps the same rejection in its own code.
+    let cloud = Proxy::with_reply(
+        "",
+        "neo4j_migrate_index_build",
+        (
+            400,
+            br#"{"error":"invalid_request","msg":"Invalid request: invalid query JSON: unknown variant `get_index_build`, expected one of `n`"}"#,
+        ),
+    )
+    .await;
+    cloud.hold.store(true, Ordering::SeqCst);
+    let mut on_cloud = indexes::Builds::new(&disabled);
+    on_cloud
+        .reattach(&sink_at(&cloud.url), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(on_cloud.disabled_checkpoint(), disabled);
+
     // A different decoding error must not silently discard receipts.
     let invalid = Proxy::with_reply(
         "",

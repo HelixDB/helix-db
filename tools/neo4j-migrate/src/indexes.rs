@@ -327,15 +327,14 @@ async fn lookup_build(
         }
         Err(err) if err.code() == Some("index_not_found") => Ok(BuildLookup::Missing),
         Err(err) if err.code() == Some("index_operation_not_found") => Ok(BuildLookup::Expired),
+        // The message identifies an older server. The code does not: a
+        // self-hosted one sends `invalid_query_json`, a Helix Cloud gateway
+        // sends `invalid_request`.
         Err(SendError::Rejected {
             status: 400,
-            code,
             message,
-        }) if code == "invalid_query_json"
-            && message.contains("unknown variant `get_index_build`") =>
-        {
-            Ok(BuildLookup::Unsupported)
-        }
+            ..
+        }) if message.contains("unknown variant `get_index_build`") => Ok(BuildLookup::Unsupported),
         Err(err) => Err(err).with_context(|| format!("looking up index build {index:?}")),
     }
 }
