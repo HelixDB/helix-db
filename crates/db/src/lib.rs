@@ -8972,6 +8972,7 @@ mod tests {
                     key: helix_planner::catalog::ScopedPropertyKey::try_new("Document", "body")
                         .expect("valid index key"),
                     scope: helix_planner::catalog::SearchIndexScope::Unscoped,
+                    analyzer: helix_ast::index::TextAnalyzerKind::Standard,
                 },
                 ir::IndexCreateMode::ErrorIfExists,
             )
@@ -9070,6 +9071,7 @@ mod tests {
                     key: helix_planner::catalog::ScopedPropertyKey::try_new("Document", "body")
                         .expect("valid index key"),
                     scope: helix_planner::catalog::SearchIndexScope::Unscoped,
+                    analyzer: helix_ast::index::TextAnalyzerKind::Standard,
                 },
                 ir::IndexCreateMode::ErrorIfExists,
             )

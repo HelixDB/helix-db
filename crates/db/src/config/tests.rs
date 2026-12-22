@@ -1039,6 +1039,7 @@ fn runtime_catalog_converts_planner_create_and_drop_specs() {
     let node_text_spec = ir::IndexDdlCreateSpec::NodeText {
         key: node_text_key.clone(),
         scope: tenant_scope,
+        analyzer: helix_ast::index::TextAnalyzerKind::StandardStemEn,
     };
     let ValidatedDynamicIndexDefinition::Text(validated_node_text) =
         super::runtime_catalog::dynamic_index_definition_from_create_spec(&node_text_spec)
@@ -1047,6 +1048,10 @@ fn runtime_catalog_converts_planner_create_and_drop_specs() {
         panic!("node text spec must produce the text ADT variant");
     };
     assert_eq!(validated_node_text.element_kind(), IndexElementKind::Node);
+    assert_eq!(
+        validated_node_text.analyzer(),
+        TextAnalyzerKind::StandardStemEn
+    );
     assert_eq!(
         validated_node_text
             .tenant_property()
@@ -1059,6 +1064,7 @@ fn runtime_catalog_converts_planner_create_and_drop_specs() {
         &ir::IndexDdlCreateSpec::EdgeText {
             key: edge_text_key.clone(),
             scope: catalog::SearchIndexScope::Unscoped,
+            analyzer: helix_ast::index::TextAnalyzerKind::WhitespaceLowercase,
         },
     )
     .expect("edge text converts");
@@ -1067,6 +1073,7 @@ fn runtime_catalog_converts_planner_create_and_drop_specs() {
         ValidatedDynamicIndexDefinition::Text(ref definition)
             if definition.element_kind() == IndexElementKind::Edge
                 && definition.tenant_property().is_none()
+                && definition.analyzer() == TextAnalyzerKind::WhitespaceLowercase
     ));
 
     let ValidatedDynamicIndexDefinition::Text(edge_text) = edge_text else {

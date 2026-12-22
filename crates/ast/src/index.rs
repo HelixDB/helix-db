@@ -25,6 +25,25 @@ pub enum VectorDistanceMetric {
     Manhattan,
 }
 
+/// Text analyzer preset for text index creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, ArenaMirror)]
+#[serde(rename_all = "snake_case")]
+pub enum TextAnalyzerKind {
+    /// Simple tokenization with lowercase normalization.
+    #[default]
+    Standard,
+    /// Simple tokenization with lowercase normalization and English stemming.
+    StandardStemEn,
+    /// Whitespace tokenization with lowercase normalization.
+    WhitespaceLowercase,
+}
+
+impl TextAnalyzerKind {
+    fn is_standard(&self) -> bool {
+        matches!(self, Self::Standard)
+    }
+}
+
 /// Text a substring index covers.
 ///
 /// Serialized as `{"property": "<name>"}` or `"all_strings"`.
@@ -117,6 +136,9 @@ pub enum IndexSpec {
         /// Optional tenant property.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tenant_property: Option<String>,
+        /// Text analyzer preset.
+        #[serde(default, skip_serializing_if = "TextAnalyzerKind::is_standard")]
+        analyzer: TextAnalyzerKind,
     },
     /// Edge vector index.
     EdgeVector {
@@ -141,6 +163,9 @@ pub enum IndexSpec {
         /// Optional tenant property.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tenant_property: Option<String>,
+        /// Text analyzer preset.
+        #[serde(default, skip_serializing_if = "TextAnalyzerKind::is_standard")]
+        analyzer: TextAnalyzerKind,
     },
     /// Node substring index: exact substring, grep and regex candidates.
     NodeSubstring {
@@ -287,10 +312,21 @@ impl IndexSpec {
         property: impl Into<String>,
         tenant_property: Option<impl Into<String>>,
     ) -> Self {
+        Self::node_text_with_analyzer(label, property, tenant_property, TextAnalyzerKind::Standard)
+    }
+
+    /// Node text index with an explicit analyzer preset.
+    pub fn node_text_with_analyzer(
+        label: impl Into<String>,
+        property: impl Into<String>,
+        tenant_property: Option<impl Into<String>>,
+        analyzer: TextAnalyzerKind,
+    ) -> Self {
         Self::NodeText {
             label: label.into(),
             property: property.into(),
             tenant_property: tenant_property.map(Into::into),
+            analyzer,
         }
     }
 
@@ -385,17 +421,31 @@ impl IndexSpec {
         property: impl Into<String>,
         tenant_property: Option<impl Into<String>>,
     ) -> Self {
+        Self::edge_text_with_analyzer(label, property, tenant_property, TextAnalyzerKind::Standard)
+    }
+
+    /// Edge text index with an explicit analyzer preset.
+    pub fn edge_text_with_analyzer(
+        label: impl Into<String>,
+        property: impl Into<String>,
+        tenant_property: Option<impl Into<String>>,
+        analyzer: TextAnalyzerKind,
+    ) -> Self {
         Self::EdgeText {
             label: label.into(),
             property: property.into(),
             tenant_property: tenant_property.map(Into::into),
+            analyzer,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{IndexSpec, RangeIndexDirection, SubstringIndexSource, VectorDistanceMetric};
+    use super::{
+        IndexSpec, RangeIndexDirection, SubstringIndexSource, TextAnalyzerKind,
+        VectorDistanceMetric,
+    };
     use serde::Deserialize;
     use std::num::NonZeroUsize;
 
@@ -554,5 +604,74 @@ mod tests {
             .unwrap(),
             IndexSpec::edge_unique_equality("PAID", "eventId")
         );
+    }
+
+    #[test]
+    fn text_analyzer_defaults_to_standard_and_serializes_non_default_presets() {
+        assert_eq!(
+            serde_json::to_value(IndexSpec::node_text("Doc", "body", None::<&str>)).unwrap(),
+            serde_json::json!({"node_text": {"label": "Doc", "property": "body"}})
+        );
+        assert_eq!(
+            serde_json::to_value(IndexSpec::node_text_with_analyzer(
+                "Doc",
+                "body",
+                None::<&str>,
+                TextAnalyzerKind::Standard,
+            ))
+            .unwrap(),
+            serde_json::json!({"node_text": {"label": "Doc", "property": "body"}})
+        );
+        assert_eq!(
+            serde_json::from_value::<IndexSpec>(serde_json::json!({
+                "node_text": {"label": "Doc", "property": "body"}
+            }))
+            .unwrap(),
+            IndexSpec::node_text("Doc", "body", None::<&str>)
+        );
+        assert_eq!(
+            serde_json::from_value::<IndexSpec>(serde_json::json!({
+                "node_text": {"label": "Doc", "property": "body", "analyzer": "standard"}
+            }))
+            .unwrap(),
+            IndexSpec::node_text("Doc", "body", None::<&str>)
+        );
+        assert_eq!(
+            serde_json::to_value(IndexSpec::node_text_with_analyzer(
+                "Doc",
+                "body",
+                Some("tenant"),
+                TextAnalyzerKind::StandardStemEn,
+            ))
+            .unwrap(),
+            serde_json::json!({
+                "node_text": {
+                    "label": "Doc",
+                    "property": "body",
+                    "tenant_property": "tenant",
+                    "analyzer": "standard_stem_en"
+                }
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(IndexSpec::edge_text_with_analyzer(
+                "CITES",
+                "code",
+                None::<&str>,
+                TextAnalyzerKind::WhitespaceLowercase,
+            ))
+            .unwrap(),
+            serde_json::json!({
+                "edge_text": {
+                    "label": "CITES",
+                    "property": "code",
+                    "analyzer": "whitespace_lowercase"
+                }
+            })
+        );
+        assert!(serde_json::from_value::<IndexSpec>(serde_json::json!({
+            "node_text": {"label": "Doc", "property": "body", "analyzer": "unknown"}
+        }))
+        .is_err());
     }
 }

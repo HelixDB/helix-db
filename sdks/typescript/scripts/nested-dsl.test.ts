@@ -9,6 +9,7 @@ import {
   Projection,
   PropertyInput,
   RangeIndexDirection,
+  TextAnalyzerKind,
   SourcePredicate,
   g,
   readBatch,
@@ -135,5 +136,27 @@ assert.deepEqual(parsed(IndexSpec.nodeRangeDesc("User", "age")), {
 assert.deepEqual(parsed(IndexSpec.edgeRangeDesc("FOLLOWS", "weight")), {
   edge_range: { label: "FOLLOWS", property: "weight", direction: "desc" },
 });
+assert.deepEqual(parsed(IndexSpec.nodeText("Doc", "body")), {
+  node_text: { label: "Doc", property: "body" },
+});
+assert.deepEqual(parsed(IndexSpec.nodeText("Doc", "body", null, TextAnalyzerKind.Standard)), {
+  node_text: { label: "Doc", property: "body" },
+});
+assert.deepEqual(parsed(IndexSpec.nodeText("Doc", "body", "tenant", TextAnalyzerKind.StandardStemEn)), {
+  node_text: {
+    label: "Doc",
+    property: "body",
+    tenant_property: "tenant",
+    analyzer: "standard_stem_en",
+  },
+});
+assert.deepEqual(parsed(IndexSpec.edgeText("REFS", "code", null, TextAnalyzerKind.WhitespaceLowercase)), {
+  edge_text: {
+    label: "REFS",
+    property: "code",
+    analyzer: "whitespace_lowercase",
+  },
+});
+assert.throws(() => IndexSpec.nodeText("Doc", "body", null, "unknown" as unknown as TextAnalyzerKind), TypeError);
 
 console.log("nested-dsl.test.ts passed");

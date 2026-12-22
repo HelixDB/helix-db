@@ -28,6 +28,7 @@ from helixdb import (
     QueryRequest,
     QueryValue,
     RangeIndexDirection,
+    TextAnalyzerKind,
     ReadBatch,
     RepeatConfig,
     SearchConsistency,
@@ -1275,6 +1276,37 @@ class DslAstTests(unittest.TestCase):
             parsed(IndexSpec.edgeSubstringAllStrings("CALLS")),
             {"edge_substring": {"label": "CALLS", "source": "all_strings"}},
         )
+        self.assertEqual(
+            parsed(IndexSpec.node_text("Doc", "body")),
+            {"node_text": {"label": "Doc", "property": "body"}},
+        )
+        self.assertEqual(
+            parsed(IndexSpec.node_text("Doc", "body", None, TextAnalyzerKind.STANDARD)),
+            {"node_text": {"label": "Doc", "property": "body"}},
+        )
+        self.assertEqual(
+            parsed(IndexSpec.node_text("Doc", "body", "tenant", TextAnalyzerKind.STANDARD_STEM_EN)),
+            {
+                "node_text": {
+                    "label": "Doc",
+                    "property": "body",
+                    "tenant_property": "tenant",
+                    "analyzer": "standard_stem_en",
+                }
+            },
+        )
+        self.assertEqual(
+            parsed(IndexSpec.edge_text("REFS", "code", None, TextAnalyzerKind.WHITESPACE_LOWERCASE)),
+            {
+                "edge_text": {
+                    "label": "REFS",
+                    "property": "code",
+                    "analyzer": "whitespace_lowercase",
+                }
+            },
+        )
+        with self.assertRaises(TypeError):
+            IndexSpec.node_text("Doc", "body", None, "unknown")  # type: ignore[arg-type]
 
     def test_query_requests(self) -> None:
         params = define_params({"tenant_id": param.string(), "limit": param.i64()})

@@ -648,6 +648,17 @@ VectorDistanceMetric.Euclidean = VectorDistanceMetric.EUCLIDEAN  # type: ignore[
 VectorDistanceMetric.Manhattan = VectorDistanceMetric.MANHATTAN  # type: ignore[attr-defined]
 
 
+class TextAnalyzerKind(str, Enum):
+    STANDARD = "standard"
+    STANDARD_STEM_EN = "standard_stem_en"
+    WHITESPACE_LOWERCASE = "whitespace_lowercase"
+
+
+TextAnalyzerKind.Standard = TextAnalyzerKind.STANDARD  # type: ignore[attr-defined]
+TextAnalyzerKind.StandardStemEn = TextAnalyzerKind.STANDARD_STEM_EN  # type: ignore[attr-defined]
+TextAnalyzerKind.WhitespaceLowercase = TextAnalyzerKind.WHITESPACE_LOWERCASE  # type: ignore[attr-defined]
+
+
 class EmitBehavior(str, Enum):
     NONE = "none"
     BEFORE = "before"
@@ -1554,14 +1565,23 @@ class IndexSpec:
 
     @classmethod
     def node_text(
-        cls, label: str, property: str, tenant_property: str | None = None
+        cls,
+        label: str,
+        property: str,
+        tenant_property: str | None = None,
+        analyzer: TextAnalyzerKind | None = None,
     ) -> "IndexSpec":
+        if analyzer is not None and not isinstance(analyzer, TextAnalyzerKind):
+            raise TypeError(f"unsupported text analyzer kind: {analyzer!r}")
         return cls(
             "NodeText",
             {
                 "label": label,
                 "property": property,
                 "tenant_property": tenant_property if tenant_property is not None else _OMIT,
+                "analyzer": analyzer
+                if analyzer is not None and analyzer is not TextAnalyzerKind.STANDARD
+                else _OMIT,
             },
         )
 
@@ -1623,14 +1643,23 @@ class IndexSpec:
 
     @classmethod
     def edge_text(
-        cls, label: str, property: str, tenant_property: str | None = None
+        cls,
+        label: str,
+        property: str,
+        tenant_property: str | None = None,
+        analyzer: TextAnalyzerKind | None = None,
     ) -> "IndexSpec":
+        if analyzer is not None and not isinstance(analyzer, TextAnalyzerKind):
+            raise TypeError(f"unsupported text analyzer kind: {analyzer!r}")
         return cls(
             "EdgeText",
             {
                 "label": label,
                 "property": property,
                 "tenant_property": tenant_property if tenant_property is not None else _OMIT,
+                "analyzer": analyzer
+                if analyzer is not None and analyzer is not TextAnalyzerKind.STANDARD
+                else _OMIT,
             },
         )
 
@@ -2491,15 +2520,27 @@ class Step:
 
     @classmethod
     def create_text_index_nodes(
-        cls, label: str, property: str, tenant_property: str | None = None
+        cls,
+        label: str,
+        property: str,
+        tenant_property: str | None = None,
+        analyzer: TextAnalyzerKind | None = None,
     ) -> "Step":
-        return cls.create_index(IndexSpec.node_text(label, property, tenant_property), True)
+        return cls.create_index(
+            IndexSpec.node_text(label, property, tenant_property, analyzer), True
+        )
 
     @classmethod
     def create_text_index_edges(
-        cls, label: str, property: str, tenant_property: str | None = None
+        cls,
+        label: str,
+        property: str,
+        tenant_property: str | None = None,
+        analyzer: TextAnalyzerKind | None = None,
     ) -> "Step":
-        return cls.create_index(IndexSpec.edge_text(label, property, tenant_property), True)
+        return cls.create_index(
+            IndexSpec.edge_text(label, property, tenant_property, analyzer), True
+        )
 
     @classmethod
     def add_n(cls, label: str, properties: Iterable[tuple[str, PropertyInput]]) -> "Step":
@@ -3261,17 +3302,25 @@ class Traversal:
         )
 
     def create_text_index_nodes(
-        self, label: str, property: str, tenant_property: str | None = None
+        self,
+        label: str,
+        property: str,
+        tenant_property: str | None = None,
+        analyzer: TextAnalyzerKind | None = None,
     ) -> "Traversal":
         return self.create_index_if_not_exists(
-            IndexSpec.node_text(label, property, tenant_property)
+            IndexSpec.node_text(label, property, tenant_property, analyzer)
         )
 
     def create_text_index_edges(
-        self, label: str, property: str, tenant_property: str | None = None
+        self,
+        label: str,
+        property: str,
+        tenant_property: str | None = None,
+        analyzer: TextAnalyzerKind | None = None,
     ) -> "Traversal":
         return self.create_index_if_not_exists(
-            IndexSpec.edge_text(label, property, tenant_property)
+            IndexSpec.edge_text(label, property, tenant_property, analyzer)
         )
 
     def out(self, label: str | None = None) -> "Traversal":
@@ -4923,6 +4972,7 @@ prelude = {
     "parse_index_ddl_receipt": parse_index_ddl_receipt,
     "parse_index_operation_status": parse_index_operation_status,
     "RangeIndexDirection": RangeIndexDirection,
+    "TextAnalyzerKind": TextAnalyzerKind,
     "VectorDistanceMetric": VectorDistanceMetric,
     "Traversal": Traversal,
     "SubTraversal": SubTraversal,
@@ -4985,6 +5035,7 @@ __all__ = [
     "IndexOperationAborted",
     "IndexOperationStatus",
     "RangeIndexDirection",
+    "TextAnalyzerKind",
     "VectorDistanceMetric",
     "ShortestPathDirection",
     "JsonValue",

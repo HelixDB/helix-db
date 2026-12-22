@@ -13,7 +13,9 @@ use crate::expr::{CompareOp, Expr, Predicate, StreamBound, WhenThen};
 use crate::graph::{EdgeRef, NodeRef};
 use crate::grep::GrepPattern;
 use crate::hybrid::{HybridTextArm, HybridVectorArm, RrfK};
-use crate::index::{IndexSpec, RangeIndexDirection, SubstringIndexSource, VectorDistanceMetric};
+use crate::index::{
+    IndexSpec, RangeIndexDirection, SubstringIndexSource, TextAnalyzerKind, VectorDistanceMetric,
+};
 use crate::projection::{
     BindingProjection, BindingTarget, BindingValueRef, ExprProjection, Projection,
     PropertyProjection,
@@ -677,6 +679,13 @@ pub fn index_specs() -> Vec<IndexSpec> {
             label: String::from("D"),
             property: String::from("body"),
             tenant_property: None,
+            analyzer: TextAnalyzerKind::Standard,
+        },
+        IndexSpec::NodeText {
+            label: String::from("D"),
+            property: String::from("summary"),
+            tenant_property: Some(String::from("tenant")),
+            analyzer: TextAnalyzerKind::StandardStemEn,
         },
         IndexSpec::EdgeVector {
             label: String::from("R"),
@@ -689,6 +698,7 @@ pub fn index_specs() -> Vec<IndexSpec> {
             label: String::from("R"),
             property: String::from("note"),
             tenant_property: Some(String::from("tenant")),
+            analyzer: TextAnalyzerKind::WhitespaceLowercase,
         },
         IndexSpec::EdgeVector {
             label: String::from("R"),
