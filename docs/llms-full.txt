@@ -5204,7 +5204,7 @@ docker run --rm --name helixdb \
   -e HELIX_DATA_DIR=/var/lib/helix \
   -e HELIX_WAL_FLUSH_INTERVAL_MS=20 \
   --mount type=volume,source=helixdb-data,target=/var/lib/helix \
-  ghcr.io/helixdb/helixdb:v0.0.22
+  ghcr.io/helixdb/helixdb:v0.0.23
 ```
 
 - **Coalesced foreground flush (local disks only):** set
@@ -5219,7 +5219,7 @@ docker run --rm --name helixdb \
   -e HELIX_DATA_DIR=/var/lib/helix \
   -e HELIX_WAL_FLUSH_MODE=coalesced \
   --mount type=volume,source=helixdb-data,target=/var/lib/helix \
-  ghcr.io/helixdb/helixdb:v0.0.22
+  ghcr.io/helixdb/helixdb:v0.0.23
 ```
 
 `HELIX_WAL_FLUSH_MODE=coalesced` is for local disks (`HELIX_DATA_DIR`). On local SSDs with
