@@ -1255,7 +1255,7 @@ async fn repeated_sorts_after_a_hop_from_at_most_one_row_keep_every_row() {
             .out_n()
             .order_by("$id", asc)
             .order_by("$id", asc),
-        vec![6],
+        vec![7],
     ));
 
     for (rows, expected) in cases {

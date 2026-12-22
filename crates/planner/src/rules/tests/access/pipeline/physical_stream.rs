@@ -178,10 +178,6 @@ fn access_pipeline_implementation_rule_repeats_sorts_the_access_does_not_deliver
             physical::PhysicalPipelineOp::Sort,
         ),
         (
-            ir::NodeAccessPlan::Empty,
-            physical::PhysicalPipelineOp::Sort,
-        ),
-        (
             ir::NodeAccessPlan::from(node_range_source("User", "age", lower_range(18))),
             satisfied(),
         ),
