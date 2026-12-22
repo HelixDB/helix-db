@@ -92,15 +92,6 @@ impl<'a> RuleSchedule<'a> {
                             .push(*kind, rule_index);
                     }
                 }
-                rules::RuleApplicability::RootControlFlowEmptyInputCandidate => {
-                    self.root_control_flow_empty_candidates.push(rule_index);
-                }
-                rules::RuleApplicability::RootBranchImplementationCandidate => {
-                    self.root_branch_implementation_candidates.push(rule_index);
-                }
-                rules::RuleApplicability::RootRepeatImplementationCandidate => {
-                    self.root_repeat_implementation_candidates.push(rule_index);
-                }
                 rules::RuleApplicability::StreamMembershipCandidate
                 | rules::RuleApplicability::StreamSourceIndexCandidate => {
                     for kind in rules::REQUIRED_STREAM_FILTER_KINDS {
