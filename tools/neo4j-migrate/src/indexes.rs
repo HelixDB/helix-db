@@ -567,8 +567,11 @@ impl Builds {
         tokio::time::timeout(budget, async {
             self.poll(sink).await;
             if self.has_pending() {
-                let _ = wake_worker(sink)
+                // Best effort, and bounded: a create that keeps failing must
+                // not hold up the polls that abort blocked builds.
+                let _ = tokio::time::timeout(WATCH_EVERY.min(budget / 4), wake_worker(sink))
                     .await
+                    .unwrap_or_else(|elapsed| Err(elapsed.into()))
                     .inspect_err(|err| tracing::warn!(%err, "waking the index worker failed"));
             }
             self.watch(sink, every.min(budget / 4)).await;
