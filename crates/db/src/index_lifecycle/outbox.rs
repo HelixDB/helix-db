@@ -43,8 +43,8 @@ use super::{
     IndexOperationFamily, IndexOperationId, IndexOperationOutcome, IndexOperationProgress,
     IndexOperationPublicProgress, IndexOperationRecord, IndexOperationRevision,
     IndexOperationStage, IndexOperationStageMetrics, IndexOperationStatus, IndexRecordV2,
-    IndexRevision, IndexStateTransition,
-    IndexStateV2, IndexV2MetadataValue, OperationClaim, OperationQueuePointerValue, WriterEpoch,
+    IndexRevision, IndexStateTransition, IndexStateV2, IndexV2MetadataValue, OperationClaim,
+    OperationQueuePointerValue, WriterEpoch,
 };
 
 /// Maximum scheduling delay used for one observation of a persisted deadline.
@@ -691,11 +691,7 @@ pub(crate) struct OperationStageReports {
 }
 
 impl OperationStageReports {
-    pub(crate) fn begin_step(
-        &self,
-        operation_id: IndexOperationId,
-        stage: IndexOperationStage,
-    ) {
+    pub(crate) fn begin_step(&self, operation_id: IndexOperationId, stage: IndexOperationStage) {
         let mut entries = self.entries.lock();
         let entry = Self::entry_mut(&mut entries, operation_id);
         entry.in_flight = Some((stage, Instant::now()));
@@ -852,7 +848,9 @@ impl OperationStageReports {
             output_bytes: 0,
             upload_bytes: 0,
         });
-        stages.last_mut().expect("pushed stage metrics entry exists")
+        stages
+            .last_mut()
+            .expect("pushed stage metrics entry exists")
     }
 }
 

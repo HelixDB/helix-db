@@ -10,16 +10,14 @@ use slatedb::{Db, DbSnapshot, DbTransaction};
 use tempfile::TempDir;
 
 use super::{
-    PreparedTextWrite, TextStorageRuntime, build_artifact_row, build_artifact_row_bytes,
-    checked_add, corruption, decode_source, initial_partition_scan, load_operation_index,
-    operation_error, progressed_build, scoped_index_key, work_error,
+    build_artifact_row, build_artifact_row_bytes, checked_add, corruption, decode_source,
+    initial_partition_scan, load_operation_index, operation_error, progressed_build,
+    scoped_index_key, work_error, PreparedTextWrite, TextStorageRuntime,
 };
-use crate::config::{
-    ActiveTextMutationLimits, IndexLifecycleScanTuning, SearchIndexBatchLimits,
-};
+use crate::config::{ActiveTextMutationLimits, IndexLifecycleScanTuning, SearchIndexBatchLimits};
 use crate::encoding::property;
-use crate::encoding::v2::keys::ManagedIndexKey as IndexKey;
 use crate::encoding::v2::keys::scope::DataScope;
+use crate::encoding::v2::keys::ManagedIndexKey as IndexKey;
 use crate::encoding::v2::keys::{
     IndexEntity, IndexEntityStateKey, IndexOperationQueueKey, PartitionFingerprint, RecordKind,
     ScopedKey, TextEntityStateKey, TextManifestRootKey,
@@ -30,7 +28,7 @@ use crate::encoding::v2::values::{
 };
 use crate::error::{HelixDbError, Result};
 use crate::index_lifecycle::label_source::{
-    LabelRead, LabelSource, ReadBounds, cursor_id, label_layout, label_members, upper_id,
+    cursor_id, label_layout, label_members, upper_id, LabelRead, LabelSource, ReadBounds,
 };
 use crate::index_lifecycle::outbox::IndexOperationStepResult;
 use crate::index_lifecycle::text::statistics::{corpus_key, marker_key, term_key};
@@ -404,7 +402,7 @@ enum StagedStreamReader {
     Merge {
         readers: Vec<BufReader<File>>,
         heap: BinaryHeap<HeapEntry>,
-        peeked: Option<StagedDocument>,
+        peeked: Option<Box<StagedDocument>>,
     },
 }
 
@@ -426,9 +424,9 @@ impl StagedStreamReader {
                             doc: next,
                         });
                     }
-                    *peeked = Some(entry.doc);
+                    *peeked = Some(Box::new(entry.doc));
                 }
-                Ok(peeked.as_ref())
+                Ok(peeked.as_deref())
             }
         }
     }
@@ -448,7 +446,7 @@ impl StagedStreamReader {
                 peeked,
             } => {
                 if let Some(doc) = peeked.take() {
-                    return Ok(Some(doc));
+                    return Ok(Some(*doc));
                 }
                 let Some(entry) = heap.pop() else {
                     return Ok(None);
@@ -947,7 +945,9 @@ fn flush_partition_stats_writes(
     });
     for term in std::mem::take(touched_terms) {
         let Some(&freq) = stats.term_counts.get(&term) else {
-            return Err(corruption("touched quiescent term missing from open partition"));
+            return Err(corruption(
+                "touched quiescent term missing from open partition",
+            ));
         };
         let (tkey, tval) = term_row_bytes(
             scope,
@@ -1092,7 +1092,12 @@ pub(super) async fn prepare_quiescent_source_step(
             peeked.partition.clone(),
             peeked.analyzed.statistics(),
         )?;
-        let mkey = marker_key(scope, operation.index_id(), operation.generation(), peeked.entity);
+        let mkey = marker_key(
+            scope,
+            operation.index_id(),
+            operation.generation(),
+            peeked.entity,
+        );
         let mval = encode_statistics_entity(&work::TextStatisticsEntityValue {
             index_id: operation.index_id(),
             generation: operation.generation(),
@@ -1214,16 +1219,8 @@ pub(super) async fn prepare_quiescent_source_step(
     }
 
     let reader_exhausted = reader.is_exhausted()?;
-    if open_partition_touched_in_step
-        && let Some(active) = open_partition.as_ref()
-    {
-        flush_partition_stats_writes(
-            scope,
-            operation,
-            active,
-            &mut touched_terms,
-            &mut writes,
-        )?;
+    if open_partition_touched_in_step && let Some(active) = open_partition.as_ref() {
+        flush_partition_stats_writes(scope, operation, active, &mut touched_terms, &mut writes)?;
     }
 
     let mut admitted_not_indexed = 0_u64;
@@ -1388,8 +1385,8 @@ pub(super) async fn prepare_quiescent_partition_step(
             operation.generation(),
             first_partition,
         ));
-        let root_bytes = u64::try_from(root_key.len().saturating_add(root_value.len()))
-            .unwrap_or(u64::MAX);
+        let root_bytes =
+            u64::try_from(root_key.len().saturating_add(root_value.len())).unwrap_or(u64::MAX);
         if root_bytes > limits.max_output_bytes().get() {
             return Ok(None);
         }
@@ -1532,13 +1529,8 @@ pub(super) async fn prepare_quiescent_partition_step(
     let Ok(artifact_ordinal) = u32::try_from(progress.counters.output_operations) else {
         return Ok(None);
     };
-    let (artifact_key, artifact_value) = build_artifact_row(
-        scope,
-        operation,
-        &first_partition,
-        artifact_ordinal,
-        split,
-    );
+    let (artifact_key, artifact_value) =
+        build_artifact_row(scope, operation, &first_partition, artifact_ordinal, split);
     let actual_artifact_bytes =
         u64::try_from(artifact_key.len().saturating_add(artifact_value.len())).unwrap_or(u64::MAX);
     let completed_counters = OperationCounters {

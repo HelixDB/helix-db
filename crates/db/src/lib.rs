@@ -3236,9 +3236,11 @@ impl HelixDB {
             }
             HelixStorage::Writer(_) | HelixStorage::Reader(_) => None,
         };
-        Ok(self.operation_reports(index_lifecycle::IndexOperationStatus::from_record(
-            index_lifecycle::status_record(&operation, durable.as_ref()),
-        )))
+        Ok(
+            self.operation_reports(index_lifecycle::IndexOperationStatus::from_record(
+                index_lifecycle::status_record(&operation, durable.as_ref()),
+            )),
+        )
     }
 
     /// Attaches process-local vector build and per-stage execution metrics

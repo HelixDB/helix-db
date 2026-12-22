@@ -419,10 +419,9 @@ impl InFlightTask {
                     } else {
                         ClaimContinuation::Retain
                     };
-                    let before_stage =
-                        super::IndexOperationStatus::from_record(&claimed.record)
-                            .common()
-                            .stage;
+                    let before_stage = super::IndexOperationStatus::from_record(&claimed.record)
+                        .common()
+                        .stage;
                     stage_reports.begin_step(operation_id, before_stage);
                     let executed = match outbox::execute_claimed_step_with_evidence(
                         db.as_ref(),

@@ -558,45 +558,43 @@ impl PreparedTextStatisticsBatch {
         let row_bytes = |key: &Bytes, value: Option<&Bytes>| {
             u64::try_from(key.len().saturating_add(value.map_or(0, Bytes::len))).unwrap_or(u64::MAX)
         };
-        transition
-            .rows
-            .iter()
-            .fold((0_u64, 0_u64, 0_u64), |(input, ops, output), row| {
-                match self.rows.get(&row.key) {
-                    None => {
-                        let dirty = row.replacement != row.observed;
-                        (
-                            input.saturating_add(row_bytes(&row.key, row.observed.as_ref())),
-                            ops.saturating_add(u64::from(dirty)),
-                            output.saturating_add(if dirty {
-                                row_bytes(&row.key, row.replacement.as_ref())
-                            } else {
-                                0
-                            }),
-                        )
-                    }
-                    Some(existing) => {
-                        let was_dirty = existing.replacement != existing.observed;
-                        let is_dirty = row.replacement != existing.observed;
-                        let prev_out = if was_dirty {
-                            row_bytes(&existing.key, existing.replacement.as_ref())
-                        } else {
-                            0
-                        };
-                        let next_out = if is_dirty {
+        transition.rows.iter().fold(
+            (0_u64, 0_u64, 0_u64),
+            |(input, ops, output), row| match self.rows.get(&row.key) {
+                None => {
+                    let dirty = row.replacement != row.observed;
+                    (
+                        input.saturating_add(row_bytes(&row.key, row.observed.as_ref())),
+                        ops.saturating_add(u64::from(dirty)),
+                        output.saturating_add(if dirty {
                             row_bytes(&row.key, row.replacement.as_ref())
                         } else {
                             0
-                        };
-                        let added_ops = u64::from(!was_dirty && is_dirty);
-                        (
-                            input,
-                            ops.saturating_add(added_ops),
-                            output.saturating_add(next_out.saturating_sub(prev_out)),
-                        )
-                    }
+                        }),
+                    )
                 }
-            })
+                Some(existing) => {
+                    let was_dirty = existing.replacement != existing.observed;
+                    let is_dirty = row.replacement != existing.observed;
+                    let prev_out = if was_dirty {
+                        row_bytes(&existing.key, existing.replacement.as_ref())
+                    } else {
+                        0
+                    };
+                    let next_out = if is_dirty {
+                        row_bytes(&row.key, row.replacement.as_ref())
+                    } else {
+                        0
+                    };
+                    let added_ops = u64::from(!was_dirty && is_dirty);
+                    (
+                        input,
+                        ops.saturating_add(added_ops),
+                        output.saturating_add(next_out.saturating_sub(prev_out)),
+                    )
+                }
+            },
+        )
     }
 
     #[cfg(test)]

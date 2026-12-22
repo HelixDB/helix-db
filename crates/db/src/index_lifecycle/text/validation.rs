@@ -69,7 +69,7 @@ impl PreparedDatabaseValidation {
                 return Ok(IndexOperationStepResult::TransientFailure);
             }
         }
-        const VALIDATION_MULTI_GET_CHUNK: usize = 1_024;
+        const VALIDATION_MULTI_GET_CHUNK: usize = 4_096;
         for chunk in self.observations.chunks(VALIDATION_MULTI_GET_CHUNK) {
             let keys = chunk
                 .iter()
@@ -773,7 +773,7 @@ async fn select_entity_state(
         }
     }
     let mut prefetched = HashMap::with_capacity(prefetch_keys.len());
-    const PREFETCH_CHUNK: usize = 2_048;
+    const PREFETCH_CHUNK: usize = 4_096;
     for chunk in prefetch_keys.chunks(PREFETCH_CHUNK) {
         let values = transaction.multi_get(chunk).await?;
         for (key, value) in chunk.iter().cloned().zip(values) {

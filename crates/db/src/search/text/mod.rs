@@ -1682,35 +1682,26 @@ impl IndexedTextAnalysis {
 
     pub(crate) fn decode_from_staging(bytes: &[u8]) -> Result<Self, HelixDbError> {
         let truncated = || {
-            HelixDbError::InvariantViolation(
-                "truncated staged analyzed text payload".to_string(),
-            )
+            HelixDbError::InvariantViolation("truncated staged analyzed text payload".to_string())
         };
         if bytes.len() < 12 {
             return Err(truncated());
         }
-        let retained_bytes = u64::from_le_bytes(
-            bytes[0..8]
-                .try_into()
-                .map_err(|_| truncated())?,
-        );
-        let token_count = u32::from_le_bytes(
-            bytes[8..12]
-                .try_into()
-                .map_err(|_| truncated())?,
-        ) as usize;
+        let retained_bytes = u64::from_le_bytes(bytes[0..8].try_into().map_err(|_| truncated())?);
+        let token_count =
+            u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| truncated())?) as usize;
         let mut offset = 12_usize;
         let mut tokens = Vec::with_capacity(token_count);
         let mut terms = BTreeSet::new();
         for _ in 0..token_count {
             let header_end = offset.checked_add(18).ok_or_else(truncated)?;
             let header = bytes.get(offset..header_end).ok_or_else(truncated)?;
-            let offset_from = u32::from_le_bytes(header[0..4].try_into().map_err(|_| truncated())?)
-                as usize;
-            let offset_to = u32::from_le_bytes(header[4..8].try_into().map_err(|_| truncated())?)
-                as usize;
-            let position = u32::from_le_bytes(header[8..12].try_into().map_err(|_| truncated())?)
-                as usize;
+            let offset_from =
+                u32::from_le_bytes(header[0..4].try_into().map_err(|_| truncated())?) as usize;
+            let offset_to =
+                u32::from_le_bytes(header[4..8].try_into().map_err(|_| truncated())?) as usize;
+            let position =
+                u32::from_le_bytes(header[8..12].try_into().map_err(|_| truncated())?) as usize;
             let position_length =
                 u32::from_le_bytes(header[12..16].try_into().map_err(|_| truncated())?) as usize;
             let text_len =
@@ -1741,8 +1732,7 @@ impl IndexedTextAnalysis {
         }
         Ok(Self {
             statistics: AnalyzedText {
-                token_count: u64::try_from(tokens.len())
-                    .expect("staged token count fits u64"),
+                token_count: u64::try_from(tokens.len()).expect("staged token count fits u64"),
                 unique_terms: terms.into_iter().collect(),
             },
             pre_tokenized: PreTokenizedString {

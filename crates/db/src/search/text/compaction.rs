@@ -98,13 +98,27 @@ impl PreparedTextBuildCompaction {
         self,
         live_versions: HashMap<u64, u64>,
     ) -> Result<Option<UnpublishedTextSplit>, TextBuildCompactionError> {
+        let mut stale_documents = Vec::new();
+        let mut live_count = 0_usize;
+        for &(entity_id, logical_version) in &self.document_versions {
+            if live_versions.get(&entity_id).copied() == Some(logical_version) {
+                live_count += 1;
+            } else {
+                stale_documents.push((entity_id, logical_version));
+            }
+        }
+        if live_count == 0 {
+            return Ok(None);
+        }
         let merged_split = crate::index_lifecycle::background::run(
             crate::index_lifecycle::background::Work::Merge,
             {
                 let split_paths = self.split_paths.clone();
                 let output_dir = self.output_dir.clone();
                 let schema = self.schema;
-                move || merge_local_splits(split_paths, &output_dir, schema, &live_versions)
+                move || {
+                    merge_prepared_local_splits(split_paths, &output_dir, schema, &stale_documents)
+                }
             },
         )
         .await
@@ -282,8 +296,10 @@ fn inspect_local_split_document_versions(
     let overlay = OverlayDirectory::union_of(overlay_stack);
     let (index, _) = open_overlay_index(&overlay, schema)?;
     let reader = super::build_reader(&index)?;
-    let mut versions = HashSet::new();
-    for segment_reader in reader.searcher().segment_readers() {
+    let searcher = reader.searcher();
+    let total_docs = usize::try_from(searcher.num_docs()).unwrap_or(0);
+    let mut versions = Vec::with_capacity(total_docs);
+    for segment_reader in searcher.segment_readers() {
         let entity_ids = segment_reader
             .fast_fields()
             .u64(super::ENTITY_ID_FIELD_NAME)
@@ -318,16 +334,19 @@ fn inspect_local_split_document_versions(
                     "hidden text compaction document is missing logical_version".to_string(),
                 )
             })?;
-            if !versions.insert((entity_id, logical_version)) {
-                return Err(TextBuildCompactionError::DuplicateDocumentVersion {
-                    entity_id,
-                    logical_version,
-                });
-            }
+            versions.push((entity_id, logical_version));
         }
     }
-    let mut versions = versions.into_iter().collect::<Vec<_>>();
     versions.sort_unstable();
+    for pair in versions.windows(2) {
+        if pair[0] == pair[1] {
+            let (entity_id, logical_version) = pair[0];
+            return Err(TextBuildCompactionError::DuplicateDocumentVersion {
+                entity_id,
+                logical_version,
+            });
+        }
+    }
     Ok(versions)
 }
 
@@ -391,9 +410,70 @@ pub(crate) enum TextBuildCompactionError {
     Database(#[from] HelixDbError),
 }
 
+/// Merges local splits whose synthetic `meta.json` is already materialized in
+/// `output_dir` and whose stale document list was already resolved from
+/// `inspect_local_split_document_versions`.
+fn merge_prepared_local_splits(
+    split_paths: Vec<std::path::PathBuf>,
+    output_dir: &Path,
+    schema: SplitSchema,
+    stale_documents: &[(u64, u64)],
+) -> Result<Option<super::split::BuiltTextSplit>, HelixDbError> {
+    let mut input_directories: Vec<Box<dyn Directory>> = Vec::with_capacity(split_paths.len());
+    for split_path in &split_paths {
+        input_directories.push(Box::new(map_split_directory_from_file(split_path)?));
+    }
+
+    let output_directory = MmapDirectory::open(output_dir).map_err(|err| {
+        HelixDbError::Config(format!(
+            "failed to open text compaction output dir '{}': {err}",
+            output_dir.display()
+        ))
+    })?;
+
+    let mut overlay_stack: Vec<Box<dyn Directory>> = vec![Box::new(output_directory)];
+    overlay_stack.extend(input_directories);
+    let overlay = OverlayDirectory::union_of(overlay_stack);
+
+    let (mut index, fields) = open_overlay_index(&overlay, schema)?;
+    if !stale_documents.is_empty() {
+        apply_stale_document_deletes(&index, fields, stale_documents)?;
+        index = open_overlay_index(&overlay, schema)?.0;
+        let reader = super::build_reader(&index)?;
+        if reader.searcher().num_docs() == 0 {
+            return Ok(None);
+        }
+    }
+
+    let segment_ids = index
+        .searchable_segment_metas()
+        .map_err(|err| {
+            HelixDbError::Config(format!("failed to inspect text compaction segments: {err}"))
+        })?
+        .into_iter()
+        .map(|segment_meta| segment_meta.id())
+        .collect::<Vec<_>>();
+
+    let mut writer: tantivy::IndexWriter<TantivyDocument> = index
+        .writer_with_num_threads(1, 15_000_000)
+        .map_err(|err| {
+            HelixDbError::Config(format!("failed to open text compaction writer: {err}"))
+        })?;
+    writer.set_merge_policy(Box::new(NoMergePolicy));
+    writer.merge(&segment_ids).wait().map_err(|err| {
+        HelixDbError::Config(format!("failed to merge text compaction segments: {err}"))
+    })?;
+    drop(writer);
+
+    let (merged_index, _) = open_overlay_index(&overlay, schema)?;
+    prune_unreferenced_output_files(output_dir, &merged_index)?;
+    build_split_bundle(output_dir).map(Some)
+}
+
 /// Merges local splits of one schema into one single-segment split, without
 /// the documents whose version `live_versions` does not name, or `None` when
 /// none is left.
+#[cfg(test)]
 fn merge_local_splits(
     split_paths: Vec<std::path::PathBuf>,
     output_dir: &Path,
@@ -493,6 +573,7 @@ fn open_overlay_index(
     Ok((index, fields))
 }
 
+#[cfg(test)]
 fn collect_stale_documents(
     index: &Index,
     fields: DocumentIdentityFields,

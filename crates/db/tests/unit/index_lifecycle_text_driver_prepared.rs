@@ -1886,17 +1886,17 @@ async fn partition_scan_separates_root_creation_document_upload_and_empty_exhaus
         graph_read: None,
         ..
     } = scan_partition_documents(
-            &transaction,
-            scope,
-            &operation,
-            crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
-            &progress,
-            batch_limits(8, seed_limit, u64::MAX, u64::MAX),
-            document_limits(),
-            IndexLifecycleScanTuning::default(),
-        )
-        .await
-        .unwrap()
+        &transaction,
+        scope,
+        &operation,
+        crate::index_lifecycle::text::TextLifecycleDefinition::Ranked(&definition),
+        &progress,
+        batch_limits(8, seed_limit, u64::MAX, u64::MAX),
+        document_limits(),
+        IndexLifecycleScanTuning::default(),
+    )
+    .await
+    .unwrap()
     else {
         panic!("root plus first state row is bounded as one seed observation")
     };

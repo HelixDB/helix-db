@@ -2,9 +2,7 @@
 
 use std::num::{NonZeroU64, NonZeroUsize};
 
-use db::config::{
-    SearchIndexBackfillLimits, SearchIndexBatchLimits, TextBackfillCompactionLimits,
-};
+use db::config::{SearchIndexBackfillLimits, SearchIndexBatchLimits, TextBackfillCompactionLimits};
 use db::encoding::v2::keys::scope::DataScope;
 use db::index_lifecycle::{
     IndexOperationId, IndexOperationStage, IndexOperationStageMetrics, IndexOperationStatus,
@@ -43,10 +41,7 @@ async fn load_passages(db: &HelixDB, count: usize, partitions: usize) {
                     ("body", PropertyInput::from(body_for(index))),
                 ]
             };
-            write = write.var_as(
-                &format!("p{index}"),
-                traversal::g().add_n(LABEL, props),
-            );
+            write = write.var_as(&format!("p{index}"), traversal::g().add_n(LABEL, props));
         }
         let last = format!("p{}", end - 1);
         Box::pin(db.query(QueryRequest::write(write.returning([last.as_str()]))))
@@ -56,14 +51,16 @@ async fn load_passages(db: &HelixDB, count: usize, partitions: usize) {
 }
 
 async fn create_text_index(db: &HelixDB) -> IndexOperationId {
-    let created = Box::pin(db.query(QueryRequest::write(
-        batch::write_batch()
-            .var_as(
-                "created",
-                traversal::g().create_text_index_nodes(LABEL, PROPERTY, Some(TENANT)),
-            )
-            .returning(["created"]),
-    )))
+    let created = Box::pin(
+        db.query(QueryRequest::write(
+            batch::write_batch()
+                .var_as(
+                    "created",
+                    traversal::g().create_text_index_nodes(LABEL, PROPERTY, Some(TENANT)),
+                )
+                .returning(["created"]),
+        )),
+    )
     .await
     .expect("create text index");
     IndexOperationId::new(
@@ -178,10 +175,10 @@ async fn assert_exact_bm25_parity(left: &HelixDB, right: &HelixDB, partitions: u
     }
 }
 
-fn stage_metric<'a>(
-    metrics: &'a [IndexOperationStageMetrics],
+fn stage_metric(
+    metrics: &[IndexOperationStageMetrics],
     stage: IndexOperationStage,
-) -> &'a IndexOperationStageMetrics {
+) -> &IndexOperationStageMetrics {
     metrics
         .iter()
         .find(|metric| metric.stage == stage)
@@ -263,10 +260,12 @@ async fn spilled_quiescent_build_completes_without_source_rereads_and_matches_no
         status.common().progress.entities > 0
     })
     .await;
-    Box::pin(normal_db.query(QueryRequest::write(batch::write_batch().var_as(
-        "marker",
-        traversal::g().add_n("Marker", vec![("note", PropertyInput::from("break-seq"))]),
-    ))))
+    Box::pin(
+        normal_db.query(QueryRequest::write(batch::write_batch().var_as(
+            "marker",
+            traversal::g().add_n("Marker", vec![("note", PropertyInput::from("break-seq"))]),
+        ))),
+    )
     .await
     .expect("marker write commits");
     let normal_status = drive_to_succeeded(&normal_db, &normal_controller, normal_op).await;
@@ -324,13 +323,14 @@ async fn quiescent_build_falls_back_cleanly_on_concurrent_writes_mid_scan_and_mi
             .await;
         }
 
-        Box::pin(db.query(QueryRequest::write(
-            batch::write_batch()
-                .var_as(
-                    "added0",
-                    traversal::g().add_n(
-                        LABEL,
-                        vec![
+        Box::pin(
+            db.query(QueryRequest::write(
+                batch::write_batch()
+                    .var_as(
+                        "added0",
+                        traversal::g().add_n(
+                            LABEL,
+                            vec![
                             ("tenant", PropertyInput::from("tenant-00")),
                             (
                                 "body",
@@ -339,24 +339,25 @@ async fn quiescent_build_falls_back_cleanly_on_concurrent_writes_mid_scan_and_mi
                                 ),
                             ),
                         ],
-                    ),
-                )
-                .var_as(
-                    "added1",
-                    traversal::g().add_n(
-                        LABEL,
-                        vec![
-                            ("tenant", PropertyInput::from("tenant-02")),
-                            (
-                                "body",
-                                PropertyInput::from(
-                                    "slatedb manifest tantivy topic3 concurrent write omega",
+                        ),
+                    )
+                    .var_as(
+                        "added1",
+                        traversal::g().add_n(
+                            LABEL,
+                            vec![
+                                ("tenant", PropertyInput::from("tenant-02")),
+                                (
+                                    "body",
+                                    PropertyInput::from(
+                                        "slatedb manifest tantivy topic3 concurrent write omega",
+                                    ),
                                 ),
-                            ),
-                        ],
+                            ],
+                        ),
                     ),
-                ),
-        )))
+            )),
+        )
         .await
         .expect("concurrent inserts succeed");
 
@@ -386,13 +387,14 @@ async fn quiescent_build_falls_back_cleanly_on_concurrent_writes_mid_scan_and_mi
         .await
         .expect("reference db opens");
         load_passages(&reference_db, count, partitions).await;
-        Box::pin(reference_db.query(QueryRequest::write(
-            batch::write_batch()
-                .var_as(
-                    "added0",
-                    traversal::g().add_n(
-                        LABEL,
-                        vec![
+        Box::pin(
+            reference_db.query(QueryRequest::write(
+                batch::write_batch()
+                    .var_as(
+                        "added0",
+                        traversal::g().add_n(
+                            LABEL,
+                            vec![
                             ("tenant", PropertyInput::from("tenant-00")),
                             (
                                 "body",
@@ -401,24 +403,25 @@ async fn quiescent_build_falls_back_cleanly_on_concurrent_writes_mid_scan_and_mi
                                 ),
                             ),
                         ],
-                    ),
-                )
-                .var_as(
-                    "added1",
-                    traversal::g().add_n(
-                        LABEL,
-                        vec![
-                            ("tenant", PropertyInput::from("tenant-02")),
-                            (
-                                "body",
-                                PropertyInput::from(
-                                    "slatedb manifest tantivy topic3 concurrent write omega",
+                        ),
+                    )
+                    .var_as(
+                        "added1",
+                        traversal::g().add_n(
+                            LABEL,
+                            vec![
+                                ("tenant", PropertyInput::from("tenant-02")),
+                                (
+                                    "body",
+                                    PropertyInput::from(
+                                        "slatedb manifest tantivy topic3 concurrent write omega",
+                                    ),
                                 ),
-                            ),
-                        ],
+                            ],
+                        ),
                     ),
-                ),
-        )))
+            )),
+        )
         .await
         .expect("reference inserts succeed");
         let reference_op = create_text_index(&reference_db).await;
@@ -601,4 +604,98 @@ async fn quiescent_build_falls_back_when_temporary_disk_limit_is_exceeded() {
     drive_to_succeeded(&reference_db, &reference_controller, reference_op).await;
 
     assert_exact_bm25_parity(&db, &reference_db, partitions).await;
+}
+
+#[tokio::test]
+async fn multi_pass_compaction_matches_normal_build_with_zero_ulp_parity() {
+    let partitions = 1;
+    let count = 640;
+    let defaults = SearchIndexBackfillLimits::default();
+    let small_batch = SearchIndexBatchLimits::try_new(
+        NonZeroUsize::new(64).expect("positive"),
+        defaults.text_batch().max_input_bytes(),
+        defaults.text_batch().max_output_operations(),
+        defaults.text_batch().max_output_bytes(),
+        defaults.text_batch().max_single_vector_output_bytes(),
+    )
+    .expect("small batch valid");
+    let low_fan_in = TextBackfillCompactionLimits::new(
+        NonZeroUsize::new(3).expect("positive"),
+        defaults.text_compaction().max_input_bytes(),
+        defaults.text_compaction().max_temporary_disk_bytes(),
+        defaults.text_compaction().max_output_blob_bytes(),
+        defaults.text_compaction().max_manifest_bytes(),
+    );
+    let limits = SearchIndexBackfillLimits::try_new(
+        small_batch,
+        defaults.edge_property_read_batch(),
+        defaults.text_artifacts(),
+        low_fan_in,
+    )
+    .expect("multi-pass compaction limits valid");
+    let config = DbConfig::new().with_search_index_backfill_limits(limits);
+
+    let quiescent_dir = TempDir::new().expect("quiescent multi-pass tempdir");
+    let quiescent_db = HelixDB::open_for_index_lifecycle_testing(
+        HelixDbSource::Disk {
+            root: quiescent_dir.path().to_path_buf(),
+            database: "quiescent-multi-pass".to_string(),
+        },
+        config.clone(),
+        LifecycleTestScheduling::Explicit,
+    )
+    .await
+    .expect("quiescent db opens");
+    load_passages(&quiescent_db, count, partitions).await;
+    let op_id = create_text_index(&quiescent_db).await;
+    let controller = LifecycleTestController::new();
+    let status = drive_to_succeeded(&quiescent_db, &controller, op_id).await;
+    let metrics = status
+        .common()
+        .stage_metrics
+        .as_ref()
+        .expect("stage metrics present");
+    let compact = stage_metric(metrics, IndexOperationStage::Compact);
+    assert!(
+        compact.steps >= 5,
+        "10 splits at max_fan_in=3 must execute multiple compaction rounds: {compact:?}"
+    );
+    assert!(compact.input_bytes > 0 && compact.upload_bytes > 0);
+
+    let normal_dir = TempDir::new().expect("normal multi-pass tempdir");
+    let normal_db = HelixDB::open_for_index_lifecycle_testing(
+        HelixDbSource::Disk {
+            root: normal_dir.path().to_path_buf(),
+            database: "normal-multi-pass".to_string(),
+        },
+        config,
+        LifecycleTestScheduling::Explicit,
+    )
+    .await
+    .expect("normal db opens");
+    load_passages(&normal_db, count, partitions).await;
+    let normal_op = create_text_index(&normal_db).await;
+    let normal_controller = LifecycleTestController::new();
+    drive_until(&normal_db, &normal_controller, normal_op, |status| {
+        status.common().stage == IndexOperationStage::Scan && status.common().progress.entities > 0
+    })
+    .await;
+    Box::pin(
+        normal_db.query(QueryRequest::write(
+            batch::write_batch()
+                .var_as(
+                    "extra",
+                    traversal::g().add_n(
+                        "Other",
+                        vec![("name", PropertyInput::from("forces-normal-fallback"))],
+                    ),
+                )
+                .returning(["extra"]),
+        )),
+    )
+    .await
+    .expect("unrelated write forces normal reconciliation path");
+    drive_to_succeeded(&normal_db, &normal_controller, normal_op).await;
+
+    assert_exact_bm25_parity(&quiescent_db, &normal_db, partitions).await;
 }

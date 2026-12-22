@@ -272,15 +272,19 @@ async fn run() {
     let partitions = env_usize("HELIX_TEXT_BACKFILL_PARTITIONS", DEFAULT_PARTITIONS);
 
     let tempdir = TempDir::new().expect("tempdir creates");
-    let db = HelixDB::open_with_config(
-        HelixDbSource::Disk {
-            root: tempdir.path().to_path_buf(),
-            database: "text-backfill-quiescent".to_string(),
-        },
-        DbConfig::new(),
-    )
-    .await
-    .expect("local-disk HelixDB opens");
+    let source = HelixDbSource::Disk {
+        root: tempdir.path().to_path_buf(),
+        database: "text-backfill-quiescent".to_string(),
+    };
+    let db = if std::env::var("HELIX_TEXT_BACKFILL_CONFIG").as_deref() == Ok("embedded") {
+        HelixDB::open(source)
+            .await
+            .expect("embedded local-disk HelixDB opens")
+    } else {
+        HelixDB::open_with_config(source, DbConfig::new())
+            .await
+            .expect("local-disk HelixDB opens")
+    };
 
     let load_started = Instant::now();
     load_corpus(&db, passages, partitions).await;
@@ -290,14 +294,16 @@ async fn run() {
     let hwm_before_kib = proc_memory_kib("VmHWM:").unwrap_or(0);
 
     let create_started = Instant::now();
-    let create_response = Box::pin(db.query(QueryRequest::write(
-        batch::write_batch()
-            .var_as(
-                "created",
-                traversal::g().create_text_index_nodes(LABEL, PROPERTY, Some(TENANT)),
-            )
-            .returning(["created"]),
-    )))
+    let create_response = Box::pin(
+        db.query(QueryRequest::write(
+            batch::write_batch()
+                .var_as(
+                    "created",
+                    traversal::g().create_text_index_nodes(LABEL, PROPERTY, Some(TENANT)),
+                )
+                .returning(["created"]),
+        )),
+    )
     .await
     .expect("create text index succeeds");
     let operation_id_str = create_response["created"]["operation_id"]
@@ -317,7 +323,9 @@ async fn run() {
             IndexOperationStatus::Queued { .. } | IndexOperationStatus::Running { .. } => {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            other => break other,
+            other @ (IndexOperationStatus::Blocked { .. }
+            | IndexOperationStatus::Succeeded { .. }
+            | IndexOperationStatus::Aborted { .. }) => break other,
         }
     };
     let build_elapsed = create_started.elapsed();

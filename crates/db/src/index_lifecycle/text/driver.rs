@@ -512,10 +512,8 @@ impl PreparedTextOperationStep {
                         "prepared text repository step no longer matches its claimed operation",
                     ));
                 }
-                for expected in &prepared.expected_reads {
-                    if transaction.get(&expected.key).await? != expected.value {
-                        return Ok(IndexOperationStepResult::TransientFailure);
-                    }
+                if !expected_reads_are_current(transaction, &prepared.expected_reads).await? {
+                    return Ok(IndexOperationStepResult::TransientFailure);
                 }
                 for write in &prepared.writes {
                     write.stage(transaction)?;
@@ -533,10 +531,8 @@ impl PreparedTextOperationStep {
                         "prepared text partition upload targets an occupied artifact key",
                     ));
                 }
-                for expected in &prepared.expected_reads {
-                    if transaction.get(&expected.key).await? != expected.value {
-                        return Ok(IndexOperationStepResult::TransientFailure);
-                    }
+                if !expected_reads_are_current(transaction, &prepared.expected_reads).await? {
+                    return Ok(IndexOperationStepResult::TransientFailure);
                 }
                 for write in &prepared.lifecycle_writes {
                     write.stage(transaction)?;
@@ -565,10 +561,8 @@ impl PreparedTextOperationStep {
                         "prepared text compaction retirement no longer matches its claimed operation",
                     ));
                 }
-                for expected in &prepared.expected_reads {
-                    if transaction.get(&expected.key).await? != expected.value {
-                        return Ok(IndexOperationStepResult::TransientFailure);
-                    }
+                if !expected_reads_are_current(transaction, &prepared.expected_reads).await? {
+                    return Ok(IndexOperationStepResult::TransientFailure);
                 }
                 super::compaction::stage_input_retirement(
                     transaction,
@@ -590,10 +584,8 @@ impl PreparedTextOperationStep {
                 if !prepared.range.is_current(transaction).await? {
                     return Ok(IndexOperationStepResult::TransientFailure);
                 }
-                for expected in &prepared.expected_reads {
-                    if transaction.get(&expected.key).await? != expected.value {
-                        return Ok(IndexOperationStepResult::TransientFailure);
-                    }
+                if !expected_reads_are_current(transaction, &prepared.expected_reads).await? {
+                    return Ok(IndexOperationStepResult::TransientFailure);
                 }
                 Ok(prepared.result.clone())
             }
@@ -972,8 +964,15 @@ impl IndexOperationDriver for TextIndexDriver {
                 )
             }
             IndexOperationProgress::TextCleanup(progress) => IndexOperationStepExecution::new(
-                super::cleanup::step_cleanup(transaction, scope, operation, progress, false, limits)
-                    .await?,
+                super::cleanup::step_cleanup(
+                    transaction,
+                    scope,
+                    operation,
+                    progress,
+                    false,
+                    limits,
+                )
+                .await?,
             ),
             IndexOperationProgress::SecondaryBuild(_)
             | IndexOperationProgress::VectorBuild(_)
@@ -1638,6 +1637,30 @@ async fn prepare_compaction_step(
             source_bytes_read: 0,
         },
     )))
+}
+
+const EXPECTED_READ_MULTI_GET_CHUNK: usize = 4_096;
+
+async fn expected_reads_are_current(
+    transaction: &impl Mutation,
+    expected_reads: &[PreparedTextExpectedRead],
+) -> Result<bool> {
+    if let [expected] = expected_reads {
+        return Ok(transaction.get(&expected.key).await? == expected.value);
+    }
+    for chunk in expected_reads.chunks(EXPECTED_READ_MULTI_GET_CHUNK) {
+        let keys = chunk
+            .iter()
+            .map(|expected| expected.key.clone())
+            .collect::<Vec<_>>();
+        let observed = transaction.multi_get(&keys).await?;
+        for (expected, value) in chunk.iter().zip(observed) {
+            if value != expected.value {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Converts physical compaction failures into retryable I/O or durable corruption.
@@ -2859,7 +2882,7 @@ async fn scan_source(
             complete_cursor: IndexCursor,
             entity: IndexEntity,
             partition: TextPartition,
-            contribution: work::TextStatisticsContribution,
+            contribution: Box<work::TextStatisticsContribution>,
             state_key: Bytes,
             applied_key: Bytes,
             graph_input_bytes: u64,
@@ -2993,7 +3016,7 @@ async fn scan_source(
                 complete_cursor,
                 entity,
                 partition,
-                contribution,
+                contribution: Box::new(contribution),
                 state_key,
                 applied_key,
                 graph_input_bytes,
@@ -3034,7 +3057,7 @@ async fn scan_source(
                 operation.generation(),
                 partition,
             ));
-            if let work::TextStatisticsContribution::Present { terms, .. } = contribution {
+            if let work::TextStatisticsContribution::Present { terms, .. } = contribution.as_ref() {
                 for term in terms {
                     stats_prefetch_keys.push(super::statistics::term_key(
                         scope,
@@ -3150,7 +3173,7 @@ async fn scan_source(
                         operation.index_id(),
                         operation.generation(),
                         entity,
-                        contribution,
+                        *contribution,
                     )
                     .await?
                     else {
@@ -3163,11 +3186,8 @@ async fn scan_source(
                         batch_entities = batch_entities
                             .checked_add(1)
                             .ok_or_else(|| corruption("text batch entity count overflowed"))?;
-                        batch_input_bytes = checked_add(
-                            batch_input_bytes,
-                            graph_input_bytes,
-                            "batch input bytes",
-                        )?;
+                        batch_input_bytes =
+                            checked_add(batch_input_bytes, graph_input_bytes, "batch input bytes")?;
                         cursor = Some(complete_cursor);
                         continue;
                     };
