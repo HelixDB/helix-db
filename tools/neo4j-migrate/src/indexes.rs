@@ -60,13 +60,16 @@ pub async fn wait(sink: &Sink, operation_id: &str) -> anyhow::Result<()> {
 
 /// A uniqueness conversion has no mirrored operation ID in the checkpoint.
 /// Requeue a blocked build once per finalize invocation, at its durable
-/// position. Persistent bad data must return control to the operator.
+/// position. Persistent bad data must return control to the operator, and
+/// only after an abort: no later command could find the build again, and it
+/// would keep rejecting writes even after Neo4j drops the constraint.
 async fn wait_for(
     sink: &Sink,
     operation_id: &str,
     unique: Option<&IndexSpec>,
 ) -> anyhow::Result<()> {
     let mut retried = false;
+    let mut blocker = None;
     let mut delay = Duration::from_millis(50);
     loop {
         let response = sink
@@ -84,18 +87,30 @@ async fn wait_for(
                          Check constraint values, repeat verification and rerun `finalize`."
                     ))
                 };
-                if status == "aborted" || retried {
+                if status == "aborted" {
                     return Err(problem(
-                        find_str(&response, "message")
-                            .or_else(|| find_str(&response, "blocker_code"))
+                        blocker
+                            .as_deref()
                             .unwrap_or("Uniqueness could not be enforced."),
                     )
                     .into());
                 }
+                let (action, request) = match retried {
+                    false => ("retry", requests::retry_index_operation(operation_id)),
+                    true => {
+                        blocker.get_or_insert_with(|| {
+                            let cause = find_str(&response, "message")
+                                .or_else(|| find_str(&response, "blocker_code"))
+                                .unwrap_or("source data");
+                            format!("The build was blocked by {cause}.")
+                        });
+                        ("abort", requests::abort_index_operation(operation_id))
+                    }
+                };
                 retried = true;
-                sink.send(&requests::retry_index_operation(operation_id), true)
+                sink.send(&request, true)
                     .await
-                    .map_err(|err| problem(&format!("retry failed: {err}")))?;
+                    .map_err(|err| problem(&format!("{action} failed: {err}")))?;
             }
             _ => {}
         }
@@ -605,9 +620,10 @@ impl Builds {
     }
 }
 
-/// Make mirrored uniqueness constraints unique, once replay is finished and
-/// the source is read-only: drop each non-unique equality index and build
-/// the unique one, waiting for it. Fails if the data has duplicates.
+/// Check that every current Neo4j index is active in Helix, then make
+/// mirrored uniqueness constraints unique, once replay is finished and the
+/// source is read-only: drop each non-unique equality index and build the
+/// unique one, waiting for it. Fails if the data has duplicates.
 pub async fn finalize(
     sink: &Sink,
     builds: &Builds,
@@ -615,6 +631,44 @@ pub async fn finalize(
     deadline: Instant,
 ) -> anyhow::Result<()> {
     builds.ensure_complete(indexes)?;
+    // CDC carries no index changes, so Neo4j may define indexes that no run
+    // has mirrored yet. Only read here: `run --retry-indexes` creates them.
+    let mut current = Builds::default();
+    let mut missing = Vec::new();
+    for spec in indexes
+        .iter()
+        .filter(|index| !matches!(index, SourceIndex::Unique { .. }))
+        .filter_map(mirror_spec)
+    {
+        match lookup_build(sink, &spec, deadline).await? {
+            BuildLookup::Retained(operation_id) => {
+                current.tracked.push(Tracked::new(MirroredBuild {
+                    index: spec,
+                    operation_id,
+                }))
+            }
+            BuildLookup::Missing | BuildLookup::Expired => missing.push(format!("{spec:?}")),
+            BuildLookup::Unsupported => {
+                tracing::warn!(
+                    "Helix cannot look up indexes by definition. \
+                     Indexes added or changed in Neo4j since mirroring are not checked."
+                );
+                break;
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(BuildError::Incomplete(format!(
+            "Neo4j defines indexes that Helix does not have. Use `run --retry-indexes`, \
+             then repeat verification and `finalize`. {}",
+            missing.join(", ")
+        ))
+        .into());
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    current.wait(sink, remaining, WATCH_EVERY).await?;
+    current.ensure_complete(indexes)?;
+
     // A uniqueness conversion may start several new operations. Share the
     // original deadline across the requests and all of their status polls.
     async fn bounded<T>(

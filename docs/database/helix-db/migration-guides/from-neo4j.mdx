@@ -113,7 +113,7 @@ These steps apply to a migration with CDC. For an offline migration with `--no-c
 
 3. Run `helix-neo4j-migrate status` until `pending_cdc_events` is `0`. Then stop the migrator with SIGTERM or Ctrl+C. It finishes the current batch, checks that the source is read-only with nothing pending, releases its lease, and exits `0` (otherwise `75`).
 4. Run `helix-neo4j-migrate verify --full`, or `verify --sample N` on very large graphs. `verify` checks counts per label and relationship type, compares properties and endpoints exactly, and fails if any event was dead-lettered. It exits non-zero on any difference.
-5. Run `helix-neo4j-migrate finalize`. It waits for the mirrored index builds, then makes mirrored uniqueness constraints unique. During replay they are non-unique indexes, because one Neo4j transaction can move a unique value between nodes. You can rerun `finalize` safely. Wait for a successful exit before switching the app over.
+5. Run `helix-neo4j-migrate finalize`. It waits for the mirrored index builds, checks that every current Neo4j index is active in Helix, then makes mirrored uniqueness constraints unique. During replay they are non-unique indexes, because one Neo4j transaction can move a unique value between nodes. You can rerun `finalize` safely. Wait for a successful exit before switching the app over.
 6. Point your application at Helix. Keep Neo4j read-only as the rollback.
 
 ### Offline cutover
@@ -173,9 +173,11 @@ For an aborted, unverified or blocked index, inspect the reported definition and
 
 1. **With CDC**, briefly allow writes to Neo4j to correct the source data or change the index definition. Restore read-only access immediately. **With `--no-cdc`**, make the same data correction in both Neo4j and Helix and restore Neo4j to read-only. Resuming skips rows already copied. If only Helix has incorrect data, repair it to match Neo4j.
 2. Run `helix-neo4j-migrate run --retry-indexes` (add `--no-cdc` for an offline migration). After catch-up and any pending builds or aborts, the migrator reads the current Neo4j definitions. It checks for existing builds from an interrupted plan without recreating removed definitions. If an active Helix index conflicts with the new definition, reconcile it before retrying. With `--follow`, replay continues while previous builds settle. Before cutover, confirm that `status` shows zero pending CDC events.
-3. Run `helix-neo4j-migrate verify --full`, then `helix-neo4j-migrate finalize`. If only the final uniqueness conversion blocked and Helix now matches the unchanged source, go straight to this step. Each `finalize` can retry a blocked unique build once.
+3. Run `helix-neo4j-migrate verify --full`, then `helix-neo4j-migrate finalize`. If only the final uniqueness conversion blocked and Helix now matches the unchanged source, go straight to this step. `finalize` retries a blocked unique build once, then aborts it so that it stops rejecting writes. The next `finalize` builds it again.
 
-If Helix predates `get_index_build`, the migrator warns when it cannot recover a lost operation ID. Opting out saves unresolved definitions for lookup on the next run. Upgrade Helix and resume with the same checkpoint to monitor those builds before cutover. On older servers the migrator still submits only current definitions after catch-up. When you re-enable mirroring, it leaves uniqueness to `finalize` to preserve any constraints already converted.
+CDC carries no index changes. If you add or redefine a Neo4j index after mirroring, `finalize` exits `4` and names it. Follow steps 2 and 3. If `finalize` exits `3` during a uniqueness conversion, its build keeps running. Finish it with another `finalize` before removing that constraint from Neo4j, or drop the unique index in Helix yourself.
+
+If Helix predates `get_index_build`, the migrator warns when it cannot recover a lost operation ID. Opting out saves unresolved definitions for lookup on the next run. Upgrade Helix and resume with the same checkpoint to monitor those builds before cutover. On older servers the migrator still submits only current definitions after catch-up. When you re-enable mirroring, it leaves uniqueness to `finalize` to preserve any constraints already converted. `finalize` cannot check for indexes added or redefined after mirroring and warns instead.
 
 ## Configuration
 

@@ -97,7 +97,8 @@ spec:
    builds the checkpoint lists (aborting any blocked by source data). While
    replay runs, mirrored uniqueness constraints are non-unique indexes,
    because one Neo4j transaction can move a unique value between nodes. This
-   step then makes them unique. It is safe to rerun. **Only switch the app
+   step checks that every current Neo4j index is active in Helix, then makes
+   the constraints unique. It is safe to rerun. **Only switch the app
    over after both verification and `finalize` succeed.**
 6. Point the app at Helix. Keep Neo4j read-only as the rollback.
 
@@ -171,8 +172,15 @@ and operation ID. Keep Neo4j read-only except for controlled repairs.
    events.
 3. Run `helix-neo4j-migrate verify --full`, then `helix-neo4j-migrate finalize`.
    If only the final uniqueness conversion blocked and Helix now matches
-   the unchanged source, go straight to this step. Each `finalize` can
-   retry a blocked unique build once.
+   the unchanged source, go straight to this step. `finalize` retries a
+   blocked unique build once, then aborts it so that it stops rejecting
+   writes. The next `finalize` builds it again.
+
+CDC carries no index changes. If you add or redefine a Neo4j index after
+mirroring, `finalize` exits `4` and names it. Follow steps 2 and 3. If
+`finalize` exits `3` during a uniqueness conversion, its build keeps running.
+Finish it with another `finalize` before removing that constraint from Neo4j,
+or drop the unique index in Helix yourself.
 
 If Helix predates `get_index_build`, the migrator warns when it cannot
 recover a lost operation ID. Opting out saves unresolved definitions for
@@ -180,7 +188,8 @@ lookup on the next run. Upgrade Helix and resume with the same checkpoint
 to monitor those builds before cutover. On older servers the migrator
 still submits only current definitions after catch-up. When you re-enable
 mirroring, it leaves uniqueness to `finalize` to preserve any constraints
-already converted.
+already converted. `finalize` cannot check for indexes added or redefined
+after mirroring and warns instead.
 
 ## How Neo4j maps to Helix
 
