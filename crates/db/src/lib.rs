@@ -23,6 +23,7 @@ mod allocation_testing;
 #[cfg(test)]
 mod test_isolation;
 
+pub mod backup;
 mod batch_reads;
 #[cfg(feature = "async-index-benchmark")]
 #[doc(hidden)]
@@ -45,6 +46,7 @@ mod merge_operator;
 #[cfg(any(test, feature = "index-lifecycle-testing"))]
 pub mod migration_parity;
 pub mod migrations;
+pub mod object_store_check;
 mod query_resources;
 pub mod query_service;
 mod runtime_dependencies;
@@ -434,6 +436,94 @@ pub enum HelixDbSource {
         /// The bucket and the service that holds it.
         bucket: ObjectStorageBucket,
     },
+    /// An object store the caller built: its own credentials, a wrapper, or a
+    /// test store.
+    ///
+    /// Writers advance GC boundary files as their settings say, so the store
+    /// must support conditional overwrites (`PutMode::Update`), as S3, GCS,
+    /// Azure and the in-memory store do. Opens get the general runtime
+    /// defaults, as [`Self::ObjectStorage`] does.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use db::{HelixDB, HelixDbSource};
+    /// use slatedb::object_store::{memory::InMemory, ObjectStore};
+    ///
+    /// # tokio_test::block_on(async {
+    /// let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    /// let source = || HelixDbSource::ObjectStore {
+    ///     database: "db".to_string(),
+    ///     store: Arc::clone(&store),
+    /// };
+    /// let writer = HelixDB::open(source()).await.unwrap();
+    /// writer.close().await.unwrap();
+    /// // The database lives in the caller's store, where a second handle finds it.
+    /// let reader = HelixDB::open_reader(source()).await.unwrap();
+    /// reader.close().await.unwrap();
+    /// assert!(source().telemetry_deployment_id().is_none());
+    /// # });
+    /// ```
+    ObjectStore {
+        /// Logical database path inside the store.
+        database: String,
+        /// The store that holds the database.
+        store: Arc<dyn ObjectStore>,
+    },
+}
+
+/// Reads the writer epoch a database's newest manifest records, without
+/// opening a handle, through one object store built by
+/// [`HelixDbSource::stored_writer_epoch_reader`].
+///
+/// Each [`Self::read`] is one LIST of the manifest directory and one GET. It
+/// writes nothing, takes no fence and starts no background task, so it is safe
+/// beside a live writer and on storage that needs a writer migration before a
+/// handle can open.
+pub struct StoredWriterEpochReader(slatedb::admin::Admin);
+
+impl std::fmt::Debug for StoredWriterEpochReader {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StoredWriterEpochReader")
+            .finish_non_exhaustive()
+    }
+}
+
+impl StoredWriterEpochReader {
+    /// The writer epoch of the newest manifest; `None` until a writer first
+    /// opens the database.
+    ///
+    /// Epochs only grow, and a writer may open right after the read, so the
+    /// answer is a lower bound on the current epoch.
+    ///
+    /// ```
+    /// use db::HelixDbSource;
+    ///
+    /// # tokio_test::block_on(async {
+    /// let root = tempfile::tempdir().unwrap();
+    /// let reader = HelixDbSource::Disk {
+    ///     root: root.path().to_path_buf(),
+    ///     database: "db".to_string(),
+    /// }
+    /// .stored_writer_epoch_reader()
+    /// .unwrap();
+    /// // Reading creates nothing, so fresh storage stays fresh.
+    /// assert_eq!(reader.read().await.unwrap(), None);
+    /// assert_eq!(reader.read().await.unwrap(), None);
+    /// assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    /// # });
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The store refuses a request with a permanent error. `SlateDB` retries
+    /// transient store errors without limit, so against a store that never
+    /// recovers the call never returns: callers bound it with a timeout.
+    pub async fn read(&self) -> Result<Option<NonZeroU64>> {
+        let manifest = self.0.read_manifest(None).await?;
+        Ok(manifest.and_then(|manifest| NonZeroU64::new(manifest.writer_epoch())))
+    }
 }
 
 /// The bucket an [`HelixDbSource::ObjectStorage`] database lives in, and the
@@ -541,7 +631,10 @@ impl HelixDbSource {
                     ))
                 }
             },
-            Self::InMemory { .. } | Self::InMemoryToken { .. } | Self::Disk { .. } => None,
+            Self::InMemory { .. }
+            | Self::InMemoryToken { .. }
+            | Self::Disk { .. }
+            | Self::ObjectStore { .. } => None,
         }
     }
 
@@ -556,8 +649,55 @@ impl HelixDbSource {
                 DbConfig::embedded_default(EmbeddedStorageProfile::InMemory)
             }
             Self::Disk { .. } => DbConfig::embedded_default(EmbeddedStorageProfile::Disk),
-            Self::ObjectStorage { .. } => DbConfig::new(),
+            Self::ObjectStorage { .. } | Self::ObjectStore { .. } => DbConfig::new(),
         }
+    }
+
+    /// A reader of the writer epoch this source's newest manifest records,
+    /// which needs no handle ([`StoredWriterEpochReader`]).
+    ///
+    /// Builds the source's object store now, once: every
+    /// [`StoredWriterEpochReader::read`] reuses its client, so a caller that
+    /// polls keeps one credential cache and one connection pool instead of
+    /// building them for each read. [`Self::InMemory`] builds a store no one
+    /// else holds, so its reader always reads `None`; share one in-memory
+    /// store through [`Self::InMemoryToken`].
+    ///
+    /// ```
+    /// use std::num::NonZeroU64;
+    ///
+    /// use db::{DbConfig, HelixDB, HelixDbSource, ManagedWriterOpenIntent, ProcessLocalDatabaseToken};
+    ///
+    /// # tokio_test::block_on(async {
+    /// let token = ProcessLocalDatabaseToken::new("db").unwrap();
+    /// let source = || HelixDbSource::InMemoryToken { token: token.clone() };
+    /// let reader = source().stored_writer_epoch_reader().unwrap();
+    /// assert_eq!(reader.read().await.unwrap(), None);
+    ///
+    /// let epoch = NonZeroU64::new(7).unwrap();
+    /// let writer = HelixDB::open_managed_writer_with_config(
+    ///     source(),
+    ///     DbConfig::new(),
+    ///     epoch,
+    ///     ManagedWriterOpenIntent::Bootstrap,
+    /// )
+    /// .await
+    /// .unwrap();
+    /// assert_eq!(reader.read().await.unwrap(), Some(epoch));
+    /// writer.close().await.unwrap();
+    /// # });
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Building the object store fails: a [`Self::Disk`] root that does not
+    /// exist, say, or an [`Self::ObjectStorage`] configuration its builder
+    /// rejects.
+    pub fn stored_writer_epoch_reader(self) -> Result<StoredWriterEpochReader> {
+        let (path, store, _) = self.into_parts()?;
+        Ok(StoredWriterEpochReader(
+            slatedb::admin::Admin::builder(path, store).build(),
+        ))
     }
 
     /// The database path, its object store, and whether a writer's garbage
@@ -566,9 +706,10 @@ impl HelixDbSource {
         // LocalFileSystem cannot advance GC boundary files: it has no conditional overwrite.
         let gc_boundary_files = match &self {
             Self::Disk { .. } => GcBoundaryFiles::Off,
-            Self::InMemory { .. } | Self::InMemoryToken { .. } | Self::ObjectStorage { .. } => {
-                GcBoundaryFiles::AsConfigured
-            }
+            Self::InMemory { .. }
+            | Self::InMemoryToken { .. }
+            | Self::ObjectStorage { .. }
+            | Self::ObjectStore { .. } => GcBoundaryFiles::AsConfigured,
         };
         let (path, object_store): (String, Arc<dyn ObjectStore>) = match self {
             Self::InMemory { database } => {
@@ -584,48 +725,68 @@ impl HelixDbSource {
                     Arc::new(LocalFileSystem::new_with_prefix(root)?.with_fsync(true));
                 (database, object_store)
             }
-            Self::ObjectStorage { database, bucket } => {
-                let object_store: Arc<dyn ObjectStore> = match bucket {
-                    ObjectStorageBucket::S3 {
-                        name,
-                        region,
-                        endpoint,
-                        allow_http,
-                    } => {
-                        let builder = AmazonS3Builder::from_env()
-                            .with_bucket_name(name)
-                            .with_region(region)
-                            .with_allow_http(allow_http);
-                        let builder = match endpoint {
-                            Some(endpoint) => builder.with_endpoint(endpoint),
-                            None => builder,
-                        };
-                        #[cfg(feature = "async-index-benchmark")]
-                        let builder =
-                            builder.with_http_connector(benchmark::io::Connector::default());
-                        Arc::new(builder.build()?)
-                    }
-                    ObjectStorageBucket::Gcs { name } => {
-                        let builder = GoogleCloudStorageBuilder::from_env().with_bucket_name(name);
-                        #[cfg(feature = "async-index-benchmark")]
-                        let builder =
-                            builder.with_http_connector(benchmark::io::Connector::default());
-                        Arc::new(builder.build()?)
-                    }
-                    ObjectStorageBucket::Azure { account, container } => {
-                        let builder = MicrosoftAzureBuilder::from_env()
-                            .with_account(account)
-                            .with_container_name(container);
-                        #[cfg(feature = "async-index-benchmark")]
-                        let builder =
-                            builder.with_http_connector(benchmark::io::Connector::default());
-                        Arc::new(builder.build()?)
-                    }
-                };
-                (database, object_store)
-            }
+            Self::ObjectStorage { database, bucket } => (database, bucket.object_store()?),
+            Self::ObjectStore { database, store } => (database, store),
         };
         Ok((path, object_store, gc_boundary_files))
+    }
+}
+
+impl ObjectStorageBucket {
+    /// A client for this bucket, the same one [`HelixDB`] opens it with, with
+    /// credentials from the environment as each variant documents. Building
+    /// it makes no request.
+    ///
+    /// ```
+    /// use db::ObjectStorageBucket;
+    ///
+    /// let bucket = ObjectStorageBucket::S3 {
+    ///     name: "acme-data".to_string(),
+    ///     region: "us-east-2".to_string(),
+    ///     endpoint: Some("http://minio:9000".to_string()),
+    ///     allow_http: true,
+    /// };
+    /// assert!(bucket.object_store().is_ok());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The service's builder error, such as malformed credentials.
+    pub fn object_store(self) -> Result<Arc<dyn ObjectStore>> {
+        Ok(match self {
+            Self::S3 {
+                name,
+                region,
+                endpoint,
+                allow_http,
+            } => {
+                let builder = AmazonS3Builder::from_env()
+                    .with_bucket_name(name)
+                    .with_region(region)
+                    .with_allow_http(allow_http);
+                let builder = match endpoint {
+                    Some(endpoint) => builder.with_endpoint(endpoint),
+                    None => builder,
+                };
+                #[cfg(feature = "async-index-benchmark")]
+                let builder = builder.with_http_connector(benchmark::io::Connector::default());
+                Arc::new(builder.build()?)
+            }
+            Self::Gcs { name } => {
+                let builder = GoogleCloudStorageBuilder::from_env().with_bucket_name(name);
+                #[cfg(feature = "async-index-benchmark")]
+                let builder = builder.with_http_connector(benchmark::io::Connector::default());
+                Arc::new(builder.build()?)
+            }
+            Self::Azure { account, container } => {
+                let builder = MicrosoftAzureBuilder::from_env()
+                    .with_account(account)
+                    .with_container_name(container);
+                #[cfg(feature = "async-index-benchmark")]
+                let builder = builder.with_http_connector(benchmark::io::Connector::default());
+                Arc::new(builder.build()?)
+            }
+        })
     }
 }
 
@@ -1695,7 +1856,7 @@ impl HelixDB {
         let slate_db_cache = build_slate_db_cache(config.cache().mode()).await?;
         log_stage("slatedb_cache_construction", stage_started);
         let write_runtime = write_runtime::WriteRuntime::start()?;
-        let settings = gc_boundary_files.writer_settings(&config);
+        let mut settings = gc_boundary_files.writer_settings(&config);
         let dropped = Arc::<index_lifecycle::dropped::Registry>::default();
         let compactor = index_lifecycle::dropped::compactor(
             &settings,
@@ -1704,12 +1865,30 @@ impl HelixDB {
             Arc::clone(&dropped),
         );
         let compaction_slots = index_lifecycle::dropped::compaction_slots(&settings);
+        // A filter needs its own collector builder, which SlateDB then prefers
+        // to the settings' collector options: move the options into the
+        // builder so the collector runs exactly as the settings say, and only
+        // when they enable one (SlateDB skips empty options the same way).
+        let gc_builder = config.gc_filter().and_then(|filter| {
+            let options = settings
+                .garbage_collector_options
+                .take_if(|options| !options.is_empty())?;
+            Some(
+                slatedb::GarbageCollectorBuilder::new(path.clone(), Arc::clone(&object_store))
+                    .with_options(options)
+                    .with_gc_filter(Arc::clone(filter)),
+            )
+        });
         let builder = Db::builder(path.clone(), Arc::clone(&object_store))
             .with_merge_operator(Arc::new(merge_operator::HelixMergeOperator::new()))
             .with_settings(settings)
             .with_write_runtime(write_runtime.handle());
-        let mut builder = match compactor {
+        let builder = match compactor {
             Some(compactor) => builder.with_compactor_builder(compactor),
+            None => builder,
+        };
+        let mut builder = match gc_builder {
+            Some(gc_builder) => builder.with_gc_builder(gc_builder),
             None => builder,
         };
         if let WriterOpenMode::Managed { writer_epoch, .. } = &open_mode {
@@ -3120,15 +3299,20 @@ impl HelixDB {
     ///
     /// Label scans and index builds read a label's rows through its bitmap,
     /// so a row the bitmap lacks is invisible to both; see
-    /// [`index_lifecycle::LabelBitmapAudit`]. This reads every node and edge
-    /// row of `scope` once.
+    /// [`index_lifecycle::LabelBitmapAudit`]. [`index_lifecycle::LabelAuditScan::Full`]
+    /// reads every node and edge row of `scope` once;
+    /// [`index_lifecycle::LabelAuditScan::Sampled`] reads bounded windows of
+    /// them and every label bitmap once, so its time stays flat with the
+    /// store's size.
     ///
     /// ```
     /// # #![recursion_limit = "256"]
     /// # tokio_test::block_on(async {
     /// use db::encoding::v2::keys::scope::DataScope;
+    /// use db::index_lifecycle::{LabelAuditSample, LabelAuditScan};
     /// use db::{HelixDB, HelixDbSource};
     /// use helix_ast::{batch, query::QueryRequest, traversal, value::PropertyInput};
+    /// use std::num::{NonZeroU32, NonZeroU64};
     ///
     /// let db = HelixDB::open(HelixDbSource::InMemory {
     ///     database: "label-bitmap-audit-example".to_string(),
@@ -3141,25 +3325,44 @@ impl HelixDB {
     ///         )
     ///         .returning(["created"]),
     /// )).await.unwrap();
-    /// let audit = db.audit_label_bitmaps(DataScope::LegacyUnscoped).await.unwrap();
+    /// let audit = db
+    ///     .audit_label_bitmaps(DataScope::LegacyUnscoped, LabelAuditScan::Full)
+    ///     .await
+    ///     .unwrap();
     /// assert!(audit.is_complete());
     /// assert_eq!(audit.findings[0].label, "User");
-    /// assert_eq!(audit.findings[0].rows, 1);
+    /// assert_eq!((audit.findings[0].rows, audit.findings[0].members), (1, 1));
+    ///
+    /// // A sampled audit of so small a store reads every row too.
+    /// let sample = LabelAuditSample {
+    ///     seed: 1,
+    ///     windows: NonZeroU32::new(4).unwrap(),
+    ///     window_rows: NonZeroU32::new(64).unwrap(),
+    ///     window_bytes: NonZeroU64::new(1 << 20).unwrap(),
+    /// };
+    /// let sampled = db
+    ///     .audit_label_bitmaps(DataScope::LegacyUnscoped, LabelAuditScan::Sampled(sample))
+    ///     .await
+    ///     .unwrap();
+    /// assert!(sampled.is_complete());
+    /// assert_eq!(sampled.scan, LabelAuditScan::Sampled(sample));
+    /// assert_eq!((sampled.findings[0].rows, sampled.findings[0].members), (1, 1));
     /// db.close().await.unwrap();
     /// # });
     /// ```
     pub async fn audit_label_bitmaps(
         &self,
         scope: DataScope,
+        scan: index_lifecycle::LabelAuditScan,
     ) -> Result<index_lifecycle::LabelBitmapAudit> {
         match self.storage() {
             HelixStorage::Reader(reader) => {
                 let snapshot = reader.snapshot().await?;
-                index_lifecycle::label_audit::audit(snapshot.as_ref(), scope).await
+                index_lifecycle::label_audit::audit(snapshot.as_ref(), scope, scan).await
             }
             HelixStorage::Writer(writer) => {
                 let snapshot = writer.db().snapshot()?;
-                index_lifecycle::label_audit::audit(snapshot.as_ref(), scope).await
+                index_lifecycle::label_audit::audit(snapshot.as_ref(), scope, scan).await
             }
         }
     }
@@ -8976,7 +9179,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             while users(
                 &reader
-                    .audit_label_bitmaps(scope)
+                    .audit_label_bitmaps(scope, index_lifecycle::LabelAuditScan::Full)
                     .await
                     .expect("reader audits"),
             ) < 30
@@ -9013,7 +9216,7 @@ mod tests {
         let audits = async {
             for _ in 0..20 {
                 let audit = reader
-                    .audit_label_bitmaps(scope)
+                    .audit_label_bitmaps(scope, index_lifecycle::LabelAuditScan::Full)
                     .await
                     .expect("reader audits");
                 assert!(audit.is_complete(), "{audit:?}");
@@ -9022,7 +9225,7 @@ mod tests {
         };
         tokio::join!(writes, audits);
         assert!(writer
-            .audit_label_bitmaps(scope)
+            .audit_label_bitmaps(scope, index_lifecycle::LabelAuditScan::Full)
             .await
             .expect("writer audits")
             .is_complete());

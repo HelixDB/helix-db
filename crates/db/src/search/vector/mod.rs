@@ -408,6 +408,12 @@ pub struct SearchParams {
 }
 
 /// SimHash execution mode for layer-0 search.
+///
+/// Only cosine indexes filter and sample. SimHash has no contract for
+/// Euclidean or Manhattan, and sampling exists only to pair with filtering,
+/// so their layer-0 search is exhaustive in every mode and never computes the
+/// query SimHash; only an explicit pre-SimHash sampling override below one
+/// still samples there, hashing the query to seed its draws.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimHashMode {
     /// Always execute SimHash fetch + threshold filtering.
@@ -479,7 +485,9 @@ impl SearchParams {
 
     /// Override stage-0 pre-SimHash sampling ratio.
     ///
-    /// This runs before SimHash thresholding and applies in all modes.
+    /// This runs before SimHash thresholding and applies in all modes and
+    /// metrics. A ratio below one makes search compute the query SimHash to
+    /// seed its sampling draws, even where SimHash never filters.
     pub fn with_pre_simhash_sampling_ratio(
         mut self,
         ratio: f32,
@@ -492,18 +500,6 @@ impl SearchParams {
     pub fn clear_pre_simhash_sampling_ratio_override(mut self) -> Self {
         self.pre_simhash_sampling_ratio_override = None;
         self
-    }
-
-    /// Reports whether filtering or sampling can consume the query SimHash.
-    ///
-    /// `Off` is exhaustive unless its explicit pre-filter sampling override is
-    /// below one. In that single closed state, layer zero never observes the
-    /// query fingerprint, so search may omit its projection work entirely.
-    pub(crate) fn requires_query_simhash(&self) -> bool {
-        !matches!(self.simhash_mode, SimHashMode::Off)
-            || self
-                .pre_simhash_sampling_ratio_override
-                .is_some_and(|ratio| ratio.get() < 1.0)
     }
 
     /// Configure adaptive SimHash bypass behavior.

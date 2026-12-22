@@ -19,6 +19,9 @@ pub(crate) fn range_ordering(
 }
 
 pub(crate) fn node_range_ordering(plan: &ir::NodeAccessPlan) -> properties::DeliveredOrdering {
+    if matches!(plan, ir::NodeAccessPlan::HybridSearch { .. }) {
+        return properties::DeliveredOrdering::ByKeys(ir::HybridSearchPlan::output_order());
+    }
     match exec::node_secondary_set(plan) {
         Some(
             exec::ExecNodeSecondarySetPlan::Range(driver)
@@ -29,6 +32,9 @@ pub(crate) fn node_range_ordering(plan: &ir::NodeAccessPlan) -> properties::Deli
 }
 
 pub(crate) fn edge_range_ordering(plan: &ir::EdgeAccessPlan) -> properties::DeliveredOrdering {
+    if matches!(plan, ir::EdgeAccessPlan::HybridSearch { .. }) {
+        return properties::DeliveredOrdering::ByKeys(ir::HybridSearchPlan::output_order());
+    }
     match exec::edge_secondary_set(plan) {
         Some(
             exec::ExecEdgeSecondarySetPlan::Range(driver)
@@ -126,6 +132,10 @@ pub(crate) fn executable_range_ordering(
                 exec::ExecEdgeSecondarySetPlan::Range(driver)
                 | exec::ExecEdgeSecondarySetPlan::OrderedIntersect { driver, .. },
         }) => range_ordering(&driver.key, driver.iteration),
+        exec::ExecAccessPlan::Node(exec::ExecNodeAccessPlan::HybridSearch { .. })
+        | exec::ExecAccessPlan::Edge(exec::ExecEdgeAccessPlan::HybridSearch { .. }) => {
+            properties::DeliveredOrdering::ByKeys(ir::HybridSearchPlan::output_order())
+        }
         _ => properties::DeliveredOrdering::Unordered,
     }
 }

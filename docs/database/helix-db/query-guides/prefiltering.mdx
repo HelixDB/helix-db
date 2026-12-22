@@ -10,7 +10,8 @@ pageType: "Guide"
 Prefiltering ranks only the nodes or edges that a traversal reaches, instead of a whole
 index. Use it when graph membership is a correctness boundary, such as "documents this
 user may access" or "products reachable from this category." It works the same way for
-vector and full-text search.
+vector, full-text, and [hybrid](/database/helix-db/query-guides/hybrid-search#prefilter-with-a-traversal)
+search.
 
 For why filtering before ranking matters, see
 [Filtered vector search](/learn/vector-search/filtered-vector-search).
@@ -28,8 +29,8 @@ membership → ranking → top k**.
 - The traversal is authoritative. A result outside the candidate set is never
   returned, even when approximate index structures accelerate ranking.
 - Output IDs are a deduplicated subset of the input IDs.
-- Each selected row keeps its bindings, path, and sack, with `$distance` (vector) or
-  `$score` (text) attached.
+- Each selected row keeps its bindings, path, and sack, with `$distance` (vector),
+  `$score` (text), or `$rrf_score` (hybrid) attached.
 - Candidates without the indexed property, or outside the passed tenant's partition, are
   dropped without an error.
 - An empty candidate stream returns no hits without checking the tenant value, query
@@ -456,6 +457,7 @@ stream. Go has separate node and edge methods.
 | --- | --- | --- | --- |
 | Vector | `vector_search_with`, or `vector_search` for literal inputs | `vectorSearchWith`, or `vectorSearch` | `VectorSearchNodesWithin`, `VectorSearchEdgesWithin` |
 | Text | `text_search_with`, or `text_search` for literal inputs | `textSearchWith`, or `textSearch` | `TextSearchNodesWithin`, `TextSearchEdgesWithin` |
+| Hybrid | `hybrid_search` | `hybridSearch` | `HybridSearchNodesWithin`, `HybridSearchEdgesWithin` |
 
 ## Result limits
 
@@ -463,7 +465,8 @@ stream. Go has separate node and edge methods.
 | --- | --- |
 | Vector | The request fails when `min(k, unique candidates)` exceeds 800. `k` is never reduced silently, so a larger `k` succeeds when 800 or fewer unique candidates exist. |
 | Text | At most `min(unique candidates, k, 800)` rows. |
-| Both | More than 1,000,000 unique candidates is a query error. |
+| Hybrid | Each arm's `k` is 1 to 800, and `limit` is at most both `k`s summed. See [hybrid search limits](/database/helix-db/query-guides/hybrid-search#limits). |
+| All | More than 1,000,000 unique candidates is a query error. |
 
 ## Unpublished changes
 
@@ -494,7 +497,8 @@ removed the value.
 - Create a compatible index for the candidate label and property. Vector queries must
   match the index dimension exactly.
 - Pass the same tenant value as the index when it is tenant-partitioned.
-- To return `$distance` or `$score` after traversing away from a hit, `bind` it; see
+- To return `$distance`, `$score`, or `$rrf_score` after traversing away from a hit,
+  `bind` it; see
   [Keep search scores after traversing](/database/helix-db/query-guides/projections#keep-search-scores-after-traversing).
 - Bound the candidate traversal when its size can grow without application limits.
 

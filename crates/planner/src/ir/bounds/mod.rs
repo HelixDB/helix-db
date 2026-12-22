@@ -11,7 +11,7 @@ mod stream;
 
 pub use search::{
     SearchLimitExpected, SearchLimitExprPlan, SearchLimitExprPlanError, SearchLimitPlan,
-    SearchLimitPlanError,
+    SearchLimitPlanError, MAX_SEARCH_RESULT_COUNT,
 };
 pub use stream::{
     StreamBoundExpected, StreamBoundExprPlan, StreamBoundExprPlanError, StreamBoundPlan,

@@ -354,6 +354,7 @@ async fn exact_storage_obeys_encoded_primitives() {
                             iteration,
                             limit,
                             &[],
+                            &[],
                             &UnobservedRangeScan
                         )
                         .await
@@ -374,6 +375,7 @@ async fn exact_storage_obeys_encoded_primitives() {
                         iteration,
                         Some(2),
                         &[&membership],
+                        &[],
                         &UnobservedRangeScan
                     )
                     .await
@@ -412,6 +414,7 @@ async fn exact_storage_obeys_encoded_primitives() {
                         helix_planner::ir::RangeScanIteration::Reverse,
                         limit,
                         &[],
+                        &[],
                         &UnobservedRangeScan
                     )
                     .await
@@ -429,6 +432,7 @@ async fn exact_storage_obeys_encoded_primitives() {
                     helix_planner::ir::RangeScanIteration::Reverse,
                     Some(2),
                     &[],
+                    &[],
                     &UnobservedRangeScan
                 )
                 .await
@@ -444,6 +448,7 @@ async fn exact_storage_obeys_encoded_primitives() {
                 helix_planner::ir::RangeScanIteration::Reverse,
                 Some(2),
                 &[],
+                &[],
                 &UnobservedRangeScan
             )
             .await
@@ -455,6 +460,7 @@ async fn exact_storage_obeys_encoded_primitives() {
                 helix_planner::ir::RangeScanIteration::Reverse,
                 Some(2),
                 &[&roaring::RoaringTreemap::new()],
+                &[],
                 &UnobservedRangeScan
             )
             .await

@@ -90,6 +90,24 @@ impl Drop for ExtraIndexReads<'_> {
     }
 }
 
+/// The filters of an ordered intersection, resolved for its range driver.
+#[derive(Default)]
+pub(in crate::execution::interpreter) struct OrderedFilters {
+    /// Sets every accepted driver row is in: none, or one intersected set.
+    pub(in crate::execution::interpreter) membership: Vec<bitmap::Bitmap>,
+    /// Ranges every accepted driver row's record satisfies.
+    pub(in crate::execution::interpreter) residual: Vec<OrderedResidual>,
+}
+
+/// A range filter of an ordered intersection checked on each driver row's
+/// record.
+pub(in crate::execution::interpreter) struct OrderedResidual {
+    pub(in crate::execution::interpreter) range: crate::index_lifecycle::secondary::ResidualRange,
+    /// The filter's own index, which the driver scan
+    /// [races](exec::RangeFilterRead::Raced), resolved in the scan's view.
+    pub(in crate::execution::interpreter) raced: Option<crate::index_lifecycle::IndexIdentity>,
+}
+
 /// Intersect `children` in the order they arrive.
 ///
 /// The first error ends the fold and is returned. No children intersect to
@@ -370,48 +388,145 @@ impl<'db> ExecutionContext<'db> {
         }
     }
 
-    /// Resolve the filters of an ordered node intersection concurrently, in
-    /// plan order, and intersect them into the one bitmap the range driver
-    /// checks.
+    /// Resolve the filters of an ordered node intersection for its range
+    /// `driver`, `limited` when a limit bounds the driver.
     ///
-    /// Intersecting before the driver runs keeps one bitmap no larger than the
-    /// smallest filter alive for the scan, one probe per driver entry, and lets
-    /// disjoint non-empty filters skip the range scan entirely.
-    pub(in crate::execution::interpreter) async fn node_secondary_filter_intersection(
+    /// A range filter read [per driver row or raced] becomes a residual check
+    /// made on the record read that verifies each driver entry, so it costs
+    /// no record read of its own; a raced one also has its index read in step
+    /// with the driver's, so an unlimited scan reads the records of the
+    /// smaller of the two. The other filters are read concurrently, in plan
+    /// order, and intersected into the one bitmap the driver checks.
+    /// Intersecting before the driver runs keeps one bitmap no larger than
+    /// the smallest filter alive for the scan, one probe per driver entry,
+    /// and lets disjoint non-empty filters skip the range scan entirely.
+    ///
+    /// [per driver row or raced]: exec::ExecNodeSecondaryRangePlan::read_as_filter
+    pub(in crate::execution::interpreter) async fn node_ordered_filters<'f>(
         &self,
-        filters: &[exec::ExecNodeSecondarySetPlan],
+        driver: &exec::ExecNodeSecondaryRangePlan,
+        filters: &'f [exec::ExecNodeSecondarySetPlan],
+        limited: bool,
         reads: NonZeroUsize,
-    ) -> Result<bitmap::Bitmap> {
-        intersection(
-            self.read_children(filters.iter().collect(), reads, |filter, reads| {
-                self.node_secondary_ids(filter, None, reads)
-            })
-            .and_then(|ids| future::ready(ids.into_bitmap(self.row_memory.as_ref()))),
-            self.row_memory.as_ref(),
+    ) -> Result<OrderedFilters> {
+        let residual = |filter: &'f exec::ExecNodeSecondarySetPlan| {
+            let exec::ExecNodeSecondarySetPlan::Range(range) = filter else {
+                return None;
+            };
+            match range.read_as_filter(driver, limited) {
+                exec::RangeFilterRead::Set => None,
+                read @ (exec::RangeFilterRead::PerDriverRow | exec::RangeFilterRead::Raced) => {
+                    Some((&range.key, &range.range, read))
+                }
+            }
+        };
+        let sets = filters
+            .iter()
+            .filter(|&filter| residual(filter).is_none())
+            .collect::<Vec<_>>();
+        self.ordered_filters(
+            crate::index_lifecycle::IndexElementKind::Node,
+            filters.iter().filter_map(residual),
+            (!sets.is_empty()).then(|| {
+                intersection(
+                    self.read_children(sets, reads, |filter, reads| {
+                        self.node_secondary_ids(filter, None, reads)
+                    })
+                    .and_then(|ids| future::ready(ids.into_bitmap(self.row_memory.as_ref()))),
+                    self.row_memory.as_ref(),
+                )
+            }),
         )
         .await
     }
 
-    /// Resolve the filters of an ordered edge intersection concurrently, in
-    /// plan order, and intersect them into the one bitmap the range driver
-    /// checks.
-    ///
-    /// Intersecting before the driver runs keeps one bitmap no larger than the
-    /// smallest filter alive for the scan, one probe per driver entry, and lets
-    /// disjoint non-empty filters skip the range scan entirely.
-    pub(in crate::execution::interpreter) async fn edge_secondary_filter_intersection(
+    /// The edge counterpart of [`Self::node_ordered_filters`].
+    pub(in crate::execution::interpreter) async fn edge_ordered_filters<'f>(
         &self,
-        filters: &[exec::ExecEdgeSecondarySetPlan],
+        driver: &exec::ExecEdgeSecondaryRangePlan,
+        filters: &'f [exec::ExecEdgeSecondarySetPlan],
+        limited: bool,
         reads: NonZeroUsize,
-    ) -> Result<bitmap::Bitmap> {
-        intersection(
-            self.read_children(filters.iter().collect(), reads, |filter, reads| {
-                self.edge_secondary_ids(filter, None, reads)
-            })
-            .and_then(|ids| future::ready(ids.into_bitmap(self.row_memory.as_ref()))),
-            self.row_memory.as_ref(),
+    ) -> Result<OrderedFilters> {
+        let residual = |filter: &'f exec::ExecEdgeSecondarySetPlan| {
+            let exec::ExecEdgeSecondarySetPlan::Range(range) = filter else {
+                return None;
+            };
+            match range.read_as_filter(driver, limited) {
+                exec::RangeFilterRead::Set => None,
+                read @ (exec::RangeFilterRead::PerDriverRow | exec::RangeFilterRead::Raced) => {
+                    Some((&range.key, &range.range, read))
+                }
+            }
+        };
+        let sets = filters
+            .iter()
+            .filter(|&filter| residual(filter).is_none())
+            .collect::<Vec<_>>();
+        self.ordered_filters(
+            crate::index_lifecycle::IndexElementKind::Edge,
+            filters.iter().filter_map(residual),
+            (!sets.is_empty()).then(|| {
+                intersection(
+                    self.read_children(sets, reads, |filter, reads| {
+                        self.edge_secondary_ids(filter, None, reads)
+                    })
+                    .and_then(|ids| future::ready(ids.into_bitmap(self.row_memory.as_ref()))),
+                    self.row_memory.as_ref(),
+                )
+            }),
         )
         .await
+    }
+
+    /// Resolves the membership bitmap, so its errors surface as before, then
+    /// builds the residual checks, each raced when it is read so. A residual
+    /// range no row can satisfy makes the whole intersection empty.
+    async fn ordered_filters<'k>(
+        &self,
+        element_kind: crate::index_lifecycle::IndexElementKind,
+        residual: impl Iterator<
+            Item = (
+                &'k catalog::ScopedPropertyDirectionKey,
+                &'k ir::IndexRange,
+                exec::RangeFilterRead,
+            ),
+        >,
+        membership: Option<impl core::future::Future<Output = Result<bitmap::Bitmap>>>,
+    ) -> Result<OrderedFilters> {
+        let membership = match membership {
+            Some(membership) => vec![membership.await?],
+            None => Vec::new(),
+        };
+        let Some(residual) = residual
+            .map(|(key, range, read)| {
+                let Some(range) = self.residual_range(key, range)? else {
+                    return Ok(None);
+                };
+                Ok(Some(OrderedResidual {
+                    range,
+                    raced: (read == exec::RangeFilterRead::Raced)
+                        .then(|| {
+                            super::range::secondary_range_identity(
+                                element_kind,
+                                key.label.as_ref(),
+                                key.property.as_ref(),
+                            )
+                        })
+                        .transpose()?,
+                }))
+            })
+            .collect::<Result<Option<Vec<_>>>>()?
+        else {
+            return Ok(OrderedFilters {
+                membership: vec![bitmap::Bitmap::empty(self.row_memory.as_ref())?],
+                residual: Vec::new(),
+            });
+        };
+        Ok(OrderedFilters {
+            membership,
+            residual,
+        })
     }
 
     pub(in crate::execution::interpreter) async fn node_secondary_set_ids(
@@ -617,6 +732,7 @@ impl<'db> ExecutionContext<'db> {
                         &range.range,
                         range.iteration,
                         &[],
+                        &[],
                         range_limit,
                     )
                     .await
@@ -668,15 +784,20 @@ impl<'db> ExecutionContext<'db> {
                 .await
                 .map(SecondaryIds::Unordered),
                 exec::ExecNodeSecondarySetPlan::OrderedIntersect { driver, filters } => {
-                    let allowed = self
-                        .node_secondary_filter_intersection(filters, reads)
+                    let filters = self
+                        .node_ordered_filters(driver, filters, range_limit.is_some(), reads)
                         .await?;
                     self.range_index_ids(
                         crate::index_lifecycle::IndexElementKind::Node,
                         &driver.key,
                         &driver.range,
                         driver.iteration,
-                        &[&allowed],
+                        &filters
+                            .membership
+                            .iter()
+                            .map(|bitmap| &**bitmap)
+                            .collect::<Vec<_>>(),
+                        &filters.residual,
                         range_limit,
                     )
                     .await
@@ -785,6 +906,7 @@ impl<'db> ExecutionContext<'db> {
                         &range.range,
                         range.iteration,
                         &[],
+                        &[],
                         range_limit,
                     )
                     .await
@@ -836,15 +958,20 @@ impl<'db> ExecutionContext<'db> {
                 .await
                 .map(SecondaryIds::Unordered),
                 exec::ExecEdgeSecondarySetPlan::OrderedIntersect { driver, filters } => {
-                    let allowed = self
-                        .edge_secondary_filter_intersection(filters, reads)
+                    let filters = self
+                        .edge_ordered_filters(driver, filters, range_limit.is_some(), reads)
                         .await?;
                     self.range_index_ids(
                         crate::index_lifecycle::IndexElementKind::Edge,
                         &driver.key,
                         &driver.range,
                         driver.iteration,
-                        &[&allowed],
+                        &filters
+                            .membership
+                            .iter()
+                            .map(|bitmap| &**bitmap)
+                            .collect::<Vec<_>>(),
+                        &filters.residual,
                         range_limit,
                     )
                     .await

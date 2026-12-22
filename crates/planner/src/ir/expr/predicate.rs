@@ -157,8 +157,9 @@ impl PredicatePlan {
     }
 
     /// Whether the predicate may read a row annotation: `$distance` or
-    /// `$score` from a search, `$match_count` or `$matches` from a grep step,
-    /// or any other reserved `$` key a future step attaches to rows.
+    /// `$score` from a search, `$rrf_score` from a hybrid search,
+    /// `$match_count` or `$matches` from a grep step, or any other reserved
+    /// `$` key a future step attaches to rows.
     ///
     /// Annotations belong to the row, not its element, so two rows of one
     /// element may disagree on such a predicate. Only stored properties,

@@ -438,6 +438,7 @@ fn is_parallel_isolated_step(step: &exec::ExecStep) -> bool {
                 | exec::ExecOp::Expand { .. }
                 | exec::ExecOp::VectorSearch { .. }
                 | exec::ExecOp::TextSearch { .. }
+                | exec::ExecOp::HybridSearch { .. }
                 | exec::ExecOp::Filter { .. }
                 | exec::ExecOp::Limit { .. }
                 | exec::ExecOp::Skip { .. }

@@ -55,6 +55,9 @@ where
         family::AccessSourceParts::TextSearch { k } => {
             leaf::search_contract(element, physical::PhysicalAccess::TextSearch, k, storage)
         }
+        family::AccessSourceParts::HybridSearch { plan } => {
+            leaf::hybrid_search_contract(element, plan, storage)
+        }
         family::AccessSourceParts::Intersect(plans) => set_contract::<F>(
             element,
             physical::PhysicalAccess::SetIntersection,

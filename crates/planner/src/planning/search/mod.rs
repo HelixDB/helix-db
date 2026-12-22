@@ -12,7 +12,8 @@ mod input;
 mod lookup;
 
 pub use access::{
-    edge_text_search, edge_vector_search, node_text_search, node_vector_search, SearchAccessPlan,
+    edge_hybrid_search, edge_text_search, edge_vector_search, node_hybrid_search, node_text_search,
+    node_vector_search, HybridSearchAst, SearchAccessPlan,
 };
 pub use index::{search_index_plan, SearchTenantInput};
 

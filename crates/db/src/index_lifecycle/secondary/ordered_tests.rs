@@ -37,6 +37,7 @@ async fn reverse_range_preserves_value_order_and_ascending_id_ties() {
                         iteration,
                         limit,
                         &[],
+                        &[],
                         &counters,
                     )
                     .await
@@ -118,6 +119,7 @@ async fn reverse_range_preserves_value_order_and_ascending_id_ties() {
                             iteration,
                             None,
                             &[],
+                            &[],
                             &RangeScanCounters::default()
                         )
                         .await
@@ -159,9 +161,18 @@ async fn reverse_range_stale_tie_recovery_publishes_once_and_exhausts() {
     db.delete(property_key(2)).await.unwrap();
     let counters = RangeScanCounters::default();
     assert_eq!(
-        scan_active_range_generation_ordered(&db, &handle, None, Reverse, Some(2), &[], &counters)
-            .await
-            .unwrap(),
+        scan_active_range_generation_ordered(
+            &db,
+            &handle,
+            None,
+            Reverse,
+            Some(2),
+            &[],
+            &[],
+            &counters
+        )
+        .await
+        .unwrap(),
         vec![1, 3]
     );
     assert_eq!(counters.fallbacks.load(Ordering::Relaxed), 1);
@@ -177,6 +188,7 @@ async fn reverse_range_stale_tie_recovery_publishes_once_and_exhausts() {
             Reverse,
             Some(2),
             &[],
+            &[],
             &RangeScanCounters::default()
         )
         .await
@@ -190,6 +202,7 @@ async fn reverse_range_stale_tie_recovery_publishes_once_and_exhausts() {
         None,
         Reverse,
         Some(2),
+        &[],
         &[],
         &RangeScanCounters::default()
     )
@@ -230,9 +243,18 @@ async fn reverse_range_skips_unneeded_blobs_but_propagates_attempted_decode_erro
     // A discarded member is outside the bounded verification set.
     let counters = RangeScanCounters::default();
     assert_eq!(
-        scan_active_range_generation_ordered(&db, &handle, None, Reverse, Some(2), &[], &counters)
-            .await
-            .unwrap(),
+        scan_active_range_generation_ordered(
+            &db,
+            &handle,
+            None,
+            Reverse,
+            Some(2),
+            &[],
+            &[],
+            &counters
+        )
+        .await
+        .unwrap(),
         vec![1, 2]
     );
     assert_eq!(counters.reads.load(Ordering::Relaxed), 2);
@@ -247,6 +269,7 @@ async fn reverse_range_skips_unneeded_blobs_but_propagates_attempted_decode_erro
                 iteration,
                 None,
                 &members.iter().collect::<Vec<_>>(),
+                &[],
                 &RangeScanCounters::default()
             )
             .await
@@ -262,6 +285,7 @@ async fn reverse_range_skips_unneeded_blobs_but_propagates_attempted_decode_erro
         None,
         Reverse,
         None,
+        &[],
         &[],
         &counters
     )
@@ -324,9 +348,18 @@ async fn reverse_range_large_tie_has_bounded_retention_and_authoritative_reads()
     }
     let counters = RangeScanCounters::default();
     assert_eq!(
-        scan_active_range_generation_ordered(&db, &handle, None, Reverse, Some(10), &[], &counters)
-            .await
-            .unwrap(),
+        scan_active_range_generation_ordered(
+            &db,
+            &handle,
+            None,
+            Reverse,
+            Some(10),
+            &[],
+            &[],
+            &counters
+        )
+        .await
+        .unwrap(),
         (1..=10).collect::<Vec<_>>()
     );
     assert_eq!(counters.entries.load(Ordering::Relaxed), 100_000);
@@ -342,6 +375,7 @@ async fn reverse_range_large_tie_has_bounded_retention_and_authoritative_reads()
         None,
         Forward,
         None,
+        &[],
         &[],
         &baseline_counters,
     )
@@ -397,6 +431,7 @@ async fn reverse_range_cancels_inside_rejected_membership_and_tie_verification()
                 Reverse,
                 Some(10),
                 &members.iter().collect::<Vec<_>>(),
+                &[],
                 &CancelAfter(AtomicUsize::new(checkpoints))
             )
             .await,
@@ -438,6 +473,7 @@ async fn reverse_range_boundary_lookahead_integrity_errors_are_not_hidden_by_lim
         None,
         Reverse,
         Some(1),
+        &[],
         &[],
         &counters
     )
@@ -557,6 +593,7 @@ async fn reverse_range_reads_ssts_versions_tombstones_and_reader_wal_in_one_snap
             Reverse,
             Some(200),
             &[],
+            &[],
             &counters
         )
         .await
@@ -580,6 +617,7 @@ async fn reverse_range_reads_ssts_versions_tombstones_and_reader_wal_in_one_snap
             None,
             Reverse,
             Some(200),
+            &[],
             &[],
             &RangeScanCounters::default()
         )

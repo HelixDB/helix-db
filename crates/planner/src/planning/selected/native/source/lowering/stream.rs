@@ -165,6 +165,16 @@ impl<'a> NativeSourceAst<'a> {
                 )?
                 .plan,
             )),
+            Self::NodeHybridSearch(step) => stream::NativeAccessStream::new(
+                access::NativeAccessPath::node_plan(ir::NodeAccessPlan::HybridSearch {
+                    plan: Box::new(planning::search::node_hybrid_search(&ctx.indexes, step)?),
+                }),
+            ),
+            Self::EdgeHybridSearch(step) => stream::NativeAccessStream::new(
+                access::NativeAccessPath::edge_plan(ir::EdgeAccessPlan::HybridSearch {
+                    plan: Box::new(planning::search::edge_hybrid_search(&ctx.indexes, step)?),
+                }),
+            ),
         })
     }
 }

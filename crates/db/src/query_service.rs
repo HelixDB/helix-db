@@ -612,8 +612,9 @@ fn query_param_bindings(
 ///
 /// Ordinary graph-element streams expose public identity objects such as
 /// `{"$id": 7}` rather than interpreter row state. Ranked search streams add
-/// their public `$distance` or `$score` field, and grep adds `$match_count`
-/// and `$matches`. Rows with explicitly visible
+/// their public `$distance` or `$score` field, hybrid search adds
+/// `$rrf_score` (plus the `$distance` and `$score` of the arms that found the
+/// row), and grep adds `$match_count` and `$matches`. Rows with explicitly visible
 /// bindings, paths, or sacks retain their annotated row envelope.
 ///
 /// The body is either the exact JSON bytes transports send (the default) or,
@@ -802,6 +803,8 @@ static PUBLIC_MATCH_COUNT: std::sync::LazyLock<NonEmptyString> =
     std::sync::LazyLock::new(|| NonEmptyString::from_static("$match_count"));
 static PUBLIC_MATCHES: std::sync::LazyLock<NonEmptyString> =
     std::sync::LazyLock::new(|| NonEmptyString::from_static("$matches"));
+static PUBLIC_RRF_SCORE: std::sync::LazyLock<NonEmptyString> =
+    std::sync::LazyLock::new(|| NonEmptyString::from_static(helix_planner::ir::RRF_SCORE_PROPERTY));
 static PUBLIC_SCORE: std::sync::LazyLock<NonEmptyString> =
     std::sync::LazyLock::new(|| NonEmptyString::from_static("$score"));
 
@@ -827,6 +830,7 @@ impl Serialize for RowJson<'_> {
                 let after_id = [
                     virtual_entry(&PUBLIC_MATCH_COUNT),
                     virtual_entry(&PUBLIC_MATCHES),
+                    virtual_entry(&PUBLIC_RRF_SCORE),
                     virtual_entry(&PUBLIC_SCORE),
                 ];
                 let mut object = serializer.serialize_map(Some(
@@ -2859,6 +2863,39 @@ mod tests {
                 },
                 { "$id": 6, "$match_count": 2 },
             ])
+        );
+    }
+
+    #[test]
+    fn execution_result_serializes_hybrid_annotations_in_sorted_key_order() {
+        let fused = [
+            ("$score", 1.5),
+            ("$rrf_score", 0.03125),
+            ("$distance", 0.25),
+        ]
+        .into_iter()
+        .map(|(annotation, value)| (name(annotation), PropertyValue::F64(value)))
+        .collect::<RowVirtualProperties>();
+        let vector_only =
+            RowVirtualProperties::from_one(name("$rrf_score"), PropertyValue::F64(0.015625));
+        let result = ExecutionResult {
+            last: None,
+            variables: BTreeMap::new(),
+            returns: BTreeMap::from([(
+                name("hits"),
+                ReturnedValue::Present(ExecutionValue::Stream(vec![
+                    row_with_virtual_properties(ElementRef::Node(3), fused),
+                    row_with_virtual_properties(ElementRef::Edge(4), vector_only),
+                ])),
+            )]),
+        };
+
+        let response =
+            QueryResponse::from_execution_result(result).expect("execution result serializes");
+
+        assert_eq!(
+            std::str::from_utf8(response.json_bytes()).unwrap(),
+            r#"{"hits":[{"$distance":0.25,"$id":3,"$rrf_score":0.03125,"$score":1.5},{"$id":4,"$rrf_score":0.015625}]}"#
         );
     }
 

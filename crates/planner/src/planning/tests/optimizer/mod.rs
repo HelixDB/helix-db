@@ -8,6 +8,7 @@ mod control_flow;
 mod empty_sources;
 mod filter_hoisting;
 mod grep;
+mod hybrid_search;
 mod id_point_reads;
 mod index_membership;
 mod index_served_sources;
@@ -24,6 +25,7 @@ mod terminal_roots;
 
 mod order_through_dedup;
 mod ordered_range;
+mod range_driver;
 mod same_key_ranges;
 mod selective_equality;
 mod unique_driver;

@@ -323,6 +323,7 @@ impl<'a> Cursor<'a> {
             exec::ExecOp::Count { .. }
             | exec::ExecOp::VectorSearch { .. }
             | exec::ExecOp::TextSearch { .. }
+            | exec::ExecOp::HybridSearch { .. }
             | exec::ExecOp::Order { .. }
             | exec::ExecOp::Aggregate { .. }
             | exec::ExecOp::Variable { .. }
@@ -339,6 +340,7 @@ impl<'a> Cursor<'a> {
                     exec::ExecOp::Access { .. } | exec::ExecOp::KvRead(_) => Shape::Rows,
                     exec::ExecOp::VectorSearch { .. }
                     | exec::ExecOp::TextSearch { .. }
+                    | exec::ExecOp::HybridSearch { .. }
                     | exec::ExecOp::Order { .. } => {
                         shape.require_rows(row_mode::op_name(op))?;
                         Shape::Rows

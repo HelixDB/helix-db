@@ -10,6 +10,9 @@ use crate::expr::{
 };
 use crate::graph::{ArenaEdgeRef, ArenaNodeRef, EdgeRef, NodeRef};
 use crate::grep::{ArenaGrepPattern, GrepPattern};
+use crate::hybrid::{
+    ArenaHybridTextArm, ArenaHybridVectorArm, HybridTextArm, HybridVectorArm, RrfK,
+};
 use crate::index::{ArenaIndexSpec, IndexSpec};
 use crate::projection::{
     validate_binding_name, validate_binding_projections, ArenaBindingProjection, ArenaProjection,
@@ -281,6 +284,91 @@ pub enum AstNode {
         query_vector: PropertyInput,
         /// Result count.
         k: StreamBound,
+    },
+    /// Reciprocal rank fusion of one vector and one BM25 search over `label`
+    /// nodes; see [`crate::hybrid`].
+    ///
+    /// Rows carry `$rrf_score`, plus `$distance` / `$score` from the arms that
+    /// found them, ordered `$rrf_score` descending, then `$id` ascending. Each
+    /// arm ranks its own `k` results; `limit` truncates only the fused list.
+    HybridSearchNodes {
+        /// Node label both indexes cover.
+        label: String,
+        /// Optional tenant value, used by both arms.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenant_value: Option<PropertyInput>,
+        /// Vector arm.
+        vector: HybridVectorArm,
+        /// BM25 arm.
+        text: HybridTextArm,
+        /// RRF smoothing constant; 60 when omitted.
+        #[serde(default)]
+        #[arena(copy)]
+        rrf_k: RrfK,
+        /// Fused result count.
+        limit: StreamBound,
+    },
+    /// Reciprocal rank fusion of one vector and one BM25 search over `label`
+    /// edges; see [`AstNode::HybridSearchNodes`].
+    HybridSearchEdges {
+        /// Edge label both indexes cover.
+        label: String,
+        /// Optional tenant value, used by both arms.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenant_value: Option<PropertyInput>,
+        /// Vector arm.
+        vector: HybridVectorArm,
+        /// BM25 arm.
+        text: HybridTextArm,
+        /// RRF smoothing constant; 60 when omitted.
+        #[serde(default)]
+        #[arena(copy)]
+        rrf_k: RrfK,
+        /// Fused result count.
+        limit: StreamBound,
+    },
+    /// Fuse both searches over the exact current node stream: both arms rank
+    /// only its IDs. Each output row keeps the first input row for its ID
+    /// (bindings, path); see [`AstNode::HybridSearchNodes`].
+    HybridSearchNodesWithin {
+        /// Input node stream whose IDs are the exact candidate filter.
+        input: Box<AstNode>,
+        /// Node label both indexes cover.
+        label: String,
+        /// Optional tenant value, used by both arms.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenant_value: Option<PropertyInput>,
+        /// Vector arm.
+        vector: HybridVectorArm,
+        /// BM25 arm.
+        text: HybridTextArm,
+        /// RRF smoothing constant; 60 when omitted.
+        #[serde(default)]
+        #[arena(copy)]
+        rrf_k: RrfK,
+        /// Fused result count.
+        limit: StreamBound,
+    },
+    /// Fuse both searches over the exact current edge stream; see
+    /// [`AstNode::HybridSearchNodesWithin`].
+    HybridSearchEdgesWithin {
+        /// Input edge stream whose IDs are the exact candidate filter.
+        input: Box<AstNode>,
+        /// Edge label both indexes cover.
+        label: String,
+        /// Optional tenant value, used by both arms.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenant_value: Option<PropertyInput>,
+        /// Vector arm.
+        vector: HybridVectorArm,
+        /// BM25 arm.
+        text: HybridTextArm,
+        /// RRF smoothing constant; 60 when omitted.
+        #[serde(default)]
+        #[arena(copy)]
+        rrf_k: RrfK,
+        /// Fused result count.
+        limit: StreamBound,
     },
     /// Node-to-node outgoing traversal.
     Out {
@@ -716,6 +804,8 @@ impl AstNode {
             | Self::VectorSearchEdges { .. }
             | Self::TextSearchEdges { .. }
             | Self::GetIndexBuild { .. }
+            | Self::HybridSearchNodes { .. }
+            | Self::HybridSearchEdges { .. }
             | Self::GetIndexOperation { .. }
             | Self::ShortestPath { .. } => true,
             Self::CreateIndex { .. }
@@ -736,6 +826,8 @@ impl AstNode {
             | Self::GrepEdgesWithin { input, .. }
             | Self::VectorSearchNodesWithin { input, .. }
             | Self::VectorSearchEdgesWithin { input, .. }
+            | Self::HybridSearchNodesWithin { input, .. }
+            | Self::HybridSearchEdgesWithin { input, .. }
             | Self::Out { input, .. }
             | Self::In { input, .. }
             | Self::Both { input, .. }
@@ -855,6 +947,8 @@ impl ArenaAstNode<'_> {
             | Self::VectorSearchEdges { .. }
             | Self::TextSearchEdges { .. }
             | Self::GetIndexBuild { .. }
+            | Self::HybridSearchNodes { .. }
+            | Self::HybridSearchEdges { .. }
             | Self::GetIndexOperation { .. }
             | Self::ShortestPath { .. } => true,
             Self::CreateIndex { .. }
@@ -875,6 +969,8 @@ impl ArenaAstNode<'_> {
             | Self::GrepEdgesWithin { input, .. }
             | Self::VectorSearchNodesWithin { input, .. }
             | Self::VectorSearchEdgesWithin { input, .. }
+            | Self::HybridSearchNodesWithin { input, .. }
+            | Self::HybridSearchEdgesWithin { input, .. }
             | Self::Out { input, .. }
             | Self::In { input, .. }
             | Self::Both { input, .. }
@@ -1009,6 +1105,22 @@ enum Operation {
         tenant_value: Option<PropertyInput>,
         query_vector: PropertyInput,
         k: StreamBound,
+    },
+    HybridSearchNodesWithin {
+        label: String,
+        tenant_value: Option<PropertyInput>,
+        vector: HybridVectorArm,
+        text: HybridTextArm,
+        rrf_k: RrfK,
+        limit: StreamBound,
+    },
+    HybridSearchEdgesWithin {
+        label: String,
+        tenant_value: Option<PropertyInput>,
+        vector: HybridVectorArm,
+        text: HybridTextArm,
+        rrf_k: RrfK,
+        limit: StreamBound,
     },
     Limit(StreamBound),
     Skip(StreamBound),
@@ -1177,6 +1289,38 @@ impl Operation {
                 tenant_value,
                 query_vector,
                 k,
+            },
+            Self::HybridSearchNodesWithin {
+                label,
+                tenant_value,
+                vector,
+                text,
+                rrf_k,
+                limit,
+            } => AstNode::HybridSearchNodesWithin {
+                input,
+                label,
+                tenant_value,
+                vector,
+                text,
+                rrf_k,
+                limit,
+            },
+            Self::HybridSearchEdgesWithin {
+                label,
+                tenant_value,
+                vector,
+                text,
+                rrf_k,
+                limit,
+            } => AstNode::HybridSearchEdgesWithin {
+                input,
+                label,
+                tenant_value,
+                vector,
+                text,
+                rrf_k,
+                limit,
             },
             Self::Limit(count) => AstNode::Limit { input, count },
             Self::Skip(count) => AstNode::Skip { input, count },
@@ -1720,6 +1864,77 @@ impl Traversal<Empty, ReadOnly> {
         })
     }
 
+    /// Start from a hybrid search over `label` nodes: reciprocal rank fusion
+    /// of one vector and one BM25 search. See [`AstNode::HybridSearchNodes`].
+    ///
+    /// Rows carry `$rrf_score`, plus `$distance` / `$score` from the arms that
+    /// found them. Bind right after this step to keep them: a later step that
+    /// moves to other elements, such as a traversal, drops them.
+    ///
+    /// The wire form, with `rrf_k` always written:
+    ///
+    /// ```
+    /// use helix_ast::prelude::*;
+    ///
+    /// let json = r#"{"hybrid_search_nodes":{"label":"Doc","vector":{"property":"embedding","query_vector":{"value":{"f32_array":[1.0,0.0]}},"k":{"literal":50}},"text":{"property":"body","query_text":{"value":{"string":"graph"}},"k":{"literal":50}},"rrf_k":60,"limit":{"literal":10}}}"#;
+    /// let step = g()
+    ///     .hybrid_search_nodes(
+    ///         "Doc",
+    ///         HybridVectorArm::new("embedding", vec![1.0, 0.0], 50),
+    ///         HybridTextArm::new("body", "graph", 50),
+    ///         10,
+    ///         RrfK::DEFAULT,
+    ///         None,
+    ///     )
+    ///     .into_ast();
+    /// assert_eq!(simd_json::to_string(&step).unwrap(), json);
+    /// let parsed: AstNode = simd_json::from_slice(&mut json.as_bytes().to_vec()).unwrap();
+    /// assert_eq!(parsed, step);
+    /// ```
+    ///
+    /// Runtime inputs, a tenant and a non-default `rrf_k`, bound to keep the
+    /// fused score:
+    ///
+    /// ```
+    /// use helix_ast::prelude::*;
+    ///
+    /// let hits = g()
+    ///     .hybrid_search_nodes(
+    ///         "Doc",
+    ///         HybridVectorArm::with("embedding", PropertyInput::param("vector"), 50),
+    ///         HybridTextArm::with("body", PropertyInput::param("q"), 50),
+    ///         Expr::param("limit"),
+    ///         RrfK::new(10).unwrap(),
+    ///         Some(PropertyInput::param("tenant")),
+    ///     )
+    ///     .bind("hit")
+    ///     .project_bindings(vec![
+    ///         BindingProjection::binding("hit", "$id", "doc"),
+    ///         BindingProjection::binding("hit", "$rrf_score", "score"),
+    ///     ]);
+    /// let json = simd_json::to_string(&hits.into_ast()).unwrap();
+    /// assert!(json.contains(r#"{"hybrid_search_nodes":{"label":"Doc","tenant_value":{"expr":{"param":"tenant"}},"vector""#));
+    /// assert!(json.contains(r#""rrf_k":10,"limit":{"expr":{"param":"limit"}}"#));
+    /// ```
+    pub fn hybrid_search_nodes(
+        self,
+        label: impl Into<String>,
+        vector: HybridVectorArm,
+        text: HybridTextArm,
+        limit: impl Into<StreamBound>,
+        rrf_k: RrfK,
+        tenant_value: Option<PropertyInput>,
+    ) -> Traversal<OnNodes> {
+        self.source(AstNode::HybridSearchNodes {
+            label: label.into(),
+            tenant_value,
+            vector,
+            text,
+            rrf_k,
+            limit: limit.into(),
+        })
+    }
+
     /// Start from edges.
     pub fn e(self, edges: impl Into<EdgeRef>) -> Traversal<OnEdges> {
         self.source(AstNode::Edges {
@@ -1818,6 +2033,47 @@ impl Traversal<Empty, ReadOnly> {
             tenant_value,
             query_text: query_text.into(),
             k: k.into(),
+        })
+    }
+
+    /// Start from a hybrid search over `label` edges. See
+    /// [`AstNode::HybridSearchEdges`] and the node form,
+    /// [`Traversal::hybrid_search_nodes`]. Bind after this step to keep
+    /// `$rrf_score`.
+    ///
+    /// ```
+    /// use helix_ast::prelude::*;
+    ///
+    /// let step = g()
+    ///     .hybrid_search_edges(
+    ///         "FOLLOWS",
+    ///         HybridVectorArm::new("embedding", vec![1.0, 0.0], 3),
+    ///         HybridTextArm::new("note", "follows", 3),
+    ///         3,
+    ///         RrfK::DEFAULT,
+    ///         None,
+    ///     )
+    ///     .into_ast();
+    /// let json = simd_json::to_string(&step).unwrap();
+    /// assert!(json.starts_with(r#"{"hybrid_search_edges":{"label":"FOLLOWS","vector""#));
+    /// assert!(json.ends_with(r#""rrf_k":60,"limit":{"literal":3}}}"#));
+    /// ```
+    pub fn hybrid_search_edges(
+        self,
+        label: impl Into<String>,
+        vector: HybridVectorArm,
+        text: HybridTextArm,
+        limit: impl Into<StreamBound>,
+        rrf_k: RrfK,
+        tenant_value: Option<PropertyInput>,
+    ) -> Traversal<OnEdges> {
+        self.source(AstNode::HybridSearchEdges {
+            label: label.into(),
+            tenant_value,
+            vector,
+            text,
+            rrf_k,
+            limit: limit.into(),
         })
     }
 
@@ -2122,6 +2378,51 @@ impl<M: MutationMode> Traversal<OnNodes, M> {
             tenant_value,
             query_text: query_text.into(),
             k: k.into(),
+        })
+    }
+
+    /// Fuse a vector and a BM25 search over only the current node stream:
+    /// both arms rank just its IDs. Each output row keeps the first input row
+    /// for its ID (bindings, path) and gains `$rrf_score`, plus `$distance` /
+    /// `$score` from the arms that found it. See
+    /// [`AstNode::HybridSearchNodesWithin`].
+    ///
+    /// Bind after this step to keep `$rrf_score`: a binding made before it
+    /// snapshots the row without it.
+    ///
+    /// ```
+    /// use helix_ast::prelude::*;
+    ///
+    /// let step = g()
+    ///     .n_with_label("Doc")
+    ///     .hybrid_search(
+    ///         "Doc",
+    ///         HybridVectorArm::new("embedding", vec![1.0, 0.0], 10),
+    ///         HybridTextArm::new("body", "graph", 10),
+    ///         5,
+    ///         RrfK::DEFAULT,
+    ///         None,
+    ///     )
+    ///     .into_ast();
+    /// let json = simd_json::to_string(&step).unwrap();
+    /// assert!(json.starts_with(r#"{"hybrid_search_nodes_within":{"input":{"nodes_where""#));
+    /// ```
+    pub fn hybrid_search(
+        self,
+        label: impl Into<String>,
+        vector: HybridVectorArm,
+        text: HybridTextArm,
+        limit: impl Into<StreamBound>,
+        rrf_k: RrfK,
+        tenant_value: Option<PropertyInput>,
+    ) -> Self {
+        self.push(Operation::HybridSearchNodesWithin {
+            label: label.into(),
+            tenant_value,
+            vector,
+            text,
+            rrf_k,
+            limit: limit.into(),
         })
     }
 
@@ -2601,6 +2902,47 @@ impl<M: MutationMode> Traversal<OnEdges, M> {
             tenant_value,
             query_text: query_text.into(),
             k: k.into(),
+        })
+    }
+
+    /// Fuse a vector and a BM25 search over only the current edge stream.
+    /// See [`AstNode::HybridSearchEdgesWithin`] and the node form's
+    /// `hybrid_search`. Bind after this step to keep `$rrf_score`.
+    ///
+    /// ```
+    /// use helix_ast::prelude::*;
+    ///
+    /// let step = g()
+    ///     .e_with_label("FOLLOWS")
+    ///     .hybrid_search(
+    ///         "FOLLOWS",
+    ///         HybridVectorArm::new("embedding", vec![1.0, 0.0], 3),
+    ///         HybridTextArm::new("note", "follows", 3),
+    ///         3,
+    ///         RrfK::new(10).unwrap(),
+    ///         Some(PropertyInput::from("t0")),
+    ///     )
+    ///     .into_ast();
+    /// let json = simd_json::to_string(&step).unwrap();
+    /// assert!(json.starts_with(r#"{"hybrid_search_edges_within":{"input":{"edges_where""#));
+    /// assert!(json.contains(r#""tenant_value":{"value":{"string":"t0"}}"#));
+    /// ```
+    pub fn hybrid_search(
+        self,
+        label: impl Into<String>,
+        vector: HybridVectorArm,
+        text: HybridTextArm,
+        limit: impl Into<StreamBound>,
+        rrf_k: RrfK,
+        tenant_value: Option<PropertyInput>,
+    ) -> Self {
+        self.push(Operation::HybridSearchEdgesWithin {
+            label: label.into(),
+            tenant_value,
+            vector,
+            text,
+            rrf_k,
+            limit: limit.into(),
         })
     }
 

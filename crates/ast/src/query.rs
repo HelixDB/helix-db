@@ -2667,6 +2667,33 @@ mod tests {
         }
     }
 
+    /// Every code group on the hybrid search guide ends in a JSON request that
+    /// both the owned and the arena parser accept, so the page cannot drift
+    /// from the wire format.
+    #[test]
+    fn hybrid_search_guide_json_examples_are_valid_query_requests() {
+        let page = include_str!("../../../docs/database/helix-db/query-guides/hybrid-search.mdx");
+        let examples: Vec<&str> = page
+            .split("```json JSON\n")
+            .skip(1)
+            .map(|rest| {
+                rest.split_once("\n```")
+                    .expect("JSON example fence is closed")
+                    .0
+            })
+            .collect();
+        assert_eq!(examples.len(), page.matches("<CodeGroup>").count());
+        for example in examples {
+            let request = QueryRequest::from_json_slice(example.as_bytes())
+                .unwrap_or_else(|error| panic!("invalid guide example {example}: {error}"));
+            assert_eq!(request.request_type(), QueryRequestType::Read);
+            assert!(example.contains("\"hybrid_search_nodes"), "{example}");
+            let bump = arena::Bump::new();
+            ArenaQueryRequest::from_json_slice(&bump, example.as_bytes())
+                .unwrap_or_else(|error| panic!("invalid arena guide example {example}: {error}"));
+        }
+    }
+
     #[test]
     fn typed_parameter_schema_matrix_accepts_only_valid_shapes() {
         assert!(typed(QueryParamType::Bool, QueryValue::Bool(true)).is_ok());

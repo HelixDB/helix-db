@@ -67,6 +67,63 @@ impl AccessPath {
         self.source_kind() == AccessSourceKind::Empty
     }
 
+    /// Whether this path reads a hybrid search. Its rows exist only once
+    /// both arms are fused, so a count over it reads those rows: there is no
+    /// hybrid count cursor.
+    ///
+    /// ```
+    /// use helix_ast::expr::StreamBound;
+    /// use helix_ast::hybrid::{HybridTextArm, HybridVectorArm, RrfK};
+    /// use helix_planner::catalog::{
+    ///     ElementKind, IndexCatalogSnapshot, SearchIndexKey, SearchIndexScope,
+    /// };
+    /// use helix_planner::ir::{NodeAccessPlan, NodeAccessSourcePlan};
+    /// use helix_planner::logical::{AccessPath, NodeAccessPath};
+    /// use helix_planner::planning;
+    ///
+    /// let key = |property| SearchIndexKey::try_new(ElementKind::Node, "Doc", property).unwrap();
+    /// let indexes = IndexCatalogSnapshot::default()
+    ///     .with_vector(key("embedding"), SearchIndexScope::Unscoped)
+    ///     .with_text(key("body"), SearchIndexScope::Unscoped);
+    /// let hybrid = planning::search::node_hybrid_search(
+    ///     &indexes,
+    ///     planning::search::HybridSearchAst {
+    ///         label: "Doc",
+    ///         tenant_value: None,
+    ///         vector: &HybridVectorArm::new("embedding", vec![1.0, 0.0], 5),
+    ///         text: &HybridTextArm::new("body", "graph", 5),
+    ///         rrf_k: RrfK::DEFAULT,
+    ///         limit: &StreamBound::Literal(5),
+    ///     },
+    /// )
+    /// .unwrap();
+    /// let path = |plan| {
+    ///     AccessPath::Node(NodeAccessPath::new(NodeAccessSourcePlan::new(plan).unwrap()))
+    /// };
+    ///
+    /// assert!(!path(NodeAccessPlan::AllScan).reads_hybrid_search());
+    /// assert!(path(NodeAccessPlan::HybridSearch {
+    ///     plan: Box::new(hybrid),
+    /// })
+    /// .reads_hybrid_search());
+    /// ```
+    pub fn reads_hybrid_search(&self) -> bool {
+        match self {
+            Self::Node(path) => {
+                matches!(
+                    path.source().as_ref(),
+                    ir::NodeAccessPlan::HybridSearch { .. }
+                )
+            }
+            Self::Edge(path) => {
+                matches!(
+                    path.source().as_ref(),
+                    ir::EdgeAccessPlan::HybridSearch { .. }
+                )
+            }
+        }
+    }
+
     /// Whether a filter over this path must keep each row it accepts as it
     /// is, so it cannot become a set intersection.
     ///
@@ -336,8 +393,8 @@ mod tests {
             .unwrap()
         };
         let point_ids = || ir::ElementIds::new(ir::AtLeast::<_, 1>::from_one(7)).unwrap();
-
-        // Repeats, or ranked rows with `$distance` or `$score`.
+        let hybrid = || Box::new(ir::HybridSearchPlan::doc_for_tests(k(), k(), k()));
+        // Repeats, or ranked rows with `$distance`, `$score` or `$rrf_score`.
         for path in [
             node_source(ir::NodeAccessPlan::FromParam { param: name("ids") }),
             node_source(ir::NodeAccessPlan::FromVar {
@@ -368,6 +425,8 @@ mod tests {
                 query_text: query_text(),
                 k: k(),
             }),
+            node_source(ir::NodeAccessPlan::HybridSearch { plan: hybrid() }),
+            edge_source(ir::EdgeAccessPlan::HybridSearch { plan: hybrid() }),
         ] {
             assert!(path.must_keep_rows(), "{path:?}");
         }

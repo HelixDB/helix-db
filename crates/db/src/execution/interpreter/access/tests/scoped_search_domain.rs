@@ -6,13 +6,9 @@
 //! still fills `k` past such elements.
 
 use helix_ast::{batch, expr, query, traversal, value};
-use helix_planner::planning;
 
-use super::super::super::{ElementRef, ExecutionContext};
+use super::super::super::ElementRef;
 use super::support::*;
-use crate::encoding::keys::scope::DataScope;
-use crate::error::Result;
-use crate::index_lifecycle::ValidatedDynamicIndexDefinition;
 
 /// `docs` `Doc` nodes (body `alpha` for every node and `beta` for even
 /// ranks), `docs` `Other` nodes with the same properties, and `TDoc` nodes in
@@ -66,52 +62,6 @@ async fn seed(name: &str, docs: i64) -> (HelixDB, Vec<u64>) {
             .collect()
     };
     (db, ids)
-}
-
-fn read(traversal: traversal::Traversal<impl traversal::TraversalState>) -> batch::ReadBatch {
-    batch::read_batch()
-        .var_as("hits", traversal)
-        .returning(["hits"])
-}
-
-async fn plan(db: &HelixDB, read: &batch::ReadBatch) -> exec::ExecutablePlan {
-    let prepared = db
-        .planner_context_scoped_prepared(
-            context::ParamBindings::default(),
-            DataScope::LegacyUnscoped,
-        )
-        .await
-        .unwrap();
-    planning::plan_read_batch(read, prepared.context()).unwrap()
-}
-
-/// Runs `read`, returning its rows and the work the run counted.
-async fn run(
-    db: &HelixDB,
-    read: &batch::ReadBatch,
-    params: context::ParamBindings,
-) -> (
-    Result<ExecutionValue>,
-    crate::execution::interpreter::pull::metrics::WorkSnapshot,
-) {
-    let plan = plan(db, read).await;
-    let mut ctx = ExecutionContext::new(db, params);
-    ctx.enable_request_read_view().await.unwrap();
-    let ran = ctx
-        .execute_steps(
-            plan.steps(),
-            plan.execution_order(),
-            plan.root(),
-            plan.execution_program(),
-        )
-        .await
-        .map(|()| {
-            ctx.variables
-                .get(&test_support::name("hits"))
-                .cloned()
-                .expect("the read binds its hits")
-        });
-    (ran, ctx.pull_work.snapshot())
 }
 
 /// The plan of `read` is one index-wide text search access and nothing else.
@@ -403,64 +353,6 @@ async fn scoped_search_work_does_not_grow_with_the_label() {
     }
 }
 
-/// A writer whose queue publication waits for [`publish`], with `indexes`
-/// installed and `tuning` for its queue.
-async fn open_queued(
-    name: &str,
-    tuning: config::IndexOperationQueueTuning,
-    indexes: impl IntoIterator<Item = config::TextIndexDefinition>,
-    equality: Option<config::SecondaryIndexDefinition>,
-) -> HelixDB {
-    let db = HelixDB::open_with_object_store_and_config(
-        name,
-        Arc::new(InMemory::new()),
-        config::DbConfig::new()
-            .with_index_operation_queue_tuning(tuning.with_publication_paused_for_tests()),
-    )
-    .await
-    .unwrap();
-    let definitions = indexes
-        .into_iter()
-        .map(|text| ValidatedDynamicIndexDefinition::try_from(text).unwrap())
-        .chain(
-            equality.map(|equality| ValidatedDynamicIndexDefinition::try_from(equality).unwrap()),
-        );
-    for definition in definitions {
-        db.install_index_for_tests(definition).await.unwrap();
-    }
-    db
-}
-
-/// Queue tuning whose eventual searches overlay no queued write, so they
-/// serve every unpublished entity as last published.
-fn unpublished() -> config::IndexOperationQueueTuning {
-    config::IndexOperationQueueTuning::default().with_eventual_search_budget_for_tests(0)
-}
-
-/// Publishes every queued write of the only text index.
-async fn publish(db: &HelixDB) {
-    use crate::encoding::v2::values::indexes::operation_queue::QueueFamily;
-    use crate::index_lifecycle::queue::publication::PublicationOutcome;
-    let target = crate::index_lifecycle::queue::tests::target(db, QueueFamily::Text).await;
-    let publisher = db.index_queue_publisher().unwrap();
-    for _ in 0..1_000 {
-        match publisher.publish_once(target).await.unwrap() {
-            PublicationOutcome::Empty => return,
-            PublicationOutcome::Published { .. } | PublicationOutcome::Trimmed => {}
-            outcome @ (PublicationOutcome::Discarded { .. }
-            | PublicationOutcome::Deferred
-            | PublicationOutcome::Retry
-            | PublicationOutcome::Blocked
-            | PublicationOutcome::Stalled) => panic!("publication stalled: {outcome:?}"),
-        }
-    }
-    panic!("publication never drained");
-}
-
-async fn write(db: &HelixDB, write: batch::WriteBatch) -> serde_json::Value {
-    db.query(query::QueryRequest::write(write)).await.unwrap()
-}
-
 /// Creates one `label` node per `(body, tenant)`, returning their IDs.
 async fn add_nodes(db: &HelixDB, label: &str, nodes: &[(&str, &str)]) -> Vec<u64> {
     let created = write(
@@ -548,23 +440,6 @@ async fn assert_text_search_count(db: &HelixDB, read: &batch::ReadBatch) {
     );
 }
 
-/// The IDs `hits` returns at `consistency`, in order, or its error.
-async fn hit_ids<S: traversal::TraversalState>(
-    db: &HelixDB,
-    hits: traversal::Traversal<S>,
-    consistency: query::SearchConsistency,
-) -> Result<Vec<u64>> {
-    let request = query::QueryRequest::read(read(hits))
-        .with_search_consistency(consistency)
-        .unwrap();
-    let result = db.query(request).await?;
-    Ok(result["hits"].as_array().map_or_else(Vec::new, |hits| {
-        hits.iter()
-            .map(|hit| hit["$id"].as_u64().unwrap())
-            .collect()
-    }))
-}
-
 fn tdoc_text(
     source: traversal::Traversal<traversal::OnNodes>,
     tenant: &str,
@@ -606,11 +481,15 @@ async fn eventual_tenant_searches_drop_nodes_moved_to_another_tenant() {
     let db = open_queued(
         "scoped-search-eventual-tenant",
         unpublished(),
-        [config::TextIndexDefinition::new_node("TDoc", "body")
-            .unwrap()
-            .with_tenant_property("tenant")
-            .unwrap()],
-        Some(config::SecondaryIndexDefinition::node_equality("TDoc", "tenant").unwrap()),
+        [
+            index(
+                config::TextIndexDefinition::new_node("TDoc", "body")
+                    .unwrap()
+                    .with_tenant_property("tenant")
+                    .unwrap(),
+            ),
+            index(config::SecondaryIndexDefinition::node_equality("TDoc", "tenant").unwrap()),
+        ],
     )
     .await;
     let ids = add_nodes(
@@ -625,7 +504,7 @@ async fn eventual_tenant_searches_drop_nodes_moved_to_another_tenant() {
         ],
     )
     .await;
-    publish(&db).await;
+    publish(&db, QueueFamily::Text).await;
     write(
         &db,
         batch::write_batch().var_as(
@@ -675,7 +554,7 @@ async fn eventual_tenant_searches_drop_nodes_moved_to_another_tenant() {
     }
 
     // Once published, both consistencies agree.
-    publish(&db).await;
+    publish(&db, QueueFamily::Text).await;
     for consistency in [
         query::SearchConsistency::Strong,
         query::SearchConsistency::Eventual,
@@ -705,12 +584,11 @@ async fn eventual_label_searches_drop_relabelled_and_deleted_nodes() {
     let db = open_queued(
         "scoped-search-eventual-label",
         unpublished(),
-        [config::TextIndexDefinition::new_node("Doc", "body").unwrap()],
-        None,
+        [config::TextIndexDefinition::new_node("Doc", "body").unwrap()].map(index),
     )
     .await;
     let ids = add_nodes(&db, "Doc", &[("beta", "t0"); 7]).await;
-    publish(&db).await;
+    publish(&db, QueueFamily::Text).await;
     write(
         &db,
         batch::write_batch()
@@ -757,12 +635,11 @@ async fn deletes_past_the_suppression_limit_fail_strong_and_refill_eventual_sear
         "scoped-search-suppressed-deletes",
         config::IndexOperationQueueTuning::default()
             .with_max_suppressed_search_results_for_tests(1),
-        [config::TextIndexDefinition::new_node("Doc", "body").unwrap()],
-        None,
+        [config::TextIndexDefinition::new_node("Doc", "body").unwrap()].map(index),
     )
     .await;
     let ids = add_nodes(&db, "Doc", &[("beta", "t0"); 6]).await;
-    publish(&db).await;
+    publish(&db, QueueFamily::Text).await;
     write(
         &db,
         batch::write_batch().var_as("deleted", traversal::g().n(ids[..3].to_vec()).drop()),
@@ -797,7 +674,7 @@ async fn deletes_past_the_suppression_limit_fail_strong_and_refill_eventual_sear
     }
 
     // The retry succeeds once the deletes are published.
-    publish(&db).await;
+    publish(&db, QueueFamily::Text).await;
     for consistency in [
         query::SearchConsistency::Strong,
         query::SearchConsistency::Eventual,
@@ -851,11 +728,15 @@ async fn eventual_edge_searches_drop_moved_and_deleted_edges() {
     let db = open_queued(
         "scoped-search-eventual-edges",
         unpublished(),
-        [config::TextIndexDefinition::new_edge("TCITES", "body")
-            .unwrap()
-            .with_tenant_property("tenant")
-            .unwrap()],
-        Some(config::SecondaryIndexDefinition::edge_equality("TCITES", "tenant").unwrap()),
+        [
+            index(
+                config::TextIndexDefinition::new_edge("TCITES", "body")
+                    .unwrap()
+                    .with_tenant_property("tenant")
+                    .unwrap(),
+            ),
+            index(config::SecondaryIndexDefinition::edge_equality("TCITES", "tenant").unwrap()),
+        ],
     )
     .await;
     let [from, to] = add_nodes(&db, "Paper", &[("", "t0"), ("", "t0")])
@@ -863,7 +744,7 @@ async fn eventual_edge_searches_drop_moved_and_deleted_edges() {
         .try_into()
         .unwrap();
     let ids = add_edges(&db, from, to, &["t0", "t0", "t0", "t0", "t1"]).await;
-    publish(&db).await;
+    publish(&db, QueueFamily::Text).await;
     write(
         &db,
         batch::write_batch()
@@ -931,17 +812,21 @@ async fn eventual_text_search_counts_drop_moved_deleted_and_unindexed_nodes() {
     let db = open_queued(
         "scoped-search-eventual-node-counts",
         unpublished(),
-        [config::TextIndexDefinition::new_node("TDoc", "body")
-            .unwrap()
-            .with_tenant_property("tenant")
-            .unwrap()],
-        Some(config::SecondaryIndexDefinition::node_equality("TDoc", "tenant").unwrap()),
+        [
+            index(
+                config::TextIndexDefinition::new_node("TDoc", "body")
+                    .unwrap()
+                    .with_tenant_property("tenant")
+                    .unwrap(),
+            ),
+            index(config::SecondaryIndexDefinition::node_equality("TDoc", "tenant").unwrap()),
+        ],
     )
     .await;
     let mut nodes = vec![("alpha", "t0"); 6];
     nodes.push(("alpha", "t1"));
     let ids = add_nodes(&db, "TDoc", &nodes).await;
-    publish(&db).await;
+    publish(&db, QueueFamily::Text).await;
     write(
         &db,
         batch::write_batch()
@@ -1011,11 +896,15 @@ async fn eventual_text_search_counts_drop_moved_deleted_and_unindexed_edges() {
     let db = open_queued(
         "scoped-search-eventual-edge-counts",
         unpublished(),
-        [config::TextIndexDefinition::new_edge("TCITES", "body")
-            .unwrap()
-            .with_tenant_property("tenant")
-            .unwrap()],
-        Some(config::SecondaryIndexDefinition::edge_equality("TCITES", "tenant").unwrap()),
+        [
+            index(
+                config::TextIndexDefinition::new_edge("TCITES", "body")
+                    .unwrap()
+                    .with_tenant_property("tenant")
+                    .unwrap(),
+            ),
+            index(config::SecondaryIndexDefinition::edge_equality("TCITES", "tenant").unwrap()),
+        ],
     )
     .await;
     let [from, to] = add_nodes(&db, "Paper", &[("", "t0"), ("", "t0")])
@@ -1023,7 +912,7 @@ async fn eventual_text_search_counts_drop_moved_deleted_and_unindexed_edges() {
         .try_into()
         .unwrap();
     let ids = add_edges(&db, from, to, &["t0", "t0", "t0", "t0", "t0", "t0", "t1"]).await;
-    publish(&db).await;
+    publish(&db, QueueFamily::Text).await;
     write(
         &db,
         batch::write_batch()

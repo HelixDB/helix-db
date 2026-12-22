@@ -7,6 +7,7 @@ pub use crate::batch::{
 pub use crate::expr::{CompareOp, Expr, Predicate, SourcePredicate, StreamBound, WhenThen};
 pub use crate::graph::{EdgeId, EdgeRef, NodeId, NodeRef};
 pub use crate::grep::GrepPattern;
+pub use crate::hybrid::{HybridTextArm, HybridVectorArm, RrfK};
 pub use crate::index::{
     IndexSpec, RangeIndexDirection, SubstringIndexSource, VectorDistanceMetric,
 };
