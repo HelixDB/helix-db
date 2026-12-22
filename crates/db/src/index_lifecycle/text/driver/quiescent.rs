@@ -28,7 +28,8 @@ use crate::encoding::v2::values::{
 };
 use crate::error::{HelixDbError, Result};
 use crate::index_lifecycle::label_source::{
-    cursor_id, label_layout, label_members, upper_id, LabelRead, LabelSource, ReadBounds,
+    cursor_id, label_layout, label_members, source_key, upper_id, LabelRead, LabelSource,
+    ReadBounds,
 };
 use crate::index_lifecycle::outbox::IndexOperationStepResult;
 use crate::index_lifecycle::text::statistics::{corpus_key, marker_key, term_key};
@@ -111,7 +112,7 @@ impl PreparedQuiescentSourceStep {
 
     pub(crate) fn stage(
         &self,
-        db: &Db,
+        _db: &Db,
         transaction: &DbTransaction,
         operation: &IndexOperationRecord,
     ) -> Result<IndexOperationStepResult> {
@@ -119,9 +120,6 @@ impl PreparedQuiescentSourceStep {
             return Err(corruption(
                 "prepared quiescent text source step no longer matches its claimed operation",
             ));
-        }
-        if db.snapshot()?.seq() != self.expected_before_seq {
-            return Ok(IndexOperationStepResult::TransientFailure);
         }
         for write in &self.writes {
             write.stage(transaction)?;
@@ -539,6 +537,7 @@ enum QuiescentPhase {
     SourceWrite {
         reader: StagedStreamReader,
         open_partition: Option<OpenPartitionStats>,
+        expected_cursor: Option<IndexCursor>,
     },
     PartitionUpload {
         reader: StagedStreamReader,
@@ -876,6 +875,7 @@ async fn stage_quiescent_source(
         phase: QuiescentPhase::SourceWrite {
             reader,
             open_partition: None,
+            expected_cursor: None,
         },
     }))
 }
@@ -980,9 +980,6 @@ pub(super) async fn prepare_quiescent_source_step(
     document_limits: ActiveTextMutationLimits,
     scan_tuning: IndexLifecycleScanTuning,
 ) -> Result<Option<PreparedQuiescentSourceStep>> {
-    if progress.cursor.is_some() {
-        return Ok(None);
-    }
     let key = QuiescentGenerationKey::new(scope, operation);
     let snapshot = db.begin(slatedb::IsolationLevel::Snapshot)?;
     let record = load_operation_index(&snapshot, scope, operation).await?;
@@ -999,7 +996,7 @@ pub(super) async fn prepare_quiescent_source_step(
             (existing, seq)
         }
         None => {
-            if progress.counters != OperationCounters::default() {
+            if progress.cursor.is_some() || progress.counters != OperationCounters::default() {
                 return Ok(None);
             }
             let Some(fresh) = stage_quiescent_source(
@@ -1026,10 +1023,14 @@ pub(super) async fn prepare_quiescent_source_step(
     let QuiescentPhase::SourceWrite {
         mut reader,
         mut open_partition,
+        expected_cursor,
     } = build.phase
     else {
         return Ok(None);
     };
+    if progress.cursor != expected_cursor {
+        return Ok(None);
+    }
 
     let mut batch_entities = 0_usize;
     let mut batch_input_bytes = 0_u64;
@@ -1038,6 +1039,7 @@ pub(super) async fn prepare_quiescent_source_step(
     let mut writes = Vec::new();
     let mut touched_terms = BTreeSet::<Bytes>::new();
     let mut open_partition_touched_in_step = false;
+    let mut last_entity = None;
 
     while batch_entities < limits.max_entities().get() {
         let Some(peeked) = reader.peek()? else {
@@ -1210,6 +1212,7 @@ pub(super) async fn prepare_quiescent_source_step(
             value: Some(mval),
         });
 
+        last_entity = Some(doc.entity);
         batch_entities = batch_entities
             .checked_add(1)
             .ok_or_else(|| corruption("quiescent source batch entity count overflowed"))?;
@@ -1288,9 +1291,19 @@ pub(super) async fn prepare_quiescent_source_step(
         };
         (progressed_build(next_stage), Some(build))
     } else {
+        let next_cursor = if definition.tenant_property().is_none()
+            && let Some(entity) = last_entity
+        {
+            Some(
+                IndexCursor::try_new(source_key(scope, entity.kind, entity.id.get()))
+                    .map_err(operation_error)?,
+            )
+        } else {
+            None
+        };
         let next_stage = TextBuildStage::ScanSource(SourceScanProgress {
             inclusive_upper_bound: progress.inclusive_upper_bound.clone(),
-            cursor: None,
+            cursor: next_cursor.clone(),
             counters,
         });
         let retain_build = open_partition
@@ -1300,6 +1313,7 @@ pub(super) async fn prepare_quiescent_source_step(
             build.phase = QuiescentPhase::SourceWrite {
                 reader,
                 open_partition,
+                expected_cursor: next_cursor,
             };
             Some(build)
         } else {
