@@ -2217,6 +2217,82 @@ async fn a_unique_build_finalize_gives_up_on_stops_rejecting_writes() {
     write("c").await.unwrap();
 }
 
+/// Drop `work` once its abort of `index` is applied but not yet durable, as
+/// a killed migrator would. Helix then never starts the cleanup by itself.
+async fn stop_during_abort(sink: &Sink, index: IndexSpec, work: impl Future<Output = ()>) {
+    let aborting = async {
+        loop {
+            let build = sink
+                .send(&requests::index_build(index.clone()), false)
+                .await;
+            if build.is_ok_and(|build| {
+                indexes::find_str(&build, "stage").is_some_and(|s| s.starts_with("aborting"))
+            }) {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = aborting => {}
+        () = work => panic!("{index:?} was never seen aborting"),
+    }
+}
+
+/// `finalize` must finish what an interrupted one left behind: its index is
+/// busy until the abort is cleaned up, and no other command need follow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finalize_recovers_from_a_stop_while_aborting_its_unique_build() {
+    let helix = Helix::start("unique-interrupted").await;
+    let (sink, lease) = leased(&helix, &["Doc"], &[]).await;
+    let fence = lease.fence();
+    let duplicates = requests::replay(&fence, &[keyed_doc("a", 1), keyed_doc("b", 1)], None);
+    sink.send(&duplicates, true).await.unwrap();
+    let schema = [SourceIndex::Unique {
+        label: "Doc".into(),
+        property: "key".into(),
+    }];
+    let builds = indexes::Builds::new(&IndexMirror::Started { builds: vec![] });
+    let unique = IndexSpec::node_unique_equality("Doc", "key");
+    stop_during_abort(&sink, unique.clone(), async {
+        let _ = indexes::finalize(&sink, &builds, &schema, index_deadline()).await;
+    })
+    .await;
+
+    let repair = requests::replay(&fence, &[keyed_doc("b", 2)], None);
+    sink.send(&repair, true).await.unwrap();
+    indexes::finalize(&sink, &builds, &schema, index_deadline())
+        .await
+        .unwrap();
+    assert!(indexes::create(&sink, unique).await.unwrap().is_none());
+}
+
+/// The same stop while aborting a mirrored build: the next wait must see it
+/// aborted instead of running out of budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_recovers_from_a_stop_while_aborting_a_mirrored_build() {
+    let helix = Helix::start("mirror-interrupted").await;
+    let (sink, lease) = leased(&helix, &["Doc"], &[]).await;
+    write_docs(&sink, &lease, &[4, 3]).await;
+    let vector = indexes::mirror_spec(&doc_vector_index()).unwrap();
+    let mirror = IndexMirror::Started {
+        builds: indexes::start_builds(&sink, [vector.clone()], index_deadline())
+            .await
+            .unwrap(),
+    };
+    let (budget, every) = (Duration::from_secs(60), Duration::from_millis(50));
+    stop_during_abort(&sink, vector, async {
+        let _ = indexes::Builds::new(&mirror)
+            .wait(&sink, budget, every)
+            .await;
+    })
+    .await;
+
+    let mut resumed = indexes::Builds::new(&mirror);
+    resumed.wait(&sink, budget, every).await.unwrap();
+    let err = resumed.ensure_complete(&[doc_vector_index()]).unwrap_err();
+    assert!(err.to_string().contains("aborted"), "{err}");
+}
+
 /// Index changes are not in CDC. Finalize must notice a definition no run
 /// has mirrored, without creating it, and wait for one that still builds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

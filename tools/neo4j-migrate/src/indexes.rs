@@ -53,6 +53,19 @@ pub async fn create(sink: &Sink, spec: IndexSpec) -> anyhow::Result<Option<Strin
     }
 }
 
+/// Helix starts an abort's cleanup once the abort is durable, unless the
+/// client is gone by then. A migrator stopped in between leaves the index
+/// aborting, and `index_busy`, with nothing cleaning it up. Creating an index
+/// that already exists changes nothing and makes Helix look for such work.
+async fn wake_worker(sink: &Sink) -> anyhow::Result<()> {
+    create(
+        sink,
+        IndexSpec::node_unique_equality(STATE_LABEL, STATE_KEY),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Wait until an index build succeeds; fails if it blocks or aborts.
 pub async fn wait(sink: &Sink, operation_id: &str) -> anyhow::Result<()> {
     wait_for(sink, operation_id, None).await
@@ -553,6 +566,11 @@ impl Builds {
         // when it is shorter than the usual polling interval.
         tokio::time::timeout(budget, async {
             self.poll(sink).await;
+            if self.has_pending() {
+                let _ = wake_worker(sink)
+                    .await
+                    .inspect_err(|err| tracing::warn!(%err, "waking the index worker failed"));
+            }
             self.watch(sink, every.min(budget / 4)).await;
         })
         .await
@@ -713,7 +731,26 @@ pub async fn finalize(
             property,
             unique: true,
         };
-        let Some(op) = bounded(deadline, &unique, create(sink, unique.clone())).await?? else {
+        // Rerunnable: an earlier finalize may have stopped while aborting its
+        // blocked build. The index cannot be created until that is cleaned up.
+        let created = bounded(deadline, &unique, async {
+            let mut delay = Duration::from_millis(50);
+            loop {
+                match create(sink, unique.clone()).await {
+                    Err(err)
+                        if err.downcast_ref::<SendError>().and_then(SendError::code)
+                            == Some("index_busy") =>
+                    {
+                        tracing::info!(?unique, "waiting for an earlier build to be cleaned up");
+                    }
+                    created => return created,
+                }
+                wake_worker(sink).await?;
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(2));
+            }
+        });
+        let Some(op) = created.await?? else {
             tracing::info!(?unique, "uniqueness constraint already active");
             continue;
         };
