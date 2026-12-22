@@ -268,8 +268,14 @@ fn main() {
 }
 
 async fn run() {
-    let passages = env_usize("HELIX_TEXT_BACKFILL_PASSAGES", DEFAULT_PASSAGES);
-    let partitions = env_usize("HELIX_TEXT_BACKFILL_PARTITIONS", DEFAULT_PARTITIONS);
+    let measuring = std::env::args().any(|arg| arg == "--bench");
+    let (default_passages, default_partitions) = if measuring {
+        (DEFAULT_PASSAGES, DEFAULT_PARTITIONS)
+    } else {
+        (256, 4)
+    };
+    let passages = env_usize("HELIX_TEXT_BACKFILL_PASSAGES", default_passages);
+    let partitions = env_usize("HELIX_TEXT_BACKFILL_PARTITIONS", default_partitions);
 
     let tempdir = TempDir::new().expect("tempdir creates");
     let source = HelixDbSource::Disk {
