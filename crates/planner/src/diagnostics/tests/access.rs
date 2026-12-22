@@ -298,12 +298,12 @@ fn access_diagnostics_redact_literals_and_parameter_names() {
         &ctx,
     );
     let encoded = serde_json::to_string(output.diagnostics()).unwrap();
-    for secret in [
+    for forbidden in [
         "secret_param_name",
         "secret-param-value",
         "secret-namespace-literal",
     ] {
-        assert!(!encoded.contains(secret), "leaked `{secret}`: {encoded}");
+        assert!(!encoded.contains(forbidden));
     }
     assert_eq!(
         output.diagnostics().accesses[0].residual_predicates,
@@ -487,13 +487,13 @@ fn hybrid_search_sources_report_both_indexes_residuals_and_redaction() {
         &ctx,
     );
     let encoded = serde_json::to_string(scoped_plan.diagnostics()).unwrap();
-    for secret in [
+    for forbidden in [
         "secret-hybrid-query-token",
         "secret-tenant-acme",
         "91827.125",
         "72611.5",
     ] {
-        assert!(!encoded.contains(secret), "leaked `{secret}`: {encoded}");
+        assert!(!encoded.contains(forbidden));
     }
     assert_eq!(
         scoped_plan.diagnostics().accesses[0].strategy,
