@@ -18,7 +18,6 @@ use crate::search::vector::{
 };
 
 use super::cache::{MutationOpCache, MutationScratch};
-use super::neighbor_row::NeighborRowValue;
 use super::{
     InsertQuery, MutationContext, MutationDegreeLimits, NodeInsert, PopulatedHnswInsertion,
     VectorInsertContract,
@@ -714,10 +713,26 @@ impl<D: Distance> VectorIndex<D> {
 
     /// Adds one reciprocal HNSW link and prunes the destination to its degree.
     ///
-    /// Selection uses cached vectors when available and falls back to stable
-    /// truncation only when the destination vector is absent. Every candidate
-    /// rejected by pruning is removed from its reciprocal row in the same
-    /// operation cache, preserving bidirectionality before the flush boundary.
+    /// A row with room takes the link. A full one keeps the diverse selection
+    /// of its neighbors and the inserting node, and every neighbor it drops
+    /// loses its link to `to_node` in the same operation cache, so links stay
+    /// reciprocal before the flush boundary. Only a destination without an
+    /// item, which no search returns, is cut by position instead.
+    ///
+    /// # Layer-0 links
+    ///
+    /// Pruning never takes a node's last layer-0 link, since no search could
+    /// reach the node and no later insert would find it to link it again. A
+    /// dropped node that links `to_node` alone stays in the row, in place of
+    /// the farthest kept node that links another node too. If every kept node
+    /// links `to_node` alone, the farthest of them has room, as a layer-0 row
+    /// holds at least two links, and the dropped node links it instead. The
+    /// inserting node is a neighbor like any other here: its row holds every
+    /// chosen neighbor that has not refused it, so the last one keeps it.
+    ///
+    /// A node without an item is not worth a slot and is dropped as selected.
+    /// A node without links on an upper layer is still found on layer 0, so
+    /// those rows are pruned by the selection alone.
     pub(in crate::search::vector) async fn add_bidirectional_link(
         &self,
         cx: &mut MutationContext<'_, '_, D>,
@@ -735,7 +750,6 @@ impl<D: Distance> VectorIndex<D> {
         } = from;
         let MutationScratch {
             neighbors: to_neighbors,
-            node_ids: candidate_neighbors,
             frontier: hydrate,
             items,
             link_ranked: distances,
@@ -750,83 +764,118 @@ impl<D: Distance> VectorIndex<D> {
         if !to_neighbors.contains(&from_node) {
             to_neighbors.push(from_node);
         }
-        candidate_neighbors.clear();
-        candidate_neighbors.extend_from_slice(to_neighbors);
+        if to_neighbors.len() <= maximum_neighbors {
+            return self.stage_neighbors_for_mutation(layer, to_node, to_neighbors, mutation_cache);
+        }
 
-        let mut selected = None;
-        if to_neighbors.len() > maximum_neighbors {
-            // One batched read hydrates the destination and every candidate,
-            // including the inserting node whose cached item feeds selection.
-            hydrate.clear();
-            hydrate.push(to_node);
-            hydrate.extend_from_slice(to_neighbors);
-            self.get_items_for_layer_cached_batch(txn, layer, hydrate, mutation_cache, items)
-                .await?;
-            // The batch holds the destination, then its neighbors in row
-            // order, so each candidate keeps its position to find its item
-            // once ranked.
-            match items.found.split_first() {
-                Some((Some(to_item), neighbor_items)) => {
-                    distances.clear();
-                    for (position, (&neighbor_id, neighbor_item)) in
-                        to_neighbors.iter().zip(neighbor_items).enumerate()
-                    {
-                        if neighbor_id == from_node {
-                            distances.push((
-                                Candidate::try_new(neighbor_id, D::distance(to_item, from_item))?,
-                                position,
-                            ));
-                            continue;
-                        }
-                        let Some(neighbor_item) = neighbor_item else {
-                            continue;
-                        };
+        // One batched read hydrates the destination and every candidate,
+        // including the inserting node whose cached item feeds selection.
+        hydrate.clear();
+        hydrate.push(to_node);
+        hydrate.extend_from_slice(to_neighbors);
+        self.get_items_for_layer_cached_batch(txn, layer, hydrate, mutation_cache, items)
+            .await?;
+        distances.clear();
+        // The batch holds the destination, then its neighbors in row order,
+        // so each candidate keeps its position to find its item once ranked.
+        let mut kept = match items.found.split_first() {
+            Some((Some(to_item), neighbor_items)) => {
+                for (position, (&neighbor_id, neighbor_item)) in
+                    to_neighbors.iter().zip(neighbor_items).enumerate()
+                {
+                    if neighbor_id == from_node {
                         distances.push((
-                            Candidate::try_new(neighbor_id, D::distance(to_item, neighbor_item))?,
+                            Candidate::try_new(neighbor_id, D::distance(to_item, from_item))?,
                             position,
                         ));
+                        continue;
                     }
-                    // Neighbors are unique, so an unstable sort orders them
-                    // exactly as a stable one would, and never by position.
-                    distances.sort_unstable();
-                    selected = Some(select_diverse(
-                        to_item,
-                        distances.iter().map(|&(candidate, position)| {
-                            (candidate, neighbor_items[position].as_deref())
-                        }),
-                        maximum_neighbors,
-                    )?);
+                    let Some(neighbor_item) = neighbor_item else {
+                        continue;
+                    };
+                    distances.push((
+                        Candidate::try_new(neighbor_id, D::distance(to_item, neighbor_item))?,
+                        position,
+                    ));
                 }
-                Some((None, _)) | None => to_neighbors.truncate(maximum_neighbors),
+                // Neighbors are unique, so an unstable sort orders them
+                // exactly as a stable one would, and never by position.
+                distances.sort_unstable();
+                select_diverse(
+                    to_item,
+                    distances.iter().map(|&(candidate, position)| {
+                        (candidate, neighbor_items[position].as_deref())
+                    }),
+                    maximum_neighbors,
+                )?
+            }
+            Some((None, _)) | None => to_neighbors[..maximum_neighbors].to_vec(),
+        };
+
+        // At most one dropped node has an item: the selection fills the row
+        // while candidates last, and there is one more than it holds.
+        rejected.clear();
+        rejected.extend(
+            to_neighbors
+                .iter()
+                .copied()
+                .filter(|neighbor| !kept.contains(neighbor)),
+        );
+        for dropped in rejected.iter_mut() {
+            let links_only_destination = self
+                .load_neighbors_for_mutation(txn, layer, *dropped, mutation_cache)
+                .await?
+                == [to_node];
+            if layer != 0
+                || !links_only_destination
+                || !distances
+                    .iter()
+                    .any(|(candidate, _)| candidate.node_id == *dropped)
+            {
+                continue;
+            }
+            let mut spare = None;
+            let mut leaf = None;
+            // Imperative: each step awaits a row, and the first one with
+            // another link ends the search.
+            for &(Candidate { node_id, .. }, _) in distances.iter().rev() {
+                if !kept.contains(&node_id) {
+                    continue;
+                }
+                if self
+                    .load_neighbors_for_mutation(txn, layer, node_id, mutation_cache)
+                    .await?
+                    .iter()
+                    .any(|linked| *linked != to_node)
+                {
+                    spare = Some(node_id);
+                    break;
+                }
+                leaf.get_or_insert(node_id);
+            }
+            if let Some(spare) = kept.iter_mut().find(|node| Some(**node) == spare) {
+                core::mem::swap(spare, dropped);
+                continue;
+            }
+            let leaf = leaf.expect("a full row keeps a neighbor with an item");
+            // Both rows hold `to_node` alone, which the dropped one loses below.
+            for (node_id, linked) in [(*dropped, leaf), (leaf, *dropped)] {
+                self.stage_neighbors_for_mutation(
+                    layer,
+                    node_id,
+                    &[to_node, linked],
+                    mutation_cache,
+                )?;
             }
         }
 
-        self.stage_neighbors_for_mutation(
-            layer,
-            to_node,
-            selected.as_deref().unwrap_or(to_neighbors.as_slice()),
-            mutation_cache,
-        )?;
-        let retained_row = MutationOpCache::<D>::node_row_id(layer, to_node);
-        let NeighborRowValue::Present(retained_neighbors) = mutation_cache
-            .neighbor(retained_row)
-            .expect("staging installs canonical neighbors before reciprocal cleanup")
-            .current()
-        else {
-            return Err(HelixDbError::InvariantViolation(
-                "staged vector neighbor row cannot be absent".to_string(),
-            ));
-        };
-        rejected.clear();
-        rejected.extend(
-            candidate_neighbors
-                .iter()
-                .copied()
-                .filter(|neighbor| !retained_neighbors.contains(*neighbor)),
-        );
-        for &rejected_neighbor in rejected.iter() {
-            self.remove_edge_from_neighbor(txn, layer, rejected_neighbor, to_node, mutation_cache)
-                .await?;
+        self.stage_neighbors_for_mutation(layer, to_node, &kept, mutation_cache)?;
+        // Every row left in `rejected` was loaded above.
+        for &dropped in rejected.iter() {
+            mutation_cache.unlink_loaded_neighbor(
+                MutationOpCache::<D>::node_row_id(layer, dropped),
+                to_node,
+            )?;
         }
         Ok(())
     }

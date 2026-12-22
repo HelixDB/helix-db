@@ -20,6 +20,10 @@
 //!   Inserts run concurrently, so the edges differ from the ones a serial
 //!   build would choose; every stored row keeps the serial path's key and
 //!   value encoding.
+//! - One serial rule is left out: a full row here may drop a node's last
+//!   layer-0 link. Keeping it takes the rows of the other neighbors, and a
+//!   thread holds one row lock at a time. Nodes left without a link are
+//!   linked again once every node is inserted.
 //! - A constructed graph is symmetric (a link exists only with its reverse),
 //!   which the stored reverse locators require, and has no node without a
 //!   layer-0 link unless it holds a single node. Its entry point is the first

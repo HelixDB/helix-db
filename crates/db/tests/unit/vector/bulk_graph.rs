@@ -481,8 +481,9 @@ enum Ties {
     None,
     /// Every vector twice: the two copies tie at every distance, so only
     /// source order ranks them, in the searches and in the selection. (Many
-    /// copies of one point would not compare: the serial build leaves the
-    /// later ones without a link, which the bulk build mends.)
+    /// copies of one point would not compare: full rows would drop the last
+    /// link of some, which the serial build keeps and the bulk build replaces
+    /// at the end.)
     Pairs,
     /// A square lattice searched with a narrow beam: most distances repeat,
     /// so the beam is full of ties at the distance where it stops. No two
@@ -549,7 +550,8 @@ async fn assert_one_thread_build_stores_the_serial_build_rows<D: Distance>() {
 
 /// Built on one thread, the bulk path applies the serial insert's rules in the
 /// serial order under every full-precision metric, each with its own vector
-/// header and score.
+/// header and score. No full row of these sources drops a node's last link,
+/// which only the serial build keeps in place.
 #[tokio::test]
 async fn one_thread_build_stores_the_serial_build_rows() {
     assert_one_thread_build_stores_the_serial_build_rows::<Euclidean>().await;

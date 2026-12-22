@@ -339,10 +339,6 @@ impl<D: Distance> VectorIndex<D> {
     }
 
     /// Removes one reciprocal reference and stages the row only when changed.
-    ///
-    /// Removing a member keeps the row canonical, so the reduced set is staged
-    /// without the copy and validation [`Self::stage_neighbors_for_mutation`]
-    /// applies to algorithm output.
     pub(in crate::search::vector) async fn remove_edge_from_neighbor(
         &self,
         txn: &MeasuredVectorTransaction<'_>,
@@ -353,19 +349,10 @@ impl<D: Distance> VectorIndex<D> {
     ) -> Result<bool, HelixDbError> {
         self.load_neighbors_for_mutation(txn, layer, neighbor_id, mutation_cache)
             .await?;
-        let row = MutationOpCache::<D>::node_row_id(layer, neighbor_id);
-        let NeighborRowValue::Present(neighbors) = mutation_cache
-            .neighbor(row)
-            .expect("a loaded vector neighbor row stays cached until the cache next changes")
-            .current()
-        else {
-            return Ok(false);
-        };
-        let Some(remaining) = neighbors.without(node_to_remove) else {
-            return Ok(false);
-        };
-        mutation_cache.stage_loaded_neighbor(row, NeighborRowValue::Present(remaining))?;
-        Ok(true)
+        mutation_cache.unlink_loaded_neighbor(
+            MutationOpCache::<D>::node_row_id(layer, neighbor_id),
+            node_to_remove,
+        )
     }
 
     /// Relinks one affected source after a node is removed from an HNSW layer.

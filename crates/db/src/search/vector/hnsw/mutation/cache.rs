@@ -109,15 +109,14 @@ pub(in crate::search::vector) struct MutationScratch<D: Distance> {
     pub(super) items: ItemBatch<D>,
     /// The neighbor row one link or relink edits.
     pub(super) neighbors: Vec<NodeId>,
-    /// Selection candidates, a link's neighbors before pruning, or one
-    /// relink's current neighbors.
+    /// Selection candidates, or one relink's current neighbors.
     pub(super) node_ids: Vec<NodeId>,
     /// Distance-ranked candidates of one selection.
     pub(super) ranked: Vec<Candidate>,
     /// Distance-ranked candidates of one link's pruning, each with its
     /// position among the row's neighbors.
     pub(super) link_ranked: Vec<(Candidate, usize)>,
-    /// Neighbors one link's pruning dropped.
+    /// Neighbors one link's pruning unlinks.
     pub(super) rejected: Vec<NodeId>,
     /// Items one relink selection scores.
     pub(super) scored: foldhash::HashMap<NodeId, Arc<Item<'static, D>>>,
@@ -576,6 +575,38 @@ impl<D: Distance> MutationOpCache<D> {
         self.neighbor_rows
             .modify(&row, |cached| cached.stage(value, touch));
         Ok(())
+    }
+
+    /// Removes `target` from a loaded row, staging the row only when it links
+    /// `target`, and returns whether it did.
+    ///
+    /// Removing a member keeps the row canonical, so the reduced set is staged
+    /// without the copy and validation
+    /// [`VectorIndex::stage_neighbors_for_mutation`] applies to algorithm
+    /// output.
+    ///
+    /// # Panics
+    ///
+    /// When `row` is not loaded, as [`Self::current_neighbors`] does.
+    ///
+    /// [`VectorIndex::stage_neighbors_for_mutation`]: crate::search::vector::hnsw::index::VectorIndex::stage_neighbors_for_mutation
+    pub(super) fn unlink_loaded_neighbor(
+        &mut self,
+        row: NeighborRowId,
+        target: NodeId,
+    ) -> Result<bool, HelixDbError> {
+        let NeighborRowValue::Present(neighbors) = self
+            .neighbor(row)
+            .expect("a vector neighbor row is loaded before a link leaves it")
+            .current()
+        else {
+            return Ok(false);
+        };
+        let Some(remaining) = neighbors.without(target) else {
+            return Ok(false);
+        };
+        self.stage_loaded_neighbor(row, NeighborRowValue::Present(remaining))?;
+        Ok(true)
     }
 
     /// Issues the unforgeable token used only after allocating a fresh row.

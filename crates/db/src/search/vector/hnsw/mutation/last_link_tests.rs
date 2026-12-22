@@ -1,6 +1,7 @@
 //! No serial insert leaves a node of a populated graph without a layer-0
-//! link.
+//! link, whatever its neighbors' rows drop.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 use rand::rngs::StdRng;
@@ -24,13 +25,15 @@ fn config(name: &str, dimension: usize, m: usize) -> VectorIndexConfig {
         .with_ef_construction(m * 4)
 }
 
-/// Inserts `count` uniform vectors, nodes `0..count` in order, one entity at
-/// a time as a build does, and returns their layer-0 rows by node.
+/// Inserts `count` vectors, nodes `0..count` in order, one entity at a time
+/// as a build does, and returns their layer-0 rows by node. `component` draws
+/// each component.
 async fn serial_layer0_rows<D: Distance>(
     seed: u64,
     count: usize,
     dimension: usize,
     m: usize,
+    component: fn(&mut StdRng) -> f32,
 ) -> Vec<Vec<NodeId>> {
     let name = "vector-last-link";
     let config = config(name, dimension, m);
@@ -45,7 +48,7 @@ async fn serial_layer0_rows<D: Distance>(
     let nodes = 0..NodeId::try_from(count).unwrap();
     for node_id in nodes.clone() {
         let vector = (0..dimension)
-            .map(|_| rng.random_range(-1.0_f32..1.0))
+            .map(|_| component(&mut rng))
             .collect::<Vec<_>>();
         let layer = randomness::select_layer(ml, &mut rng);
         let mut staging = session.begin_entity(None);
@@ -75,6 +78,11 @@ async fn serial_layer0_rows<D: Distance>(
     rows
 }
 
+/// A component of a random point.
+fn uniform(rng: &mut StdRng) -> f32 {
+    rng.random_range(-1.0_f32..1.0)
+}
+
 /// Nodes of `rows` without a layer-0 link.
 fn unlinked(rows: &[Vec<NodeId>]) -> Vec<usize> {
     (0..rows.len())
@@ -86,13 +94,202 @@ fn unlinked(rows: &[Vec<NodeId>]) -> Vec<usize> {
 /// prunes that row, and the diverse selection drops node 6.
 #[tokio::test]
 async fn a_node_a_full_row_drops_keeps_a_link() {
-    let rows = serial_layer0_rows::<Euclidean>(35, 16, 8, 2).await;
+    let rows = serial_layer0_rows::<Euclidean>(35, 16, 8, 2, uniform).await;
     assert_eq!(unlinked(&rows), [0_usize; 0], "{rows:?}");
 }
 
 /// Every row node 14 chooses to link to is full and drops node 14 again.
 #[tokio::test]
 async fn a_node_every_full_row_refuses_keeps_a_link() {
-    let rows = serial_layer0_rows::<Euclidean>(19, 16, 16, 2).await;
+    let rows = serial_layer0_rows::<Euclidean>(19, 16, 16, 2, uniform).await;
     assert_eq!(unlinked(&rows), [0_usize; 0], "{rows:?}");
+}
+
+/// Rows of one layer by node: an absent node has an empty row.
+type Rows = &'static [(NodeId, &'static [NodeId])];
+
+/// Links node 3, the inserting node, to `to_node` in a graph on a line that
+/// holds `rows` on `layer`, with room for two links a row, and returns every
+/// row that is not empty. Node 5 has a row but no item.
+///
+/// Asserts that the reverse locators name exactly the stored links.
+async fn linked_rows(
+    positions: [f32; 5],
+    layer: u16,
+    rows: Rows,
+    to_node: NodeId,
+) -> BTreeMap<NodeId, Vec<NodeId>> {
+    let name = "vector-last-link-prune";
+    let index = test_support::index::<Euclidean>(name, 1);
+    let db = test_support::memory_db(name).await;
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    let measured = MeasuredVectorTransaction::new(&transaction);
+    index
+        .stage_create(&measured, config(name, 1, 2))
+        .await
+        .unwrap();
+    for (node_id, position) in (0..).zip(positions) {
+        test_support::upsert(&index, &measured, node_id, &[position], Some(1))
+            .await
+            .unwrap();
+    }
+
+    let identity = index.build_session_identity().clone();
+    let mut session = VectorBuildSession::<Euclidean>::new(NonZeroU64::new(1 << 20).unwrap());
+    let mut cache = session.take_cache(&identity, 4, 2).unwrap();
+    for node_id in 0..=5 {
+        index
+            .load_neighbors_for_mutation(&measured, layer, node_id, &mut cache)
+            .await
+            .unwrap();
+        let row = rows
+            .iter()
+            .find(|(owner, _)| *owner == node_id)
+            .map_or(&[][..], |(_, row)| *row);
+        index
+            .stage_neighbors_for_mutation(layer, node_id, row, &mut cache)
+            .unwrap();
+    }
+    let item = index.get_item(&measured, 3).await.unwrap().unwrap();
+    index
+        .add_bidirectional_link(
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut cache,
+                scratch: &mut MutationScratch::default(),
+            },
+            layer,
+            InsertQuery {
+                node_id: 3,
+                item: &item,
+            },
+            to_node,
+            2,
+        )
+        .await
+        .unwrap();
+    session.restore_cache(identity, cache);
+    session.flush_all(&measured).unwrap();
+
+    let mut stored = BTreeMap::new();
+    let mut located = BTreeSet::new();
+    for node_id in 0..=5 {
+        let (links, sources) = index
+            .stored_links(&transaction, node_id, 1)
+            .await
+            .unwrap()
+            .remove(&layer)
+            .unwrap();
+        located.extend(sources.into_iter().map(|source| (source, node_id)));
+        if !links.is_empty() {
+            stored.insert(node_id, links);
+        }
+    }
+    let links = stored
+        .iter()
+        .flat_map(|(source, row)| row.iter().map(|target| (*source, *target)))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(located, links, "one locator per link");
+    stored
+}
+
+/// Node 0's row holds nodes 1 and 2 when node 3 links it. Nodes 1 and 2 (or,
+/// where node 3 is the one refused, nodes 1 and 3) lie side by side, so the
+/// diverse selection keeps node 1 and the node across, the farthest.
+#[tokio::test]
+async fn a_full_row_never_takes_the_last_layer0_link_of_a_neighbor() {
+    const DROPS_2: [f32; 5] = [0.0, 1.0, 1.1, -5.0, 50.0];
+    const REFUSES_3: [f32; 5] = [0.0, 1.0, -5.0, 1.1, 50.0];
+    let cases: [(&str, [f32; 5], u16, Rows, Rows); 7] = [
+        (
+            "a dropped node with another link loses this one",
+            DROPS_2,
+            0,
+            &[(0, &[1, 2]), (1, &[0]), (2, &[0, 4]), (3, &[0]), (4, &[2])],
+            &[(0, &[1, 3]), (1, &[0]), (2, &[4]), (3, &[0]), (4, &[2])],
+        ),
+        (
+            "the farthest kept node gives its slot up",
+            DROPS_2,
+            0,
+            &[
+                (0, &[1, 2]),
+                (1, &[0, 4]),
+                (2, &[0]),
+                (3, &[0, 4]),
+                (4, &[1, 3]),
+            ],
+            &[
+                (0, &[1, 2]),
+                (1, &[0, 4]),
+                (2, &[0]),
+                (3, &[4]),
+                (4, &[1, 3]),
+            ],
+        ),
+        (
+            "a kept node that links only this one keeps its slot too",
+            DROPS_2,
+            0,
+            &[(0, &[1, 2]), (1, &[0, 4]), (2, &[0]), (3, &[0]), (4, &[1])],
+            &[(0, &[2, 3]), (1, &[4]), (2, &[0]), (3, &[0]), (4, &[1])],
+        ),
+        (
+            "the inserting node is protected like any other",
+            REFUSES_3,
+            0,
+            &[(0, &[1, 2]), (1, &[0]), (2, &[0, 4]), (3, &[0]), (4, &[2])],
+            &[(0, &[1, 3]), (1, &[0]), (2, &[4]), (3, &[0]), (4, &[2])],
+        ),
+        (
+            "with no slot to give up, a kept node takes the dropped one",
+            DROPS_2,
+            0,
+            &[(0, &[1, 2]), (1, &[0]), (2, &[0]), (3, &[0])],
+            &[(0, &[1, 3]), (1, &[0]), (2, &[3]), (3, &[0, 2])],
+        ),
+        (
+            "a neighbor without an item is not kept",
+            DROPS_2,
+            0,
+            &[(0, &[1, 5]), (1, &[0]), (3, &[0]), (5, &[0])],
+            &[(0, &[1, 3]), (1, &[0]), (3, &[0])],
+        ),
+        (
+            "an upper layer keeps the selection",
+            DROPS_2,
+            1,
+            &[(0, &[1, 2]), (1, &[0]), (2, &[0]), (3, &[0])],
+            &[(0, &[1, 3]), (1, &[0]), (3, &[0])],
+        ),
+    ];
+    for (label, positions, layer, before, after) in cases {
+        let after = after
+            .iter()
+            .map(|(node_id, row)| (*node_id, row.to_vec()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            linked_rows(positions, layer, before, 0).await,
+            after,
+            "{label}"
+        );
+    }
+}
+
+/// A destination without an item has no distances to select by, and no
+/// search returns it, so its row is cut by position and a node it drops
+/// keeps no link to it.
+#[tokio::test]
+async fn a_destination_without_an_item_protects_no_link() {
+    let after = linked_rows(
+        [0.0, 1.0, 1.1, -5.0, 50.0],
+        0,
+        &[(1, &[5]), (2, &[5]), (3, &[5]), (5, &[1, 2])],
+        5,
+    )
+    .await;
+    assert_eq!(
+        after,
+        BTreeMap::from([(1, vec![5]), (2, vec![5]), (5, vec![1, 2])])
+    );
 }
