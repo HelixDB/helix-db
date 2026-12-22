@@ -2396,9 +2396,15 @@ async fn mirrored_wait_covers_missing_status_and_in_flight_retries() {
         .collect(),
     };
     let marker = "neo4j_migrate_index_status";
-    for proxy in [
-        Proxy::with_reply("", marker, (200, br#"{"op":{}}"#)).await,
-        Proxy::start("", marker).await,
+    // Each poll asks about both builds. A missing status is asked for again,
+    // though the create that wakes the index worker keeps failing. A refused
+    // request is retried within its poll.
+    for (proxy, requests) in [
+        (
+            Proxy::with_reply("", marker, (200, br#"{"op":{}}"#)).await,
+            3,
+        ),
+        (Proxy::start("", marker).await, 1),
     ] {
         proxy.hold.store(true, Ordering::SeqCst);
         let sink = sink_at(&proxy.url);
@@ -2415,7 +2421,7 @@ async fn mirrored_wait_covers_missing_status_and_in_flight_retries() {
         .await
         .expect("the watch must bound HTTP retries")
         .unwrap_err();
-        assert!(proxy.refused.load(Ordering::SeqCst) > 0);
+        assert!(proxy.refused.load(Ordering::SeqCst) >= requests);
         let indexes::BuildError::Timeout(pending) = err else {
             panic!("{err}")
         };
