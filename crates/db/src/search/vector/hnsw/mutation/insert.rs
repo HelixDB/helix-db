@@ -833,5 +833,8 @@ impl<D: Distance> VectorIndex<D> {
 }
 
 #[cfg(test)]
+#[path = "last_link_tests.rs"]
+mod last_link_tests;
+#[cfg(test)]
 #[path = "insert_tests.rs"]
 mod tests;
