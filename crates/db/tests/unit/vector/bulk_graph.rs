@@ -21,9 +21,8 @@ use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
 use crate::search::vector::hnsw::model::Candidate;
 use crate::search::vector::hnsw::mutation::{
-    FreshVectorBuildProof, MutationOpCache, MutationScratch,
+    InsertQuery, MutationContext, MutationOpCache, MutationScratch,
 };
-use crate::search::vector::hnsw::mutation::{InsertQuery, MutationContext};
 use crate::search::vector::storage::VectorRows;
 use crate::search::vector::test_support;
 use crate::search::vector::VectorDimension;
@@ -212,28 +211,9 @@ async fn store_serially<D: Distance>(
 ) {
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
-    index.stage_create(&measured, config.clone()).await.unwrap();
-    let mut session = VectorBuildSession::new(NonZeroU64::new(1 << 26).unwrap());
-    for (entity_id, vector, layer) in source {
-        let mut staging = session.begin_entity(None);
-        staging
-            .insert_known_fresh_at_layer(
-                index,
-                &measured,
-                *entity_id,
-                vector,
-                *layer,
-                FreshVectorBuildProof::for_test(),
-            )
-            .await
-            .unwrap();
-        staging
-            .flush(&measured)
-            .unwrap()
-            .enforce_limits(&measured)
-            .unwrap()
-            .admit();
-    }
+    test_support::build_serially(index, &measured, config.clone(), source)
+        .await
+        .unwrap();
     transaction.commit().await.unwrap();
 }
 

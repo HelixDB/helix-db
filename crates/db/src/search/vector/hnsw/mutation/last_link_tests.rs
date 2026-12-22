@@ -9,7 +9,6 @@ use rand::{RngExt, SeedableRng};
 use slatedb::IsolationLevel;
 
 use super::super::session::VectorBuildSession;
-use super::super::FreshVectorBuildProof;
 use super::*;
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
 use crate::search::vector::hnsw::randomness;
@@ -42,38 +41,20 @@ async fn serial_layer0_rows<D: Distance>(
     let db = test_support::memory_db(name).await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
-    index.stage_create(&measured, config).await.unwrap();
-    let mut session = VectorBuildSession::<D>::new(NonZeroU64::new(1 << 26).unwrap());
     let mut rng = StdRng::seed_from_u64(seed);
-    let nodes = 0..NodeId::try_from(count).unwrap();
-    for node_id in nodes.clone() {
-        let vector = (0..dimension)
-            .map(|_| component(&mut rng))
-            .collect::<Vec<_>>();
-        let layer = randomness::select_layer(ml, &mut rng);
-        let mut staging = session.begin_entity(None);
-        staging
-            .insert_known_fresh_at_layer(
-                &index,
-                &measured,
-                node_id,
-                &vector,
-                layer,
-                FreshVectorBuildProof::for_test(),
-            )
-            .await
-            .unwrap();
-        staging
-            .flush(&measured)
-            .unwrap()
-            .enforce_limits(&measured)
-            .unwrap()
-            .admit();
-    }
+    let nodes = (0..NodeId::try_from(count).unwrap())
+        .map(|node_id| {
+            let vector = (0..dimension).map(|_| component(&mut rng)).collect();
+            (node_id, vector, randomness::select_layer(ml, &mut rng))
+        })
+        .collect::<Vec<_>>();
+    test_support::build_serially(&index, &measured, config, &nodes)
+        .await
+        .unwrap();
     let stored = VectorRows::new(&transaction, index.row_keyspace());
     let mut rows = Vec::with_capacity(count);
-    for node_id in nodes {
-        rows.push(stored.layer0_neighbors(node_id).await.unwrap());
+    for (node_id, ..) in &nodes {
+        rows.push(stored.layer0_neighbors(*node_id).await.unwrap());
     }
     rows
 }
@@ -140,9 +121,10 @@ async fn assert_serial_builds_link_every_node<D: Distance>(first_seed: u64) {
 /// Whatever the vectors, a serial build ends with every node linked, every
 /// link reciprocated, and every row within its degree.
 ///
-/// Only inserts promise this. The relink after a delete leaves links whose
-/// reverse a full row refused, and a delete empties the row of a node whose
-/// one neighbor it removes when that neighbor linked nothing else.
+/// Only inserts promise this. A delete, or the delete half of an upsert, may
+/// leave links whose reverse a full row refused, and may empty the row of a
+/// node whose one neighbor it removes. A link is also no path to the entry
+/// point, which no insert promises.
 #[tokio::test(flavor = "multi_thread")]
 async fn random_serial_builds_leave_no_node_unlinked() {
     tokio::join!(
