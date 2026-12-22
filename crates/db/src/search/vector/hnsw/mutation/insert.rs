@@ -721,14 +721,25 @@ impl<D: Distance> VectorIndex<D> {
     ///
     /// # Layer-0 links
     ///
-    /// Pruning never takes a node's last layer-0 link, since no search could
-    /// reach the node and no later insert would find it to link it again. A
-    /// dropped node that links `to_node` alone stays in the row, in place of
-    /// the farthest kept node that links another node too. If every kept node
-    /// links `to_node` alone, the farthest of them has room, as a layer-0 row
-    /// holds at least two links, and the dropped node links it instead. The
-    /// inserting node is a neighbor like any other here: its row holds every
-    /// chosen neighbor that has not refused it, so the last one keeps it.
+    /// Pruning never empties a layer-0 row: a node on layer 0 alone that has
+    /// no link is out of reach of every search, and of every later insert that
+    /// could link it again. A dropped node that links `to_node` alone stays in
+    /// the row, in place of the farthest kept node that links another node
+    /// too. If every kept node links `to_node` alone, the farthest of them has
+    /// room, as a layer-0 row holds at least two links, and the dropped node
+    /// links it instead. The inserting node is a neighbor like any other here:
+    /// its row holds every chosen neighbor that has not refused it, so the
+    /// last one keeps it.
+    ///
+    /// Two things are not promised:
+    ///
+    /// - A path to every node. The kept node that gives its slot up can be the
+    ///   row's only way to the rest of the graph, and then `to_node` and the
+    ///   nodes left in its row are a group apart. Many copies of one vector
+    ///   can do this.
+    /// - A link to every node once links are one-way. The relink after a
+    ///   delete leaves such links, and this reads the dropped node's own row,
+    ///   which may list nodes that do not link it back.
     ///
     /// A node without an item is not worth a slot and is dropped as selected.
     /// A node without links on an upper layer is still found on layer 0, so
@@ -858,7 +869,8 @@ impl<D: Distance> VectorIndex<D> {
                 continue;
             }
             let leaf = leaf.expect("a full row keeps a neighbor with an item");
-            // Both rows hold `to_node` alone, which the dropped one loses below.
+            // Neither row links any other node, and the dropped one loses
+            // `to_node` below.
             for (node_id, linked) in [(*dropped, leaf), (leaf, *dropped)] {
                 self.stage_neighbors_for_mutation(
                     layer,
