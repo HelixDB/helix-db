@@ -265,6 +265,13 @@ impl DriverRows {
 /// Entries of one reverse tie group [`OrderedEntries`] holds at once.
 pub(super) const HELD_TIES: usize = 1024;
 
+/// The rest of one reverse tie group: the value its entries share, held once
+/// however large it is, and their owners, last first.
+struct HeldTies {
+    value: CanonicalRangeValue,
+    owners: Vec<IndexEntityId>,
+}
+
 /// A range's index entries in result order: as its scan yields them forward,
 /// and in reverse one tie group at a time, each group by ascending owner. A
 /// group of more than [`HELD_TIES`] entries is not held but scanned again
@@ -272,8 +279,8 @@ pub(super) const HELD_TIES: usize = 1024;
 struct OrderedEntries {
     rows: DriverRows,
     iteration: RangeScanIteration,
-    /// The rest of a held reverse tie group, last entry first.
-    pending: Vec<CheckedEntry>,
+    /// The rest of a reverse tie group small enough to hold.
+    held: Option<HeldTies>,
     /// The rest of a reverse tie group too large to hold.
     ties: Option<slatedb::DbIterator>,
     /// The first entry of the next reverse tie group.
@@ -285,7 +292,7 @@ impl OrderedEntries {
         Self {
             rows,
             iteration,
-            pending: Vec::new(),
+            held: None,
             ties: None,
             lookahead: None,
         }
@@ -305,8 +312,14 @@ impl OrderedEntries {
         progress: &dyn ExactRangeScanProgress,
     ) -> Result<Option<CheckedEntry>> {
         progress.checkpoint()?;
-        if let Some(entry) = self.pending.pop() {
-            return Ok(Some(entry));
+        if let Some(HeldTies { value, owners }) = &mut self.held {
+            if let Some(owner) = owners.pop() {
+                return Ok(Some(CheckedEntry {
+                    owner,
+                    value: value.clone(),
+                }));
+            }
+            self.held = None;
         }
         if let Some(ties) = &mut self.ties {
             if let Some(row) = ties.next().await? {
@@ -325,38 +338,40 @@ impl OrderedEntries {
         if self.iteration == RangeScanIteration::Forward {
             return Ok(Some(first));
         }
-        self.pending.push(first);
-        let mut held = true;
+        let CheckedEntry { owner, value } = first;
+        let mut last = owner;
+        let mut owners = Vec::new();
+        let mut fits = true;
         loop {
             progress.checkpoint()?;
             let Some(entry) = self.rows.next(lane, progress).await? else {
                 break;
             };
-            if self.pending[0].value != entry.value {
+            if value != entry.value {
                 self.lookahead = Some(entry);
                 break;
             }
-            if self.pending.len() == HELD_TIES {
-                self.pending.truncate(1);
-                held = false;
-            }
-            if held {
-                self.pending.push(entry);
-                progress.retained_ids(self.pending.len());
+            fits &= owners.len() + 1 < HELD_TIES;
+            if fits {
+                owners.push(std::mem::replace(&mut last, entry.owner));
+                progress.retained_ids(owners.len() + 1);
             }
         }
-        let last = self.pending.pop();
-        let Some(tie) = last.as_ref().filter(|_| !held) else {
-            return Ok(last);
-        };
+        if fits {
+            self.held = Some(HeldTies {
+                value: value.clone(),
+                owners,
+            });
+            return Ok(Some(CheckedEntry { owner: last, value }));
+        }
         progress.checkpoint()?;
         progress.fallback_scan();
         let mut ties = lane
             .scan(
                 reader,
                 (
-                    Bound::Included(tie.value.entity_key_suffix(u64::MIN)),
-                    Bound::Included(tie.value.entity_key_suffix(u64::MAX)),
+                    Bound::Included(value.entity_key_suffix(u64::MIN)),
+                    Bound::Included(value.entity_key_suffix(u64::MAX)),
                 ),
                 slatedb::IterationOrder::Ascending,
             )
@@ -577,13 +592,20 @@ impl<R: DbReadOps + Sync> RangeScan<'_, R> {
     /// [`CheckState::records_together`] says how many records that is. For an
     /// unknown demand it is fewer when they are far apart: past the first,
     /// which the caller may need alone, at most as many entries are read as
-    /// before it, and at most [`RECORDS_TOGETHER`].
+    /// before it, and at most [`RECORDS_TOGETHER`]. The request's memory
+    /// budget admits entries whose records are read together.
     async fn next_accepted(
         &mut self,
         entries: &mut OrderedEntries,
         demand: Option<NonZeroUsize>,
     ) -> Result<Option<Vec<u64>>> {
         let together = self.state.records_together(demand);
+        let mut memory = self
+            .progress
+            .budget()
+            .filter(|_| together > 1)
+            .map(|budget| budget.reserve(0))
+            .transpose()?;
         let mut batch = Vec::new();
         let mut last = usize::MAX;
         while batch.len() < together && self.state.entries < last {
@@ -600,6 +622,14 @@ impl<R: DbReadOps + Sync> RangeScan<'_, R> {
             if batch.is_empty() && demand.is_none() {
                 last = self.state.entries + self.state.entries.min(RECORDS_TOGETHER);
             }
+            memory
+                .as_mut()
+                .map(|memory| {
+                    memory.resize(
+                        memory.bytes() + size_of::<CheckedEntry>() + entry.value.encoded().len(),
+                    )
+                })
+                .transpose()?;
             batch.push(entry);
         }
         if batch.is_empty() {

@@ -622,6 +622,69 @@ async fn an_unknown_demand_does_not_read_far_ahead_for_records_to_verify() {
     db.close().await.unwrap();
 }
 
+/// Entries whose records are read together are admitted to the request's
+/// memory budget with their values, forward and in reverse, and released
+/// however the scan ends. Their records are missing, so nothing else is
+/// admitted for them.
+#[tokio::test]
+async fn entries_read_together_are_admitted_with_their_values() {
+    const LIMIT: usize = 256 * 1024;
+    let db = test_db("equality-lane-entry-memory").await;
+    let range = active_read_handle(
+        &db,
+        SecondaryIndexDefinition::node_range(LABEL, "rank").unwrap(),
+    )
+    .await;
+    for id in 0..40 {
+        put_read_entry(
+            &db,
+            &range,
+            &format!("{id:04}{}", "r".repeat(32 * 1024)),
+            id,
+        )
+        .await;
+        db.delete(authoritative_property_key(
+            range.scope(),
+            IndexEntity {
+                kind: IndexElementKind::Node,
+                id: IndexEntityId::new(id),
+            },
+        ))
+        .await
+        .unwrap();
+    }
+    for iteration in [RangeScanIteration::Forward, RangeScanIteration::Reverse] {
+        for (limit, fits) in [(LIMIT, false), (64 * LIMIT, true)] {
+            let progress = Observed {
+                budget: Some(query_resources::Budget::new(limit)),
+                ..Observed::default()
+            };
+            let scanned = scan_active_range_generation_ordered(
+                &db,
+                &range,
+                None,
+                iteration,
+                None,
+                &[],
+                &[ResidualCheck::Equality(
+                    ResidualEquality::new("tenant", PropertyValue::Null).unwrap(),
+                )],
+                &progress,
+            )
+            .await;
+            match scanned {
+                Ok(rows) => assert!(fits && rows.is_empty(), "{iteration:?}, {limit}"),
+                Err(error) => assert!(
+                    !fits && matches!(error, HelixDbError::QueryMemoryLimitExceeded),
+                    "{iteration:?}, {limit}: {error}"
+                ),
+            }
+            assert_eq!(progress.budget.as_ref().unwrap().available(), limit);
+        }
+    }
+    db.close().await.unwrap();
+}
+
 /// Beside an equality, a reverse scan holds at most [`ordered::HELD_TIES`]
 /// entries of a tie group and scans a larger group again. Ties are returned
 /// by ascending ID either way, with and without a limit, by one scan and row
