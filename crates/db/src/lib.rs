@@ -8757,7 +8757,7 @@ mod tests {
             )
         })
         .await;
-        let_worker_go_idle().await;
+        let_worker_go_idle(&db).await;
         (db, operation_id)
     }
 
@@ -8773,8 +8773,15 @@ mod tests {
 
     /// Lets the worker finish the scans earlier wakes asked for. One that is
     /// still scanning would find the next request's work without its wake.
-    async fn let_worker_go_idle() {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+    async fn let_worker_go_idle(db: &HelixDB) {
+        let worker = db
+            .inner
+            .index_worker_wake
+            .as_ref()
+            .expect("a writer runs the worker");
+        tokio::time::timeout(CANCELLED_WORK_BOUND, worker.idle())
+            .await
+            .expect("the worker goes idle");
     }
 
     async fn wait_for_operation_status(
@@ -8877,7 +8884,7 @@ mod tests {
         db.cypher(cypher::Request::new("MATCH (user:User) DETACH DELETE user"))
             .await
             .expect("the duplicates are deleted");
-        let_worker_go_idle().await;
+        let_worker_go_idle(&db).await;
         cancel_once_applied(
             &store,
             db.retry_index_operation(scope, operation_id),
@@ -8914,7 +8921,7 @@ mod tests {
         .await
         .expect("writer opens");
         db.wait_for_startup_cache_warm().await;
-        let_worker_go_idle().await;
+        let_worker_go_idle(&db).await;
         let scope = DataScope::LegacyUnscoped;
         let identity = index_lifecycle::ValidatedDynamicIndexDefinition::try_from(
             crate::config::SecondaryIndexDefinition::node_equality("User", "email")
@@ -9076,7 +9083,8 @@ mod tests {
                 }
                 drop(request);
                 drop(pause);
-                let_worker_go_idle().await;
+                // Time for a commit left behind to land, were there one.
+                tokio::time::sleep(Duration::from_millis(300)).await;
                 assert_eq!(
                     applied().await,
                     blocked,
@@ -9986,7 +9994,7 @@ mod tests {
         let blocked = applied_operation(&db, scope, operation_id)
             .await
             .operation_revision();
-        let_worker_go_idle().await;
+        let_worker_go_idle(&db).await;
         cancel_once_applied(
             &store,
             db.planner_context_scoped_prepared(ParamBindings::default(), scope),
@@ -10048,7 +10056,7 @@ mod tests {
             .await
             .operation_revision()
             .get();
-        let_worker_go_idle().await;
+        let_worker_go_idle(&db).await;
 
         assert!(
             db.planner_context_scoped_prepared(ParamBindings::default(), scope)
