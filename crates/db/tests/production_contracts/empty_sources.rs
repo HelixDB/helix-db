@@ -772,9 +772,12 @@ fn combined_steps() -> Vec<Step> {
                 .into_iter()
                 .flat_map(|control| [then(&control, rows), then(&control, count)]);
             let around = over_out.iter().flat_map(|control| {
+                let [after, before] = [then(control, step), then(step, control)];
                 [
-                    then(&then(control, step), id),
-                    then(&then(step, control), id),
+                    then(&after, count),
+                    then(&after, id),
+                    then(&before, count),
+                    then(&before, id),
                 ]
             });
             inside.chain(around).collect::<Vec<_>>()
@@ -785,7 +788,7 @@ fn combined_steps() -> Vec<Step> {
             nested
                 .into_iter()
                 .chain(next)
-                .map(|step| then(&step, id))
+                .flat_map(|step| [then(&step, count), then(&step, id)])
                 .collect::<Vec<_>>()
         }))
         .collect()
