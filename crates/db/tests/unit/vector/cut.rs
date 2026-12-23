@@ -186,6 +186,65 @@ fn the_allowance_follows_the_residual() {
     assert!((base + 1.75 * 0.02).abs() < 5e-4, "{base}");
 }
 
+/// Distances are in deviations of the samples: over the samples themselves
+/// the squares average to the number of terms that vary.
+#[test]
+fn distances_count_the_deviations_of_the_samples() {
+    let mut state = 8;
+    let mut cut = cut(&normal(&mut state, 16), 0.5).unwrap();
+    let samples = (0..500)
+        .map(|_| random_naming(&mut state))
+        .collect::<Vec<_>>();
+    for naming in &samples {
+        cut.observe(naming, uniform(&mut state) as f32);
+    }
+    let rule = cut.rule(0.5).unwrap();
+    let distances = samples
+        .iter()
+        .map(|naming| rule.squared_distance(&cut.terms(naming)))
+        .collect::<Vec<_>>();
+    let mean = distances.iter().sum::<f64>() / distances.len() as f64;
+    assert!((mean - 3.0).abs() < 0.01, "{mean}");
+    assert!(distances
+        .iter()
+        .all(|distance| (0.0..25.0).contains(distance)));
+}
+
+/// Samples from one tight group fix no slope outside it. Here the better the
+/// naming node, the worse the neighbor, which holds only inside the group: a
+/// neighbor named by a far better node is read, and one like the samples is
+/// still skipped.
+#[test]
+fn a_neighbor_unlike_the_samples_is_read() {
+    let mut state = 9;
+    let mut cut = cut(&normal(&mut state, 16), 0.5).unwrap();
+    let mut grouped = |cut: &mut FittedCut<Cosine>| {
+        let inside = 0.02 * (uniform(&mut state) - 0.5);
+        let naming = Naming {
+            from_score: (0.5 + inside) as f32,
+            ..random_naming(&mut state)
+        };
+        cut.observe(&naming, (0.5 - inside) as f32);
+        naming
+    };
+    for _ in 0..300 {
+        grouped(&mut cut);
+    }
+    let like = grouped(&mut cut);
+    let unlike = Naming {
+        from_score: 0.01,
+        ..like
+    };
+    let rule = cut.rule(0.4).unwrap();
+    assert!(rule.weights[2] < -0.9, "{:?}", rule.weights);
+    assert!(
+        dot(&rule.weights, &cut.terms(&unlike)) + rule.base > 0.9,
+        "the line puts it far above the beam"
+    );
+    assert!(!rule.skips(&unlike));
+    assert!(rule.skips(&like));
+}
+
 /// No rule before 32 vectors were read.
 #[test]
 fn nothing_is_judged_before_thirty_two_samples() {

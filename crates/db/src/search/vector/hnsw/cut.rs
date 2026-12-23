@@ -12,6 +12,12 @@
 //! and nothing is stored or configured. Data whose hashes say little gives a
 //! large residual deviation, and the cut then skips little.
 //!
+//! The line and its deviation describe the vectors read so far and nothing
+//! else. A search that has only seen one tight group knows neither the slope
+//! nor the error outside it, and the only link to a better group looks like
+//! nothing in the samples. So a neighbor whose terms lie more than
+//! [`FAMILIAR`] deviations from theirs is read, whatever its prediction.
+//!
 //! SimHash signs a vector's projections on random hyperplanes, which says how
 //! small its angle to the query is and nothing about its length. So a cut
 //! exists only for cosine: [`FittedCut::for_query`] is its one constructor
@@ -30,6 +36,9 @@ use crate::search::vector::VectorDistanceMetric;
 const MIN_SAMPLES: f64 = 32.0;
 /// Residual deviations a prediction is lowered by before it is compared.
 const SPREADS: f64 = 1.75;
+/// Deviations of the samples a neighbor's terms may lie from their mean and
+/// still be judged by them.
+const FAMILIAR: f64 = 5.0;
 /// Added to the diagonal per sample. It keeps the system solvable when terms
 /// repeat, as when every neighbor so far was named by one node.
 const RIDGE: f64 = 1e-6;
@@ -173,14 +182,15 @@ impl<D: Distance> FittedCut<D> {
         if self.samples < MIN_SAMPLES {
             return None;
         }
-        // Gauss-Jordan elimination. The products are a Gram matrix and the
+        // Gauss-Jordan elimination, which turns the identity beside the
+        // products into their inverse. The products are a Gram matrix and the
         // ridge makes it positive definite, so no pivot is zero and every
         // weight is finite, whatever the vectors were.
-        let mut system = [[0.0_f64; TERMS + 1]; TERMS];
+        let mut system = [[0.0_f64; 2 * TERMS]; TERMS];
         for (row, equation) in system.iter_mut().enumerate() {
             equation[..TERMS].copy_from_slice(&self.products[row]);
             equation[row] += RIDGE * self.samples;
-            equation[TERMS] = self.targets[row];
+            equation[TERMS + row] = 1.0;
         }
         for pivot in 0..TERMS {
             let pivot_row = system[pivot];
@@ -194,30 +204,37 @@ impl<D: Distance> FittedCut<D> {
                 }
             }
         }
-        let weights: [f64; TERMS] =
-            std::array::from_fn(|row| system[row][TERMS] / system[row][row]);
+        let inverse: [[f64; TERMS]; TERMS] = std::array::from_fn(|row| {
+            std::array::from_fn(|column| system[row][TERMS + column] / system[row][row])
+        });
+        let weights = inverse.map(|row| dot(&row, &self.targets));
         debug_assert!(weights.iter().all(|weight| weight.is_finite()));
-        let explained = weights
-            .iter()
-            .zip(&self.targets)
-            .map(|(weight, target)| weight * target)
-            .sum::<f64>();
         // Rounding can take a perfect fit a hair below zero.
-        let residual = (self.target_square - explained).max(0.0);
+        let residual = (self.target_square - dot(&weights, &self.targets)).max(0.0);
         let spread = (residual / (self.samples - TERMS as f64)).sqrt();
         Some(CutRule {
             cut: self,
             weights,
+            inverse,
             base: self.origin - SPREADS * spread,
             worst,
         })
     }
 }
 
+fn dot(left: &[f64; TERMS], right: &[f64; TERMS]) -> f64 {
+    left.iter()
+        .zip(right)
+        .map(|(left, right)| left * right)
+        .sum()
+}
+
 /// One fitted prediction, judging the neighbors of one step.
 pub(super) struct CutRule<'cut, D> {
     cut: &'cut FittedCut<D>,
     weights: [f64; TERMS],
+    /// The inverse of the samples' summed products.
+    inverse: [[f64; TERMS]; TERMS],
     /// Added to the weighted terms: the origin less the allowance for error.
     base: f64,
     worst: f32,
@@ -226,16 +243,18 @@ pub(super) struct CutRule<'cut, D> {
 impl<D: Distance> CutRule<'_, D> {
     /// Whether the neighbor would almost surely not enter the beam.
     pub(super) fn skips(&self, naming: &Naming) -> bool {
-        let lowest = self
-            .weights
-            .iter()
-            .zip(self.cut.terms(naming))
-            .map(|(weight, term)| weight * term)
-            .sum::<f64>()
-            + self.base;
+        let terms = self.cut.terms(naming);
         // Scores are `f32`, so a prediction is compared as one: a difference
         // no score can hold does not count as worse.
-        lowest as f32 > self.worst
+        let lowest = (dot(&self.weights, &terms) + self.base) as f32;
+        lowest > self.worst && self.squared_distance(&terms) <= FAMILIAR * FAMILIAR
+    }
+
+    /// How far `terms` lie from the samples' mean, in squared deviations of
+    /// the samples: their squared Mahalanobis distance.
+    fn squared_distance(&self, terms: &[f64; TERMS]) -> f64 {
+        // The constant term adds one for every neighbor.
+        self.cut.samples * dot(terms, &self.inverse.map(|row| dot(&row, terms))) - 1.0
     }
 }
 

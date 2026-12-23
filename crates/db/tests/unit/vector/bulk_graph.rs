@@ -414,87 +414,140 @@ async fn serial_build_keeps_recall_under_a_narrow_beam() {
     );
 }
 
-/// Vectors stored by, and components of, the cosine search recall gate.
-const COSINE_GATE_NODES: usize = 2_000;
-const COSINE_GATE_DIMENSION: usize = 32;
+/// Vectors a cosine recall gate stores and the queries it asks.
+struct CosineGate {
+    stored: Vec<Vec<f32>>,
+    queries: Vec<Vec<f32>>,
+}
 
-/// Mean recall@10 of 200 cosine searches with a beam of `ef` over a one-thread
-/// build, against an exact scan.
-///
-/// Vectors are uniform noise times `spread`, around one of 20 centers when
-/// `clustered` and around zero otherwise. The build and the search are
-/// deterministic, so the result repeats.
-async fn cosine_recall(clustered: bool, spread: f32, ef: usize) -> f64 {
-    let mut rng = StdRng::seed_from_u64(11);
-    let mut uniform = |count: usize| -> Vec<Vec<f32>> {
-        (0..count)
-            .map(|_| {
-                (0..COSINE_GATE_DIMENSION)
-                    .map(|_| rng.random_range(-1.0_f32..1.0))
-                    .collect()
-            })
-            .collect()
-    };
-    let centers = match clustered {
-        true => uniform(20),
-        false => vec![vec![0.0; COSINE_GATE_DIMENSION]],
-    };
-    let mut stored = uniform(COSINE_GATE_NODES + 200)
-        .into_iter()
-        .enumerate()
-        .map(|(point, noise)| {
-            centers[point % centers.len()]
-                .iter()
-                .zip(noise)
-                .map(|(center, noise)| center + spread * noise)
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    let queries = stored.split_off(COSINE_GATE_NODES);
-
-    let config = config(COSINE_GATE_DIMENSION, 8);
-    let mut layers = StdRng::seed_from_u64(5);
-    let source = stored
-        .into_iter()
-        .zip(1..)
-        .map(|(vector, node)| (node, vector, vector::select_layer(config.ml, &mut layers)))
-        .collect::<Vec<_>>();
-    let index = index::<Cosine>(COSINE_GATE_DIMENSION);
-    let config = VectorIndexConfig {
-        index_name: index.name().to_string(),
-        ..config
-    };
-    let db = test_support::test_inner_db("cosine-recall-gate").await;
-    let graph = built::<Cosine>(&source, &config, ONE_THREAD);
-    store(&db, &index, &graph, &source, &config).await;
-    let searchable = test_support::TestVectorIndex::<Cosine>::new(test_support::configured_like::<
-        Cosine,
-    >(
-        ValidatedVectorGenerationHandle::create_current::<Cosine>(identity(COSINE_GATE_DIMENSION))
-            .unwrap(),
-        &config,
-    ));
-    let params = SearchParams::new(10).unwrap().with_ef(ef).unwrap();
-    let mut found = 0;
-    for query in &queries {
-        let mut ranked = source
-            .iter()
-            .map(|(node, vector, _)| {
-                let metric = vector::VectorDistanceMetric::Cosine;
-                (exact_distance(metric, query, vector), *node)
+impl CosineGate {
+    /// 2,000 vectors and 200 queries of 32 components: uniform noise times
+    /// `spread`, around one of 20 centers when `clustered` and around zero
+    /// otherwise.
+    fn even(clustered: bool, spread: f32) -> Self {
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut uniform = |count: usize| -> Vec<Vec<f32>> {
+            (0..count)
+                .map(|_| (0..32).map(|_| rng.random_range(-1.0_f32..1.0)).collect())
+                .collect()
+        };
+        let centers = match clustered {
+            true => uniform(20),
+            false => vec![vec![0.0; 32]],
+        };
+        let mut stored = uniform(2_200)
+            .into_iter()
+            .enumerate()
+            .map(|(point, noise)| {
+                centers[point % centers.len()]
+                    .iter()
+                    .zip(noise)
+                    .map(|(center, noise)| center + spread * noise)
+                    .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
-        ranked.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)));
-        let results = searchable
-            .search(db.as_ref(), query, &params)
-            .await
-            .unwrap();
-        found += ranked[..10]
-            .iter()
-            .filter(|(_, node)| results.iter().any(|result| result.entity_id() == *node))
-            .count();
+        let queries = stored.split_off(2_000);
+        Self { stored, queries }
     }
-    found as f64 / (queries.len() * 10) as f64
+
+    /// 800 vectors of 64 components in up to 11 groups, from near copies to
+    /// loose clouds and from most of the vectors to a handful, and one query
+    /// beside each group.
+    fn uneven(seed: u64) -> Self {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut near = |center: &[f32], spread: f32| -> Vec<f32> {
+            let noise = center
+                .iter()
+                .map(|_| rng.random_range(-1.0_f32..1.0))
+                .collect::<Vec<_>>();
+            let length = noise.iter().map(|value| value * value).sum::<f32>().sqrt();
+            center
+                .iter()
+                .zip(noise)
+                .map(|(center, noise)| center + spread * noise / length)
+                .collect()
+        };
+        let mut shape = StdRng::seed_from_u64(!seed);
+        let groups = (0..shape.random_range(2..12))
+            .map(|_| {
+                let spread = [0.001, 0.01, 0.1, 0.5, 1.5][shape.random_range(0..5)];
+                let weight = shape.random_range(0.0_f64..1.0).powi(4) + 0.002;
+                (near(&[0.0; 64], 1.0), spread, weight)
+            })
+            .collect::<Vec<_>>();
+        let total = groups.iter().map(|(.., weight)| weight).sum::<f64>();
+        let stored = (0..800)
+            .map(|_| {
+                let mut draw = shape.random_range(0.0..total);
+                let (center, spread, _) = groups
+                    .iter()
+                    .find(|(.., weight)| {
+                        draw -= weight;
+                        draw < 0.0
+                    })
+                    .unwrap_or(&groups[0]);
+                near(center, *spread)
+            })
+            .collect();
+        let queries = groups
+            .iter()
+            .map(|(center, spread, _)| {
+                let member = near(center, *spread);
+                near(&member, 0.2)
+            })
+            .collect();
+        Self { stored, queries }
+    }
+
+    /// Mean recall@10 of searches with a beam of `ef` over a one-thread build,
+    /// against an exact scan. The build and the search are deterministic, so
+    /// the result repeats.
+    async fn recall(self, m: usize, ef: usize) -> f64 {
+        let dimension = self.queries[0].len();
+        let config = config(dimension, m);
+        let mut layers = StdRng::seed_from_u64(5);
+        let source = self
+            .stored
+            .into_iter()
+            .zip(1..)
+            .map(|(vector, node)| (node, vector, vector::select_layer(config.ml, &mut layers)))
+            .collect::<Vec<_>>();
+        let index = index::<Cosine>(dimension);
+        let config = VectorIndexConfig {
+            index_name: index.name().to_string(),
+            ..config
+        };
+        let db = test_support::test_inner_db("cosine-recall-gate").await;
+        let graph = built::<Cosine>(&source, &config, ONE_THREAD);
+        store(&db, &index, &graph, &source, &config).await;
+        let searchable =
+            test_support::TestVectorIndex::<Cosine>::new(test_support::configured_like::<Cosine>(
+                ValidatedVectorGenerationHandle::create_current::<Cosine>(identity(dimension))
+                    .unwrap(),
+                &config,
+            ));
+        let params = SearchParams::new(10).unwrap().with_ef(ef).unwrap();
+        let mut found = 0;
+        for query in &self.queries {
+            let mut ranked = source
+                .iter()
+                .map(|(node, vector, _)| {
+                    let metric = vector::VectorDistanceMetric::Cosine;
+                    (exact_distance(metric, query, vector), *node)
+                })
+                .collect::<Vec<_>>();
+            ranked.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)));
+            let results = searchable
+                .search(db.as_ref(), query, &params)
+                .await
+                .unwrap();
+            found += ranked[..10]
+                .iter()
+                .filter(|(_, node)| results.iter().any(|result| result.entity_id() == *node))
+                .count();
+        }
+        found as f64 / (self.queries.len() * 10) as f64
+    }
 }
 
 /// The PR-sized search-quality gate: what a cosine search leaves unread does
@@ -502,19 +555,36 @@ async fn cosine_recall(clustered: bool, spread: f32, ef: usize) -> f64 {
 /// where every neighbor looks alike.
 ///
 /// Beams are narrow because a default one reads most of an index this size.
-/// Measured on 2026-12-23: 0.970 clustered and 0.880 without structure. A
-/// search that dropped neighbors at random before looking at their hashes
-/// reached 0.885 and 0.526.
+/// The search measures 0.970 clustered and 0.880 without structure; the
+/// floors leave room for a kernel's rounding.
 #[tokio::test(flavor = "multi_thread")]
 async fn cosine_search_keeps_recall_on_easy_and_hard_data() {
     let (clustered, hard) = tokio::join!(
-        tokio::spawn(cosine_recall(true, 0.8, 10)),
-        tokio::spawn(cosine_recall(false, 1.0, 20)),
+        tokio::spawn(CosineGate::even(true, 0.8).recall(8, 10)),
+        tokio::spawn(CosineGate::even(false, 1.0).recall(8, 20)),
     );
     let (clustered, hard) = (clustered.unwrap(), hard.unwrap());
     eprintln!("cosine_recall_gate clustered={clustered} hard={hard}");
     assert!(clustered >= 0.95, "clustered recall@10 {clustered}");
     assert!(hard >= 0.86, "recall@10 without structure {hard}");
+}
+
+/// Groups that differ widely in size and tightness: what a query learns from
+/// the group it lands in must not make it skip the way to the next one.
+///
+/// On these mixtures a cut that judges every neighbor, however unlike the
+/// vectors it learned from, finds 0.84 of the answers. The search finds all.
+#[tokio::test(flavor = "multi_thread")]
+async fn cosine_search_reaches_every_group_of_an_uneven_mixture() {
+    let seeds = [27, 28, 115, 143, 146, 213, 296, 396_u64];
+    let mut searches = tokio::task::JoinSet::new();
+    for seed in seeds {
+        searches.spawn(CosineGate::uneven(seed).recall(16, 100));
+    }
+    let recalls = searches.join_all().await;
+    let mean = recalls.iter().sum::<f64>() / recalls.len() as f64;
+    eprintln!("cosine_uneven_gate mean={mean} recalls={recalls:?}");
+    assert!(mean >= 0.97, "mean recall@10 {mean}: {recalls:?}");
 }
 
 proptest! {
