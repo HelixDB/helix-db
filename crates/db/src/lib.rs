@@ -3870,8 +3870,8 @@ impl HelixDB {
     /// permit serializes them and each re-checks after acquiring it. Callers
     /// must not already hold that permit.
     ///
-    /// A started pass outlives a cancelled caller, as a requeue it commits
-    /// must still wake the worker: the next pass finds nothing to requeue.
+    /// Every requeue a pass commits wakes the worker, even if the pass then
+    /// fails or its caller is cancelled: the next pass finds nothing to requeue.
     async fn repair_legacy_reader_blockers_once(
         &self,
         writer: &Arc<HelixWriter>,
@@ -3911,10 +3911,13 @@ impl HelixDB {
                     writer.db(),
                     scope,
                 )
-                .await?;
-            if repaired > 0 {
+                .await;
+            // Each requeue commits on its own, so a failed pass may have
+            // committed some.
+            if !matches!(repaired, Ok(0)) {
                 db.notify_index_worker();
             }
+            repaired?;
             db.inner
                 .runtime_state
                 .write()
@@ -9095,8 +9098,9 @@ mod tests {
         }
     }
 
-    /// close() waits for the commit a cancelled abort or retry left behind,
-    /// then releases the runtime, and a reopened writer finds the change.
+    /// A cancelled abort or retry leaves its commit where close() waits for
+    /// it. Close then ends, releases the runtime, and a reopened writer finds
+    /// the change.
     #[tokio::test]
     async fn close_finishes_a_cancelled_abort_or_retry() {
         for resolution in Resolution::ALL {
@@ -9118,16 +9122,17 @@ mod tests {
 
             let runtime = Arc::downgrade(&db.inner);
             let mut close = Box::pin(db.close());
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), close.as_mut())
-                    .await
-                    .is_err(),
-                "{resolution:?}: close waits for the detached commit"
-            );
+            assert!(futures::poll!(close.as_mut()).is_pending());
             assert!(matches!(
                 db.inner.commit_completions.run(async {}),
                 Err(HelixDbError::DatabaseClosed)
             ));
+            // The held upload blocks storage's own close too, so look at the
+            // completions close waits for rather than at close itself.
+            assert!(
+                futures::poll!(Box::pin(db.inner.commit_completions.seal_and_wait())).is_pending(),
+                "{resolution:?}: the detached commit is tracked until it finishes"
+            );
             store.uploads.send_replace(WalUploads::Open);
             tokio::time::timeout(CANCELLED_WORK_BOUND, close)
                 .await
@@ -10010,6 +10015,60 @@ mod tests {
         })
         .await
         .expect("the detached repair wakes the worker, which claims the operation");
+        db.close().await.expect("writer closes");
+    }
+
+    /// A repair that requeues one operation and then fails on a later one
+    /// still wakes the idle worker for the requeued operation.
+    #[tokio::test]
+    async fn repair_failing_after_a_requeue_still_wakes_the_worker() {
+        let db = HelixDB::open(HelixDbSource::InMemory {
+            database: "failed-repair-wakes".to_string(),
+        })
+        .await
+        .expect("writer opens");
+        db.wait_for_startup_cache_warm().await;
+        let scope = tenant_scope("0000000000000000000000000D");
+        let (operation_id, _) = seed_legacy_reader_blocker(&db, scope).await;
+        let undecodable_id = index_lifecycle::IndexOperationId::from_bytes([0x5E; 16])
+            .expect("operation id is valid");
+        assert!(undecodable_id.as_bytes() > operation_id.as_bytes());
+        db.inner_db()
+            .put(
+                encoding::v2::keys::ManagedIndexKey::Data {
+                    scope,
+                    kind: encoding::v2::keys::ScopedKey::operation(undecodable_id),
+                }
+                .to_bytes(),
+                b"undecodable",
+            )
+            .await
+            .expect("undecodable operation is seeded");
+        let blocked = applied_operation(&db, scope, operation_id)
+            .await
+            .operation_revision()
+            .get();
+        let_worker_go_idle().await;
+
+        assert!(
+            db.planner_context_scoped_prepared(ParamBindings::default(), scope)
+                .await
+                .is_err(),
+            "the pass fails on the undecodable operation"
+        );
+        // The requeue advances the revision once; the worker's claim again.
+        tokio::time::timeout(CANCELLED_WORK_BOUND, async {
+            while applied_operation(&db, scope, operation_id)
+                .await
+                .operation_revision()
+                .get()
+                <= blocked + 1
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the failed repair wakes the worker, which claims the operation");
         db.close().await.expect("writer closes");
     }
 }
