@@ -11,8 +11,11 @@ pub struct SearchParams {
 }
 
 impl SearchParams {
-    /// Parameters for the `k` nearest neighbors, with a beam of the larger of
-    /// 100 and `k`.
+    /// Parameters for the `k` nearest neighbors, with a beam of one and a half
+    /// `k`, rounded up, and at least 100.
+    ///
+    /// A beam of exactly `k` loses the last few: the search ends as soon as
+    /// its `k` entries look settled.
     ///
     /// # Errors
     /// Fails when `k` is zero.
@@ -20,7 +23,7 @@ impl SearchParams {
         let k = ResultCount::try_new(k)?;
         Ok(Self {
             k,
-            ef: SearchBeamWidth::try_new(k.get().max(100), k)?,
+            ef: SearchBeamWidth::try_new(k.get().saturating_add(k.get().div_ceil(2)).max(100), k)?,
         })
     }
 
@@ -50,12 +53,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_search_params() {
-        let params = SearchParams::new(10).unwrap().with_ef(100).unwrap();
-        assert_eq!(params.k(), 10);
-        assert_eq!(params.ef(), 100);
-
+    fn the_default_beam_is_one_and_a_half_k_and_at_least_a_hundred() {
+        for (k, ef) in [
+            (1, 100),
+            (10, 100),
+            (66, 100),
+            (67, 101),
+            (100, 150),
+            (101, 152),
+            (1_000, 1_500),
+            (usize::MAX, usize::MAX),
+        ] {
+            let params = SearchParams::new(k).unwrap();
+            assert_eq!((params.k(), params.ef()), (k, ef));
+        }
         assert!(SearchParams::new(0).is_err());
-        assert!(SearchParams::new(100).unwrap().with_ef(50).is_err());
+    }
+
+    #[test]
+    fn an_explicit_beam_is_used_as_given() {
+        for ef in [10, 11, 99, 100, 5_000] {
+            assert_eq!(SearchParams::new(10).unwrap().with_ef(ef).unwrap().ef(), ef);
+        }
+        assert_eq!(
+            SearchParams::new(100).unwrap().with_ef(100).unwrap().ef(),
+            100
+        );
+        assert!(SearchParams::new(100).unwrap().with_ef(99).is_err());
     }
 }
