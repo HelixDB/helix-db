@@ -465,9 +465,8 @@ enum Ties {
     None,
     /// Every vector twice: the two copies tie at every distance, so only
     /// source order ranks them, in the searches and in the selection. (Many
-    /// copies of one point would not compare: full rows would drop the last
-    /// link of some, which the serial build keeps and the bulk build replaces
-    /// at the end.)
+    /// copies of one point would not compare: full rows would drop links that
+    /// the serial build keeps.)
     Pairs,
     /// A square lattice searched with a narrow beam: most distances repeat,
     /// so the beam is full of ties at the distance where it stops. No two
