@@ -1004,6 +1004,75 @@ async fn unlimited_two_edge_ranges_read_the_smaller_range_in_either_written_orde
     db.close().await.unwrap();
 }
 
+/// Two broad ranges whose driver entries outgrow the race's buffer still
+/// return every row once, reading only the driver entries past the buffer
+/// again: `body` holds 300 values of 8 KB, of which 1 MB, 128 entries, is
+/// buffered.
+#[tokio::test]
+async fn unlimited_two_ranges_buffer_a_bounded_part_of_the_driver() {
+    let db = test_support::open_db_with_config(
+        test_support::in_memory_config("unlimited-large-ranges")
+            .with_range_index("Post", "createdAt")
+            .with_range_index("Post", "body"),
+    )
+    .await;
+    let mut ids = Vec::new();
+    for created in 0..300_i64 {
+        ids.push(
+            test_support::add_node_with_properties(
+                &db,
+                "Post",
+                vec![
+                    ("createdAt", PropertyValue::I64(created)),
+                    (
+                        "body",
+                        // Ties of ten, in descending creation order.
+                        PropertyValue::from(format!(
+                            "{:03}{}",
+                            30 - created / 10,
+                            "x".repeat(8 * 1024)
+                        )),
+                    ),
+                ],
+            )
+            .await,
+        );
+    }
+    let predicate = Predicate::and(vec![
+        Predicate::gte("body", "0"),
+        Predicate::gte("createdAt", 0),
+    ]);
+    let ascending = (0..30)
+        .rev()
+        .flat_map(|tie| ids[tie * 10..][..10].to_vec())
+        .collect::<Vec<_>>();
+    for (order, expected) in [
+        (helix_ast::traversal::Order::Asc, ascending),
+        (helix_ast::traversal::Order::Desc, ids.clone()),
+    ] {
+        let traversal = || {
+            g().n_with_label_where("Post", predicate.clone())
+                .order_by("body", order)
+                .id()
+        };
+        assert_eq!(drivers(&db, traversal()), ["body"], "{order:?}");
+        let (rows, reads) = run_counted(&db, traversal()).await;
+        assert_eq!(node_ids(rows), expected, "{order:?}");
+        assert_eq!(
+            reads,
+            Reads {
+                records: 300,
+                entries: 300 + 300 + 172,
+                fallbacks: 0
+            },
+            "{order:?}"
+        );
+    }
+    let (counted, _) = run_counted(&db, g().n_with_label_where("Post", predicate).count()).await;
+    assert_eq!(counted, ExecutionValue::Count(300));
+    db.close().await.unwrap();
+}
+
 /// Every raced range joins the race, and the first index to end, wherever it
 /// sits among the filters, is the set the driver checks.
 ///
