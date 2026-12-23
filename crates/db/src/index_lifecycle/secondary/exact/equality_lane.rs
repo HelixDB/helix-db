@@ -191,8 +191,11 @@ pub(crate) async fn equality_lane_rows(
 /// it, where 8 costs up to 1.4 times and 4 up to 1.7 times when every row has
 /// a value of its own. 32 gains a tenth there and doubles the cost of a range
 /// of 100 rows, which 16 answers in a tenth of the time. With no block cached
-/// and 15 ms per object read, 16 costs no more either, unless many records
-/// match; see [`RECORDS_TOGETHER`].
+/// and 15 ms per object read, 16 costs up to about 3 times when every row has
+/// a value of its own: each rejected record is a storage read, and one read
+/// ahead fetches hundreds of lane rows. A range of 100 rows still takes about
+/// half as long there. Reading many matching records costs more too; see
+/// [`RECORDS_TOGETHER`].
 ///
 /// [`RECORDS_TOGETHER`]: super::ordered::RECORDS_TOGETHER
 pub(super) const LANE_ROWS_PER_REJECTED_RECORD: usize = 16;

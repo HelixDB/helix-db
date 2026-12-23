@@ -444,10 +444,15 @@ async fn record_reads_grow_with_the_records_read_within_demand_and_free_reads() 
             };
             let pool = progress.reads.as_ref().unwrap();
             let taken = (!free).then(|| pool.take(usize::MAX));
-            let mut cursor = OrderedRangeCursor::open(&db, range.clone(), None, iteration)
-                .await
-                .unwrap()
-                .with_residual(vec![ResidualCheck::Equality(check())]);
+            let mut cursor = OrderedRangeCursor::open(
+                &db,
+                range.clone(),
+                None,
+                iteration,
+                vec![ResidualCheck::Equality(check())],
+            )
+            .await
+            .unwrap();
             for (at, records) in (0..).zip(records) {
                 let id = match iteration {
                     RangeScanIteration::Forward => at,
@@ -596,14 +601,15 @@ async fn an_unknown_demand_does_not_read_far_ahead_for_records_to_verify() {
         (NonZeroUsize::new(2), [1 + 901, 1 + 901]),
     ] {
         let progress = Observed::default();
-        let mut cursor =
-            OrderedRangeCursor::open(&db, range.clone(), None, RangeScanIteration::Forward)
-                .await
-                .unwrap()
-                .with_residual(vec![null_tenant(
-                    &equality,
-                    ReaderStorageCompatibility::Current,
-                )]);
+        let mut cursor = OrderedRangeCursor::open(
+            &db,
+            range.clone(),
+            None,
+            RangeScanIteration::Forward,
+            vec![null_tenant(&equality, ReaderStorageCompatibility::Current)],
+        )
+        .await
+        .unwrap();
         for (row, entries) in [20, 900].into_iter().zip(entries) {
             assert_eq!(
                 cursor.next(&db, demand, &progress).await.unwrap(),
@@ -767,10 +773,10 @@ async fn reverse_ties_beside_an_equality_are_held_up_to_a_bound() {
         );
     }
     let progress = RangeScanCounters::default();
-    let mut cursor = OrderedRangeCursor::open(&db, range, None, RangeScanIteration::Reverse)
-        .await
-        .unwrap()
-        .with_residual(vec![check()]);
+    let mut cursor =
+        OrderedRangeCursor::open(&db, range, None, RangeScanIteration::Reverse, vec![check()])
+            .await
+            .unwrap();
     let mut found = Vec::new();
     while let Some(id) = cursor.next(&db, None, &progress).await.unwrap() {
         found.push(id);
@@ -855,6 +861,15 @@ impl ObjectStore for CountedStore {
     }
 }
 
+/// A database over `store` with nothing cached.
+async fn cold_db(store: &Arc<CountedStore>) -> slatedb::Db {
+    slatedb::Db::builder("equality-lane-cold", store.clone())
+        .with_merge_operator(Arc::new(crate::merge_operator::HelixMergeOperator::new()))
+        .build()
+        .await
+        .unwrap()
+}
+
 /// With nothing cached, a lane with a value of its own for every row is read
 /// many blocks at a time.
 #[tokio::test]
@@ -865,12 +880,7 @@ async fn a_lane_no_cache_holds_is_read_many_blocks_at_a_time() {
         SecondaryIndexDefinition::node_unique_equality(LABEL, "tenant"),
     ] {
         let store = Arc::new(CountedStore::default());
-        let open = || {
-            slatedb::Db::builder("equality-lane-cold", store.clone())
-                .with_merge_operator(Arc::new(crate::merge_operator::HelixMergeOperator::new()))
-                .build()
-        };
-        let db = open().await.unwrap();
+        let db = cold_db(&store).await;
         crate::migrations::startup::bootstrap_writer(&db)
             .await
             .unwrap();
@@ -879,7 +889,7 @@ async fn a_lane_no_cache_holds_is_read_many_blocks_at_a_time() {
         futures::future::join_all((0..HELD).map(|owner| hold(&db, &handle, [owner]))).await;
         db.close().await.unwrap();
 
-        let db = open().await.unwrap();
+        let db = cold_db(&store).await;
         store.reads.store(0, Ordering::Relaxed);
         let lane = EqualityLane {
             handle,
@@ -895,4 +905,201 @@ async fn a_lane_no_cache_holds_is_read_many_blocks_at_a_time() {
         assert!(reads <= 12, "{reads} reads");
         db.close().await.unwrap();
     }
+}
+
+/// With nothing cached, a wide range beside an equality is read many blocks at
+/// a time after its first entries, in both directions, by a scan and by a
+/// cursor. That opens it once more, which is reported and behind a deadline.
+/// A scan that ends within those first entries does not open it again.
+#[tokio::test]
+async fn a_wide_range_no_cache_holds_is_read_many_blocks_at_a_time() {
+    const COUNT: u64 = 4000;
+    const BYTES: usize = 1024 * 1024;
+    let store = Arc::new(CountedStore::default());
+    let db = cold_db(&store).await;
+    crate::migrations::startup::bootstrap_writer(&db)
+        .await
+        .unwrap();
+    let range = active_read_handle(
+        &db,
+        SecondaryIndexDefinition::node_range(LABEL, "rank").unwrap(),
+    )
+    .await;
+    // Written together, the rows share a few WAL flushes.
+    futures::future::join_all((0..COUNT).map(|id| {
+        let (db, range) = (&db, &range);
+        async move { put_read_entry(db, range, &format!("{id:04}"), id).await }
+    }))
+    .await;
+    db.close().await.unwrap();
+
+    // The first and the last rows are the only ones whose records are read.
+    let ends = [0, COUNT - 1];
+    let members = ends.into_iter().collect::<roaring::RoaringTreemap>();
+    let check =
+        || ResidualCheck::Equality(ResidualEquality::new("tenant", PropertyValue::Null).unwrap());
+    let budgeted = || Observed {
+        budget: Some(query_resources::Budget::new(BYTES)),
+        ..Observed::default()
+    };
+    for (iteration, expected) in [
+        (RangeScanIteration::Forward, ends),
+        (RangeScanIteration::Reverse, [ends[1], ends[0]]),
+    ] {
+        for cursor in [false, true] {
+            let db = cold_db(&store).await;
+            store.reads.store(0, Ordering::Relaxed);
+            let progress = budgeted();
+            let found = if cursor {
+                let mut cursor =
+                    OrderedRangeCursor::open(&db, range.clone(), None, iteration, vec![check()])
+                        .await
+                        .unwrap()
+                        .with_membership(vec![bitmap::Bitmap::singleton(ends[0], None)
+                            .unwrap()
+                            .union(bitmap::Bitmap::singleton(ends[1], None).unwrap())
+                            .unwrap()]);
+                let mut found = Vec::new();
+                while let Some(id) = cursor.next(&db, None, &progress).await.unwrap() {
+                    found.push(id);
+                }
+                found
+            } else {
+                scan_active_range_generation_ordered(
+                    &db,
+                    &range,
+                    None,
+                    iteration,
+                    None,
+                    &[&members],
+                    &[check()],
+                    &progress,
+                )
+                .await
+                .unwrap()
+            };
+            assert_eq!(found, expected, "{iteration:?} cursor: {cursor}");
+            assert_eq!(
+                progress.entries.load(Ordering::Relaxed) as u64,
+                COUNT,
+                "each entry is read once"
+            );
+            // The range fills dozens of 4 KiB blocks, of which a few are read
+            // alone. The two records and opening the SST take a few reads more.
+            let reads = store.reads.load(Ordering::Relaxed);
+            assert!(reads <= 24, "{iteration:?} cursor: {cursor}: {reads} reads");
+            assert_eq!(progress.budget().unwrap().reads().scans, 1);
+            db.close().await.unwrap();
+        }
+        let db = cold_db(&store).await;
+        let scan = async |limit, progress: &Observed| {
+            scan_active_range_generation_ordered(
+                &db,
+                &range,
+                None,
+                iteration,
+                limit,
+                &[&members],
+                &[check()],
+                progress,
+            )
+            .await
+        };
+        let progress = budgeted();
+        assert_eq!(scan(Some(1), &progress).await.unwrap(), expected[..1]);
+        assert_eq!(progress.budget().unwrap().reads().scans, 0);
+        // One of these is the checkpoint before the range is opened again.
+        for allowed in 250..270 {
+            let progress = Observed {
+                checkpoints: Some(AtomicUsize::new(allowed)),
+                ..budgeted()
+            };
+            assert!(matches!(
+                scan(None, &progress).await,
+                Err(HelixDbError::QueryDeadlineExceeded)
+            ));
+            assert_eq!(progress.budget().unwrap().available(), BYTES);
+        }
+        db.close().await.unwrap();
+    }
+}
+
+/// A range whose first scan ends at, before or after its last entry returns
+/// each row once, in both directions, from a database and from a transaction
+/// with writes. In reverse, a range whose first scan read the first key it
+/// allows has no rest to open.
+#[tokio::test]
+async fn a_range_is_opened_again_at_any_distance_from_its_end() {
+    const COUNT: u64 = 259;
+    let db = test_db("equality-lane-range-end").await;
+    let range = ranked_items(
+        &db,
+        IndexElementKind::Node,
+        COUNT,
+        &(0..COUNT).collect::<Vec<_>>(),
+    )
+    .await;
+    let transaction = db.begin(slatedb::IsolationLevel::Snapshot).unwrap();
+    transaction.put(b"unrelated", b"write").unwrap();
+    for count in [255, 256, 257, COUNT] {
+        let query = SecondaryRangeQuery::Between {
+            lower: PropertyValue::from("0000"),
+            lower_inclusive: true,
+            upper: PropertyValue::from(format!("{:04}", count - 1)),
+            upper_inclusive: true,
+        };
+        for iteration in [RangeScanIteration::Forward, RangeScanIteration::Reverse] {
+            let mut expected = (0..count).collect::<Vec<_>>();
+            if iteration == RangeScanIteration::Reverse {
+                expected.reverse();
+            }
+            for in_transaction in [false, true] {
+                let progress = Observed {
+                    budget: Some(query_resources::Budget::new(1024 * 1024)),
+                    ..Observed::default()
+                };
+                let checks = [ResidualCheck::Equality(
+                    ResidualEquality::new("tenant", PropertyValue::Null).unwrap(),
+                )];
+                let found = if in_transaction {
+                    scan_active_range_generation_ordered(
+                        &transaction,
+                        &range,
+                        Some(&query),
+                        iteration,
+                        None,
+                        &[],
+                        &checks,
+                        &progress,
+                    )
+                    .await
+                } else {
+                    scan_active_range_generation_ordered(
+                        &db,
+                        &range,
+                        Some(&query),
+                        iteration,
+                        None,
+                        &[],
+                        &checks,
+                        &progress,
+                    )
+                    .await
+                };
+                assert_eq!(
+                    found.unwrap(),
+                    expected,
+                    "{count} {iteration:?} in a transaction: {in_transaction}"
+                );
+                let again = count > 256 || count == 256 && iteration == RangeScanIteration::Forward;
+                assert_eq!(
+                    progress.budget().unwrap().reads().scans,
+                    usize::from(again),
+                    "{count} {iteration:?}"
+                );
+            }
+        }
+    }
+    drop(transaction);
+    db.close().await.unwrap();
 }

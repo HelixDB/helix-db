@@ -1479,9 +1479,10 @@ impl Random {
     }
 }
 
-/// 160 rows of one kind: `age` and `score` 0..30 with ties, and each of
-/// `tenant` (a few values), `team` (many) and `code` (unique) on some rows
-/// only, all indexed.
+/// 640 rows of one kind, more than a wide range beside an equality reads one
+/// block at a time: `age` and `score` 0..30 with ties, and each of `tenant` (a
+/// few values), `team` (many) and `code` (unique) on some rows only, all
+/// indexed.
 async fn random_rows(name: &str, nodes: bool, random: &mut Random) -> (HelixDB, Rows) {
     let config = test_support::in_memory_config(name);
     let db = test_support::open_db_with_config(if nodes {
@@ -1500,12 +1501,8 @@ async fn random_rows(name: &str, nodes: bool, random: &mut Random) -> (HelixDB, 
             .with_edge_range_index("Row", "score")
     })
     .await;
-    let ends = [
-        test_support::add_node_with_properties(&db, "End", Vec::new()).await,
-        test_support::add_node_with_properties(&db, "End", Vec::new()).await,
-    ];
     let mut rows = Vec::new();
-    for at in 0..160_i64 {
+    for at in 0..640_i64 {
         let mut properties = std::collections::BTreeMap::from([
             ("age", PropertyValue::I64(random.below(30))),
             ("score", PropertyValue::I64(random.below(30))),
@@ -1519,14 +1516,23 @@ async fn random_rows(name: &str, nodes: bool, random: &mut Random) -> (HelixDB, 
         if random.below(2) != 0 {
             properties.insert("code", format!("c{at}").into());
         }
-        let stored = properties.clone().into_iter().collect::<Vec<_>>();
-        let id = if nodes {
-            test_support::add_node_with_properties(&db, "Row", stored).await
-        } else {
-            test_support::add_edge_with_properties(&db, ends[0], ends[1], "Row", stored).await
-        };
-        rows.push((id, properties));
+        rows.push(properties);
     }
+    // Written together, the rows share WAL flushes. Edges that share an end
+    // would conflict.
+    let ids = futures::future::join_all(rows.iter().map(|properties| {
+        let (db, stored) = (&db, properties.clone().into_iter().collect());
+        async move {
+            if nodes {
+                return test_support::add_node_with_properties(db, "Row", stored).await;
+            }
+            let from = test_support::add_node_with_properties(db, "End", Vec::new()).await;
+            let to = test_support::add_node_with_properties(db, "End", Vec::new()).await;
+            test_support::add_edge_with_properties(db, from, to, "Row", stored).await
+        }
+    }))
+    .await;
+    let rows = ids.into_iter().zip(rows).collect();
     (db, Rows { nodes, rows })
 }
 
@@ -1613,7 +1619,8 @@ async fn nulls_beside_a_range_see_the_writes_of_their_own_request() {
     for nodes in [true, false] {
         let (db, rows) = random_rows(&format!("own-writes-{nodes}"), nodes, &mut Random(7)).await;
         let unbound = db.planner_context(context::ParamBindings::default());
-        // Rows aged 3 lose their tenant and rows aged 5 gain one.
+        // Rows aged 3 lose their tenant, rows aged 5 gain one, and rows aged 4
+        // move past every other, into the part of the range opened again.
         let batch = helix_ast::batch::write_batch();
         let predicate = Predicate::and(vec![
             Predicate::eq_param("tenant", "t"),
@@ -1624,12 +1631,14 @@ async fn nulls_beside_a_range_see_the_writes_of_their_own_request() {
             batch
                 .var_as("removed", aged(3).remove_property("tenant"))
                 .var_as("set", aged(5).set_property("tenant", "new"))
+                .var_as("moved", aged(4).set_property("age", 100_i64))
                 .var_as("result", g().n_with_label_where("Row", predicate).id())
         } else {
             let aged = |age: i64| g().e_with_label_where("Row", Predicate::eq("age", age));
             batch
                 .var_as("removed", aged(3).remove_property("tenant"))
                 .var_as("set", aged(5).set_property("tenant", "new"))
+                .var_as("moved", aged(4).set_property("age", 100_i64))
                 .var_as("result", g().e_with_label_where("Row", predicate).id())
         }
         .returning(["result"]);
