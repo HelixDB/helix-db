@@ -21,6 +21,10 @@ enum LaneLayout {
     Entries,
 }
 
+/// Bytes of a lane one storage read fetches, rather than one block at a time:
+/// a lane rules rows out only once it is read to its end.
+const LANE_READ_AHEAD_BYTES: usize = 64 * 1024;
+
 /// One pass over every entity an [`EqualityLane`] holds: one storage scan, or
 /// two for a reader that still unions deployed V3 entries.
 pub(super) struct LaneScan {
@@ -83,7 +87,14 @@ impl LaneScan {
                 ),
             },
         );
-        Ok(reader.scan_prefix(&prefix, ..).await?)
+        Ok(reader
+            .scan_prefix_with_options(
+                &prefix,
+                ..,
+                &slatedb::config::ScanOptions::default()
+                    .with_read_ahead_bytes(LANE_READ_AHEAD_BYTES),
+            )
+            .await?)
     }
 
     /// Add the entities of the lane's next row to `held`, or answer `false`
@@ -180,8 +191,8 @@ pub(crate) async fn equality_lane_rows(
 /// it, where 8 costs up to 1.4 times and 4 up to 1.7 times when every row has
 /// a value of its own. 32 gains a tenth there and doubles the cost of a range
 /// of 100 rows, which 16 answers in a tenth of the time. With no block cached
-/// and 15 ms per object read, 16 costs up to 1.3 times. Reading many matching
-/// records costs more then; see [`RECORDS_TOGETHER`].
+/// and 15 ms per object read, 16 costs no more either, unless many records
+/// match; see [`RECORDS_TOGETHER`].
 ///
 /// [`RECORDS_TOGETHER`]: super::ordered::RECORDS_TOGETHER
 pub(super) const LANE_ROWS_PER_REJECTED_RECORD: usize = 16;

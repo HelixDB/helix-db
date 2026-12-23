@@ -1,7 +1,10 @@
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
+use futures::stream::BoxStream;
 use helix_planner::ir::RangeScanIteration;
+use slatedb::object_store::{self, memory::InMemory, path::Path, ObjectStore};
 
 use super::*;
 use crate::config::SecondaryIndexDefinition;
@@ -775,4 +778,121 @@ async fn reverse_ties_beside_an_equality_are_held_up_to_a_bound() {
     assert_eq!(found, expected);
     assert_eq!(progress.peak.load(Ordering::Relaxed), ordered::HELD_TIES);
     db.close().await.unwrap();
+}
+
+/// An in-memory store that counts the reads of SSTs made since `reads` was
+/// last reset.
+#[derive(Debug, Default)]
+struct CountedStore {
+    inner: InMemory,
+    reads: AtomicUsize,
+}
+
+impl std::fmt::Display for CountedStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("counted-memory")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for CountedStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: object_store::PutPayload,
+        options: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, options).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, options).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if location.as_ref().contains("/compacted/") {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// With nothing cached, a lane with a value of its own for every row is read
+/// many blocks at a time.
+#[tokio::test]
+async fn a_lane_no_cache_holds_is_read_many_blocks_at_a_time() {
+    const HELD: u64 = 2000;
+    for definition in [
+        SecondaryIndexDefinition::node_equality(LABEL, "tenant"),
+        SecondaryIndexDefinition::node_unique_equality(LABEL, "tenant"),
+    ] {
+        let store = Arc::new(CountedStore::default());
+        let open = || {
+            slatedb::Db::builder("equality-lane-cold", store.clone())
+                .with_merge_operator(Arc::new(crate::merge_operator::HelixMergeOperator::new()))
+                .build()
+        };
+        let db = open().await.unwrap();
+        crate::migrations::startup::bootstrap_writer(&db)
+            .await
+            .unwrap();
+        let handle = active_read_handle(&db, definition.unwrap()).await;
+        // Written together, the rows share a few WAL flushes.
+        futures::future::join_all((0..HELD).map(|owner| hold(&db, &handle, [owner]))).await;
+        db.close().await.unwrap();
+
+        let db = open().await.unwrap();
+        store.reads.store(0, Ordering::Relaxed);
+        let lane = EqualityLane {
+            handle,
+            compatibility: ReaderStorageCompatibility::Current,
+        };
+        assert_eq!(
+            equality_lane_rows(&db, lane, &|| Ok(())).await.unwrap(),
+            (0..HELD).collect::<roaring::RoaringTreemap>()
+        );
+        // The lane fills dozens of 4 KiB blocks, and opening its SST takes a
+        // few reads more.
+        let reads = store.reads.load(Ordering::Relaxed);
+        assert!(reads <= 12, "{reads} reads");
+        db.close().await.unwrap();
+    }
 }
