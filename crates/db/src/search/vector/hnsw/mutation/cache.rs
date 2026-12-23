@@ -97,7 +97,7 @@ pub(in crate::search::vector) struct MutationScratch<D: Distance> {
     /// The beam's best candidates, farthest first.
     pub(super) nearest: BinaryHeap<Candidate>,
     /// Unvisited neighbors of one expansion, or the nodes one link hydrates,
-    /// or one relink's reverse neighbors.
+    /// or one relink's new copies and then its reverse neighbors.
     pub(super) frontier: Vec<NodeId>,
     /// Neighbors one expansion admitted, with their distances.
     pub(super) admitted: Vec<(NodeId, f32)>,

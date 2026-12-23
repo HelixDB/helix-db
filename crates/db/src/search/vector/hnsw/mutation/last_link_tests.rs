@@ -1,6 +1,6 @@
 //! No serial insert leaves a node of a populated graph without a layer-0
 //! link, whatever its neighbors' rows drop, and copies of one vector stay
-//! part of the graph they are inserted into.
+//! part of the graph they are inserted into, also when nodes of it go.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
@@ -47,14 +47,15 @@ async fn serial_layer0_rows<D: Distance>(
             )
         })
         .collect::<Vec<_>>();
-    layer0_rows_of::<D>(config, &nodes).await
+    layer0_rows_of::<D>(config, &nodes, &[]).await
 }
 
 /// Inserts `nodes`, which are `0..` in order, one entity at a time as a build
-/// does, and returns their layer-0 rows by node.
+/// does, deletes the nodes `deleted`, and returns the layer-0 rows by node.
 async fn layer0_rows_of<D: Distance>(
     config: VectorIndexConfig,
     nodes: &[(NodeId, Vec<f32>, u16)],
+    deleted: &[NodeId],
 ) -> Vec<Vec<NodeId>> {
     let index = test_support::index::<D>(config.index_name.clone(), config.dimension);
     let db = test_support::memory_db(&config.index_name).await;
@@ -63,6 +64,11 @@ async fn layer0_rows_of<D: Distance>(
     test_support::build_serially(&index, &measured, config, nodes)
         .await
         .unwrap();
+    for node_id in deleted {
+        test_support::delete(&index, &measured, *node_id)
+            .await
+            .unwrap();
+    }
     let stored = VectorRows::new(&transaction, index.row_keyspace());
     let mut rows = Vec::with_capacity(nodes.len());
     for (node_id, ..) in nodes {
@@ -169,7 +175,7 @@ async fn copies_of_one_vector_reach_each_other() {
         let nodes = (0..count)
             .map(|node_id| (node_id, vec![0.5; 16], 0))
             .collect::<Vec<_>>();
-        let rows = layer0_rows_of::<Euclidean>(config("vector-copies", 16, 16), &nodes).await;
+        let rows = layer0_rows_of::<Euclidean>(config("vector-copies", 16, 16), &nodes, &[]).await;
         assert_eq!(out_of_reach(&rows), [0_usize; 0], "{count} copies");
     }
 }
@@ -215,7 +221,7 @@ async fn random_builds_with_copies_stay_in_one_piece() {
             let config = config("vector-copies-in-one-piece", 8, m).with_ef_construction(100);
             let mut rng = StdRng::seed_from_u64(seed);
             let nodes = nodes_with_copies(&mut rng, &config, 400, copies, groups);
-            let rows = layer0_rows_of::<D>(config, &nodes).await;
+            let rows = layer0_rows_of::<D>(config, &nodes, &[]).await;
             let label = format!(
                 "{} seed {seed}, {copies} in ten nodes in {groups} groups, m {m}",
                 D::SEMANTICS.metric().as_str()
@@ -229,6 +235,40 @@ async fn random_builds_with_copies_stay_in_one_piece() {
         assert_in_one_piece::<Euclidean>(4_000),
         assert_in_one_piece::<Cosine>(5_000),
         assert_in_one_piece::<Manhattan>(6_000),
+    );
+}
+
+/// Deleting one node in ten leaves the copies among the others within reach.
+///
+/// No delete promises that for every node, so one in twenty may be missed.
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_stay_within_reach_when_other_nodes_are_deleted() {
+    async fn assert_in_reach<D: Distance>(first_seed: u64) {
+        for (seed, (m, copies, groups)) in
+            (first_seed..).zip([(8, 3, 1), (8, 5, 1), (8, 8, 2), (16, 5, 1)])
+        {
+            let config = config("vector-copies-through-deletes", 8, m).with_ef_construction(100);
+            let mut rng = StdRng::seed_from_u64(seed);
+            let nodes = nodes_with_copies(&mut rng, &config, 400, copies, groups);
+            let deleted = (1..400)
+                .filter(|_| rng.random_range(0..10_u8) == 0)
+                .collect::<Vec<_>>();
+            let rows = layer0_rows_of::<D>(config, &nodes, &deleted).await;
+            let label = format!(
+                "{} seed {seed}, {copies} in ten nodes in {groups} groups, m {m}",
+                D::SEMANTICS.metric().as_str()
+            );
+            let lost = out_of_reach(&rows)
+                .into_iter()
+                .filter(|node| !deleted.contains(&(*node as NodeId)))
+                .collect::<Vec<_>>();
+            assert!(lost.len() <= nodes.len() / 20, "{label}: {lost:?}");
+        }
+    }
+    tokio::join!(
+        assert_in_reach::<Euclidean>(7_000),
+        assert_in_reach::<Cosine>(8_000),
+        assert_in_reach::<Manhattan>(9_000),
     );
 }
 
@@ -264,13 +304,16 @@ async fn a_search_among_copies_leads_on_to_other_nodes() {
 /// Rows of one layer by node: an absent node has an empty row.
 type Rows = &'static [(NodeId, &'static [NodeId])];
 
-/// One step of an insert of node 3.
+/// One step of an insert of node 3, or of a delete.
 #[derive(Clone, Copy)]
 enum Step {
     /// Node 3, which links this node, asks it for the link back.
     LinkBack(NodeId),
     /// Node 3 has asked every neighbor it chose. These are its candidates.
     LinkRefused(&'static [NodeId]),
+    /// This node leaves the layer, and the nodes it linked or that linked it
+    /// are relinked.
+    Delete(NodeId),
 }
 
 /// Runs `step` in a graph on a line that holds `rows` on `layer`, with room
@@ -339,6 +382,19 @@ async fn linked_rows(
                 .map(|(node_id, rank)| Candidate::try_new(*node_id, f32::from(rank)).unwrap())
                 .collect::<Vec<_>>();
             index.link_refused_node(&mut cx, 3, &candidates, 2).await
+        }
+        Step::Delete(node_id) => {
+            let sources = rows
+                .iter()
+                .filter(|(_, row)| row.contains(&node_id))
+                .map(|(source, _)| *source)
+                .collect::<Vec<_>>();
+            index
+                .delete_from_layer(&mut cx, node_id, layer, 2, &sources)
+                .await
+                .unwrap();
+            // The delete drops the node's own row once the layer is done.
+            index.stage_neighbors_for_mutation(layer, node_id, &[], cx.cache)
         }
     }
     .unwrap();
@@ -582,6 +638,103 @@ async fn a_node_every_neighbor_refused_is_linked_to_a_candidate() {
                 (3, &[0, 2]),
                 (4, &[1]),
             ],
+        ),
+    ])
+    .await;
+}
+
+/// Nodes 0, 1 and 2 are copies, and node 4 is deleted.
+#[tokio::test]
+async fn a_relink_leaves_the_rows_of_copies_to_the_copies_they_link() {
+    let delete = Step::Delete(4);
+    assert_steps([
+        (
+            "a copy whose row is full takes no new link",
+            DROPS_COPY_2,
+            0,
+            &[
+                (0, &[4]),
+                (1, &[2, 3]),
+                (2, &[1]),
+                (3, &[1, 4]),
+                (4, &[0, 3]),
+            ],
+            delete,
+            &[(0, &[3]), (1, &[2, 3]), (2, &[1]), (3, &[0, 1])],
+        ),
+        (
+            "a copy with room takes one",
+            DROPS_COPY_2,
+            0,
+            &[(0, &[4]), (1, &[3]), (3, &[1, 4]), (4, &[0, 3])],
+            delete,
+            &[(0, &[1, 3]), (1, &[0, 3]), (3, &[0, 1])],
+        ),
+        (
+            "on an upper layer a full row of a copy is selected again",
+            DROPS_COPY_2,
+            1,
+            &[
+                (0, &[4]),
+                (1, &[2, 3]),
+                (2, &[1]),
+                (3, &[1, 4]),
+                (4, &[0, 3]),
+            ],
+            delete,
+            &[(0, &[1, 3]), (1, &[0, 3]), (2, &[1]), (3, &[0, 1])],
+        ),
+        (
+            "the relinked row keeps the copy it links",
+            DROPS_COPY_2,
+            0,
+            &[(0, &[2, 3]), (1, &[4]), (2, &[0]), (3, &[0]), (4, &[0, 1])],
+            delete,
+            &[(0, &[2, 3]), (1, &[2, 3]), (2, &[0, 1]), (3, &[0, 1])],
+        ),
+        (
+            "the relinked row drops a copy that a kept neighbor links",
+            DROPS_COPY_2,
+            0,
+            &[
+                (0, &[2, 3]),
+                (1, &[4]),
+                (2, &[0]),
+                (3, &[0, 2]),
+                (4, &[0, 1]),
+            ],
+            delete,
+            &[(0, &[1, 3]), (1, &[0, 2]), (2, &[0, 1]), (3, &[0, 2])],
+        ),
+        (
+            "a row asked for a link back keeps the copy it links",
+            DROPS_COPY_2,
+            0,
+            &[(0, &[1, 2]), (1, &[0]), (2, &[0]), (3, &[4]), (4, &[0, 3])],
+            delete,
+            &[(0, &[1, 2]), (1, &[0, 3]), (2, &[0]), (3, &[0, 1])],
+        ),
+        (
+            "a row asked for a link back drops a copy that a kept neighbor links",
+            DROPS_COPY_2,
+            0,
+            &[
+                (0, &[1, 2]),
+                (1, &[0, 2]),
+                (2, &[0, 1]),
+                (3, &[4]),
+                (4, &[0, 3]),
+            ],
+            delete,
+            &[(0, &[1, 3]), (1, &[0, 2]), (2, &[0, 1]), (3, &[0, 1])],
+        ),
+        (
+            "on an upper layer a row asked for a link back drops the copy",
+            DROPS_COPY_2,
+            1,
+            &[(0, &[1, 2]), (1, &[0]), (2, &[0]), (3, &[4]), (4, &[0, 3])],
+            delete,
+            &[(0, &[1, 3]), (1, &[0, 3]), (2, &[0]), (3, &[0, 1])],
         ),
     ])
     .await;
