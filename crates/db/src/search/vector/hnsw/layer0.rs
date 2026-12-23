@@ -68,11 +68,7 @@ impl<D: Distance> VectorIndex<D> {
         stats: &mut SearchStats,
     ) -> Result<Option<Bytes>, HelixDbError> {
         let (key, reads) = self
-            .resolve_canonical_vector_key_counted::<false>(
-                read,
-                node_id,
-                "resolving canonical vector key",
-            )
+            .resolve_canonical_vector_key_counted(read, node_id, "resolving canonical vector key")
             .await?;
         stats.simhash_reads += reads.reads;
         stats.batch_reads += reads.multi_get_calls;
@@ -191,7 +187,7 @@ impl<D: Distance> VectorIndex<D> {
             // Every vector key derives from its node's hash.
             let context = "reading layer-0 neighbors";
             let reads = self
-                .fill_simhash_cache_for_nodes_counted::<false>(read, &nodes, &mut hashes, context)
+                .fill_simhash_cache_for_nodes_counted(read, &nodes, &mut hashes, context)
                 .await?;
             stats.simhash_reads += reads.reads;
             stats.batch_reads += reads.multi_get_calls;

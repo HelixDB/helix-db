@@ -272,7 +272,7 @@ async fn managed_lookup_contracts() {
 
     let mut local_cache = HashMap::new();
     let stats = managed
-        .fill_simhash_cache::<true, _>(
+        .fill_simhash_cache(
             db.as_ref(),
             &keyspace,
             &[1, 2],
@@ -283,11 +283,10 @@ async fn managed_lookup_contracts() {
         .unwrap();
     assert_eq!(stats.reads, 2);
     assert_eq!(stats.multi_get_calls, 1);
-    assert!(stats.fetch_ns > 0);
     assert_eq!(local_cache.get(&1), Some(&Some(SimHash::from_bits(0x1234))));
     assert_eq!(local_cache.get(&2), Some(&None));
     let cached = managed
-        .fill_simhash_cache::<true, _>(
+        .fill_simhash_cache(
             db.as_ref(),
             &keyspace,
             &[1, 2],
@@ -309,7 +308,7 @@ async fn managed_lookup_contracts() {
         Arc::new(VectorMemoryPendingDirtyRows::default()),
     );
     let (ordered, ordered_stats) = simhash_managed
-        .read_simhash_rows_counted::<true, _>(
+        .read_simhash_rows_counted(
             db.as_ref(),
             &keyspace,
             &[2, 1],
@@ -326,9 +325,8 @@ async fn managed_lookup_contracts() {
     );
     assert_eq!(ordered_stats.reads, 1);
     assert_eq!(ordered_stats.multi_get_calls, 1);
-    assert!(ordered_stats.fetch_ns > 0);
     let resident_hit = simhash_managed
-        .fill_simhash_cache::<true, _>(
+        .fill_simhash_cache(
             db.as_ref(),
             &keyspace,
             &[2],
@@ -340,7 +338,7 @@ async fn managed_lookup_contracts() {
     assert_eq!(resident_hit.reads, 0);
     simhash_store.remove_simhash(2);
     let storage_fallback = simhash_managed
-        .fill_simhash_cache::<true, _>(
+        .fill_simhash_cache(
             db.as_ref(),
             &keyspace,
             &[2],
@@ -353,7 +351,7 @@ async fn managed_lookup_contracts() {
     assert!(simhash_store.get_simhash(2).is_none());
 
     assert!(managed
-        .fill_simhash_cache::<true, _>(
+        .fill_simhash_cache(
             db.as_ref(),
             &keyspace,
             &[9],
@@ -363,7 +361,7 @@ async fn managed_lookup_contracts() {
         .await
         .is_err());
     assert!(managed
-        .read_simhash_rows_counted::<true, _>(db.as_ref(), &keyspace, &[9], "corrupt ordered row",)
+        .read_simhash_rows_counted(db.as_ref(), &keyspace, &[9], "corrupt ordered row",)
         .await
         .is_err());
 
@@ -383,7 +381,7 @@ async fn managed_lookup_contracts() {
         .await
         .is_err());
     assert!(managed
-        .fill_simhash_cache::<true, _>(
+        .fill_simhash_cache(
             &multi_get,
             &keyspace,
             &[777],

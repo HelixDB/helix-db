@@ -754,7 +754,7 @@ async fn run_row_contracts(db: &Db) {
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
         index
-            .resolve_canonical_vector_key_counted::<true>(&txn, 2, "checking layer-zero residue",)
+            .resolve_canonical_vector_key_counted(&txn, 2, "checking layer-zero residue",)
             .await,
         Err(HelixDbError::InvariantViolation(_))
     ));
@@ -784,12 +784,7 @@ async fn run_row_contracts(db: &Db) {
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let mut local = HashMap::new();
     assert!(index
-        .fill_simhash_cache_for_nodes_counted::<true>(
-            &txn,
-            &[77],
-            &mut local,
-            "reading corrupt row",
-        )
+        .fill_simhash_cache_for_nodes_counted(&txn, &[77], &mut local, "reading corrupt row",)
         .await
         .is_err());
     txn.rollback();
@@ -1997,7 +1992,7 @@ async fn test_resolve_canonical_key_missing_simhash_is_invariant_violation() {
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let err = index
-        .resolve_canonical_vector_key_counted::<true>(
+        .resolve_canonical_vector_key_counted(
             &txn,
             node_id,
             "resolving canonical vector key in test",

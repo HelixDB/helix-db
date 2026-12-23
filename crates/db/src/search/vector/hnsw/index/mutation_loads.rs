@@ -223,7 +223,7 @@ impl<D: Distance> VectorIndex<D> {
         }
         let (loaded, stats) = self
             .memory_access
-            .read_simhash_rows_counted::<true, _>(txn, &self.rows, &missing, context)
+            .read_simhash_rows_counted(txn, &self.rows, &missing, context)
             .await?;
         for (node_id, value) in missing.into_iter().zip(loaded) {
             mutation_cache.put_simhash(node_id, value);

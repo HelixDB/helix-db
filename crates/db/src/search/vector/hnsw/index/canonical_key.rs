@@ -45,11 +45,7 @@ impl<D: Distance> VectorIndex<D> {
     ///
     /// Shared memory is consulted only when the row is not transaction-dirty;
     /// typed storage distinguishes missing, valid, and corrupt deployed rows.
-    /// `COLLECT_TIMING` controls only wall-clock diagnostics; logical read counts
-    /// and all cache behavior are identical in both specializations.
-    pub(in crate::search::vector) async fn fill_simhash_cache_for_nodes_counted<
-        const COLLECT_TIMING: bool,
-    >(
+    pub(in crate::search::vector) async fn fill_simhash_cache_for_nodes_counted(
         &self,
         txn: &(impl DbReadOps + Send + Sync),
         node_ids: &[NodeId],
@@ -57,13 +53,7 @@ impl<D: Distance> VectorIndex<D> {
         context: &'static str,
     ) -> Result<SimHashReadStats, HelixDbError> {
         self.memory_access
-            .fill_simhash_cache::<COLLECT_TIMING, _>(
-                txn,
-                &self.rows,
-                node_ids,
-                simhash_local_cache,
-                context,
-            )
+            .fill_simhash_cache(txn, &self.rows, node_ids, simhash_local_cache, context)
             .await
     }
 
@@ -71,9 +61,7 @@ impl<D: Distance> VectorIndex<D> {
     ///
     /// Mutation cleanup uses absence to represent a node with neither SimHash nor
     /// layer-zero state.
-    pub(in crate::search::vector) async fn resolve_canonical_vector_keys_batch_counted<
-        const COLLECT_TIMING: bool,
-    >(
+    pub(in crate::search::vector) async fn resolve_canonical_vector_keys_batch_counted(
         &self,
         txn: &(impl DbReadOps + Send + Sync),
         node_ids: &[NodeId],
@@ -81,12 +69,7 @@ impl<D: Distance> VectorIndex<D> {
         context: &'static str,
     ) -> Result<(Vec<Option<CanonicalVectorRowKey>>, SimHashReadStats), HelixDbError> {
         let stats = self
-            .fill_simhash_cache_for_nodes_counted::<COLLECT_TIMING>(
-                txn,
-                node_ids,
-                simhash_local_cache,
-                context,
-            )
+            .fill_simhash_cache_for_nodes_counted(txn, node_ids, simhash_local_cache, context)
             .await?;
 
         let keys = node_ids
@@ -107,9 +90,7 @@ impl<D: Distance> VectorIndex<D> {
     ///
     /// Mutation deletion permits absence only when both the SimHash and
     /// layer-zero row are absent.
-    pub(in crate::search::vector) async fn resolve_canonical_vector_key_counted<
-        const COLLECT_TIMING: bool,
-    >(
+    pub(in crate::search::vector) async fn resolve_canonical_vector_key_counted(
         &self,
         txn: &(impl DbReadOps + Send + Sync),
         node_id: NodeId,
@@ -117,7 +98,7 @@ impl<D: Distance> VectorIndex<D> {
     ) -> Result<(Option<CanonicalVectorRowKey>, SimHashReadStats), HelixDbError> {
         let mut simhash_local_cache = HashMap::new();
         let (mut keys, mut stats) = self
-            .resolve_canonical_vector_keys_batch_counted::<COLLECT_TIMING>(
+            .resolve_canonical_vector_keys_batch_counted(
                 txn,
                 &[node_id],
                 &mut simhash_local_cache,
@@ -152,7 +133,7 @@ impl<D: Distance> VectorIndex<D> {
     ) -> Result<(CanonicalVectorRowKey, SimHashReadStats), HelixDbError> {
         let mut simhash_local_cache = HashMap::new();
         let stats = self
-            .fill_simhash_cache_for_nodes_counted::<true>(
+            .fill_simhash_cache_for_nodes_counted(
                 txn,
                 &[node_id],
                 &mut simhash_local_cache,

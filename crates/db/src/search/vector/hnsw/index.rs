@@ -415,11 +415,7 @@ impl<D: Distance> VectorIndex<D> {
         node_id: NodeId,
     ) -> Result<Option<Item<'static, D>>, HelixDbError> {
         let (vec_key_opt, _) = self
-            .resolve_canonical_vector_key_counted::<true>(
-                txn,
-                node_id,
-                "resolving canonical vector key",
-            )
+            .resolve_canonical_vector_key_counted(txn, node_id, "resolving canonical vector key")
             .await?;
         let Some(vec_key) = vec_key_opt else {
             return Ok(None);
