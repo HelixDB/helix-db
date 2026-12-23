@@ -371,6 +371,15 @@ impl OrderedEntries {
 
 /// The most records one scan reads together, and the most entries one with an
 /// unknown demand reads ahead to find them.
+///
+/// An unlimited scan beside an equality reads the record of every matching
+/// row in its range, mostly from blocks far apart. Reading every row of the
+/// label the equality index does not hold, in ID order, reads more records but
+/// can read adjacent blocks at once. So where half of 20,000 rows or more
+/// match, with no block cached and 15 ms per object read, counting 2,000 to
+/// 4,000 of them takes 1.4 to 2.2 times as long as that, and groups of 1,024
+/// or 4,096 records are barely faster. With cached blocks it takes no longer,
+/// and where a tenth of the rows match it is several times faster uncached.
 pub(super) const RECORDS_TOGETHER: usize = helix_planner::cost::RECORD_BATCH_ROWS as usize;
 
 /// What one scan has read and learnt from it, kept as long as the scan.

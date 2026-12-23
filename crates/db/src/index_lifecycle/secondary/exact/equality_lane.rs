@@ -176,10 +176,14 @@ pub(crate) async fn equality_lane_rows(
 /// last of them.
 ///
 /// Measured over 20,000 rows, against reading the label and the whole lane up
-/// front: 16 keeps every warm range within 1.27 times of it, where 8 costs up
-/// to 1.3 times and 4 up to 1.56 times when every row has a value of its own.
-/// 32 gains little more there and doubles the cost of a range of 100 rows,
-/// which 16 answers in a tenth of the time.
+/// front. With cached blocks, 16 keeps every range within about 1.25 times of
+/// it, where 8 costs up to 1.4 times and 4 up to 1.7 times when every row has
+/// a value of its own. 32 gains a tenth there and doubles the cost of a range
+/// of 100 rows, which 16 answers in a tenth of the time. With no block cached
+/// and 15 ms per object read, 16 costs up to 1.3 times. Reading many matching
+/// records costs more then; see [`RECORDS_TOGETHER`].
+///
+/// [`RECORDS_TOGETHER`]: super::ordered::RECORDS_TOGETHER
 pub(super) const LANE_ROWS_PER_REJECTED_RECORD: usize = 16;
 
 /// The rows a [`ResidualEquality`] cannot admit, learnt from its property's
