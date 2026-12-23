@@ -237,20 +237,17 @@ pub struct VectorIndexDefinition {
     ///
     /// Default: `1.0 / ln(m)` (for default `m=16`, approx `0.36`).
     ml: parameters::LayerMultiplier,
-    /// SimHash collision threshold for filtering
+    // Search reads none of the four settings below: it fits what it skips to
+    // each query. They are still validated, stored and compared as part of
+    // the index definition.
+    /// SimHash bits that must match, from zero to 64.
     simhash_threshold: parameters::CollisionThreshold,
-    /// Sampling ratio for layer 0 neighbors
+    /// Sampling ratio for layer 0 neighbors, from zero to one.
     sampling_ratio: parameters::UnitInterval,
-
-    /// Enable adaptive section-3.3 traversal behavior (default: true)
+    /// Whether the two settings above adapt (default: true).
     adaptive_enabled: bool,
-
-    /// Failure probability for adaptive Hoeffding-style thresholding.
-    ///
-    /// Lower values are more conservative (looser filtering, higher recall,
-    /// potentially more I/O). Higher values are stricter (tighter filtering,
-    /// lower I/O potential).
-    /// Default: 0.1. Invalid values are rejected.
+    /// Failure probability of that adaptation, strictly between zero and one
+    /// (default: 0.1).
     adaptive_failure_prob: parameters::FailureProbability,
 }
 
@@ -305,22 +302,26 @@ impl VectorIndexDefinition {
         self.ml.get()
     }
 
-    /// SimHash collision threshold for filtering.
+    /// SimHash collision threshold. Stored with the index; search does not
+    /// read it.
     pub const fn simhash_threshold(&self) -> usize {
         self.simhash_threshold.get()
     }
 
-    /// Sampling ratio for layer 0 neighbors.
+    /// Sampling ratio for layer 0 neighbors. Stored with the index; search
+    /// does not read it.
     pub const fn sampling_ratio(&self) -> f32 {
         self.sampling_ratio.get()
     }
 
-    /// Whether adaptive layer-0 traversal is enabled.
+    /// Whether the threshold and sampling ratio adapt. Stored with the index;
+    /// search does not read it.
     pub const fn adaptive_enabled(&self) -> bool {
         self.adaptive_enabled
     }
 
-    /// Failure probability for adaptive thresholding.
+    /// Failure probability of that adaptation. Stored with the index; search
+    /// does not read it.
     pub const fn adaptive_failure_prob(&self) -> f32 {
         self.adaptive_failure_prob.get()
     }
@@ -479,31 +480,35 @@ impl VectorIndexDefinition {
         Ok(self)
     }
 
-    /// Set SimHash threshold (number of matching bits required)
+    /// Set the SimHash threshold (number of matching bits, at most 64).
+    ///
+    /// It is part of the stored definition and changes no search.
     pub fn with_simhash_threshold(mut self, threshold: usize) -> ConfigResult<Self> {
         self.simhash_threshold =
             parameters::CollisionThreshold::try_new(threshold, SIMHASH_BIT_WIDTH)?;
         Ok(self)
     }
 
-    /// Set sampling ratio for layer 0 neighbors
+    /// Set the sampling ratio for layer 0 neighbors, from zero to one.
+    ///
+    /// It is part of the stored definition and changes no search.
     pub fn with_sampling_ratio(mut self, ratio: f32) -> ConfigResult<Self> {
         self.sampling_ratio = parameters::UnitInterval::try_new(ratio)?;
         Ok(self)
     }
 
-    /// Enable/disable adaptive layer-0 traversal behavior.
+    /// Set whether the threshold and sampling ratio adapt.
     ///
-    /// When disabled, traversal uses static sampling ratio and SimHash
-    /// threshold values without section-3.3 adaptation.
+    /// It is part of the stored definition and changes no search.
     pub fn with_adaptive_enabled(mut self, enabled: bool) -> Self {
         self.adaptive_enabled = enabled;
         self
     }
 
-    /// Set failure probability for adaptive Hoeffding-style thresholding.
+    /// Set the failure probability of that adaptation, finite and strictly
+    /// between zero and one.
     ///
-    /// Values must be finite and strictly between zero and one.
+    /// It is part of the stored definition and changes no search.
     pub fn with_adaptive_failure_prob(mut self, failure_prob: f32) -> ConfigResult<Self> {
         self.adaptive_failure_prob = parameters::FailureProbability::try_new(failure_prob)?;
         Ok(self)

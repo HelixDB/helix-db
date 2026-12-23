@@ -628,6 +628,8 @@ pub struct ValidatedVectorIndexDefinition {
     m0: parameters::Layer0Connections,
     ef_construction: parameters::ConstructionBeamWidth,
     ml: parameters::LayerMultiplier,
+    // This setting and the three below are part of the definition's identity;
+    // search reads none of them.
     simhash_threshold: parameters::CollisionThreshold,
     sampling_ratio: parameters::UnitInterval,
     adaptive_enabled: bool,
