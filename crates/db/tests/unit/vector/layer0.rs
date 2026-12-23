@@ -344,9 +344,9 @@ async fn fixture_digest<D: Distance>(name: &str) -> u64 {
     digest
 }
 
-/// Results, order and scores on one fixed graph per metric. They are the
-/// digests the search had when it expanded one candidate at a time and read
-/// every neighbor.
+/// Results, order and scores on one fixed graph per metric. A search that
+/// expands one candidate at a time and reads every neighbor gives the same
+/// digests.
 #[tokio::test]
 async fn fixture_results_are_pinned_for_every_metric() {
     assert_eq!(
@@ -518,6 +518,112 @@ async fn the_cut_saves_reads_and_keeps_results() {
         cut_reads * 100 <= all_reads * 90,
         "{cut_reads} of {all_reads} reads"
     );
+}
+
+/// What a neighbor is judged on: its own hash, the hash and score of the
+/// nearest expanded node that names it, and only what the search has read. One
+/// left unread is judged again when a later step names it.
+///
+/// The reference below makes each judgment from the whole graph in memory, one
+/// neighbor at a time. The search must read the same vectors, skip as often
+/// and return the same nodes.
+#[tokio::test]
+async fn neighbors_are_judged_on_the_nearest_node_that_names_them() {
+    let db = test_support::memory_db("layer0-judged").await;
+    let index = fixture_index::<Cosine>(&db, "layer0-judged-index").await;
+    let caches = index.simhash_cache(FIXTURE_DIMENSION).unwrap();
+    let mut graph = HashMap::new();
+    for node in 1..=FIXTURE_NODES {
+        let item = Item::<Cosine>::new(fixture_vector(node));
+        let hash = item.vector.compute_simhash(caches.simhasher()).unwrap();
+        let list = index.load_neighbors_layer0(&db, node).await.unwrap();
+        graph.insert(node, (item, hash, list));
+    }
+    let (mut named_twice, mut read_after_skip) = (0, 0);
+    for query in (0..40).map(|query| fixture_vector(30_000 + query)) {
+        let item = Item::<Cosine>::new(query.clone());
+        let candidate =
+            |node| Candidate::try_new(node, Cosine::distance(&item, &graph[&node].0)).unwrap();
+        for ef in [5, 10, 20, 40] {
+            let start = candidate(1);
+            let mut cut = FittedCut::<Cosine>::for_query(
+                || Ok(caches.simhasher()),
+                &item.vector,
+                start.score(),
+            )
+            .unwrap()
+            .unwrap();
+            let (mut read, mut skipped) = (HashSet::from([1]), Vec::new());
+            // Both nearest first.
+            let (mut open, mut beam) = (vec![start], vec![start]);
+            loop {
+                let worst = beam.last().unwrap().score();
+                let full = beam.len() == ef;
+                let step = open
+                    .iter()
+                    .take(EXPANDED_PER_STEP)
+                    .take_while(|next| !(full && next.score() > worst))
+                    .copied()
+                    .collect::<Vec<_>>();
+                if step.is_empty() {
+                    break;
+                }
+                open.drain(..step.len());
+                let mut judged = HashSet::new();
+                let mut reading = Vec::new();
+                for from in &step {
+                    for &node in &graph[&from.node_id].2 {
+                        if read.contains(&node) {
+                            continue;
+                        }
+                        if !judged.insert(node) {
+                            named_twice += 1;
+                            continue;
+                        }
+                        let naming = Naming {
+                            hash: graph[&node].1,
+                            from_hash: graph[&from.node_id].1,
+                            from_score: from.score(),
+                        };
+                        if full && cut.rule(worst).is_some_and(|rule| rule.skips(&naming)) {
+                            skipped.push(node);
+                            continue;
+                        }
+                        read_after_skip += usize::from(skipped.contains(&node));
+                        reading.push((
+                            index.canonical_vector_key_from_simhash(node, naming.hash),
+                            node,
+                            naming,
+                        ));
+                    }
+                }
+                reading.sort_by(|left, right| left.0.physical_order(&right.0));
+                for (_, node, naming) in reading {
+                    read.insert(node);
+                    let found = candidate(node);
+                    cut.observe(&naming, found.score());
+                    if beam.len() < ef || found < *beam.last().unwrap() {
+                        open.push(found);
+                        beam.push(found);
+                        beam.sort();
+                        beam.truncate(ef);
+                    }
+                }
+                open.sort();
+            }
+
+            let (results, stats) = layer0(&index, &db, &query, 1, ef).await.unwrap();
+            assert_eq!(
+                ids(&results),
+                beam.iter().map(|entry| entry.node_id).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                (stats.vector_reads, stats.skipped),
+                (read.len(), skipped.len())
+            );
+        }
+    }
+    assert!(named_twice > 0 && read_after_skip > 0);
 }
 
 /// A search inside a write transaction sees what it staged; one on another
