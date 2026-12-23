@@ -215,7 +215,9 @@ fn filter_covers_tenant(
     let Some((filtered_property, filtered_value)) = sole_equality_literal(predicate) else {
         return false;
     };
-    filtered_property == property.as_ref() && filtered_value == tenant_value
+    !filtered_property.starts_with('$')
+        && filtered_property == property.as_ref()
+        && filtered_value == tenant_value
 }
 
 fn sole_equality_literal(

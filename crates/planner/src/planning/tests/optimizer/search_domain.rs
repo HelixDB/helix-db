@@ -576,3 +576,51 @@ fn scopes_that_may_not_cover_the_searched_partition_keep_the_restricted_search()
         assert_restricted(&plan);
     }
 }
+
+#[test]
+fn virtual_and_endpoint_property_filters_never_rewrite_to_index_wide_text_search() {
+    for (element, label, prop) in [
+        (ElementKind::Edge, "TCITES", "$from.tenant"),
+        (ElementKind::Edge, "TCITES", "$to.tenant"),
+        (ElementKind::Edge, "TCITES", "$from"),
+        (ElementKind::Edge, "TCITES", "$to"),
+        (ElementKind::Edge, "TCITES", "$id"),
+        (ElementKind::Node, "TDoc", "$id"),
+    ] {
+        let catalog = builtin_label_indexes().with_text(
+            SearchIndexKey::try_new(element, label, "body").unwrap(),
+            SearchIndexScope::Tenant {
+                property: NonEmptyString::new(prop).unwrap(),
+            },
+        );
+        let t_name = NonEmptyString::new("tenant").unwrap();
+        let params = ParamBindings::default().with_value(t_name, "t0");
+        let planned = match element {
+            ElementKind::Edge => plan_with(
+                g().e_with_label_where(label, Predicate::eq(prop, Expr::param("tenant")))
+                    .text_search_with(
+                        label,
+                        "body",
+                        "alpha".to_string(),
+                        10usize,
+                        Some(PropertyInput::param("tenant")),
+                    ),
+                catalog,
+                params,
+            ),
+            ElementKind::Node => plan_with(
+                g().n_with_label_where(label, Predicate::eq(prop, Expr::param("tenant")))
+                    .text_search_with(
+                        label,
+                        "body",
+                        "alpha".to_string(),
+                        10usize,
+                        Some(PropertyInput::param("tenant")),
+                    ),
+                catalog,
+                params,
+            ),
+        };
+        assert_restricted(&planned);
+    }
+}
