@@ -244,9 +244,7 @@ fn active_primitive_contracts() {
     assert_eq!(hasher.dimension(), 3);
     assert_eq!(hasher.hyperplanes().len(), 64 * 3);
     let from_slice = hasher.hash_from_slice(&[1.0, 2.0, 3.0]).unwrap();
-    assert_eq!(from_slice.collision_count(&from_slice), 64);
     assert_eq!(from_slice.hamming_distance(&from_slice), 0);
-    assert!(from_slice.passes_threshold(&from_slice, 64));
     assert!(matches!(
         hasher.hash_from_slice(&[1.0, 2.0]),
         Err(simhash::SimHashError::DimensionMismatch {

@@ -1,8 +1,8 @@
-//! SimHash projection and locality-sensitive vector filtering.
+//! SimHash projection of vectors to 64-bit locality-sensitive codes.
 //!
 //! [`SimHasher`] deterministically derives 64 normalized `f32` hyperplanes from
-//! a dimension and seed. Vector search uses those projections to reject likely
-//! dissimilar candidates before loading full vectors. Construction exposes a
+//! a dimension and seed. A cosine search projects its query on the same planes to
+//! predict a neighbor's score from its code. Construction exposes a
 //! checked internal boundary so the bounded registry can reject overflow and
 //! capacity failures before a projection table becomes visible.
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use crate::search::vector::unaligned_vector::UnalignedVector;
 ///
 /// SimHash uses random hyperplanes to project high-dimensional vectors into
 /// a 64-bit binary code. Vectors that are similar in the original space
-/// will have similar (high collision count) SimHash codes.
+/// differ in few bits of their SimHash codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SimHash {
     bits: u64,
@@ -36,28 +36,10 @@ impl SimHash {
         self.bits
     }
 
-    /// Compute the number of matching bits (collision count) with another SimHash
-    ///
-    /// Higher collision count indicates higher similarity between vectors.
-    #[inline]
-    pub fn collision_count(&self, other: &SimHash) -> u32 {
-        // Count matching bits (where XOR is 0)
-        64 - (self.bits ^ other.bits).count_ones()
-    }
-
     /// Compute Hamming distance (number of differing bits)
     #[inline]
     pub fn hamming_distance(&self, other: &SimHash) -> u32 {
         (self.bits ^ other.bits).count_ones()
-    }
-
-    /// Check if this SimHash passes a similarity threshold
-    ///
-    /// Returns true if the collision count meets or exceeds the threshold.
-    /// Higher threshold = stricter filtering = fewer false positives
-    #[inline]
-    pub fn passes_threshold(&self, query: &SimHash, threshold: usize) -> bool {
-        self.collision_count(query) >= threshold as u32
     }
 }
 
