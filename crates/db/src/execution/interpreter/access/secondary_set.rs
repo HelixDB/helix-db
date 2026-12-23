@@ -359,8 +359,9 @@ impl<'db> ExecutionContext<'db> {
     /// A runtime equality whose value no index holds, such as a null, becomes
     /// a residual check too, never raced: read as a set, it would read every
     /// row of the label outside the index, however few rows the driver keeps.
-    /// Checked on each driver row's record instead, it reads the records of
-    /// every driver row the other filters keep, until a limit stops the scan.
+    /// Checked on the driver's records instead, it reads those of the matching
+    /// rows and of a few others, whose rejection pays for reading which rows
+    /// the property's index holds; the scan skips those from then on.
     /// A value the index cannot encode matches no row while the index is
     /// Active, so it makes the intersection empty without reading it.
     ///
@@ -540,32 +541,31 @@ impl<'db> ExecutionContext<'db> {
                 }))
             })
             .collect::<Result<Option<Vec<_>>>>()?;
-        let equality = equality.collect::<Vec<_>>();
         // A residual range no row satisfies already empties the intersection.
-        let mut rejected = residual.is_none();
-        for (key, equality) in &equality {
-            // A loop, as each check may await its index record; once the
-            // intersection is empty, the rest are not checked.
-            rejected = rejected
-                || (equality.rejected_by_index()
-                    && self.equality_index_is_active(element_kind, key).await?);
-        }
-        let Some(residual) = residual.filter(|_| !rejected) else {
-            return Ok(OrderedFilters {
-                membership: vec![bitmap::Bitmap::empty(self.row_memory.as_ref())?],
-                residual: Vec::new(),
-            });
+        let Some(mut residual) = residual else {
+            return self.no_ordered_rows();
         };
+        for (key, equality) in equality {
+            // A loop, as each lane may await its index record; once the
+            // intersection is empty, the rest are not resolved.
+            let equality = match self.active_equality_lane(element_kind, key).await? {
+                Some(_) if equality.rejected_by_index() => return self.no_ordered_rows(),
+                Some(lane) => equality.skipping_rows_of(lane)?,
+                None => equality,
+            };
+            residual.push(OrderedResidual::Equality(equality));
+        }
         Ok(OrderedFilters {
             membership,
-            residual: residual
-                .into_iter()
-                .chain(
-                    equality
-                        .into_iter()
-                        .map(|(_, equality)| OrderedResidual::Equality(equality)),
-                )
-                .collect(),
+            residual,
+        })
+    }
+
+    /// Filters that keep no driver row.
+    fn no_ordered_rows(&self) -> Result<OrderedFilters> {
+        Ok(OrderedFilters {
+            membership: vec![bitmap::Bitmap::empty(self.row_memory.as_ref())?],
+            residual: Vec::new(),
         })
     }
 

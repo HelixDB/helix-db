@@ -227,7 +227,7 @@ impl NodeCursor {
                 }
                 NodeCursor::Range(cursor) => {
                     while ids.len() < batch_rows {
-                        let Some(id) = context.next_range_cursor(cursor).await? else {
+                        let Some(id) = context.next_range_cursor(cursor, None).await? else {
                             break;
                         };
                         ids.push(id);

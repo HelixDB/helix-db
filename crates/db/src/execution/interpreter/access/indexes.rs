@@ -278,49 +278,25 @@ impl<'db> ExecutionContext<'db> {
         )
     }
 
-    /// Whether `key`'s equality index has an Active generation in the view
-    /// this request reads: its write transaction's catalog, its prepared
-    /// catalog, or else the index record read from its view. Writes and
-    /// backfill reject a value the index cannot encode, so then no row of the
-    /// label holds one. Outside a request view it answers `false`.
-    pub(in crate::execution::interpreter) async fn equality_index_is_active(
+    /// The Active equality lane of `key` in the view this request reads, or
+    /// `None` when its index has no Active generation there. Outside a request
+    /// view it answers `None`.
+    pub(in crate::execution::interpreter) async fn active_equality_lane(
         &self,
         element_kind: crate::index_lifecycle::IndexElementKind,
         key: &catalog::ScopedPropertyKey,
-    ) -> Result<bool> {
+    ) -> Result<Option<crate::index_lifecycle::secondary::EqualityLane>> {
         let identity = secondary_identity(
             crate::index_lifecycle::IndexIdentityFamily::SecondaryEquality,
             element_kind,
             key.label.as_ref(),
             key.property.as_ref(),
         )?;
-        Ok(
-            match (
-                self.active_write_tx(),
-                self.request_read_index_catalog(),
-                self.request_read_view(),
-            ) {
-                (Some(active), _, _) => active.index_context.active_handle(&identity).is_some(),
-                (None, Some(catalog), _) => catalog.handle(&identity).is_some(),
-                (None, None, Some(view)) => {
-                    crate::index_lifecycle::secondary::record_equality_point_read();
-                    crate::index_lifecycle::repository::load_index_record(
-                        view.reads(),
-                        self.tenant_scope,
-                        &identity,
-                    )
-                    .await?
-                    .and_then(|record| {
-                        crate::index_lifecycle::ActiveIndexHandle::try_from_record(
-                            self.tenant_scope,
-                            &record,
-                        )
-                    })
-                    .is_some()
-                }
-                (None, None, None) => false,
-            },
-        )
+        match (self.active_write_tx(), self.request_read_view()) {
+            (Some(active), _) => active_equality_lane_in_view(self, &active.txn, &identity).await,
+            (None, Some(view)) => active_equality_lane_in_view(self, view, &identity).await,
+            (None, None) => Ok(None),
+        }
     }
 
     /// Rows of `key.label` whose `key.property` is missing or null, narrowed
@@ -912,24 +888,21 @@ async fn lookup_managed_equalities_in_view(
     lookup_managed_active_equalities_in_view(context, view, &active, values).await
 }
 
-/// Resolves the request's Active equality generation for `identity`, when
-/// there is one, and returns the verified label rows outside its lane.
-async fn unindexed_label_rows_in_view(
+/// The Active equality lane of `identity` in `view`, when there is one: from
+/// the write transaction's catalog, the request's prepared catalog, or else
+/// the index record read from `view`.
+async fn active_equality_lane_in_view(
     context: &ExecutionContext<'_>,
     view: &impl LayoutView,
     identity: &crate::index_lifecycle::IndexIdentity,
-    label: crate::index_lifecycle::secondary::UnindexedLabel<'_>,
-    accept: impl Fn(Option<&DbPropertyValue>) -> bool,
-    within: Option<&roaring::RoaringTreemap>,
-) -> Result<bitmap::Bitmap> {
-    let loaded;
+) -> Result<Option<crate::index_lifecycle::secondary::EqualityLane>> {
     let handle = if let Some(active_write) = context.active_write_tx() {
-        active_write.index_context.active_handle(identity)
+        active_write.index_context.active_handle(identity).cloned()
     } else if let Some(catalog) = context.request_read_index_catalog() {
-        catalog.handle(identity)
+        catalog.handle(identity).cloned()
     } else {
         crate::index_lifecycle::secondary::record_equality_point_read();
-        loaded = crate::index_lifecycle::repository::load_index_record(
+        crate::index_lifecycle::repository::load_index_record(
             view.reads(),
             context.tenant_scope,
             identity,
@@ -940,16 +913,34 @@ async fn unindexed_label_rows_in_view(
                 context.tenant_scope,
                 &record,
             )
-        });
-        loaded.as_ref()
+        })
     };
+    Ok(
+        handle.map(|handle| crate::index_lifecycle::secondary::EqualityLane {
+            handle,
+            compatibility: view.compatibility(),
+        }),
+    )
+}
+
+/// Resolves the request's Active equality generation for `identity`, when
+/// there is one, and returns the verified label rows outside its lane.
+async fn unindexed_label_rows_in_view(
+    context: &ExecutionContext<'_>,
+    view: &impl LayoutView,
+    identity: &crate::index_lifecycle::IndexIdentity,
+    label: crate::index_lifecycle::secondary::UnindexedLabel<'_>,
+    accept: impl Fn(Option<&DbPropertyValue>) -> bool,
+    within: Option<&roaring::RoaringTreemap>,
+) -> Result<bitmap::Bitmap> {
+    let lane = active_equality_lane_in_view(context, view, identity).await?;
     let deadline = || context.check_execution_deadline();
     let extra = context.shared_index_reads.take(1);
     let candidates = crate::index_lifecycle::secondary::unindexed_label_rows(
         view.reads(),
         label,
         view.compatibility(),
-        handle,
+        lane.as_ref().map(|lane| &lane.handle),
         within,
         match extra.taken {
             0 => crate::index_lifecycle::secondary::LabelLaneReads::Sequential,

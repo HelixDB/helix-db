@@ -1,9 +1,11 @@
 //! Ordered range serving over one request read view.
 
 use std::collections::VecDeque;
+use std::num::NonZeroUsize;
 
 use helix_planner::ir::RangeScanIteration;
 
+use super::equality_lane::HeldRows;
 use super::*;
 
 /// Request-local cancellation and observation boundary. Never retains a DB.
@@ -17,6 +19,11 @@ pub(crate) trait ExactRangeScanProgress: Sync {
     fn retained_ids(&self, _count: usize) {}
     /// The request's memory budget, which admits what a scan buffers.
     fn budget(&self) -> Option<&query_resources::Budget> {
+        None
+    }
+    /// The request's extra concurrent reads. Without them a scan keeps one
+    /// read in flight.
+    fn shared_reads(&self) -> Option<&query_resources::shared_reads::SharedIndexReads> {
         None
     }
 }
@@ -139,11 +146,6 @@ impl DriverRows {
         }
     }
 
-    /// Yield no further entry.
-    fn end(&mut self) {
-        *self = Self::new(None);
-    }
-
     async fn next(
         &mut self,
         lane: Lane<'_>,
@@ -259,6 +261,136 @@ impl DriverRows {
     }
 }
 
+/// Entries of one reverse tie group [`OrderedEntries`] holds at once.
+pub(super) const HELD_TIES: usize = 1024;
+
+/// A range's index entries in result order: as its scan yields them forward,
+/// and in reverse one tie group at a time, each group by ascending owner. A
+/// group of more than [`HELD_TIES`] entries is not held but scanned again
+/// forward.
+struct OrderedEntries {
+    rows: DriverRows,
+    iteration: RangeScanIteration,
+    /// The rest of a held reverse tie group, last entry first.
+    pending: Vec<CheckedEntry>,
+    /// The rest of a reverse tie group too large to hold.
+    ties: Option<slatedb::DbIterator>,
+    /// The first entry of the next reverse tie group.
+    lookahead: Option<CheckedEntry>,
+}
+
+impl OrderedEntries {
+    fn new(rows: DriverRows, iteration: RangeScanIteration) -> Self {
+        Self {
+            rows,
+            iteration,
+            pending: Vec::new(),
+            ties: None,
+            lookahead: None,
+        }
+    }
+
+    /// Yield no further entry.
+    fn end(&mut self) {
+        *self = Self::new(DriverRows::new(None), self.iteration);
+    }
+
+    /// Deadlines are checked before each storage read, long runs of rows the
+    /// scan will not accept included.
+    async fn next(
+        &mut self,
+        reader: &(impl DbReadOps + Sync),
+        lane: Lane<'_>,
+        progress: &dyn ExactRangeScanProgress,
+    ) -> Result<Option<CheckedEntry>> {
+        progress.checkpoint()?;
+        if let Some(entry) = self.pending.pop() {
+            return Ok(Some(entry));
+        }
+        if let Some(ties) = &mut self.ties {
+            if let Some(row) = ties.next().await? {
+                return lane.checked_entry(row, progress).map(Some);
+            }
+            self.ties = None;
+            progress.checkpoint()?;
+        }
+        let first = match self.lookahead.take() {
+            Some(entry) => Some(entry),
+            None => self.rows.next(lane, progress).await?,
+        };
+        let Some(first) = first else {
+            return Ok(None);
+        };
+        if self.iteration == RangeScanIteration::Forward {
+            return Ok(Some(first));
+        }
+        self.pending.push(first);
+        let mut held = true;
+        loop {
+            progress.checkpoint()?;
+            let Some(entry) = self.rows.next(lane, progress).await? else {
+                break;
+            };
+            if self.pending[0].value != entry.value {
+                self.lookahead = Some(entry);
+                break;
+            }
+            if self.pending.len() == HELD_TIES {
+                self.pending.truncate(1);
+                held = false;
+            }
+            if held {
+                self.pending.push(entry);
+                progress.retained_ids(self.pending.len());
+            }
+        }
+        let last = self.pending.pop();
+        let Some(tie) = last.as_ref().filter(|_| !held) else {
+            return Ok(last);
+        };
+        progress.checkpoint()?;
+        progress.fallback_scan();
+        let mut ties = lane
+            .scan(
+                reader,
+                (
+                    Bound::Included(tie.value.entity_key_suffix(u64::MIN)),
+                    Bound::Included(tie.value.entity_key_suffix(u64::MAX)),
+                ),
+                slatedb::IterationOrder::Ascending,
+            )
+            .await?;
+        let Some(row) = ties.next().await? else {
+            return Err(corruption("a scanned tie group is empty when read again"));
+        };
+        self.ties = Some(ties);
+        lane.checked_entry(row, progress).map(Some)
+    }
+}
+
+/// What the record checks of one scan have learnt, kept as long as the scan.
+struct CheckState {
+    /// The rows each residual check is known not to admit, in their order.
+    held: Vec<HeldRows>,
+    /// Whether a residual equality is checked, so most records read may be
+    /// rejected.
+    beside_equality: bool,
+    /// Records read so far.
+    records: usize,
+}
+
+impl CheckState {
+    fn new(residual: &[ResidualCheck]) -> Self {
+        Self {
+            held: residual.iter().map(HeldRows::of).collect(),
+            beside_equality: residual
+                .iter()
+                .any(|residual| matches!(residual, ResidualCheck::Equality(_))),
+            records: 0,
+        }
+    }
+}
+
 /// All phases, including stale-entry recovery, share this exact read view.
 struct RangeScan<'a, R> {
     reader: &'a R,
@@ -268,6 +400,7 @@ struct RangeScan<'a, R> {
     lane: SecondaryEntryLane,
     query: Option<&'a SecondaryRangeQuery>,
     residual: &'a [ResidualCheck],
+    state: &'a mut CheckState,
     membership: Membership<'a>,
     progress: &'a dyn ExactRangeScanProgress,
 }
@@ -284,39 +417,108 @@ impl<R: DbReadOps + Sync> RangeScan<'_, R> {
         self.lane().checked_entry(row, self.progress)
     }
 
+    /// Whether the scan may accept `owner`, before its record is read.
     fn contains(&self, owner: IndexEntityId) -> bool {
-        match self.membership {
+        let member = match self.membership {
             Membership::Borrowed(bitmaps) => {
                 bitmaps.iter().all(|bitmap| bitmap.contains(owner.get()))
             }
             Membership::Owned(bitmaps) => bitmaps.iter().all(|bitmap| bitmap.contains(owner.get())),
-        }
+        };
+        member && !self.state.held.iter().any(|held| held.exclude(owner))
     }
 
-    async fn verify(&self, owner: IndexEntityId, value: &CanonicalRangeValue) -> Result<bool> {
+    /// The owners, in order, whose records pass every check, reading the
+    /// records of `entries` concurrently. Each equality that rejects a record
+    /// reads on in its lane; see [`HeldRows`].
+    async fn verify(
+        &mut self,
+        entries: &[(IndexEntityId, &CanonicalRangeValue)],
+    ) -> Result<Vec<u64>> {
         self.progress.checkpoint()?;
-        let matches = authoritative_range_matches(
-            self.reader,
-            self.handle.scope(),
-            self.definition,
-            owner,
-            self.direction,
-            value,
-            self.query,
-            self.residual,
-            self.progress,
-        )
+        let (reader, scope, progress) = (self.reader, self.handle.scope(), self.progress);
+        let (definition, direction, query, residual) =
+            (self.definition, self.direction, self.query, self.residual);
+        let checks = futures::future::try_join_all(entries.iter().map(|&(owner, value)| {
+            authoritative_range_matches(
+                reader, scope, definition, owner, direction, value, query, residual, progress,
+            )
+        }))
         .await?;
-        if !matches {
-            self.progress.stale_candidate();
+        self.state.records += entries.len();
+        let mut accepted = Vec::new();
+        for (&(owner, _), check) in entries.iter().zip(checks) {
+            let RecordCheck::Rejected { unequal } = check else {
+                accepted.push(owner.get());
+                continue;
+            };
+            progress.stale_candidate();
+            for position in unequal {
+                self.state.held[position]
+                    .pay_for_rejected_record(reader, progress)
+                    .await?;
+            }
         }
-        Ok(matches)
+        Ok(accepted)
+    }
+
+    /// The accepted owners among the next of `entries` whose records are read
+    /// together, or `None` once `entries` ends. The caller takes at most
+    /// `demand` more rows, or an unknown number.
+    ///
+    /// Beside an equality no index holds, most records may be rejected, so
+    /// records are read as many at a time as were read before, up to
+    /// [`PARALLEL_INDEX_READS`] and the request's free
+    /// [`SharedIndexReads`]. That is never more than `demand`, so a known
+    /// demand reads no record that one at a time would not, and an unknown one
+    /// at most twice as many. Other scans read one record at a time.
+    ///
+    /// [`PARALLEL_INDEX_READS`]: query_resources::shared_reads::PARALLEL_INDEX_READS
+    /// [`SharedIndexReads`]: query_resources::shared_reads::SharedIndexReads
+    async fn next_accepted(
+        &mut self,
+        entries: &mut OrderedEntries,
+        demand: Option<NonZeroUsize>,
+    ) -> Result<Option<Vec<u64>>> {
+        let wanted = if self.state.beside_equality {
+            (self.state.records + 1)
+                .min(demand.map_or(usize::MAX, NonZeroUsize::get))
+                .min(query_resources::shared_reads::PARALLEL_INDEX_READS.get())
+        } else {
+            1
+        };
+        let extra = self
+            .progress
+            .shared_reads()
+            .filter(|_| wanted > 1)
+            .map(|reads| reads.take(wanted - 1));
+        let width = 1 + extra.as_ref().map_or(0, |extra| extra.taken);
+        let mut batch = Vec::with_capacity(width);
+        while batch.len() < width {
+            let Some(entry) = entries
+                .next(self.reader, self.lane(), self.progress)
+                .await?
+            else {
+                break;
+            };
+            if self.contains(entry.owner) {
+                batch.push(entry);
+            }
+        }
+        if batch.is_empty() {
+            return Ok(None);
+        }
+        let batch = batch
+            .iter()
+            .map(|entry| (entry.owner, &entry.value))
+            .collect::<Vec<_>>();
+        self.verify(&batch).await.map(Some)
     }
 
     /// Resolve a whole tie group atomically. Never publish the provisional prefix
     /// before deciding whether discarded candidates require a forward rescan.
     async fn resolve_group(
-        &self,
+        &mut self,
         value: &CanonicalRangeValue,
         retained: &VecDeque<IndexEntityId>,
         discarded: bool,
@@ -324,7 +526,7 @@ impl<R: DbReadOps + Sync> RangeScan<'_, R> {
     ) -> Result<Vec<u64>> {
         let mut provisional = Vec::new();
         for owner in retained.iter().rev().copied() {
-            if self.verify(owner, value).await? {
+            if !self.verify(&[(owner, value)]).await?.is_empty() {
                 provisional.push(owner.get());
             } else if discarded {
                 // Drop all provisional state before recovery; this avoids duplicate
@@ -354,7 +556,12 @@ impl<R: DbReadOps + Sync> RangeScan<'_, R> {
                     if &entry.value != value {
                         return Err(corruption("secondary tie recovery escaped its exact value"));
                     }
-                    if self.contains(entry.owner) && self.verify(entry.owner, &entry.value).await? {
+                    if self.contains(entry.owner)
+                        && !self
+                            .verify(&[(entry.owner, &entry.value)])
+                            .await?
+                            .is_empty()
+                    {
                         provisional.push(entry.owner.get());
                         if provisional.len() == needed {
                             break;
@@ -369,7 +576,8 @@ impl<R: DbReadOps + Sync> RangeScan<'_, R> {
 }
 
 /// Serve an ordered range without changing its physical lane or persisted data.
-/// Reverse scans retain at most the remaining result count in each tie group.
+/// Reverse scans retain at most the remaining result count in each tie group,
+/// or, beside an equality, at most [`HELD_TIES`] entries of one.
 /// The count bounds accepted rows, never the number of scanned physical entries.
 /// A row is accepted only when it is in every `membership` set and every
 /// `residual` admits its authoritative record.
@@ -378,6 +586,15 @@ impl<R: DbReadOps + Sync> RangeScan<'_, R> {
 /// step with the driver until one ends (see [`DriverRows::race`]), so an
 /// unlimited scan reads the records of its smaller range. A limited scan
 /// stops at its limit, so callers race nothing then.
+///
+/// An equality residual [with a lane](ResidualEquality::skipping_rows_of) has
+/// that lane read on by [`LANE_ROWS_PER_REJECTED_RECORD`] rows for each record
+/// it rejects. Once the whole lane is read, rows it holds are skipped without
+/// reading their records. So however wide the range, the records read of rows
+/// the lane holds are at most its row count over that constant, plus one, and
+/// those read together with the last of them.
+///
+/// [`LANE_ROWS_PER_REJECTED_RECORD`]: super::equality_lane::LANE_ROWS_PER_REJECTED_RECORD
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn scan_active_range_generation_ordered(
     reader: &(impl DbReadOps + Sync),
@@ -445,7 +662,8 @@ pub(crate) async fn scan_active_range_generation_ordered(
         .copied()
         .chain(raced.as_deref())
         .collect::<Vec<_>>();
-    let scan = RangeScan {
+    let mut state = CheckState::new(residual);
+    let mut scan = RangeScan {
         reader,
         handle,
         definition,
@@ -453,29 +671,33 @@ pub(crate) async fn scan_active_range_generation_ordered(
         lane: lane.lane,
         query,
         residual,
+        state: &mut state,
         membership: Membership::Borrowed(&membership),
         progress,
     };
     let mut accepted = Vec::new();
+    let maximum = limit.unwrap_or(usize::MAX);
+    // Beside an equality, reverse ties are read a group at a time as well, so
+    // records of several groups are read together.
+    if iteration == RangeScanIteration::Forward || scan.state.beside_equality {
+        let mut entries = OrderedEntries::new(rows, iteration);
+        while let Some(demand) = NonZeroUsize::new(maximum - accepted.len()) {
+            let Some(owners) = scan.next_accepted(&mut entries, Some(demand)).await? else {
+                break;
+            };
+            accepted.extend(owners);
+        }
+        return Ok(accepted);
+    }
     let mut group_value = None;
     let mut retained = VecDeque::new();
     let mut discarded = false;
-    let maximum = limit.unwrap_or(usize::MAX);
     loop {
         // Check before each storage read, including long runs of non-members.
         progress.checkpoint()?;
         let Some(entry) = rows.next(lane, progress).await? else {
             break;
         };
-        if iteration == RangeScanIteration::Forward {
-            if scan.contains(entry.owner) && scan.verify(entry.owner, &entry.value).await? {
-                accepted.push(entry.owner.get());
-                if accepted.len() == maximum {
-                    break;
-                }
-            }
-            continue;
-        }
         match group_value.as_ref() {
             Some(value) if value != &entry.value => {
                 accepted.extend(
@@ -556,26 +778,25 @@ impl ExactRangeScanProgress for RangeScanCounters {
 /// Resumable ordered serving for consumers whose accepted-row demand is not
 /// known in advance (for example a filter). Reverse iteration prepares one tie
 /// group's identifiers to retain ascending entity-ID ties, then verifies only
-/// the owners actually requested. It never reopens a growing prefix scan.
+/// the owners actually requested, or a bounded number ahead of them beside an
+/// equality no index holds. It never reopens a growing prefix scan.
 pub(crate) struct OrderedRangeCursor {
     handle: ActiveIndexHandle,
     query: Option<SecondaryRangeQuery>,
-    iteration: RangeScanIteration,
-    rows: DriverRows,
+    entries: OrderedEntries,
     /// Whether the first [`Self::next`] still has to race a residual's index.
     race: bool,
-    pending: Vec<CheckedEntry>,
-    lookahead: Option<CheckedEntry>,
     membership: Vec<bitmap::Bitmap>,
     residual: Vec<ResidualCheck>,
+    state: CheckState,
+    /// Accepted rows of the last records read, not yet returned.
+    accepted: VecDeque<u64>,
 }
 
 impl OrderedRangeCursor {
     pub(crate) fn with_membership(mut self, membership: Vec<bitmap::Bitmap>) -> Self {
         if membership.iter().any(|bitmap| bitmap.is_empty()) {
-            self.rows.end();
-            self.pending.clear();
-            self.lookahead = None;
+            self.entries.end();
         }
         self.membership = membership;
         self
@@ -584,11 +805,13 @@ impl OrderedRangeCursor {
     /// Accept only rows every `residual` admits, checked on the record read
     /// that verifies each scanned entry. The first [`Self::next`] races the
     /// [raced](ResidualRange::raced) ranges, as
-    /// [`scan_active_range_generation_ordered`] does.
+    /// [`scan_active_range_generation_ordered`] does, and equalities with a
+    /// lane skip the rows it holds as they do there.
     pub(crate) fn with_residual(mut self, residual: Vec<ResidualCheck>) -> Self {
         self.race = residual.iter().any(
             |residual| matches!(residual, ResidualCheck::Range(range) if range.index.is_some()),
         );
+        self.state = CheckState::new(&residual);
         self.residual = residual;
         self
     }
@@ -644,21 +867,28 @@ impl OrderedRangeCursor {
         Ok(Self {
             handle,
             query,
-            iteration,
-            rows: DriverRows::new(rows),
+            entries: OrderedEntries::new(DriverRows::new(rows), iteration),
             race: false,
-            pending: Vec::new(),
-            lookahead: None,
             membership: Vec::new(),
             residual: Vec::new(),
+            state: CheckState::new(&[]),
+            accepted: VecDeque::new(),
         })
     }
 
+    /// The next accepted row, for a consumer that takes at most `demand` more
+    /// rows, this one included, or an unknown number. A known demand is never
+    /// read past; for an unknown one, a scan with an equality check may have
+    /// read ahead.
     pub(crate) async fn next(
         &mut self,
         reader: &(impl DbReadOps + Sync),
+        demand: Option<NonZeroUsize>,
         progress: &dyn ExactRangeScanProgress,
     ) -> Result<Option<u64>> {
+        if let Some(owner) = self.accepted.pop_front() {
+            return Ok(Some(owner));
+        }
         let definition = self
             .handle
             .secondary_definition()
@@ -671,11 +901,12 @@ impl OrderedRangeCursor {
             // The set of the raced index that ended first is one more
             // membership; an empty one ends the scan.
             let raced = self
+                .entries
                 .rows
                 .race(reader, lane, &self.residual, progress)
                 .await?;
             if raced.as_ref().is_some_and(|raced| raced.is_empty()) {
-                self.rows.end();
+                self.entries.end();
             }
             self.membership.extend(raced);
         }
@@ -683,7 +914,7 @@ impl OrderedRangeCursor {
             RangeIndexDirection::Asc => StorageRangeIndexDirection::Asc,
             RangeIndexDirection::Desc => StorageRangeIndexDirection::Desc,
         };
-        let scan = RangeScan {
+        let mut scan = RangeScan {
             reader,
             handle: &self.handle,
             definition,
@@ -691,45 +922,16 @@ impl OrderedRangeCursor {
             lane: lane.lane,
             query: self.query.as_ref(),
             residual: &self.residual,
+            state: &mut self.state,
             membership: Membership::Owned(&self.membership),
             progress,
         };
-        loop {
-            progress.checkpoint()?;
-            if let Some(entry) = self.pending.pop() {
-                if scan.contains(entry.owner) && scan.verify(entry.owner, &entry.value).await? {
-                    return Ok(Some(entry.owner.get()));
-                }
-                continue;
-            }
-            let first = match self.lookahead.take() {
-                Some(entry) => entry,
-                None => {
-                    let Some(entry) = self.rows.next(lane, progress).await? else {
-                        return Ok(None);
-                    };
-                    entry
-                }
-            };
-            if self.iteration == RangeScanIteration::Forward {
-                if scan.contains(first.owner) && scan.verify(first.owner, &first.value).await? {
-                    return Ok(Some(first.owner.get()));
-                }
-                continue;
-            }
-            self.pending.push(first);
-            loop {
-                progress.checkpoint()?;
-                let Some(entry) = self.rows.next(lane, progress).await? else {
-                    break;
-                };
-                if self.pending[0].value != entry.value {
-                    self.lookahead = Some(entry);
-                    break;
-                }
-                self.pending.push(entry);
-                progress.retained_ids(self.pending.len());
+        while let Some(owners) = scan.next_accepted(&mut self.entries, demand).await? {
+            self.accepted.extend(owners);
+            if let Some(owner) = self.accepted.pop_front() {
+                return Ok(Some(owner));
             }
         }
+        Ok(None)
     }
 }

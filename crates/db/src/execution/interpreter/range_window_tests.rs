@@ -1139,24 +1139,27 @@ async fn equalities_no_index_holds_beside_a_range_read_only_the_range() {
         let unbound = db.planner_context(context::ParamBindings::default());
         let runtime = || Predicate::eq_param("tenant", "t");
         let narrow = || Predicate::gte("age", from);
-        // The records each query reads: all 20 the range keeps, or, under a
-        // limit, those up to the first null (the range's first row) or the
-        // second (ten rows on). The index rejects a mixed array on write, so
-        // no row holds one and nothing is read.
+        // The records each query reads: the first null (the range's first
+        // row), then two rows with a tenant, read together. Those pay for the
+        // whole of the two-value tenant index, which rules out every other row
+        // with a tenant, and the second null is read last. Under a limit of
+        // two, rows are read one at a time, so one row with a tenant is read.
+        // The index rejects a mixed array on write, so no row holds one and
+        // nothing is read.
         for (name, predicates, value, expected, [counted, first_counted, rows, first_rows]) in [
             (
                 "null",
                 vec![runtime(), narrow()],
                 PropertyValue::Null,
                 &missing,
-                [20, 1, 20, 11],
+                [4, 1, 4, 3],
             ),
             (
                 "null beside a wide range",
                 vec![runtime(), narrow(), Predicate::gte("score", 0_i64)],
                 PropertyValue::Null,
                 &missing,
-                [20, 1, 20, 11],
+                [4, 1, 4, 3],
             ),
             (
                 "mixed",
@@ -1256,7 +1259,8 @@ async fn indexed_equalities_beside_a_wide_range_read_only_the_rows_they_count() 
 /// A reverse scan beside a null runtime equality returns the rows a per-row
 /// filter keeps, `age` descending and ties by ascending ID, at limits below,
 /// at and across tie groups. Checked on records, the equality rejects tied
-/// rows a reverse scan kept, so tie groups are recovered.
+/// rows, so a whole tie group is held rather than the last few a limit needs,
+/// and none is scanned again.
 #[tokio::test]
 async fn reverse_limits_beside_an_unindexed_equality_keep_tied_rows_in_id_order() {
     let db = test_support::open_db_with_config(
@@ -1295,7 +1299,6 @@ async fn reverse_limits_beside_an_unindexed_equality_keep_tied_rows_in_id_order(
         )
         .order_by("age", helix_ast::traversal::Order::Desc)
     };
-    let mut rescans = 0;
     for limit in [1, 2, 3, 4, 5, 8, 20] {
         assert_eq!(
             drivers(&db, users().limit(limit).id()),
@@ -1311,7 +1314,7 @@ async fn reverse_limits_beside_an_unindexed_equality_keep_tied_rows_in_id_order(
                 expected.iter().copied().take(limit).collect::<Vec<_>>(),
                 "{case}"
             );
-            rescans += reads.fallbacks;
+            assert_eq!(reads.fallbacks, 0, "{case}");
             let (counted, ..) =
                 run_bound(&db, planned, bindings.clone(), users().limit(limit).count()).await;
             assert_eq!(
@@ -1321,15 +1324,15 @@ async fn reverse_limits_beside_an_unindexed_equality_keep_tied_rows_in_id_order(
             );
         }
     }
-    assert!(rescans > 0, "some limit recovers a tie group");
     db.close().await.unwrap();
 }
 
 /// The edge counterpart of
 /// [`equalities_no_index_holds_beside_a_range_read_only_the_range`]: a null
-/// edge equality beside an edge range is checked on the records of the 20
-/// edges the range keeps, and reads no other edge of the label. A value the
-/// edge index cannot encode reads nothing.
+/// edge equality beside an edge range is checked on the records of the two edges
+/// without a kind and of the two whose rejection pays for reading the edge
+/// index, and reads no other edge of the label. A value the edge index cannot
+/// encode reads nothing.
 #[tokio::test]
 async fn edge_equalities_no_index_holds_beside_a_range_read_only_the_range() {
     let param = ir::NonEmptyString::new("k").unwrap();
@@ -1375,7 +1378,7 @@ async fn edge_equalities_no_index_holds_beside_a_range_read_only_the_range() {
             )
         };
         for (value, expected, records) in [
-            (PropertyValue::Null, &missing, 20),
+            (PropertyValue::Null, &missing, 4),
             (
                 PropertyValue::Array(vec!["a".into(), 1_i64.into()]),
                 &Vec::new(),
