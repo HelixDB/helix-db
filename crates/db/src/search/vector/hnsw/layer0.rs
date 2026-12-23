@@ -5,7 +5,8 @@
 //! faster than the same keys one by one, so each step expands up to
 //! [`EXPANDED_PER_STEP`] candidates and makes at most three batch reads:
 //! their neighbor lists, the neighbors' SimHashes, and the neighbors'
-//! vectors.
+//! vectors. A [`FittedCut`] may leave neighbors unread; without one the
+//! search reads every neighbor it is named.
 //!
 //! The search reads one stable view and draws no randomness: the same graph,
 //! query and beam give the same results whether SimHashes come from storage
@@ -28,6 +29,7 @@ use crate::search::vector::simhash::SimHash;
 use crate::search::vector::storage::{CanonicalVectorRowKey, VectorRows};
 use crate::search::vector::SearchResult;
 
+use super::cut::{FittedCut, Naming};
 use super::index::VectorIndex;
 use super::model::Candidate;
 
@@ -49,6 +51,9 @@ pub(crate) struct SearchStats {
     pub expansions: usize,
     /// Entries of every neighbor list read, repeats included.
     pub neighbors_examined: usize,
+    /// Times a cut left a neighbor unread. A neighbor named again is judged
+    /// again.
+    pub skipped: usize,
     /// SimHash rows read.
     pub simhash_reads: usize,
     /// Vector rows read.
@@ -139,10 +144,12 @@ impl<D: Distance> VectorIndex<D> {
         query: &Item<'_, D>,
         start: Candidate,
         ef: usize,
+        mut cut: Option<FittedCut<D>>,
         stats: &mut SearchStats,
     ) -> Result<Vec<SearchResult>, HelixDbError> {
         let rows = VectorRows::new(read, self.row_keyspace());
-        // Nodes whose vector was asked for.
+        // Nodes whose vector was asked for. A skipped neighbor is not one, so
+        // a later list may still bring it in on a better prediction.
         let mut visited = HashSet::from([start.node_id]);
         let mut hashes: HashMap<NodeId, Option<SimHash>> = HashMap::new();
         let mut candidates = BinaryHeap::from([Reverse(start)]);
@@ -151,7 +158,9 @@ impl<D: Distance> VectorIndex<D> {
         // Cleared and refilled by every step.
         let mut expanding: Vec<Candidate> = Vec::with_capacity(EXPANDED_PER_STEP);
         let mut nodes: Vec<NodeId> = Vec::new();
-        let mut reading: Vec<(CanonicalVectorRowKey, NodeId)> = Vec::new();
+        let mut named: HashSet<NodeId> = HashSet::new();
+        let mut frontier: Vec<(NodeId, Candidate)> = Vec::new();
+        let mut reading: Vec<(CanonicalVectorRowKey, NodeId, Naming)> = Vec::new();
         let mut keys: Vec<CanonicalVectorRowKey> = Vec::new();
         loop {
             let worst = beam.peek().expect("the beam holds the start").score();
@@ -174,44 +183,80 @@ impl<D: Distance> VectorIndex<D> {
             nodes.extend(expanding.iter().map(|candidate| candidate.node_id));
             let lists = rows.layer0_neighbor_rows(&nodes).await?;
 
-            nodes.clear();
-            for list in lists {
+            // Expansions are nearest first, so a neighbor several of them
+            // name is judged by the nearest.
+            named.clear();
+            frontier.clear();
+            for (from, list) in expanding.iter().zip(lists) {
                 let list = list.unwrap_or_default();
                 stats.neighbors_examined += list.len();
-                nodes.extend(list.into_iter().filter(|node| visited.insert(*node)));
+                frontier.extend(
+                    list.into_iter()
+                        .filter(|node| !visited.contains(node) && named.insert(*node))
+                        .map(|node| (node, *from)),
+                );
             }
-            if nodes.is_empty() {
+            if frontier.is_empty() {
                 continue;
             }
 
-            // Every vector key derives from its node's hash.
+            // Every vector key derives from its node's hash, so a search
+            // without a cut needs these hashes too.
+            nodes.extend(frontier.iter().map(|(node, _)| *node));
             let context = "reading layer-0 neighbors";
             let reads = self
                 .fill_simhash_cache_for_nodes_counted(read, &nodes, &mut hashes, context)
                 .await?;
             stats.simhash_reads += reads.reads;
             stats.batch_reads += reads.multi_get_calls;
+            let hash_of = |node: NodeId| {
+                hashes
+                    .get(&node)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| self.missing_simhash_error(node, context))
+            };
+
+            let rule = if full {
+                cut.as_ref().and_then(|cut| cut.rule(worst))
+            } else {
+                None
+            };
             reading.clear();
-            for &node in &nodes {
-                let Some(hash) = hashes.get(&node).copied().flatten() else {
-                    return Err(self.missing_simhash_error(node, context));
+            for &(node, from) in &frontier {
+                let naming = Naming {
+                    hash: hash_of(node)?,
+                    from_hash: hash_of(from.node_id)?,
+                    from_score: from.score(),
                 };
-                reading.push((self.canonical_vector_key_from_simhash(node, hash), node));
+                if rule.as_ref().is_some_and(|rule| rule.skips(&naming)) {
+                    stats.skipped += 1;
+                    continue;
+                }
+                visited.insert(node);
+                let key = self.canonical_vector_key_from_simhash(node, naming.hash);
+                reading.push((key, node, naming));
+            }
+            if reading.is_empty() {
+                continue;
             }
             reading.sort_unstable_by(|left, right| left.0.physical_order(&right.0));
             keys.clear();
-            keys.extend(reading.iter().map(|(key, _)| key.clone()));
+            keys.extend(reading.iter().map(|(key, ..)| key.clone()));
             stats.vector_reads += keys.len();
             stats.batch_reads += 1;
             let vectors = rows.canonical_vector_rows(&keys).await?;
 
-            for ((_, node), bytes) in reading.iter().zip(vectors) {
+            for ((_, node, naming), bytes) in reading.iter().zip(vectors) {
                 let Some(bytes) = bytes else {
                     continue;
                 };
                 let item = decode_item_borrowed::<D>(&bytes, self.dimension())?;
                 let candidate = Candidate::try_new(*node, D::distance(query, &item))?;
                 stats.distance_computations += 1;
+                if let Some(cut) = &mut cut {
+                    cut.observe(naming, candidate.score());
+                }
                 if beam.len() < ef || beam.peek().is_some_and(|worst| candidate < *worst) {
                     candidates.push(Reverse(candidate));
                     beam.push(candidate);

@@ -414,6 +414,109 @@ async fn serial_build_keeps_recall_under_a_narrow_beam() {
     );
 }
 
+/// Vectors stored by, and components of, the cosine search recall gate.
+const COSINE_GATE_NODES: usize = 2_000;
+const COSINE_GATE_DIMENSION: usize = 32;
+
+/// Mean recall@10 of 200 cosine searches with a beam of `ef` over a one-thread
+/// build, against an exact scan.
+///
+/// Vectors are uniform noise times `spread`, around one of 20 centers when
+/// `clustered` and around zero otherwise. The build and the search are
+/// deterministic, so the result repeats.
+async fn cosine_recall(clustered: bool, spread: f32, ef: usize) -> f64 {
+    let mut rng = StdRng::seed_from_u64(11);
+    let mut uniform = |count: usize| -> Vec<Vec<f32>> {
+        (0..count)
+            .map(|_| {
+                (0..COSINE_GATE_DIMENSION)
+                    .map(|_| rng.random_range(-1.0_f32..1.0))
+                    .collect()
+            })
+            .collect()
+    };
+    let centers = match clustered {
+        true => uniform(20),
+        false => vec![vec![0.0; COSINE_GATE_DIMENSION]],
+    };
+    let mut stored = uniform(COSINE_GATE_NODES + 200)
+        .into_iter()
+        .enumerate()
+        .map(|(point, noise)| {
+            centers[point % centers.len()]
+                .iter()
+                .zip(noise)
+                .map(|(center, noise)| center + spread * noise)
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let queries = stored.split_off(COSINE_GATE_NODES);
+
+    let config = config(COSINE_GATE_DIMENSION, 8);
+    let mut layers = StdRng::seed_from_u64(5);
+    let source = stored
+        .into_iter()
+        .zip(1..)
+        .map(|(vector, node)| (node, vector, vector::select_layer(config.ml, &mut layers)))
+        .collect::<Vec<_>>();
+    let index = index::<Cosine>(COSINE_GATE_DIMENSION);
+    let config = VectorIndexConfig {
+        index_name: index.name().to_string(),
+        ..config
+    };
+    let db = test_support::test_inner_db("cosine-recall-gate").await;
+    let graph = built::<Cosine>(&source, &config, ONE_THREAD);
+    store(&db, &index, &graph, &source, &config).await;
+    let searchable = test_support::TestVectorIndex::<Cosine>::new(test_support::configured_like::<
+        Cosine,
+    >(
+        ValidatedVectorGenerationHandle::create_current::<Cosine>(identity(COSINE_GATE_DIMENSION))
+            .unwrap(),
+        &config,
+    ));
+    let params = SearchParams::new(10).unwrap().with_ef(ef).unwrap();
+    let mut found = 0;
+    for query in &queries {
+        let mut ranked = source
+            .iter()
+            .map(|(node, vector, _)| {
+                let metric = vector::VectorDistanceMetric::Cosine;
+                (exact_distance(metric, query, vector), *node)
+            })
+            .collect::<Vec<_>>();
+        ranked.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)));
+        let results = searchable
+            .search(db.as_ref(), query, &params)
+            .await
+            .unwrap();
+        found += ranked[..10]
+            .iter()
+            .filter(|(_, node)| results.iter().any(|result| result.entity_id() == *node))
+            .count();
+    }
+    found as f64 / (queries.len() * 10) as f64
+}
+
+/// The PR-sized search-quality gate: what a cosine search leaves unread does
+/// not cost it the answer, in clustered data and in data without structure,
+/// where every neighbor looks alike.
+///
+/// Beams are narrow because a default one reads most of an index this size.
+/// Measured on 2026-12-23: 0.970 clustered and 0.880 without structure. A
+/// search that dropped neighbors at random before looking at their hashes
+/// reached 0.885 and 0.526.
+#[tokio::test(flavor = "multi_thread")]
+async fn cosine_search_keeps_recall_on_easy_and_hard_data() {
+    let (clustered, hard) = tokio::join!(
+        tokio::spawn(cosine_recall(true, 0.8, 10)),
+        tokio::spawn(cosine_recall(false, 1.0, 20)),
+    );
+    let (clustered, hard) = (clustered.unwrap(), hard.unwrap());
+    eprintln!("cosine_recall_gate clustered={clustered} hard={hard}");
+    assert!(clustered >= 0.95, "clustered recall@10 {clustered}");
+    assert!(hard >= 0.86, "recall@10 without structure {hard}");
+}
+
 proptest! {
     /// The ordinal selection keeps exactly the nodes the serial selection keeps.
     #[test]

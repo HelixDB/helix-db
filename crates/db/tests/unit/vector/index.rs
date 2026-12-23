@@ -1954,7 +1954,9 @@ async fn test_phase0_public_result_and_io_baseline() {
             steps: 2,
             expansions: 4,
             neighbors_examined: 12,
-            simhash_reads: 4,
+            skipped: 0,
+            // The entry's, then the entry's again beside its neighbors'.
+            simhash_reads: 5,
             vector_reads: 4,
             batch_reads: 5,
             distance_computations: 4,

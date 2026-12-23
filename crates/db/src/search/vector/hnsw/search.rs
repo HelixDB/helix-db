@@ -13,6 +13,7 @@ use slatedb::DbReadOps;
 use crate::encoding::NodeId;
 use crate::error::HelixDbError;
 
+use super::cut::FittedCut;
 use super::index::VectorIndex;
 use super::layer0::SearchStats;
 use super::model::Candidate;
@@ -258,8 +259,14 @@ where
             .await?;
         let mut results = match start {
             Some(start) => {
+                let values = query_vector.values();
+                let cut = FittedCut::for_query(
+                    || Ok(index.simhash_cache(values.len())?.simhasher()),
+                    values,
+                    start.score(),
+                )?;
                 index
-                    .search_layer0(self.read, &item, start, params.ef(), &mut stats)
+                    .search_layer0(self.read, &item, start, params.ef(), cut, &mut stats)
                     .await?
             }
             None => Vec::new(),

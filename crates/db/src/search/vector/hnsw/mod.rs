@@ -1,6 +1,7 @@
 //! HNSW graph construction, mutation, and search algorithms.
 
 pub(super) mod bulk;
+pub(super) mod cut;
 pub(super) mod index;
 pub(super) mod layer0;
 pub(super) mod model;

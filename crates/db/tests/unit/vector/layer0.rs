@@ -2,6 +2,7 @@
 //! how it treats missing and malformed rows, and what it returns for every
 //! metric.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use slatedb::{Db, IsolationLevel};
@@ -12,16 +13,18 @@ use crate::encoding::v2::keys::indexes::vector::{
 };
 use crate::encoding::v2::values::indexes::vector::entry_candidate::encode_entry_candidate_layer;
 use crate::encoding::v2::values::indexes::vector::simhash::encode_simhash;
+use crate::search::vector::cache::store::{VectorMemoryPendingDirtyRows, VectorMemoryStoreBuilder};
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
 use crate::search::vector::seam::VectorSeam;
 use crate::search::vector::storage::VectorWriteRows;
 use crate::search::vector::test_support;
 use crate::search::vector::test_support::read_fault::{FaultingRead, ReadFault};
 use crate::search::vector::{
-    encode_item, MeasuredVectorTransaction, SearchParams, VectorIndexConfig,
+    encode_item, MeasuredVectorTransaction, SearchParams, VectorDistanceMetric, VectorIndexConfig,
 };
 
-/// Runs the layer-0 pass of a search that descended to `entry`.
+/// Runs the layer-0 pass of a search that descended to `entry`, with the
+/// cut a query of this metric has.
 async fn layer0<D: Distance>(
     index: &VectorIndex<D>,
     read: &(impl DbReadOps + Send + Sync),
@@ -34,8 +37,13 @@ async fn layer0<D: Distance>(
     let Some(start) = index.layer0_start(read, &query, entry, &mut stats).await? else {
         return Ok((Vec::new(), stats));
     };
+    let cut = FittedCut::for_query(
+        || Ok(index.simhash_cache(query.vector.len())?.simhasher()),
+        &query.vector,
+        start.score(),
+    )?;
     let results = index
-        .search_layer0(read, &query, start, ef, &mut stats)
+        .search_layer0(read, &query, start, ef, cut, &mut stats)
         .await?;
     Ok((results, stats))
 }
@@ -115,7 +123,9 @@ async fn steps_expand_eight_candidates_and_stop_at_a_full_beam() {
             steps: 3,
             expansions: 1 + 8 + 1,
             neighbors_examined: 20 + 8 * 3 + 2,
-            simhash_reads: 1 + 20 + 9,
+            skipped: 0,
+            // The entry's is read again beside its neighbors'.
+            simhash_reads: 1 + 21 + 9,
             vector_reads: 1 + 20 + 9,
             batch_reads: 1 + 3 + 3 + 1,
             distance_computations: 1 + 20 + 9,
@@ -367,6 +377,7 @@ async fn counters_match_the_keys_read() {
             .unwrap()
             .entry_point
             .unwrap();
+        let mut skipped = 0;
         for query in fixture_queries() {
             let seam = VectorSeam::armed();
             let measured = MeasuredVectorTransaction::with_hooks(&txn, seam.clone());
@@ -379,11 +390,134 @@ async fn counters_match_the_keys_read() {
             );
             assert_eq!(stats.distance_computations, stats.vector_reads, "{name}");
             assert!(stats.batch_reads <= 1 + 3 * stats.steps, "{name}");
+            // The cut waits for a full beam and enough samples.
+            assert!(stats.skipped == 0 || stats.vector_reads > 32, "{name}");
+            skipped += stats.skipped;
         }
+        assert_eq!(
+            skipped > 0,
+            D::SEMANTICS.metric() == VectorDistanceMetric::Cosine,
+            "{name}"
+        );
     }
     check::<Cosine>("layer0-counters-cosine").await;
     check::<Euclidean>("layer0-counters-euclidean").await;
     check::<Manhattan>("layer0-counters-manhattan").await;
+}
+
+/// The same query over the same graph gives the same results and makes the
+/// same judgments whether SimHashes come from storage, from the resident
+/// cache, or from a cache that lost half of them.
+#[tokio::test]
+async fn storage_and_resident_hashes_agree() {
+    async fn check<D: Distance>(name: &str) {
+        let db = test_support::memory_db(name).await;
+        let index = fixture_index::<D>(&db, &format!("{name}-index")).await;
+        let entry = index
+            .get_metadata(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .entry_point
+            .unwrap();
+        for (kept, every) in [("all", 1), ("half", 2)] {
+            let mut store =
+                VectorMemoryStoreBuilder::new(index.row_keyspace().scope(), index.id(), 1);
+            for node in (1..=FIXTURE_NODES).filter(|node| node % every == 0) {
+                let hash = index
+                    .simhash_cache(FIXTURE_DIMENSION)
+                    .unwrap()
+                    .simhasher()
+                    .hash_from_slice(&fixture_vector(node))
+                    .unwrap();
+                store.insert_simhash(node, hash);
+            }
+            let resident = test_support::index::<D>(index.name(), FIXTURE_DIMENSION)
+                .with_managed_read_cache(
+                    Arc::new(store.build()),
+                    Arc::new(VectorMemoryPendingDirtyRows::default()),
+                )
+                .unwrap();
+            for query in fixture_queries() {
+                for ef in [1, 10, 100, 1_000] {
+                    let (from_storage, storage) =
+                        layer0(&index, &db, &query, entry, ef).await.unwrap();
+                    let (from_memory, memory) =
+                        layer0(&resident, &db, &query, entry, ef).await.unwrap();
+                    let scored = |results: &[SearchResult]| {
+                        results
+                            .iter()
+                            .map(|result| (result.entity_id(), result.score()))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(scored(&from_storage), scored(&from_memory), "{name} {kept}");
+                    assert!(
+                        memory.simhash_reads < storage.simhash_reads,
+                        "{name} {kept}"
+                    );
+                    assert_eq!(
+                        SearchStats {
+                            simhash_reads: 0,
+                            batch_reads: 0,
+                            ..memory
+                        },
+                        SearchStats {
+                            simhash_reads: 0,
+                            batch_reads: 0,
+                            ..storage
+                        },
+                        "{name} {kept}"
+                    );
+                }
+            }
+        }
+    }
+    check::<Cosine>("layer0-readers-cosine").await;
+    check::<Euclidean>("layer0-readers-euclidean").await;
+    check::<Manhattan>("layer0-readers-manhattan").await;
+}
+
+/// A cut saves reads but not at the price of results: against a search that
+/// reads every neighbor, it keeps nearly all of the same nearest nodes, and
+/// under a beam nothing fills it skips nothing.
+#[tokio::test]
+async fn the_cut_saves_reads_and_keeps_results() {
+    let db = test_support::memory_db("layer0-cut").await;
+    let index = fixture_index::<Cosine>(&db, "layer0-cut-index").await;
+    let (mut kept, mut wanted, mut cut_reads, mut all_reads) = (0, 0, 0, 0);
+    for query in (0..60).map(|query| fixture_vector(20_000 + query)) {
+        let item = Item::<Cosine>::new(query.clone());
+        let mut everything = SearchStats::default();
+        let start = index
+            .layer0_start(&db, &item, 1, &mut everything)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = index
+            .search_layer0(&db, &item, start, 40, None, &mut everything)
+            .await
+            .unwrap();
+        assert_eq!(everything.skipped, 0);
+        let (results, stats) = layer0(&index, &db, &query, 1, 40).await.unwrap();
+        let expected = ids(&expected)[..10].to_vec();
+        kept += ids(&results)[..10]
+            .iter()
+            .filter(|node| expected.contains(node))
+            .count();
+        wanted += 10;
+        cut_reads += stats.vector_reads;
+        all_reads += everything.vector_reads;
+
+        let (all, stats) = layer0(&index, &db, &query, 1, 1_000).await.unwrap();
+        assert_eq!(all.len() as u64, FIXTURE_NODES);
+        assert_eq!(stats.skipped, 0);
+    }
+    eprintln!("cut kept={kept}/{wanted} reads={cut_reads}/{all_reads}");
+    assert!(kept * 100 >= wanted * 97, "kept {kept} of {wanted}");
+    assert!(
+        cut_reads * 100 <= all_reads * 90,
+        "{cut_reads} of {all_reads} reads"
+    );
 }
 
 /// A search inside a write transaction sees what it staged; one on another
@@ -443,6 +577,18 @@ async fn a_dropped_search_leaves_its_view_usable() {
         ids(&index.search(&txn, &query, &params).await.unwrap()),
         ids(&expected)
     );
+}
+
+/// A neighbor whose score is no number fails the search instead of taking a
+/// place in the beam.
+#[tokio::test]
+async fn a_score_that_overflows_fails_the_search() {
+    let (db, index) = line_index(
+        "layer0-overflow",
+        &[(1, 1.0, vec![2]), (2, f32::MAX, Vec::new())],
+    )
+    .await;
+    assert!(layer0(&index, &db, &[0.0], 1, 10).await.is_err());
 }
 
 /// The node and hash key of `node`'s stored vector.
@@ -511,6 +657,11 @@ async fn a_stale_entry_point_is_replaced_or_the_search_is_empty() {
             .collect::<Vec<_>>()
     );
     assert!(stats.vector_reads > stats.distance_computations);
+    let faulting = FaultingRead::new(&measured, ReadFault::Scan);
+    assert!(
+        layer0(&index, &faulting, &query, entry, 10).await.is_err(),
+        "a failed look for another entry is not an empty index"
+    );
     txn.rollback();
 
     let empty = test_support::index::<Cosine>("layer0-no-entry-index", FIXTURE_DIMENSION);
