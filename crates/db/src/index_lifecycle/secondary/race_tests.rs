@@ -3,6 +3,7 @@
 //! Values are padded so that a few hundred rows outgrow the buffer. Both
 //! serving paths must return what checking every row would, in index order,
 //! whether or not the driver's scan was opened again part way.
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use helix_planner::ir::RangeScanIteration::{self, Forward, Reverse};
@@ -27,6 +28,24 @@ struct Row {
 impl Row {
     fn name(self) -> PropertyValue {
         PropertyValue::String(format!("{:04}{}", self.tie, "x".repeat(self.width)))
+    }
+}
+
+/// A query for the elements whose `tie` is in `ties` and whose `age` is in
+/// every range of `ages`, each of which is raced.
+#[derive(Debug, Clone)]
+struct Wanted {
+    ties: RangeInclusive<u16>,
+    ages: Vec<RangeInclusive<i64>>,
+}
+
+impl Wanted {
+    /// Every `tie`, raced against the ages of at most `age`.
+    fn aged_up_to(age: i64) -> Self {
+        Self {
+            ties: 0..=9_999,
+            ages: vec![i64::MIN..=age],
+        }
     }
 }
 
@@ -65,7 +84,10 @@ impl Elements {
         for (key, value) in rows.iter().flat_map(|&row| elements.stored(row)) {
             batch.put(key, value);
         }
-        elements.db.write(batch).await.unwrap();
+        // The database rejects an empty batch.
+        if !rows.is_empty() {
+            elements.db.write(batch).await.unwrap();
+        }
         elements
     }
 
@@ -118,18 +140,20 @@ impl Elements {
         ]
     }
 
-    /// The rows of at least `tie` whose age is at most `age`, checked one by
-    /// one, in the order `iteration` serves them.
+    /// The `wanted` rows, checked one by one, in the order `iteration` serves
+    /// them.
     fn filtered(
         &self,
         rows: impl IntoIterator<Item = Row>,
-        tie: u16,
-        age: i64,
+        wanted: &Wanted,
         iteration: RangeScanIteration,
     ) -> Vec<u64> {
         let mut rows = rows
             .into_iter()
-            .filter(|row| row.tie >= tie && row.age <= age)
+            .filter(|row| {
+                wanted.ties.contains(&row.tie)
+                    && wanted.ages.iter().all(|ages| ages.contains(&row.age))
+            })
             .collect::<Vec<_>>();
         let ascending = (storage_direction(&self.name) == StorageRangeIndexDirection::Asc)
             == (iteration == Forward);
@@ -140,21 +164,23 @@ impl Elements {
         rows.iter().map(|row| row.id).collect()
     }
 
-    /// What `path` serves for driver values of at least `tie` raced against
-    /// ages of at most `age`.
+    /// What `path` serves for the `wanted` rows.
     #[allow(clippy::too_many_arguments)]
     async fn serve(
         &self,
         reader: &(impl DbReadOps + Sync),
         path: Path,
         iteration: RangeScanIteration,
-        (tie, age): (u16, i64),
+        wanted: &Wanted,
         limit: Option<usize>,
         progress: &Observed,
     ) -> Result<Vec<u64>> {
-        let query = SecondaryRangeQuery::Lower {
-            value: PropertyValue::String(format!("{tie:04}")),
-            inclusive: true,
+        let query = SecondaryRangeQuery::Between {
+            lower: PropertyValue::String(format!("{:04}", wanted.ties.start())),
+            lower_inclusive: true,
+            // After every padded value of the last tie.
+            upper: PropertyValue::String(format!("{:04}y", wanted.ties.end())),
+            upper_inclusive: false,
         };
         match path {
             Path::Scan => {
@@ -165,7 +191,7 @@ impl Elements {
                     iteration,
                     limit,
                     &[],
-                    &self.raced(age),
+                    &self.raced(&wanted.ages),
                     progress,
                 )
                 .await
@@ -174,7 +200,7 @@ impl Elements {
                 let mut cursor =
                     OrderedRangeCursor::open(reader, self.name.clone(), Some(query), iteration)
                         .await?
-                        .with_residual(self.raced(age));
+                        .with_residual(self.raced(&wanted.ages));
                 let mut served = Vec::new();
                 while served.len() < limit.unwrap_or(usize::MAX) {
                     let Some(id) = cursor.next(reader, progress).await? else {
@@ -187,19 +213,25 @@ impl Elements {
         }
     }
 
-    fn raced(&self, age: i64) -> Vec<ResidualRange> {
-        vec![ResidualRange::new(
-            "age".to_string(),
-            storage_direction(&self.age),
-            Some(SecondaryRangeQuery::Upper {
-                value: PropertyValue::I64(age),
-                inclusive: true,
-            }),
-        )
-        .unwrap()
-        .expect("servable residual")
-        .raced(self.age.clone())
-        .unwrap()]
+    fn raced(&self, ages: &[RangeInclusive<i64>]) -> Vec<ResidualRange> {
+        ages.iter()
+            .map(|ages| {
+                ResidualRange::new(
+                    "age".to_string(),
+                    storage_direction(&self.age),
+                    Some(SecondaryRangeQuery::Between {
+                        lower: PropertyValue::I64(*ages.start()),
+                        lower_inclusive: true,
+                        upper: PropertyValue::I64(*ages.end()),
+                        upper_inclusive: true,
+                    }),
+                )
+                .unwrap()
+                .expect("servable residual")
+                .raced(self.age.clone())
+                .unwrap()
+            })
+            .collect()
     }
 }
 
@@ -304,12 +336,19 @@ async fn driver_entries_larger_than_the_budget_do_not_fail_the_query() {
                 let case = format!("{kind:?} {direction:?} {age} {path:?} {iteration:?}");
                 let progress = Observed::new(Some(limit));
                 let served = elements
-                    .serve(&elements.db, path, iteration, (0, age), None, &progress)
+                    .serve(
+                        &elements.db,
+                        path,
+                        iteration,
+                        &Wanted::aged_up_to(age),
+                        None,
+                        &progress,
+                    )
                     .await
                     .unwrap_or_else(|error| panic!("{case}: {error}"));
                 assert_eq!(
                     served,
-                    elements.filtered(rows.clone(), 0, age, iteration),
+                    elements.filtered(rows.clone(), &Wanted::aged_up_to(age), iteration),
                     "{case}"
                 );
                 assert_eq!(progress.entries(), entries, "{case}");
@@ -336,7 +375,7 @@ async fn a_race_without_a_budget_stops_buffering() {
                 &elements.db,
                 path,
                 iteration,
-                (0, i64::MAX),
+                &Wanted::aged_up_to(i64::MAX),
                 None,
                 &progress,
             )
@@ -344,7 +383,7 @@ async fn a_race_without_a_budget_stops_buffering() {
             .unwrap();
         assert_eq!(
             served,
-            elements.filtered(rows.clone(), 0, i64::MAX, iteration)
+            elements.filtered(rows.clone(), &Wanted::aged_up_to(i64::MAX), iteration)
         );
         assert_eq!(
             progress.entries(),
@@ -369,13 +408,14 @@ async fn buffered_drivers_are_not_read_again() {
                     &elements.db,
                     path,
                     iteration,
-                    (0, i64::MAX),
+                    &Wanted::aged_up_to(i64::MAX),
                     limit,
                     &progress,
                 )
                 .await
                 .unwrap();
-            let mut expected = elements.filtered(rows.clone(), 0, i64::MAX, iteration);
+            let mut expected =
+                elements.filtered(rows.clone(), &Wanted::aged_up_to(i64::MAX), iteration);
             expected.truncate(limit.unwrap_or(usize::MAX));
             assert_eq!(served, expected);
             assert_eq!(progress.entries(), 400, "{path:?} {iteration:?} {limit:?}");
@@ -445,13 +485,17 @@ async fn a_reopened_driver_reads_the_same_transaction_view() {
                     &transaction,
                     path,
                     iteration,
-                    (0, i64::MAX),
+                    &Wanted::aged_up_to(i64::MAX),
                     None,
                     &progress
                 )
                 .await
                 .unwrap(),
-            elements.filtered(view.iter().copied(), 0, i64::MAX, iteration),
+            elements.filtered(
+                view.iter().copied(),
+                &Wanted::aged_up_to(i64::MAX),
+                iteration
+            ),
             "{path:?} {iteration:?}"
         );
         assert!(progress.released(limit));
@@ -480,7 +524,7 @@ async fn a_reopened_cursor_does_not_see_rows_written_while_it_is_consumed() {
             OrderedRangeCursor::open(&transaction, elements.name.clone(), None, iteration)
                 .await
                 .unwrap()
-                .with_residual(elements.raced(i64::MAX));
+                .with_residual(elements.raced(&[i64::MIN..=i64::MAX]));
         let mut served = vec![cursor
             .next(&transaction, &progress)
             .await
@@ -500,7 +544,7 @@ async fn a_reopened_cursor_does_not_see_rows_written_while_it_is_consumed() {
         }
         assert_eq!(
             served,
-            elements.filtered(rows.clone(), 0, i64::MAX, iteration),
+            elements.filtered(rows.clone(), &Wanted::aged_up_to(i64::MAX), iteration),
             "{iteration:?}"
         );
         assert!(
@@ -529,7 +573,7 @@ async fn every_checkpoint_of_a_reopened_race_can_cancel_it() {
                     &elements.db,
                     path,
                     iteration,
-                    (0, i64::MAX),
+                    &Wanted::aged_up_to(i64::MAX),
                     None,
                     &progress,
                 )
@@ -546,6 +590,39 @@ async fn every_checkpoint_of_a_reopened_race_can_cancel_it() {
             };
             assert!(matches!(error, HelixDbError::QueryDeadlineExceeded));
             checkpoints += 1;
+        }
+    }
+    elements.db.close().await.unwrap();
+}
+
+/// A cursor whose race fails serves nothing more, rather than the rows it had
+/// buffered without those it had not, and holds no memory.
+#[tokio::test]
+async fn a_cursor_whose_race_fails_serves_no_partial_range() {
+    // 18 of these 20 driver entries fill the buffer.
+    let rows = tied_rows(20, 60_000);
+    let elements = Elements::new(IndexElementKind::Node, RangeIndexDirection::Asc, &rows).await;
+    let limit = 3 * 1024 * 1024;
+    for iteration in [Forward, Reverse] {
+        // The race opens one raced scan, reads two indexes of 20 entries and
+        // the end of the driver, and opens the rest of the driver again.
+        for checkpoints in 0..1 + 2 * 20 + 1 + 1 {
+            let progress = Observed::new(Some(limit));
+            let mut cursor =
+                OrderedRangeCursor::open(&elements.db, elements.name.clone(), None, iteration)
+                    .await
+                    .unwrap()
+                    .with_residual(elements.raced(&[i64::MIN..=i64::MAX]));
+            progress.checkpoints.store(checkpoints, Ordering::Relaxed);
+            let error = cursor.next(&elements.db, &progress).await.unwrap_err();
+            assert!(matches!(error, HelixDbError::QueryDeadlineExceeded));
+            assert!(progress.released(limit), "{iteration:?} {checkpoints}");
+            progress.checkpoints.store(usize::MAX, Ordering::Relaxed);
+            assert_eq!(
+                cursor.next(&elements.db, &progress).await.unwrap(),
+                None,
+                "{iteration:?} {checkpoints}"
+            );
         }
     }
     elements.db.close().await.unwrap();
@@ -571,7 +648,7 @@ async fn corrupt_entries_past_the_buffer_fail_the_query() {
                 &elements.db,
                 path,
                 iteration,
-                (0, i64::MAX),
+                &Wanted::aged_up_to(i64::MAX),
                 None,
                 &progress,
             )
@@ -584,57 +661,88 @@ async fn corrupt_entries_past_the_buffer_fail_the_query() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    #![proptest_config(ProptestConfig::with_cases(24))]
 
-    /// Random ties, widths, ranges, directions, limits and budgets serve
-    /// what checking every row does, rows whose record is gone excepted.
+    /// Random ties, widths, ranges, directions, limits, budgets and
+    /// uncommitted writes serve what checking every row does, rows whose
+    /// record is gone excepted. Most cases have enough rows, of 30 KB on
+    /// average, for a wide driver range to outgrow the buffer.
     #[test]
     fn raced_ranges_serve_the_rows_a_per_row_filter_keeps(
-        rows in proptest::collection::vec((0_u16..12, 0_i64..60, 0_u8..8), 1..120),
+        rows in prop_oneof![1 => 1_usize..20, 3 => 100_usize..160].prop_flat_map(|count| {
+            proptest::collection::vec(
+                (0_u16..12, 0_i64..60, proptest::bool::weighted(0.1), any::<bool>()),
+                count,
+            )
+        }),
         edges in any::<bool>(),
         descending in any::<bool>(),
-        tie in 0_u16..12,
-        age in 0_i64..70,
+        ties in (0_u16..4, 2_u16..12).prop_map(|(first, more)| first..=first + more),
+        ages in proptest::collection::vec(
+            (0_i64..10, 20_i64..70).prop_map(|(first, more)| first..=first + more),
+            1..3,
+        ),
         limit in proptest::option::of(1_usize..40),
         budget in proptest::sample::select(vec![None, Some(3 * 512 * 1024)]),
     ) {
         let rows = rows
             .into_iter()
             .enumerate()
-            .map(|(at, (tie, age, stale))| {
+            .map(|(at, (tie, age, stale, uncommitted))| {
                 let row = Row {
                     id: u64::try_from(at).unwrap() * 7919 % 10_007 + 1,
                     tie,
                     // One width per value, so rows of one tie share it.
-                    width: [0, 9_000, 20_000, 40_000][usize::from(tie) % 4],
+                    width: [0, 20_000, 40_000, 60_000][usize::from(tie) % 4],
                     age,
                 };
-                (row, stale == 0)
+                (row, stale, uncommitted)
             })
             .collect::<Vec<_>>();
+        let wanted = Wanted { ties, ages };
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let elements = Elements::new(
                 if edges { IndexElementKind::Edge } else { IndexElementKind::Node },
                 if descending { RangeIndexDirection::Desc } else { RangeIndexDirection::Asc },
-                &rows.iter().map(|(row, _)| *row).collect::<Vec<_>>(),
+                &rows
+                    .iter()
+                    .filter(|(_, _, uncommitted)| !uncommitted)
+                    .map(|(row, _, _)| *row)
+                    .collect::<Vec<_>>(),
             )
             .await;
-            for (row, _) in rows.iter().filter(|(_, stale)| *stale) {
-                let [_, _, (record, _)] = elements.stored(*row);
-                elements.db.delete(record).await.unwrap();
+            let transaction = elements
+                .db
+                .begin(slatedb::IsolationLevel::Snapshot)
+                .unwrap();
+            for (row, stale, uncommitted) in &rows {
+                let stored = elements.stored(*row);
+                let record = stored[2].0.clone();
+                if *uncommitted {
+                    for (key, value) in stored {
+                        transaction.put(key, value).unwrap();
+                    }
+                }
+                if *stale {
+                    transaction.delete(record).unwrap();
+                }
             }
-            let live = rows.iter().filter(|(_, stale)| !stale).map(|(row, _)| *row);
+            let live = rows
+                .iter()
+                .filter(|(_, stale, _)| !stale)
+                .map(|(row, _, _)| *row);
             for (path, iteration) in SERVED {
                 let progress = Observed::new(budget);
                 let served = elements
-                    .serve(&elements.db, path, iteration, (tie, age), limit, &progress)
+                    .serve(&transaction, path, iteration, &wanted, limit, &progress)
                     .await
                     .unwrap();
-                let mut expected = elements.filtered(live.clone(), tie, age, iteration);
+                let mut expected = elements.filtered(live.clone(), &wanted, iteration);
                 expected.truncate(limit.unwrap_or(usize::MAX));
                 assert_eq!(served, expected, "{path:?} {iteration:?}");
                 assert!(budget.is_none_or(|budget| progress.released(budget)));
             }
+            drop(transaction);
             elements.db.close().await.unwrap();
         });
     }

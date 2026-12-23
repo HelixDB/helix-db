@@ -1006,7 +1006,7 @@ async fn unlimited_two_edge_ranges_read_the_smaller_range_in_either_written_orde
 
 /// Two broad ranges whose driver entries outgrow the race's buffer still
 /// return every row once, reading only the driver entries past the buffer
-/// again: `body` holds 300 values of 8 KB, of which 1 MB, 128 entries, is
+/// again: `body` holds 60 values of 40 KB, of which 1 MB, 26 entries, is
 /// buffered.
 #[tokio::test]
 async fn unlimited_two_ranges_buffer_a_bounded_part_of_the_driver() {
@@ -1017,7 +1017,7 @@ async fn unlimited_two_ranges_buffer_a_bounded_part_of_the_driver() {
     )
     .await;
     let mut ids = Vec::new();
-    for created in 0..300_i64 {
+    for created in 0..60_i64 {
         ids.push(
             test_support::add_node_with_properties(
                 &db,
@@ -1029,8 +1029,8 @@ async fn unlimited_two_ranges_buffer_a_bounded_part_of_the_driver() {
                         // Ties of ten, in descending creation order.
                         PropertyValue::from(format!(
                             "{:03}{}",
-                            30 - created / 10,
-                            "x".repeat(8 * 1024)
+                            6 - created / 10,
+                            "x".repeat(40 * 1024)
                         )),
                     ),
                 ],
@@ -1042,7 +1042,7 @@ async fn unlimited_two_ranges_buffer_a_bounded_part_of_the_driver() {
         Predicate::gte("body", "0"),
         Predicate::gte("createdAt", 0),
     ]);
-    let ascending = (0..30)
+    let ascending = (0..6)
         .rev()
         .flat_map(|tie| ids[tie * 10..][..10].to_vec())
         .collect::<Vec<_>>();
@@ -1061,15 +1061,15 @@ async fn unlimited_two_ranges_buffer_a_bounded_part_of_the_driver() {
         assert_eq!(
             reads,
             Reads {
-                records: 300,
-                entries: 300 + 300 + 172,
+                records: 60,
+                entries: 60 + 60 + 34,
                 fallbacks: 0
             },
             "{order:?}"
         );
     }
     let (counted, _) = run_counted(&db, g().n_with_label_where("Post", predicate).count()).await;
-    assert_eq!(counted, ExecutionValue::Count(300));
+    assert_eq!(counted, ExecutionValue::Count(60));
     db.close().await.unwrap();
 }
 

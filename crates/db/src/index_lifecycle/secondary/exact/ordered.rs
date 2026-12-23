@@ -124,12 +124,10 @@ impl Lane<'_> {
 /// The bytes of driver entries a [race](DriverRows::race) buffers before it
 /// stops, so a buffer is larger by at most one entry.
 ///
-/// That is some 17,000 integer entries, so smaller ranges are read once. Two
-/// in-memory ranges of 200,000 integers, whose entries would take 12 MB, count
-/// in 1.1 times the time an unbounded buffer takes, and in 1.4 times when the
-/// raced range ends first and only 1,000 records are read. A buffer of 4 MiB
-/// lowers the latter to 1.3 times, and one of 64 KiB raises it to 1.5 and
-/// reads ranges of 20,000 again.
+/// That is some 17,000 integer entries, or 4,000 of 200-byte strings; a race
+/// that stops within them reads the driver once. Reading the rest again made
+/// counts over larger in-memory ranges take up to 1.4 times as long as an
+/// unbounded buffer did; a buffer of 4 MiB saved 6% of that.
 const RACE_BUFFER_BYTES: usize = 1024 * 1024;
 
 /// An open scan of a driver range, with what opened it, so that a
@@ -206,9 +204,15 @@ impl DriverRows {
     ///
     /// Once [`RACE_BUFFER_BYTES`] are buffered, the race only counts further
     /// driver entries, and the scan after the last one buffered is then opened
-    /// again: here, not when the buffer drains, so that both read one view. So
-    /// however many entries it reads, a race reads none more than twice, and
-    /// holds that buffer and one bitmap of owners per raced range.
+    /// again. So however many entries it reads, a race reads none more than
+    /// twice, and holds that buffer and one bitmap of owners per raced range.
+    ///
+    /// `reader` must still show what it did when the driver's scan was opened.
+    /// It may change once this returns: no scan is opened later, not even when
+    /// the buffer drains.
+    ///
+    /// A race that fails ends the driver, which then yields nothing rather
+    /// than skip the entries that were read but not buffered.
     ///
     /// Returns the owners of the raced index that ended first, or `None`
     /// when the driver ended first or no range is raced. Either way every
@@ -226,7 +230,7 @@ impl DriverRows {
         residual: &[ResidualRange],
         progress: &dyn ExactRangeScanProgress,
     ) -> Result<Option<bitmap::Bitmap>> {
-        let Some(scan) = &mut self.live else {
+        let Some(mut scan) = self.live.take() else {
             return Ok(None);
         };
         let budget = progress.budget();
@@ -258,8 +262,10 @@ impl DriverRows {
             ));
         }
         if raced.is_empty() {
+            self.live = Some(scan);
             return Ok(None);
         }
+        let mut buffered = VecDeque::new();
         let mut memory = budget.map(|budget| budget.reserve(0)).transpose()?;
         let mut bytes = 0;
         // Whether the driver was read past its last buffered entry.
@@ -276,7 +282,7 @@ impl DriverRows {
                     .as_mut()
                     .map(|memory| memory.resize(bytes))
                     .transpose()?;
-                self.buffered.push_back(entry);
+                buffered.push_back(entry);
             } else {
                 read_past = true;
             }
@@ -289,10 +295,8 @@ impl DriverRows {
                 owners.insert(lane.checked_entry(row, progress)?.owner.get())?;
             }
         };
-        self.memory = memory;
-        if read_past {
-            let last = self
-                .buffered
+        let live = if read_past {
+            let last: &CheckedEntry = buffered
                 .back()
                 .expect("the buffer takes the first entry read");
             let after = Bound::Excluded(last.value.entity_key_suffix(last.owner.get()));
@@ -302,10 +306,15 @@ impl DriverRows {
                 slatedb::IterationOrder::Descending => (lower, after),
             };
             progress.checkpoint()?;
-            *scan = DriverScan::open(driver, reader, rest, scan.order).await?;
-        } else if first_to_end.is_none() {
-            self.live = None;
-        }
+            Some(DriverScan::open(driver, reader, rest, scan.order).await?)
+        } else {
+            first_to_end.is_some().then_some(scan)
+        };
+        *self = Self {
+            buffered,
+            memory,
+            live,
+        };
         Ok(first_to_end)
     }
 }
@@ -643,6 +652,11 @@ impl OrderedRangeCursor {
         self
     }
 
+    /// `reader` must be the one given to every [`Self::next`], and show the
+    /// same data at the first of them: that one may still open scans, and rows
+    /// written in between could then be served in part. Rows written after it
+    /// are not served. Once `next` has failed, the rest of the range is lost,
+    /// so the cursor must not be asked for more.
     pub(crate) async fn open(
         reader: &(impl DbReadOps + Sync),
         handle: ActiveIndexHandle,
