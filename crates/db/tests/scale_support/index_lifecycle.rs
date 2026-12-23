@@ -2212,6 +2212,7 @@ pub(super) async fn run_blocked_limits() {
             ir::IndexDdlCreateSpec::NodeText {
                 key: property_key(TEXT_PROPERTY),
                 scope: catalog::SearchIndexScope::Unscoped,
+                analyzer: helix_ast::index::TextAnalyzerKind::Standard,
             },
             ir::IndexDdlDropSpec::NodeText {
                 key: property_key(TEXT_PROPERTY),
