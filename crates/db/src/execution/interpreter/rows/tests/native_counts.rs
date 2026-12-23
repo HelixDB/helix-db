@@ -7,19 +7,26 @@ use helix_planner::context;
 use serde_json::json;
 
 /// Every deadline check the native program makes stops the count with
-/// `QueryDeadlineExceeded`, and so does every check of the whole request.
+/// `QueryDeadlineExceeded`, and so does every check of the whole request. A
+/// range count checks it at every index entry.
 #[tokio::test]
 async fn every_deadline_check_of_a_lowered_count_stops_it() {
-    let db = test_support::open_db("native-count-deadline").await;
+    let db = test_support::open_db_with_config(
+        test_support::in_memory_config("native-count-deadline").with_range_index("User", "age"),
+    )
+    .await;
     db.cypher(crate::cypher::Request::new(
-        "UNWIND range(1, 5) AS i CREATE (:User)-[:FOLLOWS]->(:Other)",
+        "UNWIND range(1, 5) AS i CREATE (:User {age: i})-[:FOLLOWS]->(:Other)",
     ))
     .await
     .unwrap();
-    for text in [
-        "MATCH (n:User) RETURN count(*)",
-        "MATCH ()-[r:FOLLOWS]->() RETURN count(r)",
-        "MATCH (a:User)-[:FOLLOWS]->(b:Other) RETURN count(*)",
+    for (text, least_checks) in [
+        ("MATCH (n:User) RETURN count(*)", 1),
+        ("MATCH ()-[r:FOLLOWS]->() RETURN count(r)", 1),
+        ("MATCH (a:User)-[:FOLLOWS]->(b:Other) RETURN count(*)", 1),
+        // Each of the five entries is checked before it is read and again
+        // before its record is.
+        ("MATCH (n:User) WHERE n.age > 0 RETURN count(n)", 10),
     ] {
         let plan = r::plan(
             helix_cypher::compile(text).unwrap(),
@@ -44,8 +51,8 @@ async fn every_deadline_check_of_a_lowered_count_stops_it() {
             }
         };
         assert!(
-            native_checks > 0,
-            "{text}: the native program checks its deadline"
+            native_checks >= least_checks,
+            "{text}: the native program checks its deadline {native_checks} times"
         );
         assert!(
             matches!(rows.as_slice(), [row] if row.contains(&r::Value::Integer(5))),
@@ -161,5 +168,63 @@ async fn lowered_expansion_counts_read_their_anchors_together() {
         reads.point_gets < 16 && reads.multi_get_batches < 16 && reads.scans > 0,
         "{reads:?}"
     );
+    db.close().await.unwrap();
+}
+
+/// A count served by a range index reports the scan it opens, every entry it
+/// reads and the record that verifies each entry it does not filter out.
+#[tokio::test]
+async fn lowered_range_counts_report_their_index_reads() {
+    let db = test_support::open_db_with_config(
+        test_support::in_memory_config("native-count-range-reads")
+            .with_equality_index("User", "region")
+            .with_range_index("User", "age"),
+    )
+    .await;
+    db.cypher(crate::cypher::Request::new(
+        "UNWIND range(0, 9) AS i \
+         CREATE (:User {age: i, region: CASE i % 2 WHEN 0 THEN 'eu' ELSE 'us' END})",
+    ))
+    .await
+    .unwrap();
+    let reads = |scans, scan_rows, point_gets| crate::cypher::StorageReadUsage {
+        scans,
+        scan_rows,
+        point_gets,
+        ..Default::default()
+    };
+    for (text, count, expected) in [
+        (
+            "MATCH (n:User) WHERE n.age >= 4 RETURN count(n)",
+            6,
+            reads(1, 6, 6),
+        ),
+        // The equality bitmap is one more point get, and only its members'
+        // records are read.
+        (
+            "MATCH (n:User) WHERE n.age >= 4 AND n.region = 'eu' RETURN count(n)",
+            3,
+            reads(1, 6, 4),
+        ),
+        // Bounds that admit no value open no scan.
+        (
+            "MATCH (n:User) WHERE n.age > 5 AND n.age < 3 RETURN count(n)",
+            0,
+            reads(0, 0, 0),
+        ),
+    ] {
+        let plan = r::plan(
+            helix_cypher::compile(text).unwrap(),
+            &db.planner_context(context::ParamBindings::default()),
+        )
+        .unwrap();
+        assert!(plan.native_counts().is_some(), "{text}");
+        let response = Interpreter::new(&db, context::ParamBindings::default())
+            .execute_rows(&plan, &BTreeMap::new(), Limits::default())
+            .await
+            .unwrap();
+        assert_eq!(response.rows, vec![vec![json!(count)]], "{text}");
+        assert_eq!(response.resources.reads, expected, "{text}");
+    }
     db.close().await.unwrap();
 }

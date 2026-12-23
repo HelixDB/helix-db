@@ -457,6 +457,7 @@ async fn count_range_with_membership_in_view(
         managed_query,
         limit,
         membership,
+        context,
     )
     .await
 }
