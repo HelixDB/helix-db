@@ -231,8 +231,6 @@ impl VectorIndexConfig {
             ef_construction: 200,
             ml: parameters::default_ml_for_m(m),
             simhash_threshold,
-            // The paper's ρ=0.8 for NVMe; `adaptive_sampling_ratio` in `hnsw::policy`
-            // raises it when the frontier is promising.
             sampling_ratio: 0.8,
             adaptive_enabled: true,
             adaptive_failure_prob: 0.1,
@@ -264,13 +262,6 @@ impl VectorIndexConfig {
 
     pub(crate) fn with_ef_construction(mut self, ef_construction: usize) -> Self {
         self.ef_construction = ef_construction;
-        self
-    }
-
-    /// Set SimHash threshold (number of matching bits required)
-    #[cfg(test)]
-    pub(crate) fn with_simhash_threshold(mut self, threshold: usize) -> Self {
-        self.simhash_threshold = threshold;
         self
     }
 

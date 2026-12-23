@@ -1,7 +1,7 @@
 //! Production contracts for active f32 and policy-neutral vector primitives.
 //!
 //! This child module executes the real byte-view, SimHash,
-//! candidate-ordering, typed-result, and query-local randomness boundaries.
+//! candidate-ordering, and typed-result boundaries.
 //! It performs no database I/O, so coverage cannot introduce or migrate a
 //! persisted representation.
 
@@ -16,8 +16,8 @@ use crate::encoding::v2::values::indexes::vector::{ActiveScoreSemantic, VectorEn
 use crate::search::vector::dimension::VectorDimensionMismatch;
 use crate::search::vector::distance::{Cosine, Distance};
 use crate::search::vector::domain::VectorValidationError;
+use crate::search::vector::hnsw::model;
 use crate::search::vector::hnsw::randomness::select_layer_from_uniform;
-use crate::search::vector::hnsw::{model, randomness};
 use crate::search::vector::item::decode_item_borrowed;
 use crate::search::vector::{distance, *};
 
@@ -324,20 +324,6 @@ fn active_primitive_contracts() {
     assert!(DistanceScore::try_new(f32::NAN).is_err());
 
     assert!(crate::search::vector::select_layer(f32::NAN, &mut rand::rng()) <= 63);
-    let query = simhash::SimHash::from_bits(0x0123_4567_89AB_CDEF);
-    let mut actual = randomness::SearchSession::for_query(&query, 42, 128);
-    let seed = query.bits() ^ 42_u64.rotate_left(17) ^ 128_u64.rotate_left(7);
-    let mut expected = randomness::SearchSession::seeded(seed);
-    assert!(actual.should_sample(1.0));
-    assert!(!actual.should_sample(0.0));
-    assert_eq!(actual.choose_index(0), None);
-    for _ in 0..32 {
-        assert_eq!(actual.should_sample(0.37), expected.should_sample(0.37));
-        let actual_index = actual.choose_index(11).unwrap();
-        let expected_index = expected.choose_index(11).unwrap();
-        assert_eq!(actual_index, expected_index);
-        assert!(actual_index < 11);
-    }
 }
 
 #[test]

@@ -907,13 +907,7 @@ async fn clusters_joined_by_a_filament_stay_linked_and_every_node_is_found() {
         "a one-thread bulk build stores the serial build's rows"
     );
 
-    let params = SearchParams::new(1)
-        .unwrap()
-        .with_ef(source.len())
-        .unwrap()
-        .with_simhash_mode(vector::SimHashMode::Off)
-        .with_pre_simhash_sampling_ratio(1.0)
-        .unwrap();
+    let params = SearchParams::new(1).unwrap().with_ef(source.len()).unwrap();
     let searchable = test_support::TestVectorIndex::<Euclidean>::new(
         test_support::configured_like::<Euclidean>(
             ValidatedVectorGenerationHandle::create_current::<Euclidean>(identity(dimension))

@@ -42,18 +42,18 @@ use crate::encoding::v2::values::indexes::vector::metadata::encode_metadata;
 use crate::index_lifecycle::ValidatedVectorIndexDefinition;
 use crate::search::vector;
 use crate::search::vector::cache::store::{VectorMemoryDirtyRows, VectorMemoryStoreBuilder};
-use crate::search::vector::distance::{Cosine, Distance, Euclidean};
+use crate::search::vector::distance::{Cosine, Distance};
+use crate::search::vector::hnsw::layer0::SearchStats;
 use crate::search::vector::hnsw::mutation::{InsertQuery, MutationContext};
-use crate::search::vector::simhash::{SimHash, SimHashCache, SimHasherRegistryLimits};
+use crate::search::vector::simhash::{SimHashCache, SimHasherRegistryLimits};
 use crate::search::vector::test_support::read_fault::{FaultingRead, ReadFault};
 use crate::search::vector::test_support::{create_test_vector_index, test_inner_db};
 use crate::search::vector::{
     distance, encode_item, test_support, CanonicalVectorDirectoryBackfillOutcome, Item,
     LegacyVectorValidationMode, LegacyVectorValidationOutcome, SearchParams,
-    SimHashDirectoryValidationMode, SimHashDirectoryValidationOutcome, SimHashMode,
-    SimHasherRegistry, VectorBuildSession, VectorConfigError, VectorDimensionError,
-    VectorDistanceMetric, VectorIndexConfig, VectorIndexMetadata, VectorMetadataEncoding,
-    VectorMetadataOpen,
+    SimHashDirectoryValidationMode, SimHashDirectoryValidationOutcome, SimHasherRegistry,
+    VectorBuildSession, VectorConfigError, VectorDimensionError, VectorDistanceMetric,
+    VectorIndexConfig, VectorIndexMetadata, VectorMetadataEncoding, VectorMetadataOpen,
 };
 
 /// Verifies handle identity, projection binding, and the fixed dimension.
@@ -120,14 +120,6 @@ fn handle_contracts() {
         first.simhash_cache(3).unwrap().simhasher(),
         second.simhash_cache(3).unwrap().simhasher()
     ));
-
-    let fetch = VectorFetchReadStats {
-        simhash_reads: usize::MAX,
-        vector_reads: 1,
-        simhash_multi_get_calls: 2,
-        simhash_fetch_ns: 3,
-    };
-    assert_eq!(fetch.total_reads(), usize::MAX);
 }
 
 /// Verifies creation validation and exact current metadata accounting.
@@ -453,11 +445,12 @@ async fn run_row_contracts(db: &Db) {
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(index.get_item(&txn, 99).await.unwrap().is_none());
-    let (missing, missing_reads) = index
-        .get_canonical_vector_bytes_counted::<true>(&txn, 99)
+    let mut missing_reads = SearchStats::default();
+    assert!(index
+        .layer0_vector_bytes(&txn, 99, &mut missing_reads)
         .await
-        .unwrap();
-    assert!(missing.is_none());
+        .unwrap()
+        .is_none());
     assert_eq!(missing_reads.vector_reads, 0);
     assert!(missing_reads.simhash_reads > 0);
     txn.rollback();
@@ -530,19 +523,19 @@ async fn run_row_contracts(db: &Db) {
         )
         .unwrap();
     assert!(managed_read
-        .get_canonical_vector_bytes_counted::<true>(&point, 1)
+        .layer0_vector_bytes(&point, 1, &mut SearchStats::default())
         .await
         .is_err());
 
     let item = index.get_item(&txn, 1).await.unwrap().unwrap();
     assert_eq!(item.vector.to_vec(), vec![1.0, 0.0, 0.0]);
-    let (bytes, reads) = index
-        .get_canonical_vector_bytes_counted::<true>(&txn, 1)
+    let mut reads = SearchStats::default();
+    assert!(index
+        .layer0_vector_bytes(&txn, 1, &mut reads)
         .await
-        .unwrap();
-    assert!(bytes.is_some());
-    assert_eq!(reads.vector_reads, 1);
-    assert!(reads.total_reads() >= 2);
+        .unwrap()
+        .is_some());
+    assert_eq!((reads.vector_reads, reads.simhash_reads), (1, 1));
 
     let mut cache = MutationOpCache::<Cosine>::default();
     let mut batch = ItemBatch::default();
@@ -604,7 +597,7 @@ async fn run_row_contracts(db: &Db) {
         .await
         .unwrap();
     assert!(!results.is_empty());
-    assert!(stats.expansion_steps > 0);
+    assert!(stats.steps > 0);
     txn.rollback();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -892,13 +885,7 @@ where
         .search_with_stats(
             &txn,
             &[1.0, 0.0, 0.0],
-            &SearchParams::new(3)
-                .unwrap()
-                .with_ef(4)
-                .unwrap()
-                .with_simhash_mode(SimHashMode::Off)
-                .with_pre_simhash_sampling_ratio(1.0)
-                .unwrap(),
+            &SearchParams::new(3).unwrap().with_ef(4).unwrap(),
         )
         .await
         .unwrap();
@@ -943,13 +930,7 @@ where
             .search_with_stats(
                 read_view,
                 &[1.0, 0.0, 0.0],
-                &SearchParams::new(3)
-                    .unwrap()
-                    .with_ef(4)
-                    .unwrap()
-                    .with_simhash_mode(SimHashMode::Off)
-                    .with_pre_simhash_sampling_ratio(1.0)
-                    .unwrap(),
+                &SearchParams::new(3).unwrap().with_ef(4).unwrap(),
             )
             .await
             .unwrap()
@@ -1208,10 +1189,7 @@ async fn observe_scale(entity_count: u64) -> ScaleObservation {
     let params = SearchParams::new(RESULT_COUNT)
         .expect("scale result count is nonzero")
         .with_ef(64)
-        .expect("scale search beam covers the result count")
-        .with_simhash_mode(SimHashMode::Off)
-        .with_pre_simhash_sampling_ratio(1.0)
-        .expect("scale sampling ratio is valid");
+        .expect("scale search beam covers the result count");
     let queries = (0..QUERY_COUNT)
         .map(|query_index| {
             let entity_id = 1 + query_index as u64 * (entity_count / QUERY_COUNT as u64);
@@ -1669,16 +1647,6 @@ fn test_handle_modes_scopes_and_candidate_ordering_contracts() {
     assert!(Candidate::try_new(4, f32::NAN).is_err());
     assert!(Candidate::try_new(4, f32::INFINITY).is_err());
     assert!(Candidate::try_new(4, -1.0).is_err());
-    assert_eq!(
-        VectorFetchReadStats {
-            simhash_reads: 2,
-            vector_reads: 3,
-            simhash_multi_get_calls: 1,
-            simhash_fetch_ns: 4,
-        }
-        .total_reads(),
-        5
-    );
 }
 
 #[tokio::test]
@@ -1777,8 +1745,7 @@ async fn test_public_index_lifecycle_covers_errors_search_stats_and_drop() {
         .await
         .unwrap();
     assert!(empty.is_empty());
-    assert_eq!(empty_stats.expansion_steps, 0);
-    assert_eq!(empty_stats.txn_get_total, 0);
+    assert_eq!(empty_stats, SearchStats::default());
     assert!(matches!(
         index.search(&txn, &[1.0], &params).await,
         Err(HelixDbError::InvalidVector(
@@ -1875,7 +1842,7 @@ async fn test_public_index_lifecycle_covers_errors_search_stats_and_drop() {
         .unwrap();
     assert!(!results.is_empty());
     assert_eq!(results[0].entity_id(), 1);
-    assert!(stats.expansion_steps > 0);
+    assert!(stats.steps > 0);
     assert!(SearchParams::new(0).is_err());
     drop(txn);
 
@@ -1930,12 +1897,7 @@ async fn test_phase0_public_result_and_io_baseline() {
         ),
         |definition| definition.with_m(4)?.with_m0(8)?.with_ef_construction(16),
     ))
-    .map(|index| {
-        index
-            .with_scripted_layers(vec![0, 1, 2, 0])
-            .unwrap()
-            .with_search_seed(0x5EED)
-    });
+    .map(|index| index.with_scripted_layers(vec![0, 1, 2, 0]).unwrap());
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
         .stage_create(
@@ -1959,13 +1921,7 @@ async fn test_phase0_public_result_and_io_baseline() {
     }
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let params = SearchParams::new(4)
-        .unwrap()
-        .with_ef(16)
-        .unwrap()
-        .with_simhash_mode(SimHashMode::Off)
-        .with_pre_simhash_sampling_ratio(1.0)
-        .unwrap();
+    let params = SearchParams::new(4).unwrap().with_ef(16).unwrap();
     let (results, stats) = index
         .search_with_stats(&txn, &[1.0, 0.0], &params)
         .await
@@ -1995,321 +1951,20 @@ async fn test_phase0_public_result_and_io_baseline() {
             (3, 1.0f32.to_bits()),
         ]
     );
-    assert_eq!(stats.expansion_steps, 4);
-    assert_eq!(stats.neighbors_examined, 12);
-    assert_eq!(stats.vectors_loaded, 3);
-    assert_eq!(stats.distance_computations, 4);
-    assert_eq!(stats.txn_get_total, 12);
-    assert_eq!(stats.txn_get_neighbors, 4);
-    assert_eq!(stats.txn_get_simhash_filter, 0);
-    assert_eq!(stats.txn_get_simhash_key_derivation, 4);
-    assert_eq!(stats.txn_get_simhash, 4);
-    assert_eq!(stats.txn_get_vectors, 4);
-    assert_eq!(stats.txn_multi_get_calls_total, 3);
-    assert_eq!(stats.txn_multi_get_calls_simhash_filter, 0);
-    assert_eq!(stats.txn_multi_get_calls_simhash_key_derivation, 2);
-    assert_eq!(stats.txn_multi_get_calls_simhash, 2);
-    assert_eq!(stats.txn_multi_get_calls_vectors, 1);
+    // The start, then its neighbors at once, then all of those together,
+    // which name nothing new.
     assert_eq!(
-        stats.txn_get_total,
-        stats
-            .txn_get_neighbors
-            .saturating_add(stats.txn_get_simhash)
-            .saturating_add(stats.txn_get_vectors)
-    );
-    assert_eq!(
-        stats.txn_multi_get_calls_total,
-        stats
-            .txn_multi_get_calls_simhash
-            .saturating_add(stats.txn_multi_get_calls_vectors)
-    );
-}
-
-#[tokio::test]
-async fn test_layer0_search_modes_cover_sampling_and_filtering() {
-    let db = test_inner_db("layer0_search_modes").await;
-    let index = test_support::TestVectorIndex::<Cosine>::new(test_support::configured::<Cosine>(
-        test_support::handle::<Cosine>(
-            "layer0_search_modes_idx",
-            crate::encoding::keys::scope::DataScope::LegacyUnscoped,
-            2,
-        ),
-        |definition| {
-            definition
-                .with_m(8)?
-                .with_m0(16)?
-                .with_ef_construction(32)?
-                .with_simhash_threshold(0)?
-                .with_sampling_ratio(0.5)
-        },
-    ));
-    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    index
-        .stage_create(
-            &MeasuredVectorTransaction::new(&txn),
-            VectorIndexConfig::new(index.name(), "embedding", 2)
-                .with_m(8)
-                .with_m0(16)
-                .with_ef_construction(32)
-                .with_simhash_threshold(0)
-                .with_sampling_ratio(0.5),
-        )
-        .await
-        .unwrap();
-    for offset in 0..32u64 {
-        let angle = (offset as f32) * std::f32::consts::TAU / 32.0;
-        test_support::insert_fresh(
-            &index,
-            &MeasuredVectorTransaction::new(&txn),
-            offset + 1,
-            &[angle.cos(), angle.sin()],
-            None,
-        )
-        .await
-        .unwrap();
-    }
-    txn.commit().await.unwrap();
-
-    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let (off_results, off_stats) = index
-        .search_with_stats(
-            &txn,
-            &[1.0, 0.0],
-            &SearchParams::new(5)
-                .unwrap()
-                .with_ef(16)
-                .unwrap()
-                .with_simhash_mode(SimHashMode::Off)
-                .with_pre_simhash_sampling_ratio(1.0)
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(!off_results.is_empty());
-    assert_eq!(off_stats.simhash_examined, 0);
-    assert_eq!(off_stats.txn_get_simhash_filter, 0);
-    assert_eq!(off_stats.simhash_filtered, 0);
-    assert!(off_stats.expansion_steps > 0);
-
-    let (always_results, always_stats) = index
-        .search_with_stats(
-            &txn,
-            &[1.0, 0.0],
-            &SearchParams::new(5)
-                .unwrap()
-                .with_ef(16)
-                .unwrap()
-                .with_simhash_mode(SimHashMode::Always)
-                .with_pre_simhash_sampling_ratio(1.0)
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(!always_results.is_empty());
-    assert!(always_stats.simhash_examined > 0);
-    assert!(always_stats.simhash_passed_before_sampling > 0);
-    assert_eq!(always_stats.avg_active_simhash_threshold, 0.0);
-
-    let (adaptive_results, adaptive_stats) = index
-        .search_with_stats(
-            &txn,
-            &[0.0, 1.0],
-            &SearchParams::new(5)
-                .unwrap()
-                .with_ef(16)
-                .unwrap()
-                .with_simhash_mode(SimHashMode::Adaptive)
-                .with_pre_simhash_sampling_ratio(0.25)
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(!adaptive_results.is_empty());
-    assert!(adaptive_stats.expansion_steps > 0);
-    assert!(adaptive_stats.txn_get_total > 0);
-    assert!(adaptive_stats.avg_effective_beam_len >= 1.0);
-
-    for stats in [&off_stats, &always_stats, &adaptive_stats] {
-        assert_eq!(
-            stats.txn_get_simhash,
-            stats
-                .txn_get_simhash_filter
-                .saturating_add(stats.txn_get_simhash_key_derivation)
-        );
-        assert_eq!(
-            stats.txn_multi_get_calls_simhash,
-            stats
-                .txn_multi_get_calls_simhash_filter
-                .saturating_add(stats.txn_multi_get_calls_simhash_key_derivation)
-        );
-        assert_eq!(
-            stats.simhash_fetch_ns,
-            stats
-                .simhash_fetch_ns_filter
-                .saturating_add(stats.simhash_fetch_ns_key_derivation)
-        );
-    }
-}
-
-/// An index that stores full sampling and a zero threshold makes `Always`
-/// filter nothing and sample everything, so it finds what the exact search
-/// finds.
-#[tokio::test]
-async fn always_mode_at_full_sampling_and_zero_threshold_matches_the_exact_search() {
-    let db = test_inner_db("layer0_full_sampling").await;
-    let index = test_support::TestVectorIndex::<Cosine>::new(test_support::configured::<Cosine>(
-        test_support::handle::<Cosine>(
-            "layer0_full_sampling_idx",
-            crate::encoding::keys::scope::DataScope::LegacyUnscoped,
-            2,
-        ),
-        |definition| {
-            definition
-                .with_m(8)?
-                .with_m0(16)?
-                .with_ef_construction(32)?
-                .with_simhash_threshold(0)?
-                .with_sampling_ratio(1.0)
-        },
-    ));
-    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    index
-        .stage_create(
-            &MeasuredVectorTransaction::new(&txn),
-            VectorIndexConfig::new(index.name(), "embedding", 2)
-                .with_m(8)
-                .with_m0(16)
-                .with_ef_construction(32)
-                .with_simhash_threshold(0)
-                .with_sampling_ratio(1.0),
-        )
-        .await
-        .unwrap();
-    for offset in 0..32u64 {
-        let angle = (offset as f32) * std::f32::consts::TAU / 32.0;
-        test_support::insert_fresh(
-            &index,
-            &MeasuredVectorTransaction::new(&txn),
-            offset + 1,
-            &[angle.cos(), angle.sin()],
-            None,
-        )
-        .await
-        .unwrap();
-    }
-    txn.commit().await.unwrap();
-
-    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let search = |mode| {
-        SearchParams::new(5)
-            .unwrap()
-            .with_ef(16)
-            .unwrap()
-            .with_simhash_mode(mode)
-            .with_pre_simhash_sampling_ratio(1.0)
-            .unwrap()
-    };
-    let ids = |results: Vec<SearchResult>| {
-        results
-            .into_iter()
-            .map(|result| result.entity_id())
-            .collect::<Vec<_>>()
-    };
-    let exact = index
-        .search(&txn, &[1.0, 0.0], &search(SimHashMode::Off))
-        .await
-        .unwrap();
-    assert_eq!(exact.len(), 5);
-    assert_eq!(
-        ids(index
-            .search(&txn, &[1.0, 0.0], &search(SimHashMode::Always))
-            .await
-            .unwrap()),
-        ids(exact)
-    );
-}
-
-#[tokio::test]
-async fn non_angular_metric_disables_filter_and_sampling_phases() {
-    let db = test_inner_db("euclidean_filter_policy_disabled").await;
-    let index =
-        test_support::TestVectorIndex::<Euclidean>::new(test_support::configured::<Euclidean>(
-            test_support::handle::<Euclidean>(
-                "euclidean_filter_policy_disabled_idx",
-                crate::encoding::keys::scope::DataScope::LegacyUnscoped,
-                2,
-            ),
-            |definition| {
-                definition
-                    .with_simhash_threshold(64)?
-                    .with_sampling_ratio(0.5)
-            },
-        ));
-    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    index
-        .stage_create(
-            &MeasuredVectorTransaction::new(&txn),
-            VectorIndexConfig::new(index.name(), "embedding", 2)
-                .with_simhash_threshold(64)
-                .with_sampling_ratio(0.5),
-        )
-        .await
-        .unwrap();
-    for node_id in 1..=24 {
-        test_support::upsert(
-            &index,
-            &MeasuredVectorTransaction::new(&txn),
-            node_id,
-            &[node_id as f32, 1.0],
-            None,
-        )
-        .await
-        .unwrap();
-    }
-    txn.commit().await.unwrap();
-
-    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let (results, stats) = index
-        .search_with_stats(
-            &txn,
-            &[1.0, 1.0],
-            &SearchParams::new(5)
-                .unwrap()
-                .with_ef(16)
-                .unwrap()
-                .with_simhash_mode(SimHashMode::Always)
-                .with_pre_simhash_sampling_ratio(1.0)
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(!results.is_empty());
-    assert_eq!(stats.txn_get_simhash_filter, 0);
-    assert_eq!(stats.simhash_examined, 0);
-    assert_eq!(stats.simhash_filtered, 0);
-    assert_eq!(stats.avg_active_sampling_ratio, 1.0);
-    assert_eq!(stats.pre_simhash_sample_dropped, 0);
-}
-
-/// A handle no test seeded derives each search's seed from the query's
-/// SimHash, the entry point and the beam width, as shipped.
-#[test]
-fn unseeded_handles_derive_every_search_seed_from_the_query() {
-    let index = test_support::index::<Cosine>("query_derived_search_seed", 2);
-    for (bits, entry_point, ef) in [
-        (0x0123_4567_89AB_CDEF_u64, 42_u64, 128_usize),
-        (1, 2, 3),
-        (u64::MAX, u64::MAX, usize::MAX),
-    ] {
-        let simhash = SimHash::from_bits(bits);
-        let seed = bits ^ entry_point.rotate_left(17) ^ (ef as u64).rotate_left(7);
-        let mut actual = index.start_search_randomness(&simhash, entry_point, ef);
-        let mut expected = super::super::randomness::SearchSession::seeded(seed);
-        for _ in 0..64 {
-            assert_eq!(actual.should_sample(0.37), expected.should_sample(0.37));
-            assert_eq!(actual.choose_index(11), expected.choose_index(11));
+        stats,
+        SearchStats {
+            steps: 2,
+            expansions: 4,
+            neighbors_examined: 12,
+            simhash_reads: 4,
+            vector_reads: 4,
+            batch_reads: 5,
+            distance_computations: 4,
         }
-    }
+    );
 }
 
 /// A layer script must hold a layer, and a scripted handle cycles through
@@ -2325,19 +1980,6 @@ fn scripted_layers_require_a_layer_and_cycle() {
         .unwrap();
     let picked: Vec<u16> = (0..4).map(|_| index.select_mutation_layer(0.0)).collect();
     assert_eq!(picked, [0, 1, 7, 0]);
-}
-
-#[test]
-fn test_fixed_search_seed_replays_independently_of_query_inputs() {
-    let index = test_support::index::<Cosine>("fixed_search_seed", 2).with_search_seed(7);
-    let mut first = index.start_search_randomness(&SimHash::from_bits(1), 2, 3);
-    let mut second =
-        index.start_search_randomness(&SimHash::from_bits(u64::MAX), u64::MAX, usize::MAX);
-
-    for _ in 0..100 {
-        assert_eq!(first.should_sample(0.37), second.should_sample(0.37));
-        assert_eq!(first.choose_index(11), second.choose_index(11));
-    }
 }
 
 #[tokio::test]
