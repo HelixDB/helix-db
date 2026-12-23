@@ -871,12 +871,13 @@ impl<D: Distance> VectorIndex<D> {
     /// Gives `node_id` a layer-0 link when every neighbor it chose refused it,
     /// and changes nothing otherwise.
     ///
-    /// The nearest of `candidates` with room in its row takes the node; the
-    /// rows of the nearest ones were read by the search that found them. When
-    /// every row is full, as in a group of nodes that all link each other, the
-    /// node goes between the nearest candidate and a neighbor of it: each of
-    /// the two links the node in place of the other, so whatever reached one
-    /// through the other still does.
+    /// The two nearest of `candidates` with room in their rows take the node,
+    /// so that losing one link later does not cut it off; the rows of the
+    /// nearest ones were read by the search that found them. When every row is
+    /// full, as in a group of nodes that all link each other, the node goes
+    /// between the nearest candidate and a neighbor of it: each of the two
+    /// links the node in place of the other, so whatever reached one through
+    /// the other still does.
     async fn link_refused_node(
         &self,
         cx: &mut MutationContext<'_, '_, D>,
@@ -894,9 +895,13 @@ impl<D: Distance> VectorIndex<D> {
         let Some(nearest) = candidates.first().filter(|_| refused) else {
             return Ok(());
         };
-        // Imperative: each step awaits a row, and the first one with room, or
+        let mut takers = Vec::with_capacity(2);
+        // Imperative: each step awaits a row, and the second one with room, or
         // with a link a deleted node of this ID left there, ends the search.
         for candidate in candidates {
+            if takers.len() == 2 {
+                break;
+            }
             neighbors.clear();
             neighbors.extend_from_slice(
                 self.load_neighbors_for_mutation(txn, 0, candidate.node_id, mutation_cache)
@@ -909,14 +914,15 @@ impl<D: Distance> VectorIndex<D> {
                 neighbors.push(node_id);
                 self.stage_neighbors_for_mutation(0, candidate.node_id, neighbors, mutation_cache)?;
             }
-            return self.stage_neighbors_for_mutation(
-                0,
-                node_id,
-                &[candidate.node_id],
-                mutation_cache,
-            );
+            takers.push(candidate.node_id);
+        }
+        if !takers.is_empty() {
+            return self.stage_neighbors_for_mutation(0, node_id, &takers, mutation_cache);
         }
         let nearest = nearest.node_id;
+        // Any neighbor of it will do, and all have an item: this candidate was
+        // the first to be asked, and a full row drops a node without an item
+        // before it refuses another.
         let beyond = *self
             .load_neighbors_for_mutation(txn, 0, nearest, mutation_cache)
             .await?
