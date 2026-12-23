@@ -1310,6 +1310,70 @@ async fn a_null_beside_a_wide_range_reads_a_bounded_number_of_other_rows() {
     }
 }
 
+/// A query that needs one row stops soon after it, though it may read a few
+/// rows ahead: with the first null early and the others at the far end of the
+/// range, `exists` and a filter with a limit read neither the entries nor the
+/// records between them.
+#[tokio::test]
+async fn a_query_for_one_row_beside_a_null_does_not_read_the_whole_range() {
+    let bindings = context::ParamBindings::default()
+        .with_value(ir::NonEmptyString::new("t").unwrap(), PropertyValue::Null);
+    let db = test_support::open_db_with_config(
+        test_support::in_memory_config("unindexed-one-row")
+            .with_equality_index("User", "tenant")
+            .with_range_index("User", "age"),
+    )
+    .await;
+    let mut first = None;
+    for age in 0..600_i64 {
+        let tenant = (age != 20 && age < 597).then(|| ("tenant", PropertyValue::from("a")));
+        let id = test_support::add_node_with_properties(
+            &db,
+            "User",
+            [
+                ("age", PropertyValue::I64(age)),
+                ("name", PropertyValue::from(format!("user {age}"))),
+            ]
+            .into_iter()
+            .chain(tenant)
+            .collect(),
+        )
+        .await;
+        first = first.or((age == 20).then_some(id));
+    }
+    let first = first.expect("a user aged 20");
+    let unbound = db.planner_context(context::ParamBindings::default());
+    let users = || {
+        g().n_with_label_where(
+            "User",
+            Predicate::and(vec![
+                Predicate::eq_param("tenant", "t"),
+                Predicate::gte("age", 0_i64),
+            ]),
+        )
+    };
+    let named = || Predicate::eq("name", "user 20");
+    let ordered = || users().order_by("age", helix_ast::traversal::Order::Asc);
+    let mut runs = vec![run_bound(&db, &unbound, bindings.clone(), users().exists()).await];
+    assert_eq!(runs[0].0, ExecutionValue::Bool(true));
+    for traversal in [
+        users().where_(named()).limit(1).id(),
+        ordered().where_(named()).limit(1).id(),
+        users().limit(1).id(),
+    ] {
+        let run = run_bound(&db, &unbound, bindings.clone(), traversal).await;
+        assert_eq!(node_ids(run.0.clone()), [first]);
+        runs.push(run);
+    }
+    for (at, (_, reads, label_rows)) in runs.into_iter().enumerate() {
+        // The first user's record pays for the one-value tenant index. Then
+        // 20 entries are skipped, and at most as many read ahead as before.
+        assert_eq!((reads.records, label_rows), (2, 0), "query {at}");
+        assert!(reads.entries <= 43, "query {at}: {reads:?}");
+    }
+    db.close().await.unwrap();
+}
+
 /// Elements of one kind and the properties each holds, kept beside the
 /// database to filter row by row.
 struct Rows {

@@ -964,17 +964,17 @@ async fn authoritative_equality_and_range_verification_reject_every_stale_shape(
         };
     assert_eq!(
         authoritative_range_matches(
-            &db,
-            scope,
             &range_definition,
-            entity_id,
+            db.get(authoritative_property_key(scope, entity))
+                .await
+                .unwrap()
+                .as_ref(),
             StorageRangeIndexDirection::Asc,
             &key_value,
             None,
             &[],
             &exact::UnobservedRangeScan,
         )
-        .await
         .unwrap(),
         RecordCheck::Admitted
     );
@@ -990,26 +990,27 @@ async fn authoritative_equality_and_range_verification_reject_every_stale_shape(
         };
     assert_eq!(
         authoritative_range_matches(
-            &db,
-            scope,
             &range_definition,
-            entity_id,
+            db.get(authoritative_property_key(scope, entity))
+                .await
+                .unwrap()
+                .as_ref(),
             StorageRangeIndexDirection::Asc,
             &different,
             None,
             &[],
             &exact::UnobservedRangeScan,
         )
-        .await
         .unwrap(),
         rejected(Vec::new())
     );
     assert_eq!(
         authoritative_range_matches(
-            &db,
-            scope,
             &range_definition,
-            entity_id,
+            db.get(authoritative_property_key(scope, entity))
+                .await
+                .unwrap()
+                .as_ref(),
             StorageRangeIndexDirection::Asc,
             &key_value,
             Some(&SecondaryRangeQuery::Lower {
@@ -1019,7 +1020,6 @@ async fn authoritative_equality_and_range_verification_reject_every_stale_shape(
             &[],
             &exact::UnobservedRangeScan,
         )
-        .await
         .unwrap(),
         rejected(Vec::new())
     );
@@ -1121,17 +1121,17 @@ async fn authoritative_equality_and_range_verification_reject_every_stale_shape(
         .unwrap();
         assert_eq!(
             authoritative_range_matches(
-                &db,
-                scope,
                 &range_definition,
-                entity_id,
+                db.get(authoritative_property_key(scope, entity))
+                    .await
+                    .unwrap()
+                    .as_ref(),
                 StorageRangeIndexDirection::Asc,
                 &key_value,
                 None,
                 &residual,
                 &exact::UnobservedRangeScan,
             )
-            .await
             .unwrap()
                 == RecordCheck::Admitted,
             admitted,
@@ -1159,17 +1159,17 @@ async fn authoritative_equality_and_range_verification_reject_every_stale_shape(
         .unwrap();
         assert_eq!(
             authoritative_range_matches(
-                &db,
-                scope,
                 &range_definition,
-                entity_id,
+                db.get(authoritative_property_key(scope, entity))
+                    .await
+                    .unwrap()
+                    .as_ref(),
                 StorageRangeIndexDirection::Asc,
                 &key_value,
                 None,
                 &[age_equals(PropertyValue::Null)],
                 &exact::UnobservedRangeScan,
             )
-            .await
             .unwrap()
                 == RecordCheck::Admitted,
             admitted,
@@ -1191,10 +1191,11 @@ async fn authoritative_equality_and_range_verification_reject_every_stale_shape(
     for (key_value, unequal) in [(&key_value, vec![1, 2]), (&different, Vec::new())] {
         assert_eq!(
             authoritative_range_matches(
-                &db,
-                scope,
                 &range_definition,
-                entity_id,
+                db.get(authoritative_property_key(scope, entity))
+                    .await
+                    .unwrap()
+                    .as_ref(),
                 StorageRangeIndexDirection::Asc,
                 key_value,
                 None,
@@ -1206,7 +1207,6 @@ async fn authoritative_equality_and_range_verification_reject_every_stale_shape(
                 ],
                 &exact::UnobservedRangeScan,
             )
-            .await
             .unwrap(),
             rejected(unequal),
         );
@@ -1264,17 +1264,17 @@ async fn authoritative_equality_and_range_verification_reject_every_stale_shape(
     .unwrap();
     assert_eq!(
         authoritative_range_matches(
-            &db,
-            scope,
             &range_definition,
-            entity_id,
+            db.get(authoritative_property_key(scope, entity))
+                .await
+                .unwrap()
+                .as_ref(),
             StorageRangeIndexDirection::Asc,
             &key_value,
             None,
             &[],
             &exact::UnobservedRangeScan,
         )
-        .await
         .unwrap(),
         rejected(Vec::new())
     );
@@ -1289,17 +1289,17 @@ async fn authoritative_equality_and_range_verification_reject_every_stale_shape(
     .unwrap();
     assert_eq!(
         authoritative_range_matches(
-            &db,
-            scope,
             &range_definition,
-            entity_id,
+            db.get(authoritative_property_key(scope, entity))
+                .await
+                .unwrap()
+                .as_ref(),
             StorageRangeIndexDirection::Asc,
             &key_value,
             None,
             &[],
             &exact::UnobservedRangeScan,
         )
-        .await
         .unwrap(),
         rejected(Vec::new())
     );

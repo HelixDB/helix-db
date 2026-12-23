@@ -5315,18 +5315,15 @@ impl ResidualCheck {
     }
 }
 
-/// Whether `entity_id`'s authoritative record still carries `key_value` for
-/// the scanned index, matches `query`, and is admitted by every `residual`,
-/// and which equalities reject it when it is not.
+/// Whether an entity's authoritative `record`, `None` when it has none, still
+/// carries `key_value` for the scanned index, matches `query`, and is admitted
+/// by every `residual`, and which equalities reject it when it is not.
 ///
-/// One record read answers all of them: only the label, the scanned property
+/// The one record answers all of them: only the label, the scanned property
 /// and the residual properties are decoded.
-#[allow(clippy::too_many_arguments)]
-async fn authoritative_range_matches(
-    reader: &(impl DbReadOps + Sync),
-    scope: DataScope,
+fn authoritative_range_matches(
     definition: &ValidatedSecondaryIndexDefinition,
-    entity_id: IndexEntityId,
+    record: Option<&Bytes>,
     direction: StorageRangeIndexDirection,
     key_value: &CanonicalRangeValue,
     query: Option<&SecondaryRangeQuery>,
@@ -5336,20 +5333,11 @@ async fn authoritative_range_matches(
     const STALE: RecordCheck = RecordCheck::Rejected {
         unequal: Vec::new(),
     };
-    let entity = IndexEntity {
-        kind: definition.element_kind(),
-        id: entity_id,
-    };
-    progress.checkpoint()?;
-    progress.authoritative_read();
-    let Some(bytes) = reader
-        .get(authoritative_property_key(scope, entity))
-        .await?
-    else {
+    let Some(record) = record else {
         return Ok(STALE);
     };
     progress.authoritative_decode();
-    let properties = view::decode_selected(&bytes, &mut view::Scratch::new(), |name| {
+    let properties = view::decode_selected(record, &mut view::Scratch::new(), |name| {
         name == "$label"
             || name == definition.property().as_str()
             || residual.iter().any(|residual| residual.property() == name)
@@ -16318,17 +16306,14 @@ mod tests {
                 equal.push(id);
             }
             if authoritative_range_matches(
-                &db,
-                scope,
                 &range,
-                entity,
+                db.get(key(id)).await.unwrap().as_ref(),
                 StorageRangeIndexDirection::Asc,
                 &range_a,
                 None,
                 &[],
                 &exact::UnobservedRangeScan,
             )
-            .await
             .unwrap()
                 == RecordCheck::Admitted
             {
@@ -16344,17 +16329,14 @@ mod tests {
         ));
         assert!(matches!(
             authoritative_range_matches(
-                &db,
-                scope,
                 &range,
-                corrupt,
+                db.get(key(9)).await.unwrap().as_ref(),
                 StorageRangeIndexDirection::Asc,
                 &range_a,
                 None,
                 &[],
                 &exact::UnobservedRangeScan,
-            )
-            .await,
+            ),
             Err(HelixDbError::Encoding(_))
         ));
         let entity = |id: u64| IndexEntity {

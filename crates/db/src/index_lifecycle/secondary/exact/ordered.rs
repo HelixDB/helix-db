@@ -12,7 +12,8 @@ use super::*;
 pub(crate) trait ExactRangeScanProgress: Sync {
     fn checkpoint(&self) -> Result<()>;
     fn entry_visited(&self) {}
-    fn authoritative_read(&self) {}
+    /// `records` authoritative records are read by one storage read.
+    fn authoritative_reads(&self, _records: usize) {}
     fn authoritative_decode(&self) {}
     fn stale_candidate(&self) {}
     fn fallback_scan(&self) {}
@@ -368,26 +369,66 @@ impl OrderedEntries {
     }
 }
 
-/// What the record checks of one scan have learnt, kept as long as the scan.
-struct CheckState {
+/// The most records one scan reads together, and the most entries one with an
+/// unknown demand reads ahead to find them.
+pub(super) const RECORDS_TOGETHER: usize = helix_planner::cost::RECORD_BATCH_ROWS as usize;
+
+/// What one scan has read and learnt from it, kept as long as the scan.
+pub(super) struct CheckState {
     /// The rows each residual check is known not to admit, in their order.
-    held: Vec<HeldRows>,
+    pub(super) held: Vec<HeldRows>,
     /// Whether a residual equality is checked, so most records read may be
     /// rejected.
     beside_equality: bool,
+    /// Index entries read so far.
+    entries: usize,
     /// Records read so far.
-    records: usize,
+    pub(super) records: usize,
+    /// Rows accepted so far.
+    pub(super) accepted: usize,
 }
 
 impl CheckState {
-    fn new(residual: &[ResidualCheck]) -> Self {
+    pub(super) fn new(residual: &[ResidualCheck]) -> Self {
         Self {
             held: residual.iter().map(HeldRows::of).collect(),
             beside_equality: residual
                 .iter()
                 .any(|residual| matches!(residual, ResidualCheck::Equality(_))),
+            entries: 0,
             records: 0,
+            accepted: 0,
         }
+    }
+
+    /// How many records a scan that takes at most `demand` more rows, or an
+    /// unknown number, reads together next.
+    ///
+    /// Beside an equality no index holds, most records may be rejected, so
+    /// the number grows with the records read so far, up to
+    /// [`RECORDS_TOGETHER`] and never past `demand`. While a rejected record
+    /// may still teach the scan which rows to skip, it is also at most
+    /// [`PARALLEL_INDEX_READS`] or a quarter of the rows accepted so far,
+    /// whichever is more. All but the first of these may be of rows that,
+    /// reading one record at a time, the scan would have learnt to skip.
+    /// Other scans read one record at a time.
+    ///
+    /// [`PARALLEL_INDEX_READS`]: query_resources::shared_reads::PARALLEL_INDEX_READS
+    pub(super) fn records_together(&self, demand: Option<NonZeroUsize>) -> usize {
+        if !self.beside_equality {
+            return 1;
+        }
+        let most = if self.held.iter().any(HeldRows::learning) {
+            query_resources::shared_reads::PARALLEL_INDEX_READS
+                .get()
+                .max(self.accepted / 4)
+        } else {
+            RECORDS_TOGETHER
+        };
+        (self.records + 1)
+            .min(most)
+            .min(RECORDS_TOGETHER)
+            .min(demand.map_or(usize::MAX, NonZeroUsize::get))
     }
 }
 
@@ -428,28 +469,85 @@ impl<R: DbReadOps + Sync> RangeScan<'_, R> {
         member && !self.state.held.iter().any(|held| held.exclude(owner))
     }
 
-    /// The owners, in order, whose records pass every check, reading the
-    /// records of `entries` concurrently. Each equality that rejects a record
-    /// reads on in its lane; see [`HeldRows`].
+    /// The owners, in order, whose records pass every check. Each equality that
+    /// rejects a record reads on in its lane; see [`HeldRows`].
+    ///
+    /// Records are read in ID order, the order they are stored in, split into
+    /// as many concurrent reads as [`PARALLEL_INDEX_READS`] and the request's
+    /// free [`SharedIndexReads`] allow.
+    ///
+    /// [`PARALLEL_INDEX_READS`]: query_resources::shared_reads::PARALLEL_INDEX_READS
+    /// [`SharedIndexReads`]: query_resources::shared_reads::SharedIndexReads
     async fn verify(
         &mut self,
         entries: &[(IndexEntityId, &CanonicalRangeValue)],
     ) -> Result<Vec<u64>> {
-        self.progress.checkpoint()?;
         let (reader, scope, progress) = (self.reader, self.handle.scope(), self.progress);
         let (definition, direction, query, residual) =
             (self.definition, self.direction, self.query, self.residual);
-        let checks = futures::future::try_join_all(entries.iter().map(|&(owner, value)| {
-            authoritative_range_matches(
-                reader, scope, definition, owner, direction, value, query, residual, progress,
-            )
-        }))
-        .await?;
+        let parallel = query_resources::shared_reads::PARALLEL_INDEX_READS
+            .get()
+            .min(entries.len());
+        let extra = progress
+            .shared_reads()
+            .filter(|_| parallel > 1)
+            .map(|reads| reads.take(parallel - 1));
+        let reads = 1 + extra.as_ref().map_or(0, |extra| extra.taken);
+        let mut by_id = (0..entries.len()).collect::<Vec<_>>();
+        by_id.sort_unstable_by_key(|&position| entries[position].0);
+        let checks =
+            futures::future::try_join_all(by_id.chunks(entries.len().div_ceil(reads)).map(
+                |run| async move {
+                    let keys = run
+                        .iter()
+                        .map(|&position| {
+                            authoritative_property_key(
+                                scope,
+                                IndexEntity {
+                                    kind: definition.element_kind(),
+                                    id: entries[position].0,
+                                },
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    progress.checkpoint()?;
+                    progress.authoritative_reads(keys.len());
+                    let records = match keys.as_slice() {
+                        [key] => vec![reader.get(key).await?],
+                        keys => reader.multi_get(keys).await?,
+                    };
+                    let _memory = progress
+                        .budget()
+                        .map(|budget| {
+                            budget.reserve(records.iter().flatten().map(Bytes::len).sum())
+                        })
+                        .transpose()?;
+                    run.iter()
+                        .zip(&records)
+                        .map(|(&position, record)| {
+                            authoritative_range_matches(
+                                definition,
+                                record.as_ref(),
+                                direction,
+                                entries[position].1,
+                                query,
+                                residual,
+                                progress,
+                            )
+                            .map(|check| (position, check))
+                        })
+                        .collect::<Result<Vec<_>>>()
+                },
+            ))
+            .await?;
+        drop(extra);
+        let mut checks = checks.into_iter().flatten().collect::<Vec<_>>();
+        checks.sort_unstable_by_key(|(position, _)| *position);
         self.state.records += entries.len();
         let mut accepted = Vec::new();
-        for (&(owner, _), check) in entries.iter().zip(checks) {
+        for (position, check) in checks {
             let RecordCheck::Rejected { unequal } = check else {
-                accepted.push(owner.get());
+                accepted.push(entries[position].0.get());
                 continue;
             };
             progress.stale_candidate();
@@ -459,6 +557,7 @@ impl<R: DbReadOps + Sync> RangeScan<'_, R> {
                     .await?;
             }
         }
+        self.state.accepted += accepted.len();
         Ok(accepted)
     }
 
@@ -466,44 +565,33 @@ impl<R: DbReadOps + Sync> RangeScan<'_, R> {
     /// together, or `None` once `entries` ends. The caller takes at most
     /// `demand` more rows, or an unknown number.
     ///
-    /// Beside an equality no index holds, most records may be rejected, so
-    /// records are read as many at a time as were read before, up to
-    /// [`PARALLEL_INDEX_READS`] and the request's free
-    /// [`SharedIndexReads`]. That is never more than `demand`, so a known
-    /// demand reads no record that one at a time would not, and an unknown one
-    /// at most twice as many. Other scans read one record at a time.
-    ///
-    /// [`PARALLEL_INDEX_READS`]: query_resources::shared_reads::PARALLEL_INDEX_READS
-    /// [`SharedIndexReads`]: query_resources::shared_reads::SharedIndexReads
+    /// [`CheckState::records_together`] says how many records that is. For an
+    /// unknown demand it is fewer when they are far apart: past the first,
+    /// which the caller may need alone, at most as many entries are read as
+    /// before it, and at most [`RECORDS_TOGETHER`].
     async fn next_accepted(
         &mut self,
         entries: &mut OrderedEntries,
         demand: Option<NonZeroUsize>,
     ) -> Result<Option<Vec<u64>>> {
-        let wanted = if self.state.beside_equality {
-            (self.state.records + 1)
-                .min(demand.map_or(usize::MAX, NonZeroUsize::get))
-                .min(query_resources::shared_reads::PARALLEL_INDEX_READS.get())
-        } else {
-            1
-        };
-        let extra = self
-            .progress
-            .shared_reads()
-            .filter(|_| wanted > 1)
-            .map(|reads| reads.take(wanted - 1));
-        let width = 1 + extra.as_ref().map_or(0, |extra| extra.taken);
-        let mut batch = Vec::with_capacity(width);
-        while batch.len() < width {
+        let together = self.state.records_together(demand);
+        let mut batch = Vec::new();
+        let mut last = usize::MAX;
+        while batch.len() < together && self.state.entries < last {
             let Some(entry) = entries
                 .next(self.reader, self.lane(), self.progress)
                 .await?
             else {
                 break;
             };
-            if self.contains(entry.owner) {
-                batch.push(entry);
+            self.state.entries += 1;
+            if !self.contains(entry.owner) {
+                continue;
             }
+            if batch.is_empty() && demand.is_none() {
+                last = self.state.entries + self.state.entries.min(RECORDS_TOGETHER);
+            }
+            batch.push(entry);
         }
         if batch.is_empty() {
             return Ok(None);
@@ -592,7 +680,7 @@ impl<R: DbReadOps + Sync> RangeScan<'_, R> {
 /// it rejects. Once the whole lane is read, rows it holds are skipped without
 /// reading their records. So however wide the range, the records read of rows
 /// the lane holds are at most its row count over that constant, plus one, and
-/// those read together with the last of them.
+/// those read [together](CheckState::records_together) with the last of them.
 ///
 /// [`LANE_ROWS_PER_REJECTED_RECORD`]: super::equality_lane::LANE_ROWS_PER_REJECTED_RECORD
 #[allow(clippy::too_many_arguments)]
@@ -753,9 +841,9 @@ impl ExactRangeScanProgress for RangeScanCounters {
         self.entries
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    fn authoritative_read(&self) {
+    fn authoritative_reads(&self, records: usize) {
         self.reads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(records, std::sync::atomic::Ordering::Relaxed);
     }
     fn authoritative_decode(&self) {
         self.decodes

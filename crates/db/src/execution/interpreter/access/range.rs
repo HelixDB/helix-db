@@ -555,8 +555,8 @@ impl crate::index_lifecycle::secondary::ExactRangeScanProgress for ExecutionCont
     fn shared_reads(&self) -> Option<&crate::query_resources::shared_reads::SharedIndexReads> {
         Some(&self.shared_index_reads)
     }
-    // A Cypher request reports each index entry as a scanned row and each
-    // authoritative verification as a point read.
+    // A Cypher request reports each index entry as a scanned row, and the
+    // records read to verify entries as a point read or one multi-get.
     fn entry_visited(&self) {
         #[cfg(test)]
         self.range_reads.entry_visited();
@@ -568,15 +568,22 @@ impl crate::index_lifecycle::secondary::ExactRangeScanProgress for ExecutionCont
             ..Default::default()
         });
     }
-    fn authoritative_read(&self) {
+    fn authoritative_reads(&self, records: usize) {
         #[cfg(test)]
-        self.range_reads.authoritative_read();
+        self.range_reads.authoritative_reads(records);
         let Some(budget) = &self.row_memory else {
             return;
         };
-        budget.record_reads(crate::cypher::StorageReadUsage {
-            point_gets: 1,
-            ..Default::default()
+        budget.record_reads(match records {
+            1 => crate::cypher::StorageReadUsage {
+                point_gets: 1,
+                ..Default::default()
+            },
+            _ => crate::cypher::StorageReadUsage {
+                multi_get_batches: 1,
+                multi_get_keys: records,
+                ..Default::default()
+            },
         });
     }
     #[cfg(test)]

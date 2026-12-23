@@ -220,6 +220,14 @@ impl HeldRows {
         }
     }
 
+    /// Whether a record the check rejects may still pay for reading the lane.
+    pub(super) fn learning(&self) -> bool {
+        match self {
+            Self::Unread(_) | Self::Reading { .. } => true,
+            Self::Unknown | Self::Read(_) => false,
+        }
+    }
+
     /// Whether the check cannot admit `owner`, known without its record.
     pub(super) fn exclude(&self, owner: IndexEntityId) -> bool {
         match self {

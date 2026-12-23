@@ -17,6 +17,8 @@ struct Observed {
     checkpoints: Option<AtomicUsize>,
     entries: AtomicUsize,
     records: AtomicUsize,
+    /// The storage reads that read `records`.
+    storage_reads: AtomicUsize,
     budget: Option<query_resources::Budget>,
     reads: Option<SharedIndexReads>,
 }
@@ -36,8 +38,9 @@ impl ExactRangeScanProgress for Observed {
     fn entry_visited(&self) {
         self.entries.fetch_add(1, Ordering::Relaxed);
     }
-    fn authoritative_read(&self) {
-        self.records.fetch_add(1, Ordering::Relaxed);
+    fn authoritative_reads(&self, records: usize) {
+        self.records.fetch_add(records, Ordering::Relaxed);
+        self.storage_reads.fetch_add(1, Ordering::Relaxed);
     }
     fn budget(&self) -> Option<&query_resources::Budget> {
         self.budget.as_ref()
@@ -246,14 +249,21 @@ async fn scans_skip_the_rows_a_legacy_union_holds() {
         // Last, so each record is the one that carries both properties.
         let range = ranked_items(&db, kind, COUNT, &missing).await;
         let rows = COUNT as usize - missing.len();
+        let last_payment = rows / LANE_ROWS_PER_REJECTED_RECORD + 1;
         for (compatibility, rejected) in [
-            // The payment that finds the lane's end reads its last rows.
+            // The payment that finds the lane's end reads its last rows. Up
+            // to fifteen records are read together with the one that makes it.
             (
                 ReaderStorageCompatibility::LegacyEqualityUnion,
-                rows / LANE_ROWS_PER_REJECTED_RECORD + 1,
+                last_payment..last_payment + 16,
             ),
             // The bitmaps' 20 rows, then every row only V3 entries hold.
-            (ReaderStorageCompatibility::Current, entries.len()),
+            // Forward, the first two records rejected are of rows the bitmaps
+            // hold.
+            (
+                ReaderStorageCompatibility::Current,
+                entries.len()..entries.len() + 3,
+            ),
         ] {
             for iteration in [RangeScanIteration::Forward, RangeScanIteration::Reverse] {
                 let progress = Observed::default();
@@ -276,18 +286,10 @@ async fn scans_skip_the_rows_a_legacy_union_holds() {
                     .unwrap(),
                     expected,
                 );
-                let rejected = match (compatibility, iteration) {
-                    // Forward, the first two records rejected are of rows the
-                    // bitmaps hold.
-                    (ReaderStorageCompatibility::Current, RangeScanIteration::Forward) => {
-                        rejected + 2
-                    }
-                    _ => rejected,
-                };
-                assert_eq!(
-                    progress.records.load(Ordering::Relaxed),
-                    missing.len() + rejected,
-                    "{compatibility:?} {iteration:?}"
+                let records = progress.records.load(Ordering::Relaxed);
+                assert!(
+                    rejected.contains(&(records - missing.len())),
+                    "{compatibility:?} {iteration:?}: {records} records"
                 );
             }
         }
@@ -415,8 +417,9 @@ async fn corrupt_lane_rows_fail_the_scan() {
 }
 
 /// Beside an equality, records are read together: never past a known demand,
-/// at most twice as many as needed for an unknown one, and one at a time when
-/// the request has no read free. The rows are the same every way.
+/// and at most twice as many as needed for an unknown one. Without a free read
+/// in the request, one storage read reads them all. The rows are the same
+/// every way.
 #[tokio::test]
 async fn record_reads_grow_with_the_records_read_within_demand_and_free_reads() {
     const COUNT: u64 = 40;
@@ -425,12 +428,12 @@ async fn record_reads_grow_with_the_records_read_within_demand_and_free_reads() 
     let range = ranked_items(&db, IndexElementKind::Node, COUNT, &missing).await;
     let check = || ResidualEquality::new("tenant", PropertyValue::Null).unwrap();
     for iteration in [RangeScanIteration::Forward, RangeScanIteration::Reverse] {
-        for (demand, free, expected) in [
-            // One record, then as many as were read before, sixteen at most.
-            (None, true, [1, 3, 3, 7, 7, 7, 7, 15]),
-            (None, false, [1, 2, 3, 4, 5, 6, 7, 8]),
+        for (demand, free, records, storage_reads) in [
+            // One record, then as many as were read before and one more.
+            (None, true, [1, 3, 3, 7, 7, 7, 7, 15], 15),
+            (None, false, [1, 3, 3, 7, 7, 7, 7, 15], 4),
             // Eight rows are taken: 1, 2, 4 and the last one.
-            (NonZeroUsize::new(8), true, [1, 3, 3, 7, 7, 7, 7, 8]),
+            (NonZeroUsize::new(8), true, [1, 3, 3, 7, 7, 7, 7, 8], 8),
         ] {
             let progress = Observed {
                 reads: Some(SharedIndexReads::default()),
@@ -442,7 +445,7 @@ async fn record_reads_grow_with_the_records_read_within_demand_and_free_reads() 
                 .await
                 .unwrap()
                 .with_residual(vec![ResidualCheck::Equality(check())]);
-            for (at, records) in (0..).zip(expected) {
+            for (at, records) in (0..).zip(records) {
                 let id = match iteration {
                     RangeScanIteration::Forward => at,
                     RangeScanIteration::Reverse => COUNT - 1 - at,
@@ -461,9 +464,160 @@ async fn record_reads_grow_with_the_records_read_within_demand_and_free_reads() 
                     "{iteration:?} {demand:?} row {at}"
                 );
             }
+            assert_eq!(
+                progress.storage_reads.load(Ordering::Relaxed),
+                storage_reads,
+                "{iteration:?} {demand:?} {free}"
+            );
             drop(taken);
             assert_eq!(pool.take(usize::MAX).taken, 15, "every read is returned");
         }
+    }
+    db.close().await.unwrap();
+}
+
+/// Once its lane is read, an unlimited scan reads records in groups of up to
+/// [`ordered::RECORDS_TOGETHER`], each split over the request's reads, and
+/// returns its rows in range order. Rows the lane holds cost as many records
+/// as pay for reading it, and those read with the last of them.
+#[tokio::test]
+async fn an_unlimited_scan_reads_its_matching_records_in_large_groups() {
+    const COUNT: u64 = 6000;
+    let db = test_db("equality-lane-large-groups").await;
+    let equality = active_read_handle(
+        &db,
+        SecondaryIndexDefinition::node_equality(LABEL, "tenant").unwrap(),
+    )
+    .await;
+    let missing = (0..COUNT).filter(|id| id % 2 == 1).collect::<Vec<_>>();
+    for owner in (0..COUNT).step_by(2) {
+        put_read_entry(&db, &equality, &format!("tenant-{}", owner % 80), owner).await;
+    }
+    let range = ranked_items(&db, IndexElementKind::Node, COUNT, &missing).await;
+    for iteration in [RangeScanIteration::Forward, RangeScanIteration::Reverse] {
+        let progress = Observed {
+            reads: Some(SharedIndexReads::default()),
+            ..Observed::default()
+        };
+        let mut expected = missing.clone();
+        if iteration == RangeScanIteration::Reverse {
+            expected.reverse();
+        }
+        assert_eq!(
+            scan_active_range_generation_ordered(
+                &db,
+                &range,
+                None,
+                iteration,
+                None,
+                &[],
+                &[null_tenant(&equality, ReaderStorageCompatibility::Current)],
+                &progress,
+            )
+            .await
+            .unwrap(),
+            expected
+        );
+        // Forty lane rows are read for the third record rejected, at most.
+        let records = progress.records.load(Ordering::Relaxed);
+        assert!(
+            (missing.len() + 3..missing.len() + 3 + 16).contains(&records),
+            "{iteration:?}: {records} records"
+        );
+        // 1, 2, 4 and so on up to 256 records together, by sixteen reads.
+        let storage_reads = progress.storage_reads.load(Ordering::Relaxed);
+        assert!(
+            storage_reads <= 16 * (8 + records.div_ceil(ordered::RECORDS_TOGETHER)),
+            "{iteration:?}: {storage_reads} storage reads"
+        );
+    }
+    db.close().await.unwrap();
+}
+
+/// A scan whose rows all match never opens its lane, and the records it reads
+/// together still grow: a rejected one could at most waste a quarter of the
+/// rows accepted before it.
+#[tokio::test]
+async fn records_read_together_are_bounded_by_what_was_accepted_until_the_lane_is_read() {
+    let db = test_db("equality-lane-records-together").await;
+    let demand = NonZeroUsize::new;
+    let equality =
+        || ResidualCheck::Equality(ResidualEquality::new("tenant", PropertyValue::Null).unwrap());
+    let mut state = ordered::CheckState::new(&[equality()]);
+    assert_eq!(state.records_together(None), 1);
+    state.records = 5000;
+    assert_eq!(state.records_together(None), ordered::RECORDS_TOGETHER);
+    assert_eq!(state.records_together(demand(7)), 7);
+    state.held = vec![HeldRows::Read(bitmap::Bitmap::empty(None).unwrap())];
+    assert_eq!(state.records_together(None), ordered::RECORDS_TOGETHER);
+    let lane = EqualityLane {
+        handle: active_read_handle(
+            &db,
+            SecondaryIndexDefinition::node_equality(LABEL, "tenant").unwrap(),
+        )
+        .await,
+        compatibility: ReaderStorageCompatibility::Current,
+    };
+    state.held.push(HeldRows::Unread(lane));
+    for (accepted, together) in [(0, 16), (64, 16), (400, 100), (5000, 256)] {
+        state.accepted = accepted;
+        assert_eq!(state.records_together(None), together);
+        assert_eq!(state.records_together(demand(7)), 7);
+    }
+    assert_eq!(ordered::CheckState::new(&[]).records_together(None), 1);
+    db.close().await.unwrap();
+}
+
+/// A consumer that may need one row alone is not made to wait for the next:
+/// past a first record to verify, a scan reads at most as many entries as
+/// before it. A known demand reads on until it is met.
+#[tokio::test]
+async fn an_unknown_demand_does_not_read_far_ahead_for_records_to_verify() {
+    const COUNT: u64 = 2000;
+    let db = test_db("equality-lane-entries-ahead").await;
+    let equality = active_read_handle(
+        &db,
+        SecondaryIndexDefinition::node_equality(LABEL, "tenant").unwrap(),
+    )
+    .await;
+    // Rows 20 and 900 are far from any other row without a tenant.
+    let missing = [20, 900, COUNT - 2, COUNT - 1];
+    for owner in (0..COUNT).filter(|id| !missing.contains(id)) {
+        put_read_entry(&db, &equality, "tenant", owner).await;
+    }
+    let range = ranked_items(&db, IndexElementKind::Node, COUNT, &missing).await;
+    for (demand, entries) in [
+        // One of the lane and those of the range: 21, then 21 more; 901, then
+        // the most read ahead.
+        (None, [1 + 42, 1 + 901 + 256]),
+        (NonZeroUsize::new(2), [1 + 901, 1 + 901]),
+    ] {
+        let progress = Observed::default();
+        let mut cursor =
+            OrderedRangeCursor::open(&db, range.clone(), None, RangeScanIteration::Forward)
+                .await
+                .unwrap()
+                .with_residual(vec![null_tenant(
+                    &equality,
+                    ReaderStorageCompatibility::Current,
+                )]);
+        for (row, entries) in [20, 900].into_iter().zip(entries) {
+            assert_eq!(
+                cursor.next(&db, demand, &progress).await.unwrap(),
+                Some(row)
+            );
+            assert_eq!(
+                progress.entries.load(Ordering::Relaxed),
+                entries,
+                "{demand:?} row {row}"
+            );
+        }
+        while cursor.next(&db, None, &progress).await.unwrap().is_some() {}
+        assert_eq!(
+            progress.records.load(Ordering::Relaxed),
+            missing.len() + 1,
+            "{demand:?}: only the first row's record is read in vain"
+        );
     }
     db.close().await.unwrap();
 }

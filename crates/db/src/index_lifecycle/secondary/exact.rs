@@ -627,18 +627,24 @@ async fn consume_active_range_rows<A: ExactRangeAccumulator>(
         {
             continue;
         }
+        let record = reader
+            .get(authoritative_property_key(
+                handle.scope(),
+                IndexEntity {
+                    kind: definition.element_kind(),
+                    id: value_owner,
+                },
+            ))
+            .await?;
         let check = authoritative_range_matches(
-            reader,
-            handle.scope(),
             definition,
-            value_owner,
+            record.as_ref(),
             direction,
             key_value,
             query,
             &[],
             &UnobservedRangeScan,
-        )
-        .await?;
+        )?;
         if check != RecordCheck::Admitted {
             continue;
         }
